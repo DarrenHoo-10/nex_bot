@@ -161,15 +161,9 @@ impl PgWrite {
     ) -> Result<()> {
         let wid = self.context().wid();
         let now = self.approval_now().await?;
-        let mut body = json!({"decision":result.decision,"reason":result.reason,"source":r.source,"tool":excerpt(&r.tool,120),
-            "summary":excerpt(&r.summary,360),"model":model,"version":version,"createdAt":start,"elapsedMs":now.saturating_sub(start).max(0)});
-        // Inspect full values before clipping, so a token spanning the cutoff cannot leak a prefix.
         let masks = self.vault_masks(key).await?;
-        for (field, text) in [("tool", &r.tool), ("summary", &r.summary)] {
-            if masks.contains(text) {
-                body[field] = json!("[敏感内容已省略]")
-            }
-        }
+        let body = json!({"decision":result.decision,"reason":result.reason,"source":r.source,"tool":excerpt(&r.tool,120,&masks),
+            "summary":excerpt(&r.summary,360,&masks),"model":model,"version":version,"createdAt":start,"elapsedMs":now.saturating_sub(start).max(0)});
         let cipher = key.encrypt(body.to_string().as_bytes())?;
         sqlx::query(
             "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)
@@ -357,14 +351,13 @@ impl PgWrite {
             let version = config["version"].as_i64().ok_or(CoreError::Internal)?;
             let script = config["script"].as_str().ok_or(CoreError::Internal)?;
             let masks = self.vault_masks(auto.key).await?;
-            if let Some(prompt) = r.prompt(script, &m)
-                && !masks.contains(&prompt.content)
-                && !masks.contains(&prompt.instruction)
-                && !masks.contains(&r.summary)
-                && !masks.contains(r.detail.as_deref().unwrap_or(""))
-            {
-                let now = self.approval_now().await?;
-                if now < deadline {
+            let prompt = r.prompt(script, &m, &masks);
+            // Context inspection can consume the remaining review budget.
+            let now = self.approval_now().await?;
+            let reason = match prompt {
+                _ if now >= deadline => "审批时间不足或请求过多",
+                Err(reason) => reason,
+                Ok(prompt) => {
                     sqlx::query("INSERT INTO app.auto_approval_usage(wid,id,purpose,model,status,reserved_tokens,created_at)
                         VALUES($1,$2,'auto-approval',$3,'running',$4,$5)").bind(self.context().wid()).bind(id)
                         .bind(&m.model).bind(prompt.reserved).bind(now).execute(self.connection()).await.map_err(db_error)?;
@@ -378,19 +371,14 @@ impl PgWrite {
                         deadline,
                     }));
                 }
-            }
-            let expired = self.approval_now().await? >= deadline;
+            };
             self.record_review(
                 auto.key,
                 &r,
                 &m.model,
                 version,
                 start,
-                &Verdict::ask(if expired {
-                    "审批时间不足或请求过多"
-                } else {
-                    "包含敏感信息"
-                }),
+                &Verdict::ask(reason),
             )
             .await?;
         }

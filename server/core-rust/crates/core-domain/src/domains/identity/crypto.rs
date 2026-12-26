@@ -38,7 +38,7 @@ pub fn token() -> Result<String> {
 pub fn challenge(verifier: &str) -> String {
     URL.encode(sha(verifier.as_bytes()))
 }
-pub struct Vault(LessSafeKey);
+pub struct Vault(LessSafeKey, Option<hmac::Key>);
 impl Vault {
     pub fn new(root: &[u8], workspace: Option<&str>) -> Result<Self> {
         if root.len() != 32 {
@@ -59,9 +59,21 @@ impl Vault {
             );
             key.copy_from_slice(derived.as_ref());
         }
-        Ok(Self(LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, &key).map_err(|_| CoreError::Invalid)?,
-        )))
+        Ok(Self(
+            LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).map_err(|_| CoreError::Invalid)?),
+            workspace
+                .is_none()
+                .then(|| hmac::Key::new(hmac::HMAC_SHA256, root)),
+        ))
+    }
+    /// Only the public vault can derive an N key. Never expose the root.
+    pub fn enrollment_key(&self, issuer: &str, subject: &str) -> Result<Zeroizing<String>> {
+        let key = hash(&serde_json::to_string(&(issuer, subject)).map_err(|_| CoreError::Invalid)?);
+        let derived = hmac::sign(
+            self.1.as_ref().ok_or(CoreError::Forbidden)?,
+            format!("nexbot-workspace-v1:{key}").as_bytes(),
+        );
+        Ok(Zeroizing::new(hex(derived.as_ref())))
     }
     pub fn seal<T: Serialize>(&self, value: &T) -> Result<String> {
         let iv = random::<12>()?;
@@ -141,7 +153,7 @@ impl Key {
             || env.wid != target.wid
             || env.cut_epoch != epoch
             || env.deadline <= now()
-            || env.deadline > now() + TTL
+            || env.deadline > now() + TTL + 2_000
             || !matches!(env.nonce.split_once('.'),Some((salt,d)) if salt.split('~').next().is_some_and(|s|s.len()==43) && d==hash(path))
         {
             return Err(CoreError::Unauthorized);
@@ -193,4 +205,35 @@ pub fn envelope(
         deadline: now() + TTL,
         nonce: format!("{}.{}", token()?, hash(path)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clock_skew_does_not_extend_expired_grants() {
+        let target = RouteTarget {
+            target: core_wire::internal::Target::Workspace,
+            wid: Uuid::new_v4(),
+        };
+        let key = Key::new(&[17; 32]).unwrap();
+        let mut env = envelope(
+            target,
+            1,
+            Uuid::new_v4(),
+            None,
+            "GET /status".into(),
+            "/status",
+        )
+        .unwrap();
+        for (offset, ok) in [(TTL + 1000, true), (TTL + 6000, false), (-1, false)] {
+            env.deadline = now() + offset;
+            let proof = key.sign(&env).unwrap();
+            assert_eq!(
+                key.verify(proof.signed(), &env, target, 1, "/status")
+                    .is_ok(),
+                ok
+            );
+        }
+    }
 }

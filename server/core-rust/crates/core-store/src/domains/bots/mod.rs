@@ -1,1 +1,85 @@
-//! D06 · bots (group 3).
+//! D06. Cross-domain writers take the workflow lock before locking the
+//! bot row. A lifecycle ticket is checked under that same row lock.
+mod lifecycle;
+pub use lifecycle::Work;
+mod objects;
+mod profile;
+mod skill;
+use crate::{
+    ReadTx, WriteTx,
+    events::{Change, Effect},
+    postgres::{Attempt, Outcome, PgTx, PgWrite, db_error},
+};
+use core_domain::{
+    CoreError, Result,
+    access::EffectKey,
+    domains::{bots::*, models::Bot},
+    legacy_crypto::WorkspaceCipher,
+    legacy_digest::{canonical, hash},
+};
+pub use objects::ObjectClaim;
+use serde_json::{Value, json};
+use uuid::Uuid;
+type Ports = dyn Links<PgWrite>;
+pub const SWEEP: &str = "bots.lifecycle";
+
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub version: i64,
+    pub status: String,
+    pub connection: Option<String>,
+}
+impl PgWrite {
+    pub async fn lock_bot(&mut self, id: &str) -> Result<Profile> {
+        let (name,version,status,connection)=sqlx::query_as::<_,(String,i64,String,Option<String>)>(
+            "SELECT name,version,status,model_connection_id FROM app.bots
+            WHERE wid=app.current_wid() AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner' AND status<>'deleted' FOR UPDATE")
+            .bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(missing)?;
+        Ok(Profile {
+            id: id.to_owned(),
+            name,
+            version,
+            status,
+            connection,
+        })
+    }
+    async fn bot_change(
+        &mut self,
+        links: &Ports,
+        id: &str,
+        action: &str,
+        detail: Value,
+    ) -> Result<()> {
+        links
+            .update(self, id, Update::Audit { action, detail })
+            .await?;
+        self.append_event(Change {
+            kind: "state".into(),
+            created_ms: now(),
+        })
+        .await
+    }
+    pub async fn bootstrap_bots(&mut self, links: &Ports) -> Result<()> {
+        self.lock_workflow().await?;
+        let n=sqlx::query("INSERT INTO app.agent_bootstrap(wid,id,completed_at) VALUES(app.current_wid(),1,$1) ON CONFLICT DO NOTHING")
+            .bind(now()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if n > 0 {
+            links.update(self, "", Update::Bootstrap).await?;
+        }
+        Ok(())
+    }
+    /// D15 Links::reassign. External ids come from D22 inside this transaction.
+    pub async fn reassign_models(
+        &mut self,
+        old: Option<&str>,
+        new: Option<&str>,
+        external: &[String],
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        sqlx::query("UPDATE app.bots SET model_connection_id=$2 WHERE wid=app.current_wid() AND
+           (model_connection_id=$1 OR ($1 IS NULL AND model_connection_id IS NULL AND status='active' AND NOT(id=ANY($3))))")
+            .bind(old).bind(new).bind(external).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+}

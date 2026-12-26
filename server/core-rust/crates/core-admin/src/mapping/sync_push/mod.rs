@@ -2,7 +2,14 @@ use crate::import::{Column, Kind::*, Mapping};
 pub const TABLES: &[Mapping] = &[
     Mapping {
         ignored: &["id"],
-        defaults: &["boot_id", "cursor_value", "revision", "resume_floor"],
+        defaults: &[
+            "boot_id",
+            "cursor_value",
+            "revision",
+            "resume_floor",
+            "privacy_seq",
+            "gap_epoch",
+        ],
         ..Mapping::copy(
             "sync_state",
             "app.sync_head",
@@ -74,7 +81,7 @@ pub const TABLES: &[Mapping] = &[
 mod tests {
     use super::*;
     use crate::import::{Plan, Secrets, Snapshot};
-    use core_domain::domains::sync_push::crypto::Cipher;
+    use core_domain::legacy_crypto::WorkspaceCipher;
     use core_store::postgres::fixture::isolated;
     use rusqlite::Connection;
     #[tokio::test]
@@ -82,10 +89,10 @@ mod tests {
         async fn run(db: core_store::postgres::fixture::Database) {
             let path = std::env::temp_dir().join(format!("core_test_{}.db", uuid::Uuid::new_v4()));
             let key = [42; 32];
-            let cipher = Cipher::new(&key).unwrap();
+            let cipher = WorkspaceCipher::from_workspace_key(&key).unwrap();
             {
                 let sqlite = Connection::open(&path).unwrap();
-                let encrypted = cipher.seal("ZmlsZQ==").unwrap();
+                let encrypted = cipher.encrypt("ZmlsZQ==").unwrap();
                 sqlite.execute_batch(&format!(r#"CREATE TABLE sync_state(id INTEGER PRIMARY KEY,privacy_epoch INTEGER);
 INSERT INTO sync_state VALUES(1,7);
 CREATE TABLE sync_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT,created_at INTEGER);
@@ -98,7 +105,7 @@ INSERT INTO apns_devices VALUES('hash','{encrypted}','w','o','s','d','ios','sand
             let secrets = Secrets::from_root(&key, None).unwrap();
             let plan = Plan {
                 wid: db.wid,
-                version: "D03",
+                version: "D03-resume-v2",
                 chunk_size: 1,
                 secrets: Some(&secrets),
                 seal: false,

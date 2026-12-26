@@ -129,7 +129,7 @@ impl<M: Send> PgTx<M> {
     pub async fn vault_masks(&mut self, key: &VaultKey) -> Result<vault::Masks> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT v.id,s.ciphertext FROM app.vault_items v JOIN app.secrets s
-            ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1",
+            ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1 AND v.deleted_at IS NULL",
         )
         .bind(self.context().wid())
         .fetch_all(self.connection())
@@ -396,5 +396,5 @@ impl PgWrite {
     }
 }
 pub use requests::{CardLookup, Decision};
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;

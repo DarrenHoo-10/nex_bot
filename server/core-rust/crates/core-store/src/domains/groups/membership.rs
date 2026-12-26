@@ -32,6 +32,10 @@ impl PgWrite {
                 port.membership(self, id, bot, None).await?
             }
         }
+        // position is a per-group display order (groups.ts), not a cursor.
+        // The parent is newly inserted or locked by room() until commit.
+        let mut position:i64=sqlx::query_scalar("SELECT position FROM app.group_members WHERE wid=$1 AND group_id=$2 ORDER BY position DESC LIMIT 1")
+            .bind(wid).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(0);
         for bot in ids {
             let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='active' AND owner_user_id='local-owner' FOR SHARE)")
                 .bind(wid).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -45,8 +49,9 @@ impl PgWrite {
                     .bind(wid).bind(id).bind(bot).bind(manager).execute(self.connection()).await.map_err(db_error)?;
             } else {
                 let external = port.bot(self, bot).await?.external;
-                let joined:i64=sqlx::query_scalar("INSERT INTO app.group_members(wid,group_id,bot_id,position,manager,external_join) SELECT $1,$2,$3,coalesce(max(position),0)+1,$4,$5 FROM app.group_members WHERE wid=$1 AND group_id=$2 RETURNING external_join")
-                    .bind(wid).bind(id).bind(bot).bind(manager).bind(if external{0i64}else{-1}).fetch_one(self.connection()).await.map_err(db_error)?;
+                position = position.checked_add(1).ok_or(CoreError::Internal)?;
+                let joined:i64=sqlx::query_scalar("INSERT INTO app.group_members(wid,group_id,bot_id,position,manager,external_join) VALUES($1,$2,$3,$6,$4,$5) RETURNING external_join")
+                    .bind(wid).bind(id).bind(bot).bind(manager).bind(if external{0i64}else{-1}).bind(position).fetch_one(self.connection()).await.map_err(db_error)?;
                 if external {
                     port.membership(self, id, bot, Some(joined)).await?
                 }

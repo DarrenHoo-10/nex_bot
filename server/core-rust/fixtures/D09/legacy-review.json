@@ -1,0 +1,617 @@
+{
+  "rev": "83f5d69f01f6d1fd1579c3b1fcf75ab8f4362ad1",
+  "secretValues": [
+    "已",
+    "80",
+    "us",
+    "abc",
+    "😀z",
+    "😀😀",
+    "fixture-value",
+    "fixture",
+    "[已隐藏",
+    "one\ntwo!/",
+    "单次审批",
+    "授权范围"
+  ],
+  "sensitive": [
+    {
+      "text": "",
+      "sensitive": false,
+      "excerpt": ""
+    },
+    {
+      "text": "/tmp/sec_fetch_site.ts",
+      "sensitive": false,
+      "excerpt": "/tmp/sec"
+    },
+    {
+      "text": "cat sec_to_ms",
+      "sensitive": false,
+      "excerpt": "cat sec_"
+    },
+    {
+      "text": "max_tokens: 256",
+      "sensitive": false,
+      "excerpt": "max_toke"
+    },
+    {
+      "text": "input_tokens: 100",
+      "sensitive": false,
+      "excerpt": "input_to"
+    },
+    {
+      "text": "secrets: []",
+      "sensitive": false,
+      "excerpt": "secrets:"
+    },
+    {
+      "text": "--token --help",
+      "sensitive": false,
+      "excerpt": "--token "
+    },
+    {
+      "text": "--token=-D",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "--token \"-\"",
+      "sensitive": false,
+      "excerpt": "--token "
+    },
+    {
+      "text": "--api-key test",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "--token abc",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "--secret=\"value\"",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "--token=--help",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "--password abc",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "x-key=42",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "x-key=test",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "keys=valid",
+      "sensitive": false,
+      "excerpt": "keys=val"
+    },
+    {
+      "text": "mykey=test",
+      "sensitive": false,
+      "excerpt": "mykey=te"
+    },
+    {
+      "text": "hotkey=test",
+      "sensitive": false,
+      "excerpt": "hotkey=t"
+    },
+    {
+      "text": "access-key: foo",
+      "sensitive": false,
+      "excerpt": "access-k"
+    },
+    {
+      "text": "access-key: longvalue",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "password: hi",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "TOKEN: abc",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "https://user:example@fake.invalid",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "Bearer abc",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "密码=字",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "private_key: no",
+      "sensitive": false,
+      "excerpt": "private_"
+    },
+    {
+      "text": "-----BEGIN PRIVATE KEY-----",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "sec_aaaaaaaaaaaa.field",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "xsec_aaaaaaaaaaaa.field",
+      "sensitive": false,
+      "excerpt": "xsec_aaa"
+    },
+    {
+      "text": "{{secret:abc",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "sec_aaaaaaaaaaaa.",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "sk-zzzzzzzzzzzzzzzz",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "gsk_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "omd_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "omd_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+      "sensitive": false,
+      "excerpt": "omd_ZZZZ"
+    },
+    {
+      "text": "😀z",
+      "sensitive": false,
+      "excerpt": "😀z"
+    },
+    {
+      "text": "😀😀",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "80",
+      "sensitive": false,
+      "excerpt": "80"
+    },
+    {
+      "text": "us",
+      "sensitive": false,
+      "excerpt": "us"
+    },
+    {
+      "text": "abc",
+      "sensitive": false,
+      "excerpt": "abc"
+    },
+    {
+      "text": "已",
+      "sensitive": false,
+      "excerpt": "已"
+    },
+    {
+      "text": "fixture-value",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "Zml4dHVyZS12YWx1ZQ==",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "one%0Atwo!%2F",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "one\\ntwo!/",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "授权范围",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"max_tokens\":256,\"secrets\":[],\"input_tokens\":100}",
+      "sensitive": false,
+      "excerpt": "{\"max_to"
+    },
+    {
+      "text": "{\"max_tokens\":\"256\"}",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"secrets\":[\"safe\"]}",
+      "sensitive": false,
+      "excerpt": "{\"secret"
+    },
+    {
+      "text": "{\"my_key\":\"safe\"}",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"value\":\"test\",\"name\":\"TOKEN\"}",
+      "sensitive": false,
+      "excerpt": "{\"value\""
+    },
+    {
+      "text": "[{\"value\":\"test\",\"name\":\"TOKEN\"}]",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"env\":[{\"name\":\"OMB_REMOTE_MCP_SERVER\",\"value\":\"abc\"}]}",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"cmd\":\"--token --help\"}",
+      "sensitive": false,
+      "excerpt": "{\"cmd\":\""
+    },
+    {
+      "text": "{\"cmd\":\"--token abc\"}",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"command\":\"git status\"}",
+      "sensitive": false,
+      "excerpt": "{\"comman"
+    },
+    {
+      "text": "{\"secrets\":\"example\"}",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"secret\":\"s\"}",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "{\"cmd\":\"cat sec_fetch_site.ts\"}",
+      "sensitive": false,
+      "excerpt": "{\"cmd\":\""
+    },
+    {
+      "text": "{\"x\":\"fixture-value\"}",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    }
+  ],
+  "only": [
+    {
+      "text": "{\"command\":\"cat sec_fetch_site.ts\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"sec_to_ms\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"sec_aaaaaaaaaaaa.field\"}",
+      "appOnly": true
+    },
+    {
+      "text": "{\"command\":\"sec_aaaaaaaaaaaa.\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"xsec_aaaaaaaaaaaa.field\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"xsec_aaaaaaaaaaaa.sec_bbbbbbbbbbbb.value\"}",
+      "appOnly": true
+    },
+    {
+      "text": "{\"command\":\"0sec_aaaaaaaaaaaa.field\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"Xsec_aaaaaaaaaaaa.field\"}",
+      "appOnly": true
+    },
+    {
+      "text": "{\"command\":\"sec_aaaaaaaaaaaa.Field\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"sec_aaaaaaaaaaaa._private\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"sec_aaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"command\":\"{{secret:incomplete\"}",
+      "appOnly": true
+    },
+    {
+      "text": "{\"command\":\"{{secret:sec_aaaaaaaaaaaa.key}}\"}",
+      "appOnly": true
+    },
+    {
+      "text": "{\"command\":\"pwd\"}",
+      "appOnly": false
+    },
+    {
+      "text": "{\"sec_aaaaaaaaaaaa.token\":null}",
+      "appOnly": true
+    },
+    {
+      "text": "{\"x\":\"\\u0073ec_aaaaaaaaaaaa.key\"}",
+      "appOnly": true
+    },
+    {
+      "text": "{broken",
+      "appOnly": true
+    },
+    {
+      "text": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+      "appOnly": true
+    }
+  ],
+  "deep": {
+    "input": {
+      "fixture-value": [
+        {
+          "nested": "fixture-value fixture [已隐藏"
+        }
+      ],
+      "fixture": "😀😀",
+      "safe": "abc"
+    },
+    "value": {
+      "[已隐藏]": [
+        {
+          "nested": "[已隐藏] [已隐藏] [已隐藏]"
+        }
+      ],
+      "[已隐藏]#2": "[已隐藏]",
+      "safe": "abc"
+    },
+    "count": 6
+  },
+  "stream": {
+    "chunks": [
+      "已 80 us abc 😀z ",
+      "😀",
+      "😀",
+      " fi",
+      "xture",
+      "-val",
+      "ue",
+      "[已",
+      "隐藏",
+      " one%0A",
+      "two!%2F",
+      "fixt",
+      " other",
+      " fix"
+    ],
+    "output": [
+      "已 80 us abc 😀z ",
+      "",
+      "[已隐藏]",
+      " ",
+      "",
+      "",
+      "[已隐藏]",
+      "",
+      "[已隐藏]",
+      " ",
+      "[已隐藏]",
+      "",
+      "fixt other",
+      " "
+    ],
+    "flush": "fix",
+    "count": 4
+  },
+  "masks": [
+    {
+      "input": "%F0%9F%98%80%F0%9F%98%80",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "8J+YgPCfmIA=",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "8J-YgPCfmIA",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "😀😀",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "Zml4dHVyZS12YWx1ZQ==",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "Zml4dHVyZS12YWx1ZQ",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "fixture-value",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "Zml4dHVyZQ==",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "Zml4dHVyZQ",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "fixture",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "%5B%E5%B7%B2%E9%9A%90%E8%97%8F",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "W+W3sumakOiXjw==",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "W-W3sumakOiXjw",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "[已隐藏",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "one%0Atwo!%2F",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "b25lCnR3byEv",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "one\\ntwo!/",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "one\ntwo!/",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "%E5%8D%95%E6%AC%A1%E5%AE%A1%E6%89%B9",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "5Y2V5qyh5a6h5om5",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "单次审批",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "%E6%8E%88%E6%9D%83%E8%8C%83%E5%9B%B4",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "5o6I5p2D6IyD5Zu0",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "授权范围",
+      "text": "[已隐藏]",
+      "count": 1
+    },
+    {
+      "input": "已",
+      "text": "已",
+      "count": 0
+    },
+    {
+      "input": "80",
+      "text": "80",
+      "count": 0
+    },
+    {
+      "input": "us",
+      "text": "us",
+      "count": 0
+    },
+    {
+      "input": "abc",
+      "text": "abc",
+      "count": 0
+    },
+    {
+      "input": "😀z",
+      "text": "😀z",
+      "count": 0
+    },
+    {
+      "input": "fixture-value fixture [已隐藏",
+      "text": "[已隐藏] [已隐藏] [已隐藏]",
+      "count": 3
+    },
+    {
+      "input": "{😀😀 abc 😀z}",
+      "text": "{[已隐藏] abc 😀z}",
+      "count": 1
+    },
+    {
+      "input": "已 80 us abc 😀z 😀😀 fixture-value[已隐藏 one%0Atwo!%2Ffixt other fix",
+      "text": "已 80 us abc 😀z [已隐藏] [已隐藏][已隐藏] [已隐藏]fixt other fix",
+      "count": 4
+    }
+  ]
+}

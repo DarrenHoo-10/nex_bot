@@ -1,1 +1,321 @@
-//! D06 · bots (group 3).
+//! Bot profiles, lifecycle transactions and the cross-domain handoff.
+mod appearance;
+pub mod skills;
+pub use crate::domains::models::{Pending, error, fail, now, text, version};
+use crate::{CoreError, Result};
+pub use appearance::*;
+pub use core_wire::domains::bots::{Counts, Operation, Preview};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Create,
+    Profile,
+    Appearance,
+    Policy,
+    Approval,
+    Model,
+    Upload,
+    Avatar,
+    Skills,
+    Archive,
+    Preview,
+    Execute,
+    Status,
+}
+impl Action {
+    pub fn owner_only(self) -> bool {
+        matches!(self, Self::Preview | Self::Execute | Self::Status)
+    }
+    pub fn local_only(self) -> bool {
+        matches!(self, Self::Policy | Self::Model | Self::Approval)
+    }
+}
+pub fn missing() -> CoreError {
+    error(404, "助手不存在")
+}
+pub fn changed() -> CoreError {
+    error(409, "助手状态已变化，请核对未结束工作后重新确认")
+}
+pub fn local(external: bool) -> Result<()> {
+    if external {
+        return Err(fail("外部 Bot 不支持此操作"));
+    }
+    Ok(())
+}
+pub fn instructions(v: &Value) -> Result<&str> {
+    if v.is_null() {
+        return Ok("");
+    }
+    v.as_str()
+        .filter(|s| s.encode_utf16().count() <= 32000)
+        .map(str::trim)
+        .ok_or_else(|| fail("请输入有效内容（长度超出限制或类型不正确）"))
+}
+pub fn expertise(data: &Value) -> Result<Option<Vec<&str>>> {
+    let Some(v) = data.get("expertise") else {
+        return Ok(None);
+    };
+    let invalid = || fail("专长标签无效");
+    let mut seen = HashSet::new();
+    let mut items = vec![];
+    for tag in v
+        .as_array()
+        .filter(|items| items.len() <= 20)
+        .ok_or_else(invalid)?
+    {
+        let s = text(tag, 80).map_err(|_| invalid())?;
+        if seen.insert(s) {
+            items.push(s)
+        }
+    }
+    Ok(Some(items))
+}
+/// These three legacy editors explicitly call Number(data.version).
+pub fn editor_version(data: &Value) -> Option<i64> {
+    let n = match data.get("version")? {
+        Value::String(s) if s.trim().is_empty() => 0.,
+        Value::String(s) => s.trim().parse().ok()?,
+        Value::Bool(b) => i64::from(*b) as f64,
+        Value::Null => 0.,
+        v => v.as_f64()?,
+    };
+    (n.fract() == 0. && (0.0..=9007199254740991.).contains(&n)).then_some(n as i64)
+}
+pub struct Access {
+    pub owner: bool,
+    pub platform: Option<String>,
+}
+/// Counts contributed by other domains, read inside the locked transaction.
+/// revision also covers tables installed after D06, e.g. attachment revisions.
+#[derive(Default)]
+pub struct Impact {
+    pub revision: String,
+    pub pending: i64,
+    pub unknown: i64,
+    pub attachments: i64,
+    pub memories: i64,
+    pub routines: i64,
+}
+impl Impact {
+    pub fn blockers(&self, open: i64, status: &str, objective: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if open > 0 {
+            let label = match status {
+                "queued" => "排队中",
+                "running" => "执行中",
+                "awaiting_approval" => "等你批准",
+                "paused" => "已暂停",
+                "needs_reconciliation" => "需核对结果",
+                "cancelling" => "停止中",
+                s => s,
+            };
+            let s = objective.split_whitespace().collect::<Vec<_>>().join(" ");
+            let phrase = String::from_utf16_lossy(&s.encode_utf16().take(28).collect::<Vec<_>>());
+            let detail = if !phrase.is_empty() {
+                format!("（如「{phrase}」· {label}）")
+            } else if !label.is_empty() {
+                format!("（{label}）")
+            } else {
+                String::new()
+            };
+            out.push(format!("{open} 个未结束任务{detail}"));
+        }
+        for (n, label) in [
+            (self.pending, "条排队中的话题消息"),
+            (self.unknown, "项待核对的工具调用"),
+            (self.attachments, "个处理中的附件"),
+        ] {
+            if n > 0 {
+                out.push(format!("{n} {label}"))
+            }
+        }
+        out
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    References,
+    Versions,
+    Attachments,
+    Messages,
+    Tasks,
+    Memories,
+    Archives,
+    Sessions,
+    Finish,
+}
+impl Phase {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "references" => Ok(Self::References),
+            "reference_versions" => Ok(Self::Versions),
+            "attachments" => Ok(Self::Attachments),
+            "messages" => Ok(Self::Messages),
+            "tasks" => Ok(Self::Tasks),
+            "memories" => Ok(Self::Memories),
+            "archives" => Ok(Self::Archives),
+            "sessions" => Ok(Self::Sessions),
+            "finish" => Ok(Self::Finish),
+            _ => Err(CoreError::Internal),
+        }
+    }
+    pub fn limit(self) -> usize {
+        match self {
+            Self::Messages => 256,
+            Self::Tasks => 24,
+            Self::Archives => 32,
+            Self::Sessions => 12,
+            Self::Finish => 1,
+            _ => 64,
+        }
+    }
+    pub fn next(self) -> &'static str {
+        match self {
+            Self::References => "reference_versions",
+            Self::Versions => "attachments",
+            Self::Attachments => "messages",
+            Self::Messages => "tasks",
+            Self::Tasks => "memories",
+            Self::Memories => "archives",
+            Self::Archives => "sessions",
+            Self::Sessions => "finish",
+            Self::Finish => "done",
+        }
+    }
+}
+pub struct Cleanup<'a> {
+    pub operation: &'a str,
+    pub bot: &'a str,
+    pub phase: Phase,
+    pub cursor: &'a str,
+}
+/// None means this stage is complete. Some(cursor) continues this stage,
+/// including destructive pages that remove the first N items each time.
+pub struct Page {
+    pub next: Option<String>,
+    pub objects: Vec<String>,
+}
+pub enum Update<'a> {
+    Bootstrap,
+    Created {
+        external: bool,
+    },
+    ProfileChanged,
+    Approval {
+        mode: &'a str,
+        version: &'a Value,
+    },
+    Archive,
+    Retire {
+        operation: &'a str,
+        replacement: Option<&'a str>,
+    },
+    Audit {
+        action: &'a str,
+        detail: Value,
+    },
+}
+/// Required adapters. All writes and intents must use tx. Never await external
+/// I/O in these callbacks. An incomplete cleanup must return an error.
+pub trait Links<W>: Send + Sync {
+    fn authorize<'a>(
+        &'a self,
+        tx: &'a mut W,
+        action: Action,
+        id: Option<&'a str>,
+    ) -> Pending<'a, Access>;
+    fn update<'a>(&'a self, tx: &'a mut W, bot: &'a str, change: Update<'a>) -> Pending<'a, ()>;
+    fn approval_version<'a>(&'a self, tx: &'a mut W, bot: &'a str) -> Pending<'a, i64>;
+    fn inspect<'a>(&'a self, tx: &'a mut W, bot: &'a str) -> Pending<'a, Impact>;
+    fn clean<'a>(&'a self, tx: &'a mut W, page: Cleanup<'a>) -> Pending<'a, Page>;
+    /// D14 and D02 check every shared reference and reserve an unreferenced
+    /// object against new links until the delete has been reconciled.
+    fn reserve_object<'a>(
+        &'a self,
+        tx: &'a mut W,
+        key: &'a str,
+        token: &'a str,
+    ) -> Pending<'a, bool>;
+}
+pub enum Deleted {
+    Confirmed,
+    NotExecuted,
+    Unknown,
+}
+pub trait Objects: Send + Sync {
+    fn delete<'a>(&'a self, key: &'a str, operation: &'a str) -> Pending<'a, Deleted>;
+}
+pub fn policy(data: &Value) -> Result<Value> {
+    let tools = data["tools"]
+        .as_array()
+        .ok_or_else(|| fail("工具清单无效"))?;
+    let catalog = &*skills::CATALOG;
+    if tools.iter().any(|t| !catalog.actions.contains(t)) {
+        return Err(fail("工具清单无效"));
+    }
+    let mut seen = HashSet::new();
+    let tools: Vec<_> = tools
+        .iter()
+        .chain(&catalog.universal_actions)
+        .filter(|s| seen.insert(s.as_str()))
+        .collect();
+    Ok(json!({"tools":tools}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn policy_matches_legacy_and_ignores_untrusted_capabilities() {
+        let v = policy(&json!({"tools":["device.wake","skill.list","device.wake"]})).unwrap();
+        assert_eq!(
+            v["tools"],
+            json!([
+                "device.wake",
+                "skill.list",
+                "image.models",
+                "image.generate",
+                "html.render",
+                "web.fetch",
+                "tool.search",
+                "skill.read"
+            ])
+        );
+        assert!(policy(&json!({"tools":["admin.unknown"]})).is_err());
+        assert!(editor_version(&json!({"version":9007199254740992_u64})).is_none());
+        assert_eq!(editor_version(&json!({"version":"12"})), Some(12));
+        assert!(local(true).is_err());
+    }
+    #[test]
+    fn previews_and_skills_preserve_legacy_validation() {
+        assert!(appearance(&json!({"kind":"custom","id":"../x.jpg"})).is_err());
+        assert!(appearance(&json!({"kind":"external","id":"grok"})).is_ok());
+        assert!(skills::pagination(&json!({"offset":-1})).is_err());
+        assert!(skills::body(&json!("😀".repeat(10001))).is_err());
+        assert_eq!(skills::CATALOG.skills.len(), 6);
+        for skill in &skills::CATALOG.skills {
+            assert!(
+                !skills::content(skill["id"].as_str().unwrap())
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let impact = Impact {
+            pending: 1,
+            unknown: 2,
+            attachments: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            impact.blockers(1, "running", " first\n  task "),
+            vec![
+                "1 个未结束任务（如「first task」· 执行中）",
+                "1 条排队中的话题消息",
+                "2 项待核对的工具调用",
+                "3 个处理中的附件"
+            ]
+        );
+    }
+}

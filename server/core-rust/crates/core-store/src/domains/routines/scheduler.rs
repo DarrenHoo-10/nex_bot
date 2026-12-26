@@ -227,6 +227,6 @@ impl PgWrite {
         Ok(next.map_or(5000, |t| t.saturating_sub(now).clamp(1, 5000) as u64))
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 #[path = "tests.rs"]
 mod tests;

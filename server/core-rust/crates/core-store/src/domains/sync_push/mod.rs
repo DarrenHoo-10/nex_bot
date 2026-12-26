@@ -88,11 +88,13 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    pub async fn prune_sync(&mut self) -> Result<()> {
+    pub async fn prune_sync(&mut self) -> Result<bool> {
         let wid = self.context().wid();
-        sqlx::query("DELETE FROM app.sync_event WHERE wid=$1 AND seq<(SELECT cursor_value-10000 FROM app.sync_head WHERE wid=$1)")
- .bind(wid).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        let deleted=sqlx::query("DELETE FROM app.sync_event WHERE wid=$1 AND seq IN (
+          SELECT seq FROM app.sync_event WHERE wid=$1 AND seq<(SELECT cursor_value-10000 FROM app.sync_head WHERE wid=$1)
+          ORDER BY seq LIMIT 2000 FOR UPDATE SKIP LOCKED)")
+            .bind(wid).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(deleted == 2000)
     }
     /// Called last by the isolated D08 retention transaction. Holding the head
     /// until commit proves no intervening non-retention epoch can be skipped.

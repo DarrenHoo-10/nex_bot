@@ -104,7 +104,13 @@ impl Runtime<PgWrite> for Fixture {
         })
     }
     fn masked<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, v: Value) -> Pending<'a, Value> {
-        Box::pin(async move { Ok(v) })
+        Box::pin(async move {
+            let mut masked = v;
+            if let Some(map) = masked.as_object_mut() {
+                map.shift_remove("private");
+            }
+            Ok(masked)
+        })
     }
     fn settle<'a>(
         &'a self,
@@ -117,9 +123,20 @@ impl Runtime<PgWrite> for Fixture {
             Ok(false)
         })
     }
+    fn reviewed<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a ReceiptReview,
+        _: Resolution,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn unknown<'a>(&'a self, _: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(!ids.is_empty());
+            if ids.iter().any(|id| id == "defer") {
+                return Err(CoreError::Conflict);
+            }
             Ok(())
         })
     }
@@ -127,11 +144,20 @@ impl Runtime<PgWrite> for Fixture {
         Box::pin(async { Ok(false) })
     }
 }
+impl FinanceSessions<PgWrite> for Fixture {
+    fn has_session<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(self.device == "finance") })
+    }
+}
 impl Identity for Fixture {
     fn owner<'a>(&'a self, ctx: &'a WorkspaceContext, _: &'a Call) -> Pending<'a, Login> {
         Box::pin(async move {
             session(ctx)?;
-            Ok(Login::default())
+            Ok(Login {
+                client: Some("test phone".into()),
+                phone_grant_allowed: self.device != "cookie",
+                ..Default::default()
+            })
         })
     }
     fn phone_active<'a>(
@@ -144,27 +170,28 @@ impl Identity for Fixture {
     }
 }
 impl AuxiliaryPort for Fixture {
+    fn directory_applied<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(self.device == "native") })
+    }
     fn perform<'a>(
         &'a self,
         _: &'a WorkspaceContext,
         _: &'a str,
-        op: Auxiliary,
+        _: Auxiliary,
         _: &'a Call,
     ) -> Pending<'a, Value> {
-        Box::pin(async move {
-            match op {
-                Auxiliary::Wake { wait_ms: 60000, .. } => {
-                    self.count.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!(true))
-                }
-                _ => Err(CoreError::Forbidden),
-            }
-        })
+        Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
 impl Views<PgRead> for Fixture {
     fn preview<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Preview> {
         Box::pin(async move {
+            self.count.fetch_add(1, Ordering::SeqCst);
             Ok(Preview {
                 device: Some(self.device.clone()),
                 name: None,
@@ -187,8 +214,49 @@ impl Views<PgRead> for Fixture {
     ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
-    fn wakeable<'a>(&'a self, _: &'a mut PgRead, id: &'a str) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(id == "sleeping") })
+}
+use core_wire::domains::devices::{DeviceStatus, WakeInfo, WakeState};
+impl WakePort<PgRead> for Fixture {
+    fn info<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        ids: &'a [String],
+    ) -> Pending<'a, HashMap<String, WakeInfo>> {
+        Box::pin(async move {
+            Ok(ids
+                .iter()
+                .filter(|s| **s == self.device)
+                .map(|s| {
+                    (
+                        s.clone(),
+                        WakeInfo {
+                            wakeable: true,
+                            wake_state: WakeState::Idle,
+                            wake_error: None,
+                        },
+                    )
+                })
+                .collect())
+        })
+    }
+    fn request<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        key: &'a str,
+        id: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, WakeAck> {
+        Box::pin(async move {
+            assert_eq!(id, self.device);
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if key.contains(":unknown") {
+                return Err(CoreError::UnknownEffect);
+            }
+            if key.contains(":cooldown") {
+                return Ok(WakeAck::Rejected("唤醒冷却中，请稍后重试".into()));
+            }
+            Ok(WakeAck::Accepted)
+        })
     }
 }
 impl Updates for Fixture {
@@ -286,6 +354,30 @@ async fn phone_and_linux_credentials() {
 }
 fn hello() -> Value {
     json!({"type":"hello","policyVersion":1,"platform":"linux","computer":true,"computerPreview":true,"computerPreviewVersion":1,"identity":{"supported":["device.info","device.computer"]}})
+}
+#[test]
+fn pi_capabilities_do_not_downgrade_dcp() {
+    let mut v = hello();
+    v["syncProtocol"] = json!(2);
+    let engines = json!([
+        "pi", "claude", "codex", "zcode", "agy", "pi", "claude", "codex", "zcode", "agy"
+    ]);
+    v["cliAgents"] = json!({"version":1,"engines":engines,"forkEngines":engines,
+        "features":["skills","future","search","skills"],"terminal":{"name":"herdr-core","version":"1","ready":true}});
+    let parsed = Hello::parse(&v, false, true).unwrap();
+    assert!(parsed.sync);
+    let cli = parsed.cli.unwrap();
+    assert_eq!(
+        cli["engines"],
+        json!(["pi", "claude", "codex", "zcode", "agy"])
+    );
+    assert_eq!(cli["forkEngines"], cli["engines"]);
+    assert_eq!(cli["features"], json!(["skills", "search"]));
+    v["cliAgents"]["engines"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("pi"));
+    assert!(Hello::parse(&v, false, true).unwrap().cli.is_none());
 }
 #[test]
 fn round_waits_for_proofs_and_cli() {
@@ -446,8 +538,10 @@ async fn loopback_call_and_read_only_preview() {
         });
         let ports = Ports {
             identity: s.clone(),
+            finance: s.clone(),
             runtime: s.clone(),
             views: s.clone(),
+            wake: s.clone(),
             auxiliary: s.clone(),
             updates: s.clone(),
             cli: None,
@@ -462,6 +556,7 @@ async fn loopback_call_and_read_only_preview() {
             store,
             s.clone(),
         )
+        .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
         .with_service(Gateway::new(owner(), ports));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -474,11 +569,33 @@ async fn loopback_call_and_read_only_preview() {
             deadline: Instant::now() + Duration::from_millis(800),
             cancel: Default::default(),
         };
-        let result = Gateway::execute(&app, &ctx, &f, "sleep", "sleeping", &wake).await;
+        let rows = Gateway::inventory(&app, &ctx, &call()).await.unwrap();
+        assert_eq!(rows[0]["status"], "sleeping");
+        assert_eq!(rows[0]["wakeable"], true);
+        assert_eq!(rows[0]["wakeState"], "idle");
+        assert!(rows[0].get("wakeError").is_none());
+        let (result, explicit, cli) = tokio::join!(
+            Gateway::execute(&app, &ctx, &f, "sleep", &pair.device_id, &wake),
+            Gateway::wake_device(&app, &ctx, &f, "wake", &pair.device_id, &wake),
+            Gateway::wake_for_cli(&app, &ctx, &f, "dispatch", &pair.device_id, &wake)
+        );
+        for answer in [explicit.unwrap(), cli.unwrap()] {
+            assert!(!answer.ok && !answer.online);
+            assert_eq!(answer.status, DeviceStatus::Sleeping);
+            assert_eq!(answer.detail, "设备尚未上线");
+        }
+        let waiting = Gateway::bound_devices(&app, &ctx).await.unwrap();
+        assert_eq!(waiting[0].wake_state, Some(WakeState::Waking));
         assert!(
             matches!(result,Err(CoreError::Legacy{message,..}) if message=="设备离线，请确认设备上的 NexBot 已登录并在线")
         );
         assert_eq!(s.count.swap(0, Ordering::SeqCst), 1);
+        let awaiting = {
+            let (app, ctx, f, id) = (app.clone(), ctx.clone(), f.clone(), pair.device_id.clone());
+            tokio::spawn(async move {
+                Gateway::wake_device(&app, &ctx, &f, "joined", &id, &call()).await
+            })
+        };
         let mut request = format!("ws://{addr}/dcp/v1/connect")
             .into_client_request()
             .unwrap();
@@ -492,6 +609,32 @@ async fn loopback_call_and_read_only_preview() {
             json!({"version":"1.0.0","canRemoteUpgrade":true,"updatePlatform":"linux-x64"});
         node.send(Wire::text(handshake.to_string())).await.unwrap();
         assert_eq!(json_frame(&mut node).await["type"], "bound");
+        node.send(Wire::text(r#"{"type":"collector.bootstrap"}"#))
+            .await
+            .unwrap();
+        assert_eq!(json_frame(&mut node).await["error"], "bootstrap_failed");
+        let joined = awaiting.await.unwrap().unwrap();
+        assert!(joined.online && joined.ok);
+        assert_eq!(joined.status, DeviceStatus::Online);
+        assert!(matches!(joined.detail.as_str(), "已唤醒" | "设备已在线"));
+        let online = Gateway::wake_device(&app, &ctx, &f, "again", &pair.device_id, &call())
+            .await
+            .unwrap();
+        assert_eq!(online.detail, "设备已在线");
+        assert_eq!(
+            Gateway::bound_devices(&app, &ctx).await.unwrap()[0].status,
+            DeviceStatus::Online
+        );
+        let rows = Gateway::inventory(&app, &ctx, &call()).await.unwrap();
+        assert_eq!(rows[0]["status"], "online");
+        assert_eq!(rows[0]["role"], "node");
+        assert_eq!(rows[0]["granted"]["computer"], true);
+        let dispatch = Gateway::wake_for_cli(&app, &ctx, &f, "again", &pair.device_id, &call())
+            .await
+            .unwrap();
+        assert!(!dispatch.ok && !dispatch.online);
+        assert_eq!(dispatch.detail, "设备已上线，但未开启 NexAgent 能力");
+        assert_eq!(s.count.load(Ordering::SeqCst), 0);
         let g = app.service::<Gateway>().unwrap();
         let deadline = call();
         let r = Request {
@@ -520,12 +663,28 @@ async fn loopback_call_and_read_only_preview() {
         let cmd = json_frame(&mut node).await;
         assert_eq!(cmd["leaseMs"], 30000);
         assert_eq!(cmd["type"], "call");
-        let result = json!({"type":"result","callId":"op","argumentHash":cmd["argumentHash"],"resultHash":hash("{}"),"result":{}});
-        for _ in 0..2 {
-            node.send(Wire::text(result.to_string())).await.unwrap();
-            assert_eq!(json_frame(&mut node).await["type"], "ack")
+        let preimage = r#"{"2":1,"10":2,"z":"a","n":0}"#;
+        let mut result = json!({"type":"result","callId":"op","argumentHash":cmd["argumentHash"],"resultHash":hash(preimage),"result":null});
+        let first = result.to_string().replace(
+            r#""result":null"#,
+            r#""result": { "z":"\u0061", "10":2, "2":1.0, "n": -0 }"#,
+        );
+        result["result"] = serde_json::from_str(preimage).unwrap();
+        for text in [first, result.to_string()] {
+            node.send(Wire::text(text)).await.unwrap();
+            let ack = json_frame(&mut node).await;
+            assert_eq!(ack["type"], "ack");
+            assert_eq!(ack["resultHash"], hash(preimage));
         }
         work.await.unwrap().unwrap();
+        // v1 retransmission can exceed a full inbound channel. Read ACKs
+        // only after sending the whole burst.
+        for _ in 0..300 {
+            node.send(Wire::text(result.to_string())).await.unwrap();
+        }
+        for _ in 0..300 {
+            assert_eq!(json_frame(&mut node).await["type"], "ack")
+        }
         assert_eq!(s.count.load(Ordering::SeqCst), 1);
         let run = {
             let app = cancel_app.clone();
@@ -543,6 +702,27 @@ async fn loopback_call_and_read_only_preview() {
         assert!(
             matches!(run.await.unwrap(),Err(CoreError::Legacy{message,..}) if message=="用户停止了设备执行，等待设备确认结果")
         );
+        db.seed(
+            cancel_app.store().unwrap(),
+            &cancel_ctx,
+            &cancel_fence,
+            "UPDATE app.device_dispatch SET cut_epoch=cut_epoch+1 WHERE id='cancel'",
+        )
+        .await;
+        let mut stale = result.clone();
+        stale["callId"] = json!("cancel");
+        node.send(Wire::text(stale.to_string())).await.unwrap();
+        node.send(Wire::text(result.to_string())).await.unwrap();
+        // No ACK for the stale result, and no 1008. The same connection
+        // still acknowledges committed results and delivers screen data.
+        assert_eq!(json_frame(&mut node).await["callId"], "op");
+        assert_eq!(
+            Gateway::pending_reviews(&cancel_app, &cancel_ctx, &call())
+                .await
+                .unwrap()[0]
+                .call,
+            "cancel"
+        );
         let (mut viewer, _) = tokio_tungstenite::connect_async(format!(
             "ws://{addr}/api/computer/stream?taskId=task"
         ))
@@ -559,9 +739,21 @@ async fn loopback_call_and_read_only_preview() {
         assert_eq!(json_frame(&mut viewer).await["status"], "live");
         let binary = receive(&mut viewer).await.into_data();
         assert_eq!(&binary[..9], &[33, 5, 0, 0, 0, 1, 0, 1, 0]);
+        let (mut second, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/computer/stream?taskId=task"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(json_frame(&mut second).await["status"], "waiting");
+        assert_eq!(json_frame(&mut second).await["type"], "step");
+        assert_eq!(json_frame(&mut second).await["status"], "live");
+        assert_eq!(receive(&mut second).await.into_data(), binary);
+        let snapshots = s.count.load(Ordering::SeqCst);
         let pause = json!({"type":"computer.preview.paused","streamId":control["streamId"],"reason":"screen_locked"});
         node.send(Wire::text(pause.to_string())).await.unwrap();
         assert_eq!(json_frame(&mut viewer).await["reason"], "screen_locked");
+        assert_eq!(json_frame(&mut second).await["reason"], "screen_locked");
+        assert_eq!(s.count.load(Ordering::SeqCst), snapshots);
         viewer
             .send(Wire::text(r#"{"type":"input"}"#))
             .await
@@ -569,8 +761,907 @@ async fn loopback_call_and_read_only_preview() {
         assert!(
             matches!(receive(&mut viewer).await,Wire::Close(Some(f)) if u16::from(f.code)==1008)
         );
+        g.close_session("fixture");
+        assert_eq!(json_frame(&mut second).await["reason"], "session_lost");
+        assert!(
+            matches!(receive(&mut second).await,Wire::Close(Some(f)) if u16::from(f.code)==4401)
+        );
         stop.cancel();
         server.await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !g.links.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn wake_requires_owned_binding_and_never_replays_unknown() {
+    async fn run(db: Database) {
+        use core_store::{ReadTx, domains::devices::operation_key};
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let id = tx
+            .pair_device(&owner(), "cloud", None, "linux", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        let offline = tx
+            .pair_device(&owner(), "pc", None, "windows", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        let other = tx
+            .pair_device(
+                &Owner {
+                    user: "another".into(),
+                    ..owner()
+                },
+                "other",
+                None,
+                "linux",
+                None,
+                &[],
+            )
+            .await
+            .unwrap()
+            .device_id;
+        let phone = tx
+            .pair_device(&owner(), "mobile", Some("fixture"), "android", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        let expired = tx
+            .pair_device(&owner(), "expired", Some("expired"), "android", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        tx.commit().await.unwrap();
+        let s = Arc::new(Fixture {
+            ctx: ctx.clone(),
+            device: id.clone(),
+            count: AtomicUsize::new(0),
+        });
+        let app = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            s.clone(),
+        )
+        .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
+        .with_service(Gateway::new(
+            owner(),
+            Ports {
+                identity: s.clone(),
+                finance: s.clone(),
+                runtime: s.clone(),
+                views: s.clone(),
+                wake: s.clone(),
+                auxiliary: s.clone(),
+                updates: s.clone(),
+                cli: None,
+            },
+        ));
+        let other_ctx = workspace(Uuid::new_v4(), 1).0;
+        assert!(
+            Gateway::wake_device(&app, &other_ctx, &f, "wrong", &id, &call())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            Gateway::wake_device(&app, &ctx, &f, "other", &other, &call()).await,
+            Err(CoreError::Legacy { status: 404, .. })
+        ));
+        let rows = Gateway::inventory(&app, &ctx, &call()).await.unwrap();
+        assert!(!rows.iter().any(|r| r["id"] == other || r["id"] == expired));
+        let android = rows.iter().find(|r| r["id"] == phone).unwrap();
+        assert_eq!(android["granted"]["phone"], false);
+        assert!(android.get("wakeable").is_none());
+        for target in [&phone, &offline] {
+            let result = Gateway::wake_device(&app, &ctx, &f, "offline", target, &call())
+                .await
+                .unwrap();
+            assert_eq!(result.status, DeviceStatus::Offline);
+            assert!(!result.ok && !result.online);
+            assert_eq!(result.detail, "该设备未配置远程唤醒");
+        }
+        let unavailable = Gateway::wake_for_cli(&app, &ctx, &f, "cli", &offline, &call())
+            .await
+            .unwrap();
+        assert_eq!(unavailable.detail, "该设备不支持远程唤醒");
+        assert_eq!(s.count.load(Ordering::SeqCst), 0);
+        for _ in 0..2 {
+            let result = Gateway::wake_device(&app, &ctx, &f, "unknown", &id, &call())
+                .await
+                .unwrap();
+            assert_eq!(result.status, DeviceStatus::Sleeping);
+            assert!(!result.ok && !result.online);
+            assert_eq!(result.detail, "唤醒暂时失败，请稍后重试");
+        }
+        let key = operation_key("device.wake", "unknown", &id).unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        assert_eq!(s.count.load(Ordering::SeqCst), 1);
+        let failed = Gateway::wake_device(&app, &ctx, &f, "cooldown", &id, &call())
+            .await
+            .unwrap();
+        assert_eq!(failed.detail, "唤醒冷却中，请稍后重试");
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.revoke_device(&owner(), &id, &Value::Null).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            Gateway::wake_device(&app, &ctx, &f, "revoked", &id, &call()).await,
+            Err(CoreError::Legacy { status: 404, .. })
+        ));
+        assert_eq!(s.count.load(Ordering::SeqCst), 2);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn recovery_does_not_roll_back_other_devices() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut devices = vec![];
+        for id in ["defer", "recover"] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let pair = tx
+                .pair_device(&owner(), id, None, "linux", None, &[])
+                .await
+                .unwrap();
+            let fixture = Fixture {
+                ctx: ctx.clone(),
+                device: pair.device_id,
+                count: AtomicUsize::new(0),
+            };
+            let link = tx.device_token(&pair.token).await.unwrap();
+            tx.attach_device(&link).await.unwrap();
+            tx.device_hello(&link, &Hello::parse(&hello(), false, false).unwrap())
+                .await
+                .unwrap();
+            let op = fixture.prepare(&mut tx, id).await.unwrap();
+            let key = tx
+                .device_intent("device.call", id, &link.device)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let attempt = tx.device_claim(&key).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.begin_device_call(&link, &attempt, &op, &HashSet::new())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            devices.push(fixture);
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.sweep_devices(true, &devices[0]).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.device_effect(&devices[0].device, "defer")
+                .await
+                .unwrap(),
+            Some(EffectState::Sending)
+        );
+        assert_eq!(
+            read.device_effect(&devices[1].device, "recover")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+    }
+    isolated(run).await
+}
+
+fn device_app(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+) -> AppState {
+    let s = Arc::new(Fixture {
+        ctx: ctx.clone(),
+        device: device.into(),
+        count: AtomicUsize::new(0),
+    });
+    AppState::new(
+        Default::default(),
+        http::Config {
+            core_id: "public".into(),
+            now: std::time::SystemTime::now,
+        },
+        store.clone(),
+        s.clone(),
+    )
+    .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
+    .with_service(Gateway::new(
+        owner(),
+        Ports {
+            identity: s.clone(),
+            finance: s.clone(),
+            runtime: s.clone(),
+            views: s.clone(),
+            wake: s.clone(),
+            auxiliary: s.clone(),
+            updates: s,
+            cli: None,
+        },
+    ))
+}
+
+#[tokio::test]
+async fn phone_requires_trusted_login_and_non_finance_session() {
+    async fn run(db: Database) {
+        use tower::ServiceExt;
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        for (kind, expected) in [("cookie", 403), ("finance", 403), ("native", 200)] {
+            let app = device_app(&store, &ctx, kind);
+            let mut req = axum::http::Request::post("/api/devices/phone")
+                .header("content-type", "application/json")
+                .header("host", "fixture.test");
+            if kind != "native" {
+                req = req.header("authorization", "Bearer ignored")
+            }
+            let response = http::router(&[ROUTES], app.clone())
+                .oneshot(req.body(axum::body::Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{kind}");
+            let rows = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .devices(&owner(), None)
+                .await
+                .unwrap();
+            if kind != "native" {
+                assert!(rows.is_empty());
+                continue;
+            }
+            assert_eq!(rows.len(), 1);
+            let data: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            // D02 directory is down. The committed token still reaches its owner.
+            let mut read = store.read(&ctx).await.unwrap();
+            assert_eq!(
+                read.device_token(data["token"].as_str().unwrap())
+                    .await
+                    .unwrap()
+                    .device,
+                rows[0].id
+            );
+            let (key, _) = read.next_directory_probe("").await.unwrap().unwrap();
+            drop(read);
+            let g = app.service::<Gateway>().unwrap();
+            let r = Request {
+                app: &app,
+                ctx: &ctx,
+                fence: &fence,
+                call: &call(),
+                g: &g,
+            };
+            r.probe_directory().await.unwrap();
+            use core_store::ReadTx;
+            assert_eq!(
+                store
+                    .read(&ctx)
+                    .await
+                    .unwrap()
+                    .effect_state(&key)
+                    .await
+                    .unwrap(),
+                Some(EffectState::Sent)
+            );
+        }
+    }
+    isolated(run).await
+}
+
+async fn attach(tx: &mut PgWrite, machine: &str) -> Link {
+    let pair = tx
+        .pair_device(&owner(), "test", None, "linux", Some(machine), &[])
+        .await
+        .unwrap();
+    let link = tx.device_token(&pair.token).await.unwrap();
+    tx.attach_device(&link).await.unwrap();
+    tx.device_hello(&link, &Hello::parse(&hello(), false, false).unwrap())
+        .await
+        .unwrap();
+    link
+}
+async fn pending_call(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    f: &WriteFence,
+    machine: &str,
+    id: &str,
+) -> (Fixture, Link) {
+    let mut tx = store.write(ctx, f).await.unwrap();
+    let link = attach(&mut tx, machine).await;
+    let fixture = Fixture {
+        ctx: ctx.clone(),
+        device: link.device.clone(),
+        count: AtomicUsize::new(0),
+    };
+    let op = fixture.prepare(&mut tx, id).await.unwrap();
+    let key = tx
+        .device_intent("device.call", id, &link.device)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = store.write(ctx, f).await.unwrap();
+    tx.lock_workflow().await.unwrap();
+    let attempt = tx.device_claim(&key).await.unwrap();
+    tx.begin_device_call(&link, &attempt, &op, &HashSet::new())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (fixture, link)
+}
+
+#[tokio::test]
+async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let machine = "a".repeat(64);
+        let (fixture, old) = pending_call(&store, &ctx, &f, &machine, "op").await;
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL").execute(&db.admin).await.unwrap();
+        let store = db.fresh_store().await;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        // Startup recovery already ran. Model one old sender still in flight
+        // at the first post-restart result, before the periodic sweep.
+        let cancel =
+            core_store::domains::devices::operation_key("device.cancel", "op", &old.device)
+                .unwrap();
+        db.seed(&store,&ctx,&f,&format!("INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_until,claim_epoch,attempt_id,attempts)
+            VALUES(app.current_wid(),'{}','device.cancel','op','sending',now(),now()+interval '1 minute',{},gen_random_uuid(),1)",cancel.as_str(),f.epoch()-1)).await;
+        // Re-pair and deliver the queued receipt before devices.recover runs.
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let link = attach(&mut tx, &machine).await;
+        assert_eq!(link.device, old.device);
+        assert_ne!(link.credential, old.credential);
+        tx.mark_interrupted(Some(&link.device), None, true, &fixture)
+            .await
+            .unwrap();
+        assert_eq!(tx.device_reconcile(&link, &fixture).await.unwrap().len(), 1);
+        let proof = ReceiptProof {
+            id: "op",
+            device: &link.device,
+            digest: &hash("{}"),
+            wire_hash: &hash("{}"),
+            failed: false,
+        };
+        assert_eq!(
+            tx.accept_device_result(&link, &proof, json!({}), &fixture)
+                .await
+                .unwrap(),
+            ReceiptStatus::Settled
+        );
+        tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.device_dispatch SET cut_id=gen_random_uuid() WHERE id='op'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(
+            tx.device_effect(&link.device, "op").await.unwrap(),
+            Some(EffectState::Sent)
+        );
+        use core_store::ReadTx;
+        assert_eq!(
+            tx.effect_state(&cancel).await.unwrap(),
+            Some(EffectState::Sent)
+        );
+        let fresh = attach(&mut tx, &machine).await;
+        assert_eq!(
+            tx.accept_device_result(&fresh, &proof, json!({}), &fixture)
+                .await
+                .unwrap(),
+            ReceiptStatus::Duplicate
+        );
+        tx.commit().await.unwrap();
+        let masked = hash(r#"{"2":1,"10":2,"z":0}"#);
+        db.seed(&store,&ctx,&f,&format!("DELETE FROM app.device_dispatch WHERE id='op'; UPDATE app.device_calls SET wire_hash=NULL,result_hash='{masked}' WHERE id='op'")).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let result = json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"});
+        let proof = ReceiptProof {
+            wire_hash: &hash(r#"{"2":1,"10":2,"z":0,"private":"redact"}"#),
+            ..proof
+        };
+        assert_eq!(
+            tx.accept_device_result(&fresh, &proof, result, &fixture)
+                .await
+                .unwrap(),
+            ReceiptStatus::Duplicate
+        );
+        assert!(
+            tx.accept_device_result(&fresh, &proof, json!({"wrong":true}), &fixture)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn cross_cut_is_quarantined_until_owner_checks_exact_evidence() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (fixture, link) = pending_call(&store, &ctx, &f, &"b".repeat(64), "late").await;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.device_dispatch SET cut_epoch=cut_epoch+1 WHERE id='late'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.mark_interrupted(Some(&link.device), None, true, &fixture)
+            .await
+            .unwrap();
+        assert!(
+            tx.device_reconcile(&link, &fixture)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stale = tx
+            .pending_device_reviews(&owner())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(stale.wire_hash.is_none());
+        let proof = ReceiptProof {
+            id: "late",
+            device: &link.device,
+            digest: &hash("{}"),
+            wire_hash: &hash("{}"),
+            failed: false,
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                tx.accept_device_result(&link, &proof, json!({}), &fixture)
+                    .await
+                    .unwrap(),
+                ReceiptStatus::NeedsReview
+            );
+        }
+        tx.guard_connection(&link).await.unwrap();
+        tx.commit().await.unwrap();
+        let app = device_app(&store, &ctx, &link.device);
+        assert!(matches!(
+            Gateway::resolve_review(
+                &app,
+                &ctx,
+                &f,
+                &call(),
+                &stale,
+                Resolution::Stopped,
+                "owner check"
+            )
+            .await,
+            Err(CoreError::Conflict)
+        ));
+        let review = Gateway::pending_reviews(&app, &ctx, &call())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(review.wire_hash.as_deref(), Some(proof.wire_hash));
+        Gateway::resolve_review(
+            &app,
+            &ctx,
+            &f,
+            &call(),
+            &review,
+            Resolution::Stopped,
+            "owner check",
+        )
+        .await
+        .unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(
+            tx.pending_device_reviews(&owner())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            tx.accept_device_result(&link, &proof, json!({}), &fixture)
+                .await
+                .unwrap(),
+            ReceiptStatus::Duplicate
+        );
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            tx.device_effect(&link.device, "late").await.unwrap(),
+            Some(EffectState::Sent)
+        );
+        let op = fixture.prepare(&mut tx, "next").await.unwrap();
+        let key = tx
+            .device_intent("device.call", "next", &link.device)
+            .await
+            .unwrap();
+        let a = tx.device_claim(&key).await.unwrap();
+        tx.begin_device_call(&link, &a, &op, &HashSet::new())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+
+fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Outbound>) {
+    let (send, rx) = mpsc::channel(1);
+    (
+        Arc::new(Connection {
+            link,
+            send,
+            stop: Default::default(),
+            live: Mutex::new(Live {
+                synced: true,
+                ..Default::default()
+            }),
+            queue: Default::default(),
+        }),
+        rx,
+    )
+}
+#[tokio::test]
+async fn revoke_rechecks_racing_install_and_expired_non_phone() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let (c, _rx) = connection(attach(&mut tx, &"a".repeat(64)).await);
+        tx.commit().await.unwrap();
+        let app = device_app(&store, &ctx, &c.link.device);
+        let g = app.service::<Gateway>().unwrap();
+        let r = Request {
+            app: &app,
+            ctx: &ctx,
+            fence: &f,
+            call: &call(),
+            g: &g,
+        };
+        store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .check_device_connection(&c.link)
+            .await
+            .unwrap();
+        let mut blocked = store.write(&ctx, &f).await.unwrap();
+        blocked.lock_workflow().await.unwrap();
+        let revocation = r.revoke(&c.link.device, &Value::Null);
+        tokio::pin!(revocation);
+        assert!(
+            timeout(Duration::from_millis(80), &mut revocation)
+                .await
+                .is_err()
+        );
+        g.links
+            .lock()
+            .unwrap()
+            .insert(c.link.device.clone(), c.clone());
+        blocked.commit().await.unwrap();
+        assert_eq!(revocation.await.unwrap()["revoked"], true);
+        assert!(c.stop.is_cancelled());
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .check_device_connection(&c.link)
+                .await
+                .is_err()
+        );
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let expired = attach(&mut tx, &"b".repeat(64)).await;
+        tx.commit().await.unwrap();
+        db.seed(&store,&ctx,&f,"UPDATE app.device_credentials SET issued_at=1, access_expires_at=2 WHERE status='active'").await;
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .check_device_connection(&expired)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .write(&ctx, &f)
+                .await
+                .unwrap()
+                .guard_connection(&expired)
+                .await
+                .is_err()
+        );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn upgrade_failed_queue_and_newer_reconnect() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let (c, mut rx) = connection(attach(&mut tx, &"a".repeat(64)).await);
+        tx.commit().await.unwrap();
+        let id = &c.link.device;
+        let app = device_app(&store, &ctx, id);
+        let g = app.service::<Gateway>().unwrap();
+        g.links.lock().unwrap().insert(id.clone(), c.clone());
+        let r = Request {
+            app: &app,
+            ctx: &ctx,
+            fence: &f,
+            call: &call(),
+            g: &g,
+        };
+        c.live.lock().unwrap().info =
+            Some(json!({"canRemoteUpgrade":false,"cannotUpgradeReason":"custom package"}));
+        assert!(
+            matches!(upgrade::manage(&r,id,&json!({}),true).await,Err(ApiError(CoreError::Legacy{message,..})) if message=="custom package")
+        );
+        c.live.lock().unwrap().info =
+            Some(json!({"version":"1.9.0","canRemoteUpgrade":true,"updatePlatform":"linux-x64"}));
+        c.frame(json!({})).unwrap();
+        assert!(upgrade::manage(&r, id, &json!({}), true).await.is_err());
+        let state = r
+            .devices(Some(id))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .upgrade
+            .unwrap();
+        assert_eq!(state["phase"], "failed");
+        let key = core_store::domains::devices::operation_key(
+            "device.upgrade",
+            state["requestId"].as_str().unwrap(),
+            id,
+        )
+        .unwrap();
+        use core_store::ReadTx;
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Failed)
+        );
+        rx.try_recv().unwrap();
+        assert!(upgrade::manage(&r, id, &json!({}), true).await.is_ok());
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        upgrade::connected(&mut tx, &owner(), id, &json!({"version":"2.1.0"}))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            r.devices(Some(id))
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .upgrade
+                .unwrap()["phase"],
+            "succeeded"
+        );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let (first, _full) = connection(attach(&mut tx, &"a".repeat(64)).await);
+        tx.commit().await.unwrap();
+        let app = device_app(&store, &ctx, &first.link.device);
+        let gateway = app.service::<Gateway>().unwrap();
+        first.frame(json!({})).unwrap();
+        gateway
+            .links
+            .lock()
+            .unwrap()
+            .insert(first.link.device.clone(), first.clone());
+        assert!(
+            Gateway::execute(&app, &ctx, &f, "blocked", &first.link.device, &call())
+                .await
+                .is_err()
+        );
+        assert!(first.live.lock().unwrap().pending.is_empty());
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .device_effect(&first.link.device, "blocked")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        let (_, other) = pending_call(&store, &ctx, &f, &"b".repeat(64), "other").await;
+        let (second, mut rx) = connection(other);
+        gateway
+            .links
+            .lock()
+            .unwrap()
+            .insert(second.link.device.clone(), second);
+        Gateway::cancel_task(&app, &ctx, &f, "task").await.unwrap();
+        let Outbound::Frame(msg) = rx.try_recv().unwrap() else {
+            panic!("missing cancellation")
+        };
+        let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(frame["type"], "cancel");
+        assert_eq!(frame["callId"], "other");
+        assert!(rx.try_recv().is_err());
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn directory_reconciles_before_retry_and_never_revives_a_revoked_token() {
+    async fn run(db: Database) {
+        use core_store::ReadTx;
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let link = attach(&mut tx, &"a".repeat(64)).await;
+        tx.commit().await.unwrap();
+        let app = device_app(&store, &ctx, &link.device);
+        let g = app.service::<Gateway>().unwrap();
+        let r = Request {
+            app: &app,
+            ctx: &ctx,
+            fence: &f,
+            call: &call(),
+            g: &g,
+        };
+        r.sync_now(&link.device).await;
+        let (key, _) = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .next_directory_probe("")
+            .await
+            .unwrap()
+            .unwrap();
+        // No blind retry, even when an HTTP caller tries to sync immediately.
+        r.sync_now(&link.device).await;
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        r.probe_directory().await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Ready)
+        );
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.rename_device(&link.device, "new name").await.unwrap();
+        tx.revoke_device(&owner(), &link.device, &Value::Null)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        for _ in 0..3 {
+            let (attempt, op) = tx.take_directory(None).await.unwrap().unwrap();
+            assert!(
+                matches!(op,Auxiliary::Directory{version:3,name,digest:None,..} if name=="new name")
+            );
+            tx.finish(&attempt, Outcome::Sent("removed")).await.unwrap();
+        }
+        assert!(tx.take_directory(None).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Sent)
+        );
+        for page in 0..10 {
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,attempt_id,claim_epoch,attempts,receipt_ref)
+               SELECT app.current_wid(),n::text,'device.directory','fixture','sent',now(),gen_random_uuid(),1,1,'done'
+               FROM generate_series({}, {}) n",page*1000+1,page*1000+1000)).await;
+        }
+        sqlx::query("ANALYZE app.outbox")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        for (clause, index) in [
+            (
+                "state='ready' AND due_at<=statement_timestamp() ORDER BY due_at,effect_key",
+                "device_directory_ready",
+            ),
+            (
+                "state='unknown' AND effect_key>'' ORDER BY effect_key",
+                "device_directory_unknown",
+            ),
+        ] {
+            let plan=sqlx::query_scalar::<_,String>(&format!("EXPLAIN (ANALYZE,COSTS OFF) SELECT effect_key FROM app.outbox WHERE wid=$1 AND kind='device.directory' AND {clause} LIMIT 1"))
+                .bind(db.wid).fetch_all(&db.admin).await.unwrap().join("\n");
+            assert!(plan.contains(index), "{plan}");
+            eprintln!(
+                "D04 10k outbox {index}, {}",
+                plan.lines().last().unwrap_or_default()
+            );
+        }
     }
     isolated(run).await
 }
