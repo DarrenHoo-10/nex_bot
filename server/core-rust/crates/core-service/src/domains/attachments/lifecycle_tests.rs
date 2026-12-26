@@ -135,13 +135,40 @@ async fn waiters(db: Database) {
             .await
             .unwrap()
     );
-    assert_ne!(
+    assert_eq!(
         adapter
             .attachment_status(&mut tx, "upload", "b")
             .await
             .unwrap(),
-        AttachmentProgress::Complete
+        AttachmentProgress::Pending
     );
+    tx.stage_object("pending", "upload-key", now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    let upload = tx.claim_due(PUT, 1).await.unwrap().pop().unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    tx.sending(&upload).await.unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    tx.finish(&upload, Outcome::Sent("verified")).await.unwrap();
     tx.confirm_object("pending", "upload-key", &"a".repeat(64))
         .await
         .unwrap();
@@ -306,4 +333,95 @@ async fn race(db: Database, reference_first: bool) {
         AttachmentProgress::Complete
     );
     service.abort();
+}
+
+#[tokio::test]
+async fn archive_cleanup_uses_indexes_at_ten_thousand_rows() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        for page in 0..20 {
+            let lo = page * 500 + 1;
+            let hi = lo + 499;
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+                SELECT app.current_wid(),'file'||n,'test','text/plain',1,'b','s',1 FROM generate_series({lo},{hi}) n;
+                INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated,complete)
+                SELECT app.current_wid(),'a'||n,'s','b','test','text/plain',1,1,n%2=0 FROM generate_series({lo},{hi}) n;")).await;
+            store.renew_current().await.unwrap();
+        }
+        for table in ["archive_upload", "chat_attachments"] {
+            sqlx::query(&format!("ANALYZE app.{table}"))
+                .execute(&db.admin)
+                .await
+                .unwrap();
+        }
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let plan = tx.explain_archive_cleanup("b").await.unwrap();
+        eprintln!("{plan}");
+        assert!(plan.contains("archive_cleanup_bot") && plan.contains("chat_attachments_pkey"));
+        assert!(
+            !plan.contains("Seq Scan on chat_attachments")
+                && !plan.contains("Seq Scan on archive_upload")
+        );
+        drop(tx);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn imported_references_can_be_withdrawn_during_or_after_a_delete() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let adapter = AttachmentLifecycle::new(Arc::new(Proof(ctx.clone(), AtomicBool::new(true))));
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+            SELECT app.current_wid(),k,'file','text/plain',1,'b','s',1 FROM unnest(ARRAY['gone','lost']) k;
+            INSERT INTO app.attachment_objects SELECT wid,id,id,repeat('a',64) FROM app.chat_attachments WHERE bot_id='b';
+            INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at)
+              SELECT wid,id,1 FROM app.chat_attachments WHERE bot_id='b';
+            INSERT INTO app.bot_object_reservations VALUES(app.current_wid(),'lost','d14:previous');").await;
+        db.seed(&store, &ctx, &f, RETIRE).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.queue_deletions(now_ms()).await.unwrap();
+        let attempts = tx.claim_due(DELETE, 2).await.unwrap();
+        assert_eq!(attempts.len(), 2);
+        for a in attempts {
+            tx.sending(&a).await.unwrap();
+            tx.finish(
+                &a,
+                if a.payload_ref == "gone" {
+                    Outcome::Sent("deleted")
+                } else {
+                    Outcome::Unknown
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(adapter.clean(&mut tx, page("")).await.unwrap(), None);
+        assert_eq!(
+            tx.attachment_progress("op", "b").await.unwrap(),
+            AttachmentProgress::NeedsRetry
+        );
+        assert!(tx.guard_attachment_object_reference("lost").await.is_err());
+        tx.queue_deletions(now_ms()).await.unwrap();
+        assert!(tx.commit().await.unwrap().effects.is_empty());
+        let tracked: Vec<(String,bool,bool)> = sqlx::query_as(
+            "SELECT object_key,settled_at IS NOT NULL,EXISTS(
+             SELECT FROM app.pending_attachment_deletions d WHERE d.wid=a.wid AND d.object_key=a.object_key)
+             FROM app.attachment_withdrawals a ORDER BY object_key")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(
+            tracked,
+            [("gone".into(), true, false), ("lost".into(), false, true)]
+        );
+    }
+    isolated(run).await;
 }

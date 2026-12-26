@@ -6,6 +6,18 @@ use core_domain::CoreError;
 
 type Links = dyn References<PgRead, PgWrite>;
 
+// Keep the 64-row lock limit stable on a DELETE rescan. A NOT EXISTS under
+// OR can hash every attachment even when only a handful of uploads are due.
+// Pass the bounded IDs as a single array so DELETE also uses the primary
+// key instead of hashing this page and scanning the entire upload table.
+const CLEAN_ARCHIVES: &str = "WITH page AS MATERIALIZED (
+    SELECT u.id FROM app.archive_upload u
+    LEFT JOIN app.chat_attachments c ON c.wid=u.wid AND c.id=u.id
+    WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3 AND (NOT u.complete OR c.id IS NULL)
+    ORDER BY u.id LIMIT $4 FOR UPDATE OF u)
+    DELETE FROM app.archive_upload a
+    WHERE a.wid=$1 AND a.id=ANY(ARRAY(SELECT id FROM page)) RETURNING a.id";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentProgress {
     Pending,
@@ -84,7 +96,7 @@ impl AttachmentLifecycle {
                   SELECT $1,l.id,l.bot_id,$2,$4 FROM (
                     SELECT operation_id FROM app.bot_lifecycle_objects WHERE wid=$1 AND object_key=$2
                     UNION SELECT $3::text WHERE $3::text IS NOT NULL
-                  ) waiter LEFT JOIN app.bot_lifecycle_operations l ON l.wid=$1 AND l.id=waiter.operation_id
+                  ) waiter JOIN app.bot_lifecycle_operations l ON l.wid=$1 AND l.id=waiter.operation_id
                   ON CONFLICT(wid,operation_id,object_key) DO UPDATE SET settled_at=excluded.settled_at
                   WHERE a.settled_at IS DISTINCT FROM excluded.settled_at")
                   .bind(wid).bind(key).bind(operation).bind(settled.then(now_ms)).execute(tx.connection()).await.map_err(db_error)?;
@@ -142,7 +154,9 @@ impl<M: Send> PgTx<M> {
                   AND o.kind IN ('attachment.put','attachment.delete') AND (o.state='unknown'
                     OR o.state='ready' AND o.attempts>0))
                 OR a.settled_at IS NULL AND NOT EXISTS(SELECT FROM app.pending_attachment_deletions d
-                   WHERE d.wid=a.wid AND d.object_key=a.object_key))),
+                   WHERE d.wid=a.wid AND d.object_key=a.object_key)
+                  AND NOT EXISTS(SELECT FROM app.pending_attachment_uploads u
+                    WHERE u.wid=a.wid AND u.object_key=a.object_key))),
             EXISTS(SELECT FROM app.attachment_withdrawals a
               WHERE wid=$1 AND operation_id=$2 AND subject_id=$3 AND (settled_at IS NULL OR EXISTS(
                   SELECT FROM app.pending_attachment_uploads u WHERE u.wid=a.wid AND u.object_key=a.object_key)
@@ -187,6 +201,21 @@ impl PgWrite {
         Ok(())
     }
 
+    #[cfg(feature = "test-support")]
+    pub async fn explain_archive_cleanup(&mut self, bot: &str) -> Result<String> {
+        self.lock_workflow().await?;
+        let sql = format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) {CLEAN_ARCHIVES}");
+        Ok(sqlx::query_scalar::<_, String>(&sql)
+            .bind(self.context().wid())
+            .bind(bot)
+            .bind("")
+            .bind(64_i64)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .join("\n"))
+    }
+
     pub async fn clean_attachment_page(
         &mut self,
         operation: &str,
@@ -213,16 +242,14 @@ impl PgWrite {
         let mut remaining = i64::from(limit);
         let mut after = cursor;
         if cursor.is_empty() || cursor.starts_with("archive:") {
-            // A rescan of a locking IN subquery can advance its LIMIT
-            // during DELETE. Freeze the page before changing any rows.
-            let archives=sqlx::query_scalar::<_,String>("WITH page AS MATERIALIZED (
-                SELECT u.wid,u.id FROM app.archive_upload u WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3
-                AND (NOT u.complete OR NOT EXISTS(SELECT FROM app.chat_attachments c WHERE c.wid=u.wid AND c.id=u.id))
-                ORDER BY u.id LIMIT $4 FOR UPDATE)
-                DELETE FROM app.archive_upload a USING page p
-                WHERE a.wid=$1 AND (a.wid,a.id)=(p.wid,p.id) RETURNING a.id")
-                .bind(wid).bind(bot).bind(cursor.strip_prefix("archive:").unwrap_or("")).bind(remaining)
-                .fetch_all(self.connection()).await.map_err(db_error)?;
+            let archives = sqlx::query_scalar::<_, String>(CLEAN_ARCHIVES)
+                .bind(wid)
+                .bind(bot)
+                .bind(cursor.strip_prefix("archive:").unwrap_or(""))
+                .bind(remaining)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
             remaining -= archives.len() as i64;
             if remaining == 0 {
                 return Ok(Some(format!(
@@ -303,11 +330,31 @@ impl PgWrite {
                 let keys=sqlx::query_scalar::<_,String>("SELECT object_key FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2
                   UNION SELECT object_key FROM app.pending_attachment_uploads WHERE wid=$1 AND attachment_id=$2 ORDER BY object_key")
                     .bind(wid).bind(&row.file.id).fetch_all(self.connection()).await.map_err(db_error)?;
-                for key in keys {
-                    self.guard_bot_object_reference(&key).await?;
-                    self.track_withdrawal(operation, bot, &key, false).await?;
+                // Removing an old reference is allowed even if a prior delete
+                // still owns the reservation. Only publishers need the guard.
+                for key in &keys {
+                    self.lock_attachment_object(key).await?;
                 }
                 self.withdraw_attachment(&row.file.id).await?;
+                for key in keys {
+                    let settled = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND payload_ref=$2
+                            AND kind='attachment.delete' AND state='sent')
+                         AND NOT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND payload_ref=$2
+                            AND kind IN ('attachment.put','attachment.delete')
+                            AND state IN ('ready','claimed','sending','unknown'))",
+                    )
+                    .bind(wid)
+                    .bind(&key)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    self.track_withdrawal(operation, bot, &key, settled).await?;
+                    if settled {
+                        // The withdrawal trigger may have just requeued this key.
+                        self.deleted_object(&key).await?;
+                    }
+                }
             }
             last = Some(format!("file:{}", row.file.id));
         }

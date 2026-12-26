@@ -2,11 +2,11 @@ use super::*;
 use crate::postgres::registration::{Registration, sealed};
 
 /// Runtime is the same-transaction D08 repository. It must only use the
-/// supplied transaction and local masking. The socket ACK stays in DCP.
+/// supplied transaction. Masking and the socket ACK stay outside the write.
 pub struct DeviceReceipt<'a> {
     pub link: &'a Link,
     pub proof: &'a ReceiptProof<'a>,
-    pub result: &'a Value,
+    pub result: &'a PreparedDeviceResult,
     pub runtime: &'a dyn Runtime<PgWrite>,
 }
 impl sealed::Sealed for DeviceReceipt<'_> {}
@@ -15,7 +15,7 @@ impl Registration for DeviceReceipt<'_> {
     async fn record(&self, tx: &mut PgWrite) -> Result<ReceiptStatus> {
         let proof = self.proof;
         let outcome = tx
-            .accept_device_result(self.link, proof, self.result.clone(), self.runtime)
+            .accept_device_result(self.link, proof, self.result, self.runtime)
             .await?;
         if outcome == ReceiptStatus::Settled {
             return Ok(outcome);

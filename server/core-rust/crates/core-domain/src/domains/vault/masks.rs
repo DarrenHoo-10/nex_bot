@@ -1,4 +1,5 @@
 use super::{Value, Values};
+use aho_corasick::{AhoCorasick, MatchKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
@@ -14,12 +15,13 @@ pub struct MaskKeep<'a> {
     pub values: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
 
-/// Secret bytes live only in zeroizing buffers. The search index stores offsets,
-/// never copies of credentials. Matches are leftmost-longest in the original text.
+/// Keep the literals in zeroizing buffers. Disable the literal prefilter so
+/// the index retains only automaton transitions, lengths and offsets.
 #[derive(Default)]
 pub struct Masks {
     patterns: Vec<Zeroizing<String>>,
-    order: OnceLock<Vec<usize>>,
+    matcher: OnceLock<Option<AhoCorasick>>,
+    borders: OnceLock<Vec<Vec<usize>>>,
     replacement: Option<&'static str>,
 }
 impl Masks {
@@ -58,7 +60,8 @@ impl Masks {
             engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
         };
         use std::fmt::Write;
-        self.order.take();
+        self.matcher.take();
+        self.borders.take();
         for s in values.0.values() {
             if s.encode_utf16().count() < 4 {
                 continue;
@@ -88,64 +91,93 @@ impl Masks {
         }
     }
 
-    fn sorted(&self) -> &[usize] {
-        self.order.get_or_init(|| {
-            let mut order = (0..self.patterns.len()).collect::<Vec<_>>();
-            order.sort_unstable_by_key(|&i| self.patterns[i].as_str());
-            order.dedup_by_key(|i| self.patterns[*i].as_str());
-            order
-        })
+    fn matcher(&self) -> Option<&AhoCorasick> {
+        self.matcher
+            .get_or_init(|| {
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .prefilter(false)
+                    .build(self.patterns.iter().map(|s| s.as_bytes()))
+                    .ok()
+            })
+            .as_ref()
     }
-    // Narrow to the contiguous range with this prefix. None means the end
-    // of a chunk could still extend into a longer match.
-    fn prefix(&self, tail: &str, final_chunk: bool) -> Option<usize> {
-        let mut candidates = self.sorted();
-        let mut best = 0;
-        for (n, b) in tail.bytes().enumerate() {
-            let byte = |i: &usize| self.patterns[*i].as_bytes()[n];
-            candidates = &candidates[candidates.partition_point(|i| byte(i) < b)..];
-            candidates = &candidates[..candidates.partition_point(|i| byte(i) == b)];
-            if let Some(&i) = candidates.first()
-                && self.patterns[i].len() == n + 1
-            {
-                best = n + 1;
-                candidates = &candidates[1..];
+
+    pub fn contains(&self, text: &str) -> bool {
+        !self.patterns.is_empty() && self.matcher().is_none_or(|m| m.is_match(text))
+    }
+
+    // At a chunk boundary a short match can still extend, or start inside
+    // an incomplete longer match. Mark every proper prefix ending at EOF.
+    // KMP visits at most pattern.len()-1 tail bytes per pattern and stores
+    // no plaintext. Whole values never need this streaming index.
+    fn unfinished(&self, text: &[u8], limit: usize) -> Vec<bool> {
+        let tables = self.borders.get_or_init(|| {
+            self.patterns
+                .iter()
+                .map(|pattern| {
+                    let p = pattern.as_bytes();
+                    let mut table = vec![0; p.len()];
+                    for i in 1..p.len() {
+                        table[i] = advance(p, &table, table[i - 1], p[i]);
+                    }
+                    table
+                })
+                .collect()
+        });
+        let mut pending = vec![false; text.len().min(limit)];
+        for (pattern, table) in self.patterns.iter().zip(tables) {
+            let p = pattern.as_bytes();
+            let mut len = 0;
+            for &byte in &text[text.len().saturating_sub(p.len() - 1)..] {
+                len = advance(p, table, len, byte);
             }
-            if candidates.is_empty() {
-                return Some(best);
+            while len > 0 {
+                let pos = pending.len() - len;
+                pending[pos] = true;
+                len = table[len - 1];
             }
         }
-        (final_chunk || candidates.is_empty()).then_some(best)
+        pending
     }
-    pub fn contains(&self, text: &str) -> bool {
-        !self.patterns.is_empty()
-            && text
-                .char_indices()
-                .any(|(i, _)| self.prefix(&text[i..], true).is_some_and(|n| n > 0))
-    }
+
     fn scan(&self, text: &str, final_chunk: bool, count: &mut usize) -> (String, usize) {
-        if self.patterns.is_empty() {
+        if self.patterns.is_empty() || text.is_empty() {
             return (text.to_owned(), text.len());
         }
+        let Some(matcher) = self.matcher() else {
+            // An unrepresentable dictionary must never yield plaintext.
+            *count += 1;
+            let hidden = self.replacement.unwrap_or(HIDDEN);
+            return (hidden.to_owned(), text.len());
+        };
+        let pending = if final_chunk {
+            Vec::new()
+        } else {
+            self.unfinished(text.as_bytes(), matcher.max_pattern_len() - 1)
+        };
+        let offset = text.len() - pending.len();
+        let mut prefixes = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &partial)| partial.then_some(i + offset))
+            .peekable();
         let mut out = String::new();
-        let mut pos = 0;
         let mut start = 0;
-        while let Some(c) = text[pos..].chars().next() {
-            let Some(n) = self.prefix(&text[pos..], final_chunk) else {
+        for hit in matcher.find_iter(text) {
+            if prefixes.peek().is_some_and(|&pos| pos <= hit.start()) {
                 break;
-            };
-            if n == 0 {
-                pos += c.len_utf8();
-                continue;
             }
-            out.push_str(&text[start..pos]);
+            out.push_str(&text[start..hit.start()]);
             out.push_str(self.replacement.unwrap_or(HIDDEN));
             *count += 1;
-            pos += n;
-            start = pos;
+            start = hit.end();
+            // A match starting earlier wins over any prefix inside it.
+            while prefixes.next_if(|&pos| pos < start).is_some() {}
         }
-        out.push_str(&text[start..pos]);
-        (out, pos)
+        let end = prefixes.next().unwrap_or(text.len());
+        out.push_str(&text[start..end]);
+        (out, end)
     }
     pub fn redact(&self, text: &str) -> String {
         self.redact_counted(text, &mut 0)
@@ -220,6 +252,13 @@ impl Masks {
             _ => v.clone(),
         }
     }
+}
+
+fn advance(pattern: &[u8], table: &[usize], mut n: usize, byte: u8) -> usize {
+    while n > 0 && pattern[n] != byte {
+        n = table[n - 1];
+    }
+    n + usize::from(pattern[n] == byte)
 }
 
 /// Flush only on a clean EOF. On truncation discard the unfinished prefix.

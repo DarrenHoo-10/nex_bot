@@ -164,3 +164,50 @@ fn bot_history_is_checked_before_clipping_but_the_current_action_is_never_omitte
         Some("包含敏感信息")
     );
 }
+
+#[test]
+fn overlapping_prefixes_and_rotated_masks_keep_the_longest_match() {
+    let mut masks = Masks::default();
+    let add = |m: &mut Masks, text: &str| {
+        m.include(&Values([("field".into(), text.into())].into()));
+    };
+    add(&mut masks, "abcd");
+    assert_eq!(masks.redact("abcd"), "[已隐藏]");
+    add(&mut masks, "abcdefgh");
+    add(&mut masks, "cdefghi");
+    add(&mut masks, "ghijkl");
+    let mut stream = masks.stream();
+    assert_eq!(stream.push("okabcd"), "ok");
+    assert_eq!(stream.push("efgh"), "[已隐藏]");
+    assert_eq!(stream.push("ijklabc"), "ijkl");
+    assert_eq!(stream.flush(), "abc");
+    assert_eq!(stream.count, 1);
+    let long = "A".repeat(1023) + "B";
+    add(&mut masks, &long);
+    let text = "A".repeat(1024 * 1024);
+    assert!(!masks.contains(&text));
+    let mut stream = masks.stream();
+    assert_eq!(stream.push(&text), text[..text.len() - 1023]);
+    assert_eq!(stream.push("B"), "[已隐藏]");
+    assert_eq!(stream.flush(), "");
+}
+
+/// Protocol values may be a single character. They keep the label of their
+/// caller, take the longest match and survive a cut at every position.
+#[test]
+fn literals_hide_short_and_overlapping_values_across_chunks() {
+    let masks = Masks::literals(["a", "ab", "中", "", "token-1", "token-12"], "[x]");
+    let input = "cab 中文 token-12 token-1 ba";
+    let hidden = "c[x] [x]文 [x] [x] b[x]";
+    let mut count = 0;
+    assert_eq!(masks.redact_counted(input, &mut count), hidden);
+    assert_eq!(count, 6);
+    for (i, _) in input.char_indices() {
+        let mut stream = masks.stream();
+        let mut out = stream.push(&input[..i]);
+        out += &stream.push(&input[i..]);
+        out += &stream.flush();
+        assert_eq!((out.as_str(), stream.count), (hidden, 6), "cut at {i}");
+    }
+    assert!(masks.contains("xax") && !masks.contains("文b"));
+}
