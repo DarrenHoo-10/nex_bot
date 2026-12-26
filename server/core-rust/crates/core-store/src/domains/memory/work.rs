@@ -50,9 +50,15 @@ impl PgWrite {
         let mut rows = self.review_batch(owner, bot).await?;
         if rows.is_empty() {
             kind = "retain";
-            rows = self
+            let (input, skipped) = self
                 .retain_sources(bot, start, end, offset, import.is_some(), &[])
                 .await?;
+            if let Some(seq) = skipped {
+                self.advance_retention(bot, import.as_ref().map(|i| i.0.as_str()), seq, 0)
+                    .await?;
+                return Ok(true);
+            }
+            rows = input;
         }
         if rows.is_empty() {
             if let Some((key, _, _, _)) = import.as_ref() {
@@ -73,10 +79,24 @@ impl PgWrite {
             if rows.is_empty() {
                 kind = "episode";
                 rows=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-         FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.conversation_id=m.conversation_id
-         WHERE m.bot_id=$1 AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq<=a.input_seq AND m.conversation_id=(
-          SELECT x.conversation_id FROM app.conversation_topic_marks x JOIN app.conversations c ON c.id=x.conversation_id
-          WHERE c.bot_id=$1 AND c.status<>'deleted' ORDER BY x.created_at,x.conversation_id LIMIT 1) ORDER BY m.seq LIMIT 128",bot);
+                    FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.conversation_id=m.conversation_id
+                    WHERE m.bot_id=$1 AND m.content<>'[已遗忘]' AND m.seq>a.scan_seq AND m.seq<=a.input_seq
+                      AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='messages' AND h.id=m.id)
+                      AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
+                    ORDER BY a.created_at,a.conversation_id,m.seq LIMIT 128",bot);
+                if let Some(first) = rows.first() {
+                    let conv = string(first, "conversation").to_owned();
+                    rows.retain(|v| string(v, "conversation") == conv);
+                    let last = rows
+                        .last()
+                        .and_then(|v| v["seq"].as_i64())
+                        .ok_or(CoreError::Internal)?;
+                    rows.retain(|v| validate_outbound(v).is_ok());
+                    if rows.is_empty() {
+                        self.advance_episode(&conv, last).await?;
+                        return Ok(true);
+                    }
+                }
             }
         }
         if rows.is_empty() {
@@ -271,6 +291,7 @@ impl PgWrite {
             };
             self.retain_sources(bot, start, end, offset, w["import_id"].is_string(), &ids)
                 .await?
+                .0
         } else {
             vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
        FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
@@ -347,12 +368,8 @@ impl PgWrite {
             exec!(self,"INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
       VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING",
        id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,string(output,"openItems"),json!(ids).to_string(),tokens(summary) as i64,ts,clip(summary,200),output["detail"].to_string());
-            exec!(
-                self,
-                "DELETE FROM app.conversation_topic_marks WHERE conversation_id=$1 AND input_seq<=$2",
-                conv,
-                last["seq"].as_i64()
-            );
+            self.advance_episode(conv, last["seq"].as_i64().ok_or(CoreError::Internal)?)
+                .await?;
         } else {
             for item in output["items"].as_array().ok_or(CoreError::Invalid)? {
                 if item["isPermissionGrant"] == true
@@ -408,31 +425,8 @@ impl PgWrite {
                 let last = sources.last().ok_or(CoreError::Invalid)?;
                 let offset = last["nextOffset"].as_i64().unwrap_or_default();
                 let seq = last["seq"].as_i64().ok_or(CoreError::Invalid)?;
-                if let Some(import) = w["import_id"].as_str() {
-                    if offset == 0 {
-                        exec!(
-                            self,
-                            "DELETE FROM app.assistant_memory_imports WHERE id=$1 AND to_seq<=$2",
-                            import,
-                            seq
-                        );
-                    }
-                    exec!(
-                        self,
-                        r#"UPDATE app.assistant_memory_imports SET from_seq=$2,"offset"=$3 WHERE id=$1"#,
-                        import,
-                        seq.saturating_add(1),
-                        offset
-                    );
-                } else {
-                    exec!(
-                        self,
-                        "UPDATE app.assistant_memory_settings SET cursor_seq=$2,cursor_offset=$3 WHERE bot_id=$1",
-                        bot,
-                        seq,
-                        offset
-                    );
-                }
+                self.advance_retention(bot, w["import_id"].as_str(), seq, offset)
+                    .await?;
             }
         }
         if matches!(
@@ -460,6 +454,57 @@ impl PgWrite {
 }
 
 impl PgWrite {
+    async fn advance_episode(&mut self, conversation: &str, seq: i64) -> Result<()> {
+        exec!(
+            self,
+            "DELETE FROM app.conversation_topic_marks WHERE conversation_id=$1 AND input_seq<=$2",
+            conversation,
+            seq
+        );
+        exec!(
+            self,
+            "UPDATE app.conversation_topic_marks SET scan_seq=greatest(scan_seq,$2) WHERE conversation_id=$1",
+            conversation,
+            seq
+        );
+        Ok(())
+    }
+
+    async fn advance_retention(
+        &mut self,
+        bot: &str,
+        import: Option<&str>,
+        seq: i64,
+        offset: i64,
+    ) -> Result<()> {
+        if let Some(import) = import {
+            if offset == 0 {
+                exec!(
+                    self,
+                    "DELETE FROM app.assistant_memory_imports WHERE id=$1 AND to_seq<=$2",
+                    import,
+                    seq
+                );
+            }
+            exec!(
+                self,
+                r#"UPDATE app.assistant_memory_imports SET from_seq=$2,"offset"=$3 WHERE id=$1"#,
+                import,
+                seq.saturating_add(1),
+                offset
+            );
+        } else {
+            exec!(
+                self,
+                "UPDATE app.assistant_memory_settings SET cursor_seq=$2,cursor_offset=$3 WHERE bot_id=$1",
+                bot,
+                seq,
+                offset
+            );
+        }
+        Ok(())
+    }
+
     /// Legacy offsets count UTF-16 code units. Always hash the complete
     /// source and reconstruct the same fragment when a receipt arrives.
     pub(super) async fn retain_sources(
@@ -470,7 +515,7 @@ impl PgWrite {
         offset: i64,
         import: bool,
         ids: &[String],
-    ) -> Result<Vec<Value>> {
+    ) -> Result<(Vec<Value>, Option<i64>)> {
         let first = if offset > 0 {
             cursor
         } else {
@@ -485,6 +530,7 @@ impl PgWrite {
              ORDER BY m.seq LIMIT 20",bot,first,end,import,ids);
         let mut remaining = 12_000usize;
         let mut batch = Vec::new();
+        let mut skipped = None;
         for mut src in rows.drain(..) {
             let start = if src["seq"] == cursor {
                 offset.max(0) as usize
@@ -492,7 +538,8 @@ impl PgWrite {
                 0
             };
             let text = string(&src, "content");
-            if validate_content("", text).is_err() {
+            if validate_outbound(&src).is_err() {
+                skipped = src["seq"].as_i64();
                 continue;
             }
             let units = text.encode_utf16().collect::<Vec<_>>();
@@ -514,6 +561,11 @@ impl PgWrite {
                 break;
             }
         }
-        Ok(batch)
+        // Only an entirely rejected page may advance without an external
+        // receipt. Mixed pages advance through the last acknowledged source.
+        if !batch.is_empty() || !ids.is_empty() {
+            skipped = None;
+        }
+        Ok((batch, skipped))
     }
 }

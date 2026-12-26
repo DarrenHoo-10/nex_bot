@@ -239,10 +239,17 @@ pub struct ForgetPlan {
     pub workspace_memories: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kb_books: Vec<String>,
-    #[serde(default)]
-    pub matched_kb_books: Vec<String>,
+    // Legacy journals used kbBooks for both deletion and metadata masking.
+    // An explicit empty matchedKbBooks must stay empty on replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_kb_books: Option<Vec<String>>,
     pub selector_hash: String,
     pub revision: String,
+}
+impl ForgetPlan {
+    pub fn matched_books(&self) -> &[String] {
+        self.matched_kb_books.as_deref().unwrap_or(&self.kb_books)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct JournalEntry {

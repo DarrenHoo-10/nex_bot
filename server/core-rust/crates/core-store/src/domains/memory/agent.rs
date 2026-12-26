@@ -1,7 +1,7 @@
 use super::*;
 use crate::domains::library::StoredVector;
 use core_domain::legacy_crypto::WorkspaceCipher;
-use read::{SOURCES, VERIFIED};
+use read::{Access, CandidateQuery, Page, SOURCES, authorized, keys};
 pub struct AgentScope<'a> {
     pub owner: &'a str,
     pub project: Option<&'a str>,
@@ -102,36 +102,23 @@ impl PgRead {
         }
         Ok(result)
     }
-    async fn automatic_sql(&mut self) -> Result<String> {
-        let external: bool = val!(self, "SELECT to_regclass('app.external_bots') IS NOT NULL");
-        let internal = if external {
-            "AND NOT EXISTS(SELECT FROM app.external_bots x WHERE x.bot_id=m.bot_id)"
-        } else {
-            ""
-        };
-        let verified = VERIFIED.replace("$3", "m.bot_id");
-        let sql = format!(
-            r#"WITH RECURSIVE {SOURCES},blocked(id) AS (
-           SELECT topic_id FROM app.user_topic_access WHERE role='none' OR (principal<>'*' AND (role='reader' OR task_id<>'' OR quote<>''))
-           UNION SELECT t.topic_id FROM app.assistant_topics t JOIN blocked p ON p.id=t.parent_id
-        ),denied(id) AS (
-           SELECT id FROM blocked UNION SELECT t.parent_id FROM app.assistant_topics t JOIN denied d ON d.id=t.topic_id WHERE t.parent_id IS NOT NULL
-        ),eligible AS NOT MATERIALIZED (
-           SELECT m.*,t.aliases_json,coalesce(to_jsonb(b)->>'name',b.id) AS name
-           FROM app.assistant_memories m JOIN app.bots b ON b.id=m.bot_id
-           JOIN app.assistant_memory_settings s ON s.bot_id=b.id AND s.enabled=1 LEFT JOIN app.assistant_topics t ON t.topic_id=m.id
-           WHERE b.owner_user_id=$1 AND b.status='active' AND m.status='active' AND m.kind IN ('topic','fact','experience')
-           AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE enabled=1)
-           AND m.sensitivity='normal' AND coalesce(t.sensitivity,'normal')='normal' AND t.role IS DISTINCT FROM 'container'
-           AND NOT EXISTS(SELECT FROM denied WHERE id=m.id)
-           AND NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN blocked x ON x.id=e.topic_id WHERE e.memory_id=m.id)
-           AND NOT EXISTS(SELECT FROM app.memory_blocked f WHERE (f.kind='memories' AND f.id=m.id) OR (f.kind='bots' AND f.id=b.id))
-           {internal} AND {verified}
-        ),visible AS NOT MATERIALIZED (
-           SELECT * FROM eligible m WHERE NOT EXISTS(SELECT FROM app.assistant_topic_evidence e WHERE e.topic_id=m.id AND NOT EXISTS(SELECT FROM eligible r WHERE r.id=e.memory_id))
-        )"#
-        );
-        Ok(sql)
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) async fn automatic_by_query(
+        &mut self,
+        owner: &str,
+        query: &str,
+    ) -> Result<Vec<Row>> {
+        self.agent_automatic(
+            owner,
+            "test",
+            false,
+            &Selection {
+                query: Some(query),
+                grams: read::posting_keys(Some(query)),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     async fn agent_automatic(
@@ -141,36 +128,48 @@ impl PgRead {
         exact: bool,
         filter: &Selection<'_>,
     ) -> Result<Vec<Row>> {
-        let visible = self.automatic_sql().await?;
-        let candidates_sql = if filter.any() {
-            "true"
-        } else if filter.grams.is_empty() {
-            "m.id=ANY($5)"
-        } else {
-            "m.id IN (SELECT unnest($5::text[]) UNION SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind IN ('memory','topic-alias') AND gram=ANY($6))"
-        };
+        let external: bool = val!(self, "SELECT to_regclass('app.external_bots') IS NOT NULL");
+        let visible = authorized(&keys("$5"), Access::Agent { external }, "$4");
         let sql = format!(
-            r#"{visible}, params AS (SELECT $5::text[],$6::text[]) SELECT m.id,m.title,m.content,m.version,m.updated_at,
-           jsonb_build_object('kind',m.kind,'source','assistant','botId',m.bot_id,'botName',m.name,'aliases',m.aliases_json::jsonb,'refs',m.refs_json::jsonb),
-           v.vector,v.content_hash
-           FROM visible m LEFT JOIN LATERAL (SELECT x.vector,x.content_hash FROM app.memory_vectors x
-             WHERE x.wid=app.current_wid() AND x.ref_id=m.id AND x.kind='memory' AND x.model=$3 LIMIT 1) v ON true
-           WHERE ($4 OR NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN visible t ON t.id=e.topic_id WHERE e.memory_id=m.id))
-           AND {candidates_sql}
-           AND ($7::text IS NULL OR m.refs_json::jsonb @>jsonb_build_array(jsonb_build_object('id',$7::text)))
-           ORDER BY (m.id=ANY($5)) DESC,m.updated_at DESC,m.id LIMIT 200"#
+            r#"WITH live AS ({visible})
+            SELECT m.id,m.title,m.content,m.version,m.updated_at,m.extra,v.vector,v.content_hash
+            FROM live m LEFT JOIN app.memory_vectors v ON v.wid=m.wid AND v.ref_id=m.id AND v.kind='memory' AND v.model=$3
+            ORDER BY array_position($5::text[],m.id) LIMIT $6"#
         );
-        let rows = sqlx::query_as(&sql)
-            .bind(owner)
-            .bind(false)
-            .bind(model)
-            .bind(exact)
-            .bind(filter.ids)
-            .bind(&filter.grams)
-            .bind(filter.message)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?;
+        let mut page = Page::default();
+        let mut rows = Vec::<Candidate>::new();
+        while rows.len() < 200 {
+            let more = page
+                .next(
+                    self,
+                    CandidateQuery {
+                        ids: filter.ids,
+                        grams: &filter.grams,
+                        agent: true,
+                        any: filter.any(),
+                        message: filter.message,
+                        missing: None,
+                    },
+                )
+                .await?;
+            if page.ids.is_empty() {
+                break;
+            }
+            let batch: Vec<Candidate> = sqlx::query_as(&sql)
+                .bind(owner)
+                .bind(false)
+                .bind(model)
+                .bind(exact)
+                .bind(&page.ids)
+                .bind(200 - rows.len() as i64)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+            rows.extend(batch);
+            if !more {
+                break;
+            }
+        }
         Ok(candidates(Pool::Memory, rows)
             .into_iter()
             .filter(|r| {
@@ -540,7 +539,6 @@ impl PgRead {
         ) {
             return Err(CoreError::Forbidden);
         }
-        let automatic = self.automatic_sql().await?;
         let notes = format!(
             "{} {DOCUMENT_VISIBLE})) AND n.sensitivity='normal' AND n.scope<>'bot'",
             read::NOTE
@@ -555,15 +553,11 @@ impl PgRead {
         for (kind, live) in [
             ("workspace_memory", notes.clone()),
             ("document", docs.clone()),
-            ("memory", format!("{automatic} SELECT id FROM visible")),
             (
                 "matter",
                 format!("SELECT id FROM ({docs}) d UNION ALL SELECT id FROM ({notes}) n"),
             ),
         ] {
-            if kind == "memory" && s.only {
-                continue;
-            }
             let sql = if kind == "matter" {
                 format!(
                     "{params}, live AS ({live})
@@ -616,6 +610,18 @@ impl PgRead {
                 }
             }
         }
-        Ok(top.into_keys().collect())
+        if !s.only {
+            let external: bool = val!(self, "SELECT to_regclass('app.external_bots') IS NOT NULL");
+            for (score, id) in self
+                .automatic_vectors(s.owner, "", false, true, Access::Agent { external }, query)
+                .await?
+            {
+                let winner = top.entry(id).or_insert(score);
+                *winner = winner.max(score);
+            }
+        }
+        winners.extend(top.into_iter().map(|(id, score)| (score, id)));
+        winners.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(winners.into_iter().take(60).map(|(_, id)| id).collect())
     }
 }

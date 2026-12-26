@@ -1,5 +1,9 @@
 use super::*;
-use crate::domains::conversations::Services;
+use crate::{
+    domains::conversations::Services,
+    postgres::registration::{self, Registration},
+};
+use core_domain::access::RequestHash;
 
 pub type Erasers = dyn ForgetHooks<PgWrite>;
 use core_domain::legacy_crypto::WorkspaceCipher;
@@ -40,7 +44,10 @@ impl<M: Send> PgTx<M> {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-        let mut p = ForgetPlan::default();
+        let mut p = ForgetPlan {
+            matched_kb_books: Some(Vec::new()),
+            ..Default::default()
+        };
         for (kind, ids) in result {
             match kind.as_str() {
                 "task" => p.tasks = ids,
@@ -62,22 +69,22 @@ impl<M: Send> PgTx<M> {
         let library: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
         if library {
             if doc.is_none() {
-                p.matched_kb_books = vals!(
+                p.matched_kb_books = Some(vals!(
                     self,
                     "SELECT id FROM app.kb_books WHERE owner_user_id=$1 AND workspace_id='personal' AND (scope='workspace' OR bot_id=$2) AND strpos(lower(normalize(concat_ws(E'\\n',title,description,slug),NFKC)),lower(normalize($3,NFKC)))>0 ORDER BY id",
                     owner,
                     bot,
                     q
-                );
+                ));
             }
             p.kb_books=vals!(self,"SELECT id FROM app.kb_books b WHERE owner_user_id=$1 AND (id=ANY($2) OR
        EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND id=ANY($3)))
-       AND NOT EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND status='active' AND NOT id=ANY($3)) ORDER BY id",owner,&p.matched_kb_books,&p.documents);
+       AND NOT EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND status='active' AND NOT id=ANY($3)) ORDER BY id",owner,p.matched_books(),&p.documents);
             books = vals!(
                 self,
                 "SELECT jsonb_build_object('id',id,'status',status,'version',version,'slug',slug,'title',title) FROM app.kb_books WHERE id=ANY($1) OR id=ANY($2) ORDER BY id",
                 &p.kb_books,
-                &p.matched_kb_books
+                p.matched_books()
             );
         }
         let normalized: String = val!(self, "SELECT lower(normalize($1,NFKC))", q);
@@ -89,7 +96,7 @@ impl<M: Send> PgTx<M> {
         let mut revision = json!(p);
         if let Some(obj) = revision.as_object_mut() {
             obj.remove("revision");
-            if p.matched_kb_books.is_empty() {
+            if p.matched_books().is_empty() {
                 obj.remove("matchedKbBooks");
             }
         }
@@ -362,9 +369,37 @@ impl PgWrite {
         Ok(journal.len())
     }
     pub async fn queue_forget(&mut self, entry: &JournalEntry) -> Result<()> {
+        if self.insert_forget_rule(entry).await? {
+            self.notify_on_commit("memory.due");
+        }
+        Ok(())
+    }
+    async fn insert_forget_rule(&mut self, entry: &JournalEntry) -> Result<bool> {
         self.lock_workflow().await?;
         self.check_internal()?;
-        let plan = json!(&entry.plan).to_string();
+        if self.has_forget_rule(entry).await? {
+            return Ok(false);
+        }
+        // A confirmed absence is final even if an old file later resurfaces.
+        if val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.inbound_receipt WHERE source='memory.journal' AND event_key=$1)",
+            &entry.id
+        ) {
+            return Err(CoreError::Conflict);
+        }
+        exec!(
+            self,
+            "INSERT INTO app.memory_forget_rules(wid,id,selector_hash,plan_json,status,created_at) VALUES(app.current_wid(),$1,$2,$3,'pending',$4)",
+            &entry.id,
+            &entry.plan.selector_hash,
+            json!(&entry.plan).to_string(),
+            now()
+        );
+        Ok(true)
+    }
+
+    async fn has_forget_rule(&mut self, entry: &JournalEntry) -> Result<bool> {
         let old: Option<String> = opt!(
             self,
             "SELECT plan_json FROM app.memory_forget_rules WHERE id=$1 FOR UPDATE",
@@ -376,18 +411,9 @@ impl PgWrite {
             if canonical(&json!(original)) != canonical(&json!(entry.plan)) {
                 return Err(CoreError::Conflict);
             }
-        } else {
-            exec!(
-                self,
-                "INSERT INTO app.memory_forget_rules(wid,id,selector_hash,plan_json,status,created_at) VALUES(app.current_wid(),$1,$2,$3,'pending',$4)",
-                &entry.id,
-                &entry.plan.selector_hash,
-                plan,
-                now()
-            );
+            return Ok(true);
         }
-        self.notify_on_commit("memory.due");
-        Ok(())
+        Ok(false)
     }
     pub async fn pending_forget(&mut self) -> Result<Vec<String>> {
         self.lock_workflow().await?;
@@ -496,10 +522,10 @@ impl PgWrite {
                 self,
                 "UPDATE app.kb_books b SET status='deleted',title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),index_document_id=NULL,version=version+1,updated_at=$2
                   WHERE (id=ANY($1) OR id=ANY($3)) AND NOT EXISTS(SELECT FROM app.memory_documents d WHERE d.book_id=b.id AND d.status='active')",
-                &p.kb_books,now(),&p.matched_kb_books
+                &p.kb_books,now(),p.matched_books()
             );
             exec!(self,"UPDATE app.kb_books SET title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),version=version+1,updated_at=$2
-                        WHERE status='active' AND id=ANY($1)",&p.matched_kb_books,now()
+                        WHERE status='active' AND id=ANY($1)",p.matched_books(),now()
             );
             exec!(
                 self,
@@ -507,7 +533,7 @@ impl PgWrite {
                 &p.documents,
                 now()
             );
-        } else if !p.kb_books.is_empty() || !p.matched_kb_books.is_empty() {
+        } else if !p.kb_books.is_empty() || !p.matched_books().is_empty() {
             return Err(CoreError::MissingService);
         }
         let episodes: Vec<String> = vals!(
@@ -760,7 +786,9 @@ impl PgWrite {
         {
             return Err(error("清理范围已变化，请重新预览"));
         }
-        self.queue_forget(entry).await?;
+        if !self.insert_forget_rule(entry).await? {
+            return Err(CoreError::Conflict);
+        }
         exec!(
             self,
             "INSERT INTO app.memory_journal_intents(wid,rule_id) VALUES(app.current_wid(),$1)",
@@ -768,31 +796,62 @@ impl PgWrite {
         );
         Ok(())
     }
-    pub async fn confirm_memory_intent(&mut self, entry: &JournalEntry) -> Result<()> {
-        self.lock_workflow().await?;
-        self.check_internal()?;
-        self.queue_forget(entry).await?;
-        exec!(
-            self,
-            "DELETE FROM app.memory_journal_intents WHERE rule_id=$1",
-            &entry.id
-        );
-        Ok(())
-    }
 }
 
-impl PgWrite {
-    /// Only used after a failed rename with the unique source file still
-    /// present. Never cancel a confirmed, imported or concurrently applied rule.
-    pub async fn cancel_unpublished_memory_intent(&mut self, id: &str) -> Result<()> {
-        self.lock_workflow().await?;
-        self.check_internal()?;
-        exec!(
-            self,
-            "DELETE FROM app.memory_forget_rules f WHERE f.id=$1 AND f.status='pending'
-            AND EXISTS(SELECT FROM app.memory_journal_intents i WHERE i.rule_id=f.id)",
-            id
-        );
+/// A publication result only settles the exact, previously staged generation.
+/// Importing an older backup without an intent is a separate operation.
+pub enum JournalResult<'a> {
+    Published(&'a [JournalEntry]),
+    Unpublished(&'a JournalEntry),
+}
+
+impl registration::sealed::Sealed for JournalResult<'_> {}
+impl Registration for JournalResult<'_> {
+    type Output = ();
+
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.lock_workflow().await?;
+        tx.check_internal()?;
+        let (entries, published) = match *self {
+            Self::Published(entries) => (entries, true),
+            Self::Unpublished(entry) => (std::slice::from_ref(entry), false),
+        };
+        for entry in entries {
+            let digest = RequestHash::of(canonical(&json!([published, entry.plan])).as_bytes());
+            let receipt = format!("memory.journal:{}", entry.id);
+            if tx
+                .accept_delivery("memory.journal", &entry.id, digest, &receipt)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            if !tx.has_forget_rule(entry).await? {
+                return Err(CoreError::StaleFence);
+            }
+            let changed = if published {
+                exec!(
+                    tx,
+                    "DELETE FROM app.memory_journal_intents WHERE rule_id=$1",
+                    &entry.id
+                )
+            } else {
+                // A failed rename is conclusive only while its unique source
+                // still exists. The FK cascades to this generation's intent.
+                exec!(
+                    tx,
+                    "DELETE FROM app.memory_forget_rules f WHERE f.id=$1 AND f.status='pending'
+                    AND EXISTS(SELECT FROM app.memory_journal_intents i WHERE i.rule_id=f.id)",
+                    &entry.id
+                )
+            };
+            if changed != 1 {
+                return Err(CoreError::StaleFence);
+            }
+            if published {
+                tx.notify_on_commit("memory.due");
+            }
+        }
         Ok(())
     }
 }

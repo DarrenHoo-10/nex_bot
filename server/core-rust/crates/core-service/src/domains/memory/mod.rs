@@ -36,7 +36,7 @@ pub use search::{Results, Search};
 const OWNER: &str = "local-owner";
 pub struct Config {
     pub cipher: WorkspaceCipher,
-    pub local_day: Arc<core_store::domains::memory::LocalDay>,
+    pub zone: Arc<core_domain::zone::Zone>,
     pub journal_state: Arc<background::JournalState>,
     pub allow_local: bool,
     pub journal: PathBuf,
@@ -233,9 +233,7 @@ async fn summary(
     } else {
         tx.memory_settings(OWNER).await?
     };
-    let usage = tx
-        .memory_statistics(OWNER, bot, days, &*config.local_day)
-        .await?;
+    let usage = tx.memory_statistics(OWNER, bot, days, &config.zone).await?;
     v.as_object_mut()
         .ok_or(CoreError::Internal)?
         .extend(usage.as_object().ok_or(CoreError::Internal)?.clone());

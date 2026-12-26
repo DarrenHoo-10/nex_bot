@@ -1,15 +1,15 @@
 //! Legacy cli.memory.result formatting. These messages are computed from
 //! authorized live values. No title, snippet or body goes into a receipt.
 use super::*;
+use core_domain::zone::Zone;
 
 pub(super) const RELEASE_NOTE: &str = "是否已发布请用 git 实时核对";
 
-pub(super) fn timestamp(at: i64, clock: bool) -> String {
+pub(super) fn timestamp(zone: &Zone, at: i64, clock: bool) -> String {
     if at == 0 && clock {
         return String::new();
     }
-    // shared/cli-timeline.ts and memory-kb.ts both use a fixed +08 offset.
-    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(at.div_euclid(1000) + 28800) else {
+    let Ok(dt) = zone.wall(at) else {
         return String::new();
     };
     let date = dt.date().to_string();
@@ -132,7 +132,7 @@ pub(super) fn status(summary: Value) -> Value {
     }
     output(lines.join("\n"), json!({"status":summary}))
 }
-pub(super) fn list(rows: Vec<Value>, total: i64, key: Option<&str>) -> Value {
+pub(super) fn list(zone: &Zone, rows: Vec<Value>, total: i64, key: Option<&str>) -> Value {
     let mut items = Vec::new();
     let mut lines = Vec::new();
     let mut bytes = 0;
@@ -157,7 +157,7 @@ pub(super) fn list(rows: Vec<Value>, total: i64, key: Option<&str>) -> Value {
             string(&v, "kind"),
             project(&v),
             string(&v, "title"),
-            timestamp(v["updatedAt"].as_i64().unwrap_or_default(), true)
+            timestamp(zone, v["updatedAt"].as_i64().unwrap_or_default(), true)
         ));
         items.push(v);
     }
@@ -228,7 +228,13 @@ pub(super) fn show(detail: Value) -> Value {
     ]);
     output(lines.join("\n"), detail)
 }
-pub(super) fn recall(mut result: Value, q: &str, key: Option<&str>, all: bool) -> Value {
+pub(super) fn recall(
+    zone: &Zone,
+    mut result: Value,
+    q: &str,
+    key: Option<&str>,
+    all: bool,
+) -> Value {
     result["projectKey"] = json!(key);
     let hits = result["hits"]
         .as_array()
@@ -274,7 +280,7 @@ pub(super) fn recall(mut result: Value, q: &str, key: Option<&str>, all: bool) -
         let date = h["updatedAt"]
             .as_i64()
             .filter(|v| *v > 0)
-            .map(|v| format!("{}, ", timestamp(v, false)))
+            .map(|v| format!("{}, ", timestamp(zone, v, false)))
             .unwrap_or_default();
         let title = string(h, "title").trim();
         let snippet = string(h, "snippet").trim();

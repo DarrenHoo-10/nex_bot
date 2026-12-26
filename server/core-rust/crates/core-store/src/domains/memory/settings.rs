@@ -1,4 +1,6 @@
 use super::*;
+// Sent as a JSON number. Also recognize the old out-of-range pause on read.
+const PAUSED: i64 = 9_007_199_254_740_991;
 use core_domain::{domains::models::Book, legacy_crypto::WorkspaceCipher};
 
 /// A toggle from an older client may echo the model but omit its provider.
@@ -118,6 +120,13 @@ impl<M: Send> PgTx<M> {
         }
         if v["settings"].is_object() {
             v["settings"]["effective_daily_budget"] = Value::Null;
+            let paused = v["settings"]["next_attempt"]
+                .as_i64()
+                .is_some_and(|n| n >= PAUSED);
+            if paused {
+                v["settings"]["next_attempt"] = json!(PAUSED);
+            }
+            v["settings"]["paused"] = json!(paused);
         }
         Ok(v)
     }
@@ -266,11 +275,26 @@ impl PgWrite {
     pub async fn save_memory_settings(&mut self, owner: &str, v: &Value) -> Result<()> {
         self.lock_workflow().await?;
         self.check_manager(owner)?;
-        if v.get("closeWorkId").is_some() || v.get("retryForgetId").is_some() {
+        let actions = ["resumeBotId", "closeWorkId", "retryForgetId"]
+            .iter()
+            .filter(|k| v.get(**k).is_some())
+            .count();
+        if actions > 1 {
+            return Err(CoreError::Invalid);
+        }
+        if actions == 1 {
             if !matches!(self.context().principal(), Principal::User(_)) {
                 return Err(CoreError::Forbidden);
             }
-            if v.get("closeWorkId").is_some() {
+            if v.get("resumeBotId").is_some() {
+                let bot = required(v, "resumeBotId", 100)?;
+                self.memory_bot(owner, bot).await?;
+                if exec!(self,"UPDATE app.assistant_memory_settings SET next_attempt=0,last_error=NULL,updated_at=$3
+                    WHERE bot_id=$1 AND next_attempt>=$2 AND NOT EXISTS(SELECT FROM app.memory_work WHERE bot_id=$1)",
+                    bot, PAUSED, now())!=1 {
+                    return Err(CoreError::Conflict);
+                }
+            } else if v.get("closeWorkId").is_some() {
                 let key = required(v, "closeWorkId", 100)?;
                 // Close accepted-but-unanswered jobs as well. The
                 // memory_closed trigger records the terminal unknown state.
@@ -291,7 +315,7 @@ impl PgWrite {
                     self,
                     "UPDATE app.assistant_memory_settings SET next_attempt=$2,last_error='结果不明，已关闭' WHERE bot_id=$1",
                     bot,
-                    i64::MAX
+                    PAUSED
                 );
             } else {
                 let key = required(v, "retryForgetId", 100)?;

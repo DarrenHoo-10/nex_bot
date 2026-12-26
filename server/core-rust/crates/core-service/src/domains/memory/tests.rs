@@ -114,10 +114,10 @@ impl RequestAuth for Auth {
     }
 }
 
-struct Finance;
+struct Finance(bool);
 impl MemoryPorts<PgRead, PgWrite> for Finance {
     fn finance<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
-        Box::pin(async { Ok(true) })
+        Box::pin(async { Ok(self.0) })
     }
     fn allowed<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
         panic!("blocked before handler")
@@ -133,14 +133,97 @@ fn config(journal: PathBuf) -> Config {
     Config {
         cipher: WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap(),
         journal_state: Default::default(),
-        local_day: Arc::new(|_| Err(CoreError::MissingService)),
+        zone: Arc::new(core_domain::zone::Zone::parse("Asia/Shanghai").unwrap()),
         allow_local: true,
         journal,
-        ports: Arc::new(Finance),
+        ports: Arc::new(Finance(true)),
         erasers: None,
         chat: None,
     }
 }
+#[tokio::test]
+async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
+    use core_store::domains::memory::{LibraryBridge, LibraryGate, LibraryGrant};
+    struct Owner;
+    impl LibraryGate for Owner {
+        fn verify(&self, _: &WorkspaceContext) -> Result<LibraryGrant> {
+            Ok(LibraryGrant {
+                owner: OWNER.into(),
+                finance: false,
+                public_group: false,
+            })
+        }
+    }
+    impl ForgetHooks<PgWrite> for Owner {
+        fn redact_routine_receipts<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a [String],
+        ) -> Reply<'a, ()> {
+            panic!("no tasks")
+        }
+        fn redact_job_receipts<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Reply<'a, ()> {
+            panic!("no tasks")
+        }
+        fn redact_related<'a>(&'a self, _: &'a mut PgWrite, p: &'a ForgetPlan) -> Reply<'a, ()> {
+            assert!(p.documents.is_empty() && p.tasks.is_empty());
+            Box::pin(async { Ok(()) })
+        }
+    }
+    isolated(|db|async move{
+        let store=db.store().await;
+        let auth=Arc::new(Auth(db.wid));
+        let get=|| Request::get("/api/memory/document?id=nexagent-a2").header("authorization","owner").body(Body::empty()).unwrap();
+        let ctx=auth.authorize(RouteId("/api/memory/document"),&get().into_parts().0,&call()).await.unwrap();
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','local-owner','active');").await;
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.memory_document_write(OWNER,&json!({"botId":"a","documentId":"nexagent-a2","title":"决策","scope":"workspace","content":"- 2026-12-01 · 原始条目\n- 2026-12-02 · 保留条目"}),None).await.unwrap();
+        for (title,content) in [("待清代号","原始条目"),("另一条","保留条目")] {
+            tx.memory_note(OWNER,"create",&json!({"title":title,"content":content,"sourceRef":"doc:nexagent-a2:v1"}),true).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let cfg=Config{ports:Arc::new(Finance(false)),..config(PathBuf::new())};
+        let state=AppState::new(Default::default(),HttpConfig{core_id:"test".into(),now:SystemTime::now},store.clone(),auth).with_service(cfg);
+        let app=http::router(&[ROUTES],state);
+        let bridge=LibraryBridge{wid:db.wid,gate:Arc::new(Owner)};
+        for phase in ["before","pending","completed"] {
+            if phase=="pending" {
+                let mut tx=store.write(&ctx,&f).await.unwrap();
+                let plan=tx.memory_preview(OWNER,&json!({"botId":"a","query":"待清代号"})).await.unwrap();
+                assert!(plan.documents.is_empty());
+                assert_eq!(plan.workspace_memories.len(),1);
+                tx.queue_forget(&JournalEntry{id:"pending".into(),plan}).await.unwrap();
+                tx.commit().await.unwrap();
+            } else if phase=="completed" {
+                let mut tx=store.write(&ctx,&f).await.unwrap();
+                tx.apply_forget(OWNER,"pending",None,Some(&Owner)).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            let res=app.clone().oneshot(get()).await.unwrap();
+            let code=res.status().as_u16();
+            let body=String::from_utf8(to_bytes(res.into_body(),65536).await.unwrap().to_vec()).unwrap();
+            let mut tx=store.read(&ctx).await.unwrap();
+            let rows=tx.memory_rows(&Reader::owner(OWNER),Pool::Document,&Filter::default(),10).await.unwrap();
+            let snapshot=bridge.owned_snapshot(&mut tx).await.unwrap().source;
+            if phase=="pending" {
+                assert_eq!(code,404,"{body}");
+                assert!(!body.contains("原始条目"));
+                assert!(rows.is_empty() && snapshot.documents.is_empty());
+            } else {
+                assert_eq!(code,200,"{body}");
+                assert_eq!((rows.len(),snapshot.documents.len()),(1,1));
+                for text in [&body,&rows[0].content,&snapshot.documents[0].page.content] {
+                    assert_eq!(text.contains("原始条目"),phase=="before");
+                    assert!(text.contains("保留条目"));
+                }
+            }
+        }
+    }).await;
+}
+
 #[tokio::test]
 async fn delegated_finance_rejected_on_all_memory_routes() {
     isolated(|db| async move {
@@ -299,6 +382,27 @@ async fn journal_io_failure_and_concurrent_replay_are_source_scoped() {
         tx.commit().await.unwrap();
         let entries:Journal=restart.cipher.decrypt_json(&tokio::fs::read_to_string(&restart.journal).await.unwrap()).unwrap();
         assert_eq!(entries.len(),2);
+
+        // Only the commit acknowledgement went missing. The ciphertext must
+        // remain byte-for-byte identical across registration and restart.
+        let mut v=json!({"botId":"b","documentId":"safe"});
+        let plan=store.read(&ctx).await.unwrap().memory_preview(OWNER,&v).await.unwrap();
+        v["revision"]=json!(plan.revision);
+        let safe=JournalEntry{id:"safe-id".into(),plan};
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.prepare_memory_intent(OWNER,&v,&safe).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut entries=entries;
+        entries.push(safe);
+        let original=cfg.cipher.encrypt_json(&entries).unwrap();
+        tokio::fs::write(&cfg.journal,&original).await.unwrap();
+        background::recover(&store,&ctx,&f,&restart).await.unwrap();
+        background::recover(&store,&ctx,&f,&config(cfg.journal.clone())).await.unwrap();
+        assert_eq!(tokio::fs::read_to_string(&cfg.journal).await.unwrap(),original);
+        assert!(store.read(&ctx).await.unwrap().memory_intents().await.unwrap().is_empty());
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        assert_eq!(tx.pending_forget().await.unwrap().len(),3);
+        tx.commit().await.unwrap();
         tokio::fs::remove_file(&cfg.journal).await.unwrap();
         tokio::fs::remove_dir(folder).await.unwrap();
     }).await;
@@ -327,9 +431,26 @@ async fn device_writes_and_safe_receipts_commit_together_and_reads_are_fresh() {
         let list=calls::Request::parse("device",&val).unwrap();
         let first=cmd.execute(&ctx,&live,&list,"",&call()).await.unwrap().data.unwrap();
         assert_eq!(first["total"],0);
+        let endpoint=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.memory_retrieval_settings VALUES(app.current_wid(),'embedding',1,NULL,'http://{}','test',2,1,1)",endpoint.local_addr().unwrap())).await;
+        let initial=frame("embed","embed",json!({"limit":1}));
+        let embed=calls::Request::parse("device",&initial).unwrap();
+        let original=cmd.execute(&ctx,&live,&embed,"embedded",&call()).await.unwrap().data.unwrap();
         let val=frame("create","create",json!({"scope":"workspace","content":"private words","title":"private heading"}));
         let create=calls::Request::parse("device",&val).unwrap();
         let result=cmd.execute(&ctx,&live,&create,"first",&call()).await.unwrap().data.unwrap();
+        // The note now needs a vector. A replay must not reach the listener.
+        tokio::select! {
+            biased;
+            _=endpoint.accept()=>panic!("embed replay opened a provider connection"),
+            ()=async{
+                let again=cmd.execute(&ctx,&live,&embed,"duplicate",&call()).await.unwrap().data.unwrap();
+                assert_eq!(again,original);
+                let changed=frame("embed","embed",json!({"limit":2}));
+                let mismatch=calls::Request::parse("device",&changed).unwrap();
+                assert!(matches!(cmd.execute(&ctx,&live,&mismatch,"different",&call()).await,Err(CoreError::InputMismatch)));
+            }=>{}
+        }
         let safe=store.read(&ctx).await.unwrap().memory_command_result("first",&create.key,"create").await.unwrap();
         assert!(!safe.to_string().contains("private"));
         assert_eq!(result["item"]["content"],"private words");
@@ -419,14 +540,28 @@ impl cli::LiveSessions for AllowCard {
 }
 
 #[test]
+fn wire_uses_workspace_day_and_summer_time() {
+    let zone = core_domain::zone::Zone::parse("America/New_York").unwrap();
+    assert_eq!(wire::timestamp(&zone, 60_000, false), "1969-12-31");
+    assert_eq!(wire::timestamp(&zone, 0, true), "");
+    let at = zone.at("2026-03-08".parse().unwrap(), "01:59").unwrap();
+    assert_eq!(wire::timestamp(&zone, at, true), "2026-03-08 01:59");
+    assert_eq!(
+        wire::timestamp(&zone, at + 60_000, true),
+        "2026-03-08 03:00"
+    );
+}
+
+#[test]
 fn cli_response_samples_match_legacy_memory_kb() {
-    let empty = wire::list(vec![], 0, None);
+    let zone = core_domain::zone::Zone::parse("Asia/Shanghai").unwrap();
+    let empty = wire::list(&zone, vec![], 0, None);
     assert_eq!(
         empty,
         json!({"ok":true,"text":"暂无匹配的记忆。","data":{"items":[],"total":0,"truncated":false,"projectKey":null}})
     );
     let example = json!({"id":"abc","version":1,"kind":"fact","projectKey":"repo","title":"周报","content":"进展   清单","updatedAt":60000});
-    let one = wire::list(vec![example.clone()], 2, Some("repo"));
+    let one = wire::list(&zone, vec![example.clone()], 2, Some("repo"));
     assert_eq!(
         one["text"],
         "abc  v1  [fact]  repo  周报 (1970-01-01 08:01)\n... 共 2 条，已截断显示前 1 条"
@@ -461,7 +596,7 @@ fn cli_response_samples_match_legacy_memory_kb() {
         "活跃记忆: 1 条（历史取代 0 条）\n向量覆盖: 未启用 Embedding（活跃 1 条）\nEmbedding: 未启用 · Rerank: 未启用"
     );
     assert_eq!(
-        wire::recall(json!({"hits":[]}), "问题", Some("repo"), false)["text"],
+        wire::recall(&zone, json!({"hits":[]}), "问题", Some("repo"), false)["text"],
         "未召回与「问题」相关的记忆（项目 repo）。"
     );
 }

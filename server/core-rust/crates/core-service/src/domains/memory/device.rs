@@ -264,6 +264,7 @@ async fn embed_one(
     let version = providers.view()["embedding"]["version"]
         .as_i64()
         .unwrap_or_default();
+    let attempt = Uuid::new_v4();
     let Some(vector) = providers
         .embed(&[row.embedding()])
         .await?
@@ -271,9 +272,10 @@ async fn embed_one(
     else {
         return Ok(());
     };
-    let mut tx = store.write(ctx, fence).await?;
-    tx.store_embedding(&reader, &row, &vector, version).await?;
-    tx.commit().await?;
+    let rows = [(row, vector)];
+    let result =
+        core_store::domains::memory::EmbeddingResult::new(attempt, &reader, version, &rows)?;
+    store.register_result(ctx, fence, &result).await?;
     Ok(())
 }
 
@@ -288,6 +290,15 @@ async fn execute(
     let command = req.command.wire_name();
     let config = state.service::<Config>()?;
     let store = state.store()?;
+    if command == "embed" {
+        // Release the read before any provider I/O or reauthorization.
+        let prior = store.read(ctx).await?.cli_command_receipt(req).await?;
+        match prior {
+            CommandReceipt::Committed(id) => return replay(store, ctx, req, &id).await,
+            CommandReceipt::Denied => return Err(CoreError::Forbidden),
+            CommandReceipt::Missing => {}
+        }
+    }
     let mut v = req.args.clone();
     let raw = string(&v, "project").trim();
     let all = v["all"] == true || raw == "all";
@@ -356,7 +367,7 @@ async fn execute(
                 .await?
                 .device_memory_list(&filters, string(&v, "status").trim(), limit(&v, 30, 200))
                 .await?;
-            return Ok(wire::list(rows, total, filters.project));
+            return Ok(wire::list(&config.zone, rows, total, filters.project));
         }
         "recall" => {
             let q = string(&v, "query").trim();
@@ -371,7 +382,13 @@ async fn execute(
                 return agent::find(store, ctx, &config, &scope, &v).await;
             }
             let result = lookup(store, ctx, None, &config, "items/recall", &v).await?;
-            return Ok(wire::recall(result, q, filters.project, filters.all));
+            return Ok(wire::recall(
+                &config.zone,
+                result,
+                q,
+                filters.project,
+                filters.all,
+            ));
         }
         "status" => {
             let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
