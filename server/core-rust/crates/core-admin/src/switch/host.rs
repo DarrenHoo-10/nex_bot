@@ -20,7 +20,7 @@ pub struct Site {
     pub initial_epoch: u64,
     pub supervisor: PathBuf,
     pub supervisor_sha256: String,
-    pub protection: PathBuf,
+    pub protection: ProtectionDirs,
     pub inventory: backup::Inventory,
     pub postgres: Pg,
     pub public_timeout_ms: i64,
@@ -36,6 +36,9 @@ impl Site {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            if nix::unistd::geteuid().as_raw() != 0 {
+                return Err(Failure::Permission);
+            }
             for path in [root.to_path_buf(), root.join("site.json")] {
                 if std::fs::symlink_metadata(path)
                     .map_err(|_| Failure::Permission)?
@@ -47,13 +50,13 @@ impl Site {
             }
         }
         let site: Self = files::json(&root.join("site.json"))?;
+        site.protection.validate()?;
         if !(1..=90_000).contains(&site.public_timeout_ms)
             || !(1000..=60_000).contains(&site.return_timeout_ms)
             || !valid_hash(&site.release)
             || !valid_hash(&site.supervisor_sha256)
             || site.wid == site.edge
             || site.inventory.accounts.is_empty()
-            || !site.protection.is_absolute()
         {
             return Err(Failure::InvalidConfig);
         }

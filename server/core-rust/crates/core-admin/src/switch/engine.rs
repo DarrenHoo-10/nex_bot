@@ -18,7 +18,7 @@ pub trait Platform: ReturnProvider {
 pub struct Engine<'a, T> {
     pub platform: &'a mut T,
     pub root: &'a Path,
-    pub protection: &'a Path,
+    pub protection: &'a ProtectionDirs,
     pub inventory: &'a backup::Inventory,
     pub public_timeout_ms: i64,
 }

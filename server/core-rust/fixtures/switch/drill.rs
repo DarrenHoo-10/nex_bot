@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 struct Sandbox {
     root: PathBuf,
     source: Inventory,
-    log: PathBuf,
+    log: ProtectionDirs,
 }
 impl Drop for Sandbox {
     fn drop(&mut self) {
@@ -57,8 +57,83 @@ impl Sandbox {
             files::save(&path, &name).unwrap();
             files.insert(name.to_string(), path);
         }
-        let log = root.join("denials");
-        files::directory(&log).unwrap();
+        let edge_log = root.join("denials-edge");
+        let work_log = root.join("denials-workspace");
+        files::directory(&edge_log).unwrap();
+        files::directory(&work_log).unwrap();
+        let log = {
+            #[cfg(unix)]
+            {
+                if nix::unistd::geteuid().as_raw() == 0 {
+                    let candidates = [
+                        "_nex_edge",
+                        "_nex_work",
+                        "daemon",
+                        "bin",
+                        "sys",
+                        "sync",
+                        "games",
+                        "man",
+                        "lp",
+                        "mail",
+                        "nobody",
+                        "_www",
+                        "_nobody",
+                    ];
+                    let mut picked: Vec<(String, u32, u32)> = Vec::new();
+                    for name in candidates {
+                        if let Ok(Some(u)) = nix::unistd::User::from_name(name) {
+                            let uid = u.uid.as_raw();
+                            if uid != 0 && picked.iter().all(|(_, seen, _)| *seen != uid) {
+                                picked.push((name.to_owned(), uid, u.gid.as_raw()));
+                                if picked.len() == 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(picked.len(), 2, "need two distinct non-root Unix users");
+                    std::os::unix::fs::chown(&edge_log, Some(picked[0].1), Some(picked[0].2))
+                        .unwrap();
+                    std::os::unix::fs::chown(&work_log, Some(picked[1].1), Some(picked[1].2))
+                        .unwrap();
+                    ProtectionDirs {
+                        edge: ProtectionDir {
+                            dir: edge_log,
+                            user: picked[0].0.clone(),
+                        },
+                        workspace: ProtectionDir {
+                            dir: work_log,
+                            user: picked[1].0.clone(),
+                        },
+                    }
+                } else {
+                    ProtectionDirs {
+                        edge: ProtectionDir {
+                            dir: edge_log,
+                            user: "_nex_edge".into(),
+                        },
+                        workspace: ProtectionDir {
+                            dir: work_log,
+                            user: "_nex_work".into(),
+                        },
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                ProtectionDirs {
+                    edge: ProtectionDir {
+                        dir: edge_log,
+                        user: "_nex_edge".into(),
+                    },
+                    workspace: ProtectionDir {
+                        dir: work_log,
+                        user: "_nex_work".into(),
+                    },
+                }
+            }
+        };
         let source = Inventory {
             main,
             runtime,
@@ -97,7 +172,7 @@ impl Sandbox {
         let row=serde_json::to_vec(&serde_json::json!({"cutId":s.cut_id,"eventId":id,"object":obj,"action":"session","version":1})).unwrap();
         let mut out = std::fs::OpenOptions::new()
             .append(true)
-            .open(self.log.join(format!("identity-{}.log", s.cut_id)))
+            .open(self.log.path(s.cut_id, None))
             .unwrap();
         for _ in 0..2 {
             out.write_all(&(row.len() as u32).to_be_bytes()).unwrap();
@@ -661,7 +736,7 @@ fn offline_rollback_torn_tail_and_one_failed_domain() {
     use std::io::Write;
     fs::OpenOptions::new()
         .append(true)
-        .open(x.log.join(format!("identity-{}.log", s.cut_id)))
+        .open(x.log.path(s.cut_id, None))
         .unwrap()
         .write_all(&[1, 2])
         .unwrap();
@@ -707,7 +782,7 @@ fn missing_or_damaged_protection_stops_before_routing_and_keeps_verified_prefix(
         let mut j = Journal::init(&x.root, &s).unwrap();
         drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
         x.deny(&s);
-        let path = x.log.join(format!("identity-{}.log", s.cut_id));
+        let path = x.log.path(s.cut_id, None);
         if missing {
             fs::remove_file(&path).unwrap()
         } else {
@@ -924,7 +999,7 @@ async fn unresolved_workspace_intents_hide_objects_until_the_database_can_confir
         s.switched = true;
         s.begin_return();
         protections::prepare(&x.log, &s).unwrap();
-        let log = ProtectionLog::open_existing(&x.log, s.cut_id, Some(s.wid)).unwrap();
+        let log = ProtectionLog::open_existing(&x.log.workspace.dir, s.cut_id, Some(s.wid)).unwrap();
         let ctx = core_store::test_support::workspace(s.wid, 1).0;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();

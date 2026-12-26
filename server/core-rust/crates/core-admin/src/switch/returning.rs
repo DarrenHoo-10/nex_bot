@@ -291,7 +291,7 @@ pub(super) fn initialize(db: &Connection, s: &State) -> Result<()> {
 
 pub fn prepare_return(
     dir: &Path,
-    protection: &Path,
+    protection: &ProtectionDirs,
     s: &mut State,
     provider: &mut impl ReturnProvider,
 ) -> Result<()> {
