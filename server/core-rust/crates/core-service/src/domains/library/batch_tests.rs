@@ -449,3 +449,43 @@ async fn whole_book_delete_checks_members_before_removing_ten_thousand_projectio
         assert_eq!(result,("deleted".into(),1,0,1,0));
     }).await;
 }
+
+#[tokio::test]
+async fn invalid_external_group_or_rejected_final_merge_ends_once() {
+    isolated(|db| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+            SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['atlas','atlas-copy','other']) k").await;
+        let memory=Memory::default();
+        for key in ["atlas","atlas-copy","other"] {
+            memory.0.lock().unwrap().push((key.into(),Page {
+                id:key.into(),version:1,slug:"index".into(),title:key.into(),content:"示例".into(),..Default::default()
+            }));
+        }
+        let model=Model::default();
+        let workers=Workers(Box::new(model.clone()));
+        let svc=command_tests::app(db.wid,store.clone(),&memory).service::<Services>().unwrap();
+        for invalid in [true,false] {
+            model.invalid.store(invalid,Ordering::SeqCst);
+            memory.6.lock().unwrap().reject_merge=true;
+            db.seed(&store,&ctx,&fence,"UPDATE app.matter_sorting SET done_at=NULL").await;
+            for i in 0..2 {
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                tx.library_lock().await.unwrap();
+                let mut inv=tx.library_projects(&memory).await.unwrap();
+                inv.source.compose_bot=Some("b".into());
+                let more=regroup::regroup(&mut tx,&svc,&workers,&mut inv,300+i+10*i64::from(invalid)).await.unwrap();
+                assert_eq!(more,i==0);
+                tx.commit().await.unwrap();
+            }
+        }
+        let codes:Vec<String>=sqlx::query_scalar("SELECT reason FROM app.library_rejections ORDER BY reason").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(codes,["invalid_result","merge_rejected"]);
+        assert_eq!(model.model.load(Ordering::SeqCst),0);
+        assert!(memory.1.lock().unwrap().is_empty());
+    }).await;
+}

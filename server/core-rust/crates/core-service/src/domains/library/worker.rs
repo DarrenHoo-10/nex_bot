@@ -268,9 +268,20 @@ pub(super) async fn draft_step(
     w: &Workers,
     c: &shelf::Chapter,
     stamp: &Value,
-    ticket: uuid::Uuid,
-    at: i64,
+    attempt: (uuid::Uuid, i64),
+    model_busy: &mut bool,
 ) -> Result<Option<Option<String>>> {
+    let (ticket, at) = attempt;
+    // Compose and review may use the same chapter slot. A fallback must
+    // claim it in exactly the same way as an initially selected model.
+    let available = !*model_busy;
+    let mut claim_model = || {
+        if !available {
+            return Err(CoreError::RateLimited);
+        }
+        *model_busy = true;
+        Ok(())
+    };
     let bot = string(&c.material["composeBot"]);
     let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
     let (mut saved, mut review) = tx.library_draft_flight(&c.id, ticket).await?;
@@ -320,6 +331,7 @@ pub(super) async fn draft_step(
         } else if f.external {
             delivery(w.0.inbox(tx, req()).await)?
         } else {
+            claim_model()?;
             delivery(w.0.model(tx, req()).await)?
         };
         if matches!(answer, Answer::Dropped) {
@@ -327,12 +339,18 @@ pub(super) async fn draft_step(
             return Ok(None);
         }
         if f.external
-            && !matches!(&answer, Answer::Pending)
-            && !matches!(&answer,Answer::Ready(v) if valid(v))
+            && matches!(&answer,Answer::Ready(v) if !valid(v) || reviewing && v["supported"]!=true)
         {
+            tx.library_rejected(&f, if reviewing { "review" } else { "compose" }, at)
+                .await?;
+            tx.library_reject_draft(&c.id, ticket).await?;
+            return Ok(None);
+        }
+        if f.external && matches!(answer, Answer::Failed | Answer::Unavailable) {
             f.external = false;
             f.started = at;
             f.polls = 0;
+            claim_model()?;
             answer = delivery(w.0.model(tx, req()).await)?;
         }
         match answer {
@@ -380,40 +398,47 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
         if r.stop.is_cancelled() || tx.batch_full() {
             break;
         }
-        last = &c.id;
         let bot = string(&c.material["composeBot"]);
         let organized = w.0.organized(&format!("library:{bot}"));
         let count = per_bot.entry(bot).or_insert(0);
         if organized && *count >= 8 || !organized && model_busy {
-            continue;
+            break;
         }
         let data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
         if prompts::tokens(&data.to_string()) > w.0.window(bot).min(5000) {
+            last = &c.id;
             continue;
         }
         tx.begin_item().await?;
-        let result = tx.library_draft(c, bot, at).await;
-        let (n, ticket) = match tx.end_item(result).await? {
-            Ok(Some(item)) => item,
-            Ok(None) | Err(CoreError::Busy | CoreError::Timeout) => continue,
-            Err(error) => return Err(error),
-        };
-        *count += 1;
-        if !organized {
-            model_busy = tx.library_draft_flight(&c.id, ticket).await?.0.is_none();
+        let result: Result<bool> = async {
+            let Some((n, ticket)) = tx.library_draft(c, bot, at).await? else {
+                return Ok(false);
+            };
+            let stamp = json!([
+                ticket,
+                inv.settings_version,
+                c.fingerprint,
+                c.material["version"],
+                c.material["settingsVersion"],
+                n
+            ]);
+            if let Some(value) =
+                draft_step(&mut tx, &svc, &w, c, &stamp, (ticket, at), &mut model_busy).await?
+            {
+                tx.library_edition(c, n, ticket, value, at).await?;
+            }
+            Ok(true)
         }
-        let stamp = json!([
-            ticket,
-            inv.settings_version,
-            c.fingerprint,
-            c.material["version"],
-            c.material["settingsVersion"],
-            n
-        ]);
-        let Some(value) = draft_step(&mut tx, &svc, &w, c, &stamp, ticket, at).await? else {
-            continue;
-        };
-        tx.library_edition(c, n, ticket, value, at).await?;
+        .await;
+        match tx.end_item(result).await? {
+            Ok(attempted) => *count += usize::from(attempted),
+            // The unclaimed ticket and any provisional changes roll back.
+            // Resume at this chapter on the next turn.
+            Err(CoreError::RateLimited) => break,
+            Err(CoreError::Busy | CoreError::Timeout) => {}
+            Err(error) => return Err(error),
+        }
+        last = &c.id;
     }
     if last != after {
         tx.library_batch_mark(&lane, last, 0).await?;
@@ -432,7 +457,6 @@ pub(super) async fn dispatch(
     data: &Value,
     stamp: &Value,
     f: &mut Flight,
-    field: &str,
 ) -> Result<Answer> {
     let purpose = "nexagent-matters";
     let instruction = prompts::instruction(purpose, data);
@@ -447,10 +471,8 @@ pub(super) async fn dispatch(
     };
     if f.external {
         match delivery(w.0.inbox(tx, request()).await)? {
-            Answer::Pending => return Ok(Answer::Pending),
-            Answer::Dropped => return Ok(Answer::Dropped),
-            Answer::Ready(v) if v[field].is_array() => return Ok(Answer::Ready(v)),
-            _ => f.external = false,
+            Answer::Failed | Answer::Unavailable => f.external = false,
+            other => return Ok(other),
         }
     }
     delivery(w.0.model(tx, request()).await)
@@ -637,11 +659,8 @@ async fn organize(
         }
     }
     batch.end(c)?;
-    let fallback = flight.external
-        && flight.result_hash.is_empty()
-        && reply
-            .as_ref()
-            .is_some_and(|a| !matches!(a,Answer::Ready(v) if v["pages"].is_array()));
+    let fallback =
+        flight.external && flight.result_hash.is_empty() && matches!(reply, Some(Answer::Failed));
     let result = if let Some(answer) = reply.filter(|_| !fallback) {
         answer
     } else {
@@ -734,7 +753,7 @@ async fn organize(
                 .collect(),
             ..Default::default()
         };
-        dispatch(tx, w, &c.bot, &data, &stamp, &mut flight, "pages").await?
+        dispatch(tx, w, &c.bot, &data, &stamp, &mut flight).await?
     };
     match result {
         Answer::Pending => {
@@ -813,6 +832,16 @@ async fn organize(
             flight.park();
             tx.library_save_flight(Some(&c.key), &flight).await?;
             Ok(Outcome::Waiting(0))
+        }
+        Answer::Ready(_) if flight.external => {
+            tx.library_rejected(&flight, "matters", at).await?;
+            tx.library_progress(c, flight.end, at, false, Some("助手整理结果无效".into()))
+                .await?;
+            Ok(Outcome::Idle)
+        }
+        Answer::Dropped => {
+            tx.library_drop_flight(&c.key, &flight, at).await?;
+            Ok(Outcome::Idle)
         }
         _ => {
             tx.library_progress(c, flight.end, at, true, None).await?;

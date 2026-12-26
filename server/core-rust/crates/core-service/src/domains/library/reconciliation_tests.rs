@@ -189,8 +189,8 @@ async fn compose_and_review_recover_without_resubmission() {
                 &workers,
                 &chapter,
                 &json!([ticket, n]),
-                ticket,
-                at,
+                (ticket, at),
+                &mut false,
             )
             .await
             .unwrap();
@@ -297,4 +297,113 @@ async fn dropped_external_input_releases_the_original_cursor_without_model_fallb
         assert_eq!(model.inbox.load(Ordering::SeqCst),1);
         assert_eq!(model.model.load(Ordering::SeqCst),0);
     }).await;
+}
+
+fn topics() -> Vec<Value> {
+    (0..10).map(|i| json!({
+        "composeBot":"b",
+        "item":{"id":format!("memory:{i}"),"kind":"topic","scope":"workspace","title":format!("主题{i}"),"content":"试验"},
+        "evidence":[{"item":{"id":format!("src-a-{i}"),"content":"甲"}},{"item":{"id":format!("src-b-{i}"),"content":"乙"}}]
+    })).collect()
+}
+
+#[tokio::test]
+async fn undelivered_chapters_share_one_model_slot_and_resume_at_first_unclaimed() {
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)").await;
+        let memory=Memory::default();
+        memory.6.lock().unwrap().materials=topics();
+        let model=Model::default();
+        model.offline.store(true,Ordering::SeqCst);
+        let state=command_tests::app(db.wid,store.clone(),&memory).with_service(Workers(Box::new(model.clone())));
+        let scheduler=JOBS.iter().find(|j|j.name=="library.drafts").unwrap().run;
+        let mut ids=topics().iter().map(|m|content::anchor(json!(["chapter",m["item"]["id"]]))).collect::<Vec<_>>();
+        ids.sort();
+        for (i,id) in ids.iter().enumerate().take(3) {
+            scheduler(Run{state:state.clone(),context:ctx.clone(),fence:fence.clone(),phase:Phase::Tick,stop:CancellationToken::new()}).await.unwrap();
+            assert_eq!(model.model.load(Ordering::SeqCst),i+1);
+            let (last,tickets):(String,i64)=sqlx::query_as("SELECT after_id,(SELECT count(*) FROM app.library_drafts) FROM app.library_batch_cursor").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(&last,id);
+            assert_eq!(tickets,i as i64+1);
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn malformed_accepted_results_are_terminal_for_drafts_and_matters() {
+    isolated(|db| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)",
+        )
+        .await;
+        let memory = Memory::default();
+        memory.6.lock().unwrap().materials = topics();
+        let model = Model::default();
+        let state = command_tests::app(db.wid, store.clone(), &memory)
+            .with_service(Workers(Box::new(model.clone())));
+        let run = || Run {
+            state: state.clone(),
+            context: ctx.clone(),
+            fence: fence.clone(),
+            phase: Phase::Tick,
+            stop: CancellationToken::new(),
+        };
+        let matters = JOBS
+            .iter()
+            .find(|j| j.name == "library.matters")
+            .unwrap()
+            .run;
+        matters(run()).await.unwrap();
+        *model.ready.lock().unwrap() = Some(json!({"malformed":true}));
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.matter_state SET next_at=0",
+        )
+        .await;
+        matters(run()).await.unwrap();
+        let result: (i64, String) =
+            sqlx::query_as("SELECT covered_until,last_error FROM app.matter_state")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(result, (123, "助手整理结果无效".into()));
+        model.invalid.store(true, Ordering::SeqCst);
+        let drafts = JOBS
+            .iter()
+            .find(|j| j.name == "library.drafts")
+            .unwrap()
+            .run;
+        for expected in [8, 10, 10] {
+            drafts(run()).await.unwrap();
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.library_drafts WHERE failures=3 AND inflight='{}'",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(n, expected);
+        }
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.library_rejections WHERE reason='invalid_result'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(model.model.load(Ordering::SeqCst), 0);
+    })
+    .await;
 }

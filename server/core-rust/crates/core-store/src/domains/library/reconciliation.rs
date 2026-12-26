@@ -20,6 +20,41 @@ impl PgWrite {
         }
     }
 
+    pub async fn library_rejected(&mut self, f: &Flight, kind: &str, at: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app.library_rejections(wid,request_key,started_at,kind,reason,rejected_at)
+            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.context().wid())
+        .bind(&f.key)
+        .bind(f.started)
+        .bind(kind)
+        .bind(if kind == "merge" {
+            "merge_rejected"
+        } else {
+            "invalid_result"
+        })
+        .bind(at)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub async fn library_reject_draft(&mut self, chapter: &str, ticket: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.library_drafts SET failures=3,inflight='{}',review_cipher='',next_at=0
+             WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
+        )
+        .bind(self.context().wid())
+        .bind(chapter)
+        .bind(ticket)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     pub async fn library_drop_draft(&mut self, chapter: &str, ticket: Uuid, at: i64) -> Result<()> {
         sqlx::query(
             "UPDATE app.library_drafts SET inflight='{}',review_cipher='',next_at=$4

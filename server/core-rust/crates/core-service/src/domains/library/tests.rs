@@ -113,6 +113,7 @@ impl RequestAuth for Auth {
 }
 #[derive(Default)]
 struct IndexFixture {
+    materials: Vec<Value>,
     notes: Vec<Value>,
     embedded: Vec<String>,
     match_text: Option<String>,
@@ -120,6 +121,7 @@ struct IndexFixture {
     change_on_embed: Option<fn(&mut Vec<Value>)>,
     page_locks: Option<Uuid>,
     blocked_moves: std::collections::HashSet<String>,
+    reject_merge: bool,
 }
 
 #[derive(Default, Clone)]
@@ -260,7 +262,9 @@ impl<T: Send> Sources<T> for Memory {
                     page: p.clone(),
                 })
                 .collect();
+            let materials = self.6.lock().unwrap().materials.clone();
             Ok(Snapshot {
+                materials,
                 workspace: "w".into(),
                 owner_user_id: "local-owner".into(),
                 enabled: true,
@@ -435,6 +439,9 @@ impl MemoryWrite<PgWrite> for Memory {
                     | "project-delete-notes"
                     | "project-unmerge-notes"
             ) {
+                return Err(CoreError::Invalid);
+            }
+            if op == "project-merge-notes" && self.6.lock().unwrap().reject_merge {
                 return Err(CoreError::Invalid);
             }
             self.1.lock().unwrap().push(json!([op, v]));
@@ -750,6 +757,8 @@ async fn library_owner_http_and_conflicting_edits() {
 #[derive(Default, Clone)]
 struct Model {
     saved: Arc<std::sync::Mutex<String>>,
+    offline: Arc<std::sync::atomic::AtomicBool>,
+    invalid: Arc<std::sync::atomic::AtomicBool>,
     second: Arc<std::sync::atomic::AtomicBool>,
     unavailable: Arc<std::sync::atomic::AtomicBool>,
     dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -771,6 +780,12 @@ impl work::Organizer<PgWrite> for Model {
     }
     fn inbox<'a>(&'a self, _: &'a mut PgWrite, r: work::Request<'a>) -> Reply<'a, work::Answer> {
         *self.saved.lock().unwrap() = r.key.into();
+        if self.offline.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(work::Answer::Failed) });
+        }
+        if self.invalid.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(work::Answer::Ready(json!({"unexpected":"invalid"}))) });
+        }
         if self.pending.load(Ordering::SeqCst) || r.purpose.starts_with("library-") {
             self.inbox.fetch_add(1, Ordering::SeqCst);
             return Box::pin(async { Ok(work::Answer::Pending) });
@@ -1263,7 +1278,10 @@ async fn pending_turns_survive_restart_and_split_mixed_reply() {
         assert_eq!(cursor().await.unwrap().1,f);
         db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0,inflight=jsonb_set(inflight,'{started}','1')").await;
         scheduler(run()).await.unwrap();
-        assert_eq!(cursor().await.unwrap().1["unknown"],true);
+        // The assistant still owns its deadline, even across a restart.
+        let waiting=cursor().await.unwrap().1;
+        assert_eq!(waiting["unknown"],false);
+        assert!(waiting["next_at"].as_i64().unwrap()<i64::MAX);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert!(!tx.library_reconciled("other").await.unwrap());
         assert!(tx.library_reconciled(string(&f["key"])).await.unwrap());

@@ -187,7 +187,7 @@ pub(super) async fn regroup(
     };
     let response = if flight.key.is_empty() {
         flight = current();
-        dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
+        dispatch(tx, w, &bot, &data, &stamp, &mut flight).await?
     } else {
         let result = poll(tx, w, &mut flight).await?;
         match result {
@@ -201,14 +201,14 @@ pub(super) async fn regroup(
                 return Ok(true);
             }
             Answer::Ready(ref v) if v["items"].is_array() => result,
-            _ if flight.external && flight.result_hash.is_empty() => {
+            Answer::Failed if flight.external && flight.result_hash.is_empty() => {
                 let previous = flight;
                 flight = current();
                 flight.range_key = previous.range_key;
                 flight.end = previous.end;
                 flight.last = previous.last;
                 flight.external = false;
-                dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
+                dispatch(tx, w, &bot, &data, &stamp, &mut flight).await?
             }
             _ => result,
         }
@@ -224,6 +224,15 @@ pub(super) async fn regroup(
             flight.park();
             tx.library_defer_sort(&mut flight, at).await?;
             return Ok(false);
+        }
+        Answer::Ready(_) if flight.external => {
+            tx.library_rejected(&flight, "regroup", at).await?;
+            tx.library_finish_sort(&flight, at).await?;
+            return Ok(true);
+        }
+        Answer::Dropped => {
+            tx.library_finish_sort(&flight, at).await?;
+            return Ok(true);
         }
         _ if !flight.range_key.is_empty() => {
             tx.library_finish_sort(&flight, at).await?;
@@ -588,7 +597,18 @@ async fn apply_merge(
     flight: &mut Flight,
     at: i64,
 ) -> Result<bool> {
-    let more = merge_step(tx, svc, inv, flight, at).await?;
+    let more = match merge_step(tx, svc, inv, flight, at).await {
+        Ok(more) => more,
+        Err(CoreError::Busy | CoreError::Timeout) => false,
+        Err(e @ (CoreError::StaleFence | CoreError::UnknownEffect)) => return Err(e),
+        Err(_) => {
+            // Previously committed pages remain in their new book. The
+            // rejected final operation cannot create an alias or undo record.
+            tx.library_rejected(flight, "merge", at).await?;
+            tx.library_finish_sort(flight, at).await?;
+            return Ok(true);
+        }
+    };
     if let Some((from, to, _)) = &flight.merge {
         for key in [from, to] {
             let book = projects::existing(inv, key).ok_or(CoreError::Conflict)?;
@@ -637,6 +657,9 @@ async fn merge_step(
             .await?;
         flight.merge_after.clone_from(id);
         attempted += 1;
+        if result == PageOutcome::Rejected {
+            return Err(CoreError::Conflict);
+        }
         if result == PageOutcome::Applied {
             moved.push(id.clone());
             remaining -= 1;
