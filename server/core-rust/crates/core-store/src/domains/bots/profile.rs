@@ -1,5 +1,24 @@
 use super::*;
 
+pub struct PreparedAvatar {
+    mime: &'static str,
+    size: i64,
+    ciphertext: String,
+}
+impl PreparedAvatar {
+    pub fn new(key: &WorkspaceCipher, data: &Value) -> Result<Self> {
+        let raw = data["data"].as_str().unwrap_or_default().trim();
+        let (mime, bytes) = avatar(raw)?;
+        let size = bytes.len() as i64;
+        drop(bytes);
+        Ok(Self {
+            mime,
+            size,
+            ciphertext: key.encrypt(raw)?,
+        })
+    }
+}
+
 impl PgWrite {
     pub async fn create_bot(
         &mut self,
@@ -55,6 +74,7 @@ impl PgWrite {
         access: &Access,
         data: &Value,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         let id = text(&data["id"], 100)?;
         if action.local_only() {
             local(access.platform.is_some())?
@@ -204,7 +224,18 @@ impl PgWrite {
     pub async fn check_avatar(&mut self, id: &str) -> Result<()> {
         self.lock_avatar_change(None, Some(id)).await
     }
-    /// D02 Avatars::dimensions must use this inside the preference write.
+    /// D02 checks the version it validated on a read snapshot after locking
+    /// both IDs, so a concurrently pruned or replaced image cannot be bound.
+    pub async fn verify_avatar_version(&mut self, id: &str, revision: &str) -> Result<()> {
+        let current=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.bot_custom_avatars
+            WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$2 AND workspace_id='personal' AND owner_user_id='local-owner')")
+            .bind(id).bind(revision).fetch_one(self.connection()).await.map_err(db_error)?;
+        if !current {
+            return Err(fail("自定义头像不存在或已过期，请重新上传"));
+        }
+        Ok(())
+    }
+    /// For callers that require the row to remain locked across a read.
     pub async fn locked_avatar_bytes(
         &mut self,
         key: &WorkspaceCipher,
@@ -219,30 +250,29 @@ impl PgWrite {
             .bind(id).bind(v).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
-    pub async fn upload_avatar(
-        &mut self,
-        links: &Ports,
-        key: &WorkspaceCipher,
-        v: &Value,
-    ) -> Result<Value> {
-        let raw = v["data"].as_str().unwrap_or_default().trim();
-        let (mime, bytes) = avatar(raw)?;
+    pub async fn upload_avatar(&mut self, links: &Ports, image: PreparedAvatar) -> Result<Value> {
+        self.lock_workflow().await?;
+        let PreparedAvatar {
+            mime,
+            size,
+            ciphertext,
+        } = image;
         self.prune_avatars().await?;
         let id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO app.bot_custom_avatars(wid,id,workspace_id,owner_user_id,mime,size,ciphertext,created_at)
         VALUES(app.current_wid(),$1,'personal','local-owner',$2,$3,$4,$5)")
-            .bind(&id).bind(mime).bind(bytes.len() as i64).bind(key.encrypt(raw)?).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+            .bind(&id).bind(mime).bind(size).bind(ciphertext).bind(now()).execute(self.connection()).await.map_err(db_error)?;
         links
             .update(
                 self,
                 &id,
                 Update::Audit {
                     action: "agent.avatar.upload",
-                    detail: json!({"mime":mime,"size":bytes.len()}),
+                    detail: json!({"mime":mime,"size":size}),
                 },
             )
             .await?;
-        Ok(json!({"id":id,"mime":mime,"size":bytes.len(),"url":format!("/api/bots/avatars/{id}")}))
+        Ok(json!({"id":id,"mime":mime,"size":size,"url":format!("/api/bots/avatars/{id}")}))
     }
     pub async fn drop_avatar(&mut self, id: &str, operation: Option<&str>) -> Result<()> {
         self.lock_avatar_change(Some(id), None).await?;
@@ -314,17 +344,23 @@ const AVATAR_REFS:&str="WITH portraits AS MATERIALIZED (
     FROM app.user_preferences WHERE wid=app.current_wid() AND key='user.avatar'
 ), refs AS MATERIALIZED (SELECT v->>'id' AS id FROM portraits WHERE v->>'kind'='custom')";
 impl<M: Send> PgTx<M> {
+    pub async fn avatar_snapshot(&mut self, id: &str) -> Result<Option<(String, String)>> {
+        if !valid_id(id) {
+            return Ok(None);
+        }
+        sqlx::query_as("SELECT ciphertext,xmin::text FROM app.bot_custom_avatars
+            WHERE wid=app.current_wid() AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner'")
+            .bind(id).fetch_optional(self.connection()).await.map_err(db_error)
+    }
     pub async fn avatar_bytes(
         &mut self,
         key: &WorkspaceCipher,
         id: &str,
     ) -> Result<(&'static str, Vec<u8>)> {
-        let absent = || error(404, "头像不存在");
-        if !valid_id(id) {
-            return Err(absent());
-        }
-        let encoded=sqlx::query_scalar::<_,String>("SELECT ciphertext FROM app.bot_custom_avatars WHERE wid=app.current_wid() AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner'")
-            .bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(absent)?;
+        let (encoded, _) = self
+            .avatar_snapshot(id)
+            .await?
+            .ok_or_else(|| error(404, "头像不存在"))?;
         avatar(&key.decrypt(&encoded)?)
     }
 }

@@ -88,6 +88,7 @@ impl PgWrite {
         action: &str,
         id: &str,
     ) -> Result<Preview> {
+        self.lock_workflow().await?;
         if !matches!(action, "delete" | "reset_memory" | "archive") {
             return Err(fail("无效操作"));
         }

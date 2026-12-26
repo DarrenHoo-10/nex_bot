@@ -16,7 +16,7 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::bots::{Cleaners, SWEEP},
+    domains::bots::{Cleaners, PreparedAvatar, SWEEP},
     postgres::{PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
@@ -139,10 +139,15 @@ async fn avatar_get(
     LegacyPath(id): LegacyPath<String>,
 ) -> std::result::Result<Response, ApiError> {
     let service = state.service::<Bots>()?;
-    let (mime, bytes) = authorized_read(&state, &ctx, &method, Action::Avatar, Some(&id))
+    let (encoded, _) = authorized_read(&state, &ctx, &method, Action::Avatar, Some(&id))
         .await?
-        .avatar_bytes(&service.cipher, &id)
-        .await?;
+        .avatar_snapshot(&id)
+        .await?
+        .ok_or_else(|| error(404, "头像不存在"))?;
+    let (mime, bytes) =
+        tokio::task::spawn_blocking(move || avatar(&service.cipher.decrypt(&encoded)?))
+            .await
+            .map_err(|_| CoreError::Internal)??;
     Ok((
         [
             ("content-type", mime),
@@ -224,8 +229,24 @@ async fn command(
     user(&ctx)?;
     let service = state.service::<Bots>()?;
     let hooks = service.links.as_ref();
-    let data = &input.value;
     let store = state.store()?;
+    if action == Action::Upload {
+        authorized_read(&state, &ctx, &method, action, None).await?;
+        let cipher = service.cipher.clone();
+        let image = tokio::task::spawn_blocking(move || PreparedAvatar::new(&cipher, &input.value))
+            .await
+            .map_err(|_| CoreError::Internal)??;
+        let mut tx = store.write(&ctx, &fence).await?;
+        tx.lock_workflow().await?;
+        hooks
+            .authorize(&mut tx, action, None)
+            .await?
+            .check(action, method.as_str(), None)?;
+        let reply = tx.upload_avatar(hooks, image).await?;
+        tx.commit().await?;
+        return Ok(ok(reply));
+    }
+    let data = &input.value;
     let target = match action {
         Action::Create | Action::Upload | Action::Execute => None,
         Action::Preview => data["botId"].as_str(),
@@ -233,12 +254,7 @@ async fn command(
     };
     let mut tx = store.write(&ctx, &fence).await?;
     // Authorizers may take row locks too. Always enter the shared queue first.
-    if matches!(
-        action,
-        Action::Create | Action::Model | Action::Approval | Action::Archive | Action::Execute
-    ) {
-        tx.lock_workflow().await?;
-    }
+    tx.lock_workflow().await?;
     let access = hooks.authorize(&mut tx, action, target).await?;
     access.check(action, method.as_str(), target)?;
     let reply = match action {
@@ -250,7 +266,6 @@ async fn command(
         | Action::Model => ok(tx
             .update_bot(hooks, &service.cipher, action, &access, data)
             .await?),
-        Action::Upload => ok(tx.upload_avatar(hooks, &service.cipher, data).await?),
         Action::Preview => {
             let id = text(&data["botId"], 100)?;
             let kind = data["action"].as_str().unwrap_or_default();

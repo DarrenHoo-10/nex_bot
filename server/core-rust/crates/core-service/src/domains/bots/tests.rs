@@ -1497,3 +1497,106 @@ async fn present_requires_a_fresh_probe_grace_period_and_continuous_reservation(
         assert_eq!(audit,(2,0,0));
     }).await;
 }
+
+#[tokio::test]
+async fn reproduce_unsorted_avatar_deadlock_then_swap_bot_and_account_safely() {
+    use crate::domains::identity::{self, Avatars, CustomAvatars};
+    struct Picture;
+    impl CustomAvatars for Picture {
+        fn dimensions(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+            assert!(bytes.starts_with(b"\x89PNG"));
+            Some((32, 32))
+        }
+    }
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let state = state.with_service(Avatars(Arc::new(Picture)));
+        let app = crate::http::router(&[ROUTES, identity::ROUTES], state.clone());
+        let a = upload(&app).await;
+        let b = upload(&app).await;
+        let bot = create(&app, "swapping").await;
+        // Old path locked new before old. Both first locks must have
+        // succeeded before either second lock is attempted.
+        let lock = "SELECT id FROM app.bot_custom_avatars WHERE wid=$1 AND id=$2 FOR UPDATE";
+        let mut first = db.admin.begin().await.unwrap();
+        let mut second = db.admin.begin().await.unwrap();
+        for (tx, picture) in [(&mut first, &a), (&mut second, &b)] {
+            sqlx::query("SET LOCAL lock_timeout='4s'")
+                .execute(&mut **tx)
+                .await
+                .unwrap();
+            sqlx::query(lock)
+                .bind(db.wid)
+                .bind(picture)
+                .fetch_one(&mut **tx)
+                .await
+                .unwrap();
+        }
+        let (l, r) = tokio::join!(
+            sqlx::query(lock)
+                .bind(db.wid)
+                .bind(&b)
+                .fetch_one(&mut *first),
+            sqlx::query(lock)
+                .bind(db.wid)
+                .bind(&a)
+                .fetch_one(&mut *second)
+        );
+        let failures: Vec<_> = [l, r].into_iter().filter_map(|r| r.err()).collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].as_database_error().unwrap().code().as_deref(),
+            Some("40P01")
+        );
+        first.rollback().await.unwrap();
+        second.rollback().await.unwrap();
+        let change = |id: &str, pic: &str, version: i64| {
+            post_json(
+                &app,
+                "owner",
+                "/api/bots/appearance",
+                json!({"id":id,"appearance":{"kind":"custom","id":pic},"version":version}),
+            )
+        };
+        let account = |pic: &str, version: i64| {
+            post_json(
+                &app,
+                "owner",
+                "/api/user/avatar",
+                json!({"appearance":{"kind":"custom","id":pic},"version":version}),
+            )
+        };
+        // Both images remain valid even when the two replacements serialize.
+        for (id, pic) in [
+            (create(&app, "retain-a").await, &a),
+            (create(&app, "retain-b").await, &b),
+        ] {
+            assert_eq!(change(&id, pic, 0).await.0, 200);
+        }
+        assert_eq!(change(&bot, &a, 0).await.0, 200);
+        assert_eq!(account(&b, 0).await.0, 200);
+        let (bot_result, user_result) = tokio::join!(change(&bot, &b, 1), account(&a, 1));
+        assert_eq!((bot_result.0, user_result.0), (200, 200));
+        let store = state.store().unwrap();
+        let (_, version) = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .avatar_snapshot(&a)
+            .await
+            .unwrap()
+            .unwrap();
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "UPDATE app.bot_custom_avatars SET created_at=created_at+1",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.lock_avatar_change(Some(&b), Some(&a)).await.unwrap();
+        assert!(tx.verify_avatar_version(&a, &version).await.is_err());
+    })
+    .await;
+}

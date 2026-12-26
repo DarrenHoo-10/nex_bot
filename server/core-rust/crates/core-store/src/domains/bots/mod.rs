@@ -4,6 +4,7 @@ mod lifecycle;
 pub use lifecycle::{Cleaners, Work};
 mod objects;
 mod profile;
+pub use profile::PreparedAvatar;
 mod skill;
 use crate::{
     ReadTx, WriteTx,
