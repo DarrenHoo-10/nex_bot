@@ -17,6 +17,8 @@ struct Terminal {
     opened: bool,
     outstanding: usize,
     send: mpsc::Sender<Packet>,
+    // Hold one slot for a close even when data fills the stream.
+    close: Option<mpsc::OwnedPermit<Packet>>,
     bytes: Arc<Semaphore>,
 }
 impl Terminal {
@@ -34,6 +36,11 @@ impl Terminal {
         self.send
             .try_send(Packet(m, permit))
             .map_err(|_| CoreError::Busy)
+    }
+    fn finish(&mut self, v: Value) {
+        if let Some(permit) = self.close.take() {
+            permit.send(Packet(Message::Text(v.to_string().into()), None));
+        }
     }
     fn text(&self, v: Value) -> Result<()> {
         self.packet(Message::Text(v.to_string().into()))
@@ -82,8 +89,9 @@ impl Hub {
             .filter(|t| t.device == d && t.socket == socket)
         {
             if t.packet(remap(bytes, t.sid)).is_err() {
-                let _ = t.text(json!({"type":"term.closed","sid":t.sid,"reason":"overflow"}));
+                t.finish(json!({"type":"term.closed","sid":t.sid,"reason":"overflow"}));
                 terms.streams.remove(&id);
+                drop(terms);
                 let _ = self.frame(d, socket, json!({"type":"cli.term.close","sid":id}));
             } else {
                 t.outstanding = t.outstanding.saturating_add(bytes.len() - 5)
@@ -106,7 +114,7 @@ impl Hub {
             "cli.term.opened" if !t.opened => {
                 size(&v)?;
                 t.opened = true;
-                t.observe |= v["observe"] != false;
+                t.observe |= v["observe"] == true;
                 json!({"type":"term.opened","sid":t.sid,"req":t.req,"cols":v["cols"],"rows":v["rows"],"observe":t.observe})
             }
             "cli.term.size" => {
@@ -127,8 +135,14 @@ impl Hub {
             }
             _ => return Ok(()),
         };
-        if t.text(frame).is_err() || remove {
+        if remove {
+            t.finish(frame);
             terms.streams.remove(&id);
+        } else if t.text(frame).is_err() {
+            t.finish(json!({"type":"term.closed","sid":t.sid,"reason":"overflow"}));
+            terms.streams.remove(&id);
+            drop(terms);
+            let _ = self.frame(d, socket, json!({"type":"cli.term.close","sid":id}));
         }
         Ok(())
     }
@@ -139,12 +153,15 @@ impl Hub {
         if req.encode_utf16().count() > 64 {
             return Err(CoreError::Invalid);
         }
-        let observe = v["observe"].as_bool().ok_or(CoreError::Invalid)?;
+        let observe = match v.get("observe") {
+            Some(o) => o.as_bool().ok_or(CoreError::Invalid)?,
+            None => false,
+        };
         size(v)?;
         let socket = {
             let links = self.links()?;
             let link = links.get(d).ok_or(err(CliErrorCode::DeviceOffline))?;
-            if !link.ready && !observe {
+            if !link.installed || !link.ready && !observe {
                 return Err(CoreError::Busy);
             }
             link.socket
@@ -156,7 +173,16 @@ impl Hub {
         let id = terms.next.checked_add(1).ok_or(CoreError::Busy)?;
         terms.next = id;
         let sid = id;
-        self.frame(d,socket,json!({"type":"cli.term.open","ref":r,"sid":id,"cols":v["cols"],"rows":v["rows"],"observe":observe}))?;
+        let close = send
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| CoreError::Busy)?;
+        let bytes = terms
+            .streams
+            .values()
+            .find(|t| t.owner == owner)
+            .map(|t| t.bytes.clone())
+            .unwrap_or_else(|| Arc::new(Semaphore::new(1024 * 1024)));
         terms.streams.insert(
             id,
             Terminal {
@@ -169,22 +195,29 @@ impl Hub {
                 opened: false,
                 outstanding: 0,
                 send: send.clone(),
-                bytes: Arc::new(Semaphore::new(1024 * 1024)),
+                close: Some(close),
+                bytes,
             },
         );
+        drop(terms);
+        if let Err(e)=self.frame(d,socket,json!({"type":"cli.term.open","ref":r,"sid":id,"cols":v["cols"],"rows":v["rows"],"observe":observe})){self.terms()?.streams.remove(&id);return Err(e);}
         let h = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(15)).await;
-            if let Ok(mut terms) = h.terms()
-                && terms.streams.get(&id).is_some_and(|t| !t.opened)
-                && let Some(t) = terms.streams.remove(&id)
-            {
+            let expired = h.terms().ok().and_then(|mut terms| {
+                if terms.streams.get(&id).is_some_and(|t| !t.opened) {
+                    terms.streams.remove(&id)
+                } else {
+                    None
+                }
+            });
+            if let Some(mut t) = expired {
                 let _ = h.frame(
                     &t.device,
                     t.socket,
                     json!({"type":"cli.term.close","sid":id}),
                 );
-                let _=t.text(json!({"type":"error","code":"unknown","req":t.req,"message":"terminal open timed out"}));
+                t.finish(json!({"type":"error","code":"unknown","req":t.req,"message":"terminal open timed out"}));
             }
         });
         Ok(())
@@ -198,34 +231,65 @@ impl Hub {
         let Some(t) = terms.streams.get_mut(&id).filter(|t| t.owner == owner) else {
             return Ok(());
         };
-        if !self.current(&t.device, t.socket) {
-            return Err(err(CliErrorCode::DeviceOffline));
-        }
+        let device = t.device.clone();
+        let socket = t.socket;
+        let opened = t.opened;
+        let observe = t.observe;
         if let Some(b) = input {
-            if !t.opened {
+            drop(terms);
+            if !opened {
                 return Ok(());
             }
-            if t.observe {
+            if observe {
                 return Err(err(CliErrorCode::ReadOnly));
             }
-            if !self.links()?.get(&t.device).is_some_and(|l| l.ready) {
+            let ready = self
+                .links()?
+                .get(&device)
+                .filter(|l| l.socket == socket)
+                .map(|l| l.ready)
+                .ok_or(err(CliErrorCode::DeviceOffline))?;
+            if !ready {
                 return Err(CoreError::Busy);
             }
-            return self.gateway()?.cli_send(&t.device, t.socket, remap(b, id));
+            return self
+                .gateway()?
+                .cli_send(&device, socket, remap(b, id))
+                .map_err(|e| {
+                    if e == CoreError::Forbidden {
+                        err(CliErrorCode::DeviceOffline)
+                    } else {
+                        e
+                    }
+                });
         }
         let msg = match string(v, "type")? {
             "term.close" => {
-                let _ = self.frame(
-                    &t.device,
-                    t.socket,
-                    json!({"type":"cli.term.close","sid":id}),
-                );
                 terms.streams.remove(&id);
+                drop(terms);
+                let _ = self.frame(&device, socket, json!({"type":"cli.term.close","sid":id}));
                 return Ok(());
             }
-            "term.resize" if !t.observe && t.opened => {
+            "term.resize" => {
+                drop(terms);
+                if observe || !opened {
+                    return Ok(());
+                }
+                let ready = self
+                    .links()?
+                    .get(&device)
+                    .filter(|l| l.socket == socket)
+                    .map(|l| l.ready)
+                    .ok_or(err(CliErrorCode::DeviceOffline))?;
+                if !ready {
+                    return Err(CoreError::Busy);
+                }
                 size(v)?;
-                json!({"type":"cli.term.resize","sid":id,"cols":v["cols"],"rows":v["rows"]})
+                return self.frame(
+                    &device,
+                    socket,
+                    json!({"type":"cli.term.resize","sid":id,"cols":v["cols"],"rows":v["rows"]}),
+                );
             }
             "term.credit" => {
                 let n = v["bytes"]
@@ -241,26 +305,26 @@ impl Hub {
             }
             _ => return Err(CoreError::Invalid),
         };
-        self.frame(&t.device, t.socket, msg)
+        drop(terms);
+        self.frame(&device, socket, msg)
     }
     pub(super) fn close_terms(&self, id: Uuid) {
+        let mut closes = Vec::new();
         if let Ok(mut terms) = self.terms() {
             terms.streams.retain(|sid, t| {
                 if t.owner == id {
-                    let _ = self.frame(
-                        &t.device,
-                        t.socket,
-                        json!({"type":"cli.term.close","sid":sid}),
-                    );
+                    closes.push((t.device.clone(), t.socket, *sid));
                     false
                 } else if t.socket == id {
-                    let _ =
-                        t.text(json!({"type":"term.closed","sid":t.sid,"reason":"device_offline"}));
+                    t.finish(json!({"type":"term.closed","sid":t.sid,"reason":"device_offline"}));
                     false
                 } else {
                     true
                 }
-            })
+            });
+        }
+        for (device, socket, sid) in closes {
+            let _ = self.frame(&device, socket, json!({"type":"cli.term.close","sid":sid}));
         }
     }
 }
@@ -282,4 +346,34 @@ mod tests {
         b.push(1);
         assert!(decode(&b, 1).is_err())
     }
+}
+
+#[tokio::test]
+async fn reserved_close_survives_slow_reader_and_errors_match_wire() {
+    let (send, mut rx) = mpsc::channel(2);
+    let close = Some(send.clone().try_reserve_owned().unwrap());
+    let mut t = Terminal {
+        owner: Uuid::new_v4(),
+        socket: Uuid::new_v4(),
+        device: "d".into(),
+        req: "r".into(),
+        sid: 1,
+        observe: false,
+        opened: true,
+        outstanding: 0,
+        send,
+        close,
+        bytes: Arc::new(Semaphore::new(1024)),
+    };
+    t.text(json!({"type":"term.size"})).unwrap();
+    assert_eq!(t.text(json!({"type":"term.size"})), Err(CoreError::Busy));
+    t.finish(json!({"type":"term.closed","sid":1,"reason":"overflow"}));
+    rx.recv().await.unwrap();
+    let Message::Text(v) = rx.recv().await.unwrap().0 else {
+        panic!()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&v).unwrap()["reason"],
+        "overflow"
+    );
 }

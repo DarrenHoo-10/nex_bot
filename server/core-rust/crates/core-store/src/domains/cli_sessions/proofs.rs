@@ -17,6 +17,10 @@ impl PgWrite {
         items: &[Value],
         c: &WorkspaceCipher,
     ) -> Result<bool> {
+        // Codex answer envelopes are indistinguishable from a fresh user input.
+        if session_key(key).is_some_and(|(_, r)| r.starts_with("codex:")) {
+            return Ok(false);
+        }
         let mut users = items
             .iter()
             .filter(|v| v["kind"] == "user" && v["queued"] != true)
@@ -25,11 +29,11 @@ impl PgWrite {
             return Ok(false);
         }
         users.sort_by_key(|v| v["ts"].as_i64());
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('entry',q.id,'wb',q.workbench_id,'status',q.status,'body',q.body,'client',q.client_message_id,'at',o.created_at,'previous',p.previous_ids)
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('entry',q.id,'wb',q.workbench_id,'body',q.body,'client',q.client_message_id,'at',o.created_at,'previous',p.previous_ids)
  FROM app.cli_agent_outbox q JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id
  JOIN app.cli_agent_workbench w ON w.wid=q.wid AND w.id=q.workbench_id
  LEFT JOIN app.cli_input_proofs p ON p.wid=q.wid AND p.entry_id=q.id
- WHERE q.wid=app.current_wid() AND q.session_key=$1 AND q.status IN ('uncertain','claimed','sent') AND q.seq<>0
+ WHERE q.wid=app.current_wid() AND q.session_key=$1 AND q.status IN ('uncertain','sent') AND q.seq<>0 AND o.op IN ('send','steer')
  AND q.revises_message_id IS NULL AND w.pending_handoff_json IS NULL AND w.deleted_at IS NULL
  ORDER BY q.seq,q.id LIMIT 500 FOR UPDATE OF q")
  .bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
@@ -42,9 +46,9 @@ impl PgWrite {
             }
             for item in &users {
                 let id = field(item, "id")?;
-                let same_id = item["clientMessageId"] == row["client"];
-                if item["clientMessageId"].is_string() && !same_id
-                    || row["status"] != "uncertain" && !same_id
+                // Timestamps and identical text alone cannot identify a dispatch.
+                if item["clientMessageId"].as_str().is_none_or(str::is_empty)
+                    || item["clientMessageId"] != row["client"]
                     || row["previous"]
                         .as_array()
                         .is_some_and(|ids| ids.contains(&item["id"]))

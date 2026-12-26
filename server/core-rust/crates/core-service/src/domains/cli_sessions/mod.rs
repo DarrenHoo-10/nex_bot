@@ -1,14 +1,41 @@
 //! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
+mod answer;
+mod environment;
+pub use environment::Environment;
 mod files;
 mod http;
 mod media;
 pub use files::{Files, Resources};
+mod forward;
 mod launch;
+// Construct a fresh future on each attempt, allowing the inbound frame
+// and the per-socket round to be borrowed mutably until that attempt ends.
+macro_rules! retry_busy {
+    ($work:expr) => {{
+        let mut delays = [10, 40, 160].into_iter();
+        loop {
+            match (($work).await, delays.next()) {
+                (Err(CoreError::Busy), Some(ms)) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await
+                }
+                (result, _) => break result,
+            }
+        }
+    }};
+}
+mod lifecycle;
 mod link;
+mod nex;
 mod pi_time;
 mod queries;
+mod recovery;
+mod segments;
+mod steering;
 mod stream;
+mod switch;
 mod tasks;
+mod teams;
+pub use teams::TeamHooks;
 mod terminal;
 mod timeline;
 use super::devices::Gateway;
@@ -54,14 +81,58 @@ pub trait Extensions: Send + Sync {
         device: &'a str,
         call: &'a Call,
     ) -> Pending<'a, ()>;
+    /// Stage team recovery in the same transaction as the dedup checkpoint.
+    /// Implementations may enqueue work, but must not call the device here.
+    fn turn<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _key: &'a str,
+        _event: &'a Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Verify that the workers are exclusively owned by these lead segments.
+    /// On deletion D23 must fence new assignments until lifecycle() settles.
+    fn workers<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _lead: &'a [String],
+        _delete: bool,
+    ) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn lifecycle<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _action: &'a str,
+        _result: &'a Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// Cross-domain DCP calls. Implementations authorize the live device, ref,
     /// command and request id before invoking D23, D16, D10, D27 or D26.
-    fn handle<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, Value>;
+    fn handle<'a>(
+        &'a self,
+        device: &'a str,
+        socket: Uuid,
+        frame: Value,
+    ) -> Pending<'a, ExtensionReply>;
+    /// D04 must pin this to socket and acknowledge sink.send, not merely
+    /// mpsc admission. A dropped writer or a replaced socket is an error.
+    fn write_result<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, ()>;
 }
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
+    #[cfg(test)]
+    test_frames: OnceLock<mpsc::Sender<(String, Uuid, Value)>>,
+    cards: nex::Cards,
+    nex_scope: nex::Scope,
+    boot_ms: i64,
+    dropped_frames: std::sync::atomic::AtomicU64,
+    segment_ids: Mutex<segments::ShortIds>,
     queries: Mutex<queries::PendingReads>,
+    teams: OnceLock<Arc<dyn TeamHooks>>,
     assistance: OnceLock<Arc<dyn Assistance>>,
     drafts: Mutex<HashMap<String, i64>>,
     files: OnceLock<Files>,
@@ -80,10 +151,12 @@ struct Inner {
 struct Link {
     socket: Uuid,
     round: Option<Uuid>,
+    installed: bool,
     ready: bool,
     cap: CliAgentsCapability,
     tx: mpsc::Sender<Value>,
     sessions: HashMap<String, Value>,
+    generations: HashMap<String, Uuid>,
 }
 fn err(code: CliErrorCode) -> CoreError {
     CoreError::Cli {
@@ -126,7 +199,15 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         Ok(Self(Arc::new(Inner {
+            #[cfg(test)]
+            test_frames: OnceLock::new(),
+            cards: Mutex::default(),
+            nex_scope: OnceLock::new(),
+            boot_ms: now_ms(),
+            dropped_frames: Default::default(),
+            segment_ids: Mutex::default(),
             queries: Mutex::default(),
+            teams: OnceLock::new(),
             assistance: OnceLock::new(),
             drafts: Mutex::default(),
             files: OnceLock::new(),
@@ -178,8 +259,21 @@ impl Hub {
         let _ = self.0.events.send(Arc::new(v));
     }
     fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
+        #[cfg(test)]
+        if let Some(tx) = self.0.test_frames.get() {
+            return tx
+                .try_send((d.to_owned(), socket, v))
+                .map_err(|_| CoreError::Busy);
+        }
         self.gateway()?
             .cli_send(d, socket, Message::Text(v.to_string().into()))
+            .map_err(|e| {
+                if e == CoreError::Forbidden {
+                    CoreError::Busy
+                } else {
+                    e
+                }
+            })
     }
     fn call(&self) -> Call {
         Call {
@@ -224,7 +318,53 @@ impl Hub {
             socket,
             json!({"type":"cli.op","opId":op.id,"op":op.op,"args":op.args,"deadlineMs":op.timeout}),
         )
-        .map_err(|_| CoreError::UnknownEffect)
+    }
+
+    /// The producer owns the commit-to-admission interval. Dropping the
+    /// HTTP future cannot strand a committed reservation in that interval.
+    async fn commit_dispatch(
+        &self,
+        tx: PgWrite,
+        op: Dispatch,
+        socket: Uuid,
+        call: &Call,
+    ) -> Result<()> {
+        call.check()?;
+        let h = self.clone();
+        let call = call.clone();
+        tokio::spawn(async move {
+            let id = op.id.clone();
+            tx.commit().await?;
+            let result = async {
+                call.check()?;
+                tokio::select! {
+                    _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+                    _=tokio::time::sleep_until(call.deadline)=>return Err(CoreError::Timeout),
+                    r=h.register_images(&op.args)=>r?,
+                }
+                call.check()?;
+                if !h.current(&op.device, socket) {
+                    return Err(CoreError::Busy);
+                }
+                h.dispatch(op, socket)
+            }
+            .await;
+            if let Err(error) = result {
+                // Gateway::cli_send errors are definite rejections by try_send.
+                // Once admitted, only the receipt or reconciliation can settle it.
+                retry_busy!(async {
+                    let mut tx = h.write(&h.0.job, &h.call()).await?;
+                    tx.lock_workflow().await?;
+                    tx.cli_unsent(&id, socket, &h.0.cipher).await?;
+                    tx.commit().await
+                })?;
+                h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| CoreError::UnknownEffect)?
     }
     async fn awake(
         &self,
@@ -266,17 +406,35 @@ impl Hub {
         args: Value,
         call: &Call,
     ) -> Result<Value> {
+        self.op_pinned(ctx, source, (device, None), op, args, call)
+            .await
+    }
+    async fn op_pinned(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        target: (&str, Option<Uuid>),
+        op: &str,
+        args: Value,
+        call: &Call,
+    ) -> Result<Value> {
+        let (device, pinned) = target;
         self.check(ctx)?;
         if source.is_empty() || !device_id(device) || !args.is_object() {
             return Err(CoreError::Invalid);
         }
-        if !queries::read_only(op, &args) || matches!(op, "dirs" | "attach") {
+        if pinned.is_none() && (!queries::read_only(op, &args) || matches!(op, "dirs" | "attach")) {
             self.awake(ctx, device, source, call).await?
         }
         let (socket, via) = {
             let links = self.links()?;
             let link = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
-            if !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt") {
+            if pinned.is_some_and(|socket| socket != link.socket) {
+                return Err(err(CliErrorCode::Busy));
+            }
+            if !link.installed
+                || !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt")
+            {
                 return Err(err(CliErrorCode::Busy));
             }
             launch::validate(ctx, &link.cap, op, &args)?;
@@ -322,41 +480,41 @@ impl Hub {
             Reservation::New(id) => id,
         };
         let mut args = args;
-        if source.starts_with("triage_answer:") {
-            args.as_object_mut()
-                .ok_or(CoreError::Invalid)?
-                .remove("_triageDecision");
+        if op == "start"
+            && let Some(fields) = args.as_object_mut()
+        {
+            fields.remove("parentId");
         }
         if matches!(op, "send" | "steer") {
             self.deliver_media(&mut tx, device, &mut args).await?
         }
-        let mut notify = self.0.receipts.subscribe();
-        call.check()?;
-        tx.commit().await?;
-        // No automatic send carries media. Avoid a suspension point between
-        // committing its intent and queueing the frame on this exact socket.
-        if source.starts_with("supervision:") || source.starts_with("triage_answer:") {
-            if call.check().is_err() || !self.current(device, socket) {
-                let mut tx = self.write(&self.0.job, &self.call()).await?;
-                tx.lock_workflow().await?;
-                tx.cli_unsent_automatic(source, &id).await?;
-                tx.commit().await?;
-                return Err(err(CliErrorCode::DeviceOffline));
-            }
-        } else {
-            call.check()?;
-            self.register_images(&args).await?;
-        }
-        self.dispatch(
+        let notify = self.0.receipts.subscribe();
+        self.commit_dispatch(
+            tx,
             Dispatch {
                 device: device.into(),
-                id,
+                id: id.clone(),
                 op: op.into(),
                 args,
                 timeout,
             },
             socket,
-        )?;
+            call,
+        )
+        .await?;
+        self.wait_op(ctx, (device, socket), &id, timeout, call, notify)
+            .await
+    }
+    async fn wait_op(
+        &self,
+        ctx: &WorkspaceContext,
+        target: (&str, Uuid),
+        id: &str,
+        timeout: i64,
+        call: &Call,
+        mut notify: watch::Receiver<u64>,
+    ) -> Result<Value> {
+        let (device, socket) = target;
         let until = call
             .deadline
             .min(Instant::now() + Duration::from_millis(timeout as u64));
@@ -374,11 +532,24 @@ impl Hub {
                 .store
                 .read(ctx)
                 .await?
-                .cli_receipt(source, None, &self.0.cipher)
+                .cli_receipt_by_op(id, &self.0.cipher)
                 .await
             {
                 Ok(Some(v)) => return Ok(v),
-                Err(CoreError::UnknownEffect) => {}
+                Err(CoreError::UnknownEffect) => {
+                    if self
+                        .0
+                        .store
+                        .read(ctx)
+                        .await?
+                        .cli_op_status(id)
+                        .await?
+                        .as_deref()
+                        != Some("sent")
+                    {
+                        return Err(CoreError::UnknownEffect);
+                    }
+                }
                 Ok(None) => return Err(CoreError::NotFound),
                 Err(e) => return Err(e),
             }
@@ -391,6 +562,11 @@ impl Hub {
         b: &Value,
         call: &Call,
     ) -> Result<Value> {
+        let resolved = self.0.store.read(ctx).await?.cli_resolve_board(key).await?;
+        let key = resolved
+            .as_ref()
+            .and_then(|b| b["session_key"].as_str())
+            .unwrap_or(key);
         let (device, reference) = split(key)?;
         let mut body = b.clone();
         let text = string(&body, "text")?;
@@ -436,7 +612,12 @@ impl Hub {
         };
         if let Some(fields) = body.as_object_mut() {
             fields.remove("recoverTerminal");
-            fields.insert("actor".into(), json!(if human { "user" } else { "core" }));
+            if human {
+                fields.insert("actor".into(), json!("user"));
+                fields.remove("noQueueFallback");
+            } else if !fields.contains_key("actor") {
+                fields.insert("actor".into(), json!("core"));
+            }
         }
         if let Some(id) = recovery {
             body["recoverTerminal"] = id
@@ -446,7 +627,40 @@ impl Hub {
         if !human && tx.cli_paused().await? {
             return Err(err(CliErrorCode::Paused));
         }
-        let v = tx.cli_submit(key, &body, &self.0.cipher).await?;
+        if !human
+            && body["delivery"] == "steer"
+            && body["actor"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("team:"))
+        {
+            return self.team_steer(tx, key, body, call).await;
+        }
+        let hooks = self.0.teams.get().filter(|_| human);
+        let (v, created) = tx.cli_submit_once(key, &body, &self.0.cipher).await?;
+        if created && let Some(hooks) = hooks {
+            hooks.team_user_input(&mut tx, key).await?;
+        }
+        if body["delivery"] == "steer" && v["status"] == "pending" && v["version"] == 1 {
+            let (socket, via) = self.ready_steer(key)?;
+            let active = self
+                .links()?
+                .get(device)
+                .and_then(|l| l.sessions.get(key))
+                .is_some_and(|s| s["state"] != "idle");
+            if active {
+                let id = string(&v, "messageId")?;
+                let mut op = tx
+                    .cli_claim_for(key, socket, via.as_deref(), &self.0.cipher, Some(id))
+                    .await?
+                    .ok_or(CoreError::Busy)?;
+                if matches!(op.op.as_str(), "send" | "steer") {
+                    self.deliver_media(&mut tx, device, &mut op.args).await?;
+                }
+                self.commit_dispatch(tx, op, socket, call).await?;
+                self.publish_queue(key).await?;
+                return self.wait_delivery(ctx, id, call).await;
+            }
+        }
         if let Some(text) = body["text"]
             .as_str()
             .filter(|s| s.contains("/api/cli-agents/images/"))
@@ -455,10 +669,40 @@ impl Hub {
             self.deliver_media(&mut tx, device, &mut image_args).await?;
         }
         tx.commit().await?;
-        let _ = self.pump(key).await;
+        let immediate = body["delivery"] != "queue";
+        if v["status"] == "pending" {
+            let _ = self.pump(key).await;
+        }
         self.publish_queue(key).await?;
-        Ok(v)
+        if immediate {
+            self.wait_delivery(ctx, string(&v, "messageId")?, call)
+                .await
+        } else {
+            Ok(v)
+        }
     }
+    async fn wait_delivery(&self, ctx: &WorkspaceContext, id: &str, call: &Call) -> Result<Value> {
+        let mut changed = self.0.receipts.subscribe();
+        let until = call.deadline.min(Instant::now() + Duration::from_secs(80));
+        loop {
+            let (v, waiting) = self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_delivery(id, &self.0.cipher)
+                .await?;
+            if !waiting {
+                return Ok(v);
+            }
+            tokio::select! {
+                _=call.cancel.cancelled()=>return Err(CoreError::UnknownEffect),
+                _=tokio::time::sleep_until(until)=>return Err(CoreError::UnknownEffect),
+                _=changed.changed()=>{}
+            }
+        }
+    }
+
     async fn publish_queue(&self, key: &str) -> Result<()> {
         let q = self
             .0
@@ -477,20 +721,39 @@ impl Hub {
             let Some(l) = links.get(d).filter(|l| l.ready) else {
                 return Ok(());
             };
-            let Some(s) = l.sessions.get(key) else {
-                return Ok(());
-            };
-            (l.socket, s["sendVia"].as_str().map(str::to_owned))
+            (
+                l.socket,
+                l.sessions
+                    .get(key)
+                    .and_then(|s| s["sendVia"].as_str())
+                    .map(str::to_owned),
+            )
         };
         let mut tx = self.write(&self.0.job, &self.call()).await?;
         if let Some(mut op) = tx
             .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
             .await?
         {
-            self.deliver_media(&mut tx, d, &mut op.args).await?;
+            if matches!(op.op.as_str(), "start" | "continue") {
+                let links = self.links()?;
+                let l = links
+                    .get(d)
+                    .filter(|l| l.socket == socket && l.ready)
+                    .ok_or(CoreError::Busy)?;
+                launch::validate(&self.0.job, &l.cap, &op.op, &op.args)?;
+            } else {
+                if !self
+                    .links()?
+                    .get(d)
+                    .is_some_and(|l| l.socket == socket && l.ready && l.sessions.contains_key(key))
+                {
+                    return Err(CoreError::Busy);
+                }
+                self.deliver_media(&mut tx, d, &mut op.args).await?;
+            }
+            self.commit_dispatch(tx, op, socket, &self.call()).await?;
+        } else {
             tx.commit().await?;
-            self.register_images(&op.args).await?;
-            self.dispatch(op, socket)?;
         }
         Ok(())
     }
@@ -561,6 +824,9 @@ impl Sessions for Hub {
                 Action::Op { device, op, args } => {
                     self.op(ctx, source, &device, &op, args, call).await
                 }
+                Action::TeamReceipt { key, actor } => {
+                    self.team_receipt(ctx, &key, source, &actor, call).await
+                }
                 Action::Receipt => self
                     .0
                     .store
@@ -625,7 +891,17 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    let more = tx.cli_expire().await?;
+                    let h = run.state.service::<Hub>()?;
+                    if h.0.teams.get().is_some() {
+                        tx.lock_workflow().await?;
+                    }
+                    let expired = tx.cli_expire().await?;
+                    let more = expired.len() == 100;
+                    if let Some(hooks) = h.0.teams.get() {
+                        for (key, id) in expired {
+                            hooks.team_request_closed(&mut tx, &key, &id).await?;
+                        }
+                    }
                     tx.commit().await?;
                     if !more {
                         break;
@@ -639,26 +915,58 @@ pub const JOBS: &[jobs::Job] = &[
         name: "cli.queue",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(1)),
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;
+                let restart = matches!(run.phase, jobs::Phase::Recover);
+                if restart {
+                    let mut recovery = run.state.store()?.write(&run.context, &run.fence).await?;
+                    recovery.cli_end_producer(None, h.0.boot_ms).await?;
+                    recovery.commit().await?;
+                    let mut cursor = String::new();
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        let next = tx.cli_boot_page(&cursor, &h.0.cipher).await?;
+                        tx.commit().await?;
+                        let Some(after) = next else { break };
+                        cursor = after;
+                    }
+                }
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    let more = tx
-                        .cli_recover(matches!(run.phase, jobs::Phase::Recover))
-                        .await?;
+                    let more = tx.cli_recover(restart, &h.0.cipher).await?;
+                    let more = if restart {
+                        tx.cli_reap_nex_cards(h.0.boot_ms).await? || more
+                    } else {
+                        more
+                    };
                     tx.commit().await?;
                     if !more {
                         break;
                     }
                 }
-                let devices = h
-                    .links()?
-                    .iter()
-                    .filter(|(_, l)| l.ready)
-                    .map(|(d, _)| d.clone())
-                    .collect::<Vec<_>>();
+                if restart {
+                    let mut cursor = String::new();
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        let next = tx.cli_restore_launches(&cursor, &h.0.cipher).await?;
+                        tx.commit().await?;
+                        let Some(after) = next else { break };
+                        cursor = after;
+                    }
+                }
+                h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                let (devices, archived) = h.overview_devices()?;
+                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                let changed = tx.cli_update_overview(&devices, &archived).await?;
+                tx.commit().await?;
+                if let Some(value) = changed {
+                    h.emit(Hub::summary_frame(value));
+                }
+                if !devices.is_empty() {
+                    h.cleanup_abandoned(&devices).await?;
+                }
                 for key in
                     h.0.store
                         .read(&run.context)
@@ -675,5 +983,7 @@ pub const JOBS: &[jobs::Job] = &[
         },
     },
 ];
+#[cfg(test)]
+mod nex_tests;
 #[cfg(test)]
 mod tests;

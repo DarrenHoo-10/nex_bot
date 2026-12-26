@@ -53,7 +53,11 @@ fn entry(mut row: Value, cipher: &WorkspaceCipher) -> Result<Value> {
     }
     if v["status"] == "failed" {
         v["errorMessage"] = json!("发送失败");
-        v["errorCode"] = row["error_code"].take()
+        if let Ok(code) =
+            serde_json::from_value::<core_wire::public::CliErrorCode>(row["error_code"].clone())
+        {
+            v["errorCode"] = json!(code);
+        }
     }
     Ok(v)
 }
@@ -66,18 +70,41 @@ pub struct Dispatch {
     pub timeout: i64,
 }
 
-pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 500";
+pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 200";
 
 pub(super) const READY_HEADS: &str = "SELECT w.session_key FROM app.cli_agent_workbench w JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id
- JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
- JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed','uncertain') ORDER BY CASE WHEN status IN ('claimed','uncertain') THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
- WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0
- AND (s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
+ LEFT JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
+ JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed') ORDER BY CASE WHEN status='claimed' THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
+ WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND NOT EXISTS(SELECT FROM app.cli_board_changes g WHERE g.wid=w.wid AND g.workbench_id=w.id) AND w.archived=0 AND q.paused=0
+ AND (h.delivery='steer' AND s.state IN ('running','waiting') OR h.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
+ AND (w.pending_handoff_json IS NOT NULL OR s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
 
 impl<M> PgTx<M> {
+    pub async fn cli_entry_view(&mut self, id: &str, c: &WorkspaceCipher) -> Result<Value> {
+        let row: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::NotFound)?;
+        Ok(json!({"entry":entry(row,c)?}))
+    }
     pub async fn cli_queue(&mut self, key: &str, cipher: &WorkspaceCipher) -> Result<Value> {
-        let (wb,k,p,reason):(String,String,i64,Option<String>)=sqlx::query_as("SELECT w.id,coalesce(w.session_key,''),coalesce(q.paused,0),q.pause_reason FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id WHERE w.wid=app.current_wid() AND (w.id=$1 OR w.session_key=$1) AND w.deleted_at IS NULL ORDER BY w.updated_at DESC,w.legacy_seq DESC LIMIT 1")
- .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
+        let board:Option<(String,Option<String>,i64,Option<String>)>=sqlx::query_as("SELECT w.id,w.session_key,coalesce(q.paused,0),q.pause_reason FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id WHERE w.wid=app.current_wid() AND (w.id=$1 OR w.session_key=$1) AND w.deleted_at IS NULL ORDER BY w.updated_at DESC,w.legacy_seq DESC LIMIT 1")
+ .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((wb, k, p, reason)) = board else {
+            if session_key(key).is_none() || !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1)").bind(key).fetch_one(self.connection()).await.map_err(db_error)? {
+                return Err(CoreError::NotFound);
+            }
+            let id = hash(key);
+            return Ok(json!({"workbenchId":id,"sessionKey":key,"paused":false,"entries":[]}));
+        };
+        // The old parser rejects both null and empty session keys.
+        let k = k
+            .filter(|k| session_key(k).is_some())
+            .ok_or(CoreError::NotFound)?;
         let rows: Vec<Value> = sqlx::query_scalar(LIVE_ENTRIES)
             .bind(&wb)
             .fetch_all(self.connection())
@@ -90,13 +117,46 @@ impl<M> PgTx<M> {
         Ok(view)
     }
     pub async fn cli_send_receipt(&mut self, key: &str, req: &str, client: &str) -> Result<Value> {
-        let (id,status,version):(String,String,i64)=sqlx::query_as("SELECT id,status,version FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND client_message_id=$3")
+        let (id,status,version,op):(String,String,i64,Option<String>)=sqlx::query_as("SELECT id,status,version,op_id FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND client_message_id=$3")
  .bind(key).bind(req).bind(client).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
-        let mut v = json!({"messageId":id,"operationId":null,"status":public_status(&status),"version":version,"queued":!matches!(status.as_str(),"sent"|"confirmed")});
+        let mut v = json!({"messageId":id,"operationId":op,"status":public_status(&status),"version":version,"queued":!matches!(status.as_str(),"sent"|"confirmed")});
         if status == "failed" {
             v["errorMessage"] = json!("发送失败")
         }
         Ok(v)
+    }
+    pub async fn cli_delivery(&mut self, id: &str, c: &WorkspaceCipher) -> Result<(Value, bool)> {
+        let row: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(o) FROM app.cli_agent_outbox o WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::NotFound)?;
+        let status = field(&row, "status")?;
+        let queued = !matches!(status, "sent" | "confirmed");
+        let mut v = json!({"messageId":id,"operationId":row["op_id"],"version":row["version"],"status":public_status(status),"queued":queued,"turn":0,"started":!queued});
+        let mut waiting = status == "claimed";
+        if matches!(status, "sent" | "pending") {
+            let b: Value = c.decrypt_json(field(&row, "body")?)?;
+            if status == "sent" {
+                for k in ["delivery", "nativeQueued", "held"] {
+                    if let Some(value) = b.get(k) {
+                        v[k] = value.clone()
+                    }
+                }
+            }
+            waiting |= status == "pending" && b["afterInterrupt"].is_string();
+        } else if status == "failed" {
+            v["errorMessage"] = json!("发送失败");
+            if let Ok(code) =
+                serde_json::from_value::<core_wire::public::CliErrorCode>(row["error_code"].clone())
+            {
+                v["errorCode"] = json!(code);
+            }
+        }
+        Ok((v, waiting))
     }
     pub async fn cli_heads(&mut self, devices: &[String]) -> Result<Vec<String>> {
         sqlx::query_scalar(READY_HEADS)
@@ -108,6 +168,11 @@ impl<M> PgTx<M> {
 }
 impl PgWrite {
     pub async fn cli_board_id(&mut self, key: &str) -> Result<String> {
+        if let Some(board) = self.cli_resolve_board(key).await? {
+            let id = field(&board, "id")?;
+            self.cli_lock_board(id).await?;
+            return Ok(id.to_owned());
+        }
         let s:Value=sqlx::query_scalar("SELECT to_jsonb(s) FROM app.cli_agent_sessions s WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         if let Some(id)=sqlx::query_scalar("SELECT id FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND session_key=$1 AND deleted_at IS NULL ORDER BY updated_at DESC,legacy_seq DESC LIMIT 1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?{return Ok(id)}
         let id = uid();
@@ -121,6 +186,14 @@ impl PgWrite {
         b: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
+        self.cli_submit_once(key, b, cipher).await.map(|(v, _)| v)
+    }
+    pub async fn cli_submit_once(
+        &mut self,
+        key: &str,
+        b: &Value,
+        cipher: &WorkspaceCipher,
+    ) -> Result<(Value, bool)> {
         let value = text(b)?;
         if let Some(ranges) = b.get("pasteRanges") {
             paste_layout(value, ranges)?;
@@ -135,24 +208,55 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         let wb = self.cli_board_id(key).await?;
+        if self.cli_changing(&wb).await? {
+            return Err(CoreError::Busy);
+        }
+        let board = self.cli_lock_board(&wb).await?;
+        let key = field(&board, "session_key")?;
+        if board["pending_handoff_json"].is_string()
+            && (b["delivery"] == "steer"
+                || b["regenerate"] == true
+                || b.get("claudeSettings").is_some())
+        {
+            return Err(CoreError::Busy);
+        }
         let shape = fingerprint(key, b)?;
         let digest = hash(&shape);
         if let Some(fp)=sqlx::query_scalar::<_,String>("SELECT fingerprint FROM app.cli_agent_send_requests WHERE wid=app.current_wid() AND request_id=$1").bind(req).fetch_optional(self.connection()).await.map_err(db_error)?{
  if fp!=shape&&fp!=digest{return Err(CoreError::Conflict)}
- return self.cli_send_receipt(key,req,client).await.map_err(|e|if e==CoreError::NotFound{CoreError::Conflict}else{e})
+ return self.cli_send_receipt(key,req,client).await.map(|v|(v,false)).map_err(|e|if e==CoreError::NotFound{CoreError::Conflict}else{e})
  }
         if let Some(prior)=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND client_message_id=$2 AND status<>'withdrawn'").bind(&wb).bind(client).fetch_optional(self.connection()).await.map_err(db_error)?{
  let stored:Value=cipher.decrypt_json(field(&prior,"body")?)?;
  if stored["claudeSettings"]!=b["claudeSettings"]||key.contains(":codex:")&&(stored["text"]!=b["text"]||prior["session_key"]!=key)||b["regenerate"]==true&&(stored["regenerate"]!=true||stored["text"]!=b["text"]||prior["revises_message_id"]!=b["revisesMessageId"]){return Err(CoreError::Conflict)}
- return self.cli_send_receipt(field(&prior,"session_key")?,field(&prior,"request_id")?,client).await
+ return self.cli_send_receipt(field(&prior,"session_key")?,field(&prior,"request_id")?,client).await.map(|v|(v,false))
  }
         let state: String = sqlx::query_scalar(
-            "SELECT state FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1",
+            "SELECT coalesce((SELECT state FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1),'stopped')",
         )
         .bind(key)
         .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
+        if b["delivery"] == "send"
+            && b["regenerate"] != true
+            && board["pending_handoff_json"].is_null()
+        {
+            if state == "stopped" {
+                return Err(CoreError::Cli {
+                    code: core_wire::public::CliErrorCode::Stopped,
+                    message: "".into(),
+                });
+            }
+            if matches!(state.as_str(), "running" | "waiting") && b.get("claudeSettings").is_none()
+            {
+                let compact:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND seq=0 AND status IN ('pending','claimed'))")
+                    .bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?;
+                if !compact {
+                    return Err(device_busy());
+                }
+            }
+        }
         if b["regenerate"] == true {
             if !matches!(state.as_str(), "running" | "waiting") {
                 return Err(CoreError::Cli {
@@ -160,18 +264,14 @@ impl PgWrite {
                     message: "".into(),
                 });
             }
-            let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND (revises_message_id=$2 AND status NOT IN ('failed','withdrawn') OR status IN ('claimed','uncertain')))")
+            let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND (revises_message_id=$2 AND status NOT IN ('failed','withdrawn') OR status='claimed'))")
  .bind(&wb).bind(field(b,"revisesMessageId")?).fetch_one(self.connection()).await.map_err(db_error)?;
             if exists {
                 return Err(device_busy());
             }
         }
-        if b["delivery"] == "steer"
-            && state == "waiting"
-            && b.get("questionId").is_none()
-            && b["interruptWaiting"] != true
-        {
-            return Err(device_busy());
+        if b["delivery"] == "steer" {
+            self.cli_guidance(key, b, value).await?;
         }
         if b["delivery"]=="steer"&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped')")
  .bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?{return Err(device_busy())}
@@ -185,7 +285,7 @@ impl PgWrite {
  ON CONFLICT(wid,workbench_id) DO UPDATE SET next_seq=q.next_seq+1,updated_at=$3 RETURNING next_seq-1")
  .bind(&wb).bind(key).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO app.cli_agent_outbox(wid,id,workbench_id,session_key,seq,client_message_id,request_id,body,revises_message_id,delivery,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$10)")
- .bind(&id).bind(wb).bind(key).bind(seq).bind(client).bind(req).bind(cipher.encrypt_json(b)?).bind(b["revisesMessageId"].as_str()).bind(field(b,"delivery")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+ .bind(&id).bind(&wb).bind(key).bind(seq).bind(client).bind(req).bind(cipher.encrypt_json(b)?).bind(b["revisesMessageId"].as_str()).bind(field(b,"delivery")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query(
             "INSERT INTO app.cli_agent_send_requests VALUES(app.current_wid(),$1,$2,$3,$4)",
         )
@@ -196,7 +296,9 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
-        self.cli_send_receipt(key, req, client).await
+        self.cli_send_receipt(key, req, client)
+            .await
+            .map(|v| (v, true))
     }
     pub async fn cli_claim(
         &mut self,
@@ -205,19 +307,63 @@ impl PgWrite {
         via: Option<&str>,
         cipher: &WorkspaceCipher,
     ) -> Result<Option<Dispatch>> {
+        self.cli_claim_for(key, socket, via, cipher, None).await
+    }
+    pub async fn cli_claim_for(
+        &mut self,
+        key: &str,
+        socket: Uuid,
+        via: Option<&str>,
+        cipher: &WorkspaceCipher,
+        expected: Option<&str>,
+    ) -> Result<Option<Dispatch>> {
         let (device, r) = session_key(key).ok_or(CoreError::Invalid)?;
         let wb = self.cli_board_id(key).await?;
+        let board = self.cli_lock_board(&wb).await?;
+        if board["session_key"] != key || self.cli_changing(&wb).await? {
+            return Ok(None);
+        }
+        let handoff = board["pending_handoff_json"].is_string();
+        if handoff && board["archived"] == 0 {
+            let first:Option<String>=sqlx::query_scalar("SELECT o.id FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q USING(wid,workbench_id) WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND q.paused=0 AND o.status='pending' AND o.seq<>0 AND NOT EXISTS(SELECT FROM app.cli_agent_outbox b WHERE b.wid=o.wid AND b.workbench_id=o.workbench_id AND b.status='claimed') ORDER BY o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
+            .bind(&wb).fetch_optional(self.connection()).await.map_err(db_error)?;
+            let Some(entry) = first else { return Ok(None) };
+            if let Some(start) = self
+                .cli_launch_handoff(&board, socket, cipher, Some(&entry))
+                .await?
+            {
+                return Ok(Some(start));
+            }
+            let pending = handoff::pending(&board, cipher)?;
+            if pending["startedKey"] != key || pending["resumeOpId"].is_string() {
+                return Ok(None);
+            }
+        }
         let row:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(o)||jsonb_build_object('state',s.state) FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q ON o.wid=q.wid AND o.workbench_id=q.workbench_id JOIN app.cli_agent_sessions s ON o.wid=s.wid AND o.session_key=s.key
  JOIN app.cli_agent_workbench w ON w.wid=o.wid AND w.id=o.workbench_id
- WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND o.session_key=$2 AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0 AND o.status IN ('pending','uncertain','claimed')
- ORDER BY CASE WHEN o.status IN ('claimed','uncertain') THEN 0 WHEN o.revises_message_id IS NOT NULL OR o.delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
- .bind(wb).bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
+ WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND o.session_key=$2 AND w.archived=0 AND q.paused=0 AND o.status IN ('pending','claimed')
+        AND ($3::text IS NULL OR o.id=$3 OR o.status='claimed')
+        AND (o.status<>'pending' OR o.delivery='steer' AND s.state IN ('running','waiting') OR o.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
+ ORDER BY CASE WHEN o.status='claimed' THEN 0 WHEN o.revises_message_id IS NOT NULL OR o.delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
+ .bind(wb).bind(key).bind(expected).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(row) = row else { return Ok(None) };
         let steer = row["delivery"] == "steer";
         if row["status"] != "pending" {
             return Ok(None);
         }
-        let b: Value = cipher.decrypt_json(field(&row, "body")?)?;
+        let mut b: Value = cipher.decrypt_json(field(&row, "body")?)?;
+        if handoff {
+            if row["seq"] == 0 {
+                return Ok(None);
+            }
+            self.cli_pending_send(&board, &mut b, cipher).await?;
+        }
+        if expected.is_some_and(|id| row["id"] != id)
+            || recovery::strict(&row, &b)
+                && (expected.is_none() || !steer || row["state"] != "running")
+        {
+            return Ok(None);
+        }
         let replace = b["regenerate"] == true;
         if replace && !matches!(row["state"].as_str(), Some("running" | "waiting")) {
             return Err(CoreError::Conflict);
@@ -229,21 +375,39 @@ impl PgWrite {
             return Ok(None);
         }
 
-        let mut args = json!({"ref":r,"text":text(&b)?});
+        let after = b["afterInterrupt"].is_string();
+        if after
+            && (b["afterInterrupt"] != json!(socket)
+                || !matches!(row["state"].as_str(), Some("idle" | "waiting"))
+                || self.cli_pending_card(key).await?)
+        {
+            self.cli_return_entry(&row, &b, cipher).await?;
+            return Ok(None);
+        }
+        if steer && !after {
+            if let Err(error) = self.cli_guidance(key, &b, text(&b)?).await {
+                if expected.is_none() && matches!(error, CoreError::Cli { .. }) {
+                    self.cli_return_entry(&row, &b, cipher).await?;
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        } else if !replace && self.cli_pending_card(key).await? {
+            return Ok(None);
+        }
+        let mut args = json!({"ref":r,"text":text(&b)?,"clientMessageId":row["client_message_id"]});
         let mut op = if steer && row["state"] == "running" {
             "steer"
         } else {
             "send"
         };
         let mut timeout = 70000;
-        if let Some(question) = b["questionId"].as_str() {
-            if !steer || row["state"] != "waiting" {
-                return Err(CoreError::Conflict);
-            }
-            args = json!({"id":question,"decision":"deny","message":format!("用户取消了当前提问，改为以下指示：\n{}",text(&b)?)});
-            if self.cli_answer(&args, cipher).await? != key {
-                return Err(CoreError::Conflict);
-            }
+        if b["interruptWaiting"] == true {
+            op = "interrupt";
+            args = json!({"ref":r});
+            timeout = 10000;
+        } else if let Some(question) = b["questionId"].as_str() {
+            args = json!({"id":question,"decision":"deny","message":steering::guidance(text(&b)?)});
             op = "answer";
             timeout = 10000;
         } else if row["seq"] == 0 {
@@ -265,7 +429,9 @@ impl PgWrite {
             }
         }
         let entry = field(&row, "id")?;
-        self.cli_baseline(key, entry).await?;
+        if !r.starts_with("codex:") && matches!(op, "send" | "steer") {
+            self.cli_baseline(key, entry).await?;
+        }
         let req = Operation {
             actor: b["actor"].as_str().unwrap_or("user"),
             device,
@@ -280,7 +446,12 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         };
         sqlx::query("UPDATE app.cli_agent_outbox SET status='claimed',op_id=$2,updated_at=$3,version=version+1 WHERE wid=app.current_wid() AND id=$1").bind(entry).bind(&id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-        self.cli_pastes(key, &id, &b, cipher).await?;
+        if handoff {
+            self.cli_record_first(&board, entry, &id, cipher).await?
+        }
+        if matches!(op, "send" | "steer") {
+            self.cli_pastes(key, &id, &b, cipher).await?;
+        }
         Ok(Some(Dispatch {
             device: device.into(),
             op: op.into(),
@@ -290,12 +461,16 @@ impl PgWrite {
         }))
     }
     pub async fn cli_clear_pause(&mut self, wb: &str, retain: bool) -> Result<()> {
+        if retain {
+            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=1,pause_reason='uncertain_retained',updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason IN ('failed','uncertain') AND EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status='pending')")
+            .bind(wb).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        }
         sqlx::query("WITH pending AS (SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending') AS more)
  UPDATE app.cli_agent_queue_state q SET
  paused=CASE WHEN more AND ($2 OR pause_reason='uncertain_retained') THEN 1 ELSE 0 END,
  pause_reason=CASE WHEN more AND ($2 OR pause_reason='uncertain_retained') THEN 'uncertain_retained' END,
- updated_at=$3 FROM pending WHERE q.wid=app.current_wid() AND workbench_id=$1 AND (pause_reason IN ('failed','uncertain','uncertain_retained') OR $2 AND paused=0)
- AND NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND (status='uncertain' OR (status='failed' AND seq<>0)))")
+ updated_at=$3 FROM pending WHERE q.wid=app.current_wid() AND workbench_id=$1 AND pause_reason IN ('failed','uncertain','uncertain_retained')
+ AND NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND ((more AND status='uncertain') OR (status='failed' AND seq<>0)))")
  .bind(wb).bind(retain).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
@@ -340,6 +515,7 @@ impl PgWrite {
         if let Some(retry) = shape.get("retry") {
             let old = old.ok_or(CoreError::Conflict)?;
             if old["status"] != "failed"
+                || old["error_code"] == "unknown"
                 || old["id"] != retry["entryId"]
                 || old["version"] != retry["expectedVersion"]
             {
@@ -367,16 +543,23 @@ impl PgWrite {
     ) -> Result<Value> {
         if action == "queue/resume" {
             let key = field(data, "key")?;
-            let n=sqlx::query("UPDATE app.cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND (session_key=$1 OR workbench_id=$1) AND pause_reason IS DISTINCT FROM 'uncertain'")
- .bind(key).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-            if n.rows_affected() == 0 {
-                return Err(CoreError::Conflict);
-            }
+            let session:String=sqlx::query_scalar("UPDATE app.cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND (session_key=$1 OR workbench_id=$1) AND pause_reason IS DISTINCT FROM 'switching' RETURNING session_key")
+ .bind(key).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Conflict)?;
+            sqlx::query(
+                "DELETE FROM app.cli_turn_wait WHERE wid=app.current_wid() AND session_key=$1",
+            )
+            .bind(session)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
             return Ok(json!({"ok":true}));
         }
         let id = field(data, "entryId")?;
         let version = counter(&data["expectedVersion"])?;
         let row:Value=sqlx::query_scalar("SELECT to_jsonb(o) FROM app.cli_agent_outbox o WHERE wid=app.current_wid() AND id=$1 FOR UPDATE").bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
+        if self.cli_changing(field(&row, "workbench_id")?).await? {
+            return Err(CoreError::Busy);
+        }
         if action == "queue/steer"
             && matches!(
                 row["status"].as_str(),
@@ -389,6 +572,7 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         if row["version"] != version
+            || (action != "queue/withdraw" && row["error_code"] == "unknown")
             || !matches!(
                 (action, row["status"].as_str()),
                 ("queue/withdraw", Some("pending" | "failed" | "uncertain"))
@@ -398,41 +582,61 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
+        let mut b: Value = cipher.decrypt_json(field(&row, "body")?)?;
+        if action != "queue/withdraw"
+            && (recovery::strict(&row, &b)
+                || b["actor"].as_str().is_some_and(|a| a.starts_with("bot:")))
+        {
+            return Err(CoreError::Invalid);
+        }
         if action == "queue/steer" {
-            let state: Option<String> = sqlx::query_scalar(
-                "SELECT state FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1",
-            )
-            .bind(field(&row, "session_key")?)
-            .fetch_optional(self.connection())
-            .await
-            .map_err(db_error)?;
-            if state.as_deref() != Some("running")
-                && !(state.as_deref() == Some("waiting") && data.get("questionId").is_some())
-            {
+            let key = field(&row, "session_key")?;
+            if b.get("claudeSettings").is_some() {
+                return Err(CoreError::Busy);
+            }
+            if data.get("key").is_some() && data["key"] != key {
                 return Err(CoreError::Conflict);
             }
-            if let Some(expected) = data["expectedTurnId"].as_str() {
-                let last:Option<String>=sqlx::query_scalar("SELECT turn_id FROM app.cli_agent_turns WHERE wid=app.current_wid() AND session_key=$1 AND outcome='open' ORDER BY started_at DESC,legacy_seq DESC LIMIT 1").bind(field(&row,"session_key")?).fetch_optional(self.connection()).await.map_err(db_error)?;
-                if last.as_deref() != Some(expected) {
-                    return Err(CoreError::Conflict);
+            let state:String=sqlx::query_scalar("SELECT s.state FROM app.cli_agent_sessions s JOIN app.cli_agent_workbench w ON w.wid=s.wid AND w.session_key=s.key AND w.deleted_at IS NULL
+            JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id AND q.paused=0
+            WHERE s.wid=app.current_wid() AND s.key=$1 AND w.id=$2 AND w.pending_handoff_json IS NULL FOR UPDATE OF s,q")
+            .bind(key).bind(field(&row,"workbench_id")?).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Busy)?;
+            if let Some(expected) = data["expectedTurnId"]
+                .as_str()
+                .filter(|_| key.contains(":codex:"))
+            {
+                if state != "running" {
+                    return Err(CoreError::Cli {
+                        code: core_wire::public::CliErrorCode::TurnChanged,
+                        message: "".into(),
+                    });
+                }
+                self.cli_expected_turn(key, expected, cipher).await?;
+                b["expectedTurnId"] = json!(expected)
+            }
+            self.cli_guidance(key, data, text(&b)?).await?;
+            if state == "idle" {
+                return Ok(json!({"entry":entry(row,cipher)?}));
+            }
+            b["fromQueue"] = json!(true);
+            for k in ["questionId", "interruptWaiting"] {
+                if let Some(v) = data.get(k) {
+                    b[k] = v.clone()
                 }
             }
         }
-        let mut b: Value = cipher.decrypt_json(field(&row, "body")?)?;
-        if action == "queue/steer" && data["questionId"].is_string() {
-            b["questionId"] = data["questionId"].clone();
-        }
         if action == "queue/edit" {
-            b["text"] = json!(text(data)?);
-            if let Some(m) = b.as_object_mut() {
-                m.remove("pasteRanges");
-            }
+            b = steering::edit_body(&b, text(data)?)
         }
         let updated:Value=sqlx::query_scalar("UPDATE app.cli_agent_outbox AS q SET status=CASE WHEN $2='queue/withdraw' THEN 'withdrawn' WHEN $2='queue/edit' THEN 'pending' ELSE status END,op_id=CASE WHEN $2='queue/edit' THEN NULL ELSE op_id END,error_code=CASE WHEN $2='queue/edit' THEN NULL ELSE error_code END,
- delivery=CASE WHEN $2='queue/steer' THEN 'steer' ELSE delivery END,body=$3,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 RETURNING to_jsonb(q)")
+ delivery=CASE WHEN $2='queue/steer' THEN 'steer' WHEN $2='queue/edit' AND delivery='steer' THEN 'queue' ELSE delivery END,body=$3,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 RETURNING to_jsonb(q)")
  .bind(id).bind(action).bind(cipher.encrypt_json(&b)?).bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
         if action == "queue/withdraw" {
-            self.cli_clear_pause(field(&row, "workbench_id")?, row["status"] == "uncertain")
+            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped' AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status IN ('pending','claimed'))")
+            .bind(field(&row,"workbench_id")?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            self.cli_withdraw_pending(id, field(&row, "workbench_id")?, cipher)
+                .await?;
+            self.cli_clear_pause(field(&row, "workbench_id")?, false)
                 .await?
         }
         Ok(json!({"entry":entry(updated,cipher)?}))
@@ -450,4 +654,17 @@ mod tests {
         assert_eq!(public_status("uncertain"), "claimed");
         assert!(text(&json!({"text":"中".repeat(12000)})).is_err())
     }
+}
+
+#[test]
+fn failed_queue_entry_omits_absent_error_code() {
+    let wire: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D25/legacy-wire.json")).unwrap();
+    let c = WorkspaceCipher::from_root(&[1; 32], None).unwrap();
+    let body = c.encrypt_json(&json!({"text":"test"})).unwrap();
+    let row = json!({"id":"first","client_message_id":"a","delivery":"queue","status":"failed","version":1,"seq":1,"created_at":1,"updated_at":1,"error_code":null,"body":body});
+    assert_eq!(
+        entry(row, &c).unwrap(),
+        wire["server"][0]["queue"]["entries"][0]
+    );
 }

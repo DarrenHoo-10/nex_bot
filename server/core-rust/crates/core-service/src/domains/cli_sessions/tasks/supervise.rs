@@ -142,13 +142,15 @@ fn answer(questions: &Value, answers: &Value) -> Result<String> {
 impl Hub {
     /// A triage card belongs to Core. Only explicit user answers may
     /// generate text. A device question must still use the normal answer op.
-    pub async fn answer_triage(
+    pub(in super::super) async fn answer_triage(
         &self,
         ctx: &WorkspaceContext,
         b: &Value,
         call: &Call,
     ) -> Result<Option<Value>> {
-        self.owner(ctx, call).await?;
+        // The authenticated HTTP change handler is the only public entry.
+        self.check(ctx)?;
+        call.check()?;
         let id = string(b, "id")?;
         let mut tx = self.write(ctx, call).await?;
         tx.lock_workflow().await?;
@@ -161,27 +163,63 @@ impl Hub {
             "allow" => Some(answer(&card["questions"], &b["answers"])?),
             _ => return Err(CoreError::Invalid),
         };
-        // The answer is stored only as part of reserving its send. Offline
-        // and busy calls before reservation must not pin a choice.
-        if let Some(text) = text {
-            tx.commit().await?;
-            self.op(
-                ctx,
-                &format!("triage_answer:{id}"),
+        let op = if let Some(text) = text {
+            let args = json!({"ref":r,"text":text});
+            // Bind the private choice to the reservation, never to the wire payload.
+            let mut reservation = args.clone();
+            reservation["_triageDecision"] = b.clone();
+            let socket = self
+                .links()?
+                .get(device)
+                .filter(|l| l.installed && l.ready)
+                .ok_or(err(CliErrorCode::DeviceOffline))?
+                .socket;
+            let source = format!("triage_answer:{id}");
+            let timeout = timeout_ms("send");
+            let req = Operation {
                 device,
-                "send",
-                json!({"ref":r,"text":text,"_triageDecision":b}),
-                call,
-            )
-            .await?;
-            // cli.reply also closes the card for responses after a timeout.
-            return Ok(Some(json!({"outcome":"sent"})));
-        }
-        tx.cli_answer(b, &self.0.cipher).await?;
-        tx.cli_resolve(id, device, "nexbot").await?;
-        tx.commit().await?;
-        self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
-        Ok(Some(json!({"outcome":"dismissed"})))
+                op: "send",
+                actor: ctx.session().map_or("core", |s| s.id.as_str()),
+                source: &source,
+                args: &reservation,
+                socket,
+                timeout,
+                via: None,
+            };
+            let Reservation::New(op) = tx.cli_reserve(&req, &self.0.cipher).await? else {
+                return Err(CoreError::Conflict);
+            };
+            Some((
+                socket,
+                Dispatch {
+                    device: device.into(),
+                    id: op,
+                    op: "send".into(),
+                    args,
+                    timeout,
+                },
+            ))
+        } else {
+            tx.cli_reserve_triage_decision(id, &key, b, &self.0.cipher)
+                .await?;
+            None
+        };
+        let outcome = if let Some((socket, op)) = op {
+            let notify = self.0.receipts.subscribe();
+            let op_id = op.id.clone();
+            let timeout = op.timeout;
+            self.commit_dispatch(tx, op, socket, call).await?;
+            self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
+            self.wait_op(ctx, (device, socket), &op_id, timeout, call, notify)
+                .await?;
+            "sent"
+        } else {
+            tx.commit().await?;
+            self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
+            "dismissed"
+        };
+        self.publish_summary().await?;
+        Ok(Some(json!({"outcome":outcome})))
     }
 
     fn typing(&self, key: &str) -> Result<bool> {
@@ -240,16 +278,16 @@ impl Hub {
         let Some(socket) = self
             .links()?
             .get(device)
-            .filter(|l| l.ready)
+            .filter(|l| l.installed && l.ready)
             .map(|l| l.socket)
         else {
             return Ok(skip("offline"));
         };
         let page = match self
-            .op(
+            .op_pinned(
                 ctx,
                 &source,
-                device,
+                (device, Some(socket)),
                 "read",
                 json!({"ref":r,"limit":40}),
                 call,
@@ -335,10 +373,10 @@ impl Hub {
             }
             if verdict["on"] == "user" {
                 let Ok(fresh) = self
-                    .op(
+                    .op_pinned(
                         ctx,
                         &source,
-                        device,
+                        (device, Some(socket)),
                         "read",
                         json!({"ref":r,"limit":40}),
                         call,
@@ -394,10 +432,10 @@ impl Hub {
             "[来自自动监督，不是用户本人]\n{}",
             wake(action["reason"].as_str().unwrap_or(""))
         );
-        self.op(
+        self.op_pinned(
             ctx,
             &source,
-            device,
+            (device, Some(socket)),
             "send",
             json!({"ref":r,"text":text}),
             call,

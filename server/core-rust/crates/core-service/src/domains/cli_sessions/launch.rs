@@ -40,6 +40,18 @@ pub(super) fn validate(
                 if !ENGINES.contains(&e) || !http::valid_cwd(string(args, "cwd")?) {
                     return Err(CoreError::Invalid);
                 }
+                let modes = [
+                    args.get("worktree").is_some(),
+                    args["createDir"] == true,
+                    args.get("branch").is_some(),
+                    args.get("forkFrom").is_some(),
+                ];
+                if modes.into_iter().filter(|m| *m).count() > 1
+                    || (args.get("branchDirty").is_some() || args["branchCreate"] == true)
+                        && args.get("branch").is_none()
+                {
+                    return Err(CoreError::Invalid);
+                }
                 if let Some(fork) = args.get("forkFrom") {
                     if fork
                         .as_str()
@@ -128,7 +140,13 @@ pub(super) fn validate(
                 require("permissions")?;
                 match mode.as_str() {
                     Some("full" | "ask") => {}
-                    Some("edits" | "plan" | "auto" | "readonly") => require("permissionModes")?,
+                    Some("readonly") if matches!(engine, "codex" | "pi") => {
+                        require("permissionModes")?
+                    }
+                    Some("edits") if engine != "codex" => require("permissionModes")?,
+                    Some("plan") if matches!(engine, "claude" | "zcode") => {
+                        require("permissionModes")?
+                    }
                     _ => return Err(CoreError::Invalid),
                 }
             }
@@ -149,5 +167,34 @@ mod tests {
         for s in ["-x", "a..b", "a.lock", "a//b", "a b"] {
             assert!(!branch(s))
         }
+    }
+}
+
+#[test]
+fn permission_modes_and_exclusive_start_choices_follow_legacy_parser() {
+    let wire: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D25/legacy-wire.json")).unwrap();
+    let (ctx, _) = core_store::test_support::workspace(Uuid::new_v4(), 1);
+    let cap=CliAgentsCapability::parse(&json!({"version":1,"engines":ENGINES,"features":["permissions","permissionModes","dirs","gitBranch"],"terminal":{"name":"herdr-core","version":"1","ready":true}})).unwrap();
+    for e in ENGINES {
+        for p in ["full", "ask", "readonly", "edits", "plan"] {
+            let args = json!({"engine":e,"cwd":"/demo","permissions":p});
+            assert_eq!(
+                validate(&ctx, &cap, "start", &args).is_ok(),
+                wire["permissions"][e]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(p))
+            );
+        }
+    }
+    for mut args in [
+        json!({"branchDirty":"discard"}),
+        json!({"createDir":true,"branch":"a"}),
+        json!({"createDir":true,"worktree":{"branch":"a","requestId":"q"}}),
+    ] {
+        args["cwd"] = json!("/demo");
+        args["engine"] = json!("pi");
+        assert!(validate(&ctx, &cap, "start", &args).is_err());
     }
 }

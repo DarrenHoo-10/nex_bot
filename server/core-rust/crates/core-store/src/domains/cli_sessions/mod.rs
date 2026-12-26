@@ -56,7 +56,7 @@ impl<M> PgTx<M> {
     }
     pub async fn cli_list(&mut self, key: Option<&str>) -> Result<Vec<Value>> {
         sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object(
- 'key',s.key,'deviceId',device_id,'engine',engine,'nativeId',native_id,'configDir',config_dir,'cwd',cwd,'title',title,'gitBranch',git_branch,'state',state,'waitingFor',waiting_for,'liveIn',live_in,'terminal',terminal,'model',model,'cliVersion',cli_version,'lastActivityAt',last_activity_at,'hidden',hidden=1,'createdAt',coalesce(created_at,first_seen_at),'sortOrder',sort_order,'accountId',account_id))
+ 'key',s.key,'deviceId',device_id,'engine',engine,'nativeId',native_id,'configDir',config_dir,'cwd',cwd,'title',title,'gitBranch',git_branch,'state',state,'waitingFor',waiting_for,'liveIn',live_in,'terminal',terminal,'model',model,'cliVersion',cli_version,'lastActivityAt',last_activity_at,'hidden',hidden=1,'createdAt',coalesce(created_at,first_seen_at),'sortOrder',sort_order,'accountId',account_id,'repoRoot',repo_root))
  FROM app.cli_agent_sessions s WHERE wid=app.current_wid() AND ($1::text IS NULL OR key=$1)
  ORDER BY last_activity_at DESC,key LIMIT 5000")
  .bind(key).fetch_all(self.connection()).await.map_err(db_error)
@@ -75,13 +75,14 @@ impl<M> PgTx<M> {
  page AS (SELECT * FROM turns WHERE $2::text IS NULL OR (a,b,c)<(SELECT a,b,c FROM turns WHERE turn_id=$2)
  ORDER BY a DESC,b DESC,c DESC LIMIT 21)
  SELECT i.body,i.epoch,i.turn_id FROM page p JOIN app.cli_agent_conversation i ON i.wid=app.current_wid() AND i.session_key=$1 AND i.turn_id=p.turn_id
- ORDER BY p.a DESC,p.b DESC,p.c DESC,i.seq DESC,i.ts DESC,i.legacy_seq DESC LIMIT 4001")
+ ORDER BY p.a DESC,p.b DESC,p.c DESC,i.seq DESC,i.ts DESC,i.legacy_seq DESC LIMIT 20001")
  .bind(key).bind(before).fetch_all(self.connection()).await.map_err(db_error)?;
             let mut items = vec![];
             let mut last = None;
             let mut count = 0;
             let mut more = false;
-            let mut epoch = 1;
+            let mut epoch = None;
+            let mut turn_start = 0;
             for (body, e, id) in rows {
                 if last.as_ref() != Some(&id) {
                     count += 1;
@@ -90,12 +91,27 @@ impl<M> PgTx<M> {
                         break;
                     }
                     last = Some(id);
+                    turn_start = items.len();
                 }
                 items.push(cipher.decrypt_json::<Value>(&body)?);
-                epoch = e;
+                if items.len() > 20000 {
+                    if turn_start == 0 {
+                        return Err(CoreError::TooLarge);
+                    }
+                    items.truncate(turn_start);
+                    last = items
+                        .last()
+                        .and_then(|v| v["turnId"].as_str().map(str::to_owned));
+                    more = true;
+                    break;
+                }
+                epoch = Some(e);
             }
             items.reverse();
-            let mut v = json!({"items":items,"more":more,"view":"conversation","epoch":epoch});
+            let mut v = json!({"items":items,"more":more,"view":"conversation"});
+            if let Some(e) = epoch {
+                v["epoch"] = json!(e);
+            }
             if more {
                 v["nextBefore"] = json!(last)
             }
@@ -116,22 +132,53 @@ impl<M> PgTx<M> {
 }
 
 impl PgWrite {
+    // D04 installs this generation before the CLI hello. Lock the same row
+    // as attach_device so an old lane cannot commit behind a replacement.
+    pub async fn cli_pin_device(&mut self, device: &str, socket: Uuid) -> Result<bool> {
+        Ok(sqlx::query(
+            "SELECT 1 FROM app.devices WHERE wid=app.current_wid()
+            AND id=$1 AND status='bound' AND connection=$2 FOR SHARE",
+        )
+        .bind(device)
+        .bind(socket)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .is_some())
+    }
     pub async fn cli_link(&mut self, device: &str, socket: Uuid) -> Result<()> {
+        if !self.cli_pin_device(device, socket).await? {
+            return Err(CoreError::Busy);
+        }
         sqlx::query("INSERT INTO app.cli_links(wid,device_id,socket) VALUES(app.current_wid(),$1,$2) ON CONFLICT(wid,device_id) DO UPDATE SET socket=excluded.socket")
  .bind(device).bind(socket).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2 WHERE wid=app.current_wid() AND device_id=$1 AND status='sent'")
- .bind(device).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("DELETE FROM app.cli_turn_wait WHERE wid=app.current_wid() AND split_part(session_key,':',1)=$1 AND socket<>$2").bind(device).bind(socket).execute(self.connection()).await.map_err(db_error)?;
+        let lost:Vec<(String,Option<String>)>=sqlx::query_as("UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2
+            WHERE wid=app.current_wid() AND device_id=$1 AND status='sent' RETURNING id,session_key")
+            .bind(device).bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)?;
+        for (id, key) in lost {
+            self.cli_mark_uncertain(&id, None).await?;
+            self.cli_unstop_empty(key.as_deref()).await?;
+        }
         Ok(())
     }
     pub async fn cli_connected(&mut self, device: &str, socket: Uuid) -> Result<()> {
+        if !self.cli_pin_device(device, socket).await? {
+            return Err(CoreError::Busy);
+        }
         sqlx::query("SELECT 1 FROM app.cli_links WHERE wid=app.current_wid() AND device_id=$1 AND socket=$2 FOR SHARE")
- .bind(device).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)?;
+ .bind(device).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Busy)?;
         Ok(())
     }
     pub async fn cli_missing(&mut self, device: &str, missing: &[(String, String)]) -> Result<()> {
         for (id, reason) in missing {
-            sqlx::query("UPDATE app.cli_agent_ops SET error_code=$3 WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 AND status='unknown'")
- .bind(device).bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
+            // missing_local_record is a negative lookup, not proof that no
+            // side effect occurred. Keep the anti-replay record for late replies.
+            let updated=sqlx::query("UPDATE app.cli_agent_ops SET error_code=$3 WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 AND status='unknown'")
+                .bind(device).bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
+            if updated.rows_affected() == 1 {
+                self.cli_mark_uncertain(id, Some(reason)).await?;
+            }
         }
         Ok(())
     }
@@ -152,6 +199,11 @@ impl PgWrite {
             let id = field(s, "nativeId")?;
             let key = format!("{device}:{engine}:{id}");
             if session_key(&key).is_none()
+                || (!s["liveIn"].is_null()
+                    && !matches!(
+                        s["liveIn"].as_str(),
+                        Some("nexbot" | "terminal" | "desktop" | "background")
+                    ))
                 || !matches!(
                     field(s, "state")?,
                     "running" | "waiting" | "idle" | "stopped"
@@ -171,15 +223,28 @@ impl PgWrite {
                 .map(counter)
                 .transpose()?;
             let row=sqlx::query("INSERT INTO app.cli_agent_sessions AS old
- (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at,derived)
- SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',$8::bigint,coalesce(($5::jsonb)->>'forkOf',($5::jsonb)->>'sideOf') IS NOT NULL
- WHERE NOT EXISTS(SELECT 1 FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND session_key=$1 AND deleted_at IS NOT NULL)
- ON CONFLICT(wid,key) DO UPDATE SET derived=old.derived OR excluded.derived,config_dir=excluded.config_dir,cwd=excluded.cwd,title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)")
+ (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at,repo_root,derived)
+ SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',$8::bigint,nullif(($5::jsonb)->>'repoRoot',''),coalesce(($5::jsonb)->>'forkOf',($5::jsonb)->>'sideOf') IS NOT NULL
+ WHERE NOT EXISTS(SELECT 1 FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND deleted_at IS NOT NULL AND (session_key=$1 OR id IN (SELECT workbench_id FROM app.cli_agent_workbench_segments WHERE wid=app.current_wid() AND session_key=$1)))
+ ON CONFLICT(wid,key) DO UPDATE SET derived=old.derived OR excluded.derived,config_dir=excluded.config_dir,cwd=excluded.cwd,repo_root=coalesce(excluded.repo_root,CASE WHEN old.cwd=excluded.cwd THEN old.repo_root END),title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)")
  .bind(&key).bind(device).bind(engine).bind(id).bind(s).bind(ts).bind(now).bind(created).execute(self.connection()).await.map_err(db_error)?;
             if row.rows_affected() > 0 {
                 keys.push(key)
             }
         }
+        // An idle heartbeat immediately after started=true can precede the
+        // running delta. Only an observed active -> idle edge ends that wait.
+        sqlx::query(
+            "DELETE FROM app.cli_turn_wait t USING app.cli_agent_sessions s
+        WHERE t.wid=app.current_wid() AND t.wid=s.wid AND t.session_key=s.key
+          AND s.key=ANY($1) AND s.state='idle'
+          AND EXISTS(SELECT FROM app.cli_agent_spans a WHERE a.wid=s.wid AND a.session_key=s.key
+                     AND a.ended_at IS NULL AND a.state IN ('running','waiting'))",
+        )
+        .bind(&keys)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         sqlx::query("UPDATE app.cli_agent_spans a SET ended_at=$2 FROM app.cli_agent_sessions s WHERE a.wid=app.current_wid() AND s.wid=a.wid AND s.key=a.session_key AND s.device_id=$1 AND a.ended_at IS NULL AND a.state<>s.state")
  .bind(device).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO app.cli_agent_spans(wid,session_key,state,started_at) SELECT wid,key,state,$2 FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1) AND state IN ('running','waiting') AND NOT EXISTS(SELECT FROM app.cli_agent_spans WHERE wid=app.current_wid() AND session_key=key AND ended_at IS NULL) ON CONFLICT DO NOTHING")
@@ -188,7 +253,17 @@ impl PgWrite {
  .bind(device).bind(full).bind(keys).bind(removes).fetch_all(self.connection()).await.map_err(db_error)
     }
 }
+mod environment;
+mod handoff;
+mod nex;
+pub use nex::{NexApproval, NexSession};
+mod lifecycle;
 mod ops;
+mod overview;
+mod recovery;
+mod steering;
+mod teams;
+mod turns;
 pub use ops::*;
 mod queue;
 pub use queue::*;

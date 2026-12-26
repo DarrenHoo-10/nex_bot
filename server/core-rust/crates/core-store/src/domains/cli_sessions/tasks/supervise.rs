@@ -62,8 +62,8 @@ impl PgWrite {
         &mut self,
         op: &str,
     ) -> Result<()> {
-        sqlx::query("UPDATE app.cli_agent_requests a SET decision_json=NULL FROM app.cli_op_receipts r
-            WHERE r.wid=app.current_wid() AND r.op_id=$1 AND a.wid=r.wid AND r.source_key='triage_answer:'||a.id AND a.status='pending' AND a.tool='nexbot:triage'")
+        sqlx::query("UPDATE app.cli_agent_requests a SET decision_json=NULL,status='pending',decided_by=NULL FROM app.cli_op_receipts r
+            WHERE r.wid=app.current_wid() AND r.op_id=$1 AND a.wid=r.wid AND r.source_key='triage_answer:'||a.id AND a.status='answered' AND a.decided_by='nexbot' AND a.tool='nexbot:triage'")
             .bind(op).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
@@ -71,27 +71,9 @@ impl PgWrite {
         sqlx::query_as("UPDATE app.cli_agent_requests a SET status='resolved',decided_by='nexbot'
             FROM app.cli_op_receipts r JOIN app.cli_agent_ops o ON o.wid=r.wid AND o.id=r.op_id
             WHERE r.wid=app.current_wid() AND r.op_id=$1 AND o.status='succeeded' AND a.wid=r.wid
-              AND r.source_key='triage_answer:'||a.id AND a.status='pending' AND a.tool='nexbot:triage'
+              AND r.source_key='triage_answer:'||a.id AND a.status='answered' AND a.decided_by='nexbot' AND a.tool='nexbot:triage'
             RETURNING a.session_key,a.id")
             .bind(op).fetch_optional(self.connection()).await.map_err(db_error)
-    }
-    pub async fn cli_unsent_automatic(&mut self, source: &str, op: &str) -> Result<()> {
-        let id = source.strip_prefix("supervision:");
-        let affected = sqlx::query("UPDATE app.cli_agent_ops o SET status='failed',error_code='not_executed',finished_at=$3
-          FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1 AND o.status='sent'
-          AND r.wid=o.wid AND r.op_id=o.id AND r.source_key=$2 AND r.reply IS NULL")
-            .bind(op).bind(source).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-        if affected.rows_affected() == 1 {
-            let Some(id) = id else {
-                return self.cli_release_triage(op).await;
-            };
-            sqlx::query("UPDATE app.cli_agent_supervision_actions SET status='failed',reason='not_executed',finished_at=$2
-              WHERE wid=app.current_wid() AND id=$1 AND status='sent'")
-              .bind(id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-            sqlx::query("DELETE FROM app.cli_op_receipts WHERE wid=app.current_wid() AND op_id=$1 AND source_key=$2")
-              .bind(op).bind(source).execute(self.connection()).await.map_err(db_error)?;
-        }
-        Ok(())
     }
     pub(super) async fn plan_supervision(
         &mut self,

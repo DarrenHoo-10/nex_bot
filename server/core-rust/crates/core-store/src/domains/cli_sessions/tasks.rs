@@ -60,6 +60,9 @@ impl<M> PgTx<M> {
  WHERE s.wid=app.current_wid() AND s.key=$1 AND s.state='idle' AND a.turn_device_ended_at=$2
  AND coalesce(s.live_in,'') NOT IN ('terminal','desktop')
  AND NOT EXISTS(SELECT FROM app.cli_agent_requests WHERE wid=s.wid AND session_key=s.key AND status='pending')
+ AND NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=s.wid AND t.session_key=s.key)
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_board_changes g ON g.wid=w.wid AND g.workbench_id=w.id
+    WHERE w.wid=s.wid AND w.session_key=s.key)
  AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_agent_outbox q ON q.wid=w.wid AND q.workbench_id=w.id
     WHERE w.wid=s.wid AND w.session_key=s.key AND q.status IN ('pending','claimed','uncertain'))
  AND NOT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=s.wid AND session_key=s.key AND paused=1)
