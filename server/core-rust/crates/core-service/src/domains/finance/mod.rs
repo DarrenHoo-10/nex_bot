@@ -156,7 +156,7 @@ impl Finance {
         let Some(row) = tx.finance_binding(&self.stock.instance).await? else {
             return Ok(None);
         };
-        let bot = self.assistant.connected(&mut tx).await?;
+        let bot = tx.finance_bot().await?;
         drop(tx);
         self.identity
             .active(
@@ -280,7 +280,8 @@ async fn accept(
         &w.api.key,
     )
     .await?;
-    let bot = w.api.assistant.ensure(&mut tx).await?;
+    let bots = state.service::<crate::domains::bots::Bots>()?;
+    let bot = tx.finance_ensure(bots.links.as_ref()).await?;
     tx.commit().await?;
     Ok(reply(200, json!({"botId":bot})))
 }
@@ -315,11 +316,7 @@ async fn discover(
         return Ok(reply(200, json!({"botId":bot})));
     }
     let bot = bot.ok_or(error(404, "金融助手尚未连接"))?;
-    let mut body = api
-        .assistant
-        .models(&mut db.read(&ctx).await?, &bot)
-        .await?;
-    body["botId"] = json!(bot);
+    let body = db.read(&ctx).await?.finance_models(&bot).await?;
     Ok(reply(200, body))
 }
 fn cursor(v: Option<&String>) -> Result<Option<i64>> {

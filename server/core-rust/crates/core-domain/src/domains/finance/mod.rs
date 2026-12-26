@@ -242,9 +242,6 @@ pub trait Reports<W>: Send + Sync {
     fn stage<'a>(&'a self, tx: &'a mut W, key: &'a str, report: &'a Value) -> Reply<'a, ()>;
 }
 pub trait Assistant<R, W>: Send + Sync {
-    fn connected<'a>(&'a self, tx: &'a mut R) -> Reply<'a, Option<String>>;
-    fn ensure<'a>(&'a self, tx: &'a mut W) -> Reply<'a, String>;
-    fn models<'a>(&'a self, tx: &'a mut R, bot: &'a str) -> Reply<'a, Value>;
     /// D08 projection entries with id, turnStart, logical and text, plus model/window/trigger and current token counts.
     fn projection<'a>(&'a self, tx: &'a mut R, conversation: &'a str) -> Reply<'a, Value>;
     fn summarize<'a>(

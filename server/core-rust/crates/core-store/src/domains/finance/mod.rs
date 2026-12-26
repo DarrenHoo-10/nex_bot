@@ -14,8 +14,17 @@ use core_domain::{
     domains::finance::*,
     legacy_digest::{canonical, hash},
 };
+mod assistant;
 mod history;
 pub use history::*;
+
+/// Inject into D04's device ports for the trusted phone pairing check.
+pub struct FinanceSessions;
+impl<M: Send> core_domain::domains::devices::FinanceSessions<PgTx<M>> for FinanceSessions {
+    fn has_session<'a>(&'a self, tx: &'a mut PgTx<M>, id: &'a str) -> Reply<'a, bool> {
+        Box::pin(async move { tx.is_finance_session(id).await })
+    }
+}
 
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -102,18 +111,21 @@ impl PgWrite {
         }
         Ok(())
     }
+    // Keep the row locks and physical tuple ids within one statement. Neither
+    // sweep needs to join its batch against all past receipts.
     pub async fn finance_recover(&mut self, edge: bool) -> Result<bool> {
         let n = if edge {
             run!(
                 self,
-                "UPDATE control.finance_exchange SET state='unknown' WHERE wid=$1 AND session_id IN (SELECT session_id FROM control.finance_exchange WHERE wid=$1 AND state='sending' AND created_at<$2 ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED)",
+                "UPDATE control.finance_exchange SET state='unknown' WHERE wid=$1 AND ctid = ANY(ARRAY(SELECT ctid FROM control.finance_exchange WHERE wid=$1 AND state='sending' AND created_at<$2 ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED))",
                 now() - 120000
             )
         } else {
             run!(
                 self,
-                "UPDATE app.finance_receipts SET state='unknown' WHERE wid=$1 AND operation IN (SELECT operation FROM app.finance_receipts WHERE wid=$1 AND state='sending' AND created_at<$2 ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED)",
-                now() - 120000
+                "UPDATE app.finance_receipts SET state='unknown' WHERE wid=$1 AND ctid = ANY(ARRAY(SELECT ctid FROM app.finance_receipts WHERE wid=$1 AND state='sending' AND (created_at<$2 OR claim_epoch<>$3) ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED))",
+                now() - 120000,
+                self.fence().epoch() as i64
             )
         };
         Ok(n == 128)

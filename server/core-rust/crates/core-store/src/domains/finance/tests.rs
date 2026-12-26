@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
     Store, WriteTx,
-    postgres::fixture::{call, isolated},
+    postgres::fixture::{Database, call, isolated},
 };
+use core_domain::domains::{bots, devices::FinanceSessions as _};
 use core_domain::{
     access::{
         Grant, GrantVerifier, Principal, Session, SignedEnvelope, Verification, WorkspaceContext,
@@ -150,15 +151,6 @@ impl Hooks<PgRead, PgWrite> for Local {
     }
 }
 impl Assistant<PgRead, PgWrite> for Local {
-    fn connected<'a>(&'a self, _: &'a mut PgRead) -> Reply<'a, Option<String>> {
-        Box::pin(async { Ok(Some("b".into())) })
-    }
-    fn ensure<'a>(&'a self, _: &'a mut PgWrite) -> Reply<'a, String> {
-        Box::pin(async { Ok("b".into()) })
-    }
-    fn models<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, Value> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
     fn projection<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, Value> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
@@ -242,7 +234,8 @@ END $$;"#).execute(&db.admin).await.unwrap();
         tx.finance_accept(Accepted{grant:&grant,session:"s",origin:"http://localhost",tools:&catalog,starts:vec![(Feed::Private,40),(Feed::Public,8)]},&cipher).await.unwrap();
         tx.commit().await.unwrap();
         let mut read=store.read(&ctx).await.unwrap();
-        assert!(read.is_finance_session("s").await.unwrap());assert!(!read.is_finance_session("other").await.unwrap());
+        assert!(FinanceSessions.has_session(&mut read,"s").await.unwrap());
+        assert!(!FinanceSessions.has_session(&mut read,"other").await.unwrap());
         assert_eq!(read.finance_session("s").await.unwrap()["grant_id"],"g");
         let b=read.finance_binding("i").await.unwrap().unwrap();
         drop(read);
@@ -305,10 +298,228 @@ END $$;"#).execute(&db.admin).await.unwrap();
         let mut fresh=grant.clone();fresh["delegationId"]=json!("new");
         tx.finance_accept(Accepted{grant:&fresh,session:"next",origin:"http://localhost",tools:&catalog,starts:vec![(Feed::Private,99)]},&cipher).await.unwrap();
         assert!(tx.finance_session("s").await.is_err());
-        assert!(tx.is_finance_session("s").await.unwrap());
+        assert!(FinanceSessions.has_session(&mut tx,"s").await.unwrap());
+        assert!(FinanceSessions.has_session(&mut tx,"next").await.unwrap());
+        assert!(!FinanceSessions.has_session(&mut tx,"owner").await.unwrap());
         assert_eq!(tx.finance_cursor("i",Feed::Private).await.unwrap(),Some(42));
         assert_eq!(tx.finance_cursor("i",Feed::Public).await.unwrap(),Some(8));
         assert!(tx.finance_renew(&b,"old",now()+50000).await.is_err());
         tx.commit().await.unwrap();
     }).await
+}
+
+impl bots::Links<PgWrite> for Local {
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: bots::Action,
+        _: Option<&'a str>,
+    ) -> Reply<'a, bots::Access> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn update<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        change: bots::Update<'a>,
+    ) -> Reply<'a, ()> {
+        Box::pin(async move {
+            assert!(matches!(change, bots::Update::Created { external: false }));
+            Ok(())
+        })
+    }
+    fn approval_version<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Reply<'a, i64> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Reply<'a, bots::Impact> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn clean<'a>(&'a self, _: &'a mut PgWrite, _: bots::Cleanup<'a>) -> Reply<'a, bots::Page> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn reserve_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Reply<'a, bool> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+
+#[tokio::test]
+async fn role_is_created_once_and_models_follow_its_current_owner() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ctx = context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+             INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');",
+        )
+        .await;
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(read.finance_bot().await.unwrap().is_none());
+        assert!(read.finance_models("missing").await.is_err());
+        drop(read);
+
+        let ensure = || async {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let bot = tx.finance_ensure(&Local).await.unwrap();
+            tx.commit().await.unwrap();
+            bot
+        };
+        let (first, second) = tokio::join!(ensure(), ensure());
+        assert_eq!(first, second);
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(read.finance_bot().await.unwrap().as_ref(), Some(&first));
+        assert_eq!(
+            read.approval_mode(&first).await.unwrap(),
+            Some(("full".into(), 1))
+        );
+        assert_eq!(
+            read.finance_models(&first).await.unwrap(),
+            json!({"botId":first,"version":1,"connections":[]})
+        );
+        assert!(read.finance_models("unrelated").await.is_err());
+        drop(read);
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.set_approval_mode(&first, "standard", 1).await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store,&ctx,&fence,
+            "INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,credential_ref,default_model,status,created_at,is_default)
+             VALUES(app.current_wid(),'model-fixture','personal','local-owner','fixture','synthetic','https://example.test','fixture-ref','default-model','active',1,true);
+             INSERT INTO app.agent_model_settings(wid,bot_id,provider,endpoint,model,version,reasoning)
+             SELECT wid,bot_id,'synthetic','https://example.test','chosen',3,'high' FROM app.agent_roles WHERE role='finance_assistant';"
+        ).await;
+        assert_eq!(ensure().await, first);
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.approval_mode(&first).await.unwrap(),
+            Some(("standard".into(), 2))
+        );
+        let view = read.finance_models(&first).await.unwrap();
+        assert_eq!(
+            view["selection"],
+            json!({"selected_connection":"model-fixture","selected_model":"chosen","selected_reasoning":"high","model_selection_version":3})
+        );
+        assert_eq!(view["connections"][0]["id"], "model-fixture");
+        assert!(!view.to_string().contains("fixture-ref"));
+        drop(read);
+        db.seed(&store,&ctx,&fence,
+            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'foreign','other','local-owner','active');
+             UPDATE app.agent_roles SET bot_id='foreign' WHERE role='finance_assistant';"
+        ).await;
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .finance_bot()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.finance_ensure(&Local).await.is_err());
+        drop(tx);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM app.bots WHERE workspace_id='personal'"
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap(),
+            1
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn workspace_restart_fences_interrupted_effects_and_keeps_fresh_attempts() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ctx = context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let prior = tx.finance_reserve("interrupted").await.unwrap();
+        let done = tx.finance_reserve("complete").await.unwrap();
+        tx.finance_complete(done, "sent").await.unwrap();
+        tx.commit().await.unwrap();
+
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
+            .bind(db.wid).execute(&db.admin).await.unwrap();
+        let next = db.fresh_store().await;
+        let new = ctx.claim(&next, &call()).await.unwrap();
+        assert!(new.epoch() > fence.epoch());
+        let mut tx = next.write(&ctx, &new).await.unwrap();
+        let current = tx.finance_reserve("current").await.unwrap();
+        assert!(!tx.finance_recover(false).await.unwrap());
+        assert!(matches!(
+            tx.finance_complete(prior, "sent").await,
+            Err(CoreError::Conflict)
+        ));
+        assert!(matches!(
+            tx.finance_reserve("interrupted").await,
+            Err(CoreError::UnknownEffect)
+        ));
+        tx.finance_complete(current, "sent").await.unwrap();
+        tx.commit().await.unwrap();
+        let states = sqlx::query_scalar::<_, String>(
+            "SELECT state FROM app.finance_receipts ORDER BY operation",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(states, ["sent", "sent", "unknown"]);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn expired_exchanges_recover_in_batches_without_redeeming_twice() {
+    async fn scenario(db: Database) {
+        let store = db.edge_store().await;
+        let ctx = context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,
+            "INSERT INTO control.finance_exchange SELECT app.current_wid(),i::text,i::text,'sending',1 FROM generate_series(1,129) i;"
+        ).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finance_begin("new", "current").await.unwrap();
+        tx.commit().await.unwrap();
+        for more in [true, false] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert_eq!(tx.finance_recover(true).await.unwrap(), more);
+            tx.commit().await.unwrap();
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(matches!(
+            tx.finance_end("1", "sent").await,
+            Err(CoreError::Conflict)
+        ));
+        assert!(matches!(
+            tx.finance_begin("1", "retry").await,
+            Err(CoreError::Conflict)
+        ));
+        tx.finance_end("current", "sent").await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM control.finance_exchange WHERE state='unknown'"
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap(),
+            129
+        );
+    }
+    isolated(scenario).await
 }
