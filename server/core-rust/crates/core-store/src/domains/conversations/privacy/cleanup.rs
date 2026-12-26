@@ -129,7 +129,7 @@ impl PgWrite {
         // A single task may have an arbitrary number of projections, tools,
         // inputs and revisions. Stop on a full page, including inside a task.
         macro_rules! page {
-            ($statement:literal) => {
+            ($statement:expr) => {
                 if exec!(self, $statement, tasks, PAGE as i64) == PAGE as u64 {
                     return Ok(true);
                 }
@@ -150,9 +150,7 @@ impl PgWrite {
               result_artifact_id=NULL,media='[]',retention_stage=2 WHERE id IN
           (SELECT id FROM app.tool_calls WHERE task_id=ANY($1) AND (retention_stage<2 OR arguments_json<>'{}' OR canonical_envelope<>'{}'
              OR result_json IS DISTINCT FROM 'null' OR authorization_snapshot_json IS NOT NULL OR result_artifact_id IS NOT NULL OR media<>'[]') LIMIT $2)");
-        page!("DELETE FROM app.conversation_note_item_history WHERE id IN (SELECT id FROM app.conversation_note_item_history
-           WHERE task_id=ANY($1) OR edited_by_task_id=ANY($1) OR (conversation_id,item_id) IN
-             (SELECT conversation_id,id FROM app.conversation_note_items WHERE task_id=ANY($1)) LIMIT $2)");
+        page!(include_str!("note_history.sql"));
         page!("DELETE FROM app.conversation_note_items WHERE (conversation_id,id) IN
             (SELECT conversation_id,id FROM app.conversation_note_items WHERE task_id=ANY($1) LIMIT $2)");
         exec!(
