@@ -361,6 +361,31 @@ impl<M> PgTx<M> {
                 }
             }
         }
+        let holds = rows!(
+            self,
+            "SELECT to_jsonb(a)||jsonb_build_object('name',w.name) FROM app.cli_team_approvals a JOIN app.cli_team_workers w ON (w.wid,w.id)=(a.wid,a.worker_id) WHERE a.wid=app.current_wid() AND a.run_id=$1 AND a.state='held' AND a.due_at>$2 ORDER BY a.updated_at,a.request_id LIMIT 100",
+            s(&r, "id"),
+            c.now
+        );
+        if !holds.is_empty() {
+            lines.push("待你审批的工人权限请求：".into());
+            for hold in holds {
+                if let Some(session) = c.facts.sessions.get(s(&hold, "session_key"))
+                    && let Some(req) = std::iter::once(&session["pendingRequest"])
+                        .chain(session["requests"].as_array().into_iter().flatten())
+                        .find(|p| p["id"] == hold["request_id"])
+                {
+                    lines.push(format!(
+                        "- {} · {} · {} · {}",
+                        s(req, "id"),
+                        s(&hold, "name"),
+                        s(req, "tool"),
+                        field(req, &["summary"], 80)
+                    ))
+                }
+            }
+            lines.push("使用 `nex approve <请求ID> [--deny|--escalate] [--reason <原因>]` 处理（高危请 `--escalate` 转交用户）。".into())
+        }
         if unread.as_i64().unwrap_or_default() > 0 {
             lines.push(format!("未读消息：{unread} 条，运行 `nex inbox` 读取。"))
         } else if v["workers"]

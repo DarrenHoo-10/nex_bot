@@ -12,7 +12,7 @@ use std::time::Duration;
 
 mod bridge;
 mod routes;
-pub use routes::{BotTeams, ROUTES};
+pub use routes::{BotTeams, ROUTES, TeamLogins};
 pub struct Teams(pub Box<dyn Sessions>);
 
 /// Called by D25 outside the socket reader. D25 must discard the reply if

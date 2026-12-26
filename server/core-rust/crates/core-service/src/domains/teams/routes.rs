@@ -18,6 +18,14 @@ use core_wire::public::LegacyResponse;
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub struct TeamLogins(pub Box<dyn core_domain::domains::teams::LoginSource>);
+fn authorize(state: &AppState, ctx: &WorkspaceContext, path: &str) -> core_domain::Result<()> {
+    if ctx.session().is_none() {
+        return Err(CoreError::Unauthorized);
+    }
+    let login = state.service::<TeamLogins>()?.0.classify(ctx)?;
+    core_domain::domains::teams::authorize(login, path)
+}
 pub struct BotTeams(pub Box<dyn BotInputs<PgWrite>>);
 pub const ROUTES: &[Route] = &[
     Route::new("/api/cli-agents/teams", Timeout::Normal, || get(panel)),
@@ -70,6 +78,7 @@ async fn panel(
     path: MatchedPath,
     LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
+    authorize(&state, &ctx, path.as_str())?;
     let cipher = state.service::<WorkspaceCipher>()?;
     let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
     let mut tx = state.store()?.read(&ctx).await?;
@@ -84,6 +93,7 @@ async fn configure(
     path: MatchedPath,
     a: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
+    authorize(&state, &ctx, path.as_str())?;
     let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
     let result = tx
@@ -100,6 +110,7 @@ async fn control(
     LegacyPath(params): LegacyPath<HashMap<String, String>>,
     a: LegacyJson<Value, true>,
 ) -> Result<Response, ApiError> {
+    authorize(&state, &ctx, path.as_str())?;
     let run = params.get("run").ok_or(CoreError::NotFound)?;
     let name = params.get("name").map_or("", String::as_str);
     if run.len() > 128
@@ -133,6 +144,7 @@ async fn bot(
     path: MatchedPath,
     a: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
+    authorize(&state, &ctx, path.as_str())?;
     let op = path
         .as_str()
         .rsplit('/')

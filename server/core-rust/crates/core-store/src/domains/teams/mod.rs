@@ -436,6 +436,7 @@ impl PgWrite {
         Ok(result)
     }
 }
+mod approvals;
 mod bots;
 mod dispatch;
 mod models;

@@ -1,5 +1,11 @@
 use super::*;
 impl PgWrite {
+    async fn team_stopped_long_enough(&mut self, w: &V, now: i64) -> Result<bool> {
+        let first:i64=sqlx::query_scalar("INSERT INTO app.cli_team_stop_grace(wid,worker_id,session_key,first_seen)
+ VALUES(app.current_wid(),$1,$2,$3) ON CONFLICT(wid,worker_id) DO UPDATE SET first_seen=CASE WHEN cli_team_stop_grace.session_key=excluded.session_key THEN cli_team_stop_grace.first_seen ELSE excluded.first_seen END,session_key=excluded.session_key RETURNING first_seen").bind(s(w,"id")).bind(s(w,"session_key")).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
+        Ok(now - first >= 5000)
+    }
+
     /// Run after DCP and CLI have both installed their current generation.
     /// Do not infer a stop merely from absence in a partial sync.
     pub async fn team_sweep(&mut self, cipher: &WorkspaceCipher, facts: &Snapshot) -> Result<bool> {
@@ -13,8 +19,9 @@ impl PgWrite {
         if n > 0 {
             self.team_changed(now).await?
         }
+        let approvals = self.team_approval_tick(cipher, facts, now).await?;
         if !facts.synced {
-            return Ok(n == 50);
+            return Ok(n == 50 || approvals);
         }
         let more_bots = self.team_expire_bots(facts, now).await?;
         let due = rows!(
@@ -46,7 +53,7 @@ impl PgWrite {
                 now + if result.is_err() { 30000 } else { 5000 }
             );
         }
-        Ok(more_bots || due.len() == 4 || n == 50)
+        Ok(approvals || more_bots || due.len() == 4 || n == 50)
     }
     async fn team_resume_run(
         &mut self,
@@ -223,6 +230,9 @@ impl PgWrite {
                     continue;
                 };
                 if session["state"] == "stopped" && session["confirmedStopped"] == true {
+                    if !self.team_stopped_long_enough(&w, now).await? {
+                        continue;
+                    }
                     self.team_stop(cipher, run, s(&w, "name"), "重连后会话已停止", now)
                         .await?;
                     self.team_notice(
@@ -233,6 +243,12 @@ impl PgWrite {
                     )
                     .await?;
                     changed = true
+                } else {
+                    exec!(
+                        self,
+                        "DELETE FROM app.cli_team_stop_grace WHERE wid=app.current_wid() AND worker_id=$1",
+                        s(&w, "id")
+                    );
                 }
             }
         }

@@ -8,6 +8,8 @@ impl PgWrite {
     ) -> Result<()> {
         let worker = s(w, "id");
         let run = s(w, "run_id");
+        self.team_release_run(cipher, run, Some(worker), now)
+            .await?;
         if exec!(
             self,
             "UPDATE app.cli_team_workers SET status='stopped',updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status NOT IN ('failed','stopped')",
@@ -139,6 +141,7 @@ impl PgWrite {
             c.cipher.encrypt(&summary)?,
             c.now
         );
+        self.team_release_run(c.cipher, run, None, c.now).await?;
         Ok(success(
             "协作已结束并保存交付摘要。你现在可以直接向用户汇报最终结果。",
             json!({"runId":run,"status":"finished"}),
@@ -159,7 +162,8 @@ impl PgWrite {
                 "缺少审批请求 ID：`nex approve <请求ID> [--deny|--escalate] [--reason <原因>]`",
             ));
         }
-        let decision = a["decision"].as_str().unwrap_or("allow");
+        let choice = field(a, &["decision"], 32).to_lowercase();
+        let decision = if choice.is_empty() { "allow" } else { &choice };
         if !matches!(decision, "allow" | "deny" | "escalate") {
             return Ok(fail("无效的审批决定，请使用 allow、deny 或 escalate"));
         }
@@ -171,16 +175,23 @@ impl PgWrite {
             let Some(session) = c.facts.sessions.get(s(&w, "session_key")) else {
                 continue;
             };
-            let pending = &session["pendingRequest"];
-            if pending["id"] != req {
+            let Some(pending) = std::iter::once(&session["pendingRequest"])
+                .chain(session["requests"].as_array().into_iter().flatten())
+                .find(|p| p["id"] == req)
+            else {
                 continue;
-            }
-            if pending["kind"] != "permission" || s(pending, "tool").starts_with("nexbot:") {
+            };
+            let key = s(&w, "session_key");
+            if pending["kind"] != "permission"
+                || pending["sensitive"] == true
+                || s(pending, "tool").starts_with("nexbot:")
+            {
                 return Ok(fail(
                     "该类型请求（用户提问或密钥/敏感确认）只能由用户本人处理",
                 ));
             }
-            if pending["heldByLead"] != true || c.facts.automation_paused {
+            if c.facts.automation_paused || !self.team_claim_decision(run, key, &req, c.now).await?
+            {
                 if decision == "escalate" {
                     return Ok(success(
                         format!("审批请求 {req} 已展示给用户处理。请结束本轮等待用户审批。"),
@@ -189,8 +200,22 @@ impl PgWrite {
                 }
                 return Ok(fail("该请求已交给用户本人处理"));
             }
-            self.team_stage(c.cipher,json!({"op":"approve","runId":run,"workerId":w["id"],"workerName":w["name"],"id":format!("approve:{req}"),"requestId":req,"sessionKey":w["session_key"],"decision":decision,"tool":pending["tool"],"reason":field(a,&["reason","message"],1000),"always":a["always"]==true,"receipt":c.receipt()}),c.now).await?;
-            return Ok(unknown(&c.request));
+            if decision == "escalate" {
+                self.team_handoff(c.cipher, key, &req, s(a, "reason"), c.now)
+                    .await?;
+                return Ok(success(
+                    format!(
+                        "已将 {name} 的审批请求（{tool}）转交给用户处理。请结束本轮等待用户审批。",
+                        name = s(&w, "name"),
+                        tool = s(pending, "tool")
+                    ),
+                    json!({"requestId":req,"worker":w["name"],"decision":"escalate"}),
+                ));
+            }
+            self.team_stage(c.cipher,json!({"op":"approve","runId":run,"workerId":w["id"],"workerName":w["name"],"id":format!("approve:{}:{req}",s(&w,"id")),"requestId":req,"sessionKey":w["session_key"],"decision":decision,"tool":pending["tool"],"reason":field(a,&["reason","message"],1000),"always":decision=="allow"&&a["always"]==true&&pending["always"]==true,"receipt":c.receipt()}),c.now).await?;
+            return Ok(
+                json!({"ok":false,"uncertain":true,"status":"unknown","error":format!("审批请求 {req} 的结果待确认，请勿重复提交，请运行 `nex status` 核对。"),"data":{"approvalRequestId":req,"runId":run,"actor":format!("team:{run}:lead"),"worker":w["name"],"workerKey":key,"decision":decision}}),
+            );
         }
         Ok(fail(format!("找不到属于当前协作的待审批请求：{req}")))
     }

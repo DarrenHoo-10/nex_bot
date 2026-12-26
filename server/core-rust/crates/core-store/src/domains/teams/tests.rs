@@ -271,3 +271,35 @@ async fn shared_hourly_allowance_uses_run_snapshot_and_inclusive_cutoff() {
 
 #[path = "resilience.rs"]
 mod resilience;
+#[tokio::test]
+async fn holds_are_once_only_and_transfer_on_timeout() {
+    isolated(|db|async move{
+ let ctx=context(db.wid).await;
+ let store=db.store().await;
+ let fence=ctx.claim(&store,&call()).await.unwrap();
+ db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+ INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+ VALUES(app.current_wid(),'r','dev:pi:lead','dev','work','/tmp','{}','active',1,2);
+ INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,title,permissions,status,created_at,updated_at)
+ VALUES(app.current_wid(),'w','r','pi-1','pi','dev','dev:pi:w','/tmp','work','full','active',1,2)").await;
+ let cipher=WorkspaceCipher::from_workspace_key(&[5;32]).unwrap();
+ let mut facts=Snapshot{synced:true,..Default::default()};
+ facts.sessions.insert("dev:pi:lead".into(),json!({"state":"idle","sendVia":"rpc","online":true}));
+ let key="dev:pi:w";
+ let mut tx=store.write(&ctx,&fence).await.unwrap();
+ tx.lock_workflow().await.unwrap();
+ let now=tx.team_time().await.unwrap();
+ let request=json!({"id":"q","key":key,"tool":"ls","kind":"permission","summary":"show","expiresAt":now+60000});
+ for _ in 0..2{assert!(tx.team_request_created(&cipher,&facts,key,&request).await.unwrap());}
+ let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_team_mail WHERE wid=app.current_wid()").fetch_one(tx.connection()).await.unwrap();
+ assert_eq!(count,1);
+ tx.team_approval_tick(&cipher,&facts,now+45000).await.unwrap();
+ assert!(!tx.team_approval_held(key,"q").await.unwrap());
+ assert!(!tx.team_request_created(&cipher,&facts,key,&request).await.unwrap());
+ assert!(!tx.team_claim_decision("r",key,"q",now+46000).await.unwrap());
+ tx.commit().await.unwrap();
+ let mut tx=store.write(&ctx,&fence).await.unwrap();
+ tx.team_request_closed(key,"q").await.unwrap();
+ tx.commit().await.unwrap();
+ }).await
+}

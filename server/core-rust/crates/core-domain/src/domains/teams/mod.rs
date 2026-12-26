@@ -192,6 +192,53 @@ pub trait Sessions: Send + Sync {
         operation: &'a Value,
     ) -> Reply<'a>;
 }
+/// D02/D21 resolve the signed session against live delegation state before
+/// any D23 HTTP read or mutation. A missing decision must fail closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    Owner,
+    Finance { connected: bool },
+    Other,
+}
+pub trait LoginSource: Send + Sync {
+    fn classify(&self, ctx: &crate::access::WorkspaceContext) -> crate::Result<Login>;
+}
+pub fn authorize(login: Login, path: &str) -> crate::Result<()> {
+    let message = match login {
+        Login::Owner => return Ok(()),
+        Login::Finance { connected: false } => "此账号尚未连接金融助手",
+        Login::Finance { connected: true } => "此委托只可访问本人的金融助手",
+        Login::Other if path == "/api/bots/collaborations/decide" => "只有工作区主人能答复",
+        Login::Other if path.starts_with("/api/bots/") => "此账号没有管理 Agent 关联的权限",
+        Login::Other => "此账号没有使用 Agent 会话的权限",
+    };
+    Err(crate::CoreError::Legacy {
+        status: 403,
+        message: message.into(),
+        code: None,
+    })
+}
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    #[test]
+    fn delegation_excludes_the_team_surfaces() {
+        for path in [
+            "/api/bots/collaborations/decide",
+            "/api/cli-agents/board",
+            "/api/bots/dispatches/cancel",
+        ] {
+            assert!(authorize(Login::Owner, path).is_ok());
+            for login in [
+                Login::Finance { connected: true },
+                Login::Finance { connected: false },
+                Login::Other,
+            ] {
+                assert_eq!(authorize(login, path).unwrap_err().public().status, 403)
+            }
+        }
+    }
+}
 /// Constructed by the D08 tool runner after verifying the caller's binding.
 #[derive(Clone, Copy)]
 pub struct BotScope<'a> {

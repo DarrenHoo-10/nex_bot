@@ -249,6 +249,9 @@ impl PgWrite {
         match action {
             "pause" | "resume" => {
                 let pause = action == "pause";
+                if pause {
+                    self.team_release_run(cipher, run, None, now).await?;
+                }
                 if pause && r["status"] != "active" {
                     return Err(conflict("当前协作不在进行中"));
                 }

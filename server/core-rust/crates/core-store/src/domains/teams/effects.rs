@@ -170,6 +170,37 @@ impl PgWrite {
                     "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND (status<>'pending' OR hold_reason='pull')",
                     s(&op, "mailId")
                 );
+                if op["op"] == "approve"
+                    && (paused
+                        || state != "active"
+                        || stopped == true
+                        || !self
+                            .team_approval_held(s(&op, "sessionKey"), s(&op, "requestId"))
+                            .await?)
+                {
+                    self.team_handoff(
+                        cipher,
+                        s(&op, "sessionKey"),
+                        s(&op, "requestId"),
+                        "该请求已交给用户本人处理",
+                        now,
+                    )
+                    .await?;
+                    exec!(
+                        self,
+                        "UPDATE app.outbox SET state='cancelled',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
+                        key.as_str(),
+                        a.attempt_id
+                    );
+                    exec!(
+                        self,
+                        "DELETE FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1",
+                        key.as_str()
+                    );
+                    self.team_finish_call(&op["receipt"], &fail("该请求已交给用户本人处理"), now)
+                        .await?;
+                    return Ok(None);
+                }
                 // Hand off normal mail in run sequence even when two claimers race.
                 // A steer is addressed to a live turn and never joins this queue.
                 let earlier = op["op"] == "send"
@@ -275,6 +306,21 @@ impl PgWrite {
             .await?;
         }
         let run = s(&op, "runId");
+        if op["op"] == "approve" {
+            if !ok || uncertain {
+                self.team_handoff(
+                    cipher,
+                    s(&op, "sessionKey"),
+                    s(&op, "requestId"),
+                    "审批未确认，已转交用户",
+                    now,
+                )
+                .await?
+            } else {
+                self.team_request_closed(s(&op, "sessionKey"), s(&op, "requestId"))
+                    .await?
+            }
+        }
         let result = match s(&op, "op") {
             "bot-send" if uncertain || !ok => {
                 exec!(
