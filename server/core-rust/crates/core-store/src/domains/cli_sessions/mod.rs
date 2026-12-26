@@ -22,6 +22,13 @@ fn counter(v: &Value) -> Result<i64> {
         .ok_or(CoreError::Invalid)
 }
 
+const UNKNOWN_PAGE: &str = "SELECT created_at,id FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND status='unknown' AND (created_at,id)>($2,$3) ORDER BY created_at,id LIMIT 51";
+
+const HISTORY_PAGE: &str = "SELECT body,epoch FROM app.cli_agent_items
+ WHERE wid=app.current_wid() AND session_key=$1 AND ($2::text IS NULL OR (seq,ts,legacy_seq)<
+ (SELECT seq,ts,legacy_seq FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2))
+ ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 41";
+
 impl<M> PgTx<M> {
     pub async fn cli_unknown(
         &mut self,
@@ -32,8 +39,13 @@ impl<M> PgTx<M> {
             return sqlx::query_as("SELECT created_at,id FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND status='unknown' ORDER BY created_at DESC,legacy_seq DESC LIMIT 50").bind(device).fetch_all(self.connection()).await.map_err(db_error);
         }
         let (ts, id) = round.cursor.clone().unwrap_or((i64::MIN, String::new()));
-        sqlx::query_as("SELECT created_at,id FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND status='unknown' AND (created_at,id)>($2,$3) ORDER BY created_at,id LIMIT 51")
- .bind(device).bind(ts).bind(id).fetch_all(self.connection()).await.map_err(db_error)
+        sqlx::query_as(UNKNOWN_PAGE)
+            .bind(device)
+            .bind(ts)
+            .bind(id)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
     }
     pub async fn cli_list(&mut self, key: Option<&str>) -> Result<Vec<Value>> {
         sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object(
@@ -82,11 +94,12 @@ impl<M> PgTx<M> {
             }
             return Ok(v);
         }
-        let rows:Vec<(String,i64)>=sqlx::query_as("SELECT body,epoch FROM app.cli_agent_items
- WHERE wid=app.current_wid() AND session_key=$1 AND ($2::text IS NULL OR (seq,ts,legacy_seq)<
- (SELECT seq,ts,legacy_seq FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2))
- ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 41")
- .bind(key).bind(before).fetch_all(self.connection()).await.map_err(db_error)?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(HISTORY_PAGE)
+            .bind(key)
+            .bind(before)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
         let mut v = json!({"items":rows.iter().take(40).rev().map(|r|cipher.decrypt_json::<Value>(&r.0)).collect::<Result<Vec<_>>>()?,"more":rows.len()>40});
         if let Some((_, e)) = rows.first() {
             v["epoch"] = json!(e)
@@ -145,12 +158,17 @@ impl PgWrite {
                 }
             }
             let ts = counter(&s["lastActivityAt"])?;
+            let created = s
+                .get("createdAt")
+                .filter(|v| !v.is_null())
+                .map(counter)
+                .transpose()?;
             let row=sqlx::query("INSERT INTO app.cli_agent_sessions AS old
  (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at)
- SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',(($5::jsonb)->>'createdAt')::bigint
+ SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',$8::bigint
  WHERE NOT EXISTS(SELECT 1 FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND session_key=$1 AND deleted_at IS NOT NULL)
  ON CONFLICT(wid,key) DO UPDATE SET config_dir=excluded.config_dir,cwd=excluded.cwd,title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)")
- .bind(&key).bind(device).bind(engine).bind(id).bind(s).bind(ts).bind(now).execute(self.connection()).await.map_err(db_error)?;
+ .bind(&key).bind(device).bind(engine).bind(id).bind(s).bind(ts).bind(now).bind(created).execute(self.connection()).await.map_err(db_error)?;
             if row.rows_affected() > 0 {
                 keys.push(key)
             }
@@ -179,3 +197,6 @@ pub use tasks::*;
 mod pastes;
 mod proofs;
 pub use pastes::paste_layout;
+
+#[cfg(all(test, feature = "test-support"))]
+mod postgres_tests;

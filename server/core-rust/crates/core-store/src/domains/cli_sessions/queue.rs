@@ -66,12 +66,23 @@ pub struct Dispatch {
     pub timeout: i64,
 }
 
+pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 500";
+
+pub(super) const READY_HEADS: &str = "SELECT w.session_key FROM app.cli_agent_workbench w JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id
+ JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
+ JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed','uncertain') ORDER BY CASE WHEN status IN ('claimed','uncertain') THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
+ WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0
+ AND (s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
+
 impl<M> PgTx<M> {
     pub async fn cli_queue(&mut self, key: &str, cipher: &WorkspaceCipher) -> Result<Value> {
         let (wb,k,p,reason):(String,String,i64,Option<String>)=sqlx::query_as("SELECT w.id,coalesce(w.session_key,''),coalesce(q.paused,0),q.pause_reason FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id WHERE w.wid=app.current_wid() AND (w.id=$1 OR w.session_key=$1) AND w.deleted_at IS NULL ORDER BY w.updated_at DESC,w.legacy_seq DESC LIMIT 1")
  .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 500")
- .bind(&wb).fetch_all(self.connection()).await.map_err(db_error)?;
+        let rows: Vec<Value> = sqlx::query_scalar(LIVE_ENTRIES)
+            .bind(&wb)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
         let mut view = json!({"workbenchId":wb,"sessionKey":k,"paused":p!=0,"entries":rows.into_iter().map(|r|entry(r,cipher)).collect::<Result<Vec<_>>>()?});
         if let Some(r) = reason.filter(|s| !s.starts_with("uncertain")) {
             view["pauseReason"] = json!(r)
@@ -88,12 +99,11 @@ impl<M> PgTx<M> {
         Ok(v)
     }
     pub async fn cli_heads(&mut self, devices: &[String]) -> Result<Vec<String>> {
-        sqlx::query_scalar("SELECT w.session_key FROM app.cli_agent_workbench w JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id
- JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
- JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed','uncertain') ORDER BY CASE WHEN status IN ('claimed','uncertain') THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
- WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0
- AND (s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32")
- .bind(devices).fetch_all(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar(READY_HEADS)
+            .bind(devices)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
     }
 }
 impl PgWrite {

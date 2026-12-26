@@ -5,6 +5,7 @@ mod media;
 pub use files::{Files, Resources};
 mod launch;
 mod link;
+mod pi_time;
 mod queries;
 mod stream;
 mod tasks;
