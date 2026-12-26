@@ -417,7 +417,10 @@ impl PgWrite {
             result.outcome == ToolOutcome::Interrupted
         );
         exec!(self,"INSERT INTO app.runtime_deliveries(wid,runtime_session_id,tool_call_id,workspace_id,owner_user_id,conversation_id,result_hash,status,created_at)
-           SELECT wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,'pending',$2 FROM app.tool_calls WHERE id=$1 ON CONFLICT DO NOTHING",&result.call_id,now());
+           SELECT wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,'pending',$2
+           FROM app.tool_calls c WHERE id=$1 AND c.retention_stage=0 AND EXISTS(
+             SELECT FROM app.tasks t WHERE t.id=c.task_id AND t.ended_at IS NULL AND t.status<>'cancelling')
+           ON CONFLICT DO NOTHING",&result.call_id,now());
         Ok(())
     }
 

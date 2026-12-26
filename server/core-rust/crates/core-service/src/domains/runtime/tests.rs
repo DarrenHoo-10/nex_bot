@@ -1181,25 +1181,33 @@ async fn device_review_is_atomic_idempotent_and_never_resends() {
         tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let peer=bridge();
-        let mut review=devices::ReceiptReview{
-            call:op.call_id,device:"wrong".into(),argument_hash:op.hash,
-            source_cut:db.cut,source_epoch:1,wire_hash:None,
+        db.seed(&d.store,&d.ctx,&d.fence,include_str!("../../../../../fixtures/D08/device-review.sql")).await;
+        let owner=devices::Owner{
+            workspace:"personal".into(),user:"fixture".into(),core:"personal".into(),
+            public_core:"public".into(),nex_user:None,host:None,
         };
+        let mut review=d.store.read(&d.ctx).await.unwrap().pending_device_reviews(&owner)
+            .await.unwrap().pop().unwrap();
         let stopped=devices::Resolution::Stopped;
         let mut tx=d.tx().await;
+        // Even the right owner must go through D04's evidence check first.
         assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
-        review.device=op.target;
-        peer.reviewed(&mut tx,&review,devices::Resolution::NotExecuted).await.unwrap();
+        tx.resolve_device_review(&owner,&review,devices::Resolution::NotExecuted,"not executed",&peer).await.unwrap();
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         drop(tx);
         let mut tx=d.tx().await;
-        for _ in 0..2 {
-            peer.reviewed(&mut tx,&review,stopped).await.unwrap();
-        }
+        tx.resolve_device_review(&owner,&review,stopped,"stopped",&peer).await.unwrap();
+        peer.reviewed(&mut tx,&review,stopped).await.unwrap();
+        review.device="wrong".into();
+        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        review.device=op.target;
         assert!(peer.reviewed(&mut tx,&review,devices::Resolution::NotExecuted).await.is_err());
         assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         tx.commit().await.unwrap();
+        let mut repeat=d.tx().await;
+        peer.reviewed(&mut repeat,&review,stopped).await.unwrap();
+        repeat.commit().await.unwrap();
         let result:(String,String,i64,i64,i64)=sqlx::query_as("SELECT t.status,c.status,
             (SELECT count(*) FROM app.call_reconciliations WHERE outcome='confirmed_stopped'),
             (SELECT count(*) FROM app.audit_records WHERE action='tool.reviewed'),
