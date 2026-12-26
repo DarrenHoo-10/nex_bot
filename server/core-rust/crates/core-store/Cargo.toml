@@ -10,12 +10,16 @@ workspace = true
 [features]
 test-support = ["core-domain/test-support"]
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dependencies]
 core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 tokio.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 tokio-util.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 subtle = "2.6"

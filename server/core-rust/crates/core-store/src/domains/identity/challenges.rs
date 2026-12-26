@@ -65,8 +65,8 @@ impl<M: Send> PgTx<M> {
                     if let Some(msg) = step["errorMessage"].as_str().filter(|s| !s.is_empty()) {
                         let code = step["errorStatus"]
                             .as_u64()
-                            .filter(|s| matches!(s, 400 | 401 | 403 | 409 | 410))
-                            .unwrap_or(401);
+                            .filter(|s| matches!(s, 400 | 401 | 403 | 409 | 410 | 503))
+                            .unwrap_or(503);
                         return Err(CoreError::Identity {
                             status: code as u16,
                             message: msg.to_owned().into(),
@@ -80,8 +80,9 @@ impl<M: Send> PgTx<M> {
         if status != "pending" || expires <= now() {
             return Err(invalid_challenge());
         }
-        let secret: Challenge =
-            vault.open(&cipher.ok_or(error(401, "登录事务已失效，请重新登录"))?)?;
+        let secret: Challenge = vault
+            .open(&cipher.ok_or(CoreError::Busy)?)
+            .map_err(|_| CoreError::Busy)?;
         let configuration_valid = hash(&secret.nonce) == nonce
             && matches!(secret.purpose.as_str(), "login" | "link")
             && self.provider().await?.version == secret.version;
@@ -260,6 +261,12 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         if recover {
+            // Old attempts included transport failures and interrupted claims.
+            sqlx::query("UPDATE control.identity_effect SET paused=false,attempts=0,due_ms=0
+                WHERE wid=$1 AND state IN ('ready','sending','unknown') AND rejection IS NULL
+                AND (paused OR attempts>0 OR due_ms>0) AND kind IN
+                ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold')")
+                .bind(w).execute(self.connection()).await.map_err(db_error)?;
             sqlx::query("UPDATE control.identity_effect SET state='ready',due_ms=$2
                 WHERE wid=$1 AND state='unknown' AND kind IN ('login','revoked','rotated','deleted','isolate','profile','logout','expire_login','legacy_logout','rotation_log','legacy_hold')")
                 .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
@@ -268,8 +275,9 @@ impl PgWrite {
         let sql = "UPDATE control.identity_effect SET state=CASE WHEN kind IN
                     ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold','expire_login','logout')
                     THEN 'ready' ELSE 'unknown' END,
-                    due_ms=updated_at+CASE WHEN kind IN ('logout','expire_login') THEN 60000
-                      ELSE 1000*(1 << least(8,greatest(attempts-1,0))) END
+                    due_ms=CASE WHEN kind IN ('logout','expire_login') THEN updated_at+60000
+                      WHEN kind IN ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold') THEN 0
+                      ELSE updated_at+1000*(1 << least(8,greatest(attempts-1,0))) END
                    WHERE wid=$1 AND state='sending' AND ($2 OR updated_at<$3)";
         sqlx::query(sql)
             .bind(w)
@@ -278,6 +286,12 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        // A consumed, expired or cancelled login cannot be continued. Close
+        // its attempt without pretending to know the provider outcome.
+        sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='login_closed',updated_at=$2
+            FROM control.login_transactions t WHERE f.wid=$1 AND t.wid=f.wid AND t.id=f.ref AND f.state='unknown'
+            AND f.kind<>'delete' AND (t.status<>'pending' OR t.expires_at<=$2)")
+            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at)
                 SELECT wid,'legacy_hold:'||id,'legacy_hold',json_build_array(ref,id)::text,'ready',$2
                 FROM control.identity_effect WHERE wid=$1 AND kind='delete' AND state IN ('unknown','done')
@@ -341,18 +355,25 @@ impl PgWrite {
         }
         Ok(row)
     }
-    pub async fn retry_change(&mut self, id: &str) -> Result<()> {
-        sqlx::query(
+    pub async fn retry_change(&mut self, id: &str, rejection: Option<Rejection>) -> Result<()> {
+        let n = sqlx::query(
             "UPDATE control.identity_effect SET state='ready',updated_at=$3,
-                    due_ms=$3+1000*(1 << least(8,greatest(attempts-1,0)))
-                    WHERE wid=$1 AND id=$2 AND state='sending'",
+                    rejection=coalesce($4,rejection),attempts=attempts+($4::text IS NOT NULL)::int,
+                    paused=($4 IS NOT NULL AND attempts>=9),
+                    due_ms=CASE WHEN $4 IS NULL THEN 0 ELSE $3+1000*(1 << least(8,attempts)) END
+                    WHERE wid=$1 AND id=$2 AND state='sending' AND kind IN
+                    ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold')",
         )
         .bind(self.context().wid())
         .bind(id)
         .bind(now())
+        .bind(rejection.map(Rejection::reason))
         .execute(self.connection())
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?.rows_affected();
+        if n != 1 {
+            return Err(CoreError::Conflict);
+        }
         Ok(())
     }
     // None means a missing/corrupt/expired secret. Retire only that item.
@@ -375,13 +396,18 @@ impl PgWrite {
         }
         self.finish_identity_effect(
             id,
-            if success == Some(true) {
-                "done"
-            } else {
-                "failed"
+            match success {
+                Some(true) => "done",
+                Some(false) => "closed",
+                None => "failed",
             },
         )
         .await?;
+        if success == Some(false) {
+            sqlx::query("UPDATE control.identity_effect SET resolution='local_revocation_remote_unconfirmed'
+               WHERE wid=$1 AND id=$2 AND state='closed'").bind(w).bind(id)
+            .execute(self.connection()).await.map_err(db_error)?;
+        }
         let reference = if let Some(s) = id.strip_prefix("logout:") {
             let sql = "DELETE FROM control.identity_revocations
                        WHERE wid=$1 AND session_id=$2
