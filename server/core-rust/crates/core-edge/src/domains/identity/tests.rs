@@ -249,6 +249,21 @@ async fn fixture(db: &Database) -> Fixture {
                     post(|body: axum::body::Bytes| async move { Json(json!({"size":body.len()})) })
                 })
                 .body_limit(36_000_000),
+                wh::Route::new("/api/download", wh::Timeout::Normal, || {
+                    get(|h: HeaderMap| async move {
+                        assert_eq!(h["range"], "bytes=1-3");
+                        assert_eq!(h["if-range"], "tag");
+                        (
+                            axum::http::StatusCode::PARTIAL_CONTENT,
+                            [
+                                ("etag", "tag"),
+                                ("content-range", "bytes 1-3/5"),
+                                ("content-length", "3"),
+                            ],
+                            vec![1u8, 2, 3],
+                        )
+                    })
+                }),
                 wh::Route::new("/api/events", wh::Timeout::Stream, || {
                     get(|| async {
                         let stream = futures_util::stream::unfold(false, |sent| async move {
@@ -318,6 +333,11 @@ async fn fixture(db: &Database) -> Fixture {
                 )
                 .unwrap();
             assert_eq!(h["authorization"], "Bearer old-session");
+            assert!(!h.contains_key("x-forwarded-for"));
+            assert_ne!(
+                h.get("x-nex-client-ip").and_then(|s| s.to_str().ok()),
+                Some("192.0.2.111")
+            );
             assert!(!h.contains_key("cookie"));
             Json(json!({"node":true}))
         }),
@@ -555,6 +575,8 @@ async fn node_and_workspace_have_disjoint_credentials_and_failure_boundaries() {
             HttpRequest::get(path)
                 .header("host", "example.org")
                 .header("authorization", "Bearer old-session")
+                .header("x-forwarded-for", "192.0.2.111")
+                .header("x-nex-client-ip", "192.0.2.111")
                 .header("cookie", "other=private")
                 .body(Body::empty())
                 .unwrap()
@@ -1043,6 +1065,21 @@ async fn upload_sse_and_websocket_cross_gateway() {
         *big.body_mut() = Body::from(vec![42u8; 512000]);
         let (_, value) = run(&f.public, big, 200).await;
         assert_eq!(value["size"], 512000);
+        let mut range = req("/api/download", "synthetic", None);
+        range
+            .headers_mut()
+            .insert("range", "bytes=1-3".parse().unwrap());
+        range
+            .headers_mut()
+            .insert("if-range", "tag".parse().unwrap());
+        let partial = f.public.clone().oneshot(range).await.unwrap();
+        assert_eq!(partial.status(), 206);
+        assert_eq!(partial.headers()["etag"], "tag");
+        assert_eq!(partial.headers()["content-range"], "bytes 1-3/5");
+        assert_eq!(
+            to_bytes(partial.into_body(), 3).await.unwrap().as_ref(),
+            [1, 2, 3]
+        );
         let response = f
             .public
             .clone()

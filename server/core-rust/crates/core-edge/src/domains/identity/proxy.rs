@@ -151,9 +151,14 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
             let _hold = driver;
             let relay = async {
                 let Ok(client) = downstream.await else { return };
-                let mut client = TokioIo::new(client);
-                let mut upstream = TokioIo::new(upstream);
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                let (mut client_in, mut client_out) = tokio::io::split(TokioIo::new(client));
+                let (mut backend_in, mut backend_out) = tokio::io::split(TokioIo::new(upstream));
+                // A TCP half-close is terminal for a WebSocket. Dropping
+                // both halves promptly also releases a blocked opposite write.
+                tokio::select! {
+                    _=tokio::io::copy(&mut client_in,&mut backend_out)=>{},
+                    _=tokio::io::copy(&mut backend_in,&mut client_out)=>{},
+                }
             };
             tokio::select! {_=watch.expired()=>{},_=relay=>{}}
         });
@@ -377,6 +382,20 @@ impl Network {
         let h = out.headers_mut();
         *h = parts.headers;
         strip(h);
+        for k in [
+            "x-real-ip",
+            "cf-connecting-ip",
+            "x-forwarded-for",
+            "forwarded",
+        ] {
+            h.remove(k);
+        }
+        if let Some(ip) = parts.extensions.get::<Peer>().and_then(|peer| peer.ip) {
+            h.insert(
+                "x-nex-client-ip",
+                HeaderValue::from_str(&ip.to_string()).map_err(|_| CoreError::Invalid)?,
+            );
+        }
         if upgrade {
             ws_headers(h)
         }

@@ -140,3 +140,83 @@ impl LegacyAccounts for NodeAccounts {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, body::Bytes, http::HeaderMap};
+    use core_store::postgres::fixture::call;
+    use core_wire::{domains::identity::Upstream, internal::RouteEnvelope};
+
+    #[tokio::test]
+    async fn signed_legacy_commands_are_bound_to_the_recipient_and_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wid = Uuid::new_v4();
+        let target = RouteTarget {
+            wid,
+            target: Target::Legacy,
+        };
+        let key = Key::new(&[42; 32]).unwrap();
+        let accounts = NodeAccounts {
+            backend: Backend::new(Endpoint::Loopback(addr), key.clone(), 2).unwrap(),
+            legacy: [wid].into(),
+            epoch: 8,
+        };
+        let app=Router::new().fallback(move |h:HeaderMap,uri:axum::http::Uri,data:Bytes|{
+            let key=key.clone();
+            async move{
+                let p=Proof::decode(h[ENVELOPE].to_str().unwrap(),h[SIGNATURE].to_str().unwrap()).unwrap();
+                let env:RouteEnvelope=serde_json::from_slice(p.signed().raw).unwrap();
+                key.verify(p.signed(),&env,target,8,uri.path()).unwrap();
+                assert_eq!(env.route,format!("POST {}",uri.path()));
+                assert!(env.nonce.ends_with(&format!("~body~{}.{}",hex(&sha(&data)),hash(uri.path()))));
+                let body:Value=serde_json::from_slice(&data).unwrap();
+                Json(match uri.path(){
+                    "/internal/legacy/accept"=>{
+                        assert!(env.session_id.is_none());
+                        json!({"token":"synthetic","sessionId":"old","coreId":"public","expiresAt":now()+10000,"protocol":"native-v1","version":1})
+                    }
+                    "/internal/legacy/delete"=>{
+                        assert_eq!(env.session_version,Some(3));
+                        json!({"deletionId":body["deletionId"],"inventoryHash":"a".repeat(64),"upstream":{"cookie":"example","csrf":"test","displayName":"fixture","subject":"old","expiresAt":now()+10000}})
+                    }
+                    "/internal/legacy/revoke"=>{
+                        assert_eq!(env.session_id.as_deref(),Some("old"));
+                        json!({"ok":true})
+                    }
+                    _=>panic!("unregistered command")
+                })
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = Session {
+            id: "old".into(),
+            version: 3,
+        };
+        let upstream: Upstream = accounts
+            .prepare_delete(Uuid::new_v4(), wid, &session, "placeholder", &call())
+            .await
+            .unwrap();
+        let grant = LegacyGrant {
+            id: &Uuid::new_v4().to_string(),
+            target: wid,
+            upstream: &upstream,
+            name: "demo",
+            instance: None,
+        };
+        let login = accounts.accept(grant, &call()).await.unwrap();
+        assert_eq!(login.session_id, session.id);
+        accounts
+            .prepare_revoke(wid, &session, "placeholder", "other", &call())
+            .await
+            .unwrap();
+        assert!(matches!(
+            accounts
+                .prepare_revoke(Uuid::new_v4(), &session, "placeholder", "other", &call())
+                .await,
+            Err(CoreError::Forbidden)
+        ));
+        task.abort();
+    }
+}
