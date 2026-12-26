@@ -22,8 +22,11 @@ impl Peer {
         ctx: &core_domain::access::WorkspaceContext,
         fence: &core_domain::access::WriteFence,
     ) {
-        // Import only the verified daily-panel projection of the fresh
-        // synthetic SQLite fixture. All other user tables start empty.
+        if !self.external.is_empty() {
+            db.seed(&db.other, ctx, fence, "INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,default_model,status,enabled,created_at)
+                VALUES(app.current_wid(),'compose','personal','local-owner','Compose','openai','https://example.invalid/v1','demo','disabled',false,1)").await;
+        }
+        // Import the daily-panel projection of the fresh SQLite fixture.
         db.seed(
             &db.other,
             ctx,

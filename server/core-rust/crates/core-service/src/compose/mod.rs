@@ -176,7 +176,6 @@ fn unavailable() -> http::UnavailableRoutes {
         (jobs::ROUTES, "D12 jobs / D08 runtime"),
         (groups::ROUTES, "D13 groups / D08 runtime"),
         (attachments::ROUTES, "D14 attachments / D25 quota"),
-        (models::ROUTES, "D15 models / D08 audit"),
         (devices::ROUTES, "D04 devices / D02 directory"),
         (dictation::ROUTES, "D05 dictation"),
         (vault::ROUTES, "D16 vault"),
@@ -208,14 +207,17 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.remove(&(Method::POST, path));
     }
+    // Only directory reads, limits, image selection and the operator
+    // confirmation path are independent of D08 audit / D25 summaries.
     for path in [
-        "/api/models/limits",
-        "/api/image-models/save",
-        "/api/image-models/delete",
+        "/api/config",
+        "/api/connections/save",
+        "/api/connections/default",
+        "/api/connections/remove",
+        "/api/connections/model",
+        "/api/models/visibility",
     ] {
-        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
-            map.remove(&(method, path));
-        }
+        disable_route(&mut map, path, "D15 models / D08 audit / D25 summaries");
     }
     disable_route(&mut map, "/api/bots/archive", "D06 lifecycle / D08 D14");
     // Lifecycle work requires a complete cleanup and object ownership graph.

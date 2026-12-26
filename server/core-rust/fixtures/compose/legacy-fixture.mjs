@@ -62,6 +62,8 @@ const app = await createPersonalApp({
   hostDevice: false, hostComputer: false, dictationProvider: null,
 });
 if (process.argv[5] === 'routes') {
+  // A provider with no credential. Only local settings can be changed.
+  app.store.run("INSERT INTO model_connections(id,workspace_id,owner_user_id,display_name,provider_id,endpoint,default_model,status,enabled,created_at) VALUES('compose',?,?,'Compose','openai','https://example.invalid/v1','demo','disabled',0,1)", app.store.workspace, app.store.owner);
   const { code } = app.externalBots.startPairing({ platform: 'dot' }, app.origin);
   const { token } = app.externalBots.pair({ code }, app.origin);
   writeFileSync('external.fixture', token, { mode: 0o600, flag: 'wx' });

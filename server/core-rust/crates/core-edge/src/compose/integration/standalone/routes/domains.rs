@@ -58,6 +58,7 @@ impl Pair<'_> {
         session: &str,
     ) {
         self.bots(user, db, wid).await;
+        self.models(user).await;
         let profile = &["/nickname", "/isCustom", "/quota/used", "/quota/limit"];
         self.fields(
             user,
@@ -178,5 +179,61 @@ impl Pair<'_> {
                 .await
                 .unwrap();
         assert_eq!(count, 0);
+    }
+}
+
+impl Pair<'_> {
+    async fn models(&mut self, user: (&str, &str)) {
+        self.fields(
+            user,
+            "POST",
+            "/api/models/limits",
+            json!({"provider":"openai","endpoint":"https://example.invalid/v1","model":"demo"}),
+            200,
+            &[
+                "/contextWindow",
+                "/maxOutputTokens",
+                "/automatic/contextBudget",
+                "/status",
+            ],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/models/list",
+            json!({"connectionId":"compose"}),
+            400,
+            &["/error"],
+        )
+        .await;
+        let selection = json!({"connectionId":"compose","version":0,"models":["demo","demo"]});
+        self.fields(
+            user,
+            "POST",
+            "/api/models/images",
+            selection.clone(),
+            200,
+            &["/version", "/models"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/models/images",
+            selection,
+            400,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/image-models/save",
+            json!({}),
+            410,
+            &["/error"],
+        )
+        .await;
     }
 }

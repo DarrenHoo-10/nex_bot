@@ -254,10 +254,19 @@ impl files::References<PgRead, PgWrite> for Links {
 struct ModelEvents;
 impl core_store::domains::identity::ModelEvents for ModelEvents {
     fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        not_connected()
+        Box::pin(async { Err(missing("D08 runtime / model usage")) })
     }
-    fn changed<'a>(&'a self, _: &'a mut PgWrite, _: models::Change<'a>) -> Pending<'a, ()> {
-        not_connected()
+    fn changed<'a>(&'a self, _: &'a mut PgWrite, change: models::Change<'a>) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if change.audit.is_some() {
+                return Err(missing("D08 audit"));
+            }
+            if change.summary.is_some() {
+                return Err(missing("D25 summaries"));
+            }
+            // D15 itself emits state in the same transaction.
+            Ok(())
+        })
     }
 }
 pub(super) fn not_connected<'a, T: Send + 'a>() -> Pending<'a, T> {

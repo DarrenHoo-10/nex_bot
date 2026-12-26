@@ -627,7 +627,7 @@ async fn scenario(db: Database, end: End) {
         ("/api/jobs/input", "D12"),
         ("/api/groups/list", "D13"),
         ("/api/attachments", "D14"),
-        ("/api/models/list", "D15"),
+        ("/api/connections/save", "D15"),
     ] {
         let missing = post(path)
             .bearer_auth(token)
