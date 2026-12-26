@@ -231,3 +231,5 @@ END $$;
 -- kb_links(from_document_id), kb_links(to_document_id) -> memory_documents(id)
 -- document_chunks(document_id), matter_pages(document_id) -> memory_documents(id) ON DELETE CASCADE
 -- matter_vectors may also reference workspace_memories and cannot use this FK.
+
+SELECT control.register_bot_table('app.kb_books','清理','D26 清除私有书和索引，共用知识只解除引用');

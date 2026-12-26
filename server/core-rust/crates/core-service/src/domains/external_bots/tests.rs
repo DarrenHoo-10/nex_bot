@@ -159,7 +159,7 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
         let actor = Principal::ExternalBot("b".into());
         let ctx = context(db.wid, actor.clone()).await;
         let f = ctx.claim(&store, &call()).await.expect("fence");
-        db.seed(&store,&ctx,&f,&format!("INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');
+        db.seed(&store,&ctx,&f,&format!("INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active');
  INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,signal_key_hash,created_at,updated_at) VALUES(app.current_wid(),'b','muse','{}','{}',1,1);",sha("nbext_fixture"),sha("nbsig_test"))).await;
         let state = AppState::new(
             CancellationToken::new(),

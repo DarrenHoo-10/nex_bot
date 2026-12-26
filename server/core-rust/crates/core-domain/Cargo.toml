@@ -29,7 +29,7 @@ url = "=2.5.9"
 
 # Changing the time zone rules can move scheduled runs. Recheck legacy
 # fixtures on upgrades. Use only bundled TZif data, never the host zoneinfo.
-jiff = { version = "=0.2.35", default-features = false, features = ["std"] }
+jiff = { version = "=0.2.35", default-features = false, features = ["std", "perf-inline"] }
 jiff-tzdb = "=0.1.8"
 
 # These versions are part of the stored digest format. Pin the transitive

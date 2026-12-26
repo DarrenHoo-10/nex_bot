@@ -79,3 +79,6 @@ BEGIN
 END $$;
 CREATE TRIGGER organizer_receipt_immutable BEFORE UPDATE OR DELETE ON app.organizer_receipts
  FOR EACH ROW EXECUTE FUNCTION app.immutable();
+
+SELECT control.register_bot_table('app.organizer_tasks','清理','D22 取消未完成任务，终态只留无正文审计');
+SELECT control.register_bot_table('app.organizer_requests','清理','D22 释放未完成请求，不留材料');
