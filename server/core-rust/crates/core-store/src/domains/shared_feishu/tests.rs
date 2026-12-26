@@ -361,7 +361,21 @@ async fn concurrent_claim_and_history_plan() {
         let (result, commit) =
             tokio::join!(second.consume_nonce("test", now() + 5000), tx.commit());
         commit.unwrap();
-        assert_eq!(result, Err(CoreError::Unauthorized));
+        // D02 treats a concurrent replay as busy. The original nonce is
+        // still single-use even when the replay is tried after commit.
+        assert_eq!(result, Err(CoreError::Busy));
+        assert_eq!(
+            second.consume_nonce("test", now() + 5000).await,
+            Err(CoreError::Busy)
+        );
+        second.commit().await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM control.identity_nonce WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
     }
     isolated(scenario).await
 }
@@ -806,7 +820,47 @@ async fn gateway_registration_replays_without_new_events_or_stale_ack() {
             attempt,
             outcome: &outcome,
         };
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        sqlx::query("UPDATE control.feishu_sends SET started_at=started_at-61000 WHERE attempt=$1")
+            .bind(attempt)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        tx.expire_feishu_sends().await.unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM control.feishu_sends WHERE attempt=$1")
+                .bind(attempt)
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        assert_eq!(state, "unknown");
+        tx.commit().await.unwrap();
+        let failed = Outcome {
+            state: "failed".into(),
+            message_id: None,
+            evidence: None,
+        };
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &GatewaySendResult {
+                        attempt,
+                        outcome: &failed
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
         store.register_result(&ctx, &fence, &sent).await.unwrap();
+        let recorded: (String, Option<String>) =
+            sqlx::query_as("SELECT state,message_id FROM control.feishu_sends WHERE attempt=$1")
+                .bind(attempt)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(recorded, ("sent".into(), outcome.message_id.clone()));
         let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
         store.register_result(&ctx, &fence, &sent).await.unwrap();
         store.register_result(&ctx, &fence, &ack).await.unwrap();

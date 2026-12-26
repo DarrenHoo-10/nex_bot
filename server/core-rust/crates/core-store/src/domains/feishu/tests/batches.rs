@@ -214,3 +214,76 @@ async fn locked_replies_stop_at_the_last_durable_sequence_and_resume() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn removed_app_cleans_ten_thousand_parts_by_index_and_resumes() {
+    use super::super::apps::{REMOVE_PARTS, REMOVE_RECONCILIATIONS, REMOVE_WAITING, REMOVED_PARTS};
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid,1).0;
+        let fence = ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.feishu_cleanup VALUES(app.current_wid(),'gone')").await;
+        for start in (1..=10000).step_by(500) {
+            db.seed(&store,&ctx,&fence,&format!(
+                "INSERT INTO app.feishu_delivery_parts(wid,id,source_key,app_id,chat_id,conversation_id,content,part,uuid,created_at)
+                   SELECT app.current_wid(),n::text,n::text,'gone','chat','conv','',0,n::text,0 FROM generate_series({start},{end}) n;
+                 INSERT INTO app.feishu_reply_waiting(wid,message_id,waiting_for,created_at)
+                   SELECT app.current_wid(),n::text,n::text,0 FROM generate_series({start},{end}) n;
+                 INSERT INTO app.feishu_delivery_reconciliations(wid,id,part_id,action,actor,evidence,previous_uuid,recorded_at)
+                   SELECT app.current_wid(),n::text,n::text,'skip','','','',0 FROM generate_series({start},{end}) n",
+                end=start+499)).await;
+        }
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.feishu_delivery_parts(wid,id,source_key,app_id,chat_id,conversation_id,content,part,uuid,created_at)
+            VALUES(app.current_wid(),'keep','keep','live','chat','conv','',0,'keep',0);
+            INSERT INTO app.feishu_reply_waiting(wid,message_id,waiting_for,created_at) VALUES(app.current_wid(),'keep','keep',0);
+            INSERT INTO app.feishu_delivery_reconciliations(wid,id,part_id,action,actor,evidence,previous_uuid,recorded_at)
+            VALUES(app.current_wid(),'keep','keep','skip','','','',0)").await;
+        for table in ["feishu_delivery_parts","feishu_reply_waiting","feishu_delivery_reconciliations"] {
+            sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let ids=(1..=64).map(|id|id.to_string()).collect::<Vec<_>>();
+        for sql in [REMOVED_PARTS, REMOVE_WAITING, REMOVE_RECONCILIATIONS, REMOVE_PARTS] {
+            let statement=format!("EXPLAIN (FORMAT JSON) {sql}");
+            let query=sqlx::query_scalar::<_,Value>(&statement).bind(db.wid);
+            let query=match sql {
+                REMOVED_PARTS=>query.bind("gone"),
+                REMOVE_PARTS=>query.bind(&ids).bind("gone"),
+                _=>query.bind(&ids),
+            };
+            let plan=query.fetch_one(tx.connection()).await.unwrap().to_string();
+            assert!(!plan.contains("Seq Scan") && plan.contains("Index"),"{plan}");
+        }
+        assert!(tx.feishu_maintenance().await.unwrap());
+        // Interrupted before commit. The first 64 are still present.
+        drop(tx);
+        let counts=||sqlx::query_as::<_,(i64,i64,i64)>("SELECT (SELECT count(*) FROM app.feishu_delivery_parts),
+            (SELECT count(*) FROM app.feishu_reply_waiting),(SELECT count(*) FROM app.feishu_delivery_reconciliations)").fetch_one(&db.admin);
+        assert_eq!(counts().await.unwrap(),(10001,10001,10001));
+        let mut slowest=std::time::Duration::ZERO;
+        for pass in 1..=157 {
+            let start=std::time::Instant::now();
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            assert!(tx.feishu_maintenance().await.unwrap());
+            tx.commit().await.unwrap();
+            slowest=slowest.max(start.elapsed());
+            if matches!(pass,1|79|157) {
+                let n=(10000i64-pass*64).max(0)+1;
+                assert_eq!(counts().await.unwrap(),(n,n,n));
+            }
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.feishu_maintenance().await.unwrap();
+        tx.commit().await.unwrap();
+        let app:String=sqlx::query_scalar("SELECT app_id FROM app.feishu_delivery_parts").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(app,"live");
+        let left:i64=sqlx::query_scalar("SELECT count(*) FROM app.feishu_cleanup").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(left,0);
+        eprintln!("D19 10000 parts, 157 batches, maximum {slowest:?}");
+        assert!(slowest < std::time::Duration::from_secs(2));
+    }).await;
+}

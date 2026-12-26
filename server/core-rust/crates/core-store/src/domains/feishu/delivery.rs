@@ -415,12 +415,13 @@ impl PgWrite {
         let p = &a.part;
         let found: Option<i64> = opt!(
             self,
-            "SELECT attempts FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND state='sending' AND attempt=$3 AND claim_epoch=$4 AND uuid=$5 FOR UPDATE",
+            "SELECT attempts FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND (state='sending' OR (state='unknown' AND error='interrupted' AND send_receipt IS NULL AND $6)) AND attempt=$3 AND claim_epoch=$4 AND uuid=$5 FOR UPDATE",
             w,
             &p.id,
             a.attempt,
             self.fence().epoch() as i64,
-            &p.uuid
+            &p.uuid,
+            outcome.state == "sent" && outcome.message_id.as_ref().is_some_and(|s| !s.is_empty())
         );
         let attempts = found.ok_or(CoreError::StaleFence)?;
         if outcome.state == "sent"

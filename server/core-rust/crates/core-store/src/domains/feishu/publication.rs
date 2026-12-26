@@ -420,6 +420,7 @@ impl PgWrite {
         raw: &str,
         vault: &VaultKey,
     ) -> Result<bool> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
         if raw.trim().is_empty() {
             return Ok(false);
