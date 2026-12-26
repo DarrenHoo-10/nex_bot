@@ -14,6 +14,8 @@ use time::{OffsetDateTime, macros::format_description};
 use zeroize::Zeroizing;
 
 pub struct Oss {
+    #[cfg(test)]
+    pub(super) delete_gate: Option<std::sync::Arc<tokio::sync::Barrier>>,
     origin: String,
     bucket: String,
     region: String,
@@ -87,6 +89,8 @@ impl Oss {
             return Err(bad("OSS 凭据缺失"));
         }
         Ok(Self {
+            #[cfg(test)]
+            delete_gate: None,
             origin: format!("https://{bucket}.{host}"),
             bucket,
             region,
@@ -234,11 +238,22 @@ impl Oss {
             .as_u16())
     }
     pub async fn delete(&self, key: &str) -> Result<u16> {
-        Ok(self
+        #[cfg(test)]
+        if let Some(gate) = &self.delete_gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+        let status = self
             .request(Method::DELETE, key, None, None)
             .await?
             .status()
-            .as_u16())
+            .as_u16();
+        #[cfg(test)]
+        if let Some(gate) = &self.delete_gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+        Ok(status)
     }
     pub async fn digest(&self, key: &str) -> Result<String> {
         self.lookup_digest(key).await?.ok_or_else(transport)

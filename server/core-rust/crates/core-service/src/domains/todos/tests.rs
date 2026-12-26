@@ -397,11 +397,7 @@ async fn readme_example_oneshot_and_registered_jobs() {
             auth,
         )
         .with_service(Source("example"));
-        assert!(
-            jobs::run_registered(&state, &[JOBS], async { Ok(()) })
-                .await
-                .is_err()
-        );
+        assert!(jobs::run_registered(&state, &[JOBS], async { Ok(()) }).is_err());
         let state = state.with_service(jobs::Authorization(ctx));
         let app = http::router(&[ROUTES], state.clone());
         for (req, expected) in [
@@ -486,7 +482,7 @@ async fn readme_example_oneshot_and_registered_jobs() {
         };
         tokio::time::timeout(
             Duration::from_secs(5),
-            jobs::run_registered(&state, &[&[], JOBS], server),
+            jobs::run_registered(&state, &[&[], JOBS], server).expect("valid job registry"),
         )
         .await
         .expect("bounded")
