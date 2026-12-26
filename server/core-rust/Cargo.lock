@@ -366,6 +366,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
  "url",
  "uuid",
  "zeroize",
