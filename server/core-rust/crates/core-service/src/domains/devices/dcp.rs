@@ -396,10 +396,7 @@ impl Socket {
             .collect();
         tx.commit().await?;
         if let Some(receipt) = upgrade_ack {
-            self.app
-                .store()?
-                .register_result(&self.ctx, &self.fence, &receipt)
-                .await?;
+            upgrade::register_reconnect(&self.app, &self.ctx, &self.fence, &receipt).await?;
         }
         let mut frame = json!({"type":"bound","coreId":self.g.owner.core,"deviceId":link.device,"ownerId":self.g.owner.user});
         if !link.phone

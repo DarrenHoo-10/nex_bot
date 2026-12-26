@@ -1922,6 +1922,38 @@ async fn upgrade_failed_queue_and_newer_reconnect() {
                 .unwrap()["phase"],
             "succeeded"
         );
+
+        // Replace the operation after hello has taken its snapshot. Only
+        // this conflict is benign. A stale socket must still fail the check.
+        let mut replacement = active;
+        replacement["requestId"] = json!("new-upgrade");
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.device_upgrade(id, Some(&replacement)).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &f, &receipt).await,
+            Err(CoreError::Conflict)
+        );
+        upgrade::register_reconnect(&app, &ctx, &f, &receipt)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.guard_connection(&c.link).await.unwrap();
+        assert_eq!(
+            tx.devices(&g.owner, Some(id))
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .upgrade,
+            Some(replacement)
+        );
+        assert!(tx.device_disconnect(&c.link).await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            upgrade::register_reconnect(&app, &ctx, &f, &receipt).await,
+            Err(CoreError::Forbidden)
+        );
     }
     isolated(run).await
 }
