@@ -118,7 +118,7 @@ impl PgWrite {
             meta["liveIn"] = json!(live);
         }
         if let Some(key) = &key
-            && !matches!(req.op, "interrupt" | "stop_session")
+            && !matches!(req.op, "interrupt" | "stop_session" | "archive" | "delete")
         {
             sqlx::query("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
             let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1 AND status='sent' AND op NOT IN ('interrupt','stop_session'))").bind(key).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -132,6 +132,8 @@ impl PgWrite {
         sqlx::query("INSERT INTO app.cli_op_receipts(wid,source_key,fingerprint,op_id,socket,deadline) VALUES(app.current_wid(),$1,$2,$3,$4,$5)")
  .bind(req.source).bind(fp).bind(&id).bind(req.socket).bind(now+req.timeout).execute(self.connection()).await.map_err(db_error)?;
         if req.op == "stop_session"
+            && !req.source.starts_with("switch:")
+            && !req.source.starts_with("abandoned:")
             || req.op == "interrupt" && req.source.starts_with("user:interrupt:")
         {
             sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='stopped',updated_at=$2 WHERE wid=app.current_wid() AND session_key=$1").bind(&key).bind(now).execute(self.connection()).await.map_err(db_error)?;
@@ -210,6 +212,10 @@ impl PgWrite {
         }
         if !uncertain {
             sqlx::query("UPDATE app.cli_op_receipts SET reply=$2 WHERE wid=app.current_wid() AND op_id=$1 AND reply IS NULL").bind(id).bind(cipher.encrypt_json(&reply)?).execute(self.connection()).await.map_err(db_error)?;
+        }
+        if matches!(op.as_str(), "start" | "continue") {
+            self.cli_reconcile_launch(id, state, target.as_deref(), code, cipher)
+                .await?;
         }
         self.cli_settle_entry(id, state, code, result, status != "sent", cipher)
             .await?;

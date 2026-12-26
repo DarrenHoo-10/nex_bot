@@ -371,7 +371,7 @@ impl Hub {
                 .store
                 .read(ctx)
                 .await?
-                .cli_board_ref(reference)
+                .cli_resolve_board(reference)
                 .await?;
             let versioned = path.starts_with("sessions/");
             if versioned && by_id && b.get("expectedVersion").is_none() {
@@ -423,6 +423,9 @@ impl Hub {
                     && (b["engine"] == "claude" || key.contains(":claude:"))
                 {
                     args["permissions"] = json!("ask")
+                }
+                if path == "continue" {
+                    return self.resume_board(ctx, &source, &key, args, call).await;
                 }
                 let d = if path == "start" {
                     let d = string(&b, "deviceId")?;
@@ -592,40 +595,15 @@ impl Hub {
                 }
                 Ok(v)
             }
+            "sessions/archive" | "sessions/restore" | "sessions/delete" => {
+                self.lifecycle(ctx, &source, path, &b, call).await
+            }
             _ => {
-                if matches!(
-                    path,
-                    "sessions/archive" | "sessions/restore" | "sessions/delete"
-                ) {
-                    let (d, r) = split(&key)?;
-                    let del = path == "sessions/delete";
-                    self.op(
-                        ctx,
-                        &source,
-                        d,
-                        if del { "delete" } else { "archive" },
-                        if del {
-                            json!({"ref":r})
-                        } else {
-                            json!({"ref":r,"archived":path=="sessions/archive"})
-                        },
-                        call,
-                    )
-                    .await?;
-                }
                 let mut tx = self.write(ctx, call).await?;
                 let v = tx.cli_mark(path, &b).await?;
                 tx.commit().await?;
                 if v.get("session").is_some() {
-                    if path == "sessions/delete" {
-                        let (d, _) = split(&key)?;
-                        if let Some(link) = self.links()?.get_mut(d) {
-                            link.sessions.remove(&key);
-                        }
-                        self.emit(json!({"type":"list.delta","upserts":[],"removes":[key]}));
-                    }
-                    let sessions = self.0.store.read(ctx).await?.cli_board().await?;
-                    self.emit(json!({"type":"workbench","sessions":sessions}));
+                    self.publish_board().await?
                 }
                 Ok(v)
             }

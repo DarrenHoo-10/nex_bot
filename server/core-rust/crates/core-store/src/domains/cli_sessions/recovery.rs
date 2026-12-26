@@ -193,6 +193,9 @@ impl PgWrite {
         }
         sqlx::query("UPDATE app.cli_agent_outbox SET status=$2,error_code=$3,version=version+1,updated_at=$4,body=coalesce($5,body) WHERE wid=app.current_wid() AND id=$1")
         .bind(field(&row,"id")?).bind(status).bind(code).bind(now_ms()).bind(ack).execute(self.connection()).await.map_err(db_error)?;
+        if success {
+            self.cli_commit_first(&row, op_id, c).await?
+        }
         if status == "failed" && row["seq"] != 0 {
             self.cli_pause_issue(wb, "failed").await?;
         } else if late {

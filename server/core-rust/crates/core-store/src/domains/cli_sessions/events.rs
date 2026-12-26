@@ -127,62 +127,37 @@ impl PgWrite {
                 }
                 return Ok(json!({"ok":true,"count":count}));
             }
-            "sessions/rename" | "sessions/archive" | "sessions/restore" | "sessions/delete" => {
+            "sessions/archive" | "sessions/restore" | "sessions/delete" => {
+                let plan = self
+                    .cli_lifecycle_plan(
+                        field(b, "key")?,
+                        b["expectedVersion"].as_i64(),
+                        &[],
+                        action == "sessions/delete",
+                    )
+                    .await?;
+                return self.cli_finish_lifecycle(&plan, action).await;
+            }
+            "sessions/rename" => {
                 let key = field(b, "key")?;
                 let id = self.cli_board_id(key).await?;
                 let expected = b.get("expectedVersion").map(counter).transpose()?;
                 if expected.is_some_and(|n| n < 1) {
                     return Err(CoreError::Conflict);
                 }
-                let title = if action == "sessions/rename" {
-                    let title = field(b, "title")?.trim();
-                    if title.is_empty() || title.encode_utf16().count() > 200 {
-                        return Err(CoreError::Invalid);
-                    }
-                    Some(title)
-                } else {
-                    None
-                };
-                let n=sqlx::query("UPDATE app.cli_agent_workbench SET title=coalesce($2,title),archived=CASE WHEN $3='sessions/archive' THEN 1 WHEN $3='sessions/restore' THEN 0 ELSE archived END,deleted_at=CASE WHEN $3='sessions/delete' THEN $4 ELSE deleted_at END,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND ($5::bigint IS NULL OR version=$5)")
- .bind(&id).bind(title).bind(action).bind(now).bind(expected).execute(self.connection()).await.map_err(db_error)?;
+                if self.cli_changing(&id).await? {
+                    return Err(CoreError::Busy);
+                }
+                let title = field(b, "title")?.trim();
+                if title.is_empty() || title.encode_utf16().count() > 200 {
+                    return Err(CoreError::Invalid);
+                }
+                let n=sqlx::query("UPDATE app.cli_agent_workbench SET title=$2,updated_at=$3,version=version+1 WHERE wid=app.current_wid() AND id=$1 AND deleted_at IS NULL AND ($4::bigint IS NULL OR version=$4)")
+                .bind(&id).bind(title).bind(now).bind(expected).execute(self.connection()).await.map_err(db_error)?;
                 if n.rows_affected() != 1 {
                     return Err(CoreError::Conflict);
                 }
-                if action == "sessions/delete" {
-                    for sql in [
-                        "DELETE FROM app.cli_agent_notes WHERE wid=app.current_wid() AND workbench_id=$1",
-                        "DELETE FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1",
-                    ] {
-                        sqlx::query(sql)
-                            .bind(&id)
-                            .execute(self.connection())
-                            .await
-                            .map_err(db_error)?;
-                    }
-                    for sql in [
-                        "DELETE FROM app.cli_agent_requests WHERE wid=app.current_wid() AND session_key=$1",
-                        "DELETE FROM app.cli_agent_pastes WHERE wid=app.current_wid() AND session_key=$1",
-                        "DELETE FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1",
-                        "DELETE FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1",
-                    ] {
-                        sqlx::query(sql)
-                            .bind(key)
-                            .execute(self.connection())
-                            .await
-                            .map_err(db_error)?;
-                    }
-                }
-                let session = self
-                    .cli_board()
-                    .await?
-                    .into_iter()
-                    .find(|v| v["id"] == id)
-                    .ok_or(CoreError::NotFound)?;
-                return Ok(if action == "sessions/delete" {
-                    json!({"session":session,"deleted":true,"deletedKeys":[key]})
-                } else {
-                    json!({"session":session})
-                });
+                return Ok(json!({"session":self.cli_view(&id).await?}));
             }
             _ => return Err(CoreError::Invalid),
         }
@@ -206,8 +181,16 @@ impl<M> PgTx<M> {
  Ok(view)
  }).collect()
     }
+    pub async fn cli_view(&mut self, id: &str) -> Result<Value> {
+        sqlx::query_scalar("SELECT jsonb_build_object('id',id,'sessionKey',session_key,'deviceId',device_id,'engine',engine,'cwd',cwd,'parentId',parent_id,'kind',kind,'title',title,'archived',archived=1,'deleted',deleted_at IS NOT NULL,'version',version,'createdAt',created_at,'updatedAt',updated_at)||jsonb_strip_nulls(jsonb_build_object('activeAccountId',active_account_id,'hasPendingHandoff',CASE WHEN pending_handoff_json IS NOT NULL THEN true END)) || jsonb_strip_nulls(jsonb_build_object('segmentCount', CASE WHEN counts.n>1 THEN counts.n END)) FROM app.cli_agent_workbench w
+        LEFT JOIN LATERAL (SELECT count(*) AS n FROM app.cli_agent_workbench_segments g WHERE g.wid=w.wid AND g.workbench_id=w.id) counts ON true
+        WHERE w.wid=app.current_wid() AND w.id=$1")
+        .bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)
+    }
     pub async fn cli_board(&mut self) -> Result<Vec<Value>> {
-        sqlx::query_scalar("SELECT jsonb_build_object('id',id,'sessionKey',session_key,'deviceId',device_id,'engine',engine,'cwd',cwd,'parentId',parent_id,'kind',kind,'title',title,'archived',archived=1,'deleted',deleted_at IS NOT NULL,'version',version,'createdAt',created_at,'updatedAt',updated_at)||jsonb_strip_nulls(jsonb_build_object('activeAccountId',active_account_id,'hasPendingHandoff',CASE WHEN pending_handoff_json IS NOT NULL THEN true END)) FROM app.cli_agent_workbench WHERE wid=app.current_wid() ORDER BY updated_at DESC,legacy_seq DESC LIMIT 5000")
+        sqlx::query_scalar("SELECT jsonb_build_object('id',id,'sessionKey',session_key,'deviceId',device_id,'engine',engine,'cwd',cwd,'parentId',parent_id,'kind',kind,'title',title,'archived',archived=1,'deleted',deleted_at IS NOT NULL,'version',version,'createdAt',created_at,'updatedAt',updated_at)||jsonb_strip_nulls(jsonb_build_object('activeAccountId',active_account_id,'hasPendingHandoff',CASE WHEN pending_handoff_json IS NOT NULL THEN true END)) || jsonb_strip_nulls(jsonb_build_object('segmentCount', CASE WHEN counts.n>1 THEN counts.n END)) FROM app.cli_agent_workbench w
+        LEFT JOIN (SELECT workbench_id,count(*) AS n FROM app.cli_agent_workbench_segments WHERE wid=app.current_wid() GROUP BY workbench_id) counts ON counts.workbench_id=w.id
+        WHERE w.wid=app.current_wid() AND w.deleted_at IS NULL ORDER BY w.created_at,w.legacy_seq LIMIT 5000")
  .fetch_all(self.connection()).await.map_err(db_error)
     }
 }

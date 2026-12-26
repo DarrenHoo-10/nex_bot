@@ -580,3 +580,276 @@ async fn queue_steer_cas_fallback_withdraw_and_wait_for_end() {
     }
     isolated(run).await
 }
+
+#[tokio::test]
+async fn handoff_keeps_context_until_exact_first_send_and_handles_unknown_abandonment() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_link("d", socket).await.unwrap();
+        let dir = |n: &str| json!({"full":false,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":n,"cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]});
+        let old = "d:claude:old";
+        let new = "d:claude:new";
+        tx.cli_directory("d", &dir("old")).await.unwrap();
+        let id = tx.cli_board_id(old).await.unwrap();
+        let switch = json!({"id":id,"expectedVersion":1,"key":old,"mode":"handoff","sourceAccountId":"source","accountId":"target","accountName":"other","handoffContext":"context"});
+        tx.cli_switch(&switch, &c).await.unwrap();
+        assert_eq!(
+            tx.cli_switch(&switch, &c).await.unwrap_err(),
+            CoreError::Conflict
+        );
+        tx.cli_submit(
+            old,
+            &json!({"text":"message","delivery":"queue","requestId":"a","clientMessageId":"a"}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let start = tx.cli_claim(old, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(start.op, "start");
+        assert_eq!(start.args["accountId"], "target");
+        assert!(tx.cli_claim(old, socket, None, &c).await.unwrap().is_none());
+        tx.cli_recover(true, &c).await.unwrap();
+        tx.cli_reply(
+            "d",
+            &json!({"opId":start.id,"ok":true,"result":{"ref":"claude:new"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        tx.cli_directory("d", &dir("new")).await.unwrap();
+        assert_eq!(
+            tx.cli_resolve_board(old).await.unwrap().unwrap()["session_key"],
+            new
+        );
+        assert_eq!(tx.cli_segments(&id).await.unwrap().len(), 2);
+        let op = tx.cli_claim(new, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(op.args["text"], "context\n\n---\n\nmessage");
+        assert_eq!(tx.cli_transitions(&id).await.unwrap()[0]["pending"], true);
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op.id,"ok":true,"result":{"started":false,"turn":1}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tx.cli_transitions(&id).await.unwrap()[0]["pending"], false);
+        let b = tx.cli_view(&id).await.unwrap();
+        assert!(b.get("hasPendingHandoff").is_none());
+        tx.cli_switch(&json!({"id":id,"expectedVersion":b["version"],"key":new,"mode":"handoff","accountId":"third"}),&c).await.unwrap();
+        tx.cli_submit(
+            new,
+            &json!({"text":"abandon","delivery":"queue","requestId":"b","clientMessageId":"b"}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let start = tx.cli_claim(new, socket, None, &c).await.unwrap().unwrap();
+        tx.cli_recover(true, &c).await.unwrap();
+        let b = tx.cli_view(&id).await.unwrap();
+        let mut cancel = json!({"id":id,"expectedVersion":b["version"],"key":new,"mode":"cancel","accountId":"target","expectedStartOpId":"other"});
+        assert!(tx.cli_switch(&cancel, &c).await.is_err());
+        cancel["expectedStartOpId"] = json!(start.id);
+        tx.cli_switch(&cancel, &c).await.unwrap();
+        tx.cli_reply(
+            "d",
+            &json!({"opId":start.id,"ok":true,"result":{"ref":"claude:discard"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let stopped = tx.cli_abandoned(&["d".to_owned()]).await.unwrap();
+        assert_eq!(stopped, vec![(start.id, "d:claude:discard".to_string())]);
+        assert_eq!(tx.cli_view(&id).await.unwrap()["sessionKey"], new);
+        assert_eq!(
+            tx.cli_send_receipt(new, "b", "b").await.unwrap()["status"],
+            "failed"
+        );
+        tx.cli_stopped_abandoned(&stopped[0].0, &stopped[0].1)
+            .await
+            .unwrap();
+        assert!(
+            tx.cli_abandoned(&["d".to_owned()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+#[tokio::test]
+async fn logical_lifecycle_cascades_only_to_workers_reparents_side_and_prevents_resurrection() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_link("d", socket).await.unwrap();
+        let root = "d:pi:lead";
+        let mut boards: Vec<String> = vec![];
+        for n in ["lead", "worker", "side", "fork", "other"] {
+            tx.cli_directory("d",&json!({"full":false,"seq":1,"removes":[],"upserts":[{"engine":"pi","nativeId":n,"cwd":"/same","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
+            let id = tx.cli_board_id(&format!("d:pi:{n}")).await.unwrap();
+            if matches!(n, "worker" | "side" | "fork") {
+                sqlx::query("UPDATE app.cli_agent_workbench SET kind=$2,parent_id=$3 WHERE wid=app.current_wid() AND id=$1")
+                .bind(&id).bind(n).bind(&boards[0]).execute(tx.connection()).await.unwrap();
+            }
+            boards.push(id);
+        }
+        tx.cli_continue_board(&boards[0], 1, root, "d:pi:next", None, &c)
+            .await
+            .unwrap();
+        assert!(
+            tx.cli_lifecycle_plan(root, Some(1), &[], true)
+                .await
+                .is_err()
+        );
+        assert!(
+            tx.cli_lifecycle_plan(root, Some(2), &["d:pi:fork".into()], true)
+                .await
+                .is_err()
+        );
+        for (i, path) in ["sessions/archive", "sessions/restore", "sessions/delete"]
+            .iter()
+            .enumerate()
+        {
+            let plan = tx
+                .cli_lifecycle_plan(root, Some(2 + i as i64), &[], i == 2)
+                .await
+                .unwrap();
+            assert_eq!(plan.len(), 2);
+            assert_eq!(plan[1]["keys"], json!([root, "d:pi:next"]));
+            let result = tx.cli_finish_lifecycle(&plan, path).await.unwrap();
+            if i < 2 {
+                assert_eq!(result["session"]["archived"], i == 0);
+                assert_eq!(tx.cli_view(&boards[1]).await.unwrap()["archived"], i == 0);
+            } else {
+                let legacy: Value = serde_json::from_str(include_str!(
+                    "../../../../../fixtures/D25/lifecycle.json"
+                ))
+                .unwrap();
+                assert_eq!(result["deletedKeys"], legacy["deletedKeys"]);
+                let frames:Vec<_>=plan.iter().flat_map(|b|b["keys"].as_array().unwrap()).map(|k|json!({"op":"delete","args":{"ref":session_key(k.as_str().unwrap()).unwrap().1}})).collect();
+                assert_eq!(json!(frames), legacy["frames"])
+            }
+        }
+        assert_eq!(tx.cli_view(&boards[2]).await.unwrap()["kind"], "main");
+        assert_eq!(tx.cli_view(&boards[3]).await.unwrap()["kind"], "fork");
+        assert_eq!(tx.cli_board().await.unwrap().len(), 3);
+        tx.cli_directory("d",&json!({"full":false,"seq":2,"removes":[],"upserts":[{"engine":"pi","nativeId":"lead","cwd":"/same","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
+        assert!(tx.cli_list(Some(root)).await.unwrap().is_empty());
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn handoff_failure_only_fails_bound_entry_and_resume_checks_the_generation() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_link("d", socket).await.unwrap();
+        let key = "d:claude:old";
+        tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":"old","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
+        let id = tx.cli_board_id(key).await.unwrap();
+        let intent = json!({"id":id,"version":1});
+        tx.cli_hold_boards("one", std::slice::from_ref(&intent))
+            .await
+            .unwrap();
+        let switch = json!({"id":id,"expectedVersion":1,"key":key,"mode":"handoff","sourceAccountId":"a","accountId":"b","handoffContext":"prior"});
+        assert_eq!(
+            tx.cli_switch(&switch, &c).await.unwrap_err(),
+            CoreError::Busy
+        );
+        assert_eq!(
+            tx.cli_hold_boards("two", &[intent]).await.unwrap_err(),
+            CoreError::Busy
+        );
+        tx.cli_release_boards("one").await.unwrap();
+        tx.cli_switch(&switch, &c).await.unwrap();
+        for client in ["first", "later"] {
+            tx.cli_submit(key,&json!({"text":"sample","delivery":"queue","requestId":client,"clientMessageId":client}),&c).await.unwrap();
+        }
+        let start = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        tx.cli_reply(
+            "d",
+            &json!({"opId":start.id,"ok":false,"error":{"code":"cli_missing"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let q = tx.cli_queue(key, &c).await.unwrap();
+        assert_eq!(q["entries"][0]["status"], "failed");
+        assert_eq!(q["entries"][1]["status"], "pending");
+        assert_eq!(q["paused"], true);
+        let b = tx.cli_lock_board(&id).await.unwrap();
+        let v = counter(&b["version"]).unwrap();
+        assert!(
+            tx.cli_terminal_launch(&id, "stale", v, socket, &c)
+                .await
+                .is_err()
+        );
+        let p = handoff::pending(&b, &c).unwrap();
+        let retry = tx
+            .cli_terminal_launch(&id, field(&p, "handoffGen").unwrap(), v, socket, &c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(start.id, retry.id);
+        tx.cli_launch_options(&id, &json!({"model":"new-model","accountId":"b"}), &c)
+            .await
+            .unwrap();
+        tx.cli_reply(
+            "d",
+            &json!({"opId":retry.id,"ok":true,"result":{"ref":"claude:target"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let b = tx.cli_lock_board(&id).await.unwrap();
+        let p = handoff::pending(&b, &c).unwrap();
+        assert_eq!(p["launchDirty"], true);
+        tx.cli_directory("d",&json!({"full":false,"seq":2,"removes":[],"upserts":[{"engine":"claude","nativeId":"target","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
+        let resume = tx
+            .cli_terminal_launch(
+                &id,
+                field(&p, "handoffGen").unwrap(),
+                counter(&b["version"]).unwrap(),
+                socket,
+                &c,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resume.op, "continue");
+        assert_eq!(resume.args["model"], "new-model");
+        tx.cli_reply(
+            "d",
+            &json!({"opId":resume.id,"ok":true,"result":{"ref":"claude:target"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let b = tx.cli_lock_board(&id).await.unwrap();
+        assert_eq!(handoff::pending(&b, &c).unwrap()["launchDirty"], false);
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}

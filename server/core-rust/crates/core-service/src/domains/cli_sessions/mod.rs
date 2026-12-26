@@ -4,12 +4,14 @@ mod http;
 mod media;
 pub use files::{Files, Resources};
 mod launch;
+mod lifecycle;
 mod link;
 mod pi_time;
 mod queries;
 mod recovery;
 mod steering;
 mod stream;
+mod switch;
 mod tasks;
 mod terminal;
 mod timeline;
@@ -63,6 +65,24 @@ pub trait Extensions: Send + Sync {
         _tx: &'a mut PgWrite,
         _key: &'a str,
         _event: &'a Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Verify that the workers are exclusively owned by these lead segments.
+    /// On deletion D23 must fence new assignments until lifecycle() settles.
+    fn workers<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _lead: &'a [String],
+        _delete: bool,
+    ) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn lifecycle<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _action: &'a str,
+        _result: &'a Value,
     ) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -397,6 +417,11 @@ impl Hub {
         b: &Value,
         call: &Call,
     ) -> Result<Value> {
+        let resolved = self.0.store.read(ctx).await?.cli_resolve_board(key).await?;
+        let key = resolved
+            .as_ref()
+            .and_then(|b| b["session_key"].as_str())
+            .unwrap_or(key);
         let (device, reference) = split(key)?;
         let mut body = b.clone();
         let text = string(&body, "text")?;
@@ -523,17 +548,36 @@ impl Hub {
             let Some(l) = links.get(d).filter(|l| l.ready) else {
                 return Ok(());
             };
-            let Some(s) = l.sessions.get(key) else {
-                return Ok(());
-            };
-            (l.socket, s["sendVia"].as_str().map(str::to_owned))
+            (
+                l.socket,
+                l.sessions
+                    .get(key)
+                    .and_then(|s| s["sendVia"].as_str())
+                    .map(str::to_owned),
+            )
         };
         let mut tx = self.write(&self.0.job, &self.call()).await?;
         if let Some(mut op) = tx
             .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
             .await?
         {
-            self.deliver_media(&mut tx, d, &mut op.args).await?;
+            if matches!(op.op.as_str(), "start" | "continue") {
+                let links = self.links()?;
+                let l = links
+                    .get(d)
+                    .filter(|l| l.socket == socket && l.ready)
+                    .ok_or(CoreError::Busy)?;
+                launch::validate(&self.0.job, &l.cap, &op.op, &op.args)?;
+            } else {
+                if !self
+                    .links()?
+                    .get(d)
+                    .is_some_and(|l| l.socket == socket && l.ready && l.sessions.contains_key(key))
+                {
+                    return Err(CoreError::Busy);
+                }
+                self.deliver_media(&mut tx, d, &mut op.args).await?;
+            }
             tx.commit().await?;
             self.register_images(&op.args).await?;
             self.dispatch(op, socket)?;
@@ -713,6 +757,16 @@ pub const JOBS: &[jobs::Job] = &[
                         break;
                     }
                 }
+                if restart {
+                    let mut cursor = String::new();
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        let next = tx.cli_restore_launches(&cursor, &h.0.cipher).await?;
+                        tx.commit().await?;
+                        let Some(after) = next else { break };
+                        cursor = after;
+                    }
+                }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 let devices = h
                     .links()?
@@ -720,6 +774,9 @@ pub const JOBS: &[jobs::Job] = &[
                     .filter(|(_, l)| l.ready)
                     .map(|(d, _)| d.clone())
                     .collect::<Vec<_>>();
+                if !devices.is_empty() {
+                    h.cleanup_abandoned(&devices).await?;
+                }
                 for key in
                     h.0.store
                         .read(&run.context)

@@ -167,6 +167,7 @@ impl Hub {
                     let mut tx = self.write(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     let removes = tx.cli_directory(d, &v).await?;
+                    let accepted = tx.cli_visible_upserts(d, &v).await?;
                     tx.commit().await?;
                     round.seq = Some(seq);
                     round.directory |= v["full"] == true;
@@ -184,6 +185,9 @@ impl Hub {
                                 string(&s, "engine")?,
                                 string(&s, "nativeId")?
                             );
+                            if !accepted.contains(&k) {
+                                continue;
+                            }
                             s["key"] = json!(k);
                             s["deviceId"] = json!(d);
                             s["online"] = json!(true);

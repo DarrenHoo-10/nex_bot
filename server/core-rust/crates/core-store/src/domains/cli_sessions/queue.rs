@@ -69,11 +69,11 @@ pub struct Dispatch {
 pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 500";
 
 pub(super) const READY_HEADS: &str = "SELECT w.session_key FROM app.cli_agent_workbench w JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id
- JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
+ LEFT JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
  JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed','uncertain') ORDER BY CASE WHEN status IN ('claimed','uncertain') THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
- WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0
+ WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND NOT EXISTS(SELECT FROM app.cli_board_changes g WHERE g.wid=w.wid AND g.workbench_id=w.id) AND w.archived=0 AND q.paused=0
  AND (h.delivery='steer' OR h.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
- AND (s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
+ AND (w.pending_handoff_json IS NOT NULL OR s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
 
 impl<M> PgTx<M> {
     pub async fn cli_entry_view(&mut self, id: &str, c: &WorkspaceCipher) -> Result<Value> {
@@ -120,6 +120,11 @@ impl<M> PgTx<M> {
 }
 impl PgWrite {
     pub async fn cli_board_id(&mut self, key: &str) -> Result<String> {
+        if let Some(board) = self.cli_resolve_board(key).await? {
+            let id = field(&board, "id")?;
+            self.cli_lock_board(id).await?;
+            return Ok(id.to_owned());
+        }
         let s:Value=sqlx::query_scalar("SELECT to_jsonb(s) FROM app.cli_agent_sessions s WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         if let Some(id)=sqlx::query_scalar("SELECT id FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND session_key=$1 AND deleted_at IS NULL ORDER BY updated_at DESC,legacy_seq DESC LIMIT 1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?{return Ok(id)}
         let id = uid();
@@ -147,6 +152,18 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         let wb = self.cli_board_id(key).await?;
+        if self.cli_changing(&wb).await? {
+            return Err(CoreError::Busy);
+        }
+        let board = self.cli_lock_board(&wb).await?;
+        let key = field(&board, "session_key")?;
+        if board["pending_handoff_json"].is_string()
+            && (b["delivery"] == "steer"
+                || b["regenerate"] == true
+                || b.get("claudeSettings").is_some())
+        {
+            return Err(CoreError::Busy);
+        }
         let shape = fingerprint(key, b)?;
         let digest = hash(&shape);
         if let Some(fp)=sqlx::query_scalar::<_,String>("SELECT fingerprint FROM app.cli_agent_send_requests WHERE wid=app.current_wid() AND request_id=$1").bind(req).fetch_optional(self.connection()).await.map_err(db_error)?{
@@ -159,7 +176,7 @@ impl PgWrite {
  return self.cli_send_receipt(field(&prior,"session_key")?,field(&prior,"request_id")?,client).await
  }
         let state: String = sqlx::query_scalar(
-            "SELECT state FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1",
+            "SELECT coalesce((SELECT state FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1),'stopped')",
         )
         .bind(key)
         .fetch_one(self.connection())
@@ -228,9 +245,29 @@ impl PgWrite {
     ) -> Result<Option<Dispatch>> {
         let (device, r) = session_key(key).ok_or(CoreError::Invalid)?;
         let wb = self.cli_board_id(key).await?;
+        let board = self.cli_lock_board(&wb).await?;
+        if board["session_key"] != key || self.cli_changing(&wb).await? {
+            return Ok(None);
+        }
+        let handoff = board["pending_handoff_json"].is_string();
+        if handoff && board["archived"] == 0 {
+            let first:Option<String>=sqlx::query_scalar("SELECT o.id FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q USING(wid,workbench_id) WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND q.paused=0 AND o.status='pending' AND o.seq<>0 AND NOT EXISTS(SELECT FROM app.cli_agent_outbox b WHERE b.wid=o.wid AND b.workbench_id=o.workbench_id AND b.status IN ('claimed','uncertain')) ORDER BY o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
+            .bind(&wb).fetch_optional(self.connection()).await.map_err(db_error)?;
+            let Some(entry) = first else { return Ok(None) };
+            if let Some(start) = self
+                .cli_launch_handoff(&board, socket, cipher, Some(&entry))
+                .await?
+            {
+                return Ok(Some(start));
+            }
+            let pending = handoff::pending(&board, cipher)?;
+            if pending["startedKey"] != key || pending["resumeOpId"].is_string() {
+                return Ok(None);
+            }
+        }
         let row:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(o)||jsonb_build_object('state',s.state) FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q ON o.wid=q.wid AND o.workbench_id=q.workbench_id JOIN app.cli_agent_sessions s ON o.wid=s.wid AND o.session_key=s.key
  JOIN app.cli_agent_workbench w ON w.wid=o.wid AND w.id=o.workbench_id
- WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND o.session_key=$2 AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0 AND o.status IN ('pending','uncertain','claimed')
+ WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND o.session_key=$2 AND w.archived=0 AND q.paused=0 AND o.status IN ('pending','uncertain','claimed')
         AND ($3::text IS NULL OR o.id=$3 OR o.status IN ('claimed','uncertain'))
         AND (o.status<>'pending' OR o.delivery='steer' OR o.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
  ORDER BY CASE WHEN o.status IN ('claimed','uncertain') THEN 0 WHEN o.revises_message_id IS NOT NULL OR o.delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
@@ -240,7 +277,13 @@ impl PgWrite {
         if row["status"] != "pending" {
             return Ok(None);
         }
-        let b: Value = cipher.decrypt_json(field(&row, "body")?)?;
+        let mut b: Value = cipher.decrypt_json(field(&row, "body")?)?;
+        if handoff {
+            if row["seq"] == 0 {
+                return Ok(None);
+            }
+            self.cli_pending_send(&board, &mut b, cipher).await?;
+        }
         if expected.is_some_and(|id| row["id"] != id)
             || recovery::strict(&row, &b)
                 && (expected.is_none() || !steer || row["state"] != "running")
@@ -332,6 +375,9 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         };
         sqlx::query("UPDATE app.cli_agent_outbox SET status='claimed',op_id=$2,updated_at=$3,version=version+1 WHERE wid=app.current_wid() AND id=$1").bind(entry).bind(&id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        if handoff {
+            self.cli_record_first(&board, entry, &id, cipher).await?
+        }
         if matches!(op, "send" | "steer") {
             self.cli_pastes(key, &id, &b, cipher).await?;
         }
@@ -435,6 +481,9 @@ impl PgWrite {
         let id = field(data, "entryId")?;
         let version = counter(&data["expectedVersion"])?;
         let row:Value=sqlx::query_scalar("SELECT to_jsonb(o) FROM app.cli_agent_outbox o WHERE wid=app.current_wid() AND id=$1 FOR UPDATE").bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
+        if self.cli_changing(field(&row, "workbench_id")?).await? {
+            return Err(CoreError::Busy);
+        }
         if action == "queue/steer"
             && matches!(
                 row["status"].as_str(),
@@ -508,6 +557,8 @@ impl PgWrite {
         if action == "queue/withdraw" {
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped' AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status IN ('pending','claimed','failed','uncertain'))")
             .bind(field(&row,"workbench_id")?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            self.cli_withdraw_pending(id, field(&row, "workbench_id")?, cipher)
+                .await?;
             self.cli_clear_pause(field(&row, "workbench_id")?, false)
                 .await?
         }
