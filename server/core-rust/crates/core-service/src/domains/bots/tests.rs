@@ -1422,7 +1422,7 @@ async fn bot_workspace_defaults_to_personal_only_when_omitted() {
 }
 
 #[tokio::test]
-async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger() {
+async fn disk_failure_aborts_retirement_and_only_sealed_events_are_committed() {
     isolated(|db| async move {
         let (state, ctx, fence, partners) = state(&db).await;
         let app = crate::http::router(&[ROUTES], state.clone());
@@ -1477,27 +1477,18 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
             .0,
             200
         );
-        let ledger = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .bot_return_ledger(db.cut)
-            .await
-            .unwrap();
-        assert_eq!(
-            ledger.cut(),
-            Cut {
-                wid: db.wid,
-                cut_id: db.cut,
-                epoch: ctx.cut_epoch()
-            }
-        );
         // The Windows journal lock must be released before a read-only scan.
         drop(service);
         drop(app);
         drop(state);
-        use core_store::domains::identity::protection::{Action as Protected, Tail, scan};
-        let mut file = std::fs::File::open(&partners.journal.as_ref().unwrap().0).unwrap();
+        use core_store::domains::identity::protection::{
+            Action as Protected, CommitStatus, Tail, scan,
+        };
+        let path = &partners.journal.as_ref().unwrap().0;
+        let log =
+            ProtectionLog::open_existing(path.parent().unwrap(), db.cut, Some(db.wid)).unwrap();
+        assert_eq!(log.tail(), Tail::Complete);
+        let mut file = std::fs::File::open(path).unwrap();
         let mut records = Vec::new();
         assert_eq!(
             scan(&mut file, db.cut, |event| {
@@ -1512,7 +1503,20 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
             .iter()
             .find(|e| e.operation_id.as_deref() == Some("disk-only"))
             .unwrap();
-        assert_eq!(ledger.operation(&aborted.event_id), None);
+        assert_eq!(
+            log.reconcile(&db.runtime, aborted).await,
+            CommitStatus::Unverifiable
+        );
+        sqlx::query("SELECT control.freeze($1,$2,1)")
+            .bind(db.wid)
+            .bind(db.cut)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            log.reconcile(&db.runtime, aborted).await,
+            CommitStatus::NotCommitted
+        );
         for (id, action) in [
             (id, Protected::BotDelete),
             (reset, Protected::BotMemoryReset),
@@ -1525,8 +1529,8 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
             assert_eq!(entry.wid, Some(db.wid));
             assert_eq!(entry.version, 2);
             assert_eq!(
-                ledger.operation(&entry.event_id),
-                entry.operation_id.as_deref()
+                log.reconcile(&db.runtime, entry).await,
+                CommitStatus::Committed
             );
             assert!(entry.operation_id.is_some());
         }

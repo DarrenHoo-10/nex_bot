@@ -5,7 +5,7 @@ pub mod fixture;
 mod lifecycle;
 #[cfg(feature = "test-support")]
 pub const CLEANUP_REMAINS: &str = lifecycle::CLEANUP_REMAINS;
-pub use lifecycle::{Cleaners, PreviewHistory, ReturnLedger, Work};
+pub use lifecycle::{Cleaners, PreviewHistory, Work};
 mod objects;
 #[cfg(feature = "test-support")]
 pub const DISCARD_OLD_PREVIEWS: &str = objects::DISCARD_OLD_PREVIEWS;
