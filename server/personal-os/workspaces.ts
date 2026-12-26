@@ -929,17 +929,17 @@ function validateLegacyAccount(config: LegacyConfig, account: LegacyConfig["acco
   } finally { db.close(); }
 }
 
-function signedLegacyRequest(request: IncomingMessage, config: LegacyConfig, key: Buffer, apps: Map<string, LegacyEntry>) {
+function legacyEnvelope(request: IncomingMessage, config: LegacyConfig, key: Buffer) {
   const encoded = request.headers["x-nex-route"], mac = request.headers["x-nex-signature"];
   requireLegacy(typeof encoded === "string" && /^[\w-]{1,8192}$/.test(encoded) &&
     typeof mac === "string" && /^[\w-]{43}$/.test(mac));
   const bytes = Buffer.from(encoded, "base64url");
   requireLegacy(timingSafeEqual(createHmac("sha256", key).update(bytes).digest(), Buffer.from(mac, "base64url")));
   const env = JSON.parse(bytes.toString("utf8")) as LegacyEnvelope;
-  const entry = apps.get(env.wid), now = Date.now(), raw = request.url ?? "";
-  requireLegacy(entry && entry.key !== config.primaryKey && env.wid !== config.primaryWid && env.target === "N" &&
+  const now = Date.now(), raw = request.url ?? "";
+  requireLegacy(uuidPattern.test(env.wid) && env.wid !== config.primaryWid && env.target === "N" &&
     env.version === 1 && env.cutEpoch === config.cutEpoch && uuidPattern.test(env.requestId) &&
-    Number.isSafeInteger(env.deadline) && env.deadline > now && env.deadline <= now + 10_000 &&
+    Number.isSafeInteger(env.deadline) && env.deadline > now && env.deadline <= now + 12_000 &&
     env.route.startsWith(request.method + " /") && raw.startsWith("/") && !raw.startsWith("//") &&
     /^[\w-]{43}(?:~[a-z_]+~[a-f0-9]{64}(?:~[0-9]+)?)?\.[a-f0-9]{64}$/.test(env.nonce) &&
     env.nonce.endsWith("." + hash(raw)));
@@ -962,8 +962,14 @@ function signedLegacyRequest(request: IncomingMessage, config: LegacyConfig, key
   } else {
     requireLegacy(pathname.startsWith("/api/") && !!env.sessionId && Number.isSafeInteger(env.sessionVersion)
       && !["/api/account/delete", "/api/client/login", "/api/client/identity"].includes(pathname)
-      && (!pathname.startsWith("/api/auth/") || ["/api/auth/status", "/api/auth/logout", "/api/auth/refresh"].includes(pathname)));
+      && (!pathname.startsWith("/api/auth/") || pathname === "/api/auth/status"));
   }
+  return { env, pathname, kind, digest, salt };
+}
+function signedLegacyRequest(request: IncomingMessage, config: LegacyConfig, key: Buffer, apps: Map<string, LegacyEntry>) {
+  const { env, pathname, kind, digest, salt } = legacyEnvelope(request, config, key);
+  const entry = apps.get(env.wid), now = Date.now();
+  requireLegacy(entry && entry.key !== config.primaryKey);
   entry.app.store.transaction(() => {
     entry.app.store.run("DELETE FROM legacy_nonces WHERE deadline<=?", now);
     requireLegacy(entry.app.store.run("INSERT OR IGNORE INTO legacy_nonces VALUES(?,?,?)", salt, env.requestId, env.deadline).changes === 1);
@@ -978,6 +984,12 @@ function verifyLegacySession(input: VerifiedLegacy, request: IncomingMessage, bo
   const token = bodyToken ?? request.headers.authorization?.replace(/^Bearer /, "") ??
     request.headers.cookie?.split(";").map(v => v.trim()).find(v => v.startsWith("nex="))?.slice(4) ?? "";
   const session = entry.app.identity?.locallyAllowed(token);
+  // N may already have acknowledged a replacement whose G commit is being
+  // resolved. Never let a stale in-flight request clear the new login.
+  if (!session && env.sessionId && env.sessionVersion &&
+    entry.app.store.get("SELECT 1 FROM user_sessions WHERE id=? AND version>? AND revoked_at IS NULL", env.sessionId, env.sessionVersion)) {
+    throw new IdentityError(503, "登录凭据更新中，请稍后重试");
+  }
   // The dispatcher can be ahead of a SQLite logout or expiry. These
   // endpoints must still return unauthenticated status or clear the cookie.
   if (!session && ["/api/auth/status", "/api/auth/logout", "/api/client/logout", "/api/auth/refresh"].includes(input.pathname)) return;
@@ -988,9 +1000,7 @@ function legacyJson(response: ServerResponse, status: number, data: unknown) {
   response.end(JSON.stringify(data));
 }
 
-async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, response: ServerResponse,
-  isolate: () => Promise<void>, feishu?: LegacyFeishu) {
-  const { env, entry: { app, subject }, pathname, digest } = input;
+async function legacyPayload(request: IncomingMessage, digest: string, env: LegacyEnvelope) {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -998,7 +1008,18 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   }
   const raw = Buffer.concat(chunks).toString("utf8");
   requireLegacy(hash(raw) === digest && Date.now() < env.deadline);
-  const data = JSON.parse(raw) as Record<string, unknown>;
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+function legacyInventory(store: App["store"]) {
+  const keys = new Set<string>();
+  for (const table of ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects", "pending_attachment_deletions", "pending_attachment_uploads"]) {
+    for (const row of store.all(`SELECT object_key FROM ${table} WHERE object_key IS NOT NULL AND object_key<>''`)) keys.add(String(row.object_key));
+  }
+  return JSON.stringify([...keys].sort());
+}
+async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, response: ServerResponse, feishu?: LegacyFeishu) {
+  const { env, entry: { app, subject }, pathname, digest } = input;
+  const data = await legacyPayload(request, digest, env);
   const { store, identity } = app;
   requireLegacy(identity);
   if (pathname === "/internal/legacy/accept") {
@@ -1017,7 +1038,16 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
         requireLegacy(identity.locallyAllowed(saved.token));
         return saved;
       }
+      // Bootstrap only a newly allocated, still unlinked N workspace. No
+      // local bootstrap credential ever leaves this SQLite transaction.
+      const linking = !identity.connected();
+      if (linking) {
+        const at = Date.now();
+        store.run("INSERT INTO user_sessions(id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at) VALUES(?,?,?,?, 'local','local',?,?)",
+          store.session, store.workspace, store.owner, hash(randomBytes(32).toString("base64url")), at, at + 60_000);
+      }
       const result = identity.acceptVerified(upstream, { name, instanceHash });
+      if (linking) store.run("UPDATE user_sessions SET revoked_at=? WHERE id=? AND protocol='local' AND revoked_at IS NULL", Date.now(), store.session);
       store.run("UPDATE legacy_grants SET reply=NULL WHERE until_ms<=?", Date.now());
       store.run("INSERT INTO legacy_grants VALUES(?,?,?,?,?,?)", grant, digest, result.sessionId, hash(result.token),
         store.encrypt(JSON.stringify(result)), Math.min(result.expiresAt, Date.now() + 300_000));
@@ -1029,9 +1059,60 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   if (pathname === "/internal/legacy/feishu" && feishu) {
     return legacyJson(response, 200, await feishu(env.wid, "deliver", data));
   }
-  requireLegacy(typeof data.token === "string" && !!env.sessionId);
-  const session = await identity.authenticate(data.token, true);
-  if (!session || session.id !== env.sessionId || session.version !== env.sessionVersion) throw new IdentityError(401, "登录已失效，请重新登录");
+  requireLegacy(!!env.sessionId && env.sessionId !== store.session && Number.isSafeInteger(env.sessionVersion));
+  const sid = env.sessionId, version = env.sessionVersion!;
+  if (pathname === "/internal/legacy/logout") {
+    // The G denial precedes this retryable command. A concurrent confirmation
+    // can have advanced the same session to the next version.
+    if (store.get("SELECT 1 FROM user_sessions WHERE id=? AND version>=? AND revoked_at IS NULL", sid, version)) {
+      await identity.revoke(sid);
+    }
+    store.run("DELETE FROM legacy_refresh WHERE sid=?", sid);
+    return legacyJson(response, 200, { ok: true });
+  }
+  if (pathname === "/internal/legacy/confirm") {
+    const next = data.replacement, at = Date.now();
+    requireLegacy(typeof next === "string" && keyPattern.test(next));
+    store.transaction(() => {
+      if (store.get("SELECT 1 FROM user_sessions WHERE id=? AND version=? AND token_hash=? AND revoked_at IS NULL", sid, version + 1, next)) return;
+      const pending = store.get("SELECT * FROM legacy_refresh WHERE sid=? AND version=? AND replacement=? AND expires>?", sid, version, next, at);
+      requireLegacy(pending);
+      requireLegacy(store.run("UPDATE user_sessions SET token_hash=?,expires_at=?,status_checked_at=?,version=version+1 WHERE id=? AND version=? AND token_hash=? AND revoked_at IS NULL",
+        next, pending.expires, at, sid, version, pending.previous).changes === 1);
+      store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", at, sid);
+      store.run("DELETE FROM legacy_refresh WHERE sid=?", sid);
+      store.audit("identity.refresh", "session", sid, { protocol: "native-v1" });
+    });
+    return legacyJson(response, 200, { ok: true });
+  }
+  requireLegacy(typeof data.token === "string");
+  const refresh = pathname === "/internal/legacy/refresh";
+  const session = await identity.authenticate(data.token, !refresh);
+  if (!session && store.get("SELECT 1 FROM user_sessions WHERE id=? AND version>? AND revoked_at IS NULL", sid, version)) {
+    throw new IdentityError(503, "登录凭据更新中，请稍后重试");
+  }
+  if (!session || session.id !== sid || session.version !== version) throw new IdentityError(401, "登录已失效，请重新登录");
+  if (refresh) {
+    const token = data.token, previous = hash(token), at = Date.now();
+    const login = store.transaction(() => {
+      store.run("DELETE FROM legacy_refresh WHERE expires<=?", at);
+      const saved = store.get("SELECT reply FROM legacy_refresh WHERE sid=? AND version=? AND previous=?", sid, version, previous);
+      if (saved) return JSON.parse(store.decrypt(String(saved.reply))) as unknown;
+      requireLegacy(store.get("SELECT 1 FROM user_sessions WHERE id=? AND version=? AND token_hash=? AND revoked_at IS NULL AND expires_at>?", sid, version, previous, at));
+      const secret = store.get("SELECT ciphertext FROM secrets WHERE id=?", session.upstream_session_ref);
+      requireLegacy(secret);
+      const u = JSON.parse(store.decrypt(String(secret.ciphertext))) as UpstreamSession;
+      requireLegacy(u.subject === subject && Number.isSafeInteger(u.expiresAt) && u.expiresAt > at);
+      const expiresAt = Math.min(u.expiresAt, at + 30 * 86_400_000);
+      const ceiling = expiresAt <= Number(session.expires_at) && expiresAt - at <= 1_800_000;
+      const result = { token: ceiling ? token : randomBytes(32).toString("base64url"), sessionId: sid, coreId: identity.clients.coreId(),
+        expiresAt: ceiling ? Number(session.expires_at) : expiresAt, protocol: "native-v1", version: 1 };
+      if (ceiling) store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", at, sid);
+      else store.run("INSERT INTO legacy_refresh VALUES(?,?,?,?,?,?)", sid, version, previous, hash(result.token), expiresAt, store.encrypt(JSON.stringify(result)));
+      return result;
+    });
+    return legacyJson(response, 200, login);
+  }
   if (pathname === "/internal/legacy/revoke") {
     if (typeof data.client !== "string" || !store.get("SELECT 1 FROM client_sessions WHERE session_id=?", data.client)) {
       throw new IdentityError(404, "客户端会话不存在");
@@ -1044,16 +1125,9 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   requireLegacy(secret);
   const upstream = JSON.parse(store.decrypt(String(secret.ciphertext))) as UpstreamSession;
   requireLegacy(upstream.subject === subject);
-  const inventoryHash = store.transaction(() => {
-    const keys = new Set<string>();
-    for (const table of ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects", "pending_attachment_deletions", "pending_attachment_uploads"]) {
-      for (const row of store.all(`SELECT object_key FROM ${table} WHERE object_key IS NOT NULL AND object_key<>''`)) keys.add(String(row.object_key));
-    }
-    const inventory = JSON.stringify([...keys].sort());
-    store.run("INSERT INTO legacy_delete_intent VALUES(?,?,?)", deletionId, store.encrypt(inventory), Date.now());
-    return hash(inventory);
-  });
-  await isolate();
+  // Read-only preflight. The service only pauses a workspace on a separate,
+  // signed decision after G has contacted the user center.
+  const inventoryHash = hash(legacyInventory(store));
   return legacyJson(response, 200, { deletionId, inventoryHash, upstream });
 }
 /** Private listener. The launcher owns the root lock and supplies an explicit
@@ -1097,9 +1171,23 @@ export async function runLegacyService(
   };
   const server = createServer((req, res) => {
     void (async () => {
+      if (req.url === "/internal/legacy/enroll" || req.url === "/internal/legacy/quarantine") {
+        const { env, digest, salt } = legacyEnvelope(req, config, signingKey);
+        const body = await legacyPayload(req, digest, env);
+        requireLegacy(!env.sessionId && !env.sessionVersion);
+        registry.prepare("DELETE FROM nonce WHERE deadline<=?").run(Date.now());
+        requireLegacy(registry.prepare("INSERT OR IGNORE INTO nonce VALUES(?,?,?)").run(salt, env.requestId, env.deadline).changes === 1);
+        if (busy.has(env.wid)) throw new IdentityError(503, "旧区正在切换");
+        busy.add(env.wid);
+        try {
+          if (req.url.endsWith("/enroll")) await enroll(env.wid, body);
+          else await quarantine(env.wid, body);
+          return legacyJson(res, 200, { ok: true });
+        } finally { busy.delete(env.wid); }
+      }
       const verified = signedLegacyRequest(req, config, signingKey, apps);
       if (verified.kind === "body") {
-        return legacyCommand(verified, req, res, () => isolate(verified.env.wid), feishu);
+        return legacyCommand(verified, req, res, feishu);
       }
       const sessionToken = verified.pathname === "/api/session" ? String((await requestBody(req)).token ?? "") : undefined;
       verifyLegacySession(verified, req, sessionToken);
@@ -1107,7 +1195,7 @@ export async function runLegacyService(
       verified.entry.app.server.emit("request", req, res);
     })().catch((error: unknown) => {
       if (res.headersSent) res.destroy();
-      else legacyJson(res, error instanceof IdentityError ? error.status : 403, { error: "旧区授权无效" });
+      else legacyJson(res, error instanceof IdentityError ? error.status : 503, { error: "旧区授权无效" });
     });
   });
   server.on("upgrade", (req, socket, head) => {
@@ -1118,14 +1206,23 @@ export async function runLegacyService(
       verified.entry.app.handleUpgrade(req, socket, head);
     } catch { socket.destroy(); }
   });
+  const busy = new Set<string>();
+  // This directory is separate from every workspace and the primary root.
+  // It contains only N keys approved by G and per-request replay barriers.
+  const registryFile = path.join(root, "legacy-directory.db");
+  if (existsSync(registryFile)) {
+    const stat = lstatSync(registryFile);
+    requireLegacy(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || !(stat.mode & 0o077)));
+  } else writeFileSync(registryFile, "", { mode: 0o600, flag: "wx" });
   const release = lock(root);
+  let registry!: DatabaseSync;
   let stop!: () => void;
   const stopped = new Promise<void>(resolve => { stop = resolve; });
   const message = (value: unknown) => { if (value === "stop") stop(); };
   process.once("SIGINT", stop); process.once("SIGTERM", stop); process.on("message", message);
-  try {
-    for (const { account, checked } of accounts) {
-      if (!checked) continue;
+  const held = (wid: string) => !!registry.prepare("SELECT 1 FROM quarantine WHERE wid=? AND held=1").get(wid);
+  const open = async (account: { wid: string; key: string }, checked: { dir: string; material: Buffer; subject: string }, fresh = false) => {
+      if (apps.has(account.wid) || held(account.wid)) return;
       const { dir, material, subject } = checked;
       requireLegacy(!timingSafeEqual(material, signingKey));
       const app = await createPersonalApp({
@@ -1133,13 +1230,13 @@ export async function runLegacyService(
         publicOrigin: origin.origin, serviceOrigin: origin.origin, publicCoreId: config.publicCoreId,
         dictationGlobalLimit: limit, dictationProvider: provider ?? null,
       });
-      apps.set(account.wid, { app, subject, key: account.key });
+      if (fresh && !app.identity?.connected()) app.store.run("UPDATE workspaces SET core_id=? WHERE id=?", account.wid, app.store.workspace);
       app.store.db.exec(`
         CREATE TABLE IF NOT EXISTS legacy_nonces(nonce TEXT PRIMARY KEY, request_id TEXT UNIQUE, deadline INTEGER NOT NULL) STRICT;
         CREATE INDEX IF NOT EXISTS legacy_nonce_expiry ON legacy_nonces(deadline);
         CREATE TABLE IF NOT EXISTS legacy_grants(id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, session_id TEXT NOT NULL,
           pending_hash TEXT NOT NULL, reply TEXT, until_ms INTEGER NOT NULL) STRICT;
-        CREATE TABLE IF NOT EXISTS legacy_delete_intent(id TEXT PRIMARY KEY, inventory TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS legacy_refresh(sid TEXT PRIMARY KEY, version INTEGER NOT NULL, previous TEXT NOT NULL, replacement TEXT NOT NULL, expires INTEGER NOT NULL, reply TEXT NOT NULL) STRICT;
       `);
       app.wecom.otherWorkspaces = () => [...apps.values()].filter(v => v.app !== app).map(v => v.app.wecom);
       if (app.push) app.push.otherWorkspaces = () => [...apps.values()].filter(v => v.app !== app).map(v => v.app.store);
@@ -1147,8 +1244,80 @@ export async function runLegacyService(
         if (!feishu) throw new IdentityError(503, "共享通道暂不可用");
         return feishu(account.wid, action, data);
       });
+      apps.set(account.wid, { app, subject, key: account.key });
+      app.feishu.start(); app.wecom.start();
+  };
+  const loadEnrolled = async (wid: string) => {
+    const row = registry.prepare("SELECT * FROM enrollment WHERE wid=?").get(wid);
+    requireLegacy(row && typeof row.subject === "string" && typeof row.key === "string" && row.material instanceof Uint8Array);
+    const key = hash(JSON.stringify([config.issuer, row.subject]));
+    requireLegacy(key === row.key && key !== config.primaryKey && !keys.has(key) && uuidPattern.test(wid) && !ids.has(wid) && wid !== config.primaryWid);
+    if (held(wid) || apps.has(wid)) return;
+    const dir = path.join(config.directory, key), file = path.join(dir, "core.db");
+    if (!existsSync(dir)) mkdirSync(dir, { mode: 0o700 });
+    requireLegacy(lstatSync(dir).isDirectory() && realpathSync(dir) === dir);
+    if (existsSync(file)) {
+      const stat = lstatSync(file);
+      requireLegacy(stat.isFile() && stat.nlink === 1);
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        const owner = db.prepare("SELECT core_id FROM workspaces").get();
+        requireLegacy(owner && owner.core_id !== config.publicCoreId);
+        const identity = db.prepare("SELECT p.connected,e.subject,e.issuer FROM identity_provider p LEFT JOIN external_identities e ON e.id=p.external_identity_id").get();
+        requireLegacy(identity && (!identity.connected || identity.subject === row.subject && identity.issuer === config.issuer));
+      } finally { db.close(); }
     }
-    for (const { app } of apps.values()) { app.feishu.start(); app.wecom.start(); }
+    const material = Buffer.from(row.material);
+    requireLegacy(material.length === 32 && material.some(b => b !== 0));
+    await open({ wid, key }, { dir, material, subject: row.subject }, true);
+  };
+  const enroll = async (wid: string, body: Record<string, unknown>) => {
+    const { subject, material } = body;
+    requireLegacy(typeof subject === "string" && !!subject && typeof material === "string" && keyPattern.test(material));
+    const key = hash(JSON.stringify([config.issuer, subject]));
+    requireLegacy(!ids.has(wid) && key !== config.primaryKey && !keys.has(key) && !held(wid));
+    const old = registry.prepare("SELECT * FROM enrollment WHERE wid=?").get(wid);
+    const bytes = Buffer.from(material, "hex");
+    requireLegacy(bytes.some(b => b !== 0) && !timingSafeEqual(bytes, signingKey));
+    if (old) requireLegacy(old.key === key && old.material instanceof Uint8Array && timingSafeEqual(old.material, bytes));
+    else {
+      // Never adopt a pre-existing, unregistered directory, even on retry.
+      requireLegacy(!existsSync(path.join(config.directory, key)));
+      registry.prepare("INSERT INTO enrollment VALUES(?,?,?,?)").run(wid, key, subject, bytes);
+    }
+    await loadEnrolled(wid);
+  };
+  const quarantine = async (wid: string, body: Record<string, unknown>) => {
+    const { deletionId, hold } = body;
+    requireLegacy(typeof deletionId === "string" && uuidPattern.test(deletionId) && typeof hold === "boolean");
+    const existing = accounts.find(a => a.account.wid === wid);
+    requireLegacy(existing?.checked || registry.prepare("SELECT 1 FROM enrollment WHERE wid=?").get(wid));
+    const old = registry.prepare("SELECT * FROM quarantine WHERE id=?").get(deletionId);
+    requireLegacy(!old || old.wid === wid);
+    if (hold) {
+      // A retried hold cannot undo a later confirmed release.
+      if (old) return;
+      const entry = apps.get(wid);
+      requireLegacy(entry);
+      const { store } = entry.app;
+      registry.prepare("INSERT INTO quarantine VALUES(?,?,1,?)").run(deletionId, wid, store.encrypt(legacyInventory(store)));
+      await isolate(wid);
+    } else {
+      registry.prepare("INSERT INTO quarantine VALUES(?,?,0,NULL) ON CONFLICT(id) DO UPDATE SET held=0,inventory=NULL").run(deletionId, wid);
+      if (existing?.checked) await open(existing.account, { ...existing.checked, material: legacyKey(existing.account.keyFile) });
+      else await loadEnrolled(wid);
+    }
+  };
+  try {
+    registry = new DatabaseSync(registryFile);
+    registry.exec(`
+      PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS enrollment(wid TEXT PRIMARY KEY,key TEXT UNIQUE,subject TEXT NOT NULL,material BLOB NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS nonce(salt TEXT PRIMARY KEY,request_id TEXT UNIQUE,deadline INTEGER NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS quarantine(id TEXT PRIMARY KEY,wid TEXT NOT NULL,held INTEGER NOT NULL,inventory TEXT) STRICT;
+    `);
+    for (const { account, checked } of accounts) if (checked) await open(account, checked);
+    for (const { wid } of registry.prepare("SELECT wid FROM enrollment").all()) await loadEnrolled(String(wid));
     provider?.warmup?.();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -1164,6 +1333,6 @@ export async function runLegacyService(
     try {
       await Promise.allSettled([...closing, ...[...apps.values()].map(v => v.app.close())]);
       await provider?.close?.();
-    } finally { signingKey.fill(0); release(); }
+    } finally { registry?.close(); signingKey.fill(0); release(); }
   }
 }

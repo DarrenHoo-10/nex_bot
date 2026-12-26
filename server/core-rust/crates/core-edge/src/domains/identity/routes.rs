@@ -2,7 +2,7 @@ use super::*;
 use crate::http::LegacyJson;
 use axum::{body::Body, extract::FromRequest, http::HeaderValue};
 use core_domain::access::Session;
-use provider::{CODE, DELETE, REGISTER, word};
+use provider::{CODE, REGISTER, word};
 const CLEAR: &str = "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 
 pub(super) fn register_invite(value: Option<&Value>) -> Result<Option<String>> {
@@ -91,45 +91,6 @@ impl Gateway {
         }
         Ok(reply(200, out))
     }
-    async fn refresh(
-        &self,
-        s: Active,
-        upstream: Upstream,
-        old: &str,
-        origin: &str,
-        call: &Call,
-    ) -> Result<Response> {
-        let at = now();
-        let mut expires = upstream.expires_at.min(at + MONTH);
-        if expires <= at {
-            return Err(expired());
-        }
-        let mut tx = self.write(call).await?;
-        let next = if expires <= s.expires && expires - at <= 1_800_000 {
-            tx.primary(None, Some(&s.session))
-                .await?
-                .ok_or_else(expired)?;
-            tx.seen(&s.session.id).await?;
-            expires = s.expires;
-            old.to_owned()
-        } else {
-            let next = token()?;
-            tx.rotate(&s, &hash(&next), expires).await?;
-            next
-        };
-        self.protected_commit(tx).await?;
-        self.logged_in(
-            Login {
-                token: next,
-                session_id: s.session.id,
-                expires_at: expires,
-                core_id: self.core_id.clone(),
-                protocol: "native-v1".into(),
-                version: 1,
-            },
-            origin,
-        )
-    }
     async fn revoke(
         &self,
         caller: &Session,
@@ -162,39 +123,89 @@ impl Gateway {
         if !self.provider.attested() {
             return Err(error(503, "暂时无法注销账号，请稍后重试"));
         }
+        if l.issuer != self.provider.base || l.wid == self.network.primary {
+            return Err(CoreError::Forbidden);
+        }
         let id = Uuid::new_v4();
         let upstream = self
-            .external(
-                "prepare_delete",
-                &id.to_string(),
-                call,
-                self.bindings
-                    .legacy
-                    .prepare_delete(id, l.wid, &l.session, token, call),
-            )
+            .bindings
+            .legacy
+            .prepare_delete(id, l.wid, &l.session, token, call)
             .await?;
-        if upstream.subject != l.subject
-            || l.issuer != self.provider.base
-            || self.provider.status(&upstream).await?.subject != l.subject
-        {
+        if upstream.subject != l.subject {
+            return Err(CoreError::Forbidden);
+        }
+        if !provider::scoped(&upstream.cookie) {
+            return Err(error(403, "请重新登录后再注销账号"));
+        }
+        if HeaderValue::from_str(&upstream.csrf).is_err() {
+            return Err(CoreError::Busy);
+        }
+        if self.provider.status(&upstream).await?.subject != l.subject {
             return Err(CoreError::Forbidden);
         }
         let mut tx = self.write(call).await?;
-        tx.block_subject(&l).await?;
+        tx.lock_owner().await?;
+        tx.require_available(l.wid).await?;
+        let live = tx
+            .legacy(&sha(token.as_bytes()))
+            .await?
+            .ok_or(CoreError::Busy)?;
+        if live.wid != l.wid || live.session != l.session || live.subject != l.subject {
+            return Err(CoreError::Busy);
+        }
         tx.start_identity_effect(&id.to_string(), "delete", &l.wid.to_string())
             .await?;
-        self.protected_commit(tx).await?;
-        // On any ambiguity keep the subject isolated. Never try deletion again.
+        tx.commit().await?;
+        self.fault(13)?;
+        let (result, rejected) = self.provider.delete(&upstream, ip).await;
+        let mut tx = self.write(call).await?;
+        if rejected {
+            tx.finish_identity_effect(&id.to_string(), "failed").await?;
+            tx.commit().await?;
+            return Err(result.err().unwrap_or(CoreError::Busy));
+        }
+        if result.is_ok() {
+            tx.block_subject(&l).await?;
+            tx.tombstone(&l).await?;
+            tx.finish_identity_effect(&id.to_string(), "done").await?;
+            self.protected_commit(tx).await?;
+        } else {
+            // A temporary gate is reversible. No session, subject version,
+            // or rollback record is ever invalidated on an uncertain answer.
+            tx.finish_identity_effect(&id.to_string(), "unknown")
+                .await?;
+            tx.commit().await?;
+        }
+        // Maintenance also retries this idempotent command after a crash.
+        let _ = self.bindings.legacy.quarantine(l.wid, id, true, call).await;
+        set_cookie(reply(202, result?), CLEAR)
+    }
 
-        let answer = self
-            .provider
-            .action(DELETE, &json!({}), Some(&upstream), ip)
+    /// For the trusted cutover controller only. Evidence is the upstream
+    /// no-deletion confirmation reference. No public route accepts it.
+    pub async fn reconcile_not_deleted(
+        &self,
+        wid: Uuid,
+        id: Uuid,
+        evidence: &str,
+        call: &Call,
+    ) -> Result<()> {
+        if evidence.trim().is_empty()
+            || self.read().await?.deletion_status(id, wid).await? != "unknown"
+        {
+            return Err(CoreError::Conflict);
+        }
+        self.allow_legacy(wid).await?;
+        self.bindings.protection.check(&wid.to_string())?;
+        self.bindings
+            .legacy
+            .quarantine(wid, id, false, call)
             .await?;
         let mut tx = self.write(call).await?;
-        tx.tombstone(&l).await?;
-        tx.finish_identity_effect(&id.to_string(), "done").await?;
-        self.protected_commit(tx).await?;
-        set_cookie(reply(202, answer), CLEAR)
+        tx.release_isolation(id, wid, evidence).await?;
+        tx.commit().await?;
+        Ok(())
     }
     async fn account(
         &self,
@@ -382,7 +393,9 @@ pub(super) async fn handle(
         return Ok(g.callback(req.uri(), ip, &call).await?);
     }
     if path == "/api/auth/poll" {
-        g.budget(format!("poll:{ip:?}"), 600, "轮询请求过多，请稍后重试")
+        g.budgets
+            .poll
+            .take(limits::ip_key(ip), "轮询请求过多，请稍后重试")
             .await?
     }
     if matches!(
@@ -401,7 +414,7 @@ pub(super) async fn handle(
             "/api/auth/register" => "注册尝试过多，请稍后重试",
             _ => "登录尝试过多，请稍后重试",
         };
-        g.budget(format!("login:{ip:?}"), 20, message).await?;
+        g.budgets.login.take(limits::ip_key(ip), message).await?;
     }
     if matches!(
         path,
@@ -424,6 +437,11 @@ pub(super) async fn handle(
             .into());
         }
         let data = LegacyJson::<Value>::from_request(req, &state).await?.value;
+        if path == "/api/auth/poll"
+            && let Some(id) = data["transactionId"].as_str()
+        {
+            g.budgets.poll_id(id.trim()).await?;
+        }
         let config = g.configuration().await?;
         if !config.connected {
             if reg
@@ -555,15 +573,22 @@ pub(super) async fn handle(
                 tx.revoke_legacy_client(&l, client).await?;
                 g.protected_commit(tx).await?;
                 return Ok(g
-                    .legacy_forward(
-                        l,
+                    .network
+                    .forward(
+                        &Resolved::Old(l),
                         Request::from_parts(parts, Body::from(data.raw)),
                         id,
-                        &call,
                     )
                     .await?);
             }
-            return Ok(g.legacy_forward(l, req, id, &call).await?);
+            if logout {
+                g.logout_legacy(&l, &old, &call).await?;
+                return Ok(set_cookie(reply(200, json!({"ok":true})), CLEAR)?);
+            }
+            if path == "/api/auth/refresh" {
+                return Ok(g.refresh(Resolved::Old(l), &old, &origin, &call).await?);
+            }
+            return Ok(g.network.forward(&Resolved::Old(l), req, id).await?);
         }
         Ok(Resolved::Main(s, u)) => (s, u),
     };
@@ -572,7 +597,10 @@ pub(super) async fn handle(
     }
     Ok(match path {
         "/api/auth/status" => g.status(false, Some(s), false).await?,
-        "/api/auth/refresh" => g.refresh(s, *u, &old, &origin, &call).await?,
+        "/api/auth/refresh" => {
+            g.refresh(Resolved::Main(s, u), &old, &origin, &call)
+                .await?
+        }
         "/api/user/profile" => reply(200, g.read().await?.identity_profile().await?),
         "/api/clients" => {
             let clients = g.read().await?.identity_clients().await?;

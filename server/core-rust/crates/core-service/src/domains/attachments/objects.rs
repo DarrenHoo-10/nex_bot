@@ -8,26 +8,40 @@ pub(super) async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
     }
     let files = run.state.service::<Files>()?;
     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+    tx.lock_workflow().await?;
     let at = now_ms();
-    if files.objects.is_some() {
-        tx.recover_object_intents(at).await?;
-    }
-    for row in tx.sweep_attachments(at, files.objects.is_some()).await? {
-        if row.message.is_none()
-            && tx.attachment_expired(&row.file.id, at).await?
-            && !files.references.retained(&mut tx, &row).await?
-        {
-            tx.withdraw_attachment(&row.file.id).await?
-        } else if let Some(oss) = &files.objects {
-            tx.stage_object(&row.file.id, &oss.key(&row.file.id)?, at)
-                .await?
+    let mut more = files.objects.is_some() && tx.recover_object_intents(at).await?;
+    let rows = tx.sweep_attachments(at, files.objects.is_some()).await?;
+    more |= rows.len() == 20;
+    for row in rows {
+        tx.begin_attachment_item().await?;
+        let result = async {
+            if row.message.is_none()
+                && tx.attachment_expired(&row.file.id, at).await?
+                && !files.references.retained(&mut tx, &row).await?
+            {
+                tx.withdraw_attachment(&row.file.id).await?
+            } else if let Some(oss) = &files.objects {
+                tx.stage_object(&row.file.id, &oss.key(&row.file.id)?, at)
+                    .await?
+            }
+            Ok(())
         }
+        .await;
+        tx.end_attachment_item(result).await?;
     }
     tx.commit().await?;
     if let Some(oss) = &files.objects {
-        reconcile(&run, &files, oss).await?
+        more |= reconcile(&run, &files, oss).await?;
     }
-    Ok(None)
+    Ok(Some(
+        Instant::now()
+            + if more {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(60)
+            },
+    ))
 }
 pub(super) async fn persist(
     app: &AppState,
@@ -131,9 +145,9 @@ async fn attempt_io(
             let count = chunks.len();
             let mut encoded = zeroize::Zeroizing::new(String::new());
             for c in chunks {
-                encoded.push_str(&files.key.open(&c)?)
+                encoded.push_str(&files.key.decrypt(&c)?)
             }
-            let frozen = files.key.seal(&encoded)?;
+            let frozen = files.key.encrypt(&encoded)?;
             drop(encoded);
             let digest = hash(&frozen);
             for i in 0..count {
@@ -210,12 +224,13 @@ pub(super) async fn execute(
     tx.commit().await?;
     Ok(())
 }
-async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<()> {
+async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<bool> {
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
     tx.recover_effects().await?;
     let batch = tx.unknown_objects(now_ms()).await?;
     tx.commit().await?;
+    let more = batch.len() == 16;
     for a in batch {
         store.validate(&run.context, &run.fence).await?;
         tokio::select! {
@@ -231,7 +246,7 @@ async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<()>
             }
         }
     }
-    Ok(())
+    Ok(more)
 }
 async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) -> Result<()> {
     let store = run.state.store()?;
@@ -269,9 +284,9 @@ async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) ->
                     }
                     let mut encoded = zeroize::Zeroizing::new(String::new());
                     for c in parts {
-                        encoded.push_str(&files.key.open(&c)?)
+                        encoded.push_str(&files.key.decrypt(&c)?)
                     }
-                    if files.key.open(&value)? != encoded {
+                    if files.key.decrypt(&value)? != encoded {
                         return Err(CoreError::Conflict);
                     }
                 }
@@ -329,10 +344,10 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
     tx.recover_effects().await?;
-    tx.queue_deletions(now_ms()).await?;
+    let mut more = tx.queue_deletions(now_ms()).await?;
     tx.commit().await?;
     for kind in [DELETE, PUT] {
-        for _ in 0..16 {
+        for n in 1..=16 {
             if run.stop.is_cancelled() || run.state.shutdown.is_cancelled() {
                 return Ok(None);
             }
@@ -340,6 +355,7 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
             let Some(a) = tx.claim_due(kind, 1).await?.pop() else {
                 break;
             };
+            more |= n == 16;
             tx.commit().await?;
             execute(
                 &run.state,
@@ -353,5 +369,12 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
             .await?;
         }
     }
-    Ok(Some(Instant::now() + Duration::from_secs(15)))
+    Ok(Some(
+        Instant::now()
+            + if more {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(15)
+            },
+    ))
 }

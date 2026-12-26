@@ -1,6 +1,7 @@
 use crate::{
     CoreError, Result,
-    domains::sync_push::{crypto::hash, error},
+    domains::sync_push::error,
+    legacy_digest::{JsValue, hash, json_stringify},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use core_wire::domains::devices::Outstanding;
@@ -15,7 +16,7 @@ pub fn machine_id(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
     ((8..=256).contains(&raw.encode_utf16().count())
         && !raw.chars().any(|c| c < ' ' || c == '\u{7f}'))
-    .then(|| hash(raw.to_lowercase()))
+    .then(|| hash(&raw.to_lowercase()))
 }
 pub fn normalize(code: &str) -> String {
     code.to_uppercase()
@@ -62,18 +63,83 @@ pub struct Hello {
     pub platform: &'static str,
     pub machine: Option<String>,
 }
-fn cli_capability(v: &Value) -> bool {
-    v["version"] == 1
-        && v["terminal"]["name"] == "herdr-core"
-        && v["terminal"]["ready"].is_boolean()
-        && v["terminal"]["version"]
-            .as_str()
-            .is_some_and(|s| (1..=64).contains(&s.len()))
-        && v["engines"].as_array().is_some_and(|a| {
-            a.len() <= 8
-                && a.iter()
-                    .all(|e| matches!(e.as_str(), Some("claude" | "codex" | "zcode" | "agy")))
-        })
+// Transitional shared/cli-agents.ts capability() projection. Replace with
+// D25's shared parser when the domain is available.
+fn cli_capability(v: &Value) -> Option<Value> {
+    const ENGINES: &[&str] = &["claude", "codex", "zcode", "agy", "pi"];
+    const FEATURES: &[&str] = &[
+        "search",
+        "launchOptions",
+        "attach",
+        "models",
+        "dirs",
+        "permissions",
+        "inboxSteer",
+        "permissionModes",
+        "skills",
+        "gitBranch",
+        "sessionManage",
+        "team",
+        "files",
+        "probe",
+        "conversation",
+        "compact",
+        "regenerate",
+        "dispatchChecks",
+        "forkAt",
+        "accounts",
+        "harnesses",
+        "terminalRecovery",
+        "harnessUpgrade5m",
+        "ossAttach",
+        "claudeSettings",
+        "harnessInstall",
+        "accountApi",
+        "accountShell",
+    ];
+    fn list(data: &Value, known: &[&str], max: usize, strict: bool) -> Option<Value> {
+        let rows = data.as_array().filter(|a| a.len() <= max)?;
+        let mut selected = vec![];
+        for entry in rows {
+            let name = entry.as_str().filter(|s| s.encode_utf16().count() <= 64)?;
+            if !known.contains(&name) {
+                if strict {
+                    return None;
+                }
+            } else if !selected.contains(&name) {
+                selected.push(name)
+            }
+        }
+        Some(json!(selected))
+    }
+    let t = &v["terminal"];
+    if v["version"].as_f64() != Some(1.) || t["name"] != "herdr-core" {
+        return None;
+    }
+    let version = t["version"]
+        .as_str()
+        .filter(|s| (1..=64).contains(&s.encode_utf16().count()))?;
+    let mut terminal = json!({"name":"herdr-core","version":version,"ready":t["ready"].as_bool()?});
+    if let Some(e) = t.get("error") {
+        terminal["error"] = json!(e.as_str().filter(|s| s.encode_utf16().count() <= 1000)?)
+    }
+    let mut out =
+        json!({"version":1,"engines":list(&v["engines"],ENGINES,10,true)?,"terminal":terminal});
+    if v["turnLedger"].as_f64() == Some(1.) {
+        out["turnLedger"] = json!(1)
+    }
+    if let Some(e) = v.get("forkEngines") {
+        out["forkEngines"] = list(e, ENGINES, 10, true)?
+    }
+    if let Some(f) = v.get("features") {
+        out["features"] = list(f, FEATURES, 32, false)?
+    }
+    if let Some(b) = v.get("agyNeedsUpdate")
+        && b.as_bool()?
+    {
+        out["agyNeedsUpdate"] = json!(true)
+    }
+    Some(out)
 }
 impl Hello {
     pub fn parse(v: &Value, phone: bool, cli_available: bool) -> Result<Self> {
@@ -118,8 +184,11 @@ impl Hello {
             vec!["device.read", "device.list", "device.exec"]
         };
         identity["supported"] = json!(supported);
-        let cli = (!phone && cli_available && cli_capability(&v["cliAgents"]))
-            .then(|| v["cliAgents"].clone());
+        let cli = if !phone && cli_available {
+            cli_capability(&v["cliAgents"])
+        } else {
+            None
+        };
         if !phone {
             if let Some(id) = raw["tokendanceInstallationId"]
                 .as_str()
@@ -358,4 +427,12 @@ pub fn telemetry(input: &Value, at: i64) -> Option<Value> {
         }
     }
     Some(v)
+}
+
+/// The legacy gateway hashes JSON.stringify(event.result) and independently
+/// hashes the masked result. The wire can contain whitespace, escaped keys
+/// and non-canonical number spellings.
+pub fn device_result_json(raw: &str) -> crate::Result<String> {
+    let value: JsValue = serde_json::from_str(raw).map_err(|_| crate::CoreError::Invalid)?;
+    json_stringify(&value).ok_or(crate::CoreError::Invalid)
 }

@@ -33,6 +33,33 @@ impl Devices for Dependencies {
     }
 }
 impl LegacyAccounts for Dependencies {
+    fn prepare_refresh<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a Session,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, Login> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn confirm_refresh<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a Session,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn logout<'a>(&'a self, _: Uuid, _: &'a Session, _: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn quarantine<'a>(&'a self, _: Uuid, _: Uuid, _: bool, _: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn enroll<'a>(&'a self, _: Uuid, _: &'a str, _: &'a str, _: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
     fn accept<'a>(&'a self, _: LegacyGrant<'a>, _: &'a Call) -> Pending<'a, Login> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
