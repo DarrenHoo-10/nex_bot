@@ -200,6 +200,9 @@ impl PgWrite {
             now
         );
         for d in &list {
+            if self.batch_full() {
+                return Ok(true);
+            }
             let session = facts.sessions.get(s(d, "session_key")).unwrap_or(&V::Null);
             let key = s(d, "id");
             let skip = if d["status"] == "reviewing" {

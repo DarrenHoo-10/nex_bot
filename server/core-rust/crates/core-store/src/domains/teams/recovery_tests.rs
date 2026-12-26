@@ -28,6 +28,207 @@ fn facts() -> Snapshot {
 const HEAD: &str =
     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());";
 
+async fn seed_sweep(tx: &mut PgWrite, runs: i32) {
+    tx.lock_workflow().await.unwrap();
+    let now = tx.team_time().await.unwrap();
+    sqlx::query(
+        "INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at,next_check)
+         SELECT app.current_wid(),'r'||i,'dev:pi:'||i,'dev','fixture','/src','{}','active',$1,$1,i
+         FROM generate_series(1,$2::integer) i",
+    )
+    .bind(now)
+    .bind(runs)
+    .execute(tx.connection())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sweep_bounds_busy_runs_commits_progress_and_revisits_the_tail() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        seed_sweep(&mut tx, 14).await;
+        sqlx::query(
+            "INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,status,hold_reason,created_at)
+             SELECT app.current_wid(),'m'||i,'r'||i,1,'nex','lead','notice','fixture',$1,
+                 CASE WHEN i BETWEEN 2 AND 13 THEN 'held' ELSE 'pending' END,
+                 CASE WHEN i BETWEEN 2 AND 13 THEN 'busy' END,1 FROM generate_series(1,14) i",
+        )
+        .bind(cipher.encrypt("notice").unwrap())
+        .execute(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at)
+            VALUES(app.current_wid(),'old','send','locked','in_progress',1,1)")
+            .execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut blocker = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT request_id FROM app.cli_team_call_receipts FOR UPDATE")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        // Restoring each held message writes its notification via team_dirty.
+        // A second attempt to report the timeout there would lose the batch.
+        let locked = sqlx::query("SELECT run_id FROM app.cli_team_notifications WHERE run_id NOT IN ('r1','r14') FOR UPDATE")
+            .fetch_all(&mut *blocker).await.unwrap();
+        assert_eq!(locked.len(), 12);
+
+        let mut deferred = 0_i64;
+        for pass in 0..14 {
+            store.renew(&ctx, &fence).await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let more = tx.team_sweep(&cipher, &facts()).await.unwrap();
+            let committed = tx.commit().await.unwrap();
+            let (count, tail): (i64, bool) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE id NOT IN ('r1','r14') AND next_check>14),
+                        bool_or(id='r14' AND next_check>14) FROM app.cli_team_runs",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(count - deferred <= 3, "busy run budget exceeded");
+            if pass == 0 {
+                assert_eq!(committed.effects.len(), 1);
+                assert!(count > 0);
+            }
+            deferred = count;
+            if tail {
+                assert_eq!(committed.effects.len(), 1);
+                break;
+            }
+            assert!(more, "a due tail must get an immediate follow-up");
+        }
+        assert_eq!(deferred, 12);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.outbox")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            2
+        );
+        blocker.rollback().await.unwrap();
+
+        // Advance only the deferred runs' clocks. Their messages and the
+        // skipped receipt must still be available after the locks go away.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.cli_team_runs SET next_check=0 WHERE id NOT IN ('r1','r14')",
+        )
+        .await;
+        for _ in 0..3 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.team_sweep(&cipher, &facts()).await.unwrap();
+            assert_eq!(tx.commit().await.unwrap().effects.len(), 4);
+        }
+        let state: (i64, i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM app.outbox),
+                    (SELECT count(*) FROM app.cli_team_runs WHERE limit_hit IS NOT NULL),
+                    (SELECT status FROM app.cli_team_call_receipts WHERE request_id='locked')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(state, (14, 0, "unknown".into()));
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sweep_rolls_back_only_the_damaged_runs_and_keeps_later_work() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        seed_sweep(&mut tx, 5).await;
+        // Each run stages one lookup before r2 and r3 hit bad ciphertext.
+        sqlx::query("INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,status,created_at)
+            SELECT wid,'mail-'||id,id,1,'nex','lead','notice','fixture','','queued',1 FROM app.cli_team_runs
+            UNION ALL SELECT wid,'bad-'||id,id,2,'nex','lead','notice','fixture','broken','pending',1
+            FROM app.cli_team_runs WHERE id IN ('r2','r3')")
+            .execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut blocker = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT run_id FROM app.cli_team_notifications WHERE run_id='r3' FOR UPDATE")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let now = tx.team_time().await.unwrap();
+        assert!(tx.team_sweep(&cipher, &facts()).await.unwrap());
+        let first = tx.commit().await.unwrap();
+        assert_eq!(first.effects.len(), 2);
+        blocker.rollback().await.unwrap();
+        let state: Vec<(String, bool, bool)> = sqlx::query_as(
+            "SELECT id,limit_hit IS NOT NULL,next_check>=$1 FROM app.cli_team_runs
+             WHERE id IN ('r2','r3') ORDER BY id",
+        )
+        .bind(now + 30000)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            state,
+            [("r2".into(), true, true), ("r3".into(), false, true)]
+        );
+
+        // Retry the same damaged run ahead of the last healthy one.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.cli_team_runs SET next_check=0 WHERE id='r2'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_sweep(&cipher, &facts()).await.unwrap();
+        assert_eq!(tx.commit().await.unwrap().effects.len(), 1);
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT run_id FROM app.cli_team_effects JOIN app.outbox USING(wid,effect_key) ORDER BY run_id",
+        ).fetch_all(&db.admin).await.unwrap();
+        assert_eq!(rows, ["r1", "r4", "r5"]);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sweep_leaves_a_short_page_due_when_the_write_budget_is_spent() {
+    isolated(|db| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        seed_sweep(&mut tx, 1).await;
+        sqlx::query("SELECT pg_sleep(0.85)")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        assert!(tx.batch_full());
+        assert!(tx.team_sweep(&cipher, &facts()).await.unwrap());
+        tx.commit().await.unwrap();
+        let due = || {
+            sqlx::query_scalar::<_, i64>("SELECT next_check FROM app.cli_team_runs")
+                .fetch_one(&db.admin)
+        };
+        assert_eq!(due().await.unwrap(), 1);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.team_sweep(&cipher, &facts()).await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(due().await.unwrap() > 1);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn offline_mail_keeps_the_same_key_until_read_or_delivered() {
     async fn scenario(db: Database) {

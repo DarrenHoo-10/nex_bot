@@ -216,6 +216,9 @@ impl PgWrite {
         let holds=rows!(self,"SELECT to_jsonb(a)||jsonb_build_object('lead',r.lead_key,'status',r.status) FROM app.cli_team_approvals a JOIN app.cli_team_runs r ON (a.wid,a.run_id)=(r.wid,r.id)
  WHERE a.wid=app.current_wid() AND a.state IN ('held','deciding') AND (a.due_at<=$1 OR a.next_check<=$1) ORDER BY least(a.next_check,a.due_at) LIMIT 32 FOR UPDATE OF a SKIP LOCKED",now);
         for a in &holds {
+            if self.batch_full() {
+                return Ok(true);
+            }
             let key = s(a, "session_key");
             let id = s(a, "request_id");
             let reason = if a["due_at"].as_i64().unwrap_or_default() <= now {
