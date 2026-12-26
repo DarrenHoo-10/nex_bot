@@ -36,7 +36,7 @@ WITH RECURSIVE direct AS MATERIALIZED (
   UNION
   SELECT p.conversation_id,p.event_id,p.seq,e.parent_id,p.first_seq FROM paths p
     JOIN app.session_event e ON e.conversation_id=p.conversation_id AND e.event_id=p.ancestor
-    WHERE e.seq>p.first_seq
+    WHERE e.conversation_id=ANY($1) AND e.seq>p.first_seq
 ), affected AS (
   SELECT * FROM direct
   UNION SELECT conversation_id,event_id,seq FROM candidates WHERE NOT fork OR first_seq IS NULL

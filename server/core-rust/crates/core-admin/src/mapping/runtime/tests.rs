@@ -168,3 +168,5 @@ async fn legacy_deletion_forgotten_tasks_and_group_cleanup_do_not_restore_privat
 }
 
 mod recheck;
+
+mod scale;
