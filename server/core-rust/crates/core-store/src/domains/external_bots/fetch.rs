@@ -2,6 +2,18 @@ use super::*;
 use crate::domains::vault::Audit;
 use core_domain::domains::vault::Masks;
 use std::collections::BTreeMap;
+pub(super) fn refusal(err: &CoreError) -> (u16, &str) {
+    match err {
+        CoreError::Legacy {
+            status, message, ..
+        }
+        | CoreError::Identity {
+            status, message, ..
+        } => (*status, message.as_ref()),
+        CoreError::Forbidden => (403, "无权访问"),
+        _ => (400, "请求失败"),
+    }
+}
 impl PgWrite {
     pub(super) async fn queue_external_fetch(
         &mut self,
@@ -85,25 +97,16 @@ impl PgWrite {
             self.sending(a).await?;
         }
         self.finish(a, Outcome::Failed).await?;
-        let (status, message) = match err {
-            CoreError::Legacy {
-                status, message, ..
-            }
-            | CoreError::Identity {
-                status, message, ..
-            } => (*status, message.as_ref()),
-            CoreError::Forbidden => (403, "无权访问"),
-            _ => (400, "请求失败"),
-        };
+        let (status, message) = refusal(err);
         self.store_wake_result(
             &a.payload_ref,
             &json!({"error":{"status":status,"message":message}}),
         )
         .await
     }
-    pub async fn finish_external_fetch(
+    pub(super) async fn finish_external_fetch(
         &mut self,
-        svc: &Services<'_>,
+        key: &VaultKey,
         a: &Attempt,
         body: Option<&Value>,
     ) -> Result<()> {
@@ -111,7 +114,7 @@ impl PgWrite {
         self.lock_workflow().await?;
         let result = if let Some(v) = body {
             self.finish(a, Outcome::Sent(&a.payload_ref)).await?;
-            json!({"response":svc.key.encrypt_json(v)?})
+            json!({"response":key.encrypt_json(v)?})
         } else {
             self.finish(a, Outcome::Unknown).await?;
             json!({"unknown":true})
