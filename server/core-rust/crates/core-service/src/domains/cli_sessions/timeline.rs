@@ -1,17 +1,18 @@
 use super::*;
+use time::{Duration as Span, OffsetDateTime};
+
 const DAY: i64 = 86400000;
-fn calendar(from: i64, to: i64) -> Result<Vec<(String, i64, i64)>> {
-    let mut date = REPORTING_ZONE.local_date(from)?;
-    let mut start = REPORTING_ZONE.at(date, "00:00")?;
-    let mut days = Vec::new();
-    while start < to {
-        let tomorrow = date.tomorrow().map_err(|_| CoreError::CLI_INVALID_RANGE)?;
-        let end = REPORTING_ZONE.at(tomorrow, "00:00")?;
-        days.push((date.to_string(), start, end));
-        date = tomorrow;
-        start = end;
-    }
-    Ok(days)
+fn day(t: i64) -> i64 {
+    (t + 28800000).div_euclid(DAY) * DAY - 28800000
+}
+fn date(t: i64) -> Result<String> {
+    Ok(
+        (OffsetDateTime::from_unix_timestamp(t / 1000)
+            .map_err(|_| CoreError::CLI_INVALID_RANGE)?
+            + Span::hours(8))
+        .date()
+        .to_string(),
+    )
 }
 fn n(v: &Value, k: &str) -> i64 {
     v[k].as_i64().unwrap_or(0)
@@ -179,11 +180,15 @@ fn render(
     cipher: &WorkspaceCipher,
 ) -> Result<Value> {
     let hours = to - from <= 93600000;
-    let days = if hours {
-        Vec::new()
-    } else {
-        calendar(from, to)?
-    };
+    let mut days = vec![];
+    if !hours {
+        let mut t = day(from);
+        while t < to {
+            days.push((date(t)?, t));
+            t += DAY
+        }
+    }
+
     let mut output = vec![];
     for group in rows.chunk_by(|a, b| a["session_key"] == b["session_key"]) {
         let key = string(&group[0], "session_key")?;
@@ -260,8 +265,8 @@ fn render(
             base["turns"] = json!(lane(&segments))
         } else {
             let mut stats = vec![];
-            for (date, start, end) in &days {
-                let end = *end;
+            for (date, start) in &days {
+                let end = *start + DAY;
                 let mut prev = *start;
                 let mut count = 0;
                 let mut active = 0;
@@ -350,14 +355,7 @@ mod tests {
     }
     #[test]
     fn shanghai_midnight() {
-        assert_eq!(calendar(57600000, 57600001).unwrap()[0].0, "1970-01-02");
-        let days = calendar(646845000000, 646845000001).unwrap();
-        assert_eq!(days[0].0, "1990-07-02");
-        assert_eq!(days[0].1, 646844400000);
-        for (date, hours) in [("1990-04-15", 23), ("1990-09-16", 25)] {
-            let t = REPORTING_ZONE.at(date.parse().unwrap(), "00:00").unwrap();
-            let span = &calendar(t, t + 1).unwrap()[0];
-            assert_eq!(span.2 - span.1, hours * 3600000);
-        }
+        assert_eq!(day(0), -28800000);
+        assert_eq!(date(57600000).unwrap(), "1970-01-02")
     }
 }

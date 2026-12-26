@@ -2,8 +2,6 @@ use super::*;
 use core_domain::legacy_digest::hash;
 
 mod mobile;
-mod registration;
-pub use registration::{CliResult, Completion};
 mod suggestion;
 mod summary;
 mod supervise;

@@ -25,6 +25,7 @@ indexmap = { version = "=2.15.0", features = ["serde"] }
 uuid = { workspace = true, features = ["v4"] }
 time.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
 url = "=2.5.9"
 
 # Changing the time zone rules can move scheduled runs. Recheck legacy

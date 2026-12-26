@@ -92,7 +92,6 @@ impl Hub {
     pub(super) async fn translate(
         &self,
         ctx: &WorkspaceContext,
-        fence: &WriteFence,
         t: &Task,
         call: &Call,
     ) -> Result<Value> {
@@ -161,15 +160,13 @@ impl Hub {
                 }
                 record = tag(&digest, &selected, confidence, retry);
                 self.still_current(ctx, t, call).await?;
-                let completion = CliResult {
-                    id: Uuid::new_v4(),
-                    cipher: &self.0.cipher,
-                    result: Completion::Verdict(t, &record),
-                };
-                self.0
-                    .store
-                    .register_result(ctx, fence, &completion)
-                    .await?;
+                let mut tx = self.write(ctx, call).await?;
+                tx.lock_workflow().await?;
+                if tx.cli_source(&t.key, item, &self.0.cipher).await?["text"] != source {
+                    return Err(CoreError::Conflict);
+                }
+                tx.cli_save_verdict(&t.key, item, &record).await?;
+                tx.commit().await?;
                 selected
             }
         };

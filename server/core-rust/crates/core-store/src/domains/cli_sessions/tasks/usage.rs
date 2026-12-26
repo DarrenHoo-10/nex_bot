@@ -1,7 +1,9 @@
 use super::*;
 use crate::domains::models::{Receipt, Reservation};
-pub fn day_start(now: i64) -> Result<i64> {
-    REPORTING_ZONE.at(REPORTING_ZONE.local_date(now)?, "00:00")
+const DAY: i64 = 86_400_000;
+
+pub fn day_start(now: i64) -> i64 {
+    (now + 28_800_000).div_euclid(DAY) * DAY - 28_800_000
 }
 
 const TOTAL:&str="
@@ -37,7 +39,7 @@ impl PgWrite {
         let now = now_ms();
         let (calls, used): (i64, i64) = sqlx::query_as(TOTAL)
             .bind(purpose)
-            .bind(day_start(now)?)
+            .bind(day_start(now))
             .fetch_one(self.connection())
             .await
             .map_err(db_error)?;

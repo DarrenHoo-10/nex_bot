@@ -36,8 +36,14 @@ fn summary_content(input: &Value) -> String {
     json!({"title":clip(text(&input["title"]),60),"branch":clip(text(&input["branch"]),30),"previous":input["previous"],"turns":turns}).to_string()
 }
 
-#[cfg(test)]
-use core_domain::domains::cli_sessions::canonical_turn as canonical;
+pub(super) fn canonical(id: &str) -> Option<&str> {
+    let raw = id.trim();
+    let id = [":started", ":ended", ":aborted"]
+        .iter()
+        .find_map(|suffix| raw.strip_suffix(suffix))
+        .unwrap_or(raw);
+    (!id.is_empty() && id.encode_utf16().count() <= 200).then_some(id)
+}
 pub(super) fn normalize(raw: &str) -> String {
     let clean = raw
         .split(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}')
