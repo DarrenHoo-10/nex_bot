@@ -5,6 +5,7 @@ pub const TABLES: &[Mapping] = &[
         "app.agent_routines",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("bot_id", Kind::Text),
             Column::new("name", Kind::Text),
@@ -42,6 +43,7 @@ pub const TABLES: &[Mapping] = &[
         "app.routine_occurrences",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("routine_id", Kind::Text),
             Column::new("routine_version", Kind::Integer),
@@ -219,7 +221,7 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
 
             let plan = Plan {
                 wid: db.wid,
-                version: "routines.2",
+                version: "routines.3",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,

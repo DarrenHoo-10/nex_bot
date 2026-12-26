@@ -11,7 +11,7 @@ pub const MISSING: &str = "后台任务不存在";
 pub const STALE: &str = "后台任务已变化，请刷新后再试";
 pub const RECOVER: &str = "jobs.recover";
 pub const HOUR: i64 = 3600000;
-/// One adapter for archive batches and group receipts until the shared JS-compatible hash lands.
+/// Group receipts and archive batches use the same Node canonical digest as todo runs.
 pub use crate::domains::todos::request_hash as legacy_hash;
 
 pub fn clip(v: &str, max: usize) -> String {
