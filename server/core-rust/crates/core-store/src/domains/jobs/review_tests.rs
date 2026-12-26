@@ -167,18 +167,52 @@ fn explain(sql: &str) -> String {
 fn plan(label: &str, explain: Value) {
     let root = &explain[0];
     let node = &root["Plan"];
-    let raw = explain.to_string();
+    let mut todo = vec![node];
+    let mut task_probes = 0;
+    let mut visited = 0;
+    while let Some(plan) = todo.pop() {
+        todo.extend(plan["Plans"].as_array().into_iter().flatten());
+        if !matches!(
+            plan["Relation Name"].as_str(),
+            Some("tasks" | "agent_job_reports")
+        ) {
+            continue;
+        }
+        let kind = plan["Node Type"].as_str().expect("scan method");
+        let rows = plan["Actual Rows"].as_u64().expect("rows");
+        let loops = plan["Actual Loops"].as_u64().expect("loops");
+        if label == "page" {
+            assert!(
+                matches!(kind, "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan"),
+                "unbounded {kind} on {}",
+                plan["Relation Name"]
+            );
+            assert!(rows <= 1, "latest row probe must stop at one row");
+        }
+        if plan["Relation Name"] == "tasks" {
+            task_probes += loops;
+        }
+        visited += loops * (rows + plan["Rows Removed by Filter"].as_u64().unwrap_or(0));
+    }
     eprintln!(
-        "G5_PLAN {label} ms={} rows={} hit={} read={} latest_index={}",
+        "G5_PLAN {label} ms={} rows={} hit={} read={} task_probes={task_probes} visited={visited}",
         root["Execution Time"],
         node["Actual Rows"],
         node["Shared Hit Blocks"],
-        node["Shared Read Blocks"],
-        raw.contains("task_history")
+        node["Shared Read Blocks"]
     );
-    if label == "page" {
-        assert!(raw.contains("task_history"));
+    if label == "early" {
         assert_eq!(node["Actual Rows"], 26);
+        assert!(
+            (1..=130).contains(&task_probes),
+            "range must prune before probing"
+        );
+    }
+    if label == "page" {
+        assert_eq!(node["Actual Rows"], 26);
+        assert!((1..=10_000).contains(&task_probes));
+        assert!(visited <= 20_000, "more than one task and report per job");
+        assert!(root["Execution Time"].as_f64().expect("duration") < 2000.0);
     }
 }
 #[tokio::test]
@@ -231,23 +265,25 @@ async fn ten_thousand_history_rows_use_bounded_work_and_database_pages() {
         tx.commit().await.expect("commit");
         let mut tx = store.write(&ctx, &f).await.expect("plan");
         tx.lock_workflow().await.expect("lock");
-        plan(
-            "page",
-            sqlx::query_scalar(&explain(&page_query()))
-                .bind(db.wid)
-                .bind("b")
-                .bind(None::<&str>)
-                .bind("history")
-                .bind("")
-                .bind(0i64)
-                .bind(9007199254740991i64)
-                .bind(26i64)
-                .bind(120i64)
-                .bind(Vec::<String>::new())
-                .fetch_one(tx.connection())
-                .await
-                .expect("page"),
-        );
+        for (label, until, offset) in [("page", 9007199254740991i64, 120i64), ("early", 130, 0)] {
+            plan(
+                label,
+                sqlx::query_scalar(&explain(&page_query()))
+                    .bind(db.wid)
+                    .bind("b")
+                    .bind(None::<&str>)
+                    .bind("history")
+                    .bind("")
+                    .bind(0i64)
+                    .bind(until)
+                    .bind(26i64)
+                    .bind(offset)
+                    .bind(Vec::<String>::new())
+                    .fetch_one(tx.connection())
+                    .await
+                    .expect("page"),
+            );
+        }
         plan(
             "snapshot",
             sqlx::query_scalar(&explain(&snapshot_query()))
