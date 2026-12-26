@@ -177,7 +177,7 @@ impl Hub {
             (
                 "translation",
                 src,
-                json!({"itemId":item,"source":text,"manual":b["manual"]==true,"settings":settings,"generation":Uuid::new_v4().to_string()}),
+                json!({"itemId":item,"source":text,"manual":b["manual"]==true,"settings":settings}),
             )
         } else {
             let bot = string(b, "botId")?;
@@ -196,8 +196,25 @@ impl Hub {
         let mut tx = self.write(ctx, call).await?;
         tx.lock_workflow().await?;
         match tx.cli_task_state(kind, &source, c).await? {
-            TaskState::Done(_) | TaskState::Failed if kind == "translation" => {
-                tx.cli_forget_translation_task(&source).await?
+            TaskState::Done(mut result) if kind == "translation" => {
+                if result["retryAt"].as_i64().is_none_or(|at| at > now_ms()) {
+                    if let Some(m) = result.as_object_mut() {
+                        m.remove("_cache");
+                    }
+                    return Ok(result);
+                }
+                tx.cli_resume_translation(&source).await?
+            }
+            TaskState::Failed if kind == "translation" => {
+                tx.cli_resume_translation(&source).await?
+            }
+            TaskState::Pending if kind == "translation" => {
+                // After bounded background reconciliation, a manual request can
+                // wake a receipt lookup. It never allocates a new send.
+                if input["manual"] == true && tx.cli_recheck_receipt(kind, &source).await? {
+                    tx.commit().await?;
+                }
+                return Err(CoreError::Busy);
             }
             TaskState::Done(result) => return Ok(result),
             TaskState::Failed => return Err(CoreError::CLI_TRANSLATION_FAILED),

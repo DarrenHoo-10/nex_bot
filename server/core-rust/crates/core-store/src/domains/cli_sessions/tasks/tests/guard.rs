@@ -328,3 +328,96 @@ async fn triage_offline_can_change_answer_but_uncertain_cannot_repeat() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[27; 32], None).unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut t = Task {
+            attempt: 1,
+            source: "s".into(),
+            key: KEY.into(),
+            kind: "translation".into(),
+            input: json!({}),
+            reconcile: false,
+        };
+        let TranslationPart::Send(first) = tx.cli_translation_part(&t, "first", &c).await.unwrap()
+        else {
+            panic!()
+        };
+        let translated = json!({"text":"译文"});
+        tx.cli_translation_result(&t, "first", &first, Some(&translated), &c)
+            .await
+            .unwrap();
+        let TranslationPart::Send(second) =
+            tx.cli_translation_part(&t, "second", &c).await.unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_translation_result(&t, "second", &second, None, &c)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut retry = store.write(&ctx, &fence).await.unwrap();
+        t.attempt += 1;
+        assert_eq!(
+            retry.cli_translation_part(&t, "first", &c).await.unwrap(),
+            TranslationPart::Done(translated)
+        );
+        let TranslationPart::Send(replacement) =
+            retry.cli_translation_part(&t, "second", &c).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(second, replacement);
+        retry.commit().await.unwrap();
+        let mut recover = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            recover
+                .cli_translation_part(&t, "second", &c)
+                .await
+                .unwrap(),
+            TranslationPart::Lookup(replacement.clone())
+        );
+        t.reconcile = true;
+        assert_eq!(
+            recover
+                .cli_translation_part(&t, "second", &c)
+                .await
+                .unwrap(),
+            TranslationPart::Lookup(replacement.clone())
+        );
+        assert_eq!(
+            recover.cli_translation_part(&t, "judge", &c).await,
+            Err(CoreError::NotFound)
+        );
+        assert!(
+            recover
+                .cli_verdict(KEY, "item", "digest")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let no_change = json!({"text":"original"});
+        recover
+            .cli_translation_result(&t, "second", &replacement, Some(&no_change), &c)
+            .await
+            .unwrap();
+        t.reconcile = false;
+        assert_eq!(
+            recover
+                .cli_translation_part(&t, "second", &c)
+                .await
+                .unwrap(),
+            TranslationPart::Done(no_change)
+        );
+        recover.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
