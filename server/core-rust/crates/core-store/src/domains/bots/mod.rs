@@ -22,7 +22,7 @@ use core_domain::{
     legacy_crypto::WorkspaceCipher,
     legacy_digest::{canonical, hash},
 };
-pub use objects::ObjectClaim;
+pub use objects::{ObjectClaim, ObjectResult};
 use serde_json::{Value, json};
 use uuid::Uuid;
 type Ports = dyn Links<PgWrite>;

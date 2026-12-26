@@ -679,6 +679,61 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
     .await
 }
 #[tokio::test]
+async fn busy_storage_receipts_retry_the_write_without_repeating_delete_or_probe() {
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES],state.clone());
+        // The sequence survives rollback. Fail twice per observation, then
+        // exhaust all four registration attempts for a separate object.
+        sqlx::raw_sql("
+            CREATE SEQUENCE app.bot_registration_calls;
+            CREATE FUNCTION app.busy_bot_result() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+            BEGIN
+                IF nextval('app.bot_registration_calls') NOT IN (3,6) THEN
+                    RAISE EXCEPTION 'busy' USING ERRCODE='55P03';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER busy_bot_result BEFORE UPDATE ON app.outbox FOR EACH ROW
+              WHEN (NEW.kind='bots.object.delete' AND NEW.state IN ('sent','unknown'))
+              EXECUTE FUNCTION app.busy_bot_result();").execute(&db.admin).await.unwrap();
+        let tick = || jobs::Run {
+            state: state.clone(), context: ctx.clone(), fence: fence.clone(),
+            phase: jobs::Phase::Tick, stop: Default::default(),
+        };
+        for key in ["unknown","exhausted"] {
+            let avatar = upload(&app).await;
+            let mut tx = store.write(&ctx,&fence).await.unwrap();
+            tx.attach_avatar_object(&avatar,key).await.unwrap();
+            tx.drop_avatar(&avatar,None).await.unwrap();
+            tx.commit().await.unwrap();
+            if key == "unknown" {
+                sweep(tick()).await.unwrap();
+                partners.confirmed.store(true,Ordering::Relaxed);
+                sweep(tick()).await.unwrap();
+                assert_eq!(partners.deletes.load(Ordering::Relaxed),1);
+                assert_eq!(partners.probes.load(Ordering::Relaxed),1);
+            } else {
+                assert_eq!(sweep(tick()).await,Err(CoreError::UnknownEffect));
+                let mut tx = store.write(&ctx,&fence).await.unwrap();
+                assert_eq!(tx.guard_bot_object_reference(key).await,Err(CoreError::Conflict));
+                drop(tx);
+                sweep(tick()).await.unwrap();
+            }
+        }
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),2);
+        let calls: i64 = sqlx::query_scalar("SELECT last_value FROM app.bot_registration_calls")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(calls,10);
+        let states: Vec<(String,i32)> = sqlx::query_as(
+            "SELECT state,attempts FROM app.outbox WHERE kind='bots.object.delete' ORDER BY state")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(states,[("sending".into(),1),("sent".into(),1)]);
+    }).await;
+}
+
+#[tokio::test]
 async fn avatar_objects_are_fenced_while_result_is_unknown() {
     isolated(|db| async move {
         let (state, ctx, fence, partners) = state(&db).await;

@@ -1,5 +1,8 @@
 use super::*;
-use crate::postgres::Decision;
+use crate::postgres::{
+    Decision,
+    registration::{Registration, sealed},
+};
 use std::time::Duration;
 
 #[cfg(all(test, feature = "test-support"))]
@@ -19,6 +22,36 @@ pub struct ObjectClaim {
     pub key: String,
     pub attempt: Attempt,
 }
+
+/// Only a completed storage observation crosses the retry boundary.
+/// The reference adapter is transaction-local. Never pass the object client.
+pub enum ObjectResult<'a> {
+    Finished(&'a ObjectClaim, Deleted),
+    Present {
+        claim: &'a ObjectClaim,
+        elapsed: bool,
+        links: &'a Ports,
+    },
+}
+
+impl sealed::Sealed for ObjectResult<'_> {}
+impl Registration for ObjectResult<'_> {
+    type Output = ();
+
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        // Both paths lock the matching attempt and token. Completion
+        // removes or replaces that token, making a lost ACK safe to replay.
+        match *self {
+            Self::Finished(claim, result) => tx.finish_bot_object(claim, result).await,
+            Self::Present {
+                claim,
+                elapsed,
+                links,
+            } => tx.present_bot_object(links, claim, elapsed).await,
+        }
+    }
+}
+
 impl PgWrite {
     async fn lock_object_key(&mut self, key: &str) -> Result<()> {
         sqlx::query(
