@@ -399,13 +399,14 @@ impl Table {
                 return Err(Error::Integrity);
             }
         }
-        if m.sequence_source().is_some() {
+        if let Some(column) = m.sequence_target()? {
             let next = self.high.max(0).checked_add(1).ok_or(Error::Invalid)?;
-            sqlx::query("INSERT INTO control.import_watermark VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-                .bind(dst.wid).bind(dst.batch).bind(&table).bind(pair.1).bind(next).execute(&mut *tx).await?;
-            let water:(i64,i64)=sqlx::query_as("SELECT max_seq,next_seq FROM control.import_watermark WHERE wid=$1 AND batch_id=$2 AND source=$3")
+            sqlx::query("INSERT INTO control.import_watermark(wid,batch_id,source,max_seq,next_seq,seq_column)
+                VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+                .bind(dst.wid).bind(dst.batch).bind(&table).bind(pair.1).bind(next).bind(column).execute(&mut *tx).await?;
+            let water:(i64,i64,String)=sqlx::query_as("SELECT max_seq,next_seq,seq_column FROM control.import_watermark WHERE wid=$1 AND batch_id=$2 AND source=$3")
                 .bind(dst.wid).bind(dst.batch).bind(&table).fetch_one(&mut *tx).await?;
-            if water != (pair.1, next) {
+            if (water.0, water.1) != (pair.1, next) || water.2 != column {
                 return Err(Error::Integrity);
             }
         }

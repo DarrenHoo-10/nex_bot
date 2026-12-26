@@ -233,6 +233,7 @@ impl Source {
                     !m.columns.iter().any(|c| {
                         c.source == name
                             && matches!(c.kind, Kind::Integer | Kind::InternalI64)
+                            && !c.nullable
                             && c.convert.is_none()
                             && c.derive.is_none()
                     })
@@ -443,6 +444,11 @@ impl Source {
                 |r| r.get(0),
             )?;
             seq = seq.max(saved);
+        }
+        // Reject an untrusted snapshot before starting a batch. Advancing
+        // a shared sequence would otherwise affect every workspace.
+        if seq >= 1_000_000_000_000 {
+            return Err(Error::Invalid);
         }
         Ok((rows, high, seq))
     }

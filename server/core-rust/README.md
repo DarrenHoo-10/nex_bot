@@ -204,7 +204,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 | 0004 | 领取、续约、写权守卫、不可变回执、事件函数、最小权限配置 |
 | 0005 | 入口身份、撤销、路由和共享回执，导入批次、检查点、序号水位与封存 |
 | 0006 | 规范会话事件、分支、检查点与待决工具 |
-| 0010 | 旧库写入顺序，按工作区和目标表维护 legacy_seq，封存时从已核对水位初始化 |
+| 0010 | 旧库写入顺序，每张挂接表一个跨工作区共享序列，封存时仅向前推进 |
 
 运维预建互不继承、无所有权或额外授权的登录名，登记 workspace 与 authority。迁移所有者调用 `SELECT control.provision($1,$2,$3)`，三个参数依次为 wid、登录名、用途。每个登录名只能绑定一个 wid 和用途。runtime 读写业务表，shadow 只读，import 只在 IMPORTING 阶段装载，edge 仅访问公共控制面。G 使用独立公共资源 wid，路由中的 target_wid 不授予业务访问权。新表执行 `control.protect` 和 `control.guard`，再重跑 provision。切换记录、进程存活通道与角色创建由运维控制器维护。不得把高权连接传给应用。激活 W 前必须装入 app.sync_head，恢复源游标、隐私代次和修订号。
 
@@ -315,9 +315,11 @@ const NOTES: Mapping = Mapping::copy("notes", "app.notes", &["id"], &[
 ]);
 ```
 
-`legacy_seq` 自动把对应源列登记为 `Mapping.sequence` 的水位来源。也可显式指定 `sequence: Some("rowid")`。对于已经命名的 INTEGER PRIMARY KEY AUTOINCREMENT，直接用该列名和对应整数映射。每个目标只有一个水位来源。按目标反读核对每页及实装最大值，再取过滤前源最大值、sqlite_sequence 和 0 三者的最大值加一，溢出拒绝。修改映射时升级计划版本。
+`legacy_seq` 自动把对应源列登记为 `Mapping.sequence` 的水位来源。也可显式指定 `sequence: Some("rowid")`。对于已经命名的 INTEGER PRIMARY KEY AUTOINCREMENT，直接用该列名和对应整数映射。每个目标只有一个水位来源，水位列必须是不可空、未转换的 Integer 或 InternalI64。按目标反读核对每页及实装最大值，再取过滤前源最大值、sqlite_sequence 和 0 三者的最大值加一。导入上限为 `next_seq ≤ 1,000,000,000,000`，预检和 PG 均限制，给后续增长留出 JS 安全整数余量。修改映射时升级计划版本。
 
-以下 DDL 由域迁移所有者执行，导入前安装触发器并按上文重跑 provision。与示例一样使用非分区 app 表，legacy_seq 列不设默认值。
+0010 为每个目标表维护一个共享 PostgreSQL 序列。所有工作区共用，**单个工作区内的号码不连续**，还会因回滚和冲突留空号。不要用编号差计算数量。例如保留最近 100 条审批日志应在 wid 范围内按 id 倒序删除 OFFSET 100 之后的行，不能用 max(id)-100。跨区共享会使外露编号的差值反映其他区取号或水位跳变，不能据此推断单区业务量。
+
+迁移所有者使用唯一入口 `control.attach_legacy_seq(目标表,列名,允许换号)`。第三参数默认 false。适用于受保护的普通 app 表。列必须为 bigint NOT NULL，**不得设默认值或使用 identity**，须有 (wid,列) 主键或唯一约束。先执行 protect、guard，再挂接，最后按上文重跑 provision。禁止自行创建序列或手写行触发器。
 
 ```sql
 CREATE TABLE app.notes (
@@ -325,12 +327,17 @@ CREATE TABLE app.notes (
   legacy_seq bigint NOT NULL, PRIMARY KEY(wid,id), UNIQUE(wid,legacy_seq)
 );
 SELECT control.protect('app.notes'), control.guard('app.notes');
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.notes
-  FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+SELECT control.attach_legacy_seq('app.notes','legacy_seq');
+
+-- 已绑定写权的业务事务中
+INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2)
+  ON CONFLICT (wid,id) DO UPDATE SET body=excluded.body
+  RETURNING legacy_seq;
 ```
 
-- 导入直接写原号。只有封存时才为挂载触发器且有水位记录的目标创建独立 PostgreSQL 序列。中断、复核不会回拨序列。全新空工作区或新增空表由迁移所有者执行一次 `SELECT control.init_legacy_seq($1,'app.notes')`。没有初始化时业务插入失败。运行角色没有直接操作序列的权限。
-- 业务写入在已绑定写权的事务中省略 legacy_seq，使用 `INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2) RETURNING legacy_seq`。普通 UPDATE 和 ON CONFLICT DO UPDATE 保留原号。要模拟 INSERT OR REPLACE 的新写序，可在冲突更新分支设置 `legacy_seq=NULL` 重新取号，另行处理旧端删除副作用。回滚、冲突都可能留空号。
+- 命名键按实际列调用，例如 `SELECT control.attach_legacy_seq('app.group_messages','seq')`。agent_topic_inputs 用 position，auto_approval_log 和 cli_agent_spans 用 id。0010 已挂接 todo_events.id。sync_events 仍用同步头，不挂接此机制。
+- 空工作区无需初始化。导入显式写原号，封存先核验水位列、登记、守卫和触发器。最后才对每张表短暂互斥，序列只前进不回拨。重复挂接、同一批次重复调用 finish_batch 和新切换代次重新封存均不会重置序列。封存过的批次不可重新装载。切回后再切须由控制器建立新代次，另行准备好空目标。
+- 运行角色省略序号列，**不得用 `max(列)+1` 自行取号**，并发时会撞键。**不得在 ON CONFLICT 中写 `列=excluded.列`**，该值已在插入前分配，更新旧行会被拒绝。默认禁止改号和置 NULL。仅 feishu_chat_history 调用 `control.attach_legacy_seq('app.feishu_chat_history','legacy_seq',true)`，冲突更新时显式赋 NULL 让触发器换号，旧端删除副作用另行处理。
 - **排序**。附件显示、标注、同时间最近一条、固定快照分页可直接用 legacy_seq 破同值。取号次序不保证提交次序，先取 2 的事务可能晚于取 3 的事务提交。
 - **增量游标**。若读者记下 3 并继续查 `legacy_seq > 3`，会漏掉迟到的 2。所有写者必须在同一写事务中先锁定覆盖该游标范围的同一条稳定所属行，再插入并持锁至提交。例如每个用户独立消费时先执行 `SELECT id FROM app.users WHERE wid=app.current_wid() AND id=$1 FOR UPDATE` 并确认命中。跨用户的工作区游标需要同一工作区级锁，不能各锁不同会话。同步事件继续使用原有同步头与提交发布机制。
 
