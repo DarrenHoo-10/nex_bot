@@ -16,14 +16,21 @@ const DEVICE_WRITE_CONFLICTS:&str = "SELECT d.read_only,t.tool_name,t.arguments_
 pub fn operation_key(kind: &str, op: &str, device: &str) -> Result<EffectKey> {
     EffectKey::new(kind, op, device, 0)
 }
-async fn encoded_result(masked: serde_json::Value) -> Result<(serde_json::Value, String, String)> {
-    tokio::task::spawn_blocking(move || {
+fn encoded_result(masked: Value) -> Result<(Value, String, String)> {
+    let encode = move || {
         let encoded = device_result_json(&masked.to_string())?;
         let digest = hash(&encoded);
         Ok((masked, encoded, digest))
-    })
-    .await
-    .map_err(|_| CoreError::Internal)?
+    };
+    // Keep canonicalization on this invocation, without spawning a child
+    // from a registration. Let Tokio move other tasks off a busy worker.
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(encode)
+    } else {
+        encode()
+    }
 }
 
 impl PgWrite {
@@ -535,7 +542,7 @@ impl PgWrite {
             let stored: String = row.try_get("result_hash").map_err(db_error)?;
             if stored != proof.wire_hash {
                 let masked = runtime.masked(self, proof.id, result).await?;
-                if encoded_result(masked).await?.2 != stored {
+                if encoded_result(masked)?.2 != stored {
                     return Err(CoreError::Conflict);
                 }
             }
@@ -575,7 +582,7 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         let masked = runtime.masked(self, proof.id, result).await?;
-        let (masked, encoded, stored) = encoded_result(masked).await?;
+        let (masked, encoded, stored) = encoded_result(masked)?;
         let shared = runtime.settle(self, proof, &masked).await?;
         sqlx::query("UPDATE app.device_receipt_reviews SET decision='matched_receipt',resolved_at=$4,wire_hash=$3,evidence_hash=$3
           WHERE wid=$1 AND call_id=$2 AND resolved_at IS NULL")

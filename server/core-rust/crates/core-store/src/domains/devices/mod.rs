@@ -1,4 +1,6 @@
 mod calls;
+mod results;
+pub use results::{DeviceReceipt, DeviceUnknown, UpgradeProgress, UpgradeReconnect};
 const DEVICE_STALE_GRANTS: &str = "UPDATE app.device_grants SET status='stale' WHERE wid=$1 AND device_id=$2 AND status='active' AND local_policy_version<>$3";
 mod directory;
 use crate::{
@@ -15,6 +17,7 @@ use core_domain::{
     legacy_digest::hash,
 };
 use core_wire::domains::devices::Paired;
+pub use directory::DirectoryObservation;
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
 use subtle::ConstantTimeEq;

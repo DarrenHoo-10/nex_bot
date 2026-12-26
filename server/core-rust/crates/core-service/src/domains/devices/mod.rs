@@ -33,7 +33,7 @@ use core_store::{
     Store, WriteTx,
     domains::devices::Device,
     events::EffectState,
-    postgres::{Outcome, PgRead, PgWrite},
+    postgres::{Outcome, PgRead, PgWrite, registration::OutboxResult},
 };
 use core_wire::public::RouteId;
 use core_wire::{
@@ -386,17 +386,15 @@ impl Request<'_> {
         )
         .await
         .unwrap_or(Err(CoreError::UnknownEffect));
-        let mut tx = self.app.store()?.write(self.ctx, self.fence).await?;
-        tx.finish(
-            &attempt,
-            if result.is_ok() {
-                Outcome::Sent("accepted")
-            } else {
-                Outcome::Unknown
-            },
-        )
-        .await?;
-        tx.commit().await?;
+        let receipt = if result.is_ok() {
+            OutboxResult::Sent(&attempt, "accepted")
+        } else {
+            OutboxResult::Unknown(&attempt)
+        };
+        self.app
+            .store()?
+            .register_result(self.ctx, self.fence, &receipt)
+            .await?;
         result
     }
     async fn paired(&self, pair: core_wire::domains::devices::Paired) -> Reply {
