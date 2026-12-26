@@ -172,7 +172,7 @@ async fn command(
         .ok_or(CoreError::Unauthorized)?;
     let target = cfg.link(env.wid)?.target;
     let scope = match &cmd {
-        Command::Check(s) => s,
+        Command::Check(s) | Command::Read { scope: s, .. } => s,
         Command::Upload { send: p, .. }
         | Command::Send(p)
         | Command::Lookup(p)
@@ -199,6 +199,38 @@ async fn command(
         return Err(CoreError::Forbidden.into());
     }
     let send = match &cmd {
+        Command::Read {
+            message_id,
+            resource,
+            ..
+        } => {
+            let parent = g
+                .read()
+                .await?
+                .feishu_resource_parent(target.wid, scope, message_id)
+                .await?;
+            let creds = g
+                .read()
+                .await?
+                .channel_credentials(&scope.app_id, &cfg.cipher)
+                .await?;
+            let data = creds
+                .authenticate()
+                .await?
+                .resource(
+                    &scope.chat_id,
+                    scope.group,
+                    message_id,
+                    parent.as_deref(),
+                    resource,
+                )
+                .await?;
+            if lease.revoked.is_cancelled() {
+                return Err(CoreError::StaleFence.into());
+            }
+            g.read().await?.feishu_live(target.wid, scope).await?;
+            return Ok(ok(data));
+        }
         Command::Check(_) => {
             g.read().await?.feishu_live(target.wid, scope).await?;
             return Ok(ok(json!({"ok":true})));
@@ -212,10 +244,7 @@ async fn command(
         Command::Upload { .. } | Command::Send(_) => return Err(CoreError::Invalid.into()),
         Command::Lookup(s) | Command::Reconcile { send: s, .. } => s,
     };
-    let prior = g.read().await?.feishu_send_status(target.wid, send).await?;
-    if matches!(&cmd, Command::Lookup(_)) {
-        return Ok(ok(prior.ok_or(CoreError::NotFound)?));
-    }
+
     if let Command::Reconcile {
         ref decision,
         ref message_id,
@@ -225,6 +254,11 @@ async fn command(
     {
         match (decision.as_str(), message_id) {
             ("delivered", Some(id)) => {
+                g.read()
+                    .await?
+                    .feishu_send_status(target.wid, send)
+                    .await?
+                    .ok_or(CoreError::NotFound)?;
                 let api = g
                     .read()
                     .await?
@@ -244,6 +278,10 @@ async fn command(
             .await?;
         tx.commit().await?;
         return Ok(ok(result));
+    }
+    let prior = g.read().await?.feishu_send_status(target.wid, send).await?;
+    if matches!(&cmd, Command::Lookup(_)) {
+        return Ok(ok(prior.ok_or(CoreError::NotFound)?));
     }
     if let Some(o) = prior
         && !matches!(o.state.as_str(), "pending" | "retry")

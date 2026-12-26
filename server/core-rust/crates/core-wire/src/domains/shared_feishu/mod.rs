@@ -70,6 +70,11 @@ pub struct SendPart {
 )]
 pub enum Command {
     Check(Scope),
+    Read {
+        scope: Scope,
+        message_id: String,
+        resource: Resource,
+    },
     Send(SendPart),
     Upload {
         send: SendPart,
@@ -89,4 +94,22 @@ pub struct Outcome {
     pub state: String,
     pub message_id: Option<String>,
     pub evidence: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reconciled {
+    #[serde(flatten)]
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_uuid: Option<String>,
+}
+
+/// Resource reads never accept a caller-provided URL or parent message ID.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Resource {
+    Quote,
+    Image { key: String, quoted: bool },
+    Members { page: Option<String> },
 }

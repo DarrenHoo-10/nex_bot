@@ -128,9 +128,9 @@ impl PgWrite {
             sqlx::query("INSERT INTO control.feishu_private_chats VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(wid,app_id,tenant_key,chat_id) DO UPDATE SET open_id=excluded.open_id,version=excluded.version")
  .bind(w).bind(&x.app).bind(&x.tenant).bind(&x.chat).bind(&actor).bind(version).execute(self.connection()).await.map_err(db_error)?;
         }
-        sqlx::query("UPDATE control.feishu_router_inbox SET state=$6,target_issuer=$7,target_subject=$8,target_wid=$9,identity_version=$10,binding_version=$11,actor_open_id=$12,payload=$13
+        sqlx::query("UPDATE control.feishu_router_inbox SET state=$6,target_issuer=$7,target_subject=$8,target_wid=$9,identity_version=$10,binding_version=$11,actor_open_id=$12,payload=$13,parent_id=$14
  WHERE wid=$1 AND app_id=$2 AND tenant_key=$3 AND chat_id=$4 AND message_id=$5")
- .bind(w).bind(&x.app).bind(&x.tenant).bind(&x.chat).bind(&x.id).bind(if is_code{"bound"}else{"pending"}).bind(issuer).bind(subject).bind(target).bind(iv).bind(version).bind(actor).bind(if is_code{"{}".into()}else{x.event.to_string()}).execute(self.connection()).await.map_err(db_error)?;
+ .bind(w).bind(&x.app).bind(&x.tenant).bind(&x.chat).bind(&x.id).bind(if is_code{"bound"}else{"pending"}).bind(issuer).bind(subject).bind(target).bind(iv).bind(version).bind(actor).bind(if is_code{"{}".into()}else{x.event.to_string()}).bind(x.event["message"]["parent_id"].as_str()).execute(self.connection()).await.map_err(db_error)?;
         self.wake_feishu();
         Ok(true)
     }
@@ -216,5 +216,21 @@ impl<M: Send> PgTx<M> {
             Some((state, _)) if state == "pending" => None,
             _ => Some(json!({"toast":{"type":"error","content":"账号绑定已失效，请重新登录"}})),
         })
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    /// Parent and child IDs come from the persisted provider event. Do not
+    /// expose unrelated channels, messages from prior bindings or credentials.
+    pub async fn feishu_resource_parent(
+        &mut self,
+        target: Uuid,
+        s: &Scope,
+        id: &str,
+    ) -> Result<Option<String>> {
+        self.feishu_live(target, s).await?;
+        sqlx::query_scalar::<_,Option<String>>("SELECT parent_id FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND app_id=$3 AND tenant_key=$4 AND chat_id=$5 AND message_id=$6 AND actor_open_id=$7 AND binding_version=$8 AND identity_version=$9 AND kind='message' AND state IN ('pending','routed')")
+          .bind(self.context().wid()).bind(target).bind(&s.app_id).bind(&s.tenant_key).bind(&s.chat_id).bind(id)
+          .bind(&s.actor_open_id).bind(s.binding_version).bind(s.identity_version).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)
     }
 }

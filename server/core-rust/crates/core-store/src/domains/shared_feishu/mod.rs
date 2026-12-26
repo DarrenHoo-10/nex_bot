@@ -50,8 +50,12 @@ impl<M: Send> PgTx<M> {
         })
     }
     pub async fn feishu_apps(&mut self, a: &Account, managed: bool) -> Result<Value> {
-        let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_strip_nulls(jsonb_build_object('appId',f.app_id,'brand',f.brand,'status',f.connection,'canManageChannel',$4::boolean,'bound',b.open_id IS NOT NULL,'tenantKey',b.tenant_key))
- FROM control.shared_feishu_apps f LEFT JOIN control.feishu_account_bindings b ON b.wid=f.wid AND b.app_id=f.app_id AND b.issuer=$2 AND b.subject=$3 AND b.enabled WHERE f.wid=$1 ORDER BY f.app_id LIMIT 1")
+        let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_strip_nulls(jsonb_build_object('appId',f.app_id,'brand',f.brand,'status',f.connection,'canManageChannel',$4::boolean,'bound',b.open_id IS NOT NULL,'tenantKey',b.tenant_key,
+ 'handoff',CASE WHEN $4 THEN (SELECT jsonb_build_object('authenticatedAt',authenticated_at,'disconnectedAt',disconnected_at,'closedAt',closed_at,
+ 'unprocessed',unprocessed_count,'missingBindingVersion',missing_version_count,'pending',pending_count,'sending',sending_count,'unknown',unknown_count)
+ FROM control.feishu_handoffs WHERE wid=f.wid AND app_id=f.app_id ORDER BY authenticated_at DESC LIMIT 1) END,
+ 'legacyUnprocessed',CASE WHEN $4 THEN (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=f.wid AND app_id=f.app_id AND skip_reason IS NOT NULL) END))
+ FROM control.shared_feishu_apps f LEFT JOIN control.feishu_account_bindings b ON b.wid=f.wid AND b.app_id=f.app_id AND b.issuer=$2 AND b.subject=$3 AND b.enabled WHERE f.wid=$1 ORDER BY f.app_id,b.tenant_key")
  .bind(self.context().wid()).bind(&a.issuer).bind(&a.subject).bind(managed).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(Value::Array(rows))
     }
@@ -168,12 +172,24 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    pub async fn channel_state(&mut self, app: &str, status: &str) -> Result<()> {
-        let n=sqlx::query("UPDATE control.shared_feishu_apps SET connection=$3 WHERE wid=$1 AND app_id=$2 AND connection<>'disabled'").bind(self.context().wid()).bind(app).bind(status).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        (n == 1).then_some(()).ok_or(CoreError::Forbidden)
+    /// Reserve before dialing, independently of how many W/N workers exist.
+    /// The D02 write fence and the provider's online count must both agree.
+    pub async fn claim_feishu_socket(&mut self, app: &str, generation: Uuid) -> Result<()> {
+        let n=sqlx::query("UPDATE control.shared_feishu_apps SET ws_generation=$3,ws_epoch=$4,connection='busy' WHERE wid=$1 AND app_id=$2 AND connection<>'disabled' AND (ws_generation IS NULL OR ws_epoch<$4)")
+            .bind(self.context().wid()).bind(app).bind(generation).bind(self.fence().epoch() as i64)
+            .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        (n == 1).then_some(()).ok_or(CoreError::Busy)
+    }
+    pub async fn activate_feishu_socket(&mut self, app: &str, generation: Uuid) -> Result<()> {
+        let n=sqlx::query("UPDATE control.shared_feishu_apps SET connection='connected' WHERE wid=$1 AND app_id=$2 AND ws_generation=$3 AND ws_epoch=$4 AND connection='busy'")
+            .bind(self.context().wid()).bind(app).bind(generation).bind(self.fence().epoch() as i64)
+            .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        (n == 1).then_some(()).ok_or(CoreError::StaleFence)
     }
     pub async fn feishu_disconnect(&mut self, app: &str, generation: Uuid) -> Result<()> {
-        self.channel_state(app, "idle").await?;
+        sqlx::query("UPDATE control.shared_feishu_apps SET ws_generation=NULL,ws_epoch=NULL,connection=CASE WHEN connection='disabled' THEN connection ELSE 'idle' END WHERE wid=$1 AND app_id=$2 AND ws_generation=$3 AND ws_epoch=$4")
+            .bind(self.context().wid()).bind(app).bind(generation).bind(self.fence().epoch() as i64)
+            .execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("UPDATE control.feishu_handoffs SET closed_at=$4 WHERE wid=$1 AND app_id=$2 AND generation=$3 AND closed_at IS NULL")
  .bind(self.context().wid()).bind(app).bind(generation).bind(now()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())

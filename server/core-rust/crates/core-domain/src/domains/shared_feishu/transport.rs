@@ -147,6 +147,110 @@ impl Api {
         .await?;
         Ok(data)
     }
+    pub async fn resource(
+        &self,
+        chat: &str,
+        group: bool,
+        id: &str,
+        parent: Option<&str>,
+        resource: &Resource,
+    ) -> Result<Value> {
+        match resource {
+            Resource::Quote => {
+                let parent = parent.ok_or(CoreError::NotFound)?;
+                let m = self.message(parent).await?;
+                if m["chat_id"] != chat || m["message_id"] != parent {
+                    return Err(CoreError::Forbidden);
+                }
+                Ok(m)
+            }
+            Resource::Members { page } if group => {
+                let mut url = format!(
+                    "/open-apis/im/v1/chats/{}/members?member_id_type=open_id&page_size=100",
+                    identifier(chat)?
+                );
+                if let Some(p) = page {
+                    if p.is_empty() || p.len() > 2048 {
+                        return Err(CoreError::Invalid);
+                    }
+                    url.push_str("&page_token=");
+                    url.extend(url::form_urlencoded::byte_serialize(p.as_bytes()));
+                }
+                let data = &self.get(&url).await?["data"];
+                let items: Vec<_> = data["items"]
+                    .as_array()
+                    .ok_or(CoreError::Busy)?
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item["member_id"]
+                            .as_str()
+                            .or_else(|| item["open_id"].as_str())?;
+                        Some(json!({"open_id":id,"name":item["name"].as_str()?}))
+                    })
+                    .collect();
+                let more = data["has_more"].as_bool().unwrap_or(false);
+                let next = if more {
+                    Some(field(&data["page_token"])?)
+                } else {
+                    None
+                };
+                Ok(json!({"items":items,"next":next}))
+            }
+            Resource::Members { .. } => Err(CoreError::Forbidden),
+            Resource::Image { key, quoted } => {
+                let mid = if *quoted {
+                    parent.ok_or(CoreError::NotFound)?
+                } else {
+                    id
+                };
+                // The resource endpoint itself checks the key/message pair.
+                // Check chat ownership too before resolving the quoted image.
+                if *quoted {
+                    let m = self.message(mid).await?;
+                    if m["chat_id"] != chat || m["message_id"] != mid || m["deleted"] == true {
+                        return Err(CoreError::Forbidden);
+                    }
+                }
+                let mut res = self
+                    .http
+                    .get(format!(
+                        "{}/open-apis/im/v1/messages/{}/resources/{}?type=image",
+                        self.origin,
+                        identifier(mid)?,
+                        identifier(key)?
+                    ))
+                    .bearer_auth(&*self.token)
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await
+                    .map_err(|_| CoreError::Busy)?;
+                if !res.status().is_success() {
+                    return Err(CoreError::Busy);
+                }
+                const LIMIT: usize = 10 * 1024 * 1024;
+                if res.content_length().is_some_and(|n| n > LIMIT as u64) {
+                    return Err(CoreError::TooLarge);
+                }
+                let mut data = Vec::new();
+                while let Some(chunk) = res.chunk().await.map_err(|_| CoreError::Busy)? {
+                    if data.len() + chunk.len() > LIMIT {
+                        return Err(CoreError::TooLarge);
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                let mime = match data.as_slice() {
+                    [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => "image/png",
+                    [255, 216, 255, ..] => "image/jpeg",
+                    [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+                    _ if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") => {
+                        "image/webp"
+                    }
+                    _ => return Err(CoreError::Invalid),
+                };
+                Ok(json!({"base64":STANDARD.encode(data),"mime":mime}))
+            }
+        }
+    }
     /// A separately receipted upload only returns a resource key. The
     /// following image message has its own UUID and fresh permission check.
     pub async fn upload(&self, s: &SendPart, encoded: &str) -> Result<Outcome> {
@@ -486,7 +590,64 @@ impl Connection {
     }
 }
 impl Api {
+    pub async fn upload_avatar(&self, bytes: &[u8], mime: &str) -> Result<String> {
+        let ext = match mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => return Err(CoreError::Invalid),
+        };
+        if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+            return Err(CoreError::Invalid);
+        }
+        let boundary = Uuid::new_v4().simple().to_string();
+        let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"avatar.{ext}\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let res = self
+            .http
+            .post(format!(
+                "{}/open-apis/application/v7/app_avatar/upload",
+                self.origin
+            ))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .bearer_auth(&*self.token)
+            .body(body)
+            .send()
+            .await
+            .map_err(dispatch_error)?;
+        if !res.status().is_success() {
+            return Err(CoreError::UnknownEffect);
+        }
+        let v: Value = res.json().await.map_err(|_| CoreError::UnknownEffect)?;
+        if v.get("code").is_some_and(|code| code != 0) {
+            return Err(CoreError::UnknownEffect);
+        }
+        v["url"]
+            .as_str()
+            .or_else(|| v["data"]["url"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or(CoreError::UnknownEffect)
+    }
     pub async fn profile(&self, app: &str, name: &str, locale: &str) -> Result<i64> {
+        self.profile_with_avatar(app, name, locale, None).await
+    }
+    pub async fn profile_with_avatar(
+        &self,
+        app: &str,
+        name: &str,
+        locale: &str,
+        avatar: Option<&str>,
+    ) -> Result<i64> {
+        let mut body = json!({"i18ns":[{"i18n_key":locale,"name":name}]});
+        if let Some(url) = avatar {
+            body["avatar_url"] = url.into()
+        }
         let request = self
             .http
             .patch(format!(
@@ -495,7 +656,7 @@ impl Api {
                 identifier(app)?
             ))
             .bearer_auth(&*self.token)
-            .json(&json!({"i18ns":[{"i18n_key":locale,"name":name}]}));
+            .json(&body);
         let response = request.send().await.map_err(dispatch_error)?;
         if response.status().is_server_error() {
             return Err(CoreError::UnknownEffect);
@@ -577,6 +738,92 @@ mod network_tests {
             content: json!({"zh_cn":{"content":[[{"tag":"md","text":"**body**"}]]}}).to_string(),
             inline: false,
         }
+    }
+    #[tokio::test]
+    async fn scoped_resources_and_avatar_publication() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let api = Api {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: Zeroizing::new(String::new()),
+        };
+        let provider = async {
+            for (path,expected,answer) in [
+                ("GET /open-apis/im/v1/messages/parent?", "",br#"{"code":0,"data":{"items":[{"chat_id":"c","message_id":"parent"}]}}"#.as_slice()),
+                ("GET /open-apis/im/v1/messages/child/resources/img?type=image","",b"GIF89a"),
+                ("GET /open-apis/im/v1/chats/c/members?", "page_token=a%2Bb",br#"{"code":0,"data":{"has_more":true,"page_token":"next","items":[{"member_id":"ou_a","name":"A","extra":"private"}]}}"#),
+                ("POST /open-apis/application/v7/app_avatar/upload","filename=\"avatar.gif\"",br#"{"code":0,"data":{"url":"asset"}}"#),
+                ("PATCH /open-apis/application/v7/applications/app/base","\"avatar_url\":\"asset\"",br#"{"code":0}"#),
+            ]{
+                let(mut io,_)=listener.accept().await.unwrap();
+                let mut data=Vec::new();
+                loop{
+                    let n=io.read_buf(&mut data).await.unwrap();
+                    assert!(n>0 && data.len()<8192);
+                    let s=String::from_utf8_lossy(&data);
+                    if let Some((head,body))=s.split_once("\r\n\r\n"){
+                        let len=head.lines().find_map(|l|l.to_lowercase().strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap_or(0);
+                        if body.len()<len{continue}
+                        assert!(s.starts_with(path) && s.contains(expected));
+                        break
+                    }
+                }
+                io.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",answer.len()).as_bytes()).await.unwrap();
+                io.write_all(answer).await.unwrap();
+            }
+        };
+        let consumer = async {
+            assert!(
+                api.resource("c", false, "child", None, &Resource::Members { page: None })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                api.resource("c", false, "child", Some("parent"), &Resource::Quote)
+                    .await
+                    .unwrap()["message_id"],
+                "parent"
+            );
+            assert_eq!(
+                api.resource(
+                    "c",
+                    false,
+                    "child",
+                    None,
+                    &Resource::Image {
+                        key: "img".into(),
+                        quoted: false
+                    }
+                )
+                .await
+                .unwrap()["mime"],
+                "image/gif"
+            );
+            assert_eq!(
+                api.resource(
+                    "c",
+                    true,
+                    "child",
+                    None,
+                    &Resource::Members {
+                        page: Some("a+b".into())
+                    }
+                )
+                .await
+                .unwrap(),
+                json!({"items":[{"open_id":"ou_a","name":"A"}],"next":"next"})
+            );
+            let url = api.upload_avatar(b"GIF89a", "image/gif").await.unwrap();
+            assert_eq!(
+                api.profile_with_avatar("app", "Bot", "en_us", Some(&url))
+                    .await
+                    .unwrap(),
+                0
+            );
+        };
+        tokio::join!(provider, consumer);
     }
     #[tokio::test]
     async fn refused_connection_has_no_external_effect() {

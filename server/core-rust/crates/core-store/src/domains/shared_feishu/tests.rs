@@ -61,6 +61,21 @@ async fn unbind_ack_loss_takeover_and_reconcile() {
         r.source_key = first.source_key.clone();
         assert!(tx.finish_feishu(&again, Some(&r)).await.unwrap());
         assert!(!tx.finish_feishu(&first, Some(&r)).await.unwrap());
+        assert!(
+            tx.feishu_resource_parent(p, &first.scope, "1")
+                .await
+                .is_ok()
+        );
+        assert!(
+            tx.feishu_resource_parent(n, &first.scope, "1")
+                .await
+                .is_err()
+        );
+        assert!(
+            tx.feishu_resource_parent(p, &first.scope, "other")
+                .await
+                .is_err()
+        );
         let s = SendPart {
             scope: first.scope.clone(),
             source_key: "reply".into(),
@@ -106,6 +121,47 @@ async fn unbind_ack_loss_takeover_and_reconcile() {
             .unwrap();
         assert!(
             matches!(tx.reserve_feishu(p,&s,true).await.unwrap(),Reservation::Recorded(o) if o.state=="sent")
+        );
+        let mut rotated = s.clone();
+        rotated.source_key = "rotated".into();
+        rotated.uuid = "original".into();
+        let Reservation::Start(stale) = tx.reserve_feishu(p, &rotated, true).await.unwrap() else {
+            panic!()
+        };
+        tx.confirm_feishu(stale, &transport::unknown())
+            .await
+            .unwrap();
+        let next = tx
+            .decide_feishu(p, &rotated, "verified missing", None)
+            .await
+            .unwrap()
+            .replacement_uuid
+            .unwrap();
+        assert_ne!(next, rotated.uuid);
+        let replay = tx
+            .decide_feishu(p, &rotated, "verified missing", None)
+            .await
+            .unwrap();
+        assert_eq!(replay.replacement_uuid.as_ref(), Some(&next));
+        assert!(tx.reserve_feishu(p, &rotated, true).await.is_err());
+        let history: Value = sqlx::query_scalar(
+            "SELECT replacements FROM control.feishu_sends WHERE source_key='rotated'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(history[0]["uuid"], rotated.uuid);
+        assert_eq!(history[0]["next"], next);
+        let old_part = rotated.clone();
+        rotated.uuid = next;
+        tx.close_feishu_send(p, &old_part, "lost rotation acknowledgement")
+            .await
+            .unwrap();
+        tx.close_feishu_send(p, &old_part, "lost rotation acknowledgement")
+            .await
+            .unwrap();
+        assert!(
+            matches!(tx.reserve_feishu(p,&rotated,true).await.unwrap(),Reservation::Recorded(o) if o.state=="cancelled")
         );
         // A lost request can be closed even before G receives the delayed send.
         let mut cancel = s.clone();
@@ -278,4 +334,152 @@ async fn concurrent_claim_and_history_plan() {
         assert_eq!(result, Err(CoreError::Unauthorized));
     }
     isolated(scenario).await
+}
+
+async fn socket_fixture(tx: &mut PgWrite) -> Account {
+    let w = tx.context().wid();
+    sqlx::query("INSERT INTO control.shared_feishu_apps(wid,connector_id,app_id,brand,app_secret,bot_id,user_scopes_json,connection,created_at,profile_revision)
+        VALUES($1,'fixture','app','feishu','fixture','bot','[]','idle',1,0)").bind(w).execute(tx.connection()).await.unwrap();
+    sqlx::query("INSERT INTO control.identity(wid,issuer,subject,target_wid,version,verified_at) VALUES($1,'fixture','principal',$1,1,now())").bind(w).execute(tx.connection()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO control.feishu_account_bindings(wid,app_id,tenant_key,open_id,issuer,subject)
+        VALUES($1,'app','tenant','alice','fixture','principal')",
+    )
+    .bind(w)
+    .execute(tx.connection())
+    .await
+    .unwrap();
+    tx.feishu_account(w).await.unwrap()
+}
+async fn open_socket(tx: &mut PgWrite) -> Uuid {
+    let generation = Uuid::new_v4();
+    tx.claim_feishu_socket("app", generation).await.unwrap();
+    tx.activate_feishu_socket("app", generation).await.unwrap();
+    tx.handoff_feishu("app", generation, Some("last"), 1, now(), "unconfirmed")
+        .await
+        .unwrap();
+    generation
+}
+#[tokio::test]
+async fn switch_single_owner_reports_missing_versions() {
+    isolated(|db|async move{
+        let store=db.edge_store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        let a=socket_fixture(&mut tx).await;
+        sqlx::query("INSERT INTO control.feishu_router_inbox(wid,app_id,tenant_key,chat_id,message_id,payload,state,target_issuer,target_subject,actor_open_id)
+        VALUES($1,'app','tenant','direct','legacy','{}','pending','fixture','principal','alice'),($1,'app','tenant','group','legacy_group','{}','pending','fixture','principal','alice')")
+           .bind(db.wid).execute(tx.connection()).await.unwrap();
+        tx.recover_feishu().await.unwrap();
+        tx.recover_feishu().await.unwrap();
+        open_socket(&mut tx).await;
+        assert!(tx.claim_feishu_socket("app",Uuid::new_v4()).await.is_err());
+        assert!(!tx.feishu_receive(&event("legacy",false,"redelivery"),Some(&a),db.wid).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        let report=read.feishu_apps(&a,true).await.unwrap();
+        assert_eq!(report[0]["handoff"]["missingBindingVersion"],2);
+        assert_eq!(report[0]["legacyUnprocessed"],2);
+        assert_eq!(report[0]["handoff"]["pending"],0);
+        assert!(read.feishu_apps(&a,false).await.unwrap()[0]["handoff"].is_null());
+    }).await
+}
+#[tokio::test]
+async fn rollback_requires_closed_generation_and_keeps_boundary() {
+    isolated(|db|async move{
+        let store=db.edge_store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        socket_fixture(&mut tx).await;
+        let g=open_socket(&mut tx).await;
+        tx.first_feishu("app",g,"boundary").await.unwrap();
+        tx.feishu_disconnect("app",Uuid::new_v4()).await.unwrap();
+        assert!(tx.claim_feishu_socket("app",Uuid::new_v4()).await.is_err());
+        tx.feishu_disconnect("app",g).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        let status:(String,String,bool)=sqlx::query_as("SELECT connection,latest_key,closed_at IS NOT NULL AND ws_generation IS NULL FROM control.shared_feishu_apps JOIN control.feishu_handoffs USING(wid,app_id)").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(status,("idle".into(),"boundary".into(),true));
+        assert!(tx.activate_feishu_socket("app",g).await.is_err());
+    }).await
+}
+#[tokio::test]
+async fn workspace_crash_pinned_replay_leaves_gateway_connected() {
+    isolated(|db| async move {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let a = socket_fixture(&mut tx).await;
+        open_socket(&mut tx).await;
+        let target = RouteTarget {
+            target: Target::Workspace,
+            wid: db.wid,
+        };
+        tx.feishu_receive(&event("queued", false, "input"), Some(&a), db.wid)
+            .await
+            .unwrap();
+        let first = tx.next_feishu(target, 100).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let replay = tx.next_feishu(target, 5200).await.unwrap().unwrap();
+        assert_eq!(first.digest, replay.digest);
+        let ack = Receipt {
+            source_key: first.source_key,
+            digest: first.digest,
+            receipt_id: "receipt".into(),
+            response: None,
+        };
+        assert!(tx.finish_feishu(&replay, Some(&ack)).await.unwrap());
+        assert!(tx.next_feishu(target, 100000).await.unwrap().is_none());
+        assert_eq!(
+            tx.feishu_apps(&a, true).await.unwrap()[0]["status"],
+            "connected"
+        );
+        tx.commit().await.unwrap();
+    })
+    .await
+}
+#[tokio::test]
+async fn gateway_crash_new_epoch_fences_old_socket_and_deduplicates() {
+    isolated(|db| async move {
+        let ctx = workspace(db.wid, 1).0;
+        let old = {
+            let store = db.edge_store().await;
+            let f = ctx.claim(&store, &call()).await.unwrap();
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let a = socket_fixture(&mut tx).await;
+            let g = open_socket(&mut tx).await;
+            assert!(
+                tx.feishu_receive(&event("once", false, "input"), Some(&a), db.wid)
+                    .await
+                    .unwrap()
+            );
+            tx.commit().await.unwrap();
+            g
+        };
+        db.phase("RUST_ACTIVE").await;
+        let store = db.edge_store().await;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.recover_feishu().await.unwrap();
+        let next = open_socket(&mut tx).await;
+        tx.feishu_disconnect("app", old).await.unwrap();
+        assert!(tx.activate_feishu_socket("app", old).await.is_err());
+        let current: Uuid =
+            sqlx::query_scalar("SELECT ws_generation FROM control.shared_feishu_apps")
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        assert_eq!(current, next);
+        assert!(
+            !tx.feishu_receive(&event("once", false, "input"), None, db.wid)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+    })
+    .await
 }

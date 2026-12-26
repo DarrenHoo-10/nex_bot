@@ -154,6 +154,19 @@ async fn receive(
     }
     Ok(None)
 }
+// A cancelled job or failed post-close commit can leave a reservation
+// in this same epoch. Preserve its exact generation until a later job
+// releases it. Across process crashes the D02 writer epoch takes over.
+type Orphan = (Uuid, String, Uuid);
+static ORPHANS: std::sync::Mutex<Vec<Orphan>> = std::sync::Mutex::new(Vec::new());
+struct SocketGuard(Option<Orphan>);
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.0.take() {
+            ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).push(key)
+        }
+    }
+}
 async fn connection(r: Run) -> Result<Option<Instant>> {
     let cfg = r.state.service::<Shared>()?;
     let Some(app) = cfg.app.as_deref() else {
@@ -167,42 +180,61 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
         tx.commit().await?;
         return Ok(Some(Instant::now()));
     }
-    let creds = tx.channel_credentials(app, &cfg.cipher).await?;
-    tx.channel_state(app, "busy").await?;
-    tx.commit().await?;
-    let connection = tokio::select! {
-    _=guard.revoked.cancelled()=>return Err(CoreError::StaleFence),
-    _=r.stop.cancelled()=>return Ok(None),
-    result=timeout(Duration::from_secs(30),creds.connect())=>result.map_err(|_|CoreError::Timeout)?
-    };
-    let mut tx = store.write(&r.context, &r.fence).await?;
-    let socket = match connection {
-        Ok(c) => c,
-        Err(e) => {
-            tx.channel_state(app, "error").await?;
-            tx.commit().await?;
-            return Err(e);
+    let wid = r.context.wid();
+    let abandoned: Vec<_> = ORPHANS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(w, a, _)| *w == wid && a == app)
+        .cloned()
+        .collect();
+    if !abandoned.is_empty() {
+        for (_, _, g) in &abandoned {
+            tx.feishu_disconnect(app, *g).await?;
         }
-    };
+        tx.commit().await?;
+        ORPHANS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| !abandoned.contains(k));
+        return Ok(Some(Instant::now()));
+    }
+    let creds = tx.channel_credentials(app, &cfg.cipher).await?;
     let generation = Uuid::new_v4();
-    tx.handoff_feishu(
-        app,
-        generation,
-        guard.last_key.as_deref(),
-        guard.disconnected,
-        now(),
-        &guard.catchup,
-    )
-    .await?;
-    tx.channel_state(app, "connected").await?;
+    tx.claim_feishu_socket(app, generation).await?;
+    let mut reservation = SocketGuard(Some((wid, app.to_owned(), generation)));
     tx.commit().await?;
-    let result = tokio::select! {
-    _=guard.revoked.cancelled()=>Err(CoreError::StaleFence),
-    result=socket.serve(r.stop.clone(),|v|receive(&r,&cfg,app,generation,v))=>result
+    let serve = async {
+        let socket = timeout(Duration::from_secs(30), creds.connect())
+            .await
+            .map_err(|_| CoreError::Timeout)??;
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        tx.activate_feishu_socket(app, generation).await?;
+        tx.handoff_feishu(
+            app,
+            generation,
+            guard.last_key.as_deref(),
+            guard.disconnected,
+            now(),
+            &guard.catchup,
+        )
+        .await?;
+        tx.commit().await?;
+        socket
+            .serve(r.stop.clone(), |v| receive(&r, &cfg, app, generation, v))
+            .await
     };
+    let result = tokio::select! {
+        biased;
+        _=guard.revoked.cancelled()=>Err(CoreError::StaleFence),
+        _=r.stop.cancelled()=>Ok(()),
+        result=serve=>result
+    };
+    // Drop the socket before advertising that another owner may dial.
     let mut tx = store.write(&r.context, &r.fence).await?;
     tx.feishu_disconnect(app, generation).await?;
     tx.commit().await?;
+    reservation.0 = None;
     result?;
     Ok(Some(Instant::now() + Duration::from_secs(5)))
 }
