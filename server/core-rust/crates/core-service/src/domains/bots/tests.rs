@@ -1413,3 +1413,36 @@ async fn daily_ticks_only_remove_expired_previews_and_boot_recovery_clears_old_p
         }
     }).await;
 }
+
+#[tokio::test]
+async fn owner_wakes_failed_and_backed_off_deletes_even_after_many_reference_failures() {
+    isolated(|db|async move{
+        let (state,ctx,fence,partners)=state(&db).await;
+        let store=state.store().unwrap();
+        let app=crate::http::router(&[ROUTES],state.clone());
+        for status in ["failed","ready"] {
+            let key=core_store::events::EffectKey::new("bots.object.delete",status,"objects",0).unwrap();
+            db.seed(store,&ctx,&fence,&format!("
+                INSERT INTO app.bot_object_cleanup(wid,token,object_key,effect_key,check_at)
+                VALUES(app.current_wid(),'{status}','{status}','{key}',NULL);
+                INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,attempts)
+                VALUES(app.current_wid(),'{key}','bots.object.delete','{status}','{status}',now()+interval '1 hour',5)",key=key.as_str())).await;
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.recover_bot_objects().await.unwrap();
+        for _ in 0..20 { tx.defer_bot_check("ready").await.unwrap(); }
+        tx.commit().await.unwrap();
+        let wait:bool=sqlx::query_scalar("SELECT check_at BETWEEN now()+interval '59 minutes' AND now()+interval '1 hour'
+            FROM app.bot_object_cleanup WHERE token='ready'").fetch_one(&db.admin).await.unwrap();
+        assert!(wait);
+        let path="/api/bots/lifecycle/recheck";
+        assert_eq!(post_json(&app,"member",path,json!({})).await.0,403);
+        assert_eq!(post_json(&app,"owner",path,json!({})).await.1["scheduled"],2);
+        partners.deletes.store(1,Ordering::Relaxed);
+        sweep(jobs::Run{state:state.clone(),context:ctx.clone(),fence,phase:jobs::Phase::Tick,stop:Default::default()}).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),3);
+        let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE state='sent'),count(*) FILTER(WHERE state='failed') FROM app.outbox WHERE kind='bots.object.delete'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(counts,(2,1));
+    }).await;
+}

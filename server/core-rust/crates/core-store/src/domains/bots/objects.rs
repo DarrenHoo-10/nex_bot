@@ -130,7 +130,7 @@ impl PgWrite {
         // Reconciliation may have confirmed an earlier unknown send.
         let done = sqlx::query_scalar::<_, i64>("WITH settled AS (
               SELECT c.token FROM app.bot_object_cleanup c JOIN app.outbox x ON (c.wid,c.effect_key)=(x.wid,x.effect_key)
-              WHERE c.wid=app.current_wid() AND x.state IN ('sent','cancelled','failed') LIMIT 64 FOR UPDATE OF c SKIP LOCKED
+              WHERE c.wid=app.current_wid() AND x.state IN ('sent','cancelled') LIMIT 64 FOR UPDATE OF c SKIP LOCKED
             ), removed AS (
               DELETE FROM app.bot_object_cleanup c USING settled s WHERE c.wid=app.current_wid() AND c.token=s.token
               RETURNING c.wid,c.token,c.operation_id,c.object_key
@@ -189,7 +189,7 @@ impl PgWrite {
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Internal)?;
         let row=sqlx::query_as::<_, (String,Uuid,String)>("WITH due AS (
             SELECT x.wid,x.effect_key FROM app.outbox x JOIN app.bot_object_cleanup c USING(wid,effect_key)
-            WHERE x.wid=app.current_wid() AND x.kind=$1 AND x.state='ready' AND x.due_at<=clock_timestamp()
+            WHERE x.wid=app.current_wid() AND x.kind=$1 AND x.state='ready' AND (x.due_at<=clock_timestamp() OR c.check_at='-infinity')
               AND c.check_at<=clock_timestamp() AND NOT EXISTS (
                 SELECT FROM app.bot_object_reservations r WHERE r.wid=c.wid AND r.object_key=c.object_key AND r.token<>c.token)
             ORDER BY x.due_at,x.effect_key LIMIT 1 FOR UPDATE OF x SKIP LOCKED)
@@ -340,8 +340,8 @@ impl PgWrite {
     pub async fn defer_bot_check(&mut self, token: &str) -> Result<()> {
         // No outbound call yet. A failed reference lookup can safely retry.
         sqlx::query(
-            "UPDATE app.bot_object_cleanup SET checks=least(5,checks+1),
-            check_at=clock_timestamp()+interval '15 seconds'*(1<<checks)
+            "UPDATE app.bot_object_cleanup SET checks=least(8,checks+1),
+            check_at=clock_timestamp()+interval '1 second'*least(3600,15*(1<<checks))
             WHERE wid=app.current_wid() AND token=$1",
         )
         .bind(token)
@@ -350,30 +350,61 @@ impl PgWrite {
         .map_err(db_error)?;
         Ok(())
     }
-    /// The caller must be the authenticated owner. Re-enable exhausted checks
-    /// only. An owner cannot assert that a remote delete did or did not run.
+    /// Wake even backed-off attempts. The shared outbox forbids failed ->
+    /// ready, so replace the terminal intent without erasing its evidence.
     pub async fn recheck_bot_objects(&mut self, op: Option<&str>) -> Result<u64> {
-        let count = sqlx::query(
-            "WITH due AS (
-            SELECT c.token FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
+        let rows = sqlx::query_as::<_,(String,String)>(
+            "SELECT c.token,x.state FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
             WHERE c.wid=app.current_wid() AND (c.operation_id IS NOT DISTINCT FROM $1 OR EXISTS(
                 SELECT FROM app.bot_lifecycle_objects o WHERE (o.wid,o.object_key)=(c.wid,c.object_key)
                 AND o.operation_id=$1))
-              AND c.check_at IS NULL AND x.kind=$2 AND x.state IN ('unknown','ready')
-            ORDER BY c.token LIMIT 32 FOR UPDATE OF c SKIP LOCKED)
-            UPDATE app.bot_object_cleanup c SET checks=0,check_at='-infinity' FROM due
-            WHERE c.wid=app.current_wid() AND c.token=due.token",
-        )
-        .bind(op)
-        .bind(KIND)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?
-        .rows_affected();
-        if count > 0 {
+              AND x.kind=$2 AND (x.state='failed' OR (x.state IN ('unknown','ready')
+                  AND (c.check_at IS NULL OR c.check_at>clock_timestamp() OR x.due_at>clock_timestamp() AND c.check_at<>'-infinity')))
+            ORDER BY c.token LIMIT 32 FOR UPDATE OF c,x SKIP LOCKED")
+            .bind(op).bind(KIND).fetch_all(self.connection()).await.map_err(db_error)?;
+        for (token, state) in &rows {
+            if state == "failed" {
+                self.replace_delete_intent(token).await?;
+            } else {
+                sqlx::query(
+                    "UPDATE app.bot_object_cleanup SET checks=0,check_at='-infinity'
+                    WHERE wid=app.current_wid() AND token=$1",
+                )
+                .bind(token)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            }
+        }
+        if !rows.is_empty() {
             self.notify_on_commit(SWEEP);
         }
-        Ok(count)
+        Ok(rows.len() as u64)
+    }
+    async fn replace_delete_intent(&mut self, token: &str) -> Result<()> {
+        let next = hash(&canonical(&json!([KIND, token, "retry"])));
+        let key = EffectKey::new(KIND, &next, "objects", 0)?;
+        sqlx::query(
+            "UPDATE app.bot_object_cleanup SET token=$2,effect_key=$3,checks=0,check_at='-infinity'
+            WHERE wid=app.current_wid() AND token=$1",
+        )
+        .bind(token)
+        .bind(&next)
+        .bind(key.as_str())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        sqlx::query("UPDATE app.bot_object_reservations SET token=$2 WHERE wid=app.current_wid() AND token=$1")
+            .bind(token).bind(&next).execute(self.connection()).await.map_err(db_error)?;
+        self.enqueue(Effect {
+            wid: self.context().wid(),
+            kind: KIND.into(),
+            key,
+            payload_ref: next,
+            due_ms: now(),
+        })
+        .await?;
+        Ok(())
     }
     async fn forget_object(&mut self, token: &str) -> Result<()> {
         sqlx::query(
