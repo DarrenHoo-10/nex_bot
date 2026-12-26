@@ -328,7 +328,7 @@ async fn offline_and_old_receiver_refusal_leave_core_stopped_until_fenced() {
 }
 
 #[tokio::test]
-async fn unsent_after_quiesce_retries_resume_even_without_an_ownership_read() {
+async fn unsent_after_quiesce_retries_resume_while_stock_is_out_of_reach() {
     isolated(|db| async move {
         let case = Case::new(&db, "core", [Step::Unsent]).await;
         case.stock.state().fail_resume = true;
@@ -341,7 +341,6 @@ async fn unsent_after_quiesce_retries_resume_even_without_an_ownership_read() {
         case.tick(&db).await.unwrap();
         assert!(case.pending().await.is_none());
         let state = case.stock.state();
-        assert_eq!(state.reads, 0);
         assert_eq!(state.resumes, 2);
         assert!(!state.stopped);
         assert_eq!(state.calls.len(), 1);
@@ -596,4 +595,30 @@ async fn explicit_close_cannot_bypass_inflight_request_or_failed_resume() {
         assert_eq!(state.resumes, 2);
     })
     .await;
+}
+
+#[tokio::test]
+async fn unsent_never_resumes_a_channel_that_was_taken_meanwhile() {
+    for owner in ["stock", "paused"] {
+        isolated(move |db| async move {
+            let case = Case::new(&db, "core", [Step::Unsent]).await;
+            case.stock.state().fail_resume = true;
+            assert_eq!(case.send("paused").await, Err(CoreError::Busy));
+            case.stock.state().fail_resume = false;
+            case.stock.state().transition(1, owner).unwrap();
+            let _ = case.tick(&db).await;
+            let p = case.pending().await.expect("left for the owner");
+            assert_eq!(p.review_version, Some(2));
+            assert_eq!(case.stock.state().resumes, 1);
+            assert!(case.stock.state().stopped);
+            // The owner can still close it, without starting to receive.
+            case.post(json!({"appId":"app","expectedVersion":2,"closeAttempt":p.attempt}))
+                .await
+                .unwrap();
+            assert!(case.pending().await.is_none());
+            assert_eq!(case.stock.state().resumes, 1);
+            assert!(case.stock.state().stopped);
+        })
+        .await;
+    }
 }
