@@ -49,6 +49,8 @@ import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
+import { DispatchStatusReader } from "./cli-agents/dispatch-status.ts";
+import { decideDispatch, watchDispatchAnswers } from "./cli-agents/dispatch-decision.ts";
 import { readBotCollaborations } from "./cli-agents/bot-collaborations.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { AutoApproval } from "./auto-approval.ts";
@@ -469,6 +471,7 @@ export async function createPersonalApp(options: AppOptions) {
     withdrawGroupResult: dispatchId => groups.withdrawResult(dispatchId),
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
+    storeImage: (deviceId, bytes) => cliImages.upload(deviceId, options.publicOrigin ?? "", bytes),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
     changed: (scope) => { notifyAttention?.(); if (scope === "dispatch") collaborationChanged(); else changed(); },
   });
@@ -724,11 +727,14 @@ export async function createPersonalApp(options: AppOptions) {
     if (deviceId === gateway.hostDeviceId) return origin;
     return fallback;
   };
+  const dispatchStatus = new DispatchStatusReader(store, cliHub, cliTeams, botLinks,
+    (taskId, session) => runtime.isExternalTask(taskId) || finance.hasSession(session));
+  agents.dispatchSummary = taskId => dispatchStatus.summary(taskId);
   runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults, {
     images: cliImages,
     files,
     imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
-  }, cliTeams);
+  }, cliTeams, (taskId, args) => dispatchStatus.read(taskId, args));
   // Model choices are per task. Only changing the transport of a live run can mix credentials or endpoints.
   function protectRunningConnection(connection: Row | undefined, change?: Record<string, unknown>) {
     if (!connection || !store.get("SELECT 1 FROM task_runs WHERE model_connection_id=? AND ended_at IS NULL LIMIT 1", connection.id)) return;
@@ -759,9 +765,17 @@ export async function createPersonalApp(options: AppOptions) {
     },
   });
   gateway.computerPreview = computerPreview;
+  const answerChanged = watchDispatchAnswers(store, () => {
+    if (closing) return;
+    cliAttention.notify();
+    collaborationChanged();
+  });
   const previousOnSettled = runtime.onSettled;
   runtime.onSettled = (taskId) => {
     try { previousOnSettled?.(taskId); } finally {
+      if (store.get("SELECT 1 FROM bot_cli_dispatches WHERE status='needs_user' AND answer_ref IS NOT NULL LIMIT 1")) {
+        answerChanged();
+      }
       queueMicrotask(() => externalBots.drainDelegations());
       try { computerPreview.onTaskSettled(taskId); } catch { /* never roll back task settlement */ }
     }
@@ -874,7 +888,7 @@ export async function createPersonalApp(options: AppOptions) {
       bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1, notification_report: bot.notification_report === 1,
         ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), ...externalBots.botMetadata(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
-      approvals: (taskStatus ? base.approvals : []).map((approval) => {
+      approvals: (taskStatus || page === "sessions" ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
         const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[]; rememberDisabled?: boolean };
         const mismatch = snapshot.secretOriginMismatch === true;
@@ -2155,6 +2169,9 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
       }
+      if (url.pathname === "/api/jobs/visual" && request.method === "GET") {
+        json(response, 200, jobs.visual(text(url.searchParams.get("id"), 100))); return;
+      }
       if (url.pathname === "/api/messages" && request.method === "GET") {
         const conv = text(url.searchParams.get("conversation"), 100);
         if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv) || store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1",conv)) throw new IdentityError(404,"会话不存在");
@@ -2262,6 +2279,14 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
 
+      if (url.pathname === "/api/bots/collaborations/decide" && request.method === "POST") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "只有工作区主人能答复");
+        const result = decideDispatch(store, data, String(session.id), agents, jobs, groups);
+        cliAttention.notify();
+        changed();
+        json(response, 200, result);
+        return;
+      }
       if (url.pathname.startsWith("/api/groups/") && request.method === "POST") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "群聊不属于此账号");
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
@@ -2407,6 +2432,13 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/jobs/input") {
         const expected = data.taskId == null ? undefined : { taskId: text(data.taskId,100), version: Number(data.version) };
         json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id), false, expected)); return;
+      }
+      if (url.pathname === "/api/jobs/keep") {
+        const kept = jobs.keep({ jobId: data.jobId, name: data.name, appearance: data.appearance });
+        json(response, 200, { id: kept.botId, name: kept.name }); return;
+      }
+      if (url.pathname === "/api/jobs/split/stop") {
+        json(response, 200, jobs.stopSplit(text(data.splitId, 100))); return;
       }
       if (url.pathname === "/api/jobs/stop") {
         const jobId = text(data.jobId, 100);
@@ -2683,6 +2715,7 @@ export async function createPersonalApp(options: AppOptions) {
           const result = await gateway.requestNexBotUpgrade(deviceId, {
             origin: options.publicOrigin ?? requestOrigin,
             updates: activeUpdates,
+            ...(data.confirmDefaultProfileFor !== undefined ? { confirmDefaultProfileFor: text(data.confirmDefaultProfileFor, 100) } : {}),
           });
           json(response, 200, result);
         } catch (error) {

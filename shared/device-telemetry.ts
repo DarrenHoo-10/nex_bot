@@ -18,6 +18,8 @@ export type DeviceNexBotUpgradePhase =
 
 export interface DeviceNexBotUpgradeState {
   phase: DeviceNexBotUpgradePhase;
+  /** Only a Windows GUI that found the single default-profile migration case can offer this. */
+  canRepairDefaultProfile?: boolean;
   requestId?: string;
   targetVersion?: string;
   previousVersion?: string;
@@ -188,6 +190,8 @@ export function parseDeviceNexBotUpgradeStatus(raw: unknown, fallbackNow = Date.
 
   return {
     phase: input.phase as DeviceNexBotUpgradePhase,
+    ...(input.phase === "failed" && error === "registry_missing_on_used_install"
+      && input.canRepairDefaultProfile === true && requestId && targetVersion ? { canRepairDefaultProfile: true } : {}),
     ...(requestId ? { requestId } : {}),
     ...(targetVersion ? { targetVersion } : {}),
     ...(previousVersion ? { previousVersion } : {}),

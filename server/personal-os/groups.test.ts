@@ -64,6 +64,237 @@ function fixture() {
 
 const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+describe("owner group discussions", () => {
+  function discussion() {
+    const f = fixture(), groupId = f.groupId, c = f.store.createBot("工程", "评估工期。兼顾部署。");
+    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, c] });
+    const ask = (fields: Record<string, unknown> = {}) =>
+      f.mutate("send", { groupId, content: "试试周报？", discuss: "opinion", ...fields });
+    const again = (quoteId: string) => ask({ quoteId, content: "再碰一轮", discuss: "respond" });
+    const summary = (message: string) => String(f.store.get(
+      "SELECT task_id FROM group_deliveries WHERE message_id=? AND stage='summary'", message)?.task_id ?? "");
+    const objective = (task: string) => String(f.store.get("SELECT objective FROM tasks WHERE id=?", task)?.objective);
+    return { ...f, c, ask, again, summary, objective };
+  }
+
+  it("uses the same readiness gate for history and sending, including external members", () => {
+    const f = discussion(), groupId = f.groupId;
+    const unavailable = new Set<string>([f.b]);
+    vi.spyOn(f.store, "modelStatus").mockImplementation(bot => ({ ready: !unavailable.has(String(bot)) }));
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask()).toThrow(/负责助手/);
+    unavailable.delete(f.b);
+    unavailable.add(f.a);
+    expect(f.history().canDiscuss).toBe(true);
+    expect(() => f.ask({ mentions: [f.a] })).toThrow(/不可用/);
+    f.ask();
+    expect(f.history().deliveries.map(d => d.botId)).toEqual([f.c, f.b]);
+    unavailable.add(f.c);
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask({ mentions: [f.b] })).toThrow(/发言成员/);
+    const dot = f.external("dot");
+    unavailable.add(dot);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b, dot] });
+    expect(f.history().canDiscuss).toBe(true);
+    expect(() => f.ask()).not.toThrow();
+    f.mutate("update", { groupId, version: 3, archived: true });
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask()).toThrow(/归档/);
+  });
+
+  it("asks every member to speak from what it is and has done, without assigning parts", async () => {
+    const f = discussion(), groupId = f.groupId;
+    f.mutate("update-defaults", { version: 1, rules: { history: 17, instructions: "继续继承" } });
+    expect(f.history().group).toMatchObject({ inheritsRules: true, rules: { history: 17, instructions: "继续继承" } });
+    const round = f.ask();
+    await drain();
+    for (const bot of [f.a, f.c]) expect(f.service.prompt(f.deliveryTask(round.id, bot))).toContain("结合你自己的介绍和做过的事，独立给一条意见");
+    expect(f.service.prompt(f.deliveryTask(round.id, f.c))).toContain("评估工期");
+    expect(f.store.get("SELECT rules FROM native_groups WHERE id=?", groupId)!.rules).toBe("{}");
+  });
+
+  it("uses only explicit mentions, rejects invalid requests and never turns an ordinary quote into a round", () => {
+    const f = discussion(), groupId = f.groupId, clientId = randomUUID();
+    const fields = { mentions: [f.c, f.c], clientId };
+    expect(f.ask(fields)).toEqual(f.ask(fields));
+    expect(f.history().deliveries.map(d => [d.stage, d.botId])).toEqual([["opinion", f.c], ["summary", f.b]]);
+    f.ask({ mentions: [f.b, f.a] });
+    expect(f.history().deliveries.slice(2).map(d => [d.stage, d.botId])).toEqual([["opinion", f.a], ["summary", f.b]]);
+    expect(() => f.ask({ mentions: [f.b] })).toThrow(/发言成员/);
+    expect(() => f.ask({ discuss: "invented" })).toThrow();
+    expect(() => f.ask({ mentions: ["left"] })).toThrow();
+    expect(() => f.again(f.send("普通消息").id)).toThrow();
+    expect(() => f.service.handle("send", { groupId, clientId: randomUUID(), discuss: "opinion", content: "讨论" },
+      { ...f.actor, bot: f.c })).toThrow(/仅主人/);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b] });
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask()).toThrow(/发言/);
+    expect(() => f.ask({ mentions: [f.b] })).toThrow(/发言/);
+    f.mutate("update", { groupId, version: 3, memberIds: [] });
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask()).toThrow(/负责助手/);
+  });
+
+  it("delivers each opinion immediately, permits one response round and preserves a long quote on assignment", async () => {
+    const f = discussion(), groupId = f.groupId;
+    const check = (task: string, action: string, extra = {}) => f.service.checkToolScope(task, action, { groupId, ...extra });
+    const readOnly = (task: string) => {
+      for (const action of ["cli.start", "cli.send", "job.start", "agent.delegate", "group.send", "group.update",
+        "device.exec", "device.linux_command", "device.computer", "todo.save", "memory.write", "connector.call", "unknown"])
+        expect(() => check(task, action)).toThrow(/只讨论/);
+      expect(() => check(task, "web.fetch", { method: "POST" })).toThrow(/只讨论/);
+      for (const action of ["web.fetch", "group.history", "group.file", "tool.search"])
+        expect(() => check(task, action)).not.toThrow();
+    };
+    const first = f.ask();
+    await drain();
+    expect(f.history().messages[0].discuss).toBe("opinion");
+    expect(f.history().deliveries.map(d => d.botId)).toEqual([f.a, f.c, f.b]);
+    readOnly(f.deliveryTask(first.id, f.a));
+    f.finish(f.deliveryTask(first.id, f.c), "能做");
+    await drain();
+    expect(f.history().messages.at(-1)?.part).toBe("opinion");
+    expect(f.summary(first.id)).toBe("");
+    f.finish(f.deliveryTask(first.id, f.a), "样本还少");
+    await drain();
+    readOnly(f.summary(first.id));
+    expect(f.objective(f.summary(first.id))).toContain("能做");
+    expect(f.service.prompt(f.summary(first.id))).toContain("没谈拢");
+    const conclusion = "**先试一周**" + "材料".repeat(1700) + "末尾";
+    f.finish(f.summary(first.id), conclusion);
+    const closing = f.history().messages.at(-1)!;
+    expect(closing.part).toBe("summary");
+    const second = f.again(closing.id);
+    expect(f.again(closing.id)).toEqual(second);
+    await drain();
+    expect(f.history().messages.at(-1)?.discuss).toBe("respond");
+    for (const bot of [f.a, f.c]) {
+      const task = f.deliveryTask(second.id, bot);
+      readOnly(task);
+      for (const text of ["能做", "样本还少", conclusion]) expect(f.objective(task)).toContain(text);
+      f.finish(task, "赞成试用");
+    }
+    await drain();
+    expect(f.history().messages.at(-1)?.part).toBe("respond");
+    f.finish(f.summary(second.id), "试用一周");
+    expect(() => f.again(f.history().messages.at(-1)!.id)).toThrow();
+    expect(f.history().deliveries.filter(d => d.stage === "summary")).toHaveLength(2);
+    const last = f.history().messages.at(-1)!;
+    const assign = (bot: string, quoteId = last.id) =>
+      f.mutate("send", { groupId, quoteId, content: "就按这个做，做完告诉我", mentions: [bot], assign: true });
+    const taken = assign(f.a);
+    expect(assign(f.a)).toEqual(taken);
+    expect(() => assign(f.c)).toThrow(/已经有后续/);
+    expect(() => assign(f.c, closing.id)).toThrow(/已经有后续/);
+    const job = f.mutate("send", { groupId, quoteId: closing.id, content: "就按这个做，做完告诉我", mentions: [f.c] });
+    await drain();
+    const assigned = f.deliveryTask(job.id, f.c);
+    expect(f.objective(assigned)).toContain(conclusion);
+    expect(f.service.prompt(assigned)).toContain("写代码");
+    expect(() => check(assigned, "group.send")).not.toThrow();
+    expect(() => check(assigned, "cli.start")).toThrow(/负责助手/);
+  });
+
+  it.each(["failed", "left", "timeout"])("summarizes without %s speakers and excludes them from follow-up", async mode => {
+    const f = discussion(), groupId = f.groupId;
+    const other = mode === "timeout" ? f.external("dot") : f.c;
+    if (mode === "timeout") f.mutate("update", { groupId, version: 2, memberIds: [f.b, f.a, other] });
+    const round = f.ask();
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "可以试");
+    if (mode === "failed") f.finish(f.deliveryTask(round.id, other), "出错", "failed");
+    if (mode === "left") f.mutate("update", { groupId, version: 2, memberIds: [f.b, f.a] });
+    if (mode === "timeout") f.service.expireExternalDeliveries(-1);
+    await drain();
+    expect(f.objective(f.summary(round.id))).toContain(mode === "timeout" ? "缺席：dot" : "缺席：工程");
+    f.finish(f.summary(round.id), "试一下");
+    const next = f.again(f.history().messages.at(-1)!.id);
+    expect(f.history().deliveries.filter(d => d.messageId === next.id).map(d => d.botId)).toEqual([f.a, f.b]);
+  });
+
+  it("does not open another round once the summary was assigned", async () => {
+    const f = discussion(), round = f.ask({ mentions: [f.a] });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "可以试");
+    await drain();
+    f.finish(f.summary(round.id), "试一下");
+    const closing = f.history().messages.at(-1)!.id;
+    f.mutate("send", { groupId: f.groupId, quoteId: closing, content: "就按这个做", mentions: [f.c], assign: true });
+    expect(() => f.again(closing)).toThrow(/已经有后续/);
+  });
+
+  it("transfers waiting summaries on retirement and keeps prior replies from departed speakers as context only", async () => {
+    const f = discussion(), groupId = f.groupId, round = f.ask();
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.c), "工程建议");
+    f.service.retireLead(f.b);
+    f.store.run("UPDATE bots SET status='archived' WHERE id=?", f.b);
+    f.finish(f.deliveryTask(round.id, f.a), "研究建议");
+    await drain();
+    expect(f.history().deliveries.at(-1)).toMatchObject({ botId: f.a, stage: "summary" });
+    f.finish(f.summary(round.id), "综合结论");
+    f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a] });
+    const closing = f.history().messages.at(-1)!.id;
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.again(closing)).toThrow(/发言成员/);
+    const newcomer = f.store.createBot("新成员");
+    f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a, newcomer] });
+    expect(() => f.again(closing)).toThrow(/发言成员/);
+    f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a, newcomer], leadId: newcomer });
+    const second = f.again(closing);
+    await drain();
+    expect(f.deliveryTask(second.id, f.c)).toBe("");
+    expect(f.deliveryTask(second.id, newcomer)).toBe("");
+    expect(f.objective(f.deliveryTask(second.id, f.a))).toContain("工程建议");
+  });
+
+  it("reopens a summary on retry after all failed and fences the old lead's late result", async () => {
+    const f = discussion(), groupId = f.groupId, round = f.ask({ mentions: [f.a] });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "失败", "failed");
+    await drain();
+    expect(f.history().deliveries.at(-1)?.status).toBe("stopped");
+    f.mutate("retry", { groupId, messageId: round.id, deliveryId: f.history().deliveries[0].id });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "有依据");
+    await drain();
+    const old = f.summary(round.id);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.c, f.a], leadId: f.c });
+    f.finish(old, "迟到");
+    await drain();
+    expect(f.history().deliveries.at(-1)).toMatchObject({ botId: f.c, stage: "summary" });
+    expect(f.summary(round.id)).not.toBe(old);
+    f.finish(f.summary(round.id), "收到");
+    expect(f.history().messages.filter(m => m.part === "summary").map(m => m.content)).toEqual(["收到"]);
+  });
+
+  it("refuses to retry a speaker who left, also when nobody can close the round", async () => {
+    const f = discussion(), groupId = f.groupId, round = f.ask({ mentions: [f.a] });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "失败", "failed");
+    await drain();
+    const retry = () => f.mutate("retry", { groupId, messageId: round.id, deliveryId: f.history().deliveries[0].id });
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b, f.c] });
+    expect(retry).toThrow(/已离群/);
+    f.mutate("update", { groupId, version: 3, memberIds: [] });
+    expect(retry).toThrow(/已离群/);
+    expect(f.history().deliveries.map(d => d.status)).toEqual(["failed", "stopped"]);
+  });
+
+  it.each(["stop", "archive"])("does not resume after %s", async action => {
+    const f = discussion(), groupId = f.groupId, round = f.ask();
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "可以试");
+    if (action === "stop") f.mutate("stop", { groupId, messageId: round.id });
+    else f.mutate("update", { groupId, version: 2, archived: true });
+    f.finish(f.deliveryTask(round.id, f.c), "迟到");
+    f.service.recover();
+    await drain();
+    expect(f.history().deliveries.map(d => d.status)).toEqual(["done", "stopped", "stopped"]);
+    expect(f.history().messages.map(m => m.content)).toEqual(["试试周报？", "可以试"]);
+  });
+});
+
 describe("native group routing", () => {
   it("serializes a pair across recovery, isolates other pairs and gives retries fresh task IDs", async () => {
     const f = fixture();
@@ -103,7 +334,7 @@ describe("native group routing", () => {
     const lead = f.deliveryTask(root.id, f.b), member = f.deliveryTask(root.id, f.a);
     const check = (task: string, action = "cli.start") => f.service.checkToolScope(task, action, { team: true });
     expect(taskAudience(f.store, lead)).toBe("public");
-    for (const action of ["cli.start", "cli.send", "cli.read", "cli.list", "cli.review", "cli.interrupt", "cli.approve"])
+    for (const action of ["cli.start", "cli.send", "cli.read", "cli.list", "cli.status", "cli.review", "cli.interrupt", "cli.approve"])
       expect(() => check(member, action)).toThrow(/负责助手/);
     expect(() => check(lead, "memory.read")).toThrow();
     expect(() => check(lead)).toThrow(/等主人确认/);
@@ -389,6 +620,7 @@ describe("native group routing", () => {
       "SELECT t.objective FROM group_deliveries d JOIN tasks t ON t.id=d.task_id WHERE d.stage='summary'",
     );
     expect(summary?.objective).toContain("研究意见");
+    expect(f.history().messages.every(m => !m.discuss && !m.part)).toBe(true);
     f.service.recover();
     expect(f.history().deliveries.filter((d) => d.stage === "summary")).toHaveLength(1);
   });
@@ -526,8 +758,10 @@ it("upgrades 130 to 132 in place, keeps existing groups and dispatches, and roll
   const root = mkdtempSync(path.join(tmpdir(), "nex-group-upgrade-"));
   const key = randomBytes(32), at = Date.now();
   let store = new CoreStore(root, key, "fixture");
-  const versions = () => store.all("SELECT version FROM schema_migrations WHERE version BETWEEN 130 AND 132 ORDER BY version").map(row => row.version);
+  const versions = (db = store.db) => db.prepare("SELECT version FROM schema_migrations WHERE version>=130 ORDER BY version").all().map(row => Number(row.version));
   try {
+    // The fixture rolls back only 131 and 132. Later migration records must survive unchanged.
+    const later = versions().filter(version => version > 132);
     const bot = store.createBot("本地");
     store.insert("native_groups", { id: "g", name: "群", rules: "{}", lead_bot_id: bot, updated_at: at });
     store.insert("group_members", { group_id: "g", bot_id: bot, position: 1 });
@@ -554,23 +788,29 @@ it("upgrades 130 to 132 in place, keeps existing groups and dispatches, and roll
       ALTER TABLE cli_team_mail DROP COLUMN delivery_request_id;
       DELETE FROM schema_migrations WHERE version=131;
       CREATE TABLE group_cli_sessions(leftover TEXT);`);
-    expect(versions()).toEqual([130]);
+    expect(versions()).toEqual([130, ...later]);
     store.close();
     // The failed open keeps its handle, which would lock the folder on Windows.
     const exec = vi.spyOn(DatabaseSync.prototype, "exec");
-    expect(() => new CoreStore(root, key, "fixture")).toThrow(/group_cli_sessions/);
-    const failed = exec.mock.contexts[0] as DatabaseSync;
-    exec.mockRestore();
-    failed.close();
+    try {
+      expect(() => new CoreStore(root, key, "fixture")).toThrow(/group_cli_sessions/);
+    } finally {
+      const failed = exec.mock.contexts[0] as DatabaseSync | undefined;
+      exec.mockRestore();
+      if (failed?.isOpen) failed.close();
+    }
     const raw = new DatabaseSync(path.join(root, "core.db"));
-    expect(raw.prepare("SELECT max(version) v FROM schema_migrations").get()?.v).toBe(131);
-    expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE name='group_conversations'").get()).toBeUndefined();
-    expect(raw.prepare("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='dispatch_consent'").get()).toBeUndefined();
-    raw.exec("DROP TABLE group_cli_sessions");
-    raw.close();
+    try {
+      expect(versions(raw)).toEqual([130, 131, ...later]);
+      expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE name='group_conversations'").get()).toBeUndefined();
+      expect(raw.prepare("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='dispatch_consent'").get()).toBeUndefined();
+      raw.exec("DROP TABLE group_cli_sessions");
+    } finally {
+      raw.close();
+    }
 
     store = new CoreStore(root, key, "fixture");
-    expect(versions()).toEqual([130, 131, 132]);
+    expect(versions()).toEqual([130, 131, 132, ...later]);
     const applied = store.all("SELECT * FROM schema_migrations ORDER BY version");
     expect(store.get("SELECT name,lead_bot_id,dispatch_consent FROM native_groups")).toEqual({ name: "群", lead_bot_id: bot, dispatch_consent: null });
     expect(store.get("SELECT content FROM group_messages")?.content).toBe("旧问题");

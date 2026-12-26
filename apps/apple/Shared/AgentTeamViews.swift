@@ -16,7 +16,10 @@ struct AgentTeamPanel: View {
     let onCancel: (String) async throws -> Void
     let onStopWorker: (String, String) async throws -> Void
     let onRetryWorker: (String, String) async throws -> Void
-    let permissionDetail: (CliSessionKey, String) -> String?
+    let permissionRequest: (CliSessionKey, String) -> CliRequest?
+    #if os(iOS)
+    @Environment(Navigation.self) private var nav: Navigation?
+    #endif
     let onAnswer: (CliSessionKey, String, CliDecision) async throws -> Void
     var onPeekSession: ((CliSessionKey) -> Void)? = nil
     var onOpenSideSession: ((CliSessionKey) -> Void)? = nil
@@ -254,13 +257,25 @@ struct AgentTeamPanel: View {
                 Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? request.tool : request.summary))
                     .lineLimit(1)
                 Spacer()
-                Button("去处理") { onOpenSession(key) }
+                Button("去处理") {
+                    #if os(iOS)
+                    if AgentSessionLayout.isPhone, request.kind == .permission, let nav {
+                        nav.inbox.showPermission(key: key, id: request.id, nav: nav, fallback: onOpenSession)
+                        return
+                    }
+                    #endif
+                    onOpenSession(key)
+                }
             }
-            if request.kind == .permission, let detail = permissionDetail(key, request.id) {
+            if !AgentSessionLayout.isPhone, request.kind == .permission, let source = permissionRequest(key, request.id) {
                 DisclosureGroup("查看详情") {
-                    Text(detail).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: [source.summary, source.detail].compactMap { $0 }.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("允许") { runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .allow) } }
+                        if source.permissionContent.canAllow(inConversation: false) {
+                            Button("允许") { runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .allow) } }
+                        } else {
+                            Text("未收到完整内容").font(.caption).foregroundStyle(Theme.approval)
+                        }
                         Button("拒绝") { runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .deny) } }
                     }
                 }.id(request.id)

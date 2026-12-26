@@ -1,3 +1,4 @@
+import { decisionColumns } from "./dispatch-decision.ts";
 import { publicModelFailure } from "../model-errors.ts";
 // Read-only task overview ("任务总览") for the Agent area: aggregates waiting-on-user items
 // (pending requests, dispatch decisions, unseen errors), Bot dispatches (`bot_cli_dispatches`)
@@ -224,7 +225,7 @@ function blockedTaskNote(
 
 /** The collaboration list uses the same dispatch fields without the board's legacy time-overlap fallback. */
 export function dispatchOverview(row: Row) {
-  const status = row.status as CliBoardDispatchStatus;
+  const status = row.answer_pending ? "running" : row.status as CliBoardDispatchStatus;
   return {
     id: String(row.id), botId: String(row.bot_id), sessionKey: String(row.session_key) as CliSessionKey,
     title: String(row.title), status, reworkCount: Number(row.rework_count ?? 0),
@@ -236,7 +237,7 @@ export function dispatchOverview(row: Row) {
 function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
   const rows = store.all(
     `SELECT d.id, d.bot_id, b.name AS bot_name, d.session_key, d.title, d.done_when_json, d.checks_json,
-            d.status, d.rework_count, d.question, d.created_at, d.updated_at,
+            d.status, d.rework_count, d.question, ${decisionColumns}, d.created_at, d.updated_at,
             (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(d.team_runs_json)) AS team_ids,
             CASE WHEN d.team_runs_json IS NULL THEN (SELECT r.id FROM cli_team_runs r
              WHERE r.lead_key = d.session_key
@@ -555,6 +556,8 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
           text: clipNote(dispatch.question, BOARD_WAITING_TEXT_MAX) ?? clipNote(dispatch.title, BOARD_WAITING_TEXT_MAX) ?? "待你决定",
           since: view.since,
           dispatchId: dispatch.id,
+          ...(dispatch.questionId && { questionId: dispatch.questionId }),
+          ...(dispatch.options && { options: dispatch.options }),
         });
       } else if (view.phase === "error") {
         items.push({

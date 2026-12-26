@@ -18,6 +18,11 @@ const fetchModels = vi.hoisted(() => vi.fn(async () => ({
 })));
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), uploadAttachment, fetchSkills, fetchModels }));
 const layout = vi.hoisted(() => ({ compact: false }));
+const photoBridge = vi.hoisted(() => ({ current: undefined as Partial<NonNullable<typeof import("../api").desktop>> | undefined }));
+vi.mock("../api", async (original) => {
+  const api = await original<typeof import("../api")>();
+  return { ...api, get desktop() { return photoBridge.current ?? api.desktop; } };
+});
 vi.mock("../components/use-compact-composer", () => ({ useCompactComposer: () => layout.compact }));
 import { Composer, deliveryNote, HELD_NOTE, NATIVE_QUEUED_NOTE, WAITING_NOTE } from "./Composer";
 import { session } from "./fixtures";
@@ -44,6 +49,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   layout.compact = false;
+  photoBridge.current = undefined;
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
@@ -443,6 +449,39 @@ describe("images", () => {
   };
   const png = () => new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
 
+  it.each(["recent", "gallery", "camera"])("keeps an Android %s photo in the draft until explicit send", async (source) => {
+    const photos = [{ name: "shot.png", mime: "image/png", base64: "iVBORw==" }];
+    photoBridge.current = {
+      platform: "android",
+      recentPhotos: async () => ({
+        permission: "granted", items: [{ id: "1", name: "shot.png", mime: "image/png", width: 1, height: 1, size: 4, thumbUrl: "/thumb" }],
+      }),
+      readPhotos: async () => photos,
+      pickGalleryPhotos: async () => photos,
+      takePhoto: async () => photos,
+    };
+    const onSend = vi.fn(async (_text: string) => ({ turn: 1 }));
+    const row = session({ nativeId: "photo-draft-" + source });
+    uploadAttachment.mockClear();
+    await show(row, onSend);
+    const click = (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    await click(".na-photo-trigger");
+    if (source === "recent") {
+      await click(".photo-tray-tile");
+      await click(".photo-tray-confirm");
+    } else {
+      await click(source === "camera" ? 'button[aria-label="拍照"]' : 'button[aria-label="系统相册"]');
+    }
+    expect(container.querySelector(".photo-tray")).toBeNull();
+    expect(container.querySelector(".na-file-chip[data-image]")).not.toBeNull();
+    expect(uploadAttachment).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    await type("请看图片");
+    await submit();
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0][0]).toContain("请看图片\n\n![shot.png]");
+  });
+
   it("sends a pasted screenshot as a private Core link", async () => {
     const onSend = vi.fn(async (_text: string) => ({ turn: 1 }));
     const row = session({ nativeId: "s1" });
@@ -611,10 +650,12 @@ describe("the toolbar under the message", () => {
     expect(level()).toBe("中");
   });
 
-  it("shows the model on one button just left of the context ring", async () => {
+  it("shows the model on one button before the photo picker and context ring", async () => {
     await show(session({ model: "claude-opus-5" }));
     const labels = actionLabels();
-    expect(labels.indexOf("模型设置")).toBe(labels.indexOf("上下文用量") - 1);
+    expect(labels.filter(label => label === "模型设置")).toHaveLength(1);
+    expect(labels.indexOf("模型设置")).toBeLessThan(labels.indexOf("选择图片"));
+    expect(labels.indexOf("选择图片")).toBe(labels.indexOf("上下文用量") - 1);
     expect(container.querySelector('button[aria-label="模型设置"] span')?.textContent).toBe("claude-opus-5");
   });
 

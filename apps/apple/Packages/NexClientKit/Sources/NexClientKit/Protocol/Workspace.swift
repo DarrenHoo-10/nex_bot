@@ -578,6 +578,11 @@ public struct AgentMessage: RowBacked {
     /// 已交给后台：the main chat handed work to a job.
     public var isJobStart: Bool { jobID != nil && sourceKey.hasPrefix("job-start:") }
     public var isJobReport: Bool { jobID != nil && jobState != nil }
+    /// The request this message split into parts that run at the same time.
+    public var split: JobSplit? { sourceKey.hasPrefix("job-split:") ? JobSplit(row: row["split"]?.objectValue) : nil }
+    /// 已留下：the user kept a helper as a lasting assistant.
+    public var keptBotID: String? { row.string("kept_bot_id") }
+    public var isSplitRow: Bool { sourceKey.hasPrefix("job-split:") && row["split"] != nil }
     /// The NexAgent dispatch linked to this system notice (`cli-dispatch*`).
     public var cliDispatchID: String? { row.string("cli_dispatch_id") }
     public var cliSessionKey: String? { row.string("cli_session_key") }
@@ -757,6 +762,7 @@ public struct DeviceTelemetry: Codable, Sendable, Equatable {
 
 public struct DeviceNexBotUpgradeState: Codable, Sendable, Equatable {
     public var phase: String
+    public var canRepairDefaultProfile: Bool?
     public var requestId: String?
     public var targetVersion: String?
     public var previousVersion: String?

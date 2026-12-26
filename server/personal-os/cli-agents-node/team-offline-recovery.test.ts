@@ -51,7 +51,7 @@ beforeEach(() => {
   claudeDir = path.join(root, "claude");
   codexHome = path.join(root, "codex");
   workDir = path.join(root, "work");
-  for (const dir of [dataDir, claudeDir, codexHome, workDir]) mkdirSync(dir, { recursive: true });
+  for (const dir of [dataDir, claudeDir, codexHome, workDir, path.join(root, "home")]) mkdirSync(dir, { recursive: true });
   hc = new FakeHc();
 });
 
@@ -1040,6 +1040,7 @@ describe("Approval and question relink across Claude hooks, Codex, ScreenPrompts
       writers: async () => ({ sessions: new Set(), unknown: false }),
     });
     agyRuntimes.push(agy);
+    agy.enable(); // The fake ACP executable replaces the driver's CLI probe.
 
     const nativeId = await agy.start(workDir, { permissions: "edits" });
     await agy.send(nativeId, "request approval");

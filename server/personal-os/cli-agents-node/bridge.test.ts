@@ -801,6 +801,36 @@ describe("start", () => {
     expect(hc.runs).toHaveLength(1);
   });
 
+  it("never replays an unscoped legacy receipt over a scoped reply or into another scope with the same opId", async () => {
+    claudeWritesTranscript();
+    const t = setup();
+    await t.start();
+    const opId = "legacy-collision";
+    const args = { engine: "claude" as const, cwd: workDir };
+    const first = await t.call("start", args, opId);
+    expect(first.ok).toBe(true);
+    const store = t.bridge["store"];
+    store.beginOp(opId, "start");
+    store.finishOp(opId, { ok: false, error: { code: "busy", message: "unscoped" } });
+
+    t.messages.length = 0;
+    expect(await t.call("start", args, opId)).toEqual(first);
+    t.bridge.handle({ type: "cli.resync", reconcileOps: [opId] });
+    expect(t.messages.filter((m) => m.type === "cli.reply")).toEqual([first, first]);
+
+    t.messages.length = 0;
+    t.bridge.setScope("https://core.test", "ws-b");
+    t.bridge.link(t.link);
+    t.bridge.handle({ type: "cli.resync", reconcileOps: [opId] });
+    expect(t.messages.filter((m) => m.type === "cli.reply")).toEqual([]);
+    expect(await t.call("start", args, opId)).toMatchObject({ ok: false, error: { code: "unknown" } });
+    const ref = `codex:${XID(9)}` as const;
+    store.rememberClientMessage(ref, "legacy-message", "same", { ok: true, result: { started: true } });
+    expect(await t.call("send", { ref, text: "same", clientMessageId: "legacy-message" }, "different-op"))
+      .toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(hc.runs).toHaveLength(1);
+  });
+
   it("starts once when the same opId arrives twice while it is running", async () => {
     claudeWritesTranscript();
     hc.runDelayMs = 80;
@@ -976,12 +1006,12 @@ describe("Codex session mapping", () => {
     hc = new FakeHc();
     const tUser = setup();
     await tUser.start();
-    const userStart = await tUser.call("start", { engine: "codex", cwd: workDir, permissions: "full" });
+    const userStart = await tUser.call("start", { engine: "codex", cwd: workDir, permissions: "full" }, "user-start");
     expect(userStart.ok).toBe(true);
     const userStartArgv = hc.terminals.get((userStart.result as { terminal: string }).terminal)!.argv;
     expect(userStartArgv).not.toContain("mcp_servers.nexbot_native.enabled=false");
 
-    const userCont = await tUser.call("continue", { ref: `codex:${existingId}`, permissions: "full" });
+    const userCont = await tUser.call("continue", { ref: `codex:${existingId}`, permissions: "full" }, "user-continue");
     expect(userCont.ok).toBe(true);
     const userContArgv = hc.terminals.get((userCont.result as { terminal: string }).terminal)!.argv;
     expect(userContArgv).not.toContain("mcp_servers.nexbot_native.enabled=false");
@@ -1434,19 +1464,18 @@ describe("continue", () => {
     expect(reply.ok).toBe(true);
   });
 
-  it("refuses a second continue of the same session while the first is under way", async () => {
+  it("queues a second continue of the same session while the first is under way and reuses its terminal", async () => {
     claudeTranscript(CID(1), "double");
-    hc.runDelayMs = 150;
     const t = setup();
     await t.start();
-    t.bridge.handle({ type: "cli.op", opId: "c-a", op: "continue", args: { ref: `claude:${CID(1)}` }, deadlineMs: 10_000 });
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    t.bridge.handle({ type: "cli.op", opId: "c-b", op: "continue", args: { ref: `claude:${CID(1)}` }, deadlineMs: 10_000 });
-    await until(() => t.messages.filter((m) => m.type === "cli.reply").length === 2);
-    const byId = Object.fromEntries(t.messages.filter((m) => m.type === "cli.reply").map((m) => [(m as { opId: string }).opId, m]));
-    expect(byId["c-b"]).toMatchObject({ ok: false, error: { code: "busy" } });
-    expect(byId["c-a"]).toMatchObject({ ok: true });
+    const ref = `claude:${CID(1)}` as const;
+    await Promise.all([t.call("continue", { ref }, "c-a"), t.call("continue", { ref }, "c-b")]);
     expect(hc.runs).toHaveLength(1);
+    const result = { ref, terminal: hc.last().address };
+    expect(t.messages.filter((m) => m.type === "cli.reply")).toMatchObject([
+      { opId: "c-a", ok: true, result },
+      { opId: "c-b", ok: true, result },
+    ]);
   });
 });
 
@@ -1456,6 +1485,8 @@ describe("send and interrupt", () => {
     const t = setup();
     await t.start();
     const reply = await t.call("continue", { ref: `claude:${CID(1)}` });
+    // Let the bridge observe the live terminal before simulating a crash during registration grace.
+    hc.emit("snapshot", await hc.list());
     return { t, address: (reply.result as { terminal: string }).terminal, ref: `claude:${CID(1)}` as const };
   }
 
@@ -1760,6 +1791,7 @@ describe("native context compaction", () => {
     const pending = call("compact", args);
     await until(() => term.sent.length === 1);
     expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "busy" } });
+    expect(await call("continue", { ref: args.ref })).toMatchObject({ ok: false, error: { code: "busy" } });
     expect(await call("interrupt", { ref: args.ref })).toMatchObject({ ok: true });
     expect(await pending).toMatchObject({ ok: false, error: { code: "unknown" } });
     expect(term.interrupts).toBe(1);
@@ -1873,6 +1905,42 @@ describe("pause and detach", () => {
     t.bridge.handle({ type: "cli.op", opId: "after", op: "read", args: { ref: `claude:${CID(1)}` }, deadlineMs: 1000 });
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(t.messages.length).toBe(before);
+  });
+
+  it("keeps a running direct Codex terminal through Windows handoff and blocks unknown or relayed model paths", async () => {
+    const id = XID(1);
+    const file = codexRollout(id, "initial", 0, workDir, "0.177.3");
+    const first = setup({ platform: "win32" });
+    await first.start();
+    const resumed = await first.call("continue", { ref: `codex:${id}` });
+    expect(resumed.ok).toBe(true);
+    const { terminal: address } = resumed.result as { terminal: string };
+    const terminal = hc.terminals.get(address)!;
+    expect(terminal.labels["nexbot.relay"]).toBe("off");
+    terminal.status = { state: "working", app: "codex" };
+    appendFileSync(file, JSON.stringify({
+      type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_started", turn_id: "live" },
+    }) + "\n");
+    const running = (t: ReturnType<typeof setup>) => t.sessions().some((row) =>
+      row.nativeId === id && row.terminal === address && row.state === "running" && row.liveIn === "nexbot");
+    await until(() => running(first) && first.bridge.handoffActiveSessionCount() === 0);
+    expect(first.bridge.activeSessionCount()).toBeGreaterThan(0);
+    await first.bridge.detach();
+    expect(terminal.state).toBe("live");
+    expect(terminal.interrupts).toBe(0);
+
+    const second = setup({ platform: "win32" });
+    await second.start();
+    await until(() => running(second) && second.bridge.handoffActiveSessionCount() === 0);
+    expect(hc.runs).toHaveLength(1);
+    for (const relay of ["12345", undefined, "off"]) {
+      if (relay) terminal.labels["nexbot.relay"] = relay;
+      else delete terminal.labels["nexbot.relay"];
+      hc.emit("snapshot", await hc.list());
+      expect(second.bridge.handoffActiveSessionCount()).toBe(relay === "off" ? 0 : 1);
+    }
+    hc.emit("state", { status: "unavailable" });
+    expect(second.bridge.handoffActiveSessionCount()).toBe(1);
   });
 
   it("finds its own terminals again after a restart", async () => {
@@ -3098,8 +3166,9 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
     await until(() => t.messages.some((m) => m.type === "cli.sessions"));
 
     // Start a launch in scope A that blocks inside hcA.run()
-    const aLaunchPromise = t.call("start", { engine: "claude", cwd: workDir }, "start-a", 10_000);
+    t.bridge.handle({ type: "cli.op", opId: "start-a", op: "start", args: { engine: "claude", cwd: workDir }, deadlineMs: 10_000 });
     await aRunEntered;
+    const aLaunchPromise = t.bridge["inflight"].get(t.bridge["scopedOpId"]("start-a"));
 
     // Trigger stopAllOwned() for scope A while A's launch is still in-flight
     const stopAPromise = t.bridge.stopAllOwned();
@@ -3117,12 +3186,16 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
 
     // Release A's hanging launch and await A's stopAllOwned result
     releaseALaunch();
-    await aLaunchPromise;
+    expect(await aLaunchPromise).toMatchObject({ ok: false, error: { code: "paused" } });
     const stopAResult = await stopAPromise;
+    t.bridge.handle({ type: "cli.resync", reconcileOps: ["start-a"] });
+    expect(t.messages.filter((m) => m.type === "cli.reply")).toEqual([bStarted]);
 
     // Explicit endProcess spy MUST record zero kills, and B's terminal MUST remain untouched and live!
     expect(killedPids).toEqual([]);
+    expect(hcA.killed).toEqual([]);
     expect(hcB.killed).toEqual([]);
+    expect(hcB.closed).toBe(false);
     expect(hcB.terminals.get(bAddr)?.state).toBe("live");
     expect(stopAResult.stopped).not.toContain(bAddr);
     expect(stopAResult.unverified.length).toBeGreaterThan(0);
@@ -3205,8 +3278,11 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
     await until(() => t.messages.some((m) => m.type === "cli.sessions"));
 
     // Start in scope A -> hits STALE_CORE_BUILD -> enters replaceStaleCore -> awaits stopIdleHc
-    const startAPromise = t.call("start", { engine: "claude", cwd: workDir }, "start-stale-a", 10_000);
+    const opId = "start-stale-a";
+    t.bridge.handle({ type: "cli.op", op: "start", args: { engine: "claude", cwd: workDir }, opId, deadlineMs: 10_000 });
     await stopIdleEntered;
+    // setScope disconnects A's link. Observe the in-flight operation itself.
+    const startAPromise = t.bridge["inflight"].get(t.bridge["scopedOpId"](opId));
 
     // Switch scope to B and initialize B's HC while A is waiting for stale HC stop
     selectedHc = hcB;
@@ -3217,12 +3293,74 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
 
     // Now stale HC stop completes for A's old socket
     releaseStopIdle("stopped");
-    const replyA = await startAPromise;
-    expect(replyA.ok).toBe(false);
+    expect(await startAPromise).toMatchObject({ ok: false, error: { code: "paused" } });
     expect(stoppedSockets).toHaveLength(1);
     // B's HC MUST NOT be closed and MUST NOT receive A's run params!
     expect(hcB.closed).toBe(false);
     expect(hcB.runs).toEqual([]);
+
+    // A settled offline. Neither the initial flush nor explicit reconciliation may send its reply to B.
+    const replies = () => t.messages.filter((m) => m.type === "cli.reply" && m.opId === opId);
+    t.bridge.link(t.link);
+    expect(replies()).toEqual([]);
+    t.bridge.handle({ type: "cli.resync", reconcileOps: [opId] });
+    expect(replies()).toEqual([]);
+    selectedHc = hcA;
+    t.bridge.setScope("https://core.test", "ws-a", { deviceId: "dev-a" });
+    t.bridge.link(t.link);
+    t.bridge.handle({ type: "cli.resync", reconcileOps: [opId] });
+    expect(replies()).toMatchObject([{ ok: false, error: { code: "paused" } }]);
+  });
+
+  it("isolates duplicate in-flight replies and reused opIds when B links before A settles", async () => {
+    const hcB = new FakeHc();
+    let selected = hc;
+    const t = setup({ hc: () => selected });
+    await t.start();
+    let rejectRun!: (error: HcError) => void;
+    hc.run = () => new Promise((_, reject) => { rejectRun = reject; });
+    const opId = "shared-op";
+    const start = { type: "cli.op", opId, op: "start", args: { engine: "claude", cwd: workDir }, deadlineMs: 10_000 };
+    t.bridge.handle(start);
+    await until(() => !!rejectRun);
+    t.bridge.handle(start);
+    selected = hcB;
+    t.bridge.setScope("https://core.test", "ws-b");
+    t.bridge.link(t.link);
+    const other = t.call("continue", { ref: `claude:${CID(77)}` }, opId);
+    rejectRun(new HcError("spawn_failed", "scope A"));
+    await other;
+    await until(() => t.bridge["inflight"].size === 0);
+    expect(t.messages.filter((m) => m.type === "cli.reply" && m.opId === opId))
+      .toMatchObject([{ ok: false, error: { code: "not_found" } }]);
+  });
+
+  it.each([false, true])("settles a timed-out start only for its original scope (switch=%s)", async (switchScope) => {
+    const t = setup();
+    await t.start();
+    let rejectRun!: (error: HcError) => void;
+    hc.run = () => new Promise((_, reject) => { rejectRun = reject; });
+    const opId = "late-start";
+    const replies = () => t.messages.filter((m) => m.type === "cli.reply" && m.opId === opId);
+    t.bridge.handle({ type: "cli.op", opId, op: "start", args: { engine: "claude", cwd: workDir }, deadlineMs: 1000 });
+    await until(() => !!rejectRun);
+    t.bridge.unlink();
+    await until(() => t.bridge["lateInflight"].size === 1 && !t.bridge["inflight"].size);
+    t.bridge.setScope("https://core.test", switchScope ? "ws-b" : "ws-1");
+    t.bridge.link(t.link);
+    expect(replies()).toEqual([]);
+    if (!switchScope) t.bridge.unlink();
+    rejectRun(new HcError("spawn_failed", "late start"));
+    await until(() => t.bridge["lateInflight"].size === 0);
+    if (switchScope) {
+      expect(replies()).toEqual([]);
+      t.bridge.setScope("https://core.test", "ws-1");
+      t.bridge.link(t.link);
+      t.bridge.handle({ type: "cli.resync", reconcileOps: [opId] });
+    } else {
+      t.bridge.link(t.link);
+    }
+    expect(replies()).toMatchObject([{ ok: false, error: { code: "hc_unavailable" } }]);
   });
 
   it("refuses cross-instance idle sweep/replacement while another bridge holds the cross-process endpoint lock during launch (P1.04)", async () => {
@@ -3806,13 +3944,14 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
       expect(Boolean(lockAfterCancel)).toBe(true);
 
       // Even if the server attempts a late empty terminal.list reply after new bridge took the lock, ZERO server.stop arrives
-      try {
-        if (serverConn && listReqId !== null) {
-          (serverConn as net.Socket).write(
-            `${JSON.stringify({ jsonrpc: "2.0", id: listReqId, result: { terminals: [], hidden_finished: 0, machines: [] } })}\n`,
-          );
-        }
-      } catch { /* socket already destroyed */ }
+      const socket = serverConn as net.Socket | null;
+      if (socket && listReqId !== null) {
+        // The cancelled client has closed its pipe. A late write can emit EPIPE asynchronously.
+        socket.once("error", (error: NodeJS.ErrnoException) => {
+          if (error.code !== "EPIPE") throw error;
+        });
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: listReqId, result: { terminals: [], hidden_finished: 0, machines: [] } })}\n`);
+      }
       await new Promise((r) => setTimeout(r, 40));
       expect(serverCalls).toEqual(["hello", "terminal.list"]);
       expect(serverCalls).not.toContain("server.stop");
@@ -4283,6 +4422,7 @@ describe("Claude collaboration injection and guard PATH", () => {
 
     // Resuming a session known via activeWorkerRefs keeps worker role across client restarts
     claudeTranscript(CID(1), "worker transcript");
+    await t.bridge.refreshSessions();
     const resumedWorker = await t.call("continue", { ref: `claude:${CID(1)}` });
     expect(resumedWorker.ok).toBe(true);
     const resumedTerm = hc.terminals.get((resumedWorker.result as { terminal: string }).terminal)!;

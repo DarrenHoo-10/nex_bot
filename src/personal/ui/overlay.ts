@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, type MouseEvent } from "react";
 
 /** False once a page or pane around the element is hidden: a card nobody can see must not answer keys. */
 export function onScreen(element: Element | null | undefined): boolean {
@@ -18,6 +18,44 @@ export function isExposed(element: Element): boolean {
   if (typeof document.elementFromPoint !== "function") return true;
   const hit = document.elementFromPoint(x, y);
   return !!hit && (element.contains(hit) || hit === element.closest(".plan-card"));
+}
+
+// Native disabled blurs a focused button in Chrome. Keep the button in
+// the focus order and block both keyboard-generated and pointer clicks.
+export function approvalButton(blocked: boolean) {
+  return blocked ? {
+    "aria-disabled": true,
+    onClickCapture(event: MouseEvent<HTMLButtonElement>) {
+      event.preventDefault();
+      event.stopPropagation();
+    },
+  } : {};
+}
+
+// Enter on an untouched dialog is a shortcut. After a control had focus,
+// a browser-induced blur must never turn a retry into the default action.
+export function useApprovalKeyGuard(enabled = true) {
+  const focused = useRef(false);
+  useLayoutEffect(() => {
+    if (!enabled) return;
+    const focus = (event: FocusEvent) => {
+      if (event.target !== document.body && event.target !== document.documentElement) focused.current = true;
+    };
+    const pointer = (event: PointerEvent) => {
+      focused.current = event.target instanceof Element && !!event.target.closest("button, input, textarea, [role=button]");
+    };
+    const tab = (event: KeyboardEvent) => { if (event.key === "Tab") focused.current = false; };
+    document.addEventListener("focusin", focus, true);
+    document.addEventListener("pointerdown", pointer, true);
+    document.addEventListener("keydown", tab, true);
+    return () => {
+      document.removeEventListener("focusin", focus, true);
+      document.removeEventListener("pointerdown", pointer, true);
+      document.removeEventListener("keydown", tab, true);
+    };
+  }, [enabled]);
+  return (event: KeyboardEvent) => !(event.key === "Enter" && focused.current
+    && (event.target === document.body || event.target === document.documentElement));
 }
 
 /** A mounted card can be clipped by its scroll pane, covered, or behind a focused side dialog. */

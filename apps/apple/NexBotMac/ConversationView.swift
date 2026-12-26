@@ -5,6 +5,7 @@ import NexClientKit
 struct ConversationView: View {
     let workspace: WorkspaceStore
     let botID: String
+    let collaboration: CollaborationPresentation
     var showsInspectorToggle = true
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
@@ -75,7 +76,7 @@ struct ConversationView: View {
                     onOpenTopic: { ui.openTopic(botID: botID, topicID: $0) }
                 )
                 if messageSelection == nil {
-                    CollaborationDock(workspace: workspace, conversation: conv) { AgentNotifier.shared.onOpenCliSession?($0) }
+                    CollaborationDock(workspace: workspace, conversation: conv)
                         .frame(maxWidth: Theme.readingWidth).padding(.horizontal, 10)
                 }
                 VStack(spacing: 10) {
@@ -120,6 +121,7 @@ struct ConversationView: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .modifier(CollaborationHost(workspace: workspace, conversation: conv, presentation: collaboration))
         .overlay { if dropTargeted { dropHighlight } }
         .onChange(of: botID) {
             messageSelection = nil
@@ -130,6 +132,7 @@ struct ConversationView: View {
             memoryBaseline = memorySignatures
         }
         .onChange(of: openTopicID) {
+            collaboration.close()
             messageSelection = nil
             scrollPillVisible = false
         }
@@ -146,7 +149,10 @@ struct ConversationView: View {
         .onChange(of: isMainChatActive, initial: true) { conv.isActive = isMainChatActive }
         .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
         .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
-        .onDisappear { conv.isActive = false }
+        .onDisappear {
+            conv.isActive = false
+            if collaboration.target?.item.scope == .bot(botID) { collaboration.close() }
+        }
         .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
         .sheet(item: $memoryDetail) { target in
             MemoryUpdateDetailView(
@@ -765,11 +771,11 @@ private struct MessageList: View {
                     proxy.scrollTo(hit.scrollID, anchor: .center)
                 }
             }
-            .modifier(CollaborationJump(workspace: workspace, botID: botID) { id in
+            .modifier(CollaborationJump { id in
                 atBottom = false
                 expandHold = false
                 scrollCoalescer.cancel()
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+                proxy.scrollTo(id, anchor: .center)
             })
             .onChange(of: showsScrollPill, initial: true) { _, next in
                 if scrollPillVisible != next { scrollPillVisible = next }
@@ -1184,13 +1190,23 @@ private struct MessageRow: View {
     }
 
     @ViewBuilder private var messageBody: some View {
-        if message.isJobStart {
+        if let split = message.split {
+            JobSplitCard(split: split, workspace: workspace, appearance: bot.map { workspace.appearance($0) } ?? .plush(.blue),
+                         actions: JobSplitActions(details: { AgentUI.shared.job = JobSheetItem(id: $0) }, reply: replyTo, quote: { text in
+                             AgentUI.shared.quotes[botID] = QuoteDraft(author: bot?.name ?? "助手", text: text)
+                             ui.composerFocusTick += 1
+                         }, openBot: { ui.closeTopic(botID: $0); workspace.select($0) }))
+        } else if let kept = message.keptBotID.flatMap({ workspace.bot($0) }) {
+            KeptBotCard(kept: kept, from: bot.map { workspace.appearance($0) } ?? .plush(.blue), to: workspace.appearance(kept), at: message.createdAt) {
+                ui.closeTopic(botID: kept.id); workspace.select(kept.id)
+            }
+        } else if message.isJobStart {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isCliDispatch {
             BotDispatchRow(message: message, workspace: workspace, reply: { item in
-                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "助手", text: item.question ?? item.title)
+                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "助手", text: item.quoteText)
                 ui.composerFocusTick += 1
-            }) { AgentNotifier.shared.onOpenCliSession?($0) }
+            }, open: { AgentNotifier.shared.onOpenCliSession?($0) })
         } else if message.isJobReport {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {

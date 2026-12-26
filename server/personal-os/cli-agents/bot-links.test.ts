@@ -13,7 +13,7 @@ import { CoreStore, hash } from "../store.ts";
 import { DeviceGateway } from "../devices.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
-import type { CliAgentsCapability, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
+import type { CliAgentsCapability, CliFileRead, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
 import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, REWORK_MAX, TRANSCRIPT_VERIFY_MAX_PAGES, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { readBotCollaborations } from "./bot-collaborations.ts";
@@ -22,6 +22,7 @@ import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
 import { undoGroupDispatch } from "../group-schema-test-utils.ts";
 import { dispatchChecksSchema } from "./bot-link-schema.ts";
+import { withdrawShots } from "./dispatch-shots.ts";
 import { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
@@ -30,6 +31,8 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 const OWNER = "synthetic-bot-links-owner";
 const CAP: CliAgentsCapability = { version: 1, engines: ["claude", "codex"], features: ["permissions"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(read: () => T | undefined | null | false, what = "condition", ms = 20_000): Promise<T> {
@@ -58,6 +61,10 @@ interface Device {
   /** Optional error returned for a read op on the given ref. */
   readError: Record<string, { code: string; message?: string }>;
   checkFailures: Record<string, string>;
+  /** What a file op finds on the device, by file name. */
+  files: Record<string, Buffer>;
+  /** Runs before a file op is answered. */
+  onFile?: () => Promise<unknown>;
   send(message: unknown): void;
   /** Drops the device's link to Core. */
   close(): void;
@@ -92,7 +99,7 @@ async function fixture() {
     const ws = new WebSocket(app.origin.replace("http:", "ws:") + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
     cleanups.push(() => { ws.terminate(); });
     const device: Device = {
-      id: String(pair.deviceId), msgs: [], prompts: {}, replies: {}, readItems: {}, readError: {}, checkFailures: {},
+      id: String(pair.deviceId), msgs: [], prompts: {}, replies: {}, readItems: {}, readError: {}, checkFailures: {}, files: {},
       send: (message) => ws.send(JSON.stringify(message)),
       close: () => ws.terminate(),
       ops: (op) => device.msgs.filter((m) => m.type === "cli.op" && (!op || m.op === op)),
@@ -117,6 +124,13 @@ async function fixture() {
           item, ok: !device.checkFailures[item], detail: device.checkFailures[item] ?? "",
         }));
         device.send({ type: "cli.reply", opId: message.opId, ok: true, result: { checks } });
+        return;
+      }
+      if (message.op === "file") {
+        const bytes = device.files[path.posix.basename(message.args.path)];
+        void Promise.resolve(device.onFile?.()).then(() => device.send(bytes
+          ? { type: "cli.reply", opId: message.opId, ok: true, result: { path: message.args.path, size: bytes.length, mtime: Date.now(), data: bytes.toString("base64"), truncated: false } satisfies CliFileRead }
+          : { type: "cli.reply", opId: message.opId, ok: false, error: { code: "not_found" } }));
         return;
       }
       const customItems = device.readItems[ref];
@@ -225,6 +239,9 @@ describe("paths, arguments and the wake-up text", () => {
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "字".repeat(41) })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "  " })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", doneWhen: ["a"] })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", screens: true })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", screens: true })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", screens: "yes" })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: Array(7).fill("a") })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: ["x".repeat(201)] })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: [" "] })).toThrow();
@@ -590,6 +607,127 @@ describe("dispatches", () => {
     expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", question: null, rework_count: 2 });
 
   }, 120_000);
+
+  it("puts the pictures a session took on the card, and tells them from an earlier round's", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    const pictures = (entries: unknown) => "\n\n```nex-shots\n" + JSON.stringify(entries) + "\n```";
+    const card = () => readBotCollaborations(f.app.store, f.app.cliHub, f.app.cliTeams, a).collaborations.find((item) => item.id === dispatchId)!;
+    const published = () => f.app.store.all("SELECT id FROM cli_agent_images WHERE published=1").map((row) => String(row.id)).sort();
+    d1.files["before.png"] = PNG;
+    d1.files["after.png"] = PNG;
+
+    f.fake.scripts.push(f.tool("p-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "改首页" }), f.say("已派"));
+    await f.chat(a, "派活", "shots-1");
+    const dispatchId = String(f.result("p-send").dispatchId);
+    const dir = String(f.dispatch(dispatchId)?.shots_dir);
+    expect(dir).toMatch(/^nex-shots-[0-9a-f]{12}$/);
+    expect(String(d1.ops("send").at(-1)?.args.text)).toContain(`/tmp/${dir}/home-before.png`);
+
+    f.fake.scripts.push(f.tool("p-rework", { action: "cli.review", key: k1, verdict: "rework", text: "字再大一点" }), f.say("已返工"));
+    d1.replies["claude:s1"] = "加好了。" + pictures([{ name: "首页", before: `/tmp/${dir}/before.png`, after: `/tmp/${dir}/after.png` }, { name: "设置", after: `/tmp/${dir}/gone.png` }]);
+    d1.turn("s1", 1);
+    expect(await f.settled("p-rework")).toBe("succeeded");
+    await f.idle(a);
+    expect(f.dispatch(dispatchId)?.result_text).toBe("加好了。");
+    expect(f.fake.requests.some((request) => request.body.includes("1 处改动的之前和现在") && request.body.includes("有 1 张截图没取到"))).toBe(true);
+    expect(String(d1.ops("send").at(-1)?.args.text)).toContain("重新截「现在」");
+    const [first] = card().shots!;
+    expect(first).toEqual({ name: "首页", before: { id: expect.any(String), width: 1, height: 1 }, after: { id: expect.any(String), width: 1, height: 1 }, outdated: true });
+
+    f.fake.scripts.push(f.tool("p-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "改大了。" + pictures([{ name: "首页", after: `/tmp/${dir}/after.png` }]);
+    d1.turn("s1", 2);
+    expect(await f.settled("p-accept")).toBe("succeeded");
+    await f.idle(a);
+    const [last] = card().shots!;
+    expect(last.outdated).toBeUndefined();
+    expect(last.before).toEqual(first.before);
+    expect(last.after!.id).not.toBe(first.after!.id);
+    expect(published()).toEqual([last.before!.id, last.after!.id].sort());
+
+    expect(d1.ops("file").every((op) => op.args.root === `/tmp/${dir}`)).toBe(true);
+
+    f.app.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
+    expect(published()).toEqual([]);
+  }, 120_000);
+
+  it("keeps no picture once the card is deleted, not even one still on its way", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("w-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    await f.chat(a, "派活", "shots-withdrawn");
+    const dispatchId = String(f.result("w-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+
+    const card = f.app.store.get("SELECT id FROM agent_messages WHERE source_key=?", "cli-dispatch-start:" + dispatchId)!;
+    expect((await f.http("agents/messages/delete", { botId: a, messageIds: [card.id] })).status).toBe(202);
+    expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", shots_off: 1 });
+
+    f.fake.scripts.push(f.tool("w-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("w-accept")).toBe("succeeded");
+    expect(f.dispatch(dispatchId)).toMatchObject({ shots_json: null, result_text: "加好了。" });
+    expect(d1.ops("file")).toHaveLength(0);
+    expect(f.app.store.get("SELECT 1 FROM cli_agent_images WHERE published=1")).toBeUndefined();
+  }, 60_000);
+
+  it("drops a picture on its way when it is withdrawn", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["before.png"] = d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("f-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    const taskId = await f.chat(a, "派活", "shots-forgotten");
+    const dispatchId = String(f.result("f-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+    expect(JSON.parse(String(f.dispatch(dispatchId)?.shots_tasks_json))).toEqual([taskId]);
+
+    d1.onFile = async () => { withdrawShots(f.app.store, "EXISTS(SELECT 1 FROM json_each(shots_tasks_json) WHERE value=?)", taskId); };
+    f.fake.scripts.push(f.tool("f-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", before: `/tmp/${dir}/before.png`, after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("f-accept")).toBe("succeeded");
+    expect(d1.ops("file")).toHaveLength(1);
+    expect(f.dispatch(dispatchId)?.shots_json).toBeNull();
+    expect(f.app.store.get("SELECT 1 FROM cli_agent_images")).toBeUndefined();
+  }, 60_000);
+
+  it("forgets the pictures with the chat behind the work, long after its receipts expired", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("g-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    await f.chat(a, "绿色封皮那件事，派出去吧", "shots-forget");
+    const dispatchId = String(f.result("g-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+    f.fake.scripts.push(f.tool("g-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("g-accept")).toBe("succeeded");
+    await f.idle(a);
+    expect(f.app.store.all("SELECT 1 FROM cli_agent_images WHERE published=1")).toHaveLength(1);
+
+    f.app.store.run("UPDATE tool_calls SET result_json='{}'");
+    const memory = f.app.runtime.memory, plan = memory.privacy.preview(a, { query: "绿色封皮" });
+    memory.forget(a, { query: "绿色封皮" }, plan.revision);
+    expect(f.dispatch(dispatchId)).toMatchObject({ shots_off: 1, shots_json: null });
+    expect(f.app.store.all("SELECT 1 FROM cli_agent_images WHERE published=1")).toHaveLength(0);
+  }, 60_000);
+
+  it("ties the pictures only to work that reached the session", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")]);
+    const a = f.bot("甲"), k1 = d1.key("s1"), call = (task_id: string) => ({ bot_id: a, task_id, conversation_id: null });
+    const opened = await f.links.send(call("first"), k1, { text: "做", title: "一单" }, async () => undefined, undefined, "nex-shots-0123456789ab");
+    const tasks = () => JSON.parse(String(f.dispatch(String(opened.dispatchId))?.shots_tasks_json));
+    await expect(f.links.send(call("refused"), k1, { text: "再加一句" }, async () => { throw new CliOpError("device_offline"); })).rejects.toThrow();
+    expect(tasks()).toEqual(["first"]);
+    await expect(f.links.send(call("maybe"), k1, { text: "再加一句" }, async () => { throw new CliOpError("unknown"); })).rejects.toThrow();
+    expect(tasks()).toEqual(["first", "maybe"]);
+  }, 60_000);
 });
 
 describe("HTTP", () => {
@@ -2266,7 +2404,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
         -- Retain 100–102 and their unrelated tables and columns from the fixture.
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
         ${undoGroupDispatch}
-        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105);
+        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105,139,141);
       `);
       preStore.db.exec(preMergeBotLinkSchema);
       preStore.insert("schema_migrations", { version: 97, checksum: hash(preMergeBotLinkSchema), applied_at: at });
@@ -2313,6 +2451,12 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     expect(cols.has("delivery_attempts")).toBe(true);
     expect(preStore.get("SELECT id,title,prompt_hash,delivery_task_id,delivery_attempts FROM bot_cli_dispatches WHERE id='legacy-disp-1'"))
       .toEqual({ id: "legacy-disp-1", title: "升级前旧单", prompt_hash: null, delivery_task_id: null, delivery_attempts: 0 });
+
+    // The columns and triggers for pictures arrive with it.
+    expect(preStore.get("SELECT shots_dir,shots_off,shots_tasks_json,shots_json FROM bot_cli_dispatches WHERE id='legacy-disp-1'")).toEqual({ shots_dir: null, shots_off: 0, shots_tasks_json: "[]", shots_json: null });
+    for (const trigger of ["bot_dispatch_shots_removed", "bot_dispatch_shots_replaced"]) {
+      expect(preStore.get("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", trigger)).toBeDefined();
+    }
 
     // cli_agent_ops_session index exists.
     expect(preStore.get("SELECT name FROM sqlite_master WHERE type='index' AND name='cli_agent_ops_session'")?.name).toBe("cli_agent_ops_session");

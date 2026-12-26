@@ -19,12 +19,16 @@ const facts = `WITH facts AS (
     EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=r.task_id) hidden,
     EXISTS(SELECT 1 FROM tool_calls c JOIN approvals p ON p.tool_call_id=c.id WHERE c.task_id=t.id AND p.status='pending') pending,
     EXISTS(SELECT 1 FROM device_resource_leases l WHERE l.task_id=t.id) leased,
+    s.merged_at split_merged,s.stopped_at split_stopped,
+    CASE WHEN j.split_id IS NOT NULL THEN (SELECT v.id FROM transcript v WHERE v.conversation_id=j.conversation_id
+      AND (v.source_key LIKE 'html:%' OR v.source_key LIKE 'image:%') ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1) END visual_id,
     ${isExternalGroupConversationSql("j.conversation_id", "gp")} external_group,
     max(j.created_at,coalesce(j.progress_at,0),coalesce(t.created_at,0),coalesce(t.ended_at,0),coalesce(r.created_at,0),coalesce(j.stopped_at,0)) activity
   FROM agent_jobs j
   LEFT JOIN tasks t ON t.rowid=(SELECT q.rowid FROM tasks q WHERE q.conversation_id=j.conversation_id ORDER BY q.created_at DESC,q.rowid DESC LIMIT 1)
   LEFT JOIN agent_job_reports r ON r.rowid=(SELECT q.rowid FROM agent_job_reports q WHERE q.job_id=j.id ORDER BY q.created_at DESC,q.rowid DESC LIMIT 1)
   LEFT JOIN todos d ON d.id=j.todo_id AND d.deleted_at IS NULL
+  LEFT JOIN job_splits s ON s.id=j.split_id
   LEFT JOIN job_archive_state a ON a.job_id=j.id AND a.task_id=t.id AND t.ended_at IS NOT NULL
   WHERE j.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')
 ), stages AS (
@@ -40,7 +44,9 @@ const facts = `WITH facts AS (
     WHEN state='ready' THEN 'done' ELSE state END stage
   FROM facts
 ), jobs AS (
-  SELECT *, (stage IN ('done','dropped','stopped') OR archived_at IS NOT NULL) history FROM stages
+  -- The merged answer already told the user about a part that failed, so it is not open work any more.
+  SELECT *, (stage IN ('done','dropped','stopped') OR archived_at IS NOT NULL
+    OR (stage IN ('failed','blocked') AND restored_at IS NULL AND coalesce(coalesce(split_merged,split_stopped)>=round_end,0))) history FROM stages
 )`;
 
 function project(row: Row, running: (taskId: string) => boolean) {
@@ -66,6 +72,9 @@ function project(row: Row, running: (taskId: string) => boolean) {
     canStop: !row.history && ["running","queued","question","blocked"].includes(stage) && row.task_status !== "needs_reconciliation" && row.task_status !== "paused",
     externalGroup: row.external_group === 1,
     archiveAt: canArchive ? Math.max(Number(row.activity), Number(row.restored_at)) + duration! : null,
+    splitId: row.split_id == null ? null : String(row.split_id), splitPosition: row.split_position == null ? null : Number(row.split_position),
+    keptBotId: row.kept_bot_id == null ? null : String(row.kept_bot_id),
+    visualId: row.hidden || row.visual_id == null ? null : String(row.visual_id),
     archiveBatchId: archivedAt === null ? null : String(row.batch_id), archiveSource: archivedAt === null ? null : row.archive_source,
   };
 }
@@ -97,6 +106,8 @@ export class JobArchive {
     }
     return { jobs: [...active, ...recent].sort((a,b) => b.createdAt - a.createdAt), historyBotIds: [...history] };
   }
+
+  parts(splitId: string) { return this.query("split_id=? ORDER BY split_position", splitId); }
 
   openFor(botId: string, legacyOnly: boolean) {
     return this.query(`bot_id=? AND history=0 AND (?=0 OR NOT EXISTS(SELECT 1 FROM agent_topic_children ch WHERE ch.conversation_id=jobs.conversation_id))

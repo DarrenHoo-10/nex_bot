@@ -429,6 +429,7 @@ public final class WorkspaceStore {
         if changed { serial += 1; restartRefresh() }
     }
     @ObservationIgnored private var activeTopic: (bot: String, id: String)?
+    @ObservationIgnored private var latestEntryBotID: String?
     @ObservationIgnored private var needsLiveCatchUp = true
     @ObservationIgnored private var refreshQueued = false
     public private(set) var topicLiveReplies: [StreamingText] = []
@@ -536,7 +537,9 @@ public final class WorkspaceStore {
 
     private func armConversationEntry(_ botID: String) {
         let conv = conversation(for: botID)
-        if let bot = self.bot(botID), bot.unreadCount > 0 {
+        if latestEntryBotID == botID {
+            conv.prepareBottomEntry()
+        } else if let bot = self.bot(botID), bot.unreadCount > 0 {
             let mainUnread = max(0, bot.unreadCount - bot.topicUnreadCount)
             conv.prepareUnreadJump(readSeq: bot.readSeq, mainUnread: mainUnread, topicUnread: bot.topicUnreadCount)
         } else {
@@ -546,6 +549,7 @@ public final class WorkspaceStore {
 
     /// Chooses the open conversation and loads it.
     public func select(_ botID: String?) {
+        if latestEntryBotID != botID { latestEntryBotID = nil }
         // Choosing another contact (or none) leaves a search-result view; the open conversation keeps it. Use ``showLatest(botID:)``
         // to leave it deliberately.
         for (id, c) in conversations where id != botID && c.focusedMessageID != nil { leaveHistory(id, reload: false) }
@@ -599,6 +603,7 @@ public final class WorkspaceStore {
     /// Opens the conversation around a search hit: the window from 40 messages before it to 60 from it, see
     /// ``ConversationStore/focusedMessageID``. If the message is forgotten or archived meanwhile, the latest messages load instead.
     public func openSearchResult(_ match: ConversationMatch) {
+        latestEntryBotID = nil
         for (id, c) in conversations where id != match.botID && c.focusedMessageID != nil { leaveHistory(id, reload: false) }
         serial += 1
         let conv = conversation(for: match.botID)
@@ -610,6 +615,16 @@ public final class WorkspaceStore {
 
     /// Ends the search-result view of `botID` and loads the latest messages.
     public func showLatest(botID: String) { leaveHistory(botID) }
+
+    /// A tap is an explicit request for the latest reply, even for an already open chat.
+    public func openLatestChat(botID: String) {
+        leaveHistory(botID, reload: false)
+        latestEntryBotID = botID
+        if selectedBotID == botID { armConversationEntry(botID) }
+        else { select(botID) }
+        serial += 1
+        if started, chatVisible { restartRefresh() }
+    }
 
     /// Returns true when `botID` was in a search-result view.
     @discardableResult
@@ -857,6 +872,7 @@ public final class WorkspaceStore {
 
     /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
     public func stop() {
+        latestEntryBotID = nil
         libraryDeletions.flush()
         started = false; serial += 1
         midnightTask?.cancel(); midnightTask = nil
@@ -1160,10 +1176,18 @@ public final class WorkspaceStore {
         }
     }
 
+    private static func latestEntryTail(_ client: CoreClient, botID: String?) async -> Feed? {
+        guard let botID else { return nil }
+        return try? await client.feed(bot: botID)
+    }
+
     private func performReload() async throws {
         serial += 1
         let startedAt = serial, current = selectedBotID
         let topic = activeTopic.flatMap { $0.id.isEmpty ? nil : $0 }
+        let latestEntry = chatVisible && activeTopic == nil && current != nil && latestEntryBotID == current
+        let feedClient = client
+        async let tail = Self.latestEntryTail(feedClient, botID: latestEntry ? current : nil)
         let next = try await client.workspaceState(page: chatVisible ? "chat" : "tasks",
             botID: chatVisible ? topic?.bot ?? current : nil, conversationID: topic?.id, resources: visibleResources.sorted())
         guard startedAt == serial else { return }
@@ -1207,8 +1231,8 @@ public final class WorkspaceStore {
                 if selectedBotID != nil { scheduleRefresh(after: 0) }
                 return
             }
-            let memoryHit = target == nil && conv.loadedSync?.sameDurableStore(as: next.sync) == true
-            let cached = !memoryHit && target == nil ? await cachedHistory(for: current) : nil
+            let memoryHit = !latestEntry && target == nil && conv.loadedSync?.sameDurableStore(as: next.sync) == true
+            let cached = !latestEntry && !memoryHit && target == nil ? await cachedHistory(for: current) : nil
             guard request == serial, selectedBotID == current else { return }
             let cacheHit = cached?.sync.sameDurableStore(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
             let same = memoryHit || cacheHit
@@ -1219,7 +1243,11 @@ public final class WorkspaceStore {
             var feed: Feed?
             let refreshFrom = memoryHit ? conv.refreshFrom : nil
             if let refreshFrom { history.removeAll { $0.seq >= refreshFrom } }
-            if !same || target != nil || refreshFrom != nil || known?.bootId != next.sync.bootId || feedAfterAccept || advanced
+            if latestEntry, target == nil, let page = await tail,
+               page.sync.sameGeneration(as: next.sync), !page.sync.isOlder(than: next.sync),
+               (page.messages.last?.seq ?? 0) >= (next.historySeq ?? 0) {
+                feed = page
+            } else if !same || target != nil || refreshFrom != nil || known?.bootId != next.sync.bootId || feedAfterAccept || advanced
                 || (needsLiveCatchUp && (next.unfinishedTask(botID: current) != nil || !conv.streaming.isEmpty)) || next.sync.revision == nil {
                 do {
                     let after = refreshFrom.map { max(0, $0 - 1) } ?? (history.last?.seq ?? 0)
@@ -1265,7 +1293,9 @@ public final class WorkspaceStore {
                     nextTopics = conv.topics
                 }
             }
-            if target == nil, let nextBot {
+            if latestEntry {
+                conv.clearUnreadAnchor()
+            } else if target == nil, let nextBot {
                 let mainUnread = max(0, nextBot.unreadCount - nextBot.topicUnreadCount)
                 let topicUnread = max(0, nextBot.topicUnreadCount)
                 if conv.pendingUnreadReadSeq != nil || conv.pendingUnreadTopicCount > 0 {
@@ -1312,6 +1342,7 @@ public final class WorkspaceStore {
                 && !conv.messages.isEmpty
                 && (serverExpectsHistory || conv.hasAcceptedOptimisticMessages)
             conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: target == nil ? nextTopics : nil, preserveExistingIfEmpty: unexpectedEmptySnapshot)
+            if latestEntry { latestEntryBotID = nil }
             if target == nil, feed != nil, !unexpectedEmptySnapshot, let scope = diskCacheScope {
                 let page = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
                 Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: "history:" + current) }

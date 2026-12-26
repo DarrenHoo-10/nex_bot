@@ -17,6 +17,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 /// Root is the contacts list; chats, the approvals list, settings and the other pages are pushed on top.
 @MainActor @Observable
 final class Navigation {
+    let inbox = PhoneWaitingInbox()
     enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
     enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
     var groupTarget: NativeGroupTarget?
@@ -69,7 +70,7 @@ final class Navigation {
         }
     }
     private let workspace: WorkspaceStore
-    private let agents: CliAgentsModel
+    let agents: CliAgentsModel
     private var history = ConversationTabHistory()
     /// The Agent list is unmounted while another tab is in front. Its grouped directory waits here for the return.
     @ObservationIgnored private(set) var agentDirectory = AgentSessionList.DirectoryCache()
@@ -147,9 +148,10 @@ final class Navigation {
             }) {
                 if target != nil {
                     closeTopic(botID: id)
-                    workspace.showLatest(botID: id)
+                    workspace.openLatestChat(botID: id)
+                } else {
+                    workspace.select(id)
                 }
-                workspace.select(id)
                 openChat(id, clearTopic: target != nil)
             }
         case .agent:
@@ -200,6 +202,29 @@ final class Navigation {
                 path = [.chat(botID)]
             }
         }
+    }
+
+    /// A decision belongs to the originating chat, even when opened from the Agent board.
+    func openWaitingDispatch(_ item: WaitingItem) -> Bool {
+        guard let source = item.dispatchSource(workspace) else { return false }
+        let botID = source.bot.id
+        let feed = workspace.collaborations
+        selectTab(.bot, target: botID)
+        if let work = feed.byID[source.id] {
+            feed.jump = work
+            if let group = work.group { groupTarget = NativeGroupTarget(id: group.id) }
+        } else {
+            // Attention can arrive before the first collaboration snapshot.
+            let scope = workspace.agentWorkspaceScope
+            Task {
+                await feed.load(.bot(botID), client: workspace.client)
+                guard workspace.agentWorkspaceScope == scope, rootTab == .bot, currentBotID == botID,
+                      groupTarget == nil, let work = feed.byID[source.id], work.botId == botID else { return }
+                feed.jump = work
+                if let group = work.group { groupTarget = NativeGroupTarget(id: group.id) }
+            }
+        }
+        return true
     }
 
     func closeTopic(botID: String) {

@@ -31,17 +31,13 @@ struct MainView: View {
     @State private var pinnedSessions: AgentPinnedSessionsStore
     @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let inspectorWidth: CGFloat = 296
+    @State private var collaboration = CollaborationPresentation()
     private let collapsedRailWidth: CGFloat = 64
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
         _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope }))
         _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
-    }
-
-    private var panelOpen: Bool {
-        ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
     }
 
     private var railPeekAnimation: Animation {
@@ -249,14 +245,18 @@ struct MainView: View {
                   ui.page == .conversation, workspace.state != nil else { return nil }
             return AgentUI.shared.pastedTextCards[pastedPreview.botID]?.first { $0.id == pastedPreview.cardID }
         }()
-        let hasRightDrawer = reading || previewingCard != nil
+        let member = ui.page == .conversation && collaboration.target?.item.botId == workspace.selectedBotID
+            ? collaboration.target : nil
         let showPinnedPane = !visiblePinnedSessions.isEmpty
         let contentWidth = max(320, windowWidth)
         let readerWidth = min(560, max(248, contentWidth * 0.32))
         let pinnedWidth = min(540, max(320, contentWidth * 0.38))
-        let allowsInspector = !hasRightDrawer || contentWidth >= 1380
+        let wantsDrawer = reading || previewingCard != nil
+        let allowsInspector = !wantsDrawer || contentWidth >= 1380
+        // A narrow window gives the member priority without clearing the reader or changing the inspector preference.
+        let hasRightDrawer = wantsDrawer && (member == nil || allowsInspector)
         // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
-        let reserved = ui.inspectorVisible ? inspectorWidth : 0
+        let reserved = ui.inspectorVisible || member != nil ? InspectorView.columnWidth : 0
         let required = showPinnedPane
             ? max(340 + reserved, 260 + pinnedWidth)
             : hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
@@ -305,7 +305,10 @@ struct MainView: View {
                                     } else {
                                         FinanceTopicsView(workspace: workspace, botID: id).id(id)
                                     }
-                                } else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
+                                } else {
+                                    ConversationView(workspace: workspace, botID: id, collaboration: collaboration,
+                                                     showsInspectorToggle: allowsInspector && member == nil).id(id)
+                                }
                             } else if workspace.bots.isEmpty && workspace.state != nil {
                                 NoAgentsWelcome()
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -340,13 +343,13 @@ struct MainView: View {
             .environment(\.macRailExpand, railExpandAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background((ui.page == .conversation || ui.page == .agents ? Theme.canvas : Theme.card).ignoresSafeArea())
-            if reading, let reader {
+            if hasRightDrawer, reading, let reader {
                 ChatFileReader(workspace: workspace, botID: reader.botID, target: reader.target) { AgentUI.shared.reader = nil }
                     .id(reader.target)
                     .frame(width: readerWidth)
                     .padding(.top, topInset)
                     .overlay(alignment: .leading) { Divider() }
-            } else if let previewingCard, let botID = pastedPreview?.botID {
+            } else if hasRightDrawer, let previewingCard, let botID = pastedPreview?.botID {
                 PastedTextPreviewPane(
                     card: previewingCard,
                     surface: .chat,
@@ -368,15 +371,21 @@ struct MainView: View {
                 .padding(.top, topInset)
                 .overlay(alignment: .leading) { Divider() }
             }
-            if panelOpen, allowsInspector, let id = workspace.selectedBotID {
-                InspectorView(workspace: workspace, botID: id)
-                    .frame(width: inspectorWidth)
-                    .padding(.top, topInset)
-                    .background(Theme.card.ignoresSafeArea())
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(Theme.border).frame(width: 1)
+            if ui.page == .conversation, let id = workspace.selectedBotID, workspace.bot(id) != nil,
+               member != nil || (ui.inspectorVisible && allowsInspector) {
+                Group {
+                    if let member {
+                        CollaborationPanel(workspace: workspace, presentation: collaboration, target: member) {
+                            AgentNotifier.shared.onOpenCliSession?($0)
+                        }
+                        .id(member.id)
+                        .environment(\.scenePhase, groupPresentation.isPresented ? .inactive : scenePhase)
+                    } else {
+                        InspectorView(workspace: workspace, botID: id)
                     }
-                    .transition(trailingDrawerTransition)
+                }
+                .macInspectorColumn(topInset: topInset)
+                .transition(trailingDrawerTransition)
             }
             if showPinnedPane {
                 AgentPinnedSessionsPane(
@@ -545,8 +554,7 @@ struct MainView: View {
                 groupPresentation.target = nil
                 ui.closeTopic(botID: botID)
                 ui.page = .conversation
-                workspace.showLatest(botID: botID)
-                workspace.select(botID)
+                workspace.openLatestChat(botID: botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
                 groupPresentation.target = nil
@@ -556,6 +564,7 @@ struct MainView: View {
                 ui.agentComposing = nil
                 agents.start()
                 agents.select(key)
+                agents.refreshForNotification(key)
             }
             workspace.onNotify = { title, body, botID, kind in
                 AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
@@ -594,6 +603,7 @@ struct MainView: View {
             if let next { preferences.selectedAgentID = next }
         }
         .onChange(of: workspace.agentWorkspaceScope) { old, new in
+            collaboration.close()
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
             if old != new { ui.openTopics.removeAll() }

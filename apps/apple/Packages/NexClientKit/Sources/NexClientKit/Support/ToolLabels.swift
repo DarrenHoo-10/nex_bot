@@ -67,6 +67,8 @@ public enum ToolLabels {
         "skill.update": "修改自定义技能",
         "skill.delete": "删除自定义技能",
         "job.start": "交给后台任务",
+        "job.split": "拆开同时做",
+        "job.keep": "留下帮手",
         "job.list": "查看后台任务",
         "job.message": "转交给后台任务",
         "job.stop": "停止后台任务",
@@ -78,6 +80,7 @@ public enum ToolLabels {
         "cli.send": "发给 Agent 会话",
         "cli.interrupt": "中断 Agent 会话",
         "cli.review": "验收派活",
+        "cli.status": "查看派活进度",
         "cli.approve": "审批 Agent 权限",
         "plan.propose": "提出任务计划",
     ]
@@ -129,6 +132,8 @@ public enum ToolLabels {
         "skill.update": "正在修改自定义技能",
         "skill.delete": "正在删除自定义技能",
         "job.start": "正在交给后台任务",
+        "job.split": "正在拆开",
+        "job.keep": "正在留下帮手",
         "job.list": "正在查看后台任务",
         "job.message": "正在转交给后台任务",
         "job.stop": "正在停止后台任务",
@@ -140,6 +145,7 @@ public enum ToolLabels {
         "cli.send": "正在发给 Agent 会话",
         "cli.interrupt": "正在中断 Agent 会话",
         "cli.review": "正在验收派活",
+        "cli.status": "正在查看派活进度",
         "cli.approve": "正在审批 Agent 权限",
     ]
     static let approvalTitles: [String: String] = [

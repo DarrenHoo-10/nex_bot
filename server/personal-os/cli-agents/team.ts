@@ -280,6 +280,8 @@ interface WorkerSessionSnapshot {
   session?: CliSessionView;
   pending?: CliRequestView;
   waiting: boolean;
+  engaged: boolean;
+  reviewerResult?: Row[string];
 }
 
 function asRec(value: unknown): Record<string, unknown> {
@@ -1196,8 +1198,7 @@ export class CliAgentTeamScheduler {
 
   /** Same projection as nex status, using the card's batch of eligible sessions and visible requests.
    * Do not re-read a reused session for an ended run. Task rounds start at one and advance on follow-up. */
-  dispatchWorkerView(row: Row, dispatchId: string, snapshot: WorkerSessionSnapshot) {
-    const task = this.workerTask(String(row.run_id), String(row.id));
+  dispatchWorkerView(row: Row, dispatchId: string, snapshot: WorkerSessionSnapshot, task?: Row) {
     const worker = this.workerView(row, { dispatchId }, task ?? null, snapshot);
     if (!worker.summary && task?.result) worker.summary = extractResultSummary(this.store, task.result);
     if (!worker.role && task?.role) worker.role = String(task.role);
@@ -1242,7 +1243,7 @@ export class CliAgentTeamScheduler {
       status = latestTask?.status === "failed" ? "failed" : "reported";
     } else if (dispStatus === "running" || (liveSession?.online && liveSession.state === "running")) status = "running";
     else status = "reported";
-    const unused = status === "stopped" && !this.workerEngaged(runId, workerId);
+    const unused = status === "stopped" && !(snapshot ? snapshot.engaged : this.workerEngaged(runId, workerId));
     const stats: CliTeamWorkerStats = {};
     // A dependency may wait long before its dispatch. Follow-ups have their own clock.
     if (latestTask?.assignment_id) {
@@ -1262,7 +1263,10 @@ export class CliAgentTeamScheduler {
     return {
       id: workerId,
       runId,
-      ...this.reviewView(workerId, runId),
+      ...(snapshot ? teamReviewView({
+        phase: row.phase, reviewRound: row.review_round, reviewRounds: row.max_rounds,
+        reviewIssues: this.decryptJson<StoredTaskResult>(snapshot.reviewerResult)?.findings ?? [],
+      }) : this.reviewView(workerId, runId)),
       ...link,
       ...(latestTask ? { taskId: String(latestTask.id) } : {}),
       name: String(row.name),
@@ -3132,6 +3136,7 @@ export class CliAgentTeamScheduler {
       if (claimed !== 1) {
         return { ok: false, error: "该任务已被其他调度领取", alreadyClaimed: true };
       }
+      this.store.run("UPDATE cli_team_workers SET progress_note=NULL,progress_at=NULL WHERE id=?", workerId);
       this.store.insert("cli_team_dispatches", {
         id: dispatchId,
         task_id: taskId,
@@ -4592,6 +4597,9 @@ export class CliAgentTeamScheduler {
       this.scheduleDeliveryScan();
       if (decision === "accept") await this.launchReadyTasks(runId);
     }
+    this.store.run(`UPDATE cli_team_mail SET payload_json=json_set(payload_json,'$.decidedAt',?)
+      WHERE run_id=? AND type='escalation' AND sender='nex' AND json_extract(payload_json,'$.assignmentId')=?`,
+      this.clock(), runId, gate.decision_id);
     this.store.audit("team.decide", "cli_team_worker", String(worker.id), {
       runId,
       decision,
@@ -5106,6 +5114,7 @@ export class CliAgentTeamScheduler {
         subject: taskTitle,
         body: gate && outcome === "succeeded" ? `第 ${gate.round} 轮审查通过。\n${body}` : body,
         payload: {
+          assignmentId: task.assignment_id,
           cardKind: isReview ? "review" : "report",
           outcome,
           actorEngine: String(worker.engine),
@@ -5214,7 +5223,8 @@ export class CliAgentTeamScheduler {
     const text = asStr(args.text ?? args.body, 2000).trim();
     if (!text) return { ok: false, error: "缺少进度内容：`nex note --text <进度>`" };
     const ts = this.clock();
-    this.store.run("UPDATE cli_team_workers SET updated_at=? WHERE id=?", ts, String(worker.id));
+    this.store.run("UPDATE cli_team_workers SET progress_note=?,progress_at=?,updated_at=? WHERE id=?",
+      this.store.encrypt(text), ts, ts, worker.id);
     this.store.audit("team.note", "cli_team_worker", String(worker.id), {
       actor: `team:${String(run.id)}:${String(worker.name)}`,
       length: text.length,
@@ -7860,7 +7870,7 @@ export class CliAgentTeamScheduler {
 
   private reopenWorkerFollowUp(runId: string, workerId: string, taskId: string, ts: number, spec: FollowUpSpec): void {
     const dispatchId = id();
-    this.store.run("UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=?", ts, workerId);
+    this.store.run("UPDATE cli_team_workers SET status='active', progress_note=NULL, progress_at=NULL, updated_at=? WHERE id=?", ts, workerId);
     this.store.run("UPDATE cli_team_tasks SET status='running', rounds=rounds+1, updated_at=? WHERE id=?", ts, taskId);
     this.store.insert("cli_team_dispatches", {
       id: dispatchId,
@@ -7899,7 +7909,8 @@ export class CliAgentTeamScheduler {
     try {
       for (const req of this.hub.requests(sessionKey, { includeHidden: true })) {
         if (!req.tool.startsWith("nexbot:")) {
-          try { void this.hub.answer(actor, req.id, "deny", undefined, reason).catch(() => undefined); }
+          // Each answer and the subsequent interrupt need the same session lock.
+          try { await this.hub.answer(actor, req.id, "deny", undefined, reason); }
           catch { /* Already closed or disconnected. */ }
         }
       }

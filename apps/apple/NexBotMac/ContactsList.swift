@@ -430,13 +430,14 @@ struct ContactsList: View {
             ForEach(bots) { bot in
                 let selected = ui.page == .conversation && workspace.selectedBotID == bot.id
                 let appearance = AgentAppearance.of(bot, firstID: firstID)
-                Button {
+                let select = {
                     ui.closeTopic(botID: bot.id)
                     ui.page = .conversation
                     preferences.selectedAgentID = bot.id
                     workspace.showLatest(botID: bot.id)
                     workspace.select(bot.id)
-                } label: {
+                }
+                Button(action: select) {
                     if collapsed {
                         DockRow(bot: bot, appearance: appearance, state: workspace.companionState(bot.id), selected: selected)
                     } else {
@@ -454,6 +455,9 @@ struct ContactsList: View {
                 .help(collapsed ? bot.name : "")
                 .accessibilityLabel(bot.name)
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                if !collapsed {
+                    CollaborationJobs(workspace: workspace, scope: .bot(bot.id), select: select)
+                }
             }
         }
     }
@@ -956,9 +960,9 @@ struct ContactRow: View {
                 }
                 HStack(spacing: 6) {
                     let work = workspace.collaborationLine(.bot(bot.id))
-                    if let work, work.waiting || phrase.isEmpty {
-                        Text(work.text).font(Theme.font(12.5)).foregroundStyle(work.waiting ? Theme.approval : Theme.muted).lineLimit(1)
-                    } else if !phrase.isEmpty {
+                    if let work {
+                        Text(work).font(Theme.font(12.5)).foregroundStyle(Theme.approval).lineLimit(1)
+                    } else if !phrase.isEmpty && workspace.collaborations.open(.bot(bot.id)).isEmpty {
                         Text(phrase).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                     } else {
                         Text(Self.preview(bot)).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)

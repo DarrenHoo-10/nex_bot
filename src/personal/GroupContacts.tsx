@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
+import type { BotCollaboration } from "../../shared/bot-collaboration";
 import type { PersonalGroup } from "../../shared/personal-groups";
 import { api, type RecordRow } from "./api";
 import type { Appearance } from "./avatars/appearance";
 import { AgentAvatar } from "./components/AgentAvatar";
+import { ContactJobRows } from "./components/ContactSidebar";
 import { UserAvatar } from "./components/UserAvatar";
+import { cleanGroupPreview } from "./group-discuss";
 import { PRIVACY_CHANGE } from "./workspace-sync";
 import "./groups.css";
 
@@ -180,7 +183,7 @@ function GroupSearch({
           />
           <span className="contact-item-copy">
             <strong>{hit.name}</strong>
-            <small>{hit.content.slice(0, 90)}</small>
+            <small>{cleanGroupPreview(hit.content).slice(0, 90)}</small>
           </span>
         </button>
       ))}
@@ -195,8 +198,8 @@ function GroupLoadError({ text }: { text: string }) {
 
 function GroupLine({ group, work }: { group: PersonalGroup; work?: { text: string; wait: boolean } }) {
   if (group.archived) return <span>已归档</span>;
-  if (work) return <span className={work.wait ? "is-waiting" : "is-working"}>{work.wait ? `等你决定：${work.text}` : work.text}</span>;
-  return <span>{group.preview.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ")}</span>;
+  if (work?.wait) return <span className="is-waiting">等你定：{work.text}</span>;
+  return <span>{cleanGroupPreview(group.preview ?? "")}</span>;
 }
 
 export function GroupContacts({
@@ -208,11 +211,15 @@ export function GroupContacts({
   collapsed,
   open,
   work,
+  jobsByOwner,
+  onOpenCollaboration,
 }: {
   appearances: ContactAppearances;
   visible: boolean;
   /** What the Agents working for a group are doing, by `group:<id>`. */
   work?: ReadonlyMap<string, { text: string; wait: boolean }>;
+  jobsByOwner?: ReadonlyMap<string, BotCollaboration[]>;
+  onOpenCollaboration?(item: BotCollaboration): void;
   initial: string;
   selected?: string;
   query: string;
@@ -228,25 +235,35 @@ export function GroupContacts({
       {!!groups.length && (
         <section>
           {!collapsed && <div className="sidebar-section-title">群组</div>}
-          {groups.map((g) => (
-            <button
-              key={g.id}
-              className={`contact-item ${selected === g.id ? "is-selected" : ""}`}
-              title={g.name}
-              onClick={() => open(g.id)}
-            >
-              <GroupAvatar group={g} appearances={appearances} initial={initial} />
-              {!collapsed && (
-                <span className="contact-item-copy">
-                  <strong>{g.name}</strong>
-                  <span className="contact-item-preview">
-                    <GroupLine group={g} work={work?.get(`group:${g.id}`)} />
-                    {g.unread > 0 && <b className="contact-unread">{g.unread}</b>}
-                  </span>
-                </span>
-              )}
-            </button>
-          ))}
+          {groups.map((g) => {
+            const ownerJobs = !collapsed ? jobsByOwner?.get(`group:${g.id}`) : undefined;
+            return (
+              <Fragment key={g.id}>
+                <button
+                  className={`contact-item ${selected === g.id ? "is-selected" : ""}`}
+                  title={g.name}
+                  onClick={() => open(g.id)}
+                >
+                  <GroupAvatar group={g} appearances={appearances} initial={initial} />
+                  {!collapsed && (
+                    <span className="contact-item-copy">
+                      <strong>{g.name}</strong>
+                      <span className="contact-item-preview">
+                        <GroupLine group={g} work={work?.get(`group:${g.id}`)} />
+                        {g.unread > 0 && <b className="contact-unread">{g.unread}</b>}
+                      </span>
+                    </span>
+                  )}
+                </button>
+                <ContactJobRows
+                  ownerName={g.name}
+                  jobs={ownerJobs}
+                  onOpenJob={onOpenCollaboration}
+                  onOpenOwner={() => open(g.id)}
+                />
+              </Fragment>
+            );
+          })}
         </section>
       )}
       {query.trim() && (

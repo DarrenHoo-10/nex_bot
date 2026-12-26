@@ -722,6 +722,32 @@ extension CoreClient {
         return try await postCliMessage("/send", body: body)
     }
 
+    /// Keep the receipt and error code for in-chat steering. Only an explicit turn
+    /// refusal may cause a second send. A timeout might have already delivered it.
+    public func cliInterject(key: CliSessionKey, text: String, working: Bool, id: String) async throws -> String? {
+        guard text.utf8.count <= Self.cliMaxSendBytes else { throw CoreError(kind: .http, message: "内容太长") }
+        let refused = ["busy", "turn_changed", "conflict"]
+        var queued = false
+        let result: CliSendResult
+        do {
+            let body = CliSendBody(key: key, text: text, delivery: working ? "steer" : "send", clientMessageId: id, requestId: id)
+            let receipt = try await postCliMessage("/send", body: body)
+            if let code = receipt.errorCode, refused.contains(code) {
+                throw CoreError(kind: .http, message: "无法插话", code: code)
+            }
+            result = receipt
+        } catch let error as CoreError where refused.contains(error.code ?? "") {
+            queued = true
+            let queuedID = id + "-queue"
+            result = try await cliEnqueue(key: key, text: text, clientMessageId: queuedID, requestId: queuedID)
+        }
+        guard result.errorCode == nil, result.dispatched || result.enqueued else {
+            throw CoreError(kind: .http, message: result.failureMessage ?? (result.status == "uncertain" ? "送达状态未知" : "没有发出去"))
+        }
+        if result.held == true { return CliSendResult.heldNote }
+        return queued || result.delivery == "queue" || result.enqueued || result.nativeQueued == true ? "这一轮结束后送达" : nil
+    }
+
     /// Returns a notice when the message did not join the running turn.
     public func cliSteer(key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
         let body = CliSendBody(key: key, text: text, delivery: "steer", clientMessageId: UUID().uuidString, requestId: UUID().uuidString, questionId: questionId, interruptWaiting: interruptWaiting ? true : nil)

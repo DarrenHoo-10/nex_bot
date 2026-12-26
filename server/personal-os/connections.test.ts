@@ -90,6 +90,8 @@ describe('Model providers (供应商)', () => {
     await expect(f.request('models/list', { connectionId: second })).resolves.toMatchObject({ models: expect.any(Array) });
     // A stale version is refused; the key stays when left empty.
     const version = state.connections[1].version;
+    await expect(f.request('connections/save', { id: second, version, name: '第二家', provider: 'openai', endpoint: f.first.origin + '/other' })).rejects.toThrow('重新填写 API Key');
+    expect(f.app.store.connection(second)?.endpoint).toBe(f.second.origin + '/v1');
     await expect(f.request('connections/save', { id: second, version: version - 1, name: '改名', provider: 'openai', endpoint: f.second.origin + '/v1' })).rejects.toThrow('其他设备');
     await f.request('connections/save', { id: second, version, name: '改名', provider: 'openai', endpoint: f.second.origin + '/v1' });
     expect(f.app.store.connectionSecret(second)?.apiKey).toBe('synthetic-second');

@@ -2790,6 +2790,22 @@ export class CliAgentHub {
     return rows.map((row) => this.decodeCachedItem(row.body));
   }
 
+  /** Read the same short tails for a whole collaboration list in one local query. */
+  recentItemsByKey(keys: string[], limit: number) {
+    const tails = new Map<string, CliItem[]>();
+    if (!keys.length) return tails;
+    for (const row of this.store.all(`SELECT selected.value AS session_key, (
+      SELECT json_group_array(body) FROM (
+        SELECT body,seq,ts,rowid AS slot FROM cli_agent_conversation WHERE session_key=selected.value
+        UNION ALL SELECT body,seq,ts,rowid AS slot FROM cli_agent_items AS raw WHERE session_key=selected.value AND NOT EXISTS (
+          SELECT 1 FROM cli_agent_conversation AS c WHERE c.session_key=raw.session_key AND c.item_id=raw.item_id)
+        ORDER BY seq DESC,ts DESC,slot DESC LIMIT ?
+      )) AS bodies FROM json_each(?) selected`, limit, JSON.stringify(keys))) {
+      tails.set(String(row.session_key), (JSON.parse(String(row.bodies)) as string[]).map(body => this.decodeCachedItem(body)));
+    }
+    return tails;
+  }
+
   /** Re-broadcasts visible pending requests for a session and refreshes summary counts. */
   publishRequests(key: string): void {
     if (this.closed) return;
@@ -4327,6 +4343,22 @@ export class CliAgentHub {
   sessionsByKey(keys: string[]): CliSessionView[] {
     const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(keys));
     return rows.map(row => this.view(row));
+  }
+
+  startingSessions(keys: string[]) {
+    const paths = new Map(this.store.all(`SELECT session_key,cwd FROM cli_agent_workbench
+      WHERE deleted_at IS NULL AND session_key IN (SELECT value FROM json_each(?))`, JSON.stringify(keys))
+      .map(row => [String(row.session_key), row.cwd]));
+    const waiting = new Set<string>(this.requests(undefined, { includeHidden: true }).map(r => r.key));
+    return keys.flatMap((key): CliSessionView[] => {
+      const parsed = parseCliKey(key);
+      const cwd = this.startedCwds.get(key) ?? paths.get(key);
+      if (!parsed || typeof cwd !== "string") return [];
+      return [{
+        key: asKey(key), deviceId: parsed.deviceId, engine: parsed.engine, nativeId: parsed.nativeId, configDir: "", cwd, title: "",
+        state: waiting.has(key) ? "waiting" : "idle", online: this.isDeviceOnline(parsed.deviceId), hidden: false, lastActivityAt: 0,
+      }];
+    });
   }
 
   /** A session that was started but is not listed yet, with whatever its CLI asks first. Undefined once it is listed. */

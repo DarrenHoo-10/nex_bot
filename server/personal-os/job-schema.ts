@@ -63,3 +63,21 @@ WHEN NEW.ended_at IS NOT NULL AND EXISTS(SELECT 1 FROM todos WHERE task_id=NEW.i
  version=version+1,updated_at=NEW.ended_at WHERE task_id=NEW.id AND status='running';
 END;
 `;
+
+// v140. One request split into parts that run at the same time. Each part is an ordinary job; the split keeps them
+// together, so the chat shows one card and the main chat answers once when every part has ended. Helpers are gone
+// with their part; kept_bot_id is the lasting assistant the user made of one.
+export const jobSplitSchema = `
+CREATE TABLE job_splits (
+ id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES agent_inboxes(bot_id),
+ conversation_id TEXT NOT NULL REFERENCES conversations(id), origin_task_id TEXT REFERENCES tasks(id),
+ title TEXT NOT NULL, source_key TEXT NOT NULL UNIQUE,
+ stopped_at INTEGER, merged_at INTEGER, created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX job_splits_open ON job_splits(created_at) WHERE merged_at IS NULL AND stopped_at IS NULL;
+ALTER TABLE agent_jobs ADD COLUMN split_id TEXT REFERENCES job_splits(id);
+ALTER TABLE agent_jobs ADD COLUMN split_position INTEGER;
+ALTER TABLE agent_jobs ADD COLUMN kept_bot_id TEXT REFERENCES bots(id);
+CREATE INDEX agent_jobs_split ON agent_jobs(split_id,split_position) WHERE split_id IS NOT NULL;
+CREATE TRIGGER sync_job_splits_UPDATE AFTER UPDATE ON job_splits BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;
+`;

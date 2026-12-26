@@ -12,6 +12,7 @@ import { assertFixtureChildPathSafe, isPrivateOrigin, resolveFixtureUserData, re
 import { ClientDevice } from "./nex-client-device.mjs";
 import {
   ClientDaemonController,
+  canRepairDefaultInstallProfile,
   createAuthoritativeSessionApplier,
   createWindowsLogoutCoordinator,
   createWindowsQuitCoordinator,
@@ -70,6 +71,7 @@ app.setPath("userData", effectiveUserData);
 if (process.platform === "win32") app.setAppUserModelId(activeAppUserModelId);
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
 let device, daemon, daemonModule, dpapiCodec, updater, tray, quitting = false, shuttingDown = false, installing = false;
+let waitingForUpdateIdle = false, quitRequest;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
 // The phone-code and browser sign-ins opened by client:login-start; their binding tokens never leave this process.
 let pendingSms, pendingBrowser, pendingChoice, choiceTimer;
@@ -111,7 +113,7 @@ const quitApp = () => {
 };
 // Tray "退出 NexBot" asks the user BEFORE touching tray or arming hardExitTimer; Cancel has ZERO side effects (§4.1 / S2.41).
 const requestUserQuit = createWindowsQuitCoordinator({
-  isBusy: () => quitting || shuttingDown || installing,
+  isBusy: () => quitting || shuttingDown || (installing && !waitingForUpdateIdle),
   hasActiveSessionOrDaemon: async () => {
     const hasActiveDaemon = daemon
       ? await daemon.hasActiveBackgroundDaemon().catch(() => Boolean(saved))
@@ -890,13 +892,15 @@ else {
             ? floating.close()
             : floating.open(undefined, { hideMain: window.isVisible() && (window.isFullScreen() || window.isMaximized()) }),
         } : undefined,
-        onQuit: () => { void requestUserQuit(); },
+        onQuit: () => {
+          quitRequest ??= requestUserQuit().finally(() => { quitRequest = undefined; });
+        },
       });
     } catch {
       tray = undefined;
     }
     window.on("close", (event) => {
-      if (quitting || shuttingDown || installing || !tray) return;
+      if (quitting || shuttingDown || (installing && !waitingForUpdateIdle) || !tray) return;
       event.preventDefault();
       tray.hide(window);
     });
@@ -938,6 +942,60 @@ else {
       powerMonitor.on("resume", () => checkBackground(true));
     }
 
+    const defaultInstall = process.platform === "win32" && app.isPackaged && !fixtureMode && !profile && effectiveUserData === productionUserData;
+    const installProfile = { installDir, profileDir: effectiveUserData };
+    // A local click and a remote upgrade share one handoff. Keep the original
+    // request alive while a daemon-owned turn finishes without blocking new work.
+    const prepareClientHandoff = (prepared, report) => {
+      const epoch = loginEpoch;
+      const login = daemon?.sessionSnapshot();
+      let lastReport = Date.now();
+      return prepareWindowsUpdateHandoff({
+        daemonModule,
+        installDir,
+        fallbackProfileDir: effectiveUserData,
+        targetVersion: prepared.offer.version,
+        currentVersion: app.getVersion(),
+        runtime: resolvedDaemonRuntime,
+        downloadedInstaller: prepared.file,
+        currentExe: process.execPath,
+        pid: process.pid,
+        argv: process.argv,
+        fixtureMode,
+        requireCodeSignature: resolveRequireCodeSignature({
+          isPackaged: app.isPackaged,
+          fixtureMode,
+          manifestSigned: resolvedDaemonRuntime.manifestSigned,
+          winIpcHelper: resolvedDaemonRuntime.winIpcHelper,
+          exePath: process.execPath,
+        }),
+        idleWait: {
+          stillCurrent: () => {
+            const current = daemon?.sessionSnapshot();
+            return !quitting && !shuttingDown && installing && loginEpoch === epoch &&
+              current?.state === login?.state && current?.loginGeneration === login?.loginGeneration &&
+              current?.origin === login?.origin && updater.readyFile === prepared.file &&
+              !!updater.readyOffer && updater.sameOffer(updater.readyOffer, prepared.offer);
+          },
+          verifyInstaller: async () => {
+            // A quit prompt opened while waiting owns the next decision, including stop-all.
+            waitingForUpdateIdle = false;
+            if (quitRequest) await quitRequest;
+            if (await updater.matchesFile(prepared.file, prepared.offer)) return true;
+            updater.clearReady();
+            updater.set("error", { error: "更新文件已丢失或损坏，请重新检查更新", progress: undefined });
+            return false;
+          },
+          onWaiting: async () => {
+            waitingForUpdateIdle = true;
+            // Core expires silent remote upgrades. Refresh only the original request.
+            if (!report || Date.now() - lastReport < 60_000) return;
+            lastReport = Date.now();
+            await report({ phase: "installing", targetVersion: prepared.offer.version, progress: 1 });
+          },
+        },
+      }).finally(() => { waitingForUpdateIdle = false; });
+    };
     remoteUpgradeRunner = async (req) => {
       const requestId = req.requestId;
       const report = async (status) => {
@@ -999,32 +1057,35 @@ else {
           maybeExitHeadless();
           return;
         }
+        if (req.confirmDefaultProfileFor) {
+          // The daemon consumed a one-shot confirmation for the previous failed
+          // request. Recheck the active login, package and profile before handoff.
+          const confirm = () => {
+            const snap = daemon?.sessionSnapshot();
+            return defaultInstall && !!daemonModule && !!resolvedDaemonRuntime && !shuttingDown && !quitting
+              && snap?.state === "active" && snap.origin === req.origin && snap.expiresAt > Date.now()
+              && snap.loginGeneration === req.repairLoginGeneration && prepared.offer?.version === req.targetVersion;
+          };
+          if (!confirm() || !await repairDefaultInstallProfile({ ...installProfile, confirm })) {
+            throw new Error("安装登记或更新状态已变化，请刷新后重试");
+          }
+          if (!await updater.matchesFile(prepared.file, prepared.offer)) {
+            updater.clearReady();
+            throw new Error("更新文件已丢失或损坏，请重新检查更新");
+          }
+        }
         if (daemonModule && resolvedDaemonRuntime) {
-          const requireCodeSignature = resolveRequireCodeSignature({
-            isPackaged: app.isPackaged,
-            fixtureMode,
-            manifestSigned: resolvedDaemonRuntime.manifestSigned,
-            winIpcHelper: resolvedDaemonRuntime.winIpcHelper,
-            exePath: process.execPath,
-          });
-          const handoff = await prepareWindowsUpdateHandoff({
-            daemonModule,
-            installDir,
-            fallbackProfileDir: effectiveUserData,
-            targetVersion: prepared.offer?.version ?? app.getVersion(),
-            currentVersion: app.getVersion(),
-            runtime: resolvedDaemonRuntime,
-            downloadedInstaller: prepared.file,
-            currentExe: process.execPath,
-            pid: process.pid,
-            argv: process.argv,
-            fixtureMode,
-            requireCodeSignature,
-          });
+          const handoff = await prepareClientHandoff(prepared, report);
           if (!handoff.ok) {
             installing = false;
-            updater.restoreReady(handoff.error || "更新已延后");
-            await report({ phase: "failed", error: handoff.error || "更新已延后" });
+            const missing = handoff.error === "registry_missing_on_used_install";
+            const repairable = missing && defaultInstall && canRepairDefaultInstallProfile(installProfile);
+            const message = missing ? "安装登记不完整，请在本机确认数据目录后更新" : handoff.error || "更新已延后";
+            updater.restoreReady(message);
+            await report({
+              phase: "failed", error: repairable ? handoff.error : message,
+              ...(repairable ? { canRepairDefaultProfile: true, targetVersion: prepared.offer.version } : {}),
+            });
             maybeExitHeadless();
             return;
           }
@@ -1345,6 +1406,7 @@ else {
     ipcMain.handle("client:update-check", (event) => {
       validate(event);
       if (!updater) return unsupportedUpdate();
+      if (installing || activeRemoteUpgrade) return updater.state();
       const target = origin ?? saved?.origin;
       if (!target) throw new Error("请先连接服务");
       return updater.check(target, { background: false });
@@ -1352,7 +1414,7 @@ else {
     ipcMain.handle("client:update-install", async (event) => {
       validate(event);
       if (!updater) throw new Error("更新尚未就绪");
-      if (installing) return;
+      if (installing || activeRemoteUpgrade) return;
       installing = true;
       const target = origin ?? saved?.origin;
       let prepared;
@@ -1369,11 +1431,10 @@ else {
       try {
         if (daemonModule && resolvedDaemonRuntime) {
           // Only an explicit install from the default profile may repair a lost registration.
-          if (process.platform === "win32" && app.isPackaged && !fixtureMode && !profile && effectiveUserData === productionUserData) {
+          if (defaultInstall) {
             let confirmedRepair;
             await repairDefaultInstallProfile({
-              installDir,
-              profileDir: effectiveUserData,
+              ...installProfile,
               confirm: async () => {
                 const { response } = await dialog.showMessageBox(window, {
                   type: "question",
@@ -1400,28 +1461,7 @@ else {
               throw new Error("更新文件已丢失或损坏，请重新检查更新");
             }
           }
-          const requireCodeSignature = resolveRequireCodeSignature({
-            isPackaged: app.isPackaged,
-            fixtureMode,
-            manifestSigned: resolvedDaemonRuntime.manifestSigned,
-            winIpcHelper: resolvedDaemonRuntime.winIpcHelper,
-            exePath: process.execPath,
-          });
-          // Stage 3 standalone update handoff coordinator across ALL registered profiles (P0-04 / R08 / F03).
-          const handoff = await prepareWindowsUpdateHandoff({
-            daemonModule,
-            installDir,
-            fallbackProfileDir: effectiveUserData,
-            targetVersion: prepared.offer?.version ?? app.getVersion(),
-            currentVersion: app.getVersion(),
-            runtime: resolvedDaemonRuntime,
-            downloadedInstaller: prepared.file,
-            currentExe: process.execPath,
-            pid: process.pid,
-            argv: process.argv,
-            fixtureMode,
-            requireCodeSignature,
-          });
+          const handoff = await prepareClientHandoff(prepared);
           if (!handoff.ok) {
             installing = false;
             updater.restoreReady(handoff.error || "更新已延后");

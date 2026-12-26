@@ -105,6 +105,14 @@ let stream: CliStream;
 
 const lastSocket = () => sockets[sockets.length - 1]!;
 const text = () => container.textContent ?? "";
+// Pending approval controls stay hidden until this link's attention snapshot
+// and the matching session's request list have both arrived.
+function pushApproval(request: ReturnType<typeof permissionRequest>) {
+  const key = request.key;
+  lastSocket().push({ type: "attention", needsYou: 1, unread: 0,
+    sessions: [{ key, phase: "needs_you", rank: 10, since: request.createdAt, counted: true }] });
+  lastSocket().push({ type: "requests", key, requests: [request] });
+}
 const transcript = () => container.querySelector<HTMLElement>("[data-testid=cli-transcript]")!;
 const queueTray = () => container.querySelector<HTMLElement>("[data-testid=na-queue-tray]");
 const button = (label: string, scope: ParentNode = container) =>
@@ -148,10 +156,11 @@ const projectedReply = (id: string, ts: number, seq: number, textValue: string, 
   replyPhase: "final",
 });
 
-async function mountWorkspace(selected?: string) {
+async function mountWorkspace(selected?: string, openSession?: { key: CliSessionKey; nonce: number; fromNotification: boolean }) {
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
   await act(async () => {
     root.render(createElement(CliAgentsWorkspace, {
+      openSession,
       sidebar: createElement("div", { "data-testid": "sidebar" }),
       dark: false,
       collapsed: false,
@@ -276,6 +285,8 @@ describe("Core restart reconnect and catch-up", () => {
 
     await mountWorkspace(lead.key);
     await act(async () => lastSocket().open());
+    expect(text()).not.toContain("重启前审批");
+    await act(async () => pushApproval(oldReq));
     await advance(0);
 
     // Load an earlier page, scroll up from bottom to read history, and type an unsent draft.
@@ -323,7 +334,7 @@ describe("Core restart reconnect and catch-up", () => {
       secondSocket.push({ type: "list", devices: [device()], sessions: [lead, workerAfter] });
       secondSocket.push({ type: "items", key: lead.key, epoch: 1, view: "conversation", reset: true, more: true, items: [u2, a2, u3, a3] });
       secondSocket.push({ type: "cli.team", runs: [runV2] });
-      secondSocket.push({ type: "requests", key: lead.key, requests: [newReq] });
+      pushApproval(newReq);
     });
     await advance(1300);
 
@@ -370,6 +381,8 @@ describe("Core restart reconnect and catch-up", () => {
     await act(async () => {
       lastSocket().open();
       lastSocket().push({ type: "list", devices: [device()], sessions: [s1] });
+    });
+    await act(async () => {
       lastSocket().push({ type: "items", key: s1.key, epoch: 1, view: "conversation", reset: true, more: false, items: [u1, a1] });
     });
     expect(text()).toContain("首轮回答");
@@ -422,6 +435,7 @@ describe("Core restart reconnect and catch-up", () => {
 
     await mountWorkspace(s1.key);
     await act(async () => lastSocket().open());
+    await act(async () => pushApproval(req1));
     await advance(0);
     expect(text()).toContain("保留会话");
     expect(text()).toContain("初始回复");
@@ -528,6 +542,32 @@ describe("Core restart reconnect and catch-up", () => {
     } finally {
       clearLocalCache();
     }
+  });
+
+  it("immediately refreshes the visible session on notification, once per tap, preserving the draft", async () => {
+    const row = session({ nativeId: "notice", title: "通知会话" });
+    const user = projectedUser("u1", 10, 100, "问题", "turn-1");
+    const reply = projectedReply("a1", 20, 200, "通知对应的回复", "turn-1");
+    fixture.fetchSnapshot.mockResolvedValue({ devices: [device()], sessions: [row], requests: [], teams: [] });
+    fixture.fetchItems
+      .mockResolvedValueOnce({ epoch: 1, view: "conversation", items: [user], more: false })
+      .mockResolvedValue({ epoch: 1, view: "conversation", items: [user, reply], more: false });
+    await mountWorkspace(row.key);
+    await act(async () => lastSocket().open());
+    await advance(0);
+    const area = () => container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+    await typeText(area(), "保留草稿");
+    const tap = { key: row.key, nonce: 1, fromNotification: true };
+    await mountWorkspace(row.key, tap);
+    expect(text()).toContain("通知对应的回复");
+    expect(area().value).toBe("保留草稿");
+    await mountWorkspace(row.key, { ...tap });
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(2);
+    await mountWorkspace(row.key, { ...tap, nonce: 2 });
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(3);
+    await act(async () => lastSocket().drop(CLOSE_UNAUTHORIZED));
+    await mountWorkspace(row.key, { ...tap, nonce: 3 });
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(3);
   });
 
   it("cancels TranscriptView fallback timers and discards in-flight HTTP reads on 4401 unauthorized", async () => {

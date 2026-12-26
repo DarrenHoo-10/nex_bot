@@ -6,6 +6,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
+import { useModalFocus } from "../ui/modal-layer";
 import { TerminalView } from "./TerminalView";
 import { terminalLabels } from "./terminal-i18n";
 import { useSessionView, type SessionView } from "./session-view";
@@ -22,6 +23,7 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
+import { formatAgentSessionMeta } from "./waiting-queue";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone, terminalBlocker } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
@@ -29,6 +31,8 @@ import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type Guide
 import { TranscriptView } from "./TranscriptView";
 import { QueueTray } from "./QueuedMessage";
 import { isOutgoingQueueEntry, isVisibleQueueEntry, useCliQueue } from "./use-queue";
+import { addBackStep } from "../android-back";
+import { submitSheetAnswer, uncertainText, useSheetLock, useSheetMachine } from "./use-waiting-queue";
 import { usePhoneWidth } from "./use-phone-width";
 import { TeamPanel, type TeamPanelProps } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
@@ -53,6 +57,8 @@ export interface SessionPaneProps extends DispatchActions {
   /** this session's request cards */
   requests?: readonly RequestRecord[];
   now?: number;
+  waitingSynced?: boolean;
+  retryWaiting?: () => void;
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
   /** persists dismissal of lapsed cards in the workspace store across session switches */
   onDismissRequests?(ids: readonly string[]): void;
@@ -62,6 +68,7 @@ export interface SessionPaneProps extends DispatchActions {
   terminal?: { connected: boolean; dark: boolean; visible: boolean };
   /** False while the pane is kept mounted behind the mobile directory or an inactive workspace. */
   paneVisible?: boolean;
+  notificationNonce?: number;
   onTerminalOpen?(launch?: CliLaunchOptions): void | Promise<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean } | void>;
   onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
@@ -94,6 +101,8 @@ export interface SessionPaneProps extends DispatchActions {
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
   onTeamRetryWorker?: TeamPanelProps["onRetryWorker"];
   permissionDetail?: TeamPanelProps["permissionDetail"];
+  requestFor?: TeamPanelProps["requestFor"];
+  onOpenWaitingRequest?: TeamPanelProps["onOpenWaitingRequest"];
   onTeamAnswer?: TeamPanelProps["onAnswer"];
   workspaceTelemetry?: WorkspaceTelemetryState;
   hideCompanions?: boolean;
@@ -139,7 +148,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   return <TeamPanel runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, notificationNonce, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -329,13 +338,43 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     : cards;
   const isModalRequest = (record: RequestRecord) =>
     cardState(record, now) === "pending" && record.view.kind !== "secret-fill" && record.view.kind !== "secret-reveal";
-  const activeModalCard = visibleCards.find(isModalRequest);
-  const inlineCards = visibleCards.filter((record) => record !== activeModalCard);
+  const phone = usePhoneWidth();
+  const sessionItems = (waitingSynced ? pendingCards : []).map(record => ({
+    id: record.view.id, createdAt: record.view.createdAt, record,
+    inline: isModalRequest(record), needsContent: false,
+  }));
+  const modal = useSheetMachine(session.key, sessionItems, () => waitingSynced,
+    requests.filter(record => record.closed && !record.inferredGone).map(record => record.view.id), true);
+  const { state: sheet, send: sendSheet } = modal;
+  const sheetStatus = sheet.open ? sheet.status : null;
+  const liveModalCard = modal.item
+    ? pendingCards.find((record) => record.view.id === modal.item!.id && record.view.createdAt === modal.item!.createdAt)
+    : undefined;
+  const activeModalCard = sheetStatus === "submitting"
+    ? modal.item?.record
+    : sheetStatus === "ready"
+      ? liveModalCard ?? modal.item?.record
+      : undefined;
+  const inlineCards = visibleCards.filter(record => !isModalRequest(record));
+  const modalKey = String(sheet.token);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
+  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === modalKey));
+  const locked = useSheetLock(sheet, paneVisible && !modalMinimized && waitingSynced && !!liveModalCard);
+  // A hidden pane or the terminal view must not take the focus, Esc or the Android back press.
+  const uncertainVisible = sheetStatus === "uncertain" && paneVisible && !inTerminal;
+  const dismissUncertain = useCallback(() => {
+    sendSheet({ type: "dismiss" });
+    window.requestAnimationFrame(() => {
+      composerInput.current?.focus({ preventScroll: true });
+    });
+  }, [sendSheet]);
+  useEffect(() => {
+    if (!uncertainVisible) return;
+    return addBackStep(() => { dismissUncertain(); return true; });
+  }, [uncertainVisible, dismissUncertain]);
   const [scrollPillVisible, setScrollPillVisible] = useState(false);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
-  const phone = usePhoneWidth();
   const seenRequests = useRef(new Set<string>());
   const pendingRequestIdsKey = pendingRequests.map((record) => record.view.id).join("\n");
   useEffect(() => {
@@ -975,14 +1014,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     [],
   );
 
-  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === activeModalCard.view.id));
   const companionsActive = paneVisible && !inTerminal && !scrollPillVisible && !modalMinimized;
 
   const chat = (
     <>
       <div className="cli-pane-main">
         <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-          <TranscriptView hidden={inTerminal} paneVisible={paneVisible} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={transcriptEntries} teamRuns={!compact ? teamRuns : undefined}
+          <TranscriptView hidden={inTerminal} paneVisible={paneVisible} notificationNonce={notificationNonce} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={transcriptEntries} teamRuns={!compact ? teamRuns : undefined}
             pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={handleSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? handleRegenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
             onStop={session.state === "running" ? handleStop : undefined} onScrollPillChange={setScrollPillVisible} />
         </div>
@@ -1014,33 +1052,40 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
             ))}
           </div>
         ) : null}
-        {activeModalCard && onAnswer ? (
+        {uncertainVisible ? (
+          <SessionUncertainDialog message={uncertainText(sheet)} phone={phone} onDismiss={dismissUncertain} />
+        ) : activeModalCard && onAnswer ? (
           <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
             <RequestCard
-              key={activeModalCard.view.id}
+              key={modalKey}
               record={activeModalCard}
               now={now}
               onAnswer={async (id, decision, answers, always) => {
                 const input = composerInput.current;
-                try {
-                  await onAnswer(id, decision, answers, always);
-                } catch (cause) {
-                  // The close push can unmount the modal before the HTTP error.
-                  if ((decision === "discuss" || decision === "skip" || activeModalCard.view.tool === "request_user_input_async") && cause instanceof CliApiError && cause.code === "unknown" && input === composerInput.current) {
-                    setQueueError(cliErrorText(cause));
-                  }
-                  throw cause;
-                }
-                if (decision === "discuss" && input === composerInput.current) {
-                  const next = pendingCards[1];
-                  if (next) setMinimizedRequestId(next.view.id);
+                const discuss = decision === "discuss";
+                if (!sheet.open || locked || id !== activeModalCard.view.id || !modal.begin(sheet.token, discuss || decision === "skip")) return;
+                const success = await submitSheetAnswer(
+                  () => onAnswer(id, decision, answers, always),
+                  result => modal.finish(sheet.token, result),
+                );
+                if (success && discuss && input === composerInput.current) {
+                  const next = modal.current();
+                  setMinimizedRequestId(next.open ? String(next.token) : null);
                   input?.focus({ preventScroll: true });
                 }
               }}
               queueCount={pendingCards.length}
-              minimized={inTerminal || minimizedRequestId === activeModalCard.view.id}
-              onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
+              minimized={modalMinimized}
+              onMinimize={() => setMinimizedRequestId(modalKey)}
               onExpand={() => setMinimizedRequestId(null)}
+              sheetContext={{
+                locked,
+                retryWaiting,
+                paneVisible,
+                who: heading,
+                meta: formatAgentSessionMeta(session, device),
+                remainingLabel: pendingCards.length > 1 ? `还有 ${pendingCards.length - 1} 件` : undefined,
+              }}
             />
           </div>
         ) : null}
@@ -1202,6 +1247,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                 onRetryWorker={onTeamRetryWorker}
                 onAnswer={onTeamAnswer}
                 permissionDetail={permissionDetail}
+                requestFor={requestFor}
+                onOpenWaitingRequest={onOpenWaitingRequest ? (req, opener) => { setTeamOpen(false); onOpenWaitingRequest(req, opener); } : undefined}
                 device={device}
               />
             ) : null}
@@ -1214,6 +1261,77 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         </div>
       </div>}
     </section>
+  );
+}
+
+function SessionUncertainDialog({
+  message,
+  phone,
+  onDismiss,
+}: {
+  message: string;
+  phone: boolean;
+  onDismiss(): void;
+}) {
+  const cardRef = useRef<HTMLElement>(null);
+  useModalFocus(true, cardRef);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      onDismiss();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onDismiss]);
+
+  return (
+    <div
+      className="na-request-modal-overlay"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onDismiss();
+      }}
+    >
+      {phone ? (
+        <article
+          ref={cardRef}
+          tabIndex={-1}
+          className="cli-request na-island is-modal na-ask is-mobile-sheet"
+          data-state="pending"
+          role="dialog"
+          aria-modal="true"
+          aria-label="等你处理"
+        >
+          <div className="na-sheet-body">
+            <div className="na-sheet-status-box is-error" role="alert">{message}</div>
+          </div>
+          <div className="na-sheet-single">
+            <button type="button" className="na-sheet-act is-yes" onClick={onDismiss}>知道了</button>
+          </div>
+        </article>
+      ) : (
+        <article
+          ref={cardRef}
+          tabIndex={-1}
+          className="cli-request na-island is-modal na-ask"
+          data-state="pending"
+          role="dialog"
+          aria-modal="true"
+          aria-label="等你处理"
+        >
+          <div className="na-request-modal-body">
+            <p className="na-request-modal-message" role="alert">{message}</p>
+          </div>
+          <div className="na-request-modal-foot">
+            <span />
+            <div className="cli-request-actions na-island-pill">
+              <ConversationActionButton onClick={onDismiss}>知道了</ConversationActionButton>
+            </div>
+          </div>
+        </article>
+      )}
+    </div>
   );
 }
 

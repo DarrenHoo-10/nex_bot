@@ -121,6 +121,14 @@ public enum CredentialShapes {
         return nil
     }
 
+    public static func sameEndpoint(_ lhs: String, _ rhs: String, provider: String) -> Bool {
+        func address(_ text: String) -> String {
+            tidyEndpoint(text, provider: provider).endpoint
+                .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        }
+        return address(lhs) == address(rhs)
+    }
+
     /// A pasted address made into the base URL the server joins paths onto: a missing scheme is added,
     /// and a copied request path is dropped (switching the API format when the path names the other one).
     public static func tidyEndpoint(_ raw: String, provider: String) -> EndpointTidyResult {

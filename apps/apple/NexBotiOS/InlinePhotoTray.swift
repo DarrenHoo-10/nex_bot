@@ -103,7 +103,7 @@ private enum InlinePhotoEncoder {
             switch self {
             case .empty: return "图片内容为空"
             case .readFailed: return "无法读取所选图片"
-            case .originalTooLarge: return "原图超过 5 MB，请取消勾选原图后发送"
+            case .originalTooLarge: return "原图超过 5 MB，请取消勾选原图后重试"
             case .tooLarge: return "图片超过 5 MB，请选择更小的图片"
             }
         }
@@ -239,11 +239,11 @@ private final class InlinePhotoTrayModel {
 }
 
 /// Feishu-style inline photo tray displayed beneath the iOS composer (camera + system gallery rail,
-/// horizontal recent photos strip with numbered selection badges, and bottom 原图 + 发送 bar).
+/// horizontal recent photos strip with numbered selection badges, and bottom 原图 + 确认 bar).
 struct InlinePhotoTray: View {
     let maxCount: Int
     var disabled: Bool = false
-    let onSend: ([InlinePickedPhoto]) -> Void
+    let onConfirm: ([InlinePickedPhoto]) -> Void
     let onError: (String) -> Void
     let onClose: () -> Void
 
@@ -251,7 +251,7 @@ struct InlinePhotoTray: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = InlinePhotoTrayModel()
     @State private var selectedIDs: [String] = []
-    @State private var sendOriginal = false
+    @State private var useOriginal = false
     @State private var busy = false
     @State private var showGallery = false
     @State private var galleryItems: [PhotosPickerItem] = []
@@ -263,7 +263,7 @@ struct InlinePhotoTray: View {
             : Color(red: 0x2C / 255.0, green: 0x2D / 255.0, blue: 0x31 / 255.0)
     }
 
-    private var sendDisabled: Bool { disabled || busy || selectedIDs.isEmpty }
+    private var confirmDisabled: Bool { disabled || busy || selectedIDs.isEmpty }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -318,15 +318,15 @@ struct InlinePhotoTray: View {
 
             HStack(spacing: 12) {
                 Button {
-                    sendOriginal.toggle()
+                    useOriginal.toggle()
                 } label: {
                     HStack(spacing: 8) {
                         ZStack {
                             Circle()
-                                .strokeBorder(sendOriginal ? Theme.brand : Theme.muted, lineWidth: 1.5)
-                                .background(Circle().fill(sendOriginal ? Theme.brand : Color.clear))
+                                .strokeBorder(useOriginal ? Theme.brand : Theme.muted, lineWidth: 1.5)
+                                .background(Circle().fill(useOriginal ? Theme.brand : Color.clear))
                                 .frame(width: 19, height: 19)
-                            if sendOriginal {
+                            if useOriginal {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.white)
@@ -342,25 +342,25 @@ struct InlinePhotoTray: View {
                 .buttonStyle(.plain)
                 .disabled(disabled || busy)
                 .accessibilityLabel("原图")
-                .accessibilityValue(sendOriginal ? "已开启" : "未开启")
+                .accessibilityValue(useOriginal ? "已开启" : "未开启")
 
                 Spacer(minLength: 0)
 
                 Button {
-                    Task { await sendSelected() }
+                    Task { await confirmSelected() }
                 } label: {
-                    Text(busy ? "发送中…" : (selectedIDs.isEmpty ? "发送" : "发送 (\(selectedIDs.count))"))
+                    Text(selectedIDs.isEmpty ? "确认" : "确认 (\(selectedIDs.count))")
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(sendDisabled ? Theme.muted : Color.white)
+                        .foregroundStyle(confirmDisabled ? Theme.muted : Color.white)
                         .padding(.horizontal, 14)
                         .frame(minWidth: 68, minHeight: 32)
                         .background(
-                            sendDisabled ? Theme.wash : Theme.brand,
+                            confirmDisabled ? Theme.wash : Theme.brand,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(sendDisabled)
+                .disabled(confirmDisabled)
             }
             .padding(.horizontal, 12)
             .frame(height: 48)
@@ -564,15 +564,15 @@ struct InlinePhotoTray: View {
         }
     }
 
-    private func sendSelected() async {
-        guard !selectedIDs.isEmpty, !busy else { return }
+    private func confirmSelected() async {
+        guard !confirmDisabled else { return }
         busy = true
         defer { busy = false }
         do {
-            let photos = try await model.loadPhotos(ids: selectedIDs, original: sendOriginal)
+            let photos = try await model.loadPhotos(ids: selectedIDs, original: useOriginal)
             guard !photos.isEmpty else { return }
             onClose()
-            onSend(photos)
+            onConfirm(photos)
         } catch {
             onError(error.localizedDescription)
         }
@@ -582,7 +582,7 @@ struct InlinePhotoTray: View {
         guard !items.isEmpty, !busy else { return }
         busy = true
         defer { busy = false }
-        let original = sendOriginal
+        let original = useOriginal
         var encodedPhotos: [InlinePickedPhoto] = []
         var firstError: String?
         for (index, item) in items.prefix(max(0, maxCount)).enumerated() {
@@ -607,7 +607,7 @@ struct InlinePhotoTray: View {
         }
         if !encodedPhotos.isEmpty {
             onClose()
-            onSend(encodedPhotos)
+            onConfirm(encodedPhotos)
         }
     }
 
@@ -615,11 +615,11 @@ struct InlinePhotoTray: View {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        let original = sendOriginal
+        let original = useOriginal
         do {
             let photo = try InlinePhotoEncoder.encode(image: image, original: original)
             onClose()
-            onSend([photo])
+            onConfirm([photo])
         } catch {
             onError(error.localizedDescription)
         }

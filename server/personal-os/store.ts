@@ -30,7 +30,8 @@ import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, typ
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliAccountApiSchema, cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
-import { jobArchiveSchema, jobSchema } from "./job-schema.ts";
+import { jobArchiveSchema, jobSchema, jobSplitSchema } from "./job-schema.ts";
+import { dispatchShotsSchema } from "./cli-agents/dispatch-shots.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
@@ -142,7 +143,7 @@ export class CoreStore {
   allowedPrivateModelHosts: string[] = [];
   readonly attachmentJobs = new Map<string, Promise<void>>();
   readonly taskRecallListeners = new Set<(taskIds: readonly string[], refs: ReadonlySet<string>) => void>();
-  private transactionDepth = 0;
+  private commitActions?: (() => void)[];
   readonly db: DatabaseSync;
   readonly dir: string;
   readonly owner = "local-owner";
@@ -1485,6 +1486,29 @@ CREATE TABLE personal_connector_deliveries (
       applyDocumentAccessMigration(this.db);
       this.insert("schema_migrations", { version: 138, checksum: hash(documentAccessMigrationSql), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=139")) this.transaction(() => {
+      const schema = `
+        ALTER TABLE bot_cli_dispatches ADD COLUMN question_id TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN options_json TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answered_id TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answer_text TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answer_at INTEGER;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answer_ref TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN relay_json TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN result_at INTEGER;
+        ALTER TABLE cli_team_workers ADD COLUMN progress_note TEXT;
+        ALTER TABLE cli_team_workers ADD COLUMN progress_at INTEGER;`;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 139, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=140")) this.transaction(() => {
+      this.db.exec(jobSplitSchema);
+      this.insert("schema_migrations", { version: 140, checksum: hash(jobSplitSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=141")) this.transaction(() => {
+      this.db.exec(dispatchShotsSchema);
+      this.insert("schema_migrations", { version: 141, checksum: hash(dispatchShotsSchema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();
@@ -1505,10 +1529,24 @@ CREATE TABLE personal_connector_deliveries (
     this.run(`INSERT INTO ${table}(${fields.join(",")}) VALUES(${fields.map(() => "?").join(",")})`, ...Object.values(data));
   }
   transaction<T>(fn: () => T): T {
-    if (this.transactionDepth) return fn();
+    if (this.commitActions) return fn();
     this.db.exec("BEGIN IMMEDIATE");
-    this.transactionDepth++;
-    try { const result = fn(); this.db.exec("COMMIT"); return result; } catch (error) { this.db.exec("ROLLBACK"); throw error; } finally { this.transactionDepth--; }
+    const actions: (() => void)[] = [];
+    this.commitActions = actions;
+    let result: T;
+    try { result = fn(); this.db.exec("COMMIT"); } catch (error) { this.db.exec("ROLLBACK"); throw error; } finally { this.commitActions = undefined; }
+    // The write is durable. A notification failure must neither invite a retry
+    // of the committed write nor suppress other notifications.
+    for (const action of actions) {
+      try { action(); }
+      catch (error) { console.warn("After-commit notification failed", error instanceof Error ? error.name : "Unknown error"); }
+    }
+    return result;
+  }
+  /** Nested writes share the outer commit. A rollback discards their notifications. */
+  afterCommit(action: () => void) {
+    if (this.commitActions) this.commitActions.push(action);
+    else action();
   }
   encrypt(secret: string): string {
     const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", this.key, iv);
@@ -1628,6 +1666,9 @@ CREATE TABLE personal_connector_deliveries (
     const duplicate = this.get("SELECT display_name FROM model_connections WHERE provider_id=? AND endpoint=? AND status!='revoked' AND id!=?", value.provider, value.endpoint, existing?.id ?? "");
     if (duplicate) throw new Error(`「${duplicate.display_name}」已使用相同的 API 格式和地址`);
     const secret = typeof value.apiKey === "string" && value.apiKey.trim() ? text(value.apiKey.trim(), 8192) : undefined;
+    if (!secret && existing?.credential_ref && existing.endpoint !== value.endpoint) {
+      throw new Error("更换服务地址后请重新填写 API Key");
+    }
     const fresh = !this.defaultConnection();
     // The first provider keeps the legacy id and key slot, so older clients and code paths still find it.
     const connectionId = existing ? String(existing.id) : fresh ? "default" : id();

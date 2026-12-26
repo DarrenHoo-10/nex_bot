@@ -11,10 +11,18 @@ enum CreateHubMode: Hashable {
     case group
 }
 
+/// A finished helper about to become a lasting assistant: same form, but what it does is already known.
+struct KeepHelper {
+    let name: String
+    let appearance: AgentAppearance
+    let save: (String, AgentAppearance) async throws -> String
+}
+
 /// Unified Liquid Glass modal for creating an assistant or a group in place.
 struct CreateHubSheet: View {
     let workspace: WorkspaceStore
     var initialMode: CreateHubMode = .menu
+    let keep: KeepHelper?
     var onBotCreated: (String) -> Void
     var onGroupCreated: (String) -> Void
 
@@ -41,7 +49,6 @@ struct CreateHubSheet: View {
     // Group draft
     @State private var groupName = ""
     @State private var members: [String] = []
-    @State private var managers: [String] = []
     @State private var groupMutation = NativeGroupMutation()
     // Shared status
     @State private var saving = false
@@ -50,11 +57,15 @@ struct CreateHubSheet: View {
     init(
         workspace: WorkspaceStore,
         initialMode: CreateHubMode = .menu,
+        keep: KeepHelper? = nil,
         onBotCreated: @escaping (String) -> Void,
         onGroupCreated: @escaping (String) -> Void
     ) {
         self.workspace = workspace
         self.initialMode = initialMode
+        self.keep = keep
+        _botName = State(initialValue: keep?.name ?? "")
+        _appearance = State(initialValue: keep?.appearance ?? .plush(.blue))
         self.onBotCreated = onBotCreated
         self.onGroupCreated = onGroupCreated
         _mode = State(initialValue: initialMode)
@@ -145,7 +156,7 @@ struct CreateHubSheet: View {
                     .padding(.bottom, 16)
                 case .bot:
                     botBody
-                    footer(submitTitle: saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    footer(submitTitle: keep != nil ? (saving ? "正在留下…" : "留下") : saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                         Task { await createBot() }
                     }
                 case .group:
@@ -230,7 +241,7 @@ struct CreateHubSheet: View {
             Spacer()
 
             if mode != .menu {
-                Text(mode == .bot ? "创建助手" : "新建群组")
+                Text(mode == .bot ? (keep != nil ? "留下它" : "创建助手") : "新建群组")
                     .font(Theme.font(15, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
             }
@@ -271,22 +282,25 @@ struct CreateHubSheet: View {
                 switchMode(.bot)
             }
 
-            entryTile(
-                title: "新建群组",
-                subtitle: "多助手协作",
-                tint: Color(hex: 0x23C590)
-            ) {
-                ZStack {
-                    AgentAvatar(appearance: .plush(.apricot), size: 52)
-                        .offset(x: -26, y: 4)
-                    AgentAvatar(appearance: .plush(.iris), size: 52)
-                        .offset(x: 26, y: 4)
-                    AgentAvatar(appearance: .plush(.green), size: 62, animated: !reduceMotion)
-                        .offset(y: -4)
+            // A group is for work that several lasting Bots follow together.
+            if workspace.bots.count >= 2 {
+                entryTile(
+                    title: "新建群组",
+                    subtitle: "几个 Bot 一起跟",
+                    tint: Color(hex: 0x23C590)
+                ) {
+                    ZStack {
+                        AgentAvatar(appearance: .plush(.apricot), size: 52)
+                            .offset(x: -26, y: 4)
+                        AgentAvatar(appearance: .plush(.iris), size: 52)
+                            .offset(x: 26, y: 4)
+                        AgentAvatar(appearance: .plush(.green), size: 62, animated: !reduceMotion)
+                            .offset(y: -4)
+                    }
+                    .frame(width: 112, height: 80)
+                } action: {
+                    switchMode(.group)
                 }
-                .frame(width: 112, height: 80)
-            } action: {
-                switchMode(.group)
             }
         }
         .padding(.horizontal, 18)
@@ -406,7 +420,7 @@ struct CreateHubSheet: View {
                                     .foregroundStyle(Theme.muted.opacity(0.75))
                             }
                         }
-                        TextField("给新助手起个名字", text: $botName)
+                        TextField(keep != nil ? "以后怎么叫它" : "给新助手起个名字", text: $botName)
                             .textFieldStyle(.plain)
                             .font(Theme.font(15, weight: .medium))
                             .padding(.horizontal, 14)
@@ -419,24 +433,26 @@ struct CreateHubSheet: View {
                             .accessibilityLabel("名字")
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("身份与职责").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
-                            Spacer()
-                            Text("选填").font(Theme.font(11)).foregroundStyle(Theme.muted.opacity(0.75))
+                    if keep == nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("身份与职责").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
+                                Spacer()
+                                Text("选填").font(Theme.font(11)).foregroundStyle(Theme.muted.opacity(0.75))
+                            }
+                            MultilinePlaceholderEditor(
+                                placeholder: "角色、职责或偏好的沟通方式",
+                                text: $botInstructions,
+                                fontSize: 13.5,
+                                placeholderColor: Theme.muted.opacity(0.65),
+                                horizontalInset: 14,
+                                verticalInset: 11,
+                                accessibilityLabelText: "身份与职责"
+                            )
+                            .frame(minHeight: 88, maxHeight: 130)
+                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
                         }
-                        MultilinePlaceholderEditor(
-                            placeholder: "角色、职责或偏好的沟通方式",
-                            text: $botInstructions,
-                            fontSize: 13.5,
-                            placeholderColor: Theme.muted.opacity(0.65),
-                            horizontalInset: 14,
-                            verticalInset: 11,
-                            accessibilityLabelText: "身份与职责"
-                        )
-                        .frame(minHeight: 88, maxHeight: 130)
-                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
                     }
                 }
 
@@ -635,10 +651,8 @@ struct CreateHubSheet: View {
                                 bot: bot,
                                 appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                                 selected: members.contains(bot.id),
-                                isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,
-                                onToggleMember: { toggleMember(bot.id) },
-                                onToggleManager: { toggleManager(bot.id) }
+                                onToggleMember: { toggleMember(bot.id) }
                             )
                         }
                         if workspace.bots.isEmpty {
@@ -711,17 +725,8 @@ struct CreateHubSheet: View {
     private func toggleMember(_ id: String) {
         if let idx = members.firstIndex(of: id) {
             members.remove(at: idx)
-            managers.removeAll { $0 == id }
         } else {
             members.append(id)
-        }
-    }
-
-    private func toggleManager(_ id: String) {
-        if let idx = managers.firstIndex(of: id) {
-            managers.remove(at: idx)
-        } else {
-            managers.append(id)
         }
     }
 
@@ -748,11 +753,13 @@ struct CreateHubSheet: View {
         errorText = nil
         defer { saving = false }
         do {
-            let id = try await workspace.createAgent(
-                name: String(trimmed.prefix(80)),
-                instructions: botInstructions,
-                appearance: appearance
-            )
+            let name = String(trimmed.prefix(80))
+            let id: String
+            if let keep {
+                id = try await keep.save(name, appearance)
+            } else {
+                id = try await workspace.createAgent(name: name, instructions: botInstructions, appearance: appearance)
+            }
             dismiss()
             onBotCreated(id)
         } catch {
@@ -769,7 +776,7 @@ struct CreateHubSheet: View {
         let fields: GroupFields = [
             "name": .string(String(trimmed.prefix(100))),
             "memberIds": .array(members.map(JSONValue.string)),
-            "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
+            "managerIds": .array([]),
             "rules": .null,
         ]
         let request = groupMutation.body("create", fields)
@@ -789,14 +796,15 @@ struct GroupMemberRosterRow: View {
     let appearance: AgentAppearance
     let selected: Bool
     var isLead = false
-    let isManager: Bool
+    var isManager = false
     var disabled = false
     var onLead: (() -> Void)?
     let onToggleMember: () -> Void
-    let onToggleManager: () -> Void
+    /// Left out while creating: a new group needs a name and members, nothing else.
+    var onToggleManager: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button(action: onToggleMember) {
                 HStack(spacing: 10) {
                     ZStack {
@@ -827,20 +835,13 @@ struct GroupMemberRosterRow: View {
                     chip("负责", on: isLead, action: onLead)
                         .accessibilityLabel(isLead ? "\(bot.name)，负责" : "由\(bot.name)负责")
                 }
-                chip(isManager ? "管理员" : "管理", symbol: "shield", on: isManager, action: onToggleManager)
-                    .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
+                if let onToggleManager {
+                    chip(isManager ? "管理员" : "管理", symbol: "shield", on: isManager, action: onToggleManager)
+                        .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            selected ? Theme.brand.opacity(0.06) : Theme.secondary.opacity(0.55),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(selected ? Theme.brand.opacity(0.42) : Theme.border, lineWidth: 1)
-        )
+        .frame(minHeight: 44)
     }
 
     private func chip(_ title: String, symbol: String? = nil, on: Bool, action: @escaping () -> Void) -> some View {
@@ -853,7 +854,7 @@ struct GroupMemberRosterRow: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(on ? Theme.primary : Theme.wash, in: Capsule())
-            .contentShape(Capsule())
+            .chatHitTarget()
         }
         .buttonStyle(.plain)
         .disabled(disabled)

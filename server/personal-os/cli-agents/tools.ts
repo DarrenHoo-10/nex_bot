@@ -16,6 +16,7 @@ import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts"
 import { AUTOMATION_PAUSED_ERROR, CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
+import { askForShots, newShotsDir, shotsReminder, shotsRequest, wantsShots } from "./dispatch-shots.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
 import { MAX_CLI_ATTACHMENTS, isCliToolAction, normalizeCliAttachmentIds, validateCliToolArgs } from "./tool-args.ts";
 
@@ -158,11 +159,13 @@ export function cliToolExecutor(
   defaults?: CliDispatchDefaultsStore,
   media?: CliToolMedia,
   teams?: Pick<CliAgentTeamScheduler, "assertBotTeam">,
+  status?: (taskId: string, args: Record<string, unknown>) => unknown,
 ) {
   return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
     validateCliToolArgs(action, args);
+    if (action === "cli.status") return status?.(String(call.task_id), args) ?? { dispatches: [] };
     const group = links?.checkScope(call, args);
     const botId = String(call.bot_id);
     const actor = `bot:${botId}`;
@@ -561,6 +564,12 @@ export function cliToolExecutor(
           }
         }
         privateBody += instructions;
+        let shotsDir = !links ? undefined : !isDispatch ? links.shotsDir(key, botId) : wantsShots(args.screens, String(args.title), body) ? newShotsDir() : undefined;
+        if (shotsDir) {
+          const asked = askForShots(privateBody, isDispatch ? shotsRequest(shotsDir) : shotsReminder(shotsDir));
+          if (asked === privateBody) shotsDir = undefined;
+          privateBody = asked;
+        }
         labelBotBody(privateBody);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log
@@ -582,6 +591,7 @@ export function cliToolExecutor(
               return deliverBody(privateBody, preparedMedia.hasCliMedia);
             },
             gitBase,
+            shotsDir,
           );
           if (sent.queued) auditSend();
           return preparedMedia.attached.length ? { ...sent, attachedImages: preparedMedia.attached.length } : sent;

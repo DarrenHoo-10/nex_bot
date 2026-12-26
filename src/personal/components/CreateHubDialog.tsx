@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
-import { Check, ChevronLeft, Plus, Shield, Upload, Users, X } from "lucide-react";
+import { Check, ChevronLeft, Plus, Upload, Users, X } from "lucide-react";
 import { plushArt } from "../../../shared/plush-art";
 import { userErrorText } from "../../lib/http-errors";
 import { api, str, type RecordRow } from "../api";
@@ -10,6 +10,8 @@ import { EXTERNAL_BOT_PLATFORMS, type ExternalBotPlatform } from "../../../share
 import { EXTERNAL_BOT_AVATARS } from "./external-bot-avatars";
 
 export type CreateHubMode = "menu" | "bot" | "group";
+/** A group is for work that several lasting Bots follow together; with one Bot there is nothing to put together. */
+const GROUP_MIN_BOTS = 2;
 
 export interface CreateHubDialogProps {
   initialMode?: CreateHubMode;
@@ -18,6 +20,8 @@ export interface CreateHubDialogProps {
   onBotCreated(bot: { id: string; name: string; instructions: string; appearance_json: string }): void;
   onGroupCreated(id: string): void;
   onConnectExternal?(platform?: ExternalBotPlatform): void;
+  /** Keeps a finished helper: same name and look form, but what it does is already known. */
+  keep?: { name: string; appearance: Appearance; save(body: { name: string; appearance: Appearance }): Promise<{ id: string }> };
 }
 
 function hexRgba(hex: string, alpha: number): string {
@@ -32,6 +36,7 @@ export function CreateHubDialog({
   onBotCreated,
   onGroupCreated,
   onConnectExternal,
+  keep,
 }: CreateHubDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -40,17 +45,16 @@ export function CreateHubDialog({
 
   const [mode, setMode] = useState<CreateHubMode>(initialMode);
   // Bot form state
-  const [appearance, setAppearance] = useState<Appearance>({ kind: "plush", id: "blue" });
+  const [appearance, setAppearance] = useState<Appearance>(keep?.appearance ?? { kind: "plush", id: "blue" });
   const [uploadedCustomId, setUploadedCustomId] = useState<string | null>(null);
   const [jumping, setJumping] = useState(false);
   const [jumpTick, setJumpTick] = useState(0);
-  const [botName, setBotName] = useState("");
+  const [botName, setBotName] = useState(keep?.name ?? "");
   const [botInstructions, setBotInstructions] = useState("");
   const [uploading, setUploading] = useState(false);
   // Group form state
   const [groupName, setGroupName] = useState("");
   const [members, setMembers] = useState<string[]>([]);
-  const [managers, setManagers] = useState<string[]>([]);
   // Shared submission state
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -76,6 +80,8 @@ export function CreateHubDialog({
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    // The suggested name is the part's; most people type their own. A phone waits for a tap, so its keyboard stays down.
+    if (keep && window.matchMedia("(pointer: fine)").matches) dialog.querySelector<HTMLInputElement>(".create-hub-input")?.select();
     return () => {
       if (dialog.open) {
         if (typeof dialog.close === "function") dialog.close();
@@ -120,7 +126,7 @@ export function CreateHubDialog({
     setSaving(true);
     setError("");
     try {
-      const { id } = await api<{ id: string }>("bots", {
+      const { id } = keep ? await keep.save({ name: trimmed, appearance }) : await api<{ id: string }>("bots", {
         name: trimmed,
         instructions: botInstructions,
         appearance,
@@ -129,7 +135,7 @@ export function CreateHubDialog({
       onBotCreated({ id, name: trimmed, instructions: botInstructions.trim(), appearance_json: JSON.stringify(appearance) });
     } catch (cause) {
       if (mountedRef.current) {
-        setError(userErrorText(cause, "创建失败，请重试"));
+        setError(userErrorText(cause, keep ? "没留下来，请再试一次" : "创建失败，请重试"));
         setSaving(false);
       }
     }
@@ -142,7 +148,7 @@ export function CreateHubDialog({
     const body = {
       name: trimmed,
       memberIds: members,
-      managerIds: managers.filter((m) => members.includes(m)),
+      managerIds: [],
       rules: null,
     };
     const digest = JSON.stringify(body);
@@ -170,18 +176,7 @@ export function CreateHubDialog({
 
   const toggleMember = (id: string) => {
     if (busy) return;
-    setMembers((prev) => {
-      if (prev.includes(id)) {
-        setManagers((mgrs) => mgrs.filter((m) => m !== id));
-        return prev.filter((item) => item !== id);
-      }
-      return [...prev, id];
-    });
-  };
-
-  const toggleManager = (id: string) => {
-    if (busy) return;
-    setManagers((prev) => (prev.includes(id) ? prev.filter((m) => m !== id) : [...prev, id]));
+    setMembers((prev) => prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]);
   };
 
   const botTint = appearance.kind === "plush" ? plushArt[appearance.id].tint : "#4579ff";
@@ -209,7 +204,7 @@ export function CreateHubDialog({
     <dialog
       ref={dialogRef}
       className={`create-hub-dialog${mode === "menu" ? " is-entry" : ""}`}
-      aria-label={mode === "menu" ? "新建" : mode === "bot" ? "创建助手" : "新建群组"}
+      aria-label={mode === "menu" ? "新建" : mode === "bot" ? keep ? "留下它" : "创建助手" : "新建群组"}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onClose();
@@ -237,7 +232,7 @@ export function CreateHubDialog({
           {mode === "menu" ? (
             <span aria-hidden="true" />
           ) : (
-            <h2>{mode === "bot" ? "创建助手" : "新建群组"}</h2>
+            <h2>{mode === "bot" ? keep ? "留下它" : "创建助手" : "新建群组"}</h2>
           )}
           <button
             type="button"
@@ -252,7 +247,7 @@ export function CreateHubDialog({
 
         {mode === "menu" ? (
           <div className="create-hub-body" key="menu">
-            <div className="create-hub-bento">
+            <div className="create-hub-bento" data-solo={bots.length < GROUP_MIN_BOTS || undefined}>
               <button type="button" className="create-hub-tile is-bot" onClick={() => switchMode("bot")}>
                 <div className="create-hub-art" aria-hidden="true">
                   <div className="create-hub-solo">
@@ -262,7 +257,7 @@ export function CreateHubDialog({
                 <strong>创建助手</strong>
                 <span className="create-hub-sub">独立对话与记忆</span>
               </button>
-              <button type="button" className="create-hub-tile is-group" onClick={() => switchMode("group")}>
+              {bots.length < GROUP_MIN_BOTS ? null : <button type="button" className="create-hub-tile is-group" onClick={() => switchMode("group")}>
                 <div className="create-hub-art" aria-hidden="true">
                   <div className="create-hub-constellation">
                     <span className="orb o1">
@@ -277,8 +272,8 @@ export function CreateHubDialog({
                   </div>
                 </div>
                 <strong>新建群组</strong>
-                <span className="create-hub-sub">多助手协作</span>
-              </button>
+                <span className="create-hub-sub">几个 Bot 一起跟</span>
+              </button>}
             </div>
             {onConnectExternal ? (
               <div className="create-hub-external" role="group" aria-label="外部 Bot">
@@ -426,13 +421,13 @@ export function CreateHubDialog({
                     name="name"
                     required
                     maxLength={80}
-                    placeholder="给新助手起个名字"
+                    placeholder={keep ? "以后怎么叫它" : "给新助手起个名字"}
                     value={botName}
                     disabled={saving}
                     onChange={(event) => setBotName(event.target.value)}
                   />
                 </label>
-                <label className="create-hub-field">
+                {keep ? null : <label className="create-hub-field">
                   <span className="create-hub-cap">
                     <span>身份与职责</span>
                     <small>选填</small>
@@ -446,7 +441,7 @@ export function CreateHubDialog({
                     disabled={saving}
                     onChange={(event) => setBotInstructions(event.target.value)}
                   />
-                </label>
+                </label>}
               </div>
               {error ? (
                 <p className="create-hub-error" role="alert">
@@ -464,7 +459,7 @@ export function CreateHubDialog({
                 className="create-hub-btn is-primary"
                 disabled={busy || !botName.trim()}
               >
-                {saving ? "创建中…" : "创建助手"}
+                {keep ? saving ? "正在留下…" : "留下" : saving ? "创建中…" : "创建助手"}
               </button>
             </footer>
           </form>
@@ -506,7 +501,6 @@ export function CreateHubDialog({
                   {bots.map((bot) => {
                     const id = str(bot.id);
                     const selected = members.includes(id);
-                    const isManager = selected && managers.includes(id);
                     return (
                       <div
                         key={id}
@@ -528,20 +522,6 @@ export function CreateHubDialog({
                         </span>
                         <AgentAvatar bot={bot} allBots={bots} size={34} />
                         <span className="create-hub-roster-name">{str(bot.name)}</span>
-                        {selected ? (
-                          <button
-                            type="button"
-                            className={`create-hub-mgr-chip${isManager ? " is-on" : ""}`}
-                            aria-pressed={isManager}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              toggleManager(id);
-                            }}
-                          >
-                            <Shield size={11} />
-                            <span>{isManager ? "管理员" : "管理"}</span>
-                          </button>
-                        ) : null}
                       </div>
                     );
                   })}

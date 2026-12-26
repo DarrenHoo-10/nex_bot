@@ -684,6 +684,42 @@ it("keeps the new assistant visible through a stale directory read and a delayed
 });
 
 describe("Personal composer (Web, Electron and Android WebView)", () => {
+  it("confirms photos into the current draft and only sends them with the final caption", async () => {
+    const photos = {
+      platform: "android",
+      recentPhotos: vi.fn(async () => ({ permission: "granted", items: [{ id: "1", name: "photo.png", thumbUrl: "/thumb" }] })),
+      readPhotos: vi.fn(async () => [{ name: "photo.png", mime: "image/png", base64: "iVBORw==" }]),
+    };
+    fixture.desktop = photos;
+    state.modelStatusDefault = { ready: true };
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+      if (route === "attachments") return { id: "photo-1", name: "photo.png", mime: "image/png", size: 4 };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "photo-confirm" })); });
+    const click = (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    const sent = () => fixture.api.mock.calls.filter(([route]) => route === "agents/input");
+    await type("这张图");
+    await click(".composer-photo-trigger");
+    await click(".photo-tray-tile");
+    expect(container.querySelector(".photo-tray-confirm")?.textContent).toBe("确认 (1)");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".photo-tray-confirm")!.click();
+      await vi.waitFor(() => expect(fixture.api.mock.calls.some(([route]) => route === "attachments")).toBe(true));
+    });
+    expect(photos.readPhotos).toHaveBeenCalledWith(["1"], false);
+    expect(container.querySelector(".photo-tray")).toBeNull();
+    expect(container.querySelector(".attachment-image-preview")).not.toBeNull();
+    expect(composer().value).toBe("这张图");
+    expect(sent()).toHaveLength(0);
+    await type("这张图里有什么？");
+    await click('button[aria-label="发送消息"]');
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0][1]).toMatchObject({ text: "这张图里有什么？", attachments: ["photo-1"] });
+  });
+
   it("updates the selected model before Core confirms it, then rolls back a rejected choice", async () => {
     HTMLElement.prototype.showPopover ??= function () {};
     HTMLElement.prototype.hidePopover ??= function () {};
@@ -1528,7 +1564,7 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 12, conversationId: topic.conversationId });
 });
 
-it("keeps the loaded workspace on foreground and refetches only when the sync revision advances", async () => {
+it("keeps a connected workspace on foreground and refetches on revision advance or SSE reconnect", async () => {
   const version = { ...sync, revision: 1 };
   state = { ...state, sync: version };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "warm-workspace" })); });
@@ -1538,7 +1574,6 @@ it("keeps the loaded workspace on foreground and refetches only when the sync re
   fixture.api.mockClear();
   await act(async () => {
     document.dispatchEvent(new Event("visibilitychange"));
-    events.onopen?.(new Event("open"));
     events.emit("change", version);
     await new Promise((resolve) => setTimeout(resolve, 220));
   });
@@ -1547,6 +1582,15 @@ it("keeps the loaded workspace on foreground and refetches only when the sync re
 
   state = { ...state, sync: { ...version, revision: 2 } };
   await act(async () => {
+    events.emit("change", state.sync);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace"))).toHaveLength(1);
+
+  // A second open is a reconnect, even when the next event repeats the last revision.
+  fixture.api.mockClear();
+  await act(async () => {
+    events.onopen?.(new Event("open"));
     events.emit("change", state.sync);
     await new Promise((resolve) => setTimeout(resolve, 220));
   });
@@ -1568,6 +1612,65 @@ it("marks loaded messages read as soon as the window regains focus", async () =>
   focused = true;
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 9, conversationId: undefined });
+});
+
+it("opens a notification on the current bot at the latest reply without waiting for state before starting the feed", async () => {
+  fixture.desktop = { platform: "android" };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "android-notification" })); });
+  await type("未发送的文字");
+  const scroller = container.querySelector<HTMLDivElement>(".transcript")!;
+  let top = 60;
+  Object.defineProperties(scroller, {
+    clientHeight: { configurable: true, value: 400 },
+    scrollHeight: { configurable: true, value: 1600 },
+    scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = value; } },
+  });
+  const nextSync = { ...sync, cursor: 41 };
+  const next = { ...state, sync: nextSync, historySeq: 41, bots: [{ ...state.bots[0], unread_count: 41, read_seq: 0 }] };
+  let resolveState!: (snapshot: State) => void;
+  const waiting = new Promise<State>(resolve => { resolveState = resolve; });
+  const reads: string[] = [];
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return waiting;
+    if (route.startsWith("agents/messages?")) {
+      reads.push(route);
+      return { sync: nextSync, messages: [40, 41].map(seq => ({
+        id: "r" + seq, role: "assistant", kind: "message", content: "新回复 " + seq, seq, created_at: seq,
+      })), hasOlder: true, hasMore: false, streaming: [] };
+    }
+    return {};
+  });
+  await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+  expect(reads).toHaveLength(1);
+  expect(reads[0]).toContain("before=" + Number.MAX_SAFE_INTEGER);
+  expect(container.textContent).not.toContain("新回复 41");
+  await act(async () => { resolveState(next); });
+  expect(reads).toHaveLength(1);
+  expect(container.textContent).toContain("新回复 41");
+  expect(container.querySelector("[data-unread-target=true]")).toBeNull();
+  expect(top).toBe(1200);
+  expect(composer().value).toBe("未发送的文字");
+});
+
+it("rechecks the notification tail when the state read covers a newer privacy generation", async () => {
+  fixture.desktop = { platform: "android" };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "android-privacy-notification" })); });
+  const newer = { ...sync, cursor: 42, privacyEpoch: sync.privacyEpoch + 1 };
+  let reads = 0;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return { ...state, sync: newer, historySeq: 42 };
+    if (route.startsWith("agents/messages?")) {
+      const first = ++reads === 1;
+      return { sync: first ? sync : newer, messages: [{
+        id: "r42", seq: 42, role: "assistant", kind: "message", content: first ? "已撤回的内容" : "有效回复", created_at: 42,
+      }], hasMore: false, streaming: [] };
+    }
+    return {};
+  });
+  await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+  expect(reads).toBe(2);
+  expect(container.textContent).toContain("有效回复");
+  expect(container.textContent).not.toContain("已撤回的内容");
 });
 
 it("jumps to the earliest unread message or unread topic card on open, and offers back-to-bottom when scrolled far up", async () => {

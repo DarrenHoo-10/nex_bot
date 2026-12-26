@@ -32,7 +32,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     offset = page.nextOffset;
   }
   const hiddenMemoryAliases = new Set(["memory.search", "memory.read", "memory.forget"]);
-  expect(new Set(names)).toEqual(new Set([...actions.filter((name) => !hiddenMemoryAliases.has(name)), "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"]));
+  expect(new Set(names)).toEqual(new Set([...actions.filter((name) => !hiddenMemoryAliases.has(name)), "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.split", "job.keep", "job.list", "job.message", "job.stop", "job.archive", "job.restore"]));
   expect(names.length).toBe(new Set(names).size);
   for (const hidden of hiddenMemoryAliases) {
     expect(searchTools(store, bot, { query: hidden }).items.some((item) => item.action === hidden)).toBe(false);
@@ -67,6 +67,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     expect(searchTools(store, bot, { query: action }, "owner").items[0].parameters?.properties).toHaveProperty("targets");
     expect(searchTools(store, bot, { query: action }, "job").items).toEqual([]);
   }
+  for (const origin of ["job", "delegated", "routine"] as const) for (const query of ["job.split", "job.keep"]) expect(searchTools(store, bot, { query }, origin).items).toEqual([]);
   for (const origin of ["job", "delegated", "routine"] as const) expect(searchTools(store, bot, { query: "device.phone" }, origin).items).toEqual([]);
   expect(searchTools(store, bot, { query: "device.phone" }, "owner", false).items).toEqual([]);
   expect(searchTools(store, bot, { query: "安卓手机" }, "owner").items[0].action).toBe("device.phone");
@@ -132,14 +133,21 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   expect(prompt).toContain("todo.delete(todoId,expectedVersion)");
   expect(prompt).not.toContain("scheduleKind");
   expect(prompt).not.toContain("intervalMinutes");
-  expect(tokens(prompt)).toBeLessThan(800);
-  // Field types are a wire contract, not an optional instruction manual. Full
-  // action help is still on demand; don't optimize the schema back to action-only.
-  // 1400 → 1430: cli.send doneWhen and cli.review verdict (allowed verdicts are checked in tool-args.ts, not the schema).
-  // 1430 → 1470: cli.start worktree/branch/baseBranch and cli.send/cli.review dispatchId so tool.search matches runtime args.
-  // Versioned job targets, undo batches and activity filters are part of the provider contract.
-  // 1640 → 1680: unified memory fields (project, ref, purge) so tool.search matches runtime args.
-  expect(tokens(brokerDeclaration)).toBeLessThan(1680);
+  // Same estimator against the 0.9.117 tag: 1102 for owner help, 2011 for
+  // the complete typed declaration. Bound the new capabilities independently.
+  const ownerHelp = 1102, wire = 2011;
+  expect(prompt).toContain("job.split(");
+  expect(prompt).toContain("job.keep(");
+  expect(prompt).toContain("cli.status(");
+  expect(prompt).toContain("screens=true");
+  expect(tokens(prompt)).toBeLessThanOrEqual(ownerHelp + 150);
+  const { options, screens, parts, ...previous } = brokerParameters.properties;
+  expect(options.type).toBe("array");
+  expect(screens.type).toBe("boolean");
+  expect(parts.type).toBe("array");
+  const priorWire = tokens([{ ...brokerDeclaration[0], parameters: { ...brokerParameters, properties: previous } }]);
+  expect(priorWire).toBeLessThanOrEqual(wire);
+  expect(tokens(brokerDeclaration) - priorWire).toBeLessThanOrEqual(115);
   for (const entry of toolCatalog) for (const key of entry.fields.split(" ").filter(Boolean))
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
   const { store: schemaStore, bot: schemaBot } = directoryFixture();

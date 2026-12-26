@@ -179,6 +179,7 @@ private struct ProviderForm: View {
             if consumeProgrammatic(.name, value: newValue) { return }
             markEdited(.name)
         }
+        .onDisappear { showKey = false }
         .onChange(of: endpoint) { oldValue, newValue in
             if consumeProgrammatic(.endpoint, value: newValue) { return }
             handleEndpointChange(old: oldValue, new: newValue)
@@ -292,7 +293,7 @@ private struct ProviderForm: View {
             Text("API Key").font(Theme.font(12, weight: .medium))
             HStack(spacing: 6) {
                 Group {
-                    let prompt = Text(connection?.configured == true ? "留空保留已保存的 Key" : "输入 API Key").foregroundStyle(Theme.muted.opacity(0.7))
+                    let prompt = Text(canKeepKey ? "留空保留已保存的 Key" : "输入 API Key").foregroundStyle(Theme.muted.opacity(0.7))
                     if showKey { TextField("", text: $apiKey, prompt: prompt) } else { SecureField("", text: $apiKey, prompt: prompt) }
                 }
                 .textFieldStyle(.plain)
@@ -406,6 +407,10 @@ private struct ProviderForm: View {
     }
 
     private func handleEndpointChange(old: String, new: String) {
+        if CredentialShapes.providerKind(new) != .apiKey && !old.isEmpty && !CredentialShapes.sameEndpoint(old, new, provider: provider) {
+            setFieldProgrammatically(.apiKey, to: "")
+            showKey = false
+        }
         if CredentialShapes.isPasteLikeChange(old: old, new: new) {
             let kind = CredentialShapes.providerKind(new)
             if kind == .apiKey {
@@ -434,7 +439,8 @@ private struct ProviderForm: View {
     private func handleAPIKeyChange(old: String, new: String) {
         if CredentialShapes.isPasteLikeChange(old: old, new: new),
            CredentialShapes.providerKind(new) == .endpoint {
-            setFieldProgrammatically(.apiKey, to: old)
+            setFieldProgrammatically(.apiKey, to: CredentialShapes.sameEndpoint(endpoint, new, provider: provider) ? old : "")
+            showKey = false
             let tidied = applyTidyEndpoint(new)
             saved = false
             let message = ["这是地址，已移到这里", tidied].compactMap { $0 }.joined(separator: "；")
@@ -463,6 +469,11 @@ private struct ProviderForm: View {
         Task { defer { saving = false }; do { try await body() } catch { self.error = mbFallbackMessage(error) } }
     }
 
+    private var canKeepKey: Bool {
+        guard let connection, connection.configured else { return false }
+        return CredentialShapes.sameEndpoint(connection.endpoint, endpoint, provider: provider)
+    }
+
     private func save() {
         guard !saving else { return }
         let tidy = CredentialShapes.tidyEndpoint(endpoint, provider: provider)
@@ -473,7 +484,7 @@ private struct ProviderForm: View {
             (.apiKey, apiKey)
         ]
         for (field, value) in pairs {
-            if let problem = CredentialShapes.providerProblem(field, value, keySaved: connection?.configured == true) {
+            if let problem = CredentialShapes.providerProblem(field, value, keySaved: canKeepKey) {
                 found[field] = ProviderFieldNote(text: problem, isError: true)
             }
         }

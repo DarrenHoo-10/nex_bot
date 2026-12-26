@@ -1,9 +1,19 @@
 import SwiftUI
 import NexClientKit
 
+extension View {
+    func macInspectorColumn(topInset: CGFloat = 0) -> some View {
+        frame(width: InspectorView.columnWidth)
+            .padding(.top, topInset)
+            .background(Theme.card.ignoresSafeArea())
+            .overlay(alignment: .leading) { Rectangle().fill(Theme.border).frame(width: 1) }
+    }
+}
+
 /// Right panel "助手详情": a large avatar, the Agent's name and status, and the 工作 / 设置 tabs.
 /// The selected tab lives in `UIState.inspectorTab`.
 struct InspectorView: View {
+    static let columnWidth: CGFloat = 296
     let workspace: WorkspaceStore
     let botID: String
     @Environment(UIState.self) private var ui

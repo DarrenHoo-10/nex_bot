@@ -204,7 +204,7 @@
   background: var(--brand);
 }
 
-.photo-tray-send {
+.photo-tray-confirm {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -221,24 +221,24 @@
   transition: opacity 140ms ease, background-color 140ms ease;
 }
 
-.photo-tray-send:disabled {
+.photo-tray-confirm:disabled {
   background: var(--wash);
   color: var(--muted-foreground);
   cursor: default;
 }
 
 /* The buttons stay 32px tall and answer a 44px touch. */
-.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-send) {
+.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-confirm) {
   position: relative;
 }
 
-.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-send)::after {
+.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-confirm)::after {
   content: "";
   position: absolute;
   inset: -6px 0;
 }
 
-.photo-tray-send:active:not(:disabled) {
+.photo-tray-confirm:active:not(:disabled) {
   opacity: 0.85;
 }
 
