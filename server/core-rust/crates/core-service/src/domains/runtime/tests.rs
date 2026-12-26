@@ -1,0 +1,945 @@
+use super::*;
+use catalog::{Grants, Origin, Prompt};
+use core_domain::{
+    domains::conversations::Pending,
+    session::v1::{Event, SessionEvent, Snapshot},
+};
+use core_store::{
+    postgres::{
+        PgWrite,
+        fixture::{Database, call, isolated},
+    },
+    test_support::workspace,
+};
+use serde_json::Value;
+use std::path::PathBuf;
+
+fn grants() -> Grants {
+    Grants {
+        origin: Origin::Owner,
+        allowed: vec![
+            "tool.search".into(),
+            "device.wake".into(),
+            "device.exec".into(),
+            "device.info".into(),
+        ],
+        phone: false,
+        avatar: false,
+    }
+}
+fn prompt() -> Prompt {
+    Prompt {
+        grants: grants(),
+        profile: json!({"id":"b","name":"bot"}),
+        peers: json!([]),
+        peer_status: json!({}),
+        devices: json!([]),
+        skills: json!([]),
+        connectors: json!([]),
+        memory: String::new(),
+        history: String::new(),
+        topic_note: String::new(),
+        topic_volatile: String::new(),
+        finance_evidence: String::new(),
+        iso: "2025-01-01T00:00:00.000Z".into(),
+        zone: "Asia/Shanghai".into(),
+        kept: String::new(),
+        external: false,
+        public: false,
+        group: None,
+        discussion: false,
+        public_child: false,
+    }
+}
+fn settings() -> StartRun {
+    serde_json::from_value(json!({
+     "mode":"answer","taskId":"t","conversationId":"c","taskInputIds":[],"provider":"openai","model":"mock",
+     "endpoint":"http://127.0.0.1:1","policyRef":"test","systemPrompt":"","volatilePrompt":"",
+     "apiProtocol":"openai_completions","authScheme":"bearer","imageInput":false,"tools":[],"committedThrough":0,
+     "deadline":now()+60000,"contextWindow":100000,"maxOutputTokens":1000,"calibrationTrusted":false,"blockedRanges":[],
+     "restrictPrivateNetwork":true,"allowedPrivateModelHosts":[],"inputs":[]
+    })).unwrap()
+}
+struct Fake;
+#[allow(unused_variables)]
+impl Dependencies<PgWrite> for Fake {
+    fn plan<'a>(&'a self, tx: &'a mut PgWrite, work: &'a Candidate) -> Pending<'a, Plan> {
+        Box::pin(async move {
+            Ok(Plan {
+                connection: "mock".into(),
+                connection_version: 1,
+                start: settings(),
+            })
+        })
+    }
+    fn permit<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        run: &'a Run,
+        purpose: Purpose,
+        model: &'a str,
+        tokens: u32,
+    ) -> Pending<'a, Permit> {
+        Box::pin(async move {
+            Ok(Permit {
+                credential: "fixture".into(),
+                expires_at: now() + 60000,
+                prompt: prompt(),
+            })
+        })
+    }
+    fn sanitize<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        run: &'a Run,
+        delta: &'a mut Snapshot,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn visible<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        run: &'a Run,
+        text: &'a str,
+    ) -> Pending<'a, String> {
+        Box::pin(async move { Ok(text.into()) })
+    }
+    fn authorize<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        run: &'a Run,
+        intent: &'a Intent,
+    ) -> Pending<'a, Authorization> {
+        Box::pin(async move {
+            Ok(Authorization {
+                target_kind: "device".into(),
+                target_id: "d".into(),
+                policy_version: "1".into(),
+                facts: json!({}),
+                gate: if intent.action == "device.exec" {
+                    Gate::Approval
+                } else {
+                    Gate::Execute
+                },
+                grants: grants(),
+            })
+        })
+    }
+    fn approval<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn recheck<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
+        Box::pin(async move { Ok(Dispatch::Unknown) })
+    }
+    fn mask_result<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        result: &'a mut ToolResult,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn media<'a>(
+        &'a self,
+        run: &'a Run,
+        reference: &'a str,
+        offset: u64,
+        limit: u32,
+        call: &'a Call,
+    ) -> Pending<'a, (String, bool)> {
+        Box::pin(async move { Err(CoreError::NotFound) })
+    }
+    fn context<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        run: &'a Run,
+        covered: &'a [String],
+    ) -> Pending<'a, HandoverInfo> {
+        Box::pin(async move { Err(CoreError::MissingService) })
+    }
+    fn activate<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        run: &'a Run,
+        compact: &'a Compact,
+        summary: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async move { Ok(None) })
+    }
+    fn ended<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str, status: &'a str) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn retention<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Retention> {
+        Box::pin(async move {
+            Ok(Retention::Eligible {
+                settled_ms: 0,
+                receipt_key: None,
+            })
+        })
+    }
+}
+const FIXTURE:&str="
+INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
+INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','fixture','active');
+INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id) VALUES(app.current_wid(),'b','fixture','personal');
+INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id) VALUES(app.current_wid(),'c','b','fixture','open','personal');
+INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+ VALUES(app.current_wid(),'r','personal','fixture','c','b','r','1','1','active',100);
+INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+ VALUES(app.current_wid(),'t','b','fixture','c','queued',100,101,'personal');
+INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES(app.current_wid(),'t','b','owner','owner-task:t');
+INSERT INTO app.chat_dispatch(wid,task_id,selection,due_ms) VALUES(app.current_wid(),'t','{}',0);
+INSERT INTO app.session_event(wid,conversation_id,seq,event_id,schema_version,kind,payload,created_ms)
+ VALUES(app.current_wid(),'c',0,'root',1,'session_start','{\"model\":\"mock\"}',0);
+INSERT INTO app.session_branch VALUES(app.current_wid(),'c','main','root','root');
+INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids)
+ VALUES(app.current_wid(),'c',0,'root','mock','{}');
+INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+ VALUES(app.current_wid(),'i','personal','fixture','b','c','t','session','client',1,'start','{\"text\":\"测试\"}',repeat('a',64),'accepted',100);
+INSERT INTO app.runtime_input_deliveries(wid,input_id,workspace_id,owner_user_id,bot_id,conversation_id,runtime_session_id,channel,status,created_at)
+ VALUES(app.current_wid(),'i','personal','fixture','b','c','r','prompt','pending',100);
+";
+async fn driver(db: &Database) -> Driver {
+    let store = db.store().await;
+    let ctx = workspace(db.wid, 1).0;
+    let fence = ctx.claim(&store, &call()).await.unwrap();
+    db.seed(&store, &ctx, &fence, FIXTURE).await;
+    let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join(if cfg!(windows) { "node.exe" } else { "node" }))
+        .find(|p| p.is_file())
+        .unwrap();
+    let supervisor = Supervisor {
+        executable,
+        arguments: vec![
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../pi-runner/test/substitute.ts")
+                .into_os_string(),
+        ],
+        chat_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        maintenance_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        timeouts: Default::default(),
+        grace: Duration::from_millis(300),
+        reaper: core_runner::supervisor::Reaper::new().unwrap(),
+    };
+    Driver {
+        engine: Arc::new(Engine::new(supervisor, Arc::new(Fake))),
+        store,
+        ctx,
+        fence,
+        stop: CancellationToken::new(),
+    }
+}
+impl Driver {
+    async fn tx(&self) -> PgWrite {
+        self.store.write(&self.ctx, &self.fence).await.unwrap()
+    }
+    async fn claim(&self, background: bool) -> (Run, StartRun) {
+        let mut tx = self.tx().await;
+        let pair = tx.claim_run(background, &Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        pair
+    }
+}
+
+#[tokio::test]
+async fn real_supervisor_and_database_commit_before_finish() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (run,start)=d.claim(false).await;
+        assert_eq!(d.run_one(&run,start).await.unwrap(),RunOutcome::Completed);
+        let row:(String,i64,String,String)=sqlx::query_as("SELECT t.status,h.through,d.status,m.content FROM app.tasks t JOIN app.session_checkpoint h ON h.conversation_id=t.conversation_id
+         JOIN app.runtime_input_deliveries d ON d.conversation_id=t.conversation_id JOIN app.message m ON m.task_id=t.id ORDER BY h.through DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(row,("succeeded".into(),2,"consumed".into(),"stub after start".into()));
+        assert!(matches!(d.tx().await.assert_run(&run).await,Err(CoreError::StaleFence)));
+        let mut tx=d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        assert!(tx.claim_run(false,&Fake).await.unwrap().is_none());
+    }).await;
+}
+#[tokio::test]
+async fn usage_is_single_and_superseded_generation_cannot_commit() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, _) = d.claim(false).await;
+        let mut tx = d.tx().await;
+        assert!(tx.claim_run(false, &Fake).await.unwrap().is_none());
+        let permit = tx
+            .model_permit(&run, "p", Purpose::Answer, "mock", 128, &Fake)
+            .await
+            .unwrap();
+        let Message::ModelPermit {
+            invoke_id,
+            volatile_prompt,
+            ..
+        } = permit
+        else {
+            panic!()
+        };
+        assert!(volatile_prompt.contains("device.wake"));
+        tx.commit().await.unwrap();
+        let usage = Usage {
+            invoke_id,
+            purpose: Purpose::Answer,
+            status: ModelStatus::Succeeded,
+            input_tokens: 21,
+            output_tokens: 5,
+            cache_read: 9,
+            cache_write: 2,
+            estimated_tokens: None,
+        };
+        let mut tx = d.tx().await;
+        tx.usage(&run, &usage).await.unwrap();
+        tx.usage(&run, &usage).await.unwrap();
+        tx.commit().await.unwrap();
+        let sum: i64 = sqlx::query_scalar(
+            "SELECT sum(input_tokens+output_tokens)::bigint FROM app.model_invocations",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(sum, 26);
+        let mut tx = d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let (next, _) = d.claim(false).await;
+        assert!(next.generation > run.generation);
+        assert!(matches!(
+            d.tx().await.usage(&run, &usage).await,
+            Err(CoreError::StaleFence)
+        ));
+        assert!(matches!(
+            d.tx().await.finish_run(&run, &[], &Fake).await,
+            Err(CoreError::StaleFence)
+        ));
+        assert!(d.tx().await.assert_run(&next).await.is_ok());
+        assert!(db.other.read(&d.ctx).await.is_err());
+    })
+    .await;
+}
+
+async fn proposal(d: &Driver, action: &str) -> (Run, Intent) {
+    let (run, start) = d.claim(false).await;
+    let mut read = d.store.read(&d.ctx).await.unwrap();
+    let mut history = read.load_run(&run, start).await.unwrap().history;
+    drop(read);
+    let call = ToolCall {
+        call_id: "call".into(),
+        provider_id: "provider".into(),
+        name: "broker".into(),
+        arguments: json!({"action":action,"deviceId":"d","command":"fixture","path":"."})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    history.events = vec![SessionEvent {
+        conversation_id: "c".into(),
+        event_id: "proposal".into(),
+        parent_id: Some("root".into()),
+        schema_version: 1,
+        seq: 1,
+        created_ms: now(),
+        source_ref: None,
+        event: Event::ToolRequest(call.clone()),
+    }];
+    history.checkpoint.branch_head = "proposal".into();
+    history.checkpoint.through = 1;
+    history.checkpoint.pending_call_ids = vec![call.call_id.clone()];
+    let mut tx = d.tx().await;
+    tx.checkpoint_run(&run, "cp", &mut history, &Fake)
+        .await
+        .unwrap();
+    tx.checkpoint_run(&run, "cp", &mut history, &Fake)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let intent = Intent {
+        arguments: call.arguments.clone(),
+        action: action.into(),
+        event: "proposal".into(),
+        call,
+    };
+    (run, intent)
+}
+
+#[tokio::test]
+async fn mutation_unknown_not_reissued_and_reconciled_only_once() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (run,intent)=proposal(&d,"device.wake").await;
+        let mut tx=d.tx().await;
+        assert!(matches!(tx.propose(&run,&intent,&Fake).await.unwrap(),Reply::Pending(_)));
+        tx.propose(&run,&intent,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.settle_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
+        tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
+        let op=tx.operation("call").await.unwrap();
+        let result=ToolResult{call_id:"call".into(),outcome:ToolOutcome::Interrupted,result:json!({"error":"已中断，不得重做"}),media:vec![]};
+        tx.resolve_unknown(&op,"ref:1",&result,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(d.tx().await.resolve_unknown(&op,"ref:1",&result,&Fake).await.is_err());
+        let (new,start)=d.claim(false).await;
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        let spec=read.load_run(&new,start).await.unwrap();
+        assert!(matches!(spec.pending_calls["call"],PendingState::Settled));
+        assert!(matches!(read.lookup_tool(&new,"call").await.unwrap(),Reply::Result(r) if r.outcome==ToolOutcome::Interrupted));
+    }).await;
+}
+
+#[tokio::test]
+async fn approval_requires_version_and_original_hash() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (run,intent)=proposal(&d,"device.exec").await;
+        let mut tx=d.tx().await;
+        assert!(matches!(tx.propose(&run,&intent,&Fake).await.unwrap(),Reply::Pending(PendingState::Approval)));
+        tx.interrupt_run(&run,RunOutcome::AwaitingApproval,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let op=tx.operation("call").await.unwrap();
+        assert!(tx.decide_tool("call","wrong",op.version,true).await.is_err());
+        tx.decide_tool("call",&op.hash,op.version,false).await.unwrap();
+        tx.commit().await.unwrap();
+        let (new,_)=d.claim(false).await;
+        assert!(matches!(d.store.read(&d.ctx).await.unwrap().lookup_tool(&new,"call").await.unwrap(),Reply::Result(r) if r.outcome==ToolOutcome::Rejected));
+    }).await;
+}
+
+#[test]
+fn broker_and_computer_use_are_the_original_declarations() {
+    let expected: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D08/catalog.json")).unwrap();
+    let mut tools = json!(declarations().unwrap());
+    for tool in tools.as_array_mut().unwrap() {
+        if tool["promptSnippet"].is_null() {
+            tool.as_object_mut().unwrap().shift_remove("promptSnippet");
+        }
+    }
+    assert_eq!(tools.to_string(), expected["declarations"].to_string());
+}
+
+#[tokio::test]
+async fn compact_proof_backoff_and_background_preemption() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (run,start)=d.claim(false).await;
+        assert_eq!(d.run_one(&run,start).await.unwrap(),RunOutcome::Completed);
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_maintenance_due SET due_ms=0,reason='budget'").await;
+        let (bg,_)=d.claim(true).await;
+        assert!(bg.task.is_none());
+        let mut compact:Compact=serde_json::from_value(json!({"historyThrough":2,"privacyEpoch":0,"mergedSummaryIds":[],
+            "compactMode":"record_failure","firstEntry":"i","lastEntry":"i","startedAt":0,"endedAt":0,"failure":"service_busy"})).unwrap();
+        for n in 1..=3{
+            let mut tx=d.tx().await;
+            tx.compact_run(&bg,&compact,n,&Fake).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(d.store.read(&d.ctx).await.unwrap().blocked("r").await.unwrap().len(),1);
+        let mut tx=d.tx().await;
+        let Message::ModelPermit{invoke_id,..}=tx.model_permit(&bg,"digest",Purpose::Compact,"mock",10,&Fake).await.unwrap() else{panic!()};
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.usage(&bg,&Usage{invoke_id:invoke_id.clone(),purpose:Purpose::Compact,status:ModelStatus::Succeeded,input_tokens:10,
+            output_tokens:1,cache_read:0,cache_write:0,estimated_tokens:None}).await.unwrap();
+        compact.compact_mode=CompactMode::Prepare;
+        compact.invoke_id=Some(invoke_id);
+        compact.text=Some("干净摘要".into());
+        tx.compact_run(&bg,&compact,4,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut view=d.store.read(&d.ctx).await.unwrap();
+        assert_eq!(view.prepared("c").await.unwrap().unwrap().body,"干净摘要");
+        assert!(view.blocked("r").await.unwrap().is_empty());
+        drop(view);
+        compact.compact_mode=CompactMode::ActivatePrepared;
+        let mut tx=d.tx().await;
+        assert!(matches!(tx.compact_run(&bg,&compact,5,&Fake).await.unwrap(),Message::Activated{summary,..} if summary=="干净摘要"));
+        tx.commit().await.unwrap();
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+         VALUES(app.current_wid(),'second','personal','fixture','b','c','t','session','next',2,'steer','{}',repeat('b',64),'accepted',200)").await;
+        assert!(matches!(d.tx().await.assert_run(&bg).await,Err(CoreError::StaleFence)));
+    }).await;
+}
+#[tokio::test]
+async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (run,intent)=proposal(&d,"device.info").await;
+        let mut tx=d.tx().await;
+        tx.propose(&run,&intent,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.settle_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        let mut tx=d.tx().await;
+        let second=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+        assert_eq!(second.key.as_str(),attempt.key.as_str());
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let op=tx.begin_effect(&second,&Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.settle_effect(&second,&op,Dispatch::Delivered(ToolResult{call_id:"call".into(),outcome:ToolOutcome::Succeeded,result:json!({"ok":true}),media:vec![]}),&Fake).await.unwrap();
+        assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap(),0);
+        tx.commit().await.unwrap();
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.tasks SET ended_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint,status='succeeded' WHERE id='t';DELETE FROM app.pending_tool;
+          UPDATE app.runtime_deliveries SET status='applied',runtime_entry_id='event',applied_at=200").await;
+        let mut tx=d.tx().await;
+        assert_eq!(tx.prune_calls(&Fake,now()+8*DAY).await.unwrap(),1);
+        assert_eq!(tx.prune_calls(&Fake,now()+31*DAY).await.unwrap(),1);
+        tx.commit().await.unwrap();
+        assert!(d.tx().await.assert_run(&run).await.is_err());
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.retired_call_keys").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(count,1);
+    }).await;
+}
+#[tokio::test]
+async fn large_recovery_loads_only_the_certified_suffix() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        for page in 0..50{
+            if page%5==0{d.store.renew(&d.ctx,&d.fence).await.unwrap();}
+            let lower=page*200+1;
+            db.seed(&d.store,&d.ctx,&d.fence,&format!("INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+             SELECT app.current_wid(),'c',i,'e'||i,CASE WHEN i=1 THEN 'root' ELSE 'e'||(i-1) END,1,'assistant',
+             jsonb_build_object('content',jsonb_build_array(jsonb_build_object('type','text','text',repeat('x',1024)))),i FROM generate_series({lower},{}) i",lower+199)).await;
+        }
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+         VALUES(app.current_wid(),'c',10001,'h','e10000',1,'summary','{\"from\":1,\"through\":9998,\"content\":[{\"type\":\"text\",\"text\":\"旧摘要\"}]}',10001);
+         INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids,summary_id,first_kept)
+         VALUES(app.current_wid(),'c',10001,'h','mock','{}','h',9999);
+         UPDATE app.session_branch SET head_id='h'").await;
+        let mut tx=d.tx().await;
+        let t=Instant::now();
+        tx.recover_runs(&Fake).await.unwrap();
+        eprintln!("D08 boot recovery {:?}",t.elapsed());
+        tx.commit().await.unwrap();
+        let t=Instant::now();
+        let (run,plan)=d.claim(false).await;
+        let claim_time=t.elapsed();
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        let t=Instant::now();
+        let mut spec=read.load_run(&run,plan).await.unwrap();
+        eprintln!("D08 claim {:?}, 10002 to {} restore {:?}",claim_time,spec.history.events.len(),t.elapsed());
+        spec.history.project().unwrap();
+        assert_eq!(spec.history.events.len(),3);
+        assert_eq!(spec.history.events[0].event_id,"e9999");
+        drop(read);
+        let mut tx=d.tx().await;
+        let t=Instant::now();
+        assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap(),0);
+        eprintln!("D08 empty retention batch {:?}",t.elapsed());
+    }).await;
+}
+
+#[test]
+fn complete_prompts_match_legacy_runtime() {
+    let golden: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D08/prompts.json")).unwrap();
+    let data: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D08/catalog.json")).unwrap();
+    for (name, origin) in [
+        ("owner", Origin::Owner),
+        ("routine", Origin::Routine),
+        ("job", Origin::Job),
+    ] {
+        let mut p = prompt();
+        p.grants = Grants {
+            origin,
+            allowed: serde_json::from_value(data["grants"].clone()).unwrap(),
+            avatar: true,
+            phone: true,
+        };
+        p.kept = "保留说明".into();
+        p.history = "历史".into();
+        p.memory = "测试记忆".into();
+        let (stable, volatile) = p.parts().unwrap();
+        for (idx, text) in [stable, volatile].iter().enumerate() {
+            let expected = golden[name][["systemPrompt", "volatilePrompt"][idx]]
+                .as_str()
+                .unwrap();
+            if text != expected {
+                let first = text
+                    .chars()
+                    .zip(expected.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                panic!(
+                    "{name} part {idx} differs at {first}: {:?} != {:?}",
+                    text.chars().skip(first).take(60).collect::<String>(),
+                    expected.chars().skip(first).take(60).collect::<String>()
+                );
+            }
+        }
+    }
+}
+use contracts::{approvals, devices, groups, routines};
+use core_store::domains::{
+    conversations::fixture::Local,
+    runtime::bridge::{self, Bridge},
+};
+impl bridge::ToolPolicy for Fake {
+    fn policy<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a Operation,
+        _: bool,
+    ) -> Pending<'a, bridge::Policy> {
+        Box::pin(async {
+            Ok(bridge::Policy {
+                bot_version: 1,
+                resource_version: 2,
+                local_active: Some(3),
+                local_snapshot: Some(3),
+                remember_disabled: false,
+                mismatch: false,
+                phone_allowed: false,
+            })
+        })
+    }
+    fn secret<'a>(&'a self, _: &'a mut PgWrite, _: &'a Operation) -> Pending<'a, Option<Value>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+impl bridge::Admission for Fake {
+    fn profile<'a>(&'a self, _: &'a mut PgWrite, bot: &'a str) -> Pending<'a, Option<groups::Bot>> {
+        Box::pin(async move {
+            Ok((bot == "b").then(|| groups::Bot {
+                name: bot.into(),
+                external: false,
+                ready: true,
+            }))
+        })
+    }
+    fn available<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+}
+fn bridge() -> Bridge<Fake> {
+    Bridge {
+        chat: Arc::new(Local),
+        ports: Arc::new(Fake),
+        adjacent: Fake,
+    }
+}
+
+#[tokio::test]
+async fn approval_restart_device_receipt_and_fenced_duplicate() {
+    use approvals::Runtime as _;
+    use devices::Runtime as _;
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let peer=bridge();
+        let (run,intent)=proposal(&d,"device.exec").await;
+        let mut tx=d.tx().await;
+        tx.propose(&run,&intent,&Fake).await.unwrap();
+        tx.interrupt_run(&run,RunOutcome::AwaitingApproval,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        let locked=peer.lock_call(&mut tx,"call",false).await.unwrap();
+        assert!(locked.live && locked.local_active==Some(3));
+        peer.apply(&mut tx,"call",&approvals::Decision{id:"approval",hash:&locked.argument_hash,allow:true,remember:false,discuss:false,session:"session",via:approvals::Via::Owner}).await.unwrap();
+        tx.commit().await.unwrap();
+        let (second,_)=d.claim(false).await;
+        let mut tx=d.tx().await;
+        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+        tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let op=peer.prepare(&mut tx,"call").await.unwrap();
+        assert!(op.running&&op.policy==3);
+        let proof=devices::ReceiptProof{id:"call",device:"d",digest:&op.digest,wire_hash:"fixture",failed:false};
+        let masked=peer.masked(&mut tx,"call",json!({"ok":true})).await.unwrap();
+        assert!(peer.settle(&mut tx,&proof,&masked).await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(peer.settle(&mut d.tx().await,&proof,&masked).await.is_err());
+        assert!(matches!(d.store.read(&d.ctx).await.unwrap().lookup_tool(&second,"call").await.unwrap(),Reply::Result(r) if r.outcome==ToolOutcome::Succeeded));
+    }).await;
+}
+#[tokio::test]
+async fn routine_repeat_and_user_stop_fence_the_active_generation() {
+    use routines::{Reader as _, Runtime as _};
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let peer = bridge();
+        let (run, _) = d.claim(false).await;
+        let mut tx = d.tx().await;
+        tx.model_permit(&run, "permit", Purpose::Answer, "mock", 50, &Fake)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = d.tx().await;
+        tx.control_task("t", false, &Local).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(d.tx().await.finish_run(&run, &[], &Fake).await.is_err());
+        let mut tx = d.tx().await;
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        let work = || routines::Work {
+            bot: "b",
+            name: "定时任务",
+            prompt: "检查",
+            source: "routine:test",
+            expires: None,
+        };
+        let routines::Admission::Started(id) = peer.start(&mut tx, work()).await.unwrap() else {
+            panic!()
+        };
+        let routines::Admission::Started(same) = peer.start(&mut tx, work()).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(id, same);
+        let facts = peer.evidence(&mut tx, &id).await.unwrap();
+        assert!(!facts.has_run);
+        tx.commit().await.unwrap();
+        let mut read = d.store.read(&d.ctx).await.unwrap();
+        let detail = peer.detail(&mut read, &id).await.unwrap();
+        assert_eq!(detail.messages.len(), 1);
+        assert_eq!(detail.task["status"], "queued");
+        let status: String = sqlx::query_scalar("SELECT status FROM app.model_invocations")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn crash_between_ack_and_intent_reauthorizes_once_and_expiry_blocks_late_receipt() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (old,_)=proposal(&d,"device.wake").await;
+        let mut tx=d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let (run,_)=d.claim(false).await;
+        assert!(d.tx().await.unsubmitted(&old,"call").await.is_err());
+        let mut tx=d.tx().await;
+        let (event,call)=tx.unsubmitted(&run,"call").await.unwrap().unwrap();
+        let intent=map_intent(event,call).unwrap();
+        tx.propose(&run,&intent,&Fake).await.unwrap();
+        assert!(tx.unsubmitted(&run,"call").await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+        let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.run_lease SET deadline_ms=1").await;
+        let mut tx=d.tx().await;
+        tx.reap_expired_runs(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(d.tx().await.settle_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await,Err(CoreError::StaleFence)));
+        let row:(String,String,String)=sqlx::query_as("SELECT t.status,c.status,o.state FROM app.tasks t JOIN app.tool_calls c ON c.task_id=t.id JOIN app.outbox o USING(effect_key)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(row,("needs_reconciliation".into(),"unknown".into(),"unknown".into()));
+    }).await;
+}
+#[tokio::test]
+async fn maintenance_requires_fresh_work_and_switches_to_budget_when_large() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (run,start)=d.claim(false).await;
+        assert_eq!(d.run_one(&run,start).await.unwrap(),RunOutcome::Completed);
+        for (weight,expected) in [(1,None),(10000,Some("prepare")),(150000,Some("budget"))]{
+            db.seed(&d.store,&d.ctx,&d.fence,&format!("INSERT INTO app.runtime_maintenance_due(wid,conversation_id,due_ms,reason,estimate)
+              VALUES(app.current_wid(),'c',0,'digest',0) ON CONFLICT(wid,conversation_id) DO UPDATE SET due_ms=0;
+              UPDATE app.session_event SET work_tokens={weight} WHERE seq=2;")).await;
+            let mut tx=d.tx().await;
+            let work=tx.claim_run(true,&Fake).await.unwrap();
+            let actual=work.and_then(|(_,s)|s.maintain_reason).map(|r|match r{MaintainReason::Prepare=>"prepare",MaintainReason::Budget=>"budget"});
+            assert_eq!(actual,expected);
+        }
+    }).await;
+}
+
+impl<T: Send> bridge::JobFacts<T> for Fake {
+    fn job_state<'a>(
+        &'a self,
+        _: &'a mut T,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+    ) -> Pending<'a, (bool, bool, bool)> {
+        Box::pin(async { Ok((false, false, false)) })
+    }
+}
+#[tokio::test]
+async fn bridge_round_and_routine_reads_scope_the_requested_transcript() {
+    use contracts::jobs::Reader as _;
+    use routines::Reader as _;
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let peer=bridge();
+        for page in 0..100{
+            if page%5==0{d.store.renew(&d.ctx,&d.fence).await.unwrap()}
+            let lower=page*100+1;
+            db.seed(&d.store,&d.ctx,&d.fence,&format!("INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,created_at,source_key)
+            SELECT app.current_wid(),'x'||i,'c','t','assistant','答复'||i,1,'fixture:'||i FROM generate_series({lower},{}) i",lower+99)).await;
+        }
+        d.store.renew(&d.ctx,&d.fence).await.unwrap();
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        let start=Instant::now();
+        let result=peer.transcript(&mut read,"c").await.unwrap();
+        eprintln!("D08 job transcript {:?}",start.elapsed());
+        assert_eq!(result.messages.len(),10000);
+        assert_eq!(result.messages[9999]["content"],"答复10000");
+        drop(read);
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        let start=Instant::now();
+        let detail=peer.detail(&mut read,"t").await.unwrap();
+        eprintln!("D08 routine detail {:?}",start.elapsed());
+        assert_eq!(detail.messages.len(),10000);
+        drop(read);
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        let start=Instant::now();
+        let facts=peer.facts(&mut read,"c",Some("t"),None).await.unwrap();
+        eprintln!("D08 job facts {:?}",start.elapsed());
+        assert!(facts.pending&&!facts.worker&&!facts.used_tool);
+        assert!(peer.transcript(&mut read,"not-this-conv").await.unwrap().messages.is_empty());
+    }).await;
+}
+
+use contracts::external_bots as external;
+#[allow(unused_variables)]
+impl bridge::MailServices for Fake {
+    fn directory<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        change: external::Directory<'a>,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn lifecycle<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        change: external::Lifecycle<'a>,
+    ) -> Pending<'a, Option<external::Created>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn machine<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        hashed: &'a str,
+    ) -> Pending<'a, Option<(String, String)>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn device<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+    ) -> Pending<'a, Option<external::Device>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn files<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        ids: &'a [String],
+    ) -> Pending<'a, HashMap<String, Value>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn bind<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        id: &'a str,
+        files: &'a [String],
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn organize<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        chat: &'a str,
+        limit: i64,
+        answer: Option<&'a Value>,
+    ) -> Pending<'a, Value> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn resource<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        r: external::Resource<'a>,
+    ) -> Pending<'a, external::Response> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn result<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        actor: &'a external::Bot,
+        receipt: &'a str,
+    ) -> Pending<'a, external::Response> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+}
+
+#[tokio::test]
+async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
+    use core_domain::{
+        access::{Grant, GrantVerifier, Principal, SignedEnvelope, Verification},
+        ports::Authorize,
+    };
+    use core_wire::{
+        internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+        public::RouteId,
+    };
+    use external::{Mail, Runtime as _};
+    struct Fixture(WorkspaceId);
+    impl GrantVerifier for Fixture {
+        async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+            Ok(req.grant(
+                RouteTarget {
+                    wid: self.0,
+                    target: Target::Workspace,
+                },
+                Principal::ExternalBot("outside".into()),
+                Default::default(),
+                1,
+                None,
+            ))
+        }
+    }
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'outside','fixture','active')").await;
+        let raw=serde_json::to_vec(&RouteEnvelope{version:ROUTE_VERSION,wid:db.wid,target:Target::Workspace,route:"POST /fixture".into(),session_id:None,
+            session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
+        let ctx=Fixture(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
+        let mut tx=d.store.write(&ctx,&d.fence).await.unwrap();
+        let service=bridge();
+        assert!(tx.lock_inbox("b").await.is_err());
+        assert!(matches!(service.mail(&mut tx,"b",Mail::Unread{after:0}).await,Err(CoreError::Forbidden)));
+        let unread=service.mail(&mut tx,"outside",Mail::Unread{after:0}).await.unwrap();
+        assert_eq!(unread["count"],0);
+        let start=||Mail::Start{client:"peer:source",content:"外部消息"};
+        let first=service.mail(&mut tx,"b",start()).await.unwrap();
+        let next=service.mail(&mut tx,"b",start()).await.unwrap();
+        assert_eq!(first["taskId"],next["taskId"]);
+        assert_ne!(first["taskId"],"t");
+        assert_ne!(first["conversationId"],"c");
+        tx.commit().await.unwrap();
+        let links:i64=sqlx::query_scalar("SELECT count(*) FROM app.agent_task_links WHERE origin='owner'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(links,1);
+    }).await;
+}

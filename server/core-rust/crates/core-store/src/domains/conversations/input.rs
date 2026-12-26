@@ -21,7 +21,18 @@ pub struct Publication<'a> {
 
 impl PgWrite {
     pub async fn publish_chat(&mut self, m: Publication<'_>) -> Result<String> {
-        let owner = self.lock_inbox(m.bot).await?;
+        let lock = self.lock_for_delivery(m.bot, false).await?;
+        self.publish_locked(&lock, m).await
+    }
+    pub(in crate::domains) async fn publish_locked(
+        &mut self,
+        lock: &LockedInbox,
+        m: Publication<'_>,
+    ) -> Result<String> {
+        if lock.bot != m.bot {
+            return Err(CoreError::Forbidden);
+        }
+        let owner = &lock.owner;
         let prior: Option<(String,)> = get!(
             self,
             "SELECT id FROM app.message WHERE source_key=$1 AND bot_id=$2",
@@ -226,15 +237,31 @@ impl PgWrite {
         model: Option<&Value>,
         hooks: &Services,
     ) -> Result<String> {
-        let content = text(content, 32_000)?;
-        let client = text(client, 200)?;
         let found: Option<(String,)> = get!(
             self,
             "SELECT bot_id FROM app.conversations WHERE id=$1 AND status='open'",
             conv
         );
         let (bot,) = found.ok_or_else(|| invalid("对话不存在"))?;
-        let owner = self.lock_inbox(&bot).await?;
+        let lock = self.lock_for_delivery(&bot, false).await?;
+        self.accept_locked(&lock, conv, content, client, (session, model), hooks)
+            .await
+    }
+
+    pub(in crate::domains) async fn accept_locked(
+        &mut self,
+        lock: &LockedInbox,
+        conv: &str,
+        content: &str,
+        client: &str,
+        identity: (&str, Option<&Value>),
+        hooks: &Services,
+    ) -> Result<String> {
+        let content = text(content, 32_000)?;
+        let client = text(client, 200)?;
+        let (session, model) = identity;
+        let bot = lock.bot.clone();
+        let owner = lock.owner.clone();
         if hooks.external(self, &bot).await? {
             return Err(invalid("外部 Bot 不支持此操作"));
         }

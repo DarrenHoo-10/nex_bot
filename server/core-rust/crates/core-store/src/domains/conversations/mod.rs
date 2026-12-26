@@ -45,8 +45,24 @@ pub use input::{Publication, Submission};
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 
+// Kept private to the store. D22 may deliver into a peer's inbox
+// without receiving any of the owner's read or control permissions.
+pub(super) struct LockedInbox {
+    bot: String,
+    owner: String,
+}
+
 impl PgWrite {
     pub async fn lock_inbox(&mut self, bot: &str) -> Result<String> {
+        self.lock_for_delivery(bot, false)
+            .await
+            .map(|locked| locked.owner)
+    }
+    pub(super) async fn lock_for_delivery(
+        &mut self,
+        bot: &str,
+        external: bool,
+    ) -> Result<LockedInbox> {
         let found: Option<(String,)> = get!(
             self,
             "SELECT owner_user_id FROM app.bots WHERE id=$1 AND status<>'deleted' FOR SHARE",
@@ -55,6 +71,17 @@ impl PgWrite {
         let (owner,) = found.ok_or_else(|| error(404, "助手不存在"))?;
         match self.context().principal() {
             Principal::Job(_) => (),
+            Principal::ExternalBot(actor) if external => {
+                let allowed: bool = val!(
+                    self,
+                    "SELECT EXISTS(SELECT FROM app.bots WHERE id=$1 AND owner_user_id=$2 AND status='active')",
+                    actor.clone(),
+                    &owner
+                );
+                if !allowed {
+                    return Err(CoreError::Forbidden);
+                }
+            }
             _ if user(self.context())? == owner => (),
             _ => return Err(CoreError::Forbidden),
         }
@@ -73,15 +100,23 @@ impl PgWrite {
         if locked != owner {
             return Err(CoreError::Forbidden);
         }
-        Ok(owner)
+        Ok(LockedInbox {
+            owner,
+            bot: bot.to_owned(),
+        })
     }
 
     pub async fn open_conversation(&mut self, bot: &str, title: &str) -> Result<String> {
-        let owner = self.lock_inbox(bot).await?;
+        let lock = self.lock_for_delivery(bot, false).await?;
+        self.open_locked(&lock, title).await
+    }
+    pub(super) async fn open_locked(&mut self, lock: &LockedInbox, title: &str) -> Result<String> {
+        let bot = &lock.bot;
+        let owner = &lock.owner;
         let conversation = id();
         if exec!(self,"INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
          SELECT wid,$1,'personal',$2,id,$3,'open',$4 FROM app.bots WHERE id=$5 AND status='active'",
-            &conversation,&owner,text(title,160)?,now(),bot)!=1{return Err(invalid("助手不存在"))}
+            &conversation,owner,text(title,160)?,now(),bot)!=1{return Err(invalid("助手不存在"))}
         let runtime = id();
         exec!(self,"INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
            VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$1,'runner/v1','session/v1','active',$5)",runtime,owner,&conversation,bot,now());
@@ -100,7 +135,11 @@ impl PgWrite {
     }
 
     pub async fn main_conversation(&mut self, bot: &str) -> Result<String> {
-        self.lock_inbox(bot).await?;
+        let lock = self.lock_for_delivery(bot, false).await?;
+        self.main_locked(&lock).await
+    }
+    pub(super) async fn main_locked(&mut self, lock: &LockedInbox) -> Result<String> {
+        let bot = &lock.bot;
         let current:Option<(String,)>=get!(self,"SELECT t.conversation_id FROM app.tasks t JOIN app.agent_task_links l ON l.task_id=t.id
            WHERE l.bot_id=$1 AND l.origin='owner' AND t.ended_at IS NULL AND NOT EXISTS(SELECT FROM app.agent_topics p WHERE p.conversation_id=t.conversation_id)
            ORDER BY t.created_at,t.legacy_seq LIMIT 1",bot);
@@ -112,7 +151,7 @@ impl PgWrite {
         if let Some((conv,)) = bound {
             return Ok(conv);
         }
-        let conv = self.open_conversation(bot, "连续对话").await?;
+        let conv = self.open_locked(lock, "连续对话").await?;
         exec!(self,"INSERT INTO app.assistant_conversations(wid,bot_id,conversation_id) VALUES(app.current_wid(),$1,$2)
            ON CONFLICT(wid,bot_id) DO UPDATE SET conversation_id=EXCLUDED.conversation_id",bot,&conv);
         Ok(conv)
@@ -131,3 +170,5 @@ impl PgWrite {
         topic.ok_or_else(|| invalid("话题不存在"))
     }
 }
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;

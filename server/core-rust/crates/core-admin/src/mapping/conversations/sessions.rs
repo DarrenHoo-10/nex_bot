@@ -480,14 +480,18 @@ pub async fn import_sessions(
         let mut records = Vec::new();
         for event in events {
             let mut v = json_of(event)?;
+            v["work_tokens"] = json!(
+                core_domain::domains::runtime::event_cost(&event.event)
+                    .map_err(|_| Error::Invalid)?
+            );
             v["task"] = json!(converted.tasks.get(&event.event_id));
             records.push(v);
             if records.len() >= 256 || event.event_id == head.event_id {
                 sqlx::query(
                    "WITH data AS (SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(conversation_id text,seq bigint,event_id text,parent_id text,schema_version integer,
-                     kind text,payload jsonb,source_ref text,created_ms bigint,task text)),
-                   saved AS (INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms)
-                   SELECT app.current_wid(),conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms FROM data ORDER BY seq
+                     kind text,payload jsonb,source_ref text,created_ms bigint,work_tokens bigint,task text)),
+                   saved AS (INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens)
+                   SELECT app.current_wid(),conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens FROM data ORDER BY seq
                    ON CONFLICT(wid,conversation_id,seq) DO NOTHING RETURNING event_id)
                    INSERT INTO app.chat_provenance SELECT app.current_wid(),conversation_id,event_id,task FROM data JOIN saved USING(event_id) WHERE task IS NOT NULL")
                     .bind(json!(&records)).execute(&mut *tx).await?;
@@ -510,18 +514,8 @@ pub async fn import_sessions(
         }
         sqlx::query("INSERT INTO app.session_branch VALUES(app.current_wid(),$1,'main',$2,$3) ON CONFLICT DO NOTHING")
            .bind(&conv).bind(&events[0].event_id).bind(&head.event_id).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids)
-           VALUES(app.current_wid(),$1,$2,$3,'',ARRAY(SELECT input_id FROM app.runtime_input_deliveries WHERE conversation_id=$1 AND status IN ('pending','applied'))) ON CONFLICT DO NOTHING")
-           .bind(&conv).bind(head.seq as i64).bind(&head.event_id).execute(&mut *tx).await?;
-        for call in converted.pending {
-            let origin = events
-                .iter()
-                .find(|e| e.event.calls().any(|c| c.call_id == call))
-                .ok_or(Error::Integrity)?;
-            sqlx::query("INSERT INTO app.pending_tool VALUES(app.current_wid(),$1,$2,$3,$4) ON CONFLICT DO NOTHING")
-                .bind(&conv).bind(head.seq as i64).bind(call).bind(&origin.event_id).execute(&mut *tx).await?;
-        }
         total += events.len() as u64;
+        super::super::runtime::index_session(&mut tx, converted.events, converted.pending).await?;
         tx.commit().await?;
     }
     Ok(total)

@@ -123,7 +123,7 @@ impl PgWrite {
             &tasks
         );
         exec!(self,"UPDATE app.tool_calls SET arguments_json='{}',canonical_envelope='{}',result_json='null',authorization_snapshot_json=NULL,
-           result_artifact_id=NULL,retention_stage=2 WHERE task_id=ANY($1)",&tasks);
+           result_artifact_id=NULL,media='[]',retention_stage=2 WHERE task_id=ANY($1)",&tasks);
         exec!(
             self,
             "DELETE FROM app.conversation_note_item_history WHERE task_id=ANY($1) OR edited_by_task_id=ANY($1)",
@@ -148,7 +148,7 @@ impl PgWrite {
         let conversations: Vec<_> = affected.into_iter().map(|r| r.0).collect();
         if !conversations.is_empty() {
             let epoch: i64 = val!(self, "SELECT privacy_epoch+1 FROM app.sync_head");
-            exec!(self,"UPDATE app.session_event e SET source_ref=NULL,kind='redaction',payload=jsonb_build_object('event_ids',jsonb_build_array(e.event_id),
+            exec!(self,"UPDATE app.session_event e SET source_ref=NULL,work_tokens=0,kind='redaction',payload=jsonb_build_object('event_ids',jsonb_build_array(e.event_id),
                 'reason',CASE WHEN $4 OR kind IN ('excerpt','handover','summary','tool_request','tool_result') THEN 'deleted' ELSE 'forgotten' END,'privacy_epoch',$5::bigint)
               WHERE e.conversation_id=ANY($1) AND kind NOT IN ('session_start','branch','redaction') AND (
                 source_ref=ANY($2) OR kind IN ('excerpt','summary','handover') OR event_id IN (SELECT id FROM app.conversation_inputs WHERE task_id=ANY($3))
