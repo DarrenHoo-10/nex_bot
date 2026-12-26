@@ -68,6 +68,7 @@ pub struct Writer {
     effects: Vec<EffectKey>,
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
+    workflow: bool,
 }
 pub type PgRead = PgTx<Reader>;
 pub type PgWrite = PgTx<Writer>;
@@ -325,6 +326,7 @@ impl Store for PgStore {
             effects: Vec::new(),
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
+            workflow: false,
         };
         Ok(PgTx {
             sql,
@@ -341,5 +343,44 @@ impl PgWrite {
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {
         self.mode.topics.insert(topic);
+    }
+    /// Serializes one workspace's state transitions that span tasks and the
+    /// domains driving them: start, settle, stop, recover, archive, hand over.
+    /// Call it before any other statement on `app` tables. Taking it after a
+    /// row lock is what lets settlement and cancellation deadlock each other.
+    /// Streams, plain reads and single-domain edits do not need it. Never
+    /// wait for the network while holding it.
+    pub async fn lock_workflow(&mut self) -> Result<()> {
+        if self.mode.workflow {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let late: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation'
+                   AND l.mode IN ('RowShareLock','RowExclusiveLock')
+                   AND c.relkind='r' AND c.relnamespace='app'::regnamespace)",
+            )
+            .fetch_one(&mut *self.sql)
+            .await
+            .map_err(db_error)?;
+            assert!(!late, "workflow lock taken after app rows were locked");
+        }
+        // Queueing here is normal, so wait longer than for a stray row lock. The
+        // transaction timeout still bounds the whole write.
+        for sql in [
+            "SELECT set_config('lock_timeout','1500ms',true),$1::uuid",
+            "SELECT pg_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
+            "SELECT set_config('lock_timeout','200ms',true),$1::uuid",
+        ] {
+            sqlx::query(sql)
+                .bind(self.context.wid())
+                .execute(&mut *self.sql)
+                .await
+                .map_err(db_error)?;
+        }
+        self.mode.workflow = true;
+        Ok(())
     }
 }

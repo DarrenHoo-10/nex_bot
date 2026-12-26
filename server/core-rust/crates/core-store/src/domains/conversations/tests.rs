@@ -11,7 +11,6 @@ use crate::{
 use core_domain::access::{WorkspaceContext, WriteFence};
 use std::time::Instant;
 async fn setup(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
-    super::fixture::install_test_ordering(db).await;
     let store = db.store().await;
     let ctx = workspace(db.wid, 1).0;
     let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -65,7 +64,7 @@ async fn lost_ack_steer_queue_edit_and_recover() {
         let conv=&first.conversation_id;
         let queued=send(&store,&c,&f,submission("waiting","旧内容",Some(conv))).await.unwrap();
         assert_eq!(queued.queued,Some(true));
-        let positions:Vec<(String,i64)>=sqlx::query_as("SELECT client_id,position FROM app.agent_topic_inputs ORDER BY position")
+        let positions:Vec<(String,i64)>=sqlx::query_as("SELECT client_id,legacy_seq FROM app.agent_topic_inputs ORDER BY legacy_seq")
             .fetch_all(&db.admin).await.unwrap();
         assert_eq!(positions.len(),2);
         assert_eq!(positions[0].0,"topic");
@@ -176,6 +175,21 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
             INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at,workspace_id)
             SELECT app.current_wid(),'tt'||i,'b','fixture','{conv}','succeeded',100,101,101,'personal' FROM generate_series({begin},{}) i;
             UPDATE app.inbox SET next_seq={} WHERE bot_id='b'",begin+79,begin+79,begin+79,begin+80)).await;
+        }
+        // Keep the production read role and RLS. Report only node types
+        // and row counts, never predicates with user data or identifiers.
+        {
+            let mut r=store.read(&c).await.unwrap();
+            let plan:Value=sqlx::query_scalar("EXPLAIN (ANALYZE, FORMAT JSON)
+                SELECT m.* FROM app.chat_visible m WHERE m.bot_id=$1 AND m.seq<$2 AND m.seq>$3
+                  AND ($4::bigint IS NULL OR m.created_at<=$4) AND m.conversation_id=$5
+                ORDER BY m.seq DESC LIMIT 41")
+                .bind("b").bind(MAX_SEQ).bind(-1_i64).bind(now()).bind(conv)
+                .fetch_one(r.connection()).await.unwrap();
+            let root=&plan[0]["Plan"];
+            assert_eq!(root["Actual Rows"],41);
+            eprintln!("D07 page plan {} rows={} message_page={} ms={}",root["Node Type"],root["Actual Rows"],
+                plan.to_string().contains("message_page"),plan[0]["Execution Time"]);
         }
         macro_rules! measured {($name:literal,$r:ident.$method:ident($($arg:expr),*))=>{{let mut $r=store.read(&c).await.unwrap();let t=Instant::now();let v=$r.$method($($arg),*).await.unwrap();eprintln!("D07 10001 {} {:?}",$name,t.elapsed());v}}}
         let page=measured!("window",r.chat_messages(History{bot:"b".into(),conversation_id:Some(conv.clone()),before:Some(MAX_SEQ.to_string()),at:Some(now().to_string()),view:Some("window".into()),..Default::default()},&Local));

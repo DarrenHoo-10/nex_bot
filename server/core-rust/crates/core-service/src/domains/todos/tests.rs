@@ -129,7 +129,7 @@ INSERT INTO app.memory_forgotten_tasks VALUES(app.current_wid(),'t');
 INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,priority,status,task_id,created_at,updated_at,deleted_at)
 VALUES(app.current_wid(),'a','personal','local-owner','待办','普通','todo','t',5,6,NULL),
       (app.current_wid(),'b','personal','local-owner','删除','普通','todo',NULL,6,6,7);
-INSERT INTO app.todo_events VALUES(app.current_wid(),1,'a','first',1),(app.current_wid(),2,'a','last',2);
+INSERT INTO app.todo_events(wid,todo_id,label,created_at) VALUES(app.current_wid(),'a','first',1),(app.current_wid(),'a','last',2);
 INSERT INTO app.chat_attachments VALUES(app.current_wid(),'p','image','image/png',42);
 INSERT INTO app.todo_attachments VALUES(app.current_wid(),'a','p',0,1);";
 
@@ -291,6 +291,7 @@ async fn check_stream_close(sleep: bool) {
             db.store().await,
             Arc::new(Auth(db.wid)),
         );
+        let state = state.with_service(jobs::Authorization(job_context(db.wid).await));
         let app = http::router(
             &[&[
                 Route::new("/events", Timeout::Stream, || {
@@ -376,31 +377,7 @@ async fn readme_example_oneshot_and_registered_jobs() {
     isolated(|db| async move {
         let store = db.store().await;
         let auth = Arc::new(Auth(db.wid));
-        let raw = serde_json::to_vec(&RouteEnvelope {
-            version: ROUTE_VERSION,
-            wid: db.wid,
-            target: Target::Workspace,
-            route: "JOB /recovery".into(),
-            session_id: None,
-            session_version: None,
-            cut_epoch: 1,
-            request_id: Uuid::new_v4(),
-            deadline: i64::MAX,
-            nonce: "fixture".into(),
-        })
-        .expect("fixture envelope");
-        let ctx = auth
-            .check(
-                SignedEnvelope {
-                    raw: &raw,
-                    signature: b"fixture",
-                },
-                "JOB",
-                RouteId("/recovery"),
-                &call(),
-            )
-            .await
-            .expect("job");
+        let ctx = job_context(db.wid).await;
         let f = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(
             &store,
@@ -590,3 +567,32 @@ async fn due_job_only_wakes_on_committed_topic() {
     })
     .await;
 }
+async fn job_context(wid: Uuid) -> WorkspaceContext {
+    let auth = Auth(wid);
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid,
+        target: Target::Workspace,
+        route: "JOB /recovery".into(),
+        session_id: None,
+        session_version: None,
+        cut_epoch: 1,
+        request_id: Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "fixture".into(),
+    })
+    .expect("fixture envelope");
+    auth.check(
+        SignedEnvelope {
+            raw: &raw,
+            signature: b"fixture",
+        },
+        "JOB",
+        RouteId("/recovery"),
+        &call(),
+    )
+    .await
+    .expect("job")
+}
+#[path = "commands_test.rs"]
+mod commands_test;

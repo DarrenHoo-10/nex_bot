@@ -32,6 +32,7 @@ CREATE TABLE app.audit_records (
 );
 SELECT control.protect('app.audit_records'), control.guard('app.audit_records');
 ALTER TABLE app.audit_records ADD CONSTRAINT audit_records_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.audit_records','legacy_seq');
 
 CREATE TABLE app.call_reconciliations (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -98,6 +99,7 @@ CREATE TABLE app.maintenance_runs (
 );
 SELECT control.protect('app.maintenance_runs'), control.guard('app.maintenance_runs');
 ALTER TABLE app.maintenance_runs ADD CONSTRAINT maintenance_runs_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.maintenance_runs','legacy_seq');
 
 CREATE TABLE app.outbox_events (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -182,6 +184,15 @@ CREATE TABLE app.runtime_handover_proof (
  wid uuid,conversation_id text,history_through bigint NOT NULL,privacy_epoch bigint NOT NULL,branch_head text NOT NULL CHECK(branch_head<>''),
  PRIMARY KEY(wid,conversation_id), FOREIGN KEY(wid,conversation_id) REFERENCES app.conversation_handovers(wid,conversation_id) ON DELETE CASCADE
 );
+-- A failing job must not starve later rows sharing the same due queue.
+-- Keep only the item key, a fixed category and the next eligible instant.
+CREATE TABLE app.runtime_batch_retry (
+ wid uuid NOT NULL REFERENCES control.workspace,kind text NOT NULL,item text NOT NULL,
+ reason text NOT NULL,attempts integer NOT NULL,next_ms bigint NOT NULL,
+ PRIMARY KEY(wid,kind,item)
+);
+SELECT control.protect('app.runtime_batch_retry'),control.guard('app.runtime_batch_retry');
+CREATE INDEX runtime_cancelling ON app.tasks(wid,created_at,legacy_seq) WHERE status='cancelling' AND ended_at IS NULL;
 CREATE TABLE app.runtime_receipt (
  wid uuid,run_id text,request_id text,through bigint NOT NULL,digest text NOT NULL,kind text NOT NULL,
  PRIMARY KEY(wid,run_id,request_id)

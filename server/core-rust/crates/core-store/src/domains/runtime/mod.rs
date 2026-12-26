@@ -40,6 +40,7 @@ macro_rules! val {
  ($tx:expr,$sql:expr $(,$v:expr)* $(,)?)=>{sqlx::query_scalar($sql)$(.bind($v))*.fetch_one($tx.connection()).await.map_err(db_error)?};
 }
 
+mod batch;
 mod effects;
 mod history;
 mod lifecycle;
@@ -80,6 +81,7 @@ impl PgWrite {
         maintenance: bool,
         ports: &Ports,
     ) -> Result<Option<(Run, StartRun)>> {
+        self.lock_workflow().await?;
         type DueRow = (String, String, String, String, Value, Option<String>, i64);
         let candidate: Option<DueRow> = if maintenance {
             get!(self,"SELECT c.id,c.bot_id,r.id,last.id,coalesce(d.selection,'{}'),m.reason,m.estimate FROM app.runtime_maintenance_due m

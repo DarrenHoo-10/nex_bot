@@ -1,6 +1,8 @@
 use super::*;
 use crate::postgres::Decision;
 
+type Expiring = (String, String, String, String, String, String, String, i64);
+
 pub enum Reply {
     Result(ToolResult),
     Pending(PendingState),
@@ -83,6 +85,7 @@ impl PgWrite {
         run: &Run,
         key: &str,
     ) -> Result<Option<(String, ToolCall)>> {
+        self.lock_workflow().await?;
         let through = self.assert_run(run).await?;
         let row:Option<(Value,)>=get!(self,"SELECT to_jsonb(e)-'wid'-'work_tokens'-'metadata' FROM app.runtime_proposal p
          JOIN app.session_event e USING(wid,conversation_id,event_id)
@@ -122,6 +125,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn propose(&mut self, run: &Run, intent: &Intent, ports: &Ports) -> Result<Reply> {
+        self.lock_workflow().await?;
         self.assert_run(run).await?;
         let task = run.task.as_ref().ok_or(CoreError::Forbidden)?;
         let key = &intent.call.call_id;
@@ -246,6 +250,7 @@ impl PgWrite {
         version: i64,
         allow: bool,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         let row:Option<(String,Option<String>,String)>=get!(self,"UPDATE app.tool_calls c SET status=$4,version=version+1
             WHERE id=$1 AND argument_hash=$2 AND version=$3 AND status='awaiting_approval'
             AND EXISTS(SELECT FROM app.tasks t WHERE t.id=c.task_id AND t.ended_at IS NULL AND t.status IN ('running','awaiting_approval'))
@@ -283,6 +288,7 @@ impl PgWrite {
         attempt: &Attempt,
         ports: &Ports,
     ) -> Result<Option<Operation>> {
+        self.lock_workflow().await?;
         let id = &attempt.payload_ref;
         let allowed:bool=val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
            JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation WHERE c.id=$1 AND c.status='ready'
@@ -344,6 +350,7 @@ impl PgWrite {
         dispatch: Dispatch,
         ports: &Ports,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         let id = &op.call_id;
         let matched:bool=val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
          JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
@@ -422,6 +429,7 @@ impl PgWrite {
         result: &ToolResult,
         ports: &Ports,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         if proof.trim().is_empty()
             || result.call_id != op.call_id
             || !matches!(
@@ -475,47 +483,60 @@ impl PgWrite {
     }
 
     pub async fn prune_calls(&mut self, ports: &Ports, at: i64) -> Result<usize> {
-        type Expiring = (String, String, String, String, String, String, String, i64);
         let due:Vec<Expiring>=rows!(self,"SELECT c.id,c.task_id,c.runtime_session_id,c.assistant_entry_id,c.provider_tool_call_id,
              c.tool_name,c.status,t.ended_at FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
              WHERE c.retention_stage<2 AND c.created_at<=$1 AND t.ended_at<=CASE WHEN c.retention_stage=0 THEN $1 ELSE $2 END
              AND c.status IN ('succeeded','failed','rejected','cancelled') AND NOT EXISTS(SELECT FROM app.pending_tool p WHERE p.call_id=c.id)
              AND NOT EXISTS(SELECT FROM app.runtime_deliveries d WHERE d.tool_call_id=c.id AND d.status='pending')
-             ORDER BY c.created_at,c.legacy_seq LIMIT 64 FOR UPDATE OF c SKIP LOCKED",at-7*DAY,at-30*DAY);
+             AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='prune' AND b.item=c.id AND b.next_ms>$3)
+             ORDER BY c.created_at,c.legacy_seq LIMIT 64 FOR UPDATE OF c SKIP LOCKED",at-7*DAY,at-30*DAY,at);
+        let full = due.len() == 64;
         let mut count = 0;
-        for (call, task, runtime, entry, provider, tool, status, ended) in due {
-            let Retention::Eligible {
-                settled_ms,
-                receipt_key,
-            } = ports.retention(self, &call).await?
-            else {
-                continue;
-            };
-            let since = at - ended.max(settled_ms);
-            if since < 7 * DAY {
-                continue;
+        for item in due {
+            self.begin_item().await?;
+            let result = self.prune_item(ports, at, &item).await;
+            if self.end_item("prune", &item.0, at, result).await? {
+                count += 1;
             }
-            let retire = since >= 30 * DAY;
-            if retire {
-                let mut keys = vec![hash(
-                    &json!(["proposal", runtime, entry, provider]).to_string(),
-                )];
-                if let Some(key) = receipt_key {
-                    keys.push(key);
-                }
-                if status == "succeeded" && !READ_ONLY.contains(&tool.as_str()) {
-                    keys.push(hash(&json!(["effect", task]).to_string()))
-                }
-                exec!(
-                    self,
-                    "INSERT INTO app.retired_call_keys SELECT app.current_wid(),unnest($1::text[]) ON CONFLICT DO NOTHING",
-                    keys
-                );
-            }
-            exec!(self,"UPDATE app.tool_calls SET arguments_json='{}',canonical_envelope='{}',authorization_snapshot_json=NULL,
-               result_json=$2,result_artifact_id=NULL,media='[]',retention_stage=$3 WHERE id=$1",call,json!({"error":"调用详情已过期"}).to_string(),if retire{2_i64}else{1_i64});
-            count += 1;
+        }
+        if full {
+            self.notify_on_commit("runtime.prune");
         }
         Ok(count)
+    }
+
+    async fn prune_item(&mut self, ports: &Ports, at: i64, item: &Expiring) -> Result<bool> {
+        let (call, task, runtime, entry, provider, tool, status, ended) = item;
+        let Retention::Eligible {
+            settled_ms,
+            receipt_key,
+        } = ports.retention(self, call).await?
+        else {
+            return Ok(false);
+        };
+        let since = at - (*ended).max(settled_ms);
+        if since < 7 * DAY {
+            return Ok(false);
+        }
+        let retire = since >= 30 * DAY;
+        if retire {
+            let mut keys = vec![hash(
+                &json!(["proposal", runtime, entry, provider]).to_string(),
+            )];
+            if let Some(key) = receipt_key {
+                keys.push(key);
+            }
+            if status == "succeeded" && !READ_ONLY.contains(&tool.as_str()) {
+                keys.push(hash(&json!(["effect", task]).to_string()))
+            }
+            exec!(
+                self,
+                "INSERT INTO app.retired_call_keys SELECT app.current_wid(),unnest($1::text[]) ON CONFLICT DO NOTHING",
+                keys
+            );
+        }
+        exec!(self,"UPDATE app.tool_calls SET arguments_json='{}',canonical_envelope='{}',authorization_snapshot_json=NULL,
+               result_json=$2,result_artifact_id=NULL,media='[]',retention_stage=$3 WHERE id=$1",call,json!({"error":"调用详情已过期"}).to_string(),if retire{2_i64}else{1_i64});
+        Ok(true)
     }
 }

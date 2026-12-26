@@ -8,14 +8,27 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+brotli = "8"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+percent-encoding = "2"
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+matchit = "=0.8.4"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json", "stream"] }
+url = "=2.5.9"
+httpdate = "=1.0.4"
+ring.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+regex.workspace = true
 core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 core-store = { path = "../core-store" }
 axum.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 http-body.workspace = true
 http-body-util.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 tokio-util.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 serde.workspace = true
@@ -25,6 +38,8 @@ serde_json.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
+core-service = { path = "../core-service" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = "=0.29.0"
 tower.workspace = true

@@ -270,8 +270,6 @@ pub fn range(first: &str, last: &str) -> String {
     format!("range:{first}..{last}")
 }
 
-// During integration, replace the snapshot declaration with
-// pub use crate::domains as contracts; after merging G4 and G5.
 pub mod contracts;
 
 /// Offline estimate for maintenance admission. Actual trigger and foldability

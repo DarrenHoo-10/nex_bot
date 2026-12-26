@@ -1,0 +1,704 @@
+use super::*;
+use core_wire::domains::devices::Outstanding;
+const OFFLINE: &str = "设备离线，请确认设备上的 NexBot 已登录并在线";
+const INTERRUPTED: &str = "设备连接中断，正在等待重新连接后核对执行结果";
+const UNCERTAIN: &str = "设备未返回确认，结果未知；不会自动再次执行";
+
+pub(super) async fn connect(
+    State(app): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    Required(stream): Required<StreamContext>,
+    uri: Uri,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Reply {
+    if uri.query().is_some() {
+        return Err(CoreError::NotFound.into());
+    }
+    let g = app.service::<Gateway>()?;
+    let link = device_login(&app, &ctx, &headers).await?;
+    let call = stream.operation();
+    if link.phone
+        && !g
+            .ports
+            .identity
+            .phone_active(
+                &ctx,
+                link.session.as_deref().ok_or(CoreError::Forbidden)?,
+                &call,
+            )
+            .await?
+    {
+        return Err(CoreError::Forbidden.into());
+    }
+    let mut tx = app.store()?.write(&ctx, &fence).await?;
+    tx.attach_device(&link).await?;
+    let previous = g.connection(&link.device);
+    tx.mark_interrupted(Some(&link.device), None, true, g.ports.runtime.as_ref())
+        .await?;
+    tx.commit().await?;
+    if let Some(old) = previous
+        && old.link.socket != link.socket
+    {
+        old.stop.cancel()
+    }
+    Ok(http::websocket(
+        upgrade.max_message_size(36 * 1024 * 1024),
+        stream.clone(),
+        move |ws| {
+            Box::pin(async move {
+                let (send, mut rx) = mpsc::channel(64);
+                let c = Arc::new(Connection {
+                    link,
+                    send,
+                    live: Mutex::default(),
+                    stop: CancellationToken::new(),
+                    queue: Default::default(),
+                });
+                let session = Socket {
+                    app,
+                    g,
+                    ctx,
+                    fence,
+                    stream,
+                    c,
+                };
+                if session.install().await.is_ok() {
+                    let _ = session.run(ws, &mut rx).await;
+                    session.cleanup().await;
+                }
+            })
+        },
+    ))
+}
+struct Socket {
+    app: AppState,
+    g: Arc<Gateway>,
+    ctx: WorkspaceContext,
+    fence: WriteFence,
+    stream: StreamContext,
+    c: Arc<Connection>,
+}
+impl Socket {
+    fn changed(&self) {
+        if let Ok(sync) = self.app.service::<crate::domains::sync_push::Sync>() {
+            sync.streams.notify_change(self.ctx.wid())
+        }
+    }
+    async fn tx(&self) -> Result<PgWrite> {
+        self.app.store()?.write(&self.ctx, &self.fence).await
+    }
+    async fn install(&self) -> Result<()> {
+        let mut tx = self.tx().await?;
+        tx.guard_connection(&self.c.link).await?;
+        if let Some(old) = self
+            .g
+            .links
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .insert(self.c.link.device.clone(), self.c.clone())
+        {
+            old.stop.cancel();
+            self.g.preview.disconnect(&old.link.device, old.link.socket);
+            if let Some(cli) = &self.g.ports.cli {
+                cli.offline(&old.link.device, old.link.socket)
+            }
+        }
+        drop(tx);
+        self.changed();
+        Ok(())
+    }
+    async fn cleanup(&self) {
+        let l = &self.c.link;
+        self.c.stop.cancel();
+        let current = if let Ok(mut map) = self.g.links.lock() {
+            if map
+                .get(&l.device)
+                .is_some_and(|c| c.link.socket == l.socket)
+            {
+                map.remove(&l.device);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Ok(mut live) = self.c.live.lock() {
+            for (_, pending) in live.pending.drain() {
+                let _ = pending.send(Err(bad(INTERRUPTED)));
+            }
+        }
+        if !current {
+            return;
+        }
+        if let Some(cli) = &self.g.ports.cli {
+            cli.offline(&l.device, l.socket)
+        }
+        self.g.preview.disconnect(&l.device, l.socket);
+        self.changed();
+        if let Ok(mut tx) = self.tx().await
+            && tx.device_disconnect(l).await == Ok(true)
+            && tx
+                .mark_interrupted(Some(&l.device), None, true, self.g.ports.runtime.as_ref())
+                .await
+                .is_ok()
+        {
+            let _ = upgrade::disconnected(&mut tx, &self.g.owner, &l.device).await;
+            let _ = tx.commit().await;
+        }
+    }
+    async fn check_phone(&self) -> Result<()> {
+        let l = &self.c.link;
+        if l.phone {
+            let call = self.stream.operation();
+            if !timeout_at(
+                call.deadline,
+                self.g.ports.identity.phone_active(
+                    &self.ctx,
+                    l.session.as_deref().ok_or(CoreError::Unauthorized)?,
+                    &call,
+                ),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)??
+            {
+                let mut tx = self.tx().await?;
+                tx.guard_connection(l).await?;
+                tx.revoke_device(&self.g.owner, &l.device, &Value::Null)
+                    .await?;
+                tx.commit().await?;
+                return Err(CoreError::Unauthorized);
+            }
+        }
+        Ok(())
+    }
+    async fn run(&self, ws: &mut WebSocket, rx: &mut mpsc::Receiver<Outbound>) -> Result<()> {
+        let mut tick = tokio::time::interval_at(
+            Instant::now() + Duration::from_secs(15),
+            Duration::from_secs(15),
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut alive = true;
+        let mut round = None;
+        let mut bound = false;
+        loop {
+            let data = tokio::select! {
+            biased;
+            ()=self.c.stop.cancelled()=>break,
+            _=tick.tick()=>{
+            if !alive{break}
+            alive=false;
+            self.check_phone().await?;
+            Some(Message::Ping(Bytes::new()))
+            },
+            frame=rx.recv()=>match frame{
+            Some(Outbound::Frame(frame))=>Some(frame),
+            Some(Outbound::CliDone(id))=>{self.advance(&mut round,&json!({"type":"cli.synced","syncRoundId":id}))?;None},
+            None=>break
+            },
+            incoming=ws.recv()=>{
+            alive=true;
+            let Some(Ok(frame))=incoming else{break};
+            if matches!(frame,Message::Close(_)){break}
+            let call=self.stream.operation();
+            match timeout_at(call.deadline,self.receive(frame,&mut round,&mut bound,&call)).await{
+            Ok(Ok(()))=>None,
+            Ok(Err(CoreError::Invalid|CoreError::Forbidden|CoreError::Conflict|CoreError::Unauthorized))=>{let _=ws.send(close(1008,"Invalid DCP message")).await;break}
+            _=>break
+            }
+            }
+            };
+            if let Some(frame) = data {
+                if self.c.stop.is_cancelled() {
+                    break;
+                }
+                if !matches!(
+                    timeout(Duration::from_secs(5), ws.send(frame)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn advance(&self, round: &mut Option<Round>, v: &Value) -> Result<()> {
+        let Some(round) = round else { return Ok(()) };
+        for frame in round.observe(v) {
+            let synced = frame["type"] == "synced";
+            self.c.frame(frame)?;
+            if synced {
+                self.c.live.lock().map_err(|_| CoreError::Internal)?.synced = true;
+                if let Some(cli) = &self.g.ports.cli {
+                    cli.synced(&self.c.link.device, round.id)
+                }
+                self.g.online.send_modify(|n| *n = n.wrapping_add(1));
+                self.changed();
+            }
+        }
+        Ok(())
+    }
+    async fn hello(&self, v: &Value, round: &mut Option<Round>) -> Result<()> {
+        let link = &self.c.link;
+        let hello = Hello::parse(v, link.phone, self.g.ports.cli.is_some())?;
+        let mut tx = self.tx().await?;
+        tx.device_hello(link, &hello).await?;
+        upgrade::connected(
+            &mut tx,
+            &self.g.owner,
+            &link.device,
+            &hello.scope["identity"]["nexbot"],
+        )
+        .await?;
+        let calls = tx
+            .device_reconcile(link, self.g.ports.runtime.as_ref())
+            .await?;
+        tx.commit().await?;
+        let mut frame = json!({"type":"bound","coreId":self.g.owner.core,"deviceId":link.device,"ownerId":self.g.owner.user});
+        if !link.phone
+            && let Some(id) = &self.g.owner.nex_user
+        {
+            frame["nexUserId"] = json!(id)
+        }
+        if link.phone {
+            frame["serverTime"] = json!(now_ms())
+        }
+        let cli = hello.cli.as_ref();
+        {
+            let mut state = self.c.live.lock().map_err(|_| CoreError::Internal)?;
+            state.cli = cli.is_some();
+            state.preview = hello.preview;
+            state.unknown.clear();
+            state.synced = !hello.sync;
+            state.info = hello.scope["identity"].get("nexbot").cloned();
+        }
+        *round = None;
+        if hello.sync {
+            let mut sync = Round::new(calls);
+            frame["syncProtocol"] = json!(2);
+            frame["syncRoundId"] = json!(sync.id);
+            self.c.frame(frame)?;
+            for page in sync.page() {
+                self.c.frame(page)?
+            }
+            *round = Some(sync);
+        } else {
+            self.c.frame(frame)?;
+            self.legacy_reconcile(calls)?;
+            self.g.online.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        if let Some(port) = &self.g.ports.cli {
+            port.online(&link.device, link.socket, cli, round.as_ref().map(|r| r.id))
+        }
+        self.changed();
+        Ok(())
+    }
+    fn legacy_reconcile(&self, calls: Vec<Outstanding>) -> Result<()> {
+        let phone = self.c.link.phone;
+        if !phone {
+            for call in &calls {
+                if matches!(call.task_status.as_str(), "cancelled" | "cancelling") {
+                    self.c.frame(call.cancel())?
+                }
+            }
+        }
+        if !calls.is_empty() {
+            self.c.frame(json!({"type":"reconcile","calls":calls.iter().map(|o|o.frame(false,phone)).collect::<Vec<_>>() }))?
+        }
+        Ok(())
+    }
+    async fn receive(
+        &self,
+        frame: Message,
+        round: &mut Option<Round>,
+        bound: &mut bool,
+        call: &Call,
+    ) -> Result<()> {
+        let link = &self.c.link;
+        if self.c.stop.is_cancelled() {
+            return Err(CoreError::Forbidden);
+        }
+        let cli = || {
+            self.g
+                .ports
+                .cli
+                .as_ref()
+                .filter(|_| self.c.live.lock().is_ok_and(|s| s.cli))
+                .ok_or(CoreError::Invalid)
+        };
+        let text = match frame {
+            Message::Text(v) => v,
+            Message::Binary(bytes) => {
+                return cli()?.message(&link.device, link.socket, None, Some(&bytes));
+            }
+            _ => return Ok(()),
+        };
+        let v: Value = serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?;
+        let kind = v["type"].as_str().ok_or(CoreError::Invalid)?;
+        self.check_phone().await?;
+        if !*bound && kind != "hello"
+            || link.phone && *bound && !matches!(kind, "result" | "unknown")
+        {
+            return Err(CoreError::Invalid);
+        }
+        match kind {
+            "hello" => {
+                self.hello(&v, round).await?;
+                *bound = true
+            }
+            "result" => {
+                let receipt: Receipt =
+                    serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?;
+                // Nodes hash the compact JSON literal they send. Keep property order
+                // intact until the shared canonical stringify implementation is available.
+                let wire = hash(receipt.result.get());
+                if wire != receipt.result_hash
+                    || receipt.call_id.is_empty()
+                    || receipt.call_id.len() > 100
+                {
+                    return Err(CoreError::Invalid);
+                }
+                let proof = ReceiptProof {
+                    id: &receipt.call_id,
+                    device: &link.device,
+                    digest: &receipt.argument_hash,
+                    wire_hash: &wire,
+                    failed: receipt.failed,
+                };
+                let mut tx = self.tx().await?;
+                tx.accept_device_result(
+                    link,
+                    &proof,
+                    v["result"].clone(),
+                    self.g.ports.runtime.as_ref(),
+                )
+                .await?;
+                tx.commit().await?;
+                self.c
+                    .frame(json!({"type":"ack","callId":receipt.call_id,"resultHash":wire}))?;
+                let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
+                live.unknown.remove(proof.id);
+                if let Some(p) = live.pending.remove(proof.id) {
+                    let _=p.send(Ok(json!({"callId":proof.id,"status":if proof.failed{"failed"}else{"succeeded"}})));
+                }
+            }
+            "unknown" => {
+                let id = v["callId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 100)
+                    .ok_or(CoreError::Invalid)?;
+                let mut tx = self.tx().await?;
+                tx.guard_connection(link).await?;
+                tx.mark_interrupted(
+                    Some(&link.device),
+                    Some(id),
+                    true,
+                    self.g.ports.runtime.as_ref(),
+                )
+                .await?;
+                tx.commit().await?;
+                let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
+                live.unknown.insert(id.into());
+                if let Some(p) = live.pending.remove(id) {
+                    let _ = p.send(Err(bad("设备运行中断，执行结果未知；请在设备上核实")));
+                }
+            }
+            "dcp.sync.done" | "reconcile.page.done" => {}
+            s if s.starts_with("cli.") => {
+                return cli()?.message(&link.device, link.socket, Some(v), None);
+            }
+            "computer.frame" | "computer.preview.paused" => self.g.preview.publish(&self.c, &v),
+            "nexbot.info" => {
+                let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
+                if let (Some(existing), Some(changes)) = (
+                    live.info.get_or_insert_with(|| json!({})).as_object_mut(),
+                    reported(&v["info"]).as_object(),
+                ) {
+                    existing.extend(changes.clone())
+                }
+            }
+            "nexbot.upgrade.status" => {
+                let mut tx = self.tx().await?;
+                tx.guard_connection(link).await?;
+                upgrade::progress(&mut tx, &self.g.owner, &link.device, &v).await?;
+                tx.commit().await?;
+            }
+            "revoke" if self.g.owner.host.as_ref() != Some(&link.device) => {
+                let mut tx = self.tx().await?;
+                tx.lock_devices().await?;
+                tx.guard_connection(link).await?;
+                tx.revoke_device(
+                    &self.g.owner,
+                    &link.device,
+                    &json!({"selfRevoke":true,"expectedCredentialId":link.credential}),
+                )
+                .await?;
+                tx.mark_interrupted(
+                    Some(&link.device),
+                    None,
+                    true,
+                    self.g.ports.runtime.as_ref(),
+                )
+                .await?;
+                tx.commit().await?;
+                self.c.stop.cancel();
+            }
+            "collector.identity" => {
+                let mut tx = self.tx().await?;
+                tx.guard_connection(link).await?;
+                let mut scope = tx
+                    .devices(&self.g.owner, Some(&link.device))
+                    .await?
+                    .pop()
+                    .ok_or(CoreError::Forbidden)?
+                    .scope;
+                let hello = Hello::parse(&json!({"identity":v,"policyVersion":1}), false, false)?;
+                let identity = scope["identity"]
+                    .as_object_mut()
+                    .ok_or(CoreError::Invalid)?;
+                for key in [
+                    "tokendanceInstallationId",
+                    "collectorOwner",
+                    "collectorError",
+                ] {
+                    identity.remove(key);
+                    if let Some(value) = hello.scope["identity"].get(key) {
+                        identity.insert(key.into(), value.clone());
+                    }
+                }
+                tx.collector_identity(link, &scope).await?;
+                tx.commit().await?;
+            }
+            "collector.bootstrap" => {
+                let request = Request {
+                    app: &self.app,
+                    ctx: &self.ctx,
+                    fence: &self.fence,
+                    call,
+                    g: &self.g,
+                };
+                let response = request
+                    .auxiliary(
+                        "device.collector",
+                        &link.device,
+                        Auxiliary::Bootstrap {
+                            device: link.device.clone(),
+                        },
+                    )
+                    .await;
+                self.c.frame(match response{Ok(payload) if !payload.is_null()=>json!({"type":"collector.bootstrap.result","ok":true,"payload":payload}),_=>json!({"type":"collector.bootstrap.result","ok":false,"error":"not_configured"})})?
+            }
+            "telemetry" => {
+                if let Some(mut metrics) = telemetry(&v["metrics"], now_ms())
+                    && let Some(cpu) = metrics["cpuPercent"].as_f64()
+                {
+                    let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
+                    live.history.push(cpu);
+                    if live.history.len() > 12 {
+                        live.history.remove(0);
+                    }
+
+                    metrics["cpuHistory"] = json!(live.history);
+                    live.telemetry = Some(metrics)
+                }
+            }
+            _ => {}
+        }
+        self.advance(round, &v)
+    }
+}
+impl Gateway {
+    /// Wait for the committed result, not just for the socket send. D08 owns
+    /// the masked result. The return value is an acknowledgement only.
+    pub async fn execute(
+        app: &AppState,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        id: &str,
+        device: &str,
+        call: &Call,
+    ) -> Result<Value> {
+        let g = app.service::<Gateway>()?;
+        let r = Request {
+            app,
+            ctx,
+            fence,
+            call,
+            g: &g,
+        };
+        if g.connection(device).is_none()
+            && g.ports
+                .views
+                .wakeable(&mut app.store()?.read(ctx).await?, device)
+                .await?
+        {
+            let deadline = call.deadline.min(Instant::now() + Duration::from_secs(60));
+            let _ = timeout_at(
+                deadline,
+                r.auxiliary(
+                    "device.wake",
+                    device,
+                    Auxiliary::Wake {
+                        device: device.into(),
+                        wait_ms: 60000,
+                    },
+                ),
+            )
+            .await;
+            if g.connection(device).is_none() {
+                let _ =
+                    timeout_at(deadline, g.wait_for_online(device, Duration::from_secs(60))).await;
+            }
+        }
+        let c = g.connection(device).ok_or(bad(OFFLINE))?;
+        let _queue = timeout_at(call.deadline, c.queue.lock())
+            .await
+            .map_err(|_| CoreError::Timeout)?;
+        if !c.ready() {
+            return Err(bad("设备正在同步状态，请稍后重试"));
+        }
+        if c.link.phone
+            && !g
+                .ports
+                .identity
+                .phone_active(
+                    ctx,
+                    c.link.session.as_deref().ok_or(CoreError::Forbidden)?,
+                    call,
+                )
+                .await?
+        {
+            return Err(bad("手机未授权或登录已失效"));
+        }
+        let mut tx = r.write().await?;
+        let prepared = g.ports.runtime.prepare(&mut tx, id).await?;
+        if prepared.device != device
+            || prepared.id != id
+            || hash(&prepared.envelope) != prepared.digest
+        {
+            return Err(CoreError::Forbidden);
+        }
+        if let Some(blocked) = tx
+            .screen_conflict(&prepared, g.ports.runtime.as_ref())
+            .await?
+        {
+            return Ok(blocked);
+        }
+        let digest = prepared.digest.clone();
+        drop(prepared);
+        match tx.device_effect(device, id).await? {
+            Some(EffectState::Sent) => return Ok(json!({"callId":id,"status":"received"})),
+            Some(EffectState::Unknown | EffectState::Sending) => {
+                return Err(bad("设备执行结果未知，禁止重放"));
+            }
+            Some(EffectState::Failed | EffectState::Cancelled) => return Err(CoreError::Conflict),
+            _ => {}
+        }
+        let key = tx.device_intent("device.call", id, device).await?;
+        tx.commit().await?;
+        let mut tx = r.write().await?;
+        let attempt = tx.device_claim(&key).await?;
+        tx.commit().await?;
+        let mut tx = r.write().await?;
+        let reconciled = c
+            .live
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .unknown
+            .clone();
+        let op = g.ports.runtime.prepare(&mut tx, id).await?;
+        if op.id != id || op.device != device || op.digest != digest || hash(&op.envelope) != digest
+        {
+            return Err(CoreError::InputMismatch);
+        }
+        let at = tx
+            .begin_device_call(&c.link, &attempt, &op, &reconciled)
+            .await?;
+        tx.commit().await?;
+        let cmd = Command {
+            kind: "call",
+            call_id: id,
+            canonical_envelope: &op.envelope,
+            argument_hash: &op.digest,
+            local_policy_version: op.policy,
+            lease_seq: 1,
+            lease_ms: 30000,
+            lease_expires_at: at + 30000,
+            deadline_at: at + 120000,
+            args: &op.args,
+            secret_material: op.secret.as_ref(),
+        };
+        let (sender, mut rx) = oneshot::channel();
+        c.live
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .pending
+            .insert(id.into(), sender);
+        app.store()?.validate(ctx, fence).await?;
+        if c.ready() && c.frame(json!(cmd)).is_ok() {
+            tokio::select! {
+            result=&mut rx=>return result.map_err(|_|bad(INTERRUPTED))?,
+            ()=tokio::time::sleep_until(call.deadline.min(Instant::now()+Duration::from_secs(125)))=>{},
+            ()=c.stop.cancelled()=>return Err(bad(INTERRUPTED)),
+            ()=call.cancel.cancelled()=>{}
+            }
+        }
+        c.live
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .pending
+            .remove(id);
+        let mut tx = app.store()?.write(ctx, fence).await?;
+        tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
+            .await?;
+        tx.commit().await?;
+        let mut row = json!({"id":id,"argument_hash":op.digest});
+        if c.link.phone {
+            row["operation"] = json!(op.operation())
+        }
+        let _ = c.frame(json!({"type":"reconcile","calls":[row]}));
+        Err(bad(UNCERTAIN))
+    }
+}
+
+impl Gateway {
+    pub async fn cancel_task(
+        app: &AppState,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        task: &str,
+    ) -> Result<()> {
+        let gateway = app.service::<Gateway>()?;
+        let store = app.store()?;
+        let mut tx = store.write(ctx, fence).await?;
+        let targets = tx
+            .cancel_device_task(task, gateway.ports.runtime.as_ref())
+            .await?;
+        tx.commit().await?;
+        for (device, id, digest, key) in targets {
+            let Some(c) = gateway.connection(&device) else {
+                continue;
+            };
+            let mut tx = store.write(ctx, fence).await?;
+            let attempt = tx.device_claim(&key).await?;
+            tx.commit().await?;
+            let mut tx = store.write(ctx, fence).await?;
+            tx.guard_connection(&c.link).await?;
+            tx.sending(&attempt).await?;
+            tx.commit().await?;
+            if let Some(pending) = c
+                .live
+                .lock()
+                .map_err(|_| CoreError::Internal)?
+                .pending
+                .remove(&id)
+            {
+                let _ = pending.send(Err(bad("用户停止了设备执行，等待设备确认结果")));
+            }
+            c.frame(json!({"type":"cancel","callId":id,"argumentHash":digest}))?;
+        }
+        Ok(())
+    }
+}

@@ -10,6 +10,7 @@ impl PgRead {
 }
 impl PgWrite {
     pub async fn control_task(&mut self, task: &str, resume: bool, hooks: &Services) -> Result<()> {
+        self.lock_workflow().await?;
         let row: Option<(String, String)> = get!(
             self,
             "SELECT bot_id,owner_user_id FROM app.tasks WHERE id=$1",
@@ -41,7 +42,8 @@ impl PgWrite {
 
     /// Reap abandoned leases even when the workspace owner itself stayed up.
     /// Read first, then take the normal inbox > lease > task lock sequence.
-    pub async fn reap_expired_runs(&mut self, ports: &Ports) -> Result<()> {
+    pub async fn reap_expired_runs(&mut self, ports: &Ports) -> Result<bool> {
+        self.lock_workflow().await?;
         type Expired = (
             String,
             i64,
@@ -54,7 +56,9 @@ impl PgWrite {
         );
         let expired:Vec<Expired>=rows!(self,"SELECT l.run_id,l.generation,l.task_id,c.bot_id,l.conversation_id,l.runtime_id,l.deadline_ms,l.through
           FROM app.run_lease l JOIN app.conversations c ON c.id=l.conversation_id WHERE l.owner_epoch=$1 AND l.deadline_ms<=$2
+          AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='expire' AND b.item=l.run_id AND b.next_ms>$2)
           ORDER BY c.bot_id,l.conversation_id LIMIT 8",number(self.fence().epoch())?,now());
+        let full = expired.len() == 8;
         for (id, generation, task, bot, conversation, runtime, deadline, through) in expired {
             let run = Run {
                 id,
@@ -66,49 +70,71 @@ impl PgWrite {
                 deadline,
                 through,
             };
-            match self.interrupt_run(&run, RunOutcome::Cancelled, ports).await {
-                Err(CoreError::StaleFence) => continue,
-                other => other?,
-            }
+            self.begin_item().await?;
+            let result = self.interrupt_run(&run, RunOutcome::Cancelled, ports).await;
+            self.end_item("expire", &run.id, now(), result.map(|_| true))
+                .await?;
         }
-        Ok(())
+        Ok(full)
     }
 
     /// Complete a persisted manual stop before any rescheduling. A late
     /// result cannot match the generation increment performed by D07.
     pub async fn drain_stops(&mut self, ports: &Ports) -> Result<u64> {
+        self.lock_workflow().await?;
         let jobs: Vec<(String,)> = rows!(
             self,
-            "SELECT id FROM app.tasks WHERE status='cancelling' AND ended_at IS NULL ORDER BY created_at,legacy_seq LIMIT 32 FOR UPDATE SKIP LOCKED"
+            "SELECT t.id FROM app.tasks t WHERE t.status='cancelling' AND t.ended_at IS NULL
+               AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='stop' AND b.item=t.id AND b.next_ms>$1)
+               ORDER BY t.created_at,t.legacy_seq LIMIT 32 FOR UPDATE SKIP LOCKED",now()
         );
         for (task,) in &jobs {
-            exec!(
-                self,
-                "UPDATE app.task_runs SET status='interrupted',ended_at=$2 WHERE task_id=$1 AND ended_at IS NULL",
-                task,
-                now()
-            );
-            exec!(self, "DELETE FROM app.run_lease WHERE task_id=$1", task);
-            exec!(
-                self,
-                "UPDATE app.tasks SET status='cancelled',ended_at=$2,version=version+1 WHERE id=$1 AND status='cancelling'",
-                task,
-                now()
-            );
-            exec!(
-                self,
-                "UPDATE app.inbox SET active_task_id=NULL WHERE active_task_id=$1",
-                task
-            );
-            ports.ended(self, task, "cancelled").await?;
-            self.notify_on_commit(DUE);
+            self.begin_item().await?;
+            let result = self.finalize_stop(task, ports).await;
+            self.end_item("stop", task, now(), result.map(|_| true))
+                .await?;
         }
         Ok(jobs.len() as u64)
+    }
+    async fn finalize_stop(&mut self, task: &str, ports: &Ports) -> Result<()> {
+        exec!(
+            self,
+            "UPDATE app.task_runs SET status='interrupted',ended_at=$2 WHERE task_id=$1 AND ended_at IS NULL",
+            task,
+            now()
+        );
+        exec!(self, "DELETE FROM app.run_lease WHERE task_id=$1", task);
+        exec!(
+            self,
+            "UPDATE app.tasks SET status='cancelled',ended_at=$2,version=version+1 WHERE id=$1 AND status='cancelling'",
+            task,
+            now()
+        );
+        exec!(
+            self,
+            "UPDATE app.inbox SET active_task_id=NULL WHERE active_task_id=$1",
+            task
+        );
+        // Preserve unknown external evidence for a late matching receipt.
+        // A stopped task cannot consume another result. Its pending IDs
+        // would otherwise be looked up under the *next* task forever.
+        exec!(self,"DELETE FROM app.pending_tool p WHERE p.conversation_id=(SELECT conversation_id FROM app.tasks WHERE id=$1) AND EXISTS (
+                SELECT FROM app.runtime_proposal r WHERE r.conversation_id=p.conversation_id AND r.call_id=p.call_id AND r.task_id=$1
+                UNION ALL SELECT FROM app.tool_calls c WHERE c.conversation_id=p.conversation_id AND c.id=p.call_id AND c.task_id=$1
+                UNION ALL SELECT FROM app.chat_provenance c WHERE c.conversation_id=p.conversation_id AND c.event_id=p.event_id AND c.task_id=$1)",task);
+        exec!(self,"INSERT INTO app.audit_records(wid,id,workspace_id,actor_user_id,action,entity_type,entity_id,details_json,created_at)
+                SELECT wid,gen_random_uuid()::text,workspace_id,NULL,'tool.closed_unknown','tool_call',id,
+                jsonb_build_object('reason','task_cancelled')::text,$2 FROM app.tool_calls
+                WHERE task_id=$1 AND status='unknown'",task,now());
+        ports.ended(self, task, "cancelled").await?;
+        self.notify_on_commit(DUE);
+        Ok(())
     }
 
     /// Called once on boot before any work is admitted. A claimed effect can
     /// return to ready, but a sending mutation is never inferred safe from EOF.
     pub async fn recover_runs(&mut self, ports: &Ports) -> Result<()> {
+        self.lock_workflow().await?;
         self.recover_effects().await?;
         self.drain_stops(ports).await?;
         let at = now();
@@ -193,6 +219,7 @@ impl PgWrite {
         output: &[Content],
         ports: &Ports,
     ) -> Result<i64> {
+        self.lock_workflow().await?;
         let through = self.assert_run(run).await?;
         if let Some(task) = &run.task {
             let unresolved:bool=val!(self,"SELECT EXISTS(SELECT FROM app.pending_tool WHERE conversation_id=$1 AND through=$2) OR
@@ -353,6 +380,7 @@ impl PgWrite {
         outcome: RunOutcome,
         ports: &Ports,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         self.assert_run(run).await?;
         exec!(
             self,

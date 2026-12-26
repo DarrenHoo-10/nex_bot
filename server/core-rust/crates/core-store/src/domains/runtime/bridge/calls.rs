@@ -8,6 +8,7 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
         remember: bool,
     ) -> Pending<'a, approvals::Call> {
         Box::pin(async move {
+            tx.lock_workflow().await?;
             let op = tx.operation(call).await?;
             let (bot,live,device):(String,bool,bool)=get!(tx,"SELECT c.bot_id,t.ended_at IS NULL AND t.status IN ('running','awaiting_approval')
                AND c.status='awaiting_approval', c.target_kind='device' FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
@@ -36,6 +37,7 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
         d: &'a approvals::Decision<'a>,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
+            tx.lock_workflow().await?;
             let op = tx.operation(call).await?;
             tx.decide_tool(call, d.hash, op.version, d.allow).await?;
             if d.discuss && !d.allow {
@@ -53,6 +55,7 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
     }
     fn expired<'a>(&'a self, tx: &'a mut PgWrite, call: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
+            tx.lock_workflow().await?;
             let row: Option<(String, i64)> = get!(
                 tx,
                 "SELECT argument_hash,version FROM app.tool_calls WHERE id=$1 AND status='awaiting_approval' FOR UPDATE",
@@ -103,6 +106,7 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
     }
     fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, devices::Operation> {
         Box::pin(async move {
+            tx.lock_workflow().await?;
             let op = tx.operation(id).await?;
             device_attempt(tx, id).await?;
             let row:Option<(String,String,String)>=get!(tx,"SELECT t.bot_id,t.conversation_id,c.canonical_envelope FROM app.tool_calls c
@@ -153,6 +157,7 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
         masked: &'a Value,
     ) -> Pending<'a, bool> {
         Box::pin(async move {
+            tx.lock_workflow().await?;
             let op = tx.operation(proof.id).await?;
             if op.target != proof.device || op.hash != proof.digest || proof.wire_hash.is_empty() {
                 return Err(CoreError::Forbidden);
@@ -191,6 +196,7 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
     }
     fn unknown<'a>(&'a self, tx: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
         Box::pin(async move {
+            tx.lock_workflow().await?;
             for id in ids {
                 let live: bool = val!(
                     tx,

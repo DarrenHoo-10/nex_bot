@@ -57,13 +57,25 @@ async fn import_and_resume_conversation_without_reordering_or_duplicate_events()
         assert_eq!(replay.inserted,0);
         let ids:Vec<String>=sqlx::query_scalar("SELECT event_id FROM app.session_event ORDER BY seq").fetch_all(&db.admin).await.unwrap();
         assert_eq!(ids,["root:r","z","a"]);
-        let positions:Vec<i64>=sqlx::query_scalar("SELECT position FROM app.agent_topic_inputs ORDER BY position")
+        let positions:Vec<i64>=sqlx::query_scalar("SELECT legacy_seq FROM app.agent_topic_inputs ORDER BY legacy_seq")
             .fetch_all(&db.admin).await.unwrap();
         assert_eq!(positions,[91,104]);
         db.phase("RUST_ACTIVE").await;
         let store=db.store().await;
         let ctx=workspace(db.wid,1).0;
-        let _fence=ctx.claim(&store,&core_store::postgres::fixture::call()).await.unwrap();
+        let fence=ctx.claim(&store,&core_store::postgres::fixture::call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"
+          INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING;
+          SELECT bot_id FROM app.inbox WHERE bot_id='b' FOR UPDATE;
+          INSERT INTO app.agent_topic_inputs(wid,bot_id,client_id,request_hash,conversation_id,message_id,content,session_id,status)
+            VALUES(app.current_wid(),'b','after-import','next','c','a','排队','s','pending')").await;
+        let allocated:i64=sqlx::query_scalar("SELECT legacy_seq FROM app.agent_topic_inputs WHERE client_id='after-import'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(allocated>104);
+        let registered:i64=sqlx::query_scalar("SELECT count(control.check_legacy_seq(name::regclass,'legacy_seq')) FROM unnest(ARRAY[
+            'app.message','app.agent_topic_inputs','app.conversations','app.transcript','app.runtime_sessions','app.tasks',
+            'app.tool_calls','app.model_invocations','app.audit_records','app.maintenance_runs']) names(name)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(registered,10);
         let mut read=store.read(&ctx).await.unwrap();
         let result=read.transcript("c").await.unwrap();
         assert_eq!(result["messages"][0]["id"],"z");

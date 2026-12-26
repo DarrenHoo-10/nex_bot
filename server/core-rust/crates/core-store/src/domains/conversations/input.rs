@@ -401,7 +401,7 @@ impl PgWrite {
            JOIN app.conversations c ON c.id=p.conversation_id AND c.status='open'
            WHERE p.bot_id=$1 AND p.conversation_id=$2 AND p.status='pending'
            AND NOT EXISTS (SELECT FROM app.tasks WHERE conversation_id=$2 AND ended_at IS NULL)
-           ORDER BY p.position LIMIT 1 FOR UPDATE OF p",bot,conv);
+           ORDER BY p.legacy_seq LIMIT 1 FOR UPDATE OF p",bot,conv);
         let Some((msg, content, client, session, selection)) = pending else {
             return Ok(false);
         };
@@ -444,7 +444,7 @@ impl PgWrite {
          JOIN app.conversations c ON c.id=p.conversation_id AND c.status='open'
          JOIN app.bots b ON b.id=p.bot_id AND b.status<>'deleted'
          WHERE p.status='pending' AND NOT EXISTS(SELECT FROM app.tasks t WHERE t.conversation_id=p.conversation_id AND t.ended_at IS NULL)
-         ORDER BY p.position LIMIT 1");
+         ORDER BY p.legacy_seq LIMIT 1");
         match candidate {
             None => Ok(false),
             Some((bot, conv)) => self.drain_conversation(&bot, &conv, hooks).await,

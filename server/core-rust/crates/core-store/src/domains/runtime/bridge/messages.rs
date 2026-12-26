@@ -34,7 +34,10 @@ pub trait TodoServices: Send + Sync {
 }
 impl<A: TodoServices> todos::Hooks<PgWrite> for Bridge<A> {
     fn start<'a>(&'a self, tx: &'a mut PgWrite, run: todos::Run<'a>) -> Pending<'a, String> {
-        self.adjacent.start_todo_job(tx, run)
+        Box::pin(async move {
+            tx.lock_workflow().await?;
+            self.adjacent.start_todo_job(tx, run).await
+        })
     }
     fn stop<'a>(
         &'a self,
@@ -43,6 +46,7 @@ impl<A: TodoServices> todos::Hooks<PgWrite> for Bridge<A> {
         reason: &'static str,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
+            tx.lock_workflow().await?;
             if !self.adjacent.stop_todo_job(tx, task, reason).await? {
                 cancel(tx, &*self.chat, task, reason).await?
             }
@@ -343,6 +347,12 @@ impl<A: MailServices> external::Runtime<PgWrite> for Bridge<A> {
                 }
                 _ => None,
             };
+            if matches!(
+                op,
+                Mail::Start { .. } | Mail::Return { .. } | Mail::Organize { .. }
+            ) {
+                tx.lock_workflow().await?;
+            }
             let lock = tx.lock_for_delivery(bot, actor.is_some()).await?;
             match op {
                 Mail::Unread { after } => {

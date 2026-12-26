@@ -454,6 +454,7 @@ async fn dispatch(job: jobs::Run, maintenance: bool) -> Result<Option<Instant>> 
 async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
     let driver = Driver::new(job).await?;
     let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
+    tx.lock_workflow().await?;
     tx.recover_effects().await?;
     let attempts = tx.claim_due(TOOLS, 4).await?;
     tx.commit().await?;
@@ -518,23 +519,28 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "runtime.stop",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(1)),
+        schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
         run: |job| {
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-                tx.reap_expired_runs(&*driver.engine.ports).await?;
-                tx.drain_stops(&*driver.engine.ports).await?;
+                let expired = tx.reap_expired_runs(&*driver.engine.ports).await?;
+                let stopped = tx.drain_stops(&*driver.engine.ports).await?;
                 tx.commit().await?;
-                Ok(None)
+                let delay = if expired || stopped == 32 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                };
+                Ok(Some(Instant::now() + delay))
             })
         },
     },
     jobs::Job {
         name: "runtime.prune",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(60)),
+        schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
         run: |job| {
             Box::pin(async move {
@@ -542,7 +548,7 @@ pub const JOBS: &[jobs::Job] = &[
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 tx.prune_calls(&*driver.engine.ports, now()).await?;
                 tx.commit().await?;
-                Ok(None)
+                Ok(Some(Instant::now() + Duration::from_secs(60)))
             })
         },
     },

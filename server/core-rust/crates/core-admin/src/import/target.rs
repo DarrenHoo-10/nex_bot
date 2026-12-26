@@ -2,6 +2,37 @@ use super::*;
 use source::{Page, hash_row};
 use sqlx::{Connection, PgConnection, Postgres, Row, Transaction, postgres::PgRow};
 use std::fmt::Write;
+use std::sync::Mutex;
+
+// Reject local duplicates before pool acquisition, even for a single-
+// connection pool. The database lock also covers separate admin processes.
+static RUNNING: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+pub(super) struct Running(Uuid);
+impl Running {
+    pub fn enter(wid: Uuid) -> Result<Self> {
+        if !RUNNING.lock().map_err(|_| Error::Database)?.insert(wid) {
+            return Err(Error::AlreadyRunning);
+        }
+        Ok(Self(wid))
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut running) = RUNNING.lock() {
+            running.remove(&self.0);
+        }
+    }
+}
+
+pub(super) async fn lock_workspace(conn: &mut PgConnection, wid: Uuid) -> Result<i64> {
+    let (key,locked):(i64,bool)=sqlx::query_as(
+        "SELECT k,pg_try_advisory_lock(k) FROM (SELECT hashtextextended('core-import:' || $1::uuid::text,0) k) scoped"
+    ).bind(wid).fetch_one(conn).await?;
+    if !locked {
+        return Err(Error::AlreadyRunning);
+    }
+    Ok(key)
+}
 
 pub(super) struct Destination {
     wid: Uuid,
@@ -399,13 +430,14 @@ impl Table {
                 return Err(Error::Integrity);
             }
         }
-        if m.sequence_source().is_some() {
+        if let Some(column) = m.sequence_target()? {
             let next = self.high.max(0).checked_add(1).ok_or(Error::Invalid)?;
-            sqlx::query("INSERT INTO control.import_watermark VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-                .bind(dst.wid).bind(dst.batch).bind(&table).bind(pair.1).bind(next).execute(&mut *tx).await?;
-            let water:(i64,i64)=sqlx::query_as("SELECT max_seq,next_seq FROM control.import_watermark WHERE wid=$1 AND batch_id=$2 AND source=$3")
+            sqlx::query("INSERT INTO control.import_watermark(wid,batch_id,source,max_seq,next_seq,seq_column)
+                VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+                .bind(dst.wid).bind(dst.batch).bind(&table).bind(pair.1).bind(next).bind(column).execute(&mut *tx).await?;
+            let water:(i64,i64,String)=sqlx::query_as("SELECT max_seq,next_seq,seq_column FROM control.import_watermark WHERE wid=$1 AND batch_id=$2 AND source=$3")
                 .bind(dst.wid).bind(dst.batch).bind(&table).fetch_one(&mut *tx).await?;
-            if water != (pair.1, next) {
+            if (water.0, water.1) != (pair.1, next) || water.2 != column {
                 return Err(Error::Integrity);
             }
         }
@@ -422,54 +454,62 @@ fn canonical_jsonb(expression: &str) -> String {
 
 async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Result<Vec<u8>> {
     let mut expected = Context::new(&SHA256);
-    let json: Vec<_> = m
+    // Normalize one column per batch so invalid PG numerics and Unicode
+    // escapes can be attributed without logging values or database details.
+    let mut json = Vec::new();
+    for (i, c) in m
         .columns
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| (c.kind == Kind::Jsonb).then_some(i))
-        .collect();
-    if json.is_empty() {
-        for row in &page.rows {
-            hash_row(&mut expected, row);
-        }
-    } else {
+        .filter(|(_, c)| c.kind == Kind::Jsonb)
+    {
         let values: Vec<_> = page
             .rows
             .iter()
-            .flat_map(|row| {
-                json.iter().map(|&i| match &row[i] {
-                    Value::Text(s) => Some(s.as_str()),
-                    _ => None,
-                })
+            .map(|row| match &row[i] {
+                Value::Text(s) => Some(s.as_str()),
+                _ => None,
             })
             .collect();
-        let mut canonical = sqlx::query_scalar::<_, Option<String>>(&format!(
+        let canonical = sqlx::query_scalar::<_, Option<String>>(&format!(
             "SELECT {} FROM unnest($1::text[]) WITH ORDINALITY AS j(v,i) ORDER BY i",
             canonical_jsonb("v"),
         ))
         .bind(values)
-        .fetch_all(tx)
-        .await?
-        .into_iter();
-        for row in &page.rows {
-            let mut cells = row.clone();
-            for &i in &json {
-                cells[i] = canonical
-                    .next()
-                    .ok_or(Error::Integrity)?
-                    .map_or(Value::Null, Value::Text);
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| {
+            match err.as_database_error().and_then(|e| e.code()).as_deref() {
+                Some("22P05" | "22P02" | "22003") => m.invalid_source(c),
+                _ => Error::Database,
             }
-            hash_row(&mut expected, &cells);
+        })?;
+        json.push((i, canonical.into_iter()));
+    }
+    for row in &page.rows {
+        if json.is_empty() {
+            hash_row(&mut expected, row);
+            continue;
         }
+        let mut cells = row.clone();
+        for (i, canonical) in &mut json {
+            cells[*i] = canonical
+                .next()
+                .ok_or(Error::Integrity)?
+                .map_or(Value::Null, Value::Text);
+        }
+        hash_row(&mut expected, &cells);
     }
     Ok(expected.finish().as_ref().to_vec())
 }
 
 fn read(row: &PgRow, i: usize, kind: Kind) -> Result<Value> {
     let cell = match kind {
-        Kind::Text | Kind::Ciphertext | Kind::OffloadableCiphertext { .. } | Kind::Jsonb => {
-            row.try_get::<Option<String>, _>(i)?.map(Value::Text)
-        }
+        Kind::Text
+        | Kind::Ciphertext
+        | Kind::OptionalCiphertext
+        | Kind::OffloadableCiphertext { .. }
+        | Kind::Jsonb => row.try_get::<Option<String>, _>(i)?.map(Value::Text),
         Kind::Uuid => row
             .try_get::<Option<Uuid>, _>(i)?
             .map(|v| Value::Text(v.to_string())),

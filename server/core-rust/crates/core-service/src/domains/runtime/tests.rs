@@ -223,7 +223,7 @@ INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid(
 INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
 INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','fixture','active');
 INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id) VALUES(app.current_wid(),'b','fixture','personal');
-INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id) VALUES(app.current_wid(),'c','b','fixture','open','personal');
+INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id,next_input_seq) VALUES(app.current_wid(),'c','b','fixture','open','personal',2);
 INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
  VALUES(app.current_wid(),'r','personal','fixture','c','b','r','1','1','active',100);
 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
@@ -241,7 +241,6 @@ INSERT INTO app.runtime_input_deliveries(wid,input_id,workspace_id,owner_user_id
  VALUES(app.current_wid(),'i','personal','fixture','b','c','r','prompt','pending',100);
 ";
 async fn driver(db: &Database) -> Driver {
-    core_store::domains::conversations::fixture::install_test_ordering(db).await;
     let store = db.store().await;
     let ctx = workspace(db.wid, 1).0;
     let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -413,6 +412,7 @@ async fn mutation_unknown_not_reissued_and_reconciled_only_once() {
         tx.propose(&run,&intent,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
@@ -425,6 +425,7 @@ async fn mutation_unknown_not_reissued_and_reconciled_only_once() {
         let mut tx=d.tx().await;
         tx.recover_runs(&Fake).await.unwrap();
         assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
+        tx.lock_workflow().await.unwrap();
         let op=tx.operation("call").await.unwrap();
         let result=ToolResult{call_id:"call".into(),outcome:ToolOutcome::Interrupted,result:json!({"error":"已中断，不得重做"}),media:vec![]};
         tx.resolve_unknown(&op,"ref:1",&result,&Fake).await.unwrap();
@@ -448,6 +449,7 @@ async fn approval_requires_version_and_original_hash() {
         tx.interrupt_run(&run,RunOutcome::AwaitingApproval,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
         let op=tx.operation("call").await.unwrap();
         assert!(tx.decide_tool("call","wrong",op.version,true).await.is_err());
         tx.decide_tool("call",&op.hash,op.version,false).await.unwrap();
@@ -535,6 +537,7 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         tx.propose(&run,&intent,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
@@ -545,6 +548,7 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         tx.commit().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1050)).await;
         let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
         let second=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         assert_eq!(second.key.as_str(),attempt.key.as_str());
         tx.commit().await.unwrap();
@@ -582,6 +586,21 @@ async fn large_recovery_loads_only_the_certified_suffix() {
          INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids,summary_id,first_kept)
          VALUES(app.current_wid(),'c',10001,'h','mock','{}','h',9999);
          UPDATE app.session_branch SET head_id='h'").await;
+        // Explicit workspace scope on the isolated fixture's admin connection.
+        // Check the metadata read separately from the retained body fetch.
+        for (label,query,count) in [
+            ("structure","SELECT seq,event_id,parent_id,schema_version,kind,metadata,created_ms FROM app.session_event
+                 WHERE wid=$1 AND conversation_id='c' AND seq<=10001 ORDER BY seq",10002),
+            ("hydrate","SELECT seq,kind,payload,source_ref FROM app.session_event
+                 WHERE wid=$1 AND conversation_id='c' AND seq=ANY(ARRAY[9999,10000,10001]::bigint[]) ORDER BY seq",3),
+        ] {
+            let plan:Value=sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}"))
+               .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+            let root=&plan[0]["Plan"];
+            assert_eq!(root["Actual Rows"],count);
+            eprintln!("D08 {label} plan {} rows={} index={} ms={}",root["Node Type"],root["Actual Rows"],
+                plan.to_string().contains("Index Name"),plan[0]["Execution Time"]);
+        }
         let mut tx=d.tx().await;
         let t=Instant::now();
         tx.recover_runs(&Fake).await.unwrap();
@@ -724,6 +743,7 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         tx.commit().await.unwrap();
         let (second,_)=d.claim(false).await;
         let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
@@ -803,6 +823,7 @@ async fn crash_between_ack_and_intent_reauthorizes_once_and_expiry_blocks_late_r
         assert!(tx.unsubmitted(&run,"call").await.unwrap().is_none());
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
@@ -988,6 +1009,7 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
             session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
         let ctx=Fixture(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
         let mut tx=d.store.write(&ctx,&d.fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
         let service=bridge();
         assert!(tx.lock_inbox("b").await.is_err());
         assert!(matches!(service.mail(&mut tx,"b",Mail::Unread{after:0}).await,Err(CoreError::Forbidden)));
@@ -1016,5 +1038,111 @@ async fn selected_connection_and_limits_are_pinned_before_runner_start() {
         let saved:(String,i64,String)=sqlx::query_as("SELECT model_connection_id,model_connection_version,model_id FROM app.task_runs WHERE id=$1")
             .bind(&run.id).fetch_one(&db.admin).await.unwrap();
         assert_eq!(saved,("saved".into(),7,"chosen".into()));
+    }).await;
+}
+
+#[tokio::test]
+async fn workflow_locks_task_transitions_before_inbox_and_releases_at_commit() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let available = || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap()
+        };
+        let mut tx = d.tx().await;
+        let (run, _) = tx.claim_run(false, &Fake).await.unwrap().unwrap();
+        assert!(!available().await);
+        tx.commit().await.unwrap();
+        assert!(available().await);
+        let mut tx = d.tx().await;
+        tx.control_task("t", false, &Local).await.unwrap();
+        assert!(!available().await);
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            d.tx().await.assert_run(&run).await,
+            Err(CoreError::StaleFence)
+        ));
+        let mut tx = d.tx().await;
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert!(!available().await);
+        tx.commit().await.unwrap();
+        assert!(available().await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelling_unknown_mutation_detaches_pending_call_without_replay() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        let (run,intent)=proposal(&d,"device.wake").await;
+        let mut tx=d.tx().await;
+        tx.propose(&run,&intent,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+        tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.control_task("t",false,&Local).await.unwrap();
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        tx.commit().await.unwrap();
+        let row:(String,String,String,i64,i64)=sqlx::query_as("SELECT t.status,c.status,o.state,
+          (SELECT count(*) FROM app.pending_tool),(SELECT count(*) FROM app.audit_records WHERE action='tool.closed_unknown')
+          FROM app.tasks t JOIN app.tool_calls c ON c.task_id=t.id JOIN app.outbox o USING(effect_key)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(row,("cancelled".into(),"unknown".into(),"unknown".into(),0,1));
+        let mut tx=d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        assert!(tx.claim_due(TOOLS,4).await.unwrap().is_empty());
+        let next=tx.accept_chat("c","下一条","next","s",None,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let (new,start)=d.claim(false).await;
+        assert_eq!(new.task.as_ref(),Some(&next));
+        let mut restored=d.store.read(&d.ctx).await.unwrap().load_run(&new,start).await.unwrap();
+        assert!(restored.pending_calls.is_empty());
+        restored.history.project().unwrap();
+        assert!(!restored.history.events.iter().any(|e| e.event.calls().any(|c|c.call_id=="call")));
+    }).await;
+}
+
+#[tokio::test]
+async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,"
+        UPDATE app.tasks SET status='cancelling' WHERE id='t';
+        INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+            VALUES(app.current_wid(),'other','b','fixture','open','personal');
+        INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+            VALUES(app.current_wid(),'other','b','fixture','other','cancelling',103,104,'personal');").await;
+        sqlx::query("ALTER TABLE app.tasks ADD CONSTRAINT fixture_fail CHECK (id<>'t' OR status<>'cancelled')")
+            .execute(&db.admin).await.unwrap();
+        let mut tx=d.tx().await;
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),2);
+        tx.commit().await.unwrap();
+        let rows:Vec<(String,String)>=sqlx::query_as("SELECT id,status FROM app.tasks ORDER BY id")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(rows,[("other".into(),"cancelled".into()),("t".into(),"cancelling".into())]);
+        let failure:(String,i32)=sqlx::query_as("SELECT reason,attempts FROM app.runtime_batch_retry WHERE kind='stop' AND item='t'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(failure.1,1);
+        assert!(!failure.0.contains("fixture_fail"));
+        assert_eq!(d.tx().await.drain_stops(&Fake).await.unwrap(),0);
+        sqlx::query("ALTER TABLE app.tasks DROP CONSTRAINT fixture_fail").execute(&db.admin).await.unwrap();
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_batch_retry SET next_ms=0").await;
+        let mut tx=d.tx().await;
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        tx.commit().await.unwrap();
+        let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.runtime_batch_retry").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(remaining,0);
     }).await;
 }

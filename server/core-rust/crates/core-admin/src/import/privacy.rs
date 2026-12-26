@@ -62,9 +62,6 @@ pub fn verify_forget_state(db: &Connection, dir: &Path, secrets: Option<&Secrets
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-
     #[test]
     fn journal_requires_authenticated_and_completed_replay_before_import() {
         let db = Connection::open_in_memory().unwrap();
@@ -80,12 +77,11 @@ mod tests {
         assert_eq!(check(), Err(Error::Integrity));
         db.execute_batch("DELETE FROM memory_forget_rules").unwrap();
         assert_eq!(check(), Ok(()));
-        let mut data = br#"[{"id":"f","plan":{}}]"#.to_vec();
-        let nonce = [8; 12];
-        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[9; 32]).unwrap())
-            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data)
+        let encoded = core_domain::legacy_crypto::WorkspaceCipher::from_root(&[9; 32], None)
+            .unwrap()
+            .encrypt(r#"[{"id":"f","plan":{}}]"#)
             .unwrap();
-        std::fs::write(&path, STANDARD.encode([nonce.as_slice(), &data].concat())).unwrap();
+        std::fs::write(&path, encoded).unwrap();
         assert_eq!(check(), Err(Error::Integrity));
         db.execute_batch("INSERT INTO memory_forget_rules VALUES('f','completed')")
             .unwrap();

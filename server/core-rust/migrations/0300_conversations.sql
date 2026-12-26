@@ -1,5 +1,3 @@
--- The shared allocator in 0010 binds these NOT NULL columns by their
--- (wid, column) constraints. Domain writers omit them, including position.
 -- Extend shared identities, retaining the old workspace key for public rows.
 -- A reference without a legacy workspace (e.g. an FK seed) isn't published.
 CREATE TABLE app.a2a_messages (
@@ -56,6 +54,7 @@ ALTER TABLE app.message
   ADD COLUMN workspace_id text NOT NULL DEFAULT '',
   ADD COLUMN legacy_seq bigint NOT NULL;
 ALTER TABLE app.message ADD CONSTRAINT message_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.message','legacy_seq');
 CREATE TRIGGER message_insert AFTER INSERT ON app.message FOR EACH ROW WHEN (NEW.workspace_id <> '') EXECUTE FUNCTION app.state_event();
 CREATE TRIGGER message_state AFTER UPDATE OR DELETE ON app.message FOR EACH ROW EXECUTE FUNCTION app.state_event();
 
@@ -78,7 +77,7 @@ SELECT control.protect('app.agent_topic_edits'), control.guard('app.agent_topic_
 
 CREATE TABLE app.agent_topic_inputs (
   wid uuid NOT NULL REFERENCES control.workspace,
-  position bigint NOT NULL,
+  legacy_seq bigint NOT NULL,
   bot_id text NOT NULL,
   client_id text NOT NULL,
   request_hash text NOT NULL,
@@ -89,10 +88,11 @@ CREATE TABLE app.agent_topic_inputs (
   task_id text,
   status text NOT NULL CHECK(status IN ('pending','accepted','cancelled')),
   model_selection_json text,
-  PRIMARY KEY(wid, position),
+  PRIMARY KEY(wid, legacy_seq),
   UNIQUE(wid, bot_id,client_id)
 );
 SELECT control.protect('app.agent_topic_inputs'), control.guard('app.agent_topic_inputs');
+SELECT control.attach_legacy_seq('app.agent_topic_inputs','legacy_seq');
 CREATE TRIGGER agent_topic_inputs_state AFTER INSERT OR UPDATE OR DELETE ON app.agent_topic_inputs FOR EACH ROW EXECUTE FUNCTION app.state_event();
 
 CREATE TABLE app.agent_topics (
@@ -196,6 +196,7 @@ ALTER TABLE app.conversations
   ADD COLUMN version bigint NOT NULL DEFAULT 1 CHECK (version > 0),
   ADD COLUMN legacy_seq bigint NOT NULL;
 ALTER TABLE app.conversations ADD CONSTRAINT conversations_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.conversations','legacy_seq');
 
 CREATE TABLE app.message_deletion_jobs (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -239,6 +240,7 @@ CREATE TABLE app.transcript (
 );
 SELECT control.protect('app.transcript'), control.guard('app.transcript');
 ALTER TABLE app.transcript ADD CONSTRAINT transcript_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.transcript','legacy_seq');
 
 
 CREATE UNIQUE INDEX conversation_thread ON app.conversations(wid,legacy_thread_id);
@@ -246,7 +248,7 @@ CREATE INDEX conversation_owner ON app.conversations(wid,bot_id,created_at,legac
 CREATE INDEX message_history ON app.transcript(wid,conversation_id,created_at,legacy_seq);
 CREATE INDEX message_task ON app.message(wid,task_id);
 CREATE INDEX message_page ON app.message(wid,bot_id,conversation_id,seq) WHERE deleted_ms IS NULL;
-CREATE INDEX pending_position ON app.agent_topic_inputs(wid,conversation_id,position) WHERE status='pending';
+CREATE INDEX pending_position ON app.agent_topic_inputs(wid,conversation_id,legacy_seq) WHERE status='pending';
 CREATE UNIQUE INDEX topic_message ON app.agent_topic_inputs(wid,message_id);
 CREATE INDEX topic_roots ON app.agent_topic_children(wid,root_conversation_id);
 CREATE INDEX conversation_task_inputs ON app.conversation_inputs(wid,task_id,input_seq);
