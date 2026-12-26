@@ -39,7 +39,7 @@ pub(crate) fn verify_chain(rows: &[ChainRow], expected_tip: &str) -> Result<(Sta
     }
     let mut tip = START.to_owned();
     let mut states = Vec::with_capacity(rows.len());
-    for (expected, row) in (1i64..).zip(rows) {
+    for (expected, row) in (1i64..).zip(rows.iter()) {
         if row.n != expected || digest(format!("{tip}\n{}", row.body).as_bytes()) != row.checksum {
             return Err(Failure::Journal);
         }

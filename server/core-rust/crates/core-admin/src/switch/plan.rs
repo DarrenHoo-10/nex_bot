@@ -6,14 +6,10 @@ use journal::Journal;
 pub enum Phase {
     NodeActive,
     Prepared,
-    Draining,
-    PrimaryFenced,
-    Fenced,
-    Verified,
-    RustReady,
+    Stopped,
+    PublicActive,
     RustActive,
     Hold,
-    NodeSafe,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
@@ -21,77 +17,50 @@ pub enum Phase {
 pub enum Step {
     Backup,
     Preflight,
-    Drain,
-    FencePrimary,
-    SnapshotPrimary,
-    ImportPrimary,
-    ArchivePrimary,
-    FencePublic,
-    SnapshotPublic,
+    StopNode,
+    Snapshot,
     ImportPublic,
-    Verify,
-    Ready,
-    Activate,
-    RoutePublic,
-    EnableWork,
-    ArchiveSealed,
+    ActivatePublic,
+    StartPublic,
+    ImportPrimary,
+    ActivatePrimary,
+    StartPrimary,
     Observe,
-    Hold,
-    StopRust,
+    Archive,
+    StopAll,
     Freeze,
-    RouteLegacy,
     Restore,
-    PrepareReturn,
-    StartSafe,
-    RouteNode,
-    CheckNode,
-    ResumeNode,
-    ResumeDomain,
+    Sanitize,
+    VerifyReturn,
+    StartNode,
     Preserve,
-    Cancel,
     Complete,
 }
 use Step::*;
 impl Step {
-    pub fn successor(self) -> Self {
+    fn successor(self) -> Self {
         match self {
             Backup => Preflight,
-            Preflight => Drain,
-            Drain => FencePrimary,
-            FencePrimary => SnapshotPrimary,
-            SnapshotPrimary => ImportPrimary,
-            ImportPrimary => ArchivePrimary,
-            ArchivePrimary => FencePublic,
-            FencePublic => SnapshotPublic,
-            SnapshotPublic => ImportPublic,
-            ImportPublic => Verify,
-            Verify => Ready,
-            Ready => Activate,
-            Activate => RoutePublic,
-            RoutePublic => EnableWork,
-            EnableWork => ArchiveSealed,
-            ArchiveSealed => Observe,
-            Observe => Complete,
-            Hold => StopRust,
-            StopRust => Freeze,
-            Freeze => RouteLegacy,
-            RouteLegacy => Restore,
-            Restore => PrepareReturn,
-            PrepareReturn => StartSafe,
-            StartSafe => RouteNode,
-            RouteNode => CheckNode,
-            CheckNode => ResumeNode,
-            ResumeNode => Preserve,
-            ResumeDomain | Preserve | Cancel | Complete => Complete,
+            Preflight => StopNode,
+            StopNode => Snapshot,
+            Snapshot => ImportPublic,
+            ImportPublic => ActivatePublic,
+            ActivatePublic => StartPublic,
+            StartPublic => ImportPrimary,
+            ImportPrimary => ActivatePrimary,
+            ActivatePrimary => StartPrimary,
+            StartPrimary => Observe,
+            Observe => Archive,
+            Archive => Complete,
+            StopAll => Freeze,
+            Freeze => Restore,
+            Restore => Sanitize,
+            Sanitize => VerifyReturn,
+            VerifyReturn => StartNode,
+            StartNode => Preserve,
+            Preserve | Complete => Complete,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum HoldRecovery {
-    PgVerified,
-    OfflineRestricted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,100 +76,53 @@ pub struct State {
     pub pg_system_id: Option<i64>,
     #[serde(default)]
     pub expected_files: u64,
-    #[serde(default)]
-    pub resource_digest: Option<String>,
     pub phase: Phase,
     pub next: Step,
     pub pending: bool,
     pub rollback_id: Option<Uuid>,
     pub switched: bool,
     pub started: i64,
-    pub drain_ms: Option<i64>,
-    pub public_ms: Option<i64>,
+    pub stopped_ms: Option<i64>,
     pub public_live_ms: Option<i64>,
     pub work_live_ms: Option<i64>,
     pub backup_ms: Option<i64>,
     pub before_pg: Option<String>,
     pub backup_hash: Option<String>,
-    pub policy: Option<String>,
+    pub report_hash: Option<String>,
     pub preserved: bool,
-    #[serde(default)]
-    pub primary_pg: Option<String>,
     pub pg_backup: Option<String>,
     pub primary_import: Option<ImportProof>,
     pub public_import: Option<ImportProof>,
     pub pg_offline: bool,
     pub primary: Option<String>,
-    pub public: Option<String>,
-    pub paused: BTreeSet<Domain>,
-    #[serde(default)]
-    pub incomplete_protections: BTreeSet<Domain>,
-    #[serde(default)]
-    pub hold_recovery: Option<HoldRecovery>,
-    #[serde(default)]
-    pub revoke_all_sessions: bool,
+    pub returned_ms: Option<i64>,
+    pub rollback_ms: Option<i64>,
+    pub emergency: bool,
+    pub supplement: Option<Supplement>,
     pub boot: Uuid,
 }
-#[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Domain {
-    PublicAssets,
-    Bots,
-    Models,
-    Dictation,
-    CliEnvironment,
-    Identity,
-    Conversations,
-    Devices,
-    ExternalBots,
-    Runtime,
-    Approvals,
-    Todos,
-    Routines,
-    Jobs,
-    Groups,
-    Attachments,
-    Finance,
-    Vault,
-    Connectors,
-    SharedFeishu,
-    Feishu,
-    Wecom,
-    SyncPush,
-    Teams,
-    CliSessions,
-    Memory,
-    Library,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Supplement {
+    pub cut_id: Uuid,
+    pub cut_epoch: u64,
+    pub captured_ms: i64,
+    pub sha256: String,
 }
-pub const DOMAINS: &[Domain] = &[
-    Domain::PublicAssets,
-    Domain::Bots,
-    Domain::Models,
-    Domain::Dictation,
-    Domain::CliEnvironment,
-    Domain::Identity,
-    Domain::Conversations,
-    Domain::Devices,
-    Domain::ExternalBots,
-    Domain::Runtime,
-    Domain::Approvals,
-    Domain::Todos,
-    Domain::Routines,
-    Domain::Jobs,
-    Domain::Groups,
-    Domain::Attachments,
-    Domain::Finance,
-    Domain::Vault,
-    Domain::Connectors,
-    Domain::SharedFeishu,
-    Domain::Feishu,
-    Domain::Wecom,
-    Domain::SyncPush,
-    Domain::Teams,
-    Domain::CliSessions,
-    Domain::Memory,
-    Domain::Library,
-];
+impl Supplement {
+    pub fn check(&self, s: &State) -> Result<()> {
+        if self.cut_id != s.cut_id
+            || self.cut_epoch != s.cut_epoch
+            || !valid_hash(&self.sha256)
+            || !(0..=900_000).contains(&now().saturating_sub(self.captured_ms))
+            || self.captured_ms < s.started
+            || !s.pg_offline && s.rollback_ms.is_none_or(|t| self.captured_ms < t)
+        {
+            return Err(Failure::ProtectionUnavailable);
+        }
+        Ok(())
+    }
+}
 impl State {
     pub fn new(wid: Uuid, edge: Uuid, release: String, epoch: u64) -> Result<Self> {
         if wid.is_nil()
@@ -221,33 +143,29 @@ impl State {
             config_digest: None,
             pg_system_id: None,
             expected_files: 0,
-            resource_digest: None,
             phase: Phase::NodeActive,
             next: Backup,
             pending: false,
             rollback_id: None,
             switched: false,
             started: now(),
-            drain_ms: None,
-            public_ms: None,
+            stopped_ms: None,
             public_live_ms: None,
             work_live_ms: None,
             backup_ms: None,
             before_pg: None,
             backup_hash: None,
-            policy: None,
+            report_hash: None,
             preserved: false,
-            primary_pg: None,
             pg_backup: None,
             primary_import: None,
             public_import: None,
             pg_offline: false,
             primary: None,
-            public: None,
-            paused: BTreeSet::new(),
-            incomplete_protections: BTreeSet::new(),
-            hold_recovery: None,
-            revoke_all_sessions: false,
+            returned_ms: None,
+            rollback_ms: None,
+            emergency: false,
+            supplement: None,
             boot: Uuid::new_v4(),
         })
     }
@@ -260,83 +178,69 @@ impl State {
         }
         self.rollback_id = Some(Uuid::new_v4());
         self.boot = Uuid::new_v4();
-        self.switched |= self.next == Activate && self.pending;
-        // An interrupted activation may already have committed. Always use
-        // the post-write protocol in that case, even with PostgreSQL offline.
-        self.next = if self.switched { Hold } else { Cancel };
+        // A lost activation acknowledgement is a possible external write.
+        self.switched |= self.next == ActivatePublic && self.pending;
+        self.rollback_ms = Some(now());
+        self.next = StopAll;
         self.phase = Phase::Hold;
         self.pending = false;
     }
     pub(super) fn intent(&mut self) {
         self.pending = true;
-        match self.next {
-            Drain => self.drain_ms = Some(now()),
-            FencePublic => self.public_ms = Some(now()),
-            _ => (),
+        if self.next == StopNode {
+            self.stopped_ms = Some(now());
         }
     }
     fn finish(&mut self) {
-        if matches!(self.next, ResumeNode | Cancel) {
-            if self.drain_ms.is_some() {
-                self.work_live_ms.get_or_insert_with(now);
-            }
-            if self.public_ms.is_some() {
-                self.public_live_ms.get_or_insert_with(now);
-            }
-        }
         match self.next {
             Backup => self.backup_ms = Some(now()),
             Preflight => self.phase = Phase::Prepared,
-            Drain => self.phase = Phase::Draining,
-            FencePrimary => self.phase = Phase::PrimaryFenced,
-            FencePublic => self.phase = Phase::Fenced,
-            Verify => self.phase = Phase::Verified,
-            Ready => self.phase = Phase::RustReady,
-            Activate => {
-                self.phase = Phase::RustActive;
-                self.switched = true;
+            StopNode => self.phase = Phase::Stopped,
+            ActivatePublic => self.switched = true,
+            StartPublic => {
+                self.public_live_ms = Some(now());
+                self.phase = Phase::PublicActive;
             }
-            RoutePublic => self.public_live_ms = Some(now()),
-            EnableWork => self.work_live_ms = Some(now()),
-            StartSafe => self.phase = Phase::NodeSafe,
-            ResumeNode | ResumeDomain | Cancel if self.paused.is_empty() => {
-                self.phase = Phase::NodeActive
+            StartPrimary => {
+                self.work_live_ms = Some(now());
+                self.phase = Phase::RustActive;
+            }
+            StartNode => {
+                self.phase = Phase::NodeActive;
+                self.returned_ms = Some(now());
             }
             _ => (),
         }
         self.pending = false;
-        self.next = self.next.successor();
+        self.next = match self.next {
+            // Before a snapshot exists, the original files are still authoritative.
+            StopAll if self.primary.is_none() && !self.switched => StartNode,
+            Freeze if !self.switched => StartNode,
+            _ => self.next.successor(),
+        };
     }
     pub fn exit(&self) -> u8 {
         if self.pending || self.next != Complete {
             20
-        } else if self.paused.is_empty() {
-            0
         } else {
-            10
+            0
         }
     }
     pub fn traffic(&self) -> &'static str {
         if self.pending
             && matches!(
                 self.next,
-                RoutePublic | RouteNode | RouteLegacy | FencePublic | Hold | Cancel
+                StopNode | StartPublic | StartPrimary | StopAll | StartNode
             )
         {
             return "probe-required";
         }
         match self.phase {
-            Phase::Hold | Phase::NodeSafe
-                if matches!(self.next, Restore | PrepareReturn | StartSafe | RouteNode) =>
-            {
-                "node-legacy-primary-503"
-            }
             Phase::Hold => "hold",
-            Phase::NodeSafe if self.next <= RouteNode => "hold",
-            Phase::NodeActive | Phase::Prepared | Phase::NodeSafe => "node",
-            Phase::Draining | Phase::PrimaryFenced => "node-public",
-            Phase::RustActive if self.public_live_ms.is_some() => "gateway",
-            _ => "public-queue",
+            Phase::NodeActive | Phase::Prepared => "node",
+            Phase::Stopped => "stopped",
+            Phase::PublicActive => "gateway-primary-503",
+            Phase::RustActive => "gateway",
         }
     }
 }
@@ -387,18 +291,14 @@ pub struct ImportProof {
 }
 impl ImportProof {
     pub fn check(&self, s: &State, public: bool) -> Result<()> {
-        let (wid, snapshot) = if public {
-            (s.edge, &s.public)
-        } else {
-            (s.wid, &s.primary)
-        };
+        let wid = if public { s.edge } else { s.wid };
         if self.cut_id == s.cut_id
             && self.cut_epoch == s.cut_epoch
             && self.wid == wid
             && !self.batch.is_nil()
             && valid_hash(&self.snapshot)
             && valid_hash(&self.source_hash)
-            && snapshot.as_ref() == Some(&self.snapshot)
+            && s.primary.as_ref() == Some(&self.snapshot)
             && self.tables > 0
             && self.tables == self.verified_tables
             && self.sealed

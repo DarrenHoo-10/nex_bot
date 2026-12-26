@@ -49,7 +49,7 @@ fn ensure(label: &str) -> Result<()> {
     }
     Ok(())
 }
-fn stop(label: &str) -> Result<()> {
+fn stop(label: &str, deadline: std::time::Instant) -> Result<()> {
     let id = format!("system/{label}");
     if !ctl(&["disable", &id])? {
         return Err(Failure::Process);
@@ -57,7 +57,10 @@ fn stop(label: &str) -> Result<()> {
     if ctl(&["print", &id])? {
         let _ = ctl(&["bootout", &id])?;
     }
-    wait_unloaded(|| ctl(&["print", &id]), std::time::Duration::from_secs(65))
+    wait_unloaded(
+        || ctl(&["print", &id]),
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    )
 }
 fn wait_unloaded(
     mut loaded: impl FnMut() -> Result<bool>,
@@ -76,26 +79,18 @@ fn wait_unloaded(
 trait LaunchOps {
     fn ensure(&mut self, label: &str) -> Result<()>;
     fn stop(&mut self, label: &str) -> Result<()>;
-    fn current_mode(&self, name: &str) -> Option<String>;
     fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool>;
 }
 
-struct MacOps;
+struct MacOps {
+    deadline: std::time::Instant,
+}
 impl LaunchOps for MacOps {
     fn ensure(&mut self, label: &str) -> Result<()> {
         ensure(label)
     }
     fn stop(&mut self, label: &str) -> Result<()> {
-        stop(label)
-    }
-    fn current_mode(&self, name: &str) -> Option<String> {
-        let target = Path::new(PREFIX).join("permits").join(name);
-        if !fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
-            return None;
-        }
-        let text = fs::read_to_string(&target).ok()?;
-        let mode = text.split_whitespace().next()?.to_owned();
-        Some(mode)
+        stop(label, self.deadline)
     }
     fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool> {
         let path = Path::new(PREFIX).join("permits");
@@ -158,61 +153,26 @@ impl LaunchOps for MacOps {
 fn grant(ops: &mut impl LaunchOps, s: &State, mode: &str) -> Result<()> {
     ops.write_permit(s, mode, "first-cut").map(|_| ())
 }
-fn node(ops: &mut impl LaunchOps, s: &State, mode: &str) -> Result<()> {
-    ops.write_permit(s, mode, "node-mode")?;
-    ops.ensure(NODE)
-}
-fn fence_active_node(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
-    // Revoke any active/safe Node permit before activation or while stopping Rust.
-    // Leave an already-scoped legacy-only permit untouched to avoid interrupting N.
-    if !matches!(
-        ops.current_mode("node-mode").as_deref(),
-        Some("legacy-only" | "hold")
-    ) {
-        ops.write_permit(s, "hold", "node-mode")?;
-    }
-    Ok(())
-}
 fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
     match s.next {
         Step::Backup => ops.ensure(DB),
-        Step::Activate => fence_active_node(ops, s),
-        Step::RoutePublic => {
-            // Confirm old Node has completely exited before granting gateway or starting G.
+        Step::StartPublic => {
             ops.write_permit(s, "legacy-only", "node-mode")?;
             ops.ensure(NODE)?;
             grant(ops, s, "gateway")?;
             ops.ensure(EDGE)
         }
-        Step::EnableWork => {
+        Step::StartPrimary => {
             grant(ops, s, "workspace")?;
             ops.ensure(WORK)
         }
-        Step::Hold => {
-            grant(ops, s, "hold")?;
-            fence_active_node(ops, s)
-        }
-        Step::RouteLegacy => node(ops, s, "legacy-only"),
-        Step::StartSafe => node(ops, s, "node-safe"),
-        Step::ResumeNode | Step::ResumeDomain => node(
-            ops,
-            s,
-            if s.paused.is_empty() {
-                "node-active"
-            } else {
-                "node-safe"
-            },
-        ),
-        Step::Cancel => {
-            grant(ops, s, "hold")?;
-            node(ops, s, "node-active")
-        }
-        Step::StopRust => {
-            grant(ops, s, "hold")?;
-            let node_fence = fence_active_node(ops, s);
+        Step::StopNode | Step::StopAll => {
+            let revoke = grant(ops, s, "hold");
+            let private = ops.write_permit(s, "hold", "node-mode");
             let work = ops.stop(WORK);
             let edge = ops.stop(EDGE);
-            node_fence.and(work).and(edge)
+            let legacy = ops.stop(NODE);
+            revoke.and(private).and(work).and(edge).and(legacy)
         }
         _ => Ok(()),
     }
@@ -222,7 +182,12 @@ pub fn reconcile(s: &State) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return Err(Failure::Permission);
     }
-    reconcile_with(&mut MacOps, s)
+    reconcile_with(
+        &mut MacOps {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(8),
+        },
+        s,
+    )
 }
 
 #[cfg(test)]
@@ -255,18 +220,6 @@ mod tests {
         fn reboot(&mut self) {
             self.host_boot = Uuid::new_v4();
         }
-        fn seed_node_active(&mut self, s: &State) {
-            self.permits.insert(
-                "node-mode".into(),
-                format!(
-                    "node-active {} {} {} {}\n",
-                    s.cut_id,
-                    s.epoch(),
-                    self.host_boot,
-                    s.boot
-                ),
-            );
-        }
     }
     impl LaunchOps for FakeOps {
         fn ensure(&mut self, label: &str) -> Result<()> {
@@ -279,13 +232,6 @@ mod tests {
                 return Err(Failure::Process);
             }
             Ok(())
-        }
-        fn current_mode(&self, name: &str) -> Option<String> {
-            self.permits
-                .get(name)?
-                .split_whitespace()
-                .next()
-                .map(str::to_owned)
         }
         fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool> {
             let content = format!(
@@ -309,7 +255,11 @@ mod tests {
     }
 
     /// Mirrors ops/core-launch's load_permit + role gating contract.
-    fn launch_allows(permits: &BTreeMap<String, String>, role: &str, host_boot: Uuid) -> Option<String> {
+    fn launch_allows(
+        permits: &BTreeMap<String, String>,
+        role: &str,
+        host_boot: Uuid,
+    ) -> Option<String> {
         let name = match role {
             "edge" | "workspace" => "first-cut",
             "legacy" => "node-mode",
@@ -339,7 +289,7 @@ mod tests {
         let ok = match role {
             "edge" => matches!(*mode, "gateway" | "workspace"),
             "workspace" => *mode == "workspace",
-            "legacy" => matches!(*mode, "legacy-only" | "node-safe" | "node-active"),
+            "legacy" => *mode == "legacy-only",
             _ => false,
         };
         ok.then(|| (*mode).to_owned())
@@ -364,11 +314,10 @@ mod tests {
     }
 
     #[test]
-    fn route_public_stops_old_node_before_granting_gateway_and_starting_edge() {
+    fn start_public_stops_old_node_before_granting_gateway_and_starting_edge() {
         let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), "a".repeat(64), 1).unwrap();
-        s.next = Step::RoutePublic;
+        s.next = Step::StartPublic;
         let mut ops = FakeOps::new();
-        ops.seed_node_active(&s);
 
         // If stopping old Node times out, gateway permit is never written and G never starts.
         ops.fail_stop = Some(NODE);
@@ -397,95 +346,33 @@ mod tests {
             launch_allows(&ops.permits, "edge", ops.host_boot).as_deref(),
             Some("gateway")
         );
-        assert_eq!(launch_allows(&ops.permits, "workspace", ops.host_boot), None);
+        assert_eq!(
+            launch_allows(&ops.permits, "workspace", ops.host_boot),
+            None
+        );
     }
 
     #[test]
-    fn power_loss_reboot_and_truncated_permits_block_all_writers_at_every_step() {
-        let steps = [
-            Step::Drain,
-            Step::FencePrimary,
-            Step::FencePublic,
-            Step::Activate,
-            Step::RoutePublic,
-            Step::EnableWork,
-            Step::Hold,
-            Step::StopRust,
-            Step::Freeze,
-            Step::RouteLegacy,
-            Step::StartSafe,
-            Step::ResumeNode,
-        ];
+    fn restart_and_rollback_deny_every_writer() {
         let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), "a".repeat(64), 1).unwrap();
         let mut ops = FakeOps::new();
-        ops.seed_node_active(&s);
-
-        for step in steps {
-            if step == Step::Hold {
-                s.switched = true;
-                s.begin_return();
-            }
+        for step in [Step::StartPublic, Step::StartPrimary] {
             s.next = step;
             reconcile_with(&mut ops, &s).unwrap();
-
-            // Immediately after Activate / Hold / StopRust (even before a reboot),
-            // old node-active can never launch concurrently with Rust or during freeze.
-            if matches!(step, Step::Activate | Step::Hold | Step::StopRust) {
-                assert_ne!(
-                    launch_allows(&ops.permits, "legacy", ops.host_boot).as_deref(),
-                    Some("node-active"),
-                    "node-active remained launchable at {step:?}"
-                );
-            }
-            // Single-writer invariant on the live boot:
-            let legacy = launch_allows(&ops.permits, "legacy", ops.host_boot);
-            let edge = launch_allows(&ops.permits, "edge", ops.host_boot);
-            let work = launch_allows(&ops.permits, "workspace", ops.host_boot);
-            if matches!(legacy.as_deref(), Some("node-active" | "node-safe")) {
-                assert!(edge.is_none() && work.is_none(), "dual writer at {step:?}");
-            }
-
-            // Simulate power loss + reboot (new kern.bootsessionuuid):
-            // NONE of edge, workspace, or legacy may start until controller reconciles!
-            let before_reboot = ops.permits.clone();
             ops.reboot();
-            for role in ["edge", "workspace", "legacy"] {
-                assert_eq!(
-                    launch_allows(&before_reboot, role, ops.host_boot),
-                    None,
-                    "role {role} started on stale boot after power loss at {step:?}"
-                );
-            }
-            // Re-reconciling after reboot re-binds permits to the new boot safely.
-            reconcile_with(&mut ops, &s).unwrap();
-        }
-
-        // Truncated, empty, multi-line, or malformed permits are rejected for every role.
-        let boot = ops.host_boot;
-        for bad in [
-            "",
-            "node-active\n",
-            "legacy-only\n",
-            &format!("node-active {} 1\n", s.cut_id),
-            &format!("node-active {} 0 {} {}\n", s.cut_id, boot, s.boot),
-            &format!("node-active not-a-uuid 1 {} {}\n", boot, s.boot),
-            &format!("node-active {} 1 {} {} extra\n", s.cut_id, boot, s.boot),
-            &format!("node-active {} 1 {} {}", s.cut_id, boot, s.boot),
-            &format!("node-active {} 1 {} {}\nsecond\n", s.cut_id, boot, s.boot),
-            &format!("gateway {} 1\n", s.cut_id),
-            &format!("hold {} 1 {} {}\n", s.cut_id, boot, s.boot),
-        ] {
-            let mut corrupted = BTreeMap::new();
-            corrupted.insert("node-mode".into(), bad.to_owned());
-            corrupted.insert("first-cut".into(), bad.to_owned());
-            for role in ["edge", "workspace", "legacy"] {
-                assert_eq!(
-                    launch_allows(&corrupted, role, boot),
-                    None,
-                    "corrupted permit {bad:?} allowed {role}"
-                );
+            for role in ["legacy", "workspace", "edge"] {
+                assert_eq!(launch_allows(&ops.permits, role, ops.host_boot), None);
             }
         }
+        s.begin_return();
+        reconcile_with(&mut ops, &s).unwrap();
+        for role in ["legacy", "workspace", "edge"] {
+            assert_eq!(launch_allows(&ops.permits, role, ops.host_boot), None);
+        }
+        for name in ["first-cut", "node-mode"] {
+            ops.permits.insert(name.into(), "workspace".into());
+        }
+        assert_eq!(launch_allows(&ops.permits, "edge", ops.host_boot), None);
     }
 
     #[cfg(unix)]
@@ -553,7 +440,6 @@ mod tests {
             config.join("workspace.json"),
             legacy.join("config.json"),
             node_core.join("service.js"),
-            node_core.join("return.js"),
         ] {
             fs::write(&f, "{}\n").unwrap();
             fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
@@ -584,21 +470,28 @@ mod tests {
         };
         let run_role = |role: &str| {
             let _ = fs::remove_file(&ran);
-            let st = Command::new("/bin/sh").arg(&launcher).arg(role).status().unwrap();
+            let st = Command::new("/bin/sh")
+                .arg(&launcher)
+                .arg(role)
+                .status()
+                .unwrap();
             assert!(st.success(), "core-launch {role} exited {st}");
             fs::read_to_string(&ran).unwrap_or_default()
         };
 
-        // 1. Truncated legacy permit ("node-active\n") must not launch
-        set_permit("node-mode", "node-active\n");
+        // 1. Truncated legacy permit ("legacy-only\n") must not launch
+        set_permit("node-mode", "legacy-only\n");
         assert!(run_role("legacy").is_empty());
 
         // 2. Valid permit works on matching boot_a, fails immediately after reboot to boot_b
-        set_permit("node-mode", &format!("node-active {cut} 1 {boot_a} {boot}\n"));
+        set_permit(
+            "node-mode",
+            &format!("legacy-only {cut} 1 {boot_a} {boot}\n"),
+        );
         set_permit("first-cut", &format!("workspace {cut} 1 {boot_a} {boot}\n"));
         // Note: if test itself runs as root, `[ ! -w "$permit" ]` is false for root on Linux!
         if nix::unistd::geteuid().as_raw() != 0 {
-            assert!(run_role("legacy").contains("return.js node-active"));
+            assert!(run_role("legacy").contains("service.js start --legacy-only"));
             assert_eq!(run_role("edge").trim(), "edge");
             assert_eq!(run_role("workspace").trim(), "workspace");
 
@@ -610,9 +503,15 @@ mod tests {
 
             // Extra trailing field or zero epoch or hold rejected
             fs::write(&boot_file, format!("{boot_a}\n")).unwrap();
-            set_permit("node-mode", &format!("node-active {cut} 0 {boot_a} {boot}\n"));
+            set_permit(
+                "node-mode",
+                &format!("legacy-only {cut} 0 {boot_a} {boot}\n"),
+            );
             assert!(run_role("legacy").is_empty());
-            set_permit("node-mode", &format!("node-active {cut} 1 {boot_a} {boot} junk\n"));
+            set_permit(
+                "node-mode",
+                &format!("legacy-only {cut} 1 {boot_a} {boot} junk\n"),
+            );
             assert!(run_role("legacy").is_empty());
             set_permit("node-mode", &format!("hold {cut} 1 {boot_a} {boot}\n"));
             assert!(run_role("legacy").is_empty());

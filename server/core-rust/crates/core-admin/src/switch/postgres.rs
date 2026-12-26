@@ -198,70 +198,56 @@ pub(super) fn pg(error: sqlx::Error) -> Failure {
     }
 }
 
-pub async fn prepare(pool: &PgPool, s: &State, public: bool) -> Result<()> {
-    let wid = if public { s.edge } else { s.wid };
-    let n=sqlx::query("UPDATE control.authority SET cut_id=$2,cut_epoch=$3,phase='IMPORTING'
-        WHERE wid=$1 AND owner_boot IS NULL AND first_write_at IS NULL AND
-        ((phase IN ('HOLD','NODE_ACTIVE') AND cut_epoch<$3 AND NOT EXISTS(SELECT FROM control.import_batch WHERE wid=$1))
-        OR (phase='IMPORTING' AND cut_id=$2 AND cut_epoch=$3))")
-        .bind(wid).bind(s.cut_id).bind(s.cut_epoch as i64).execute(pool).await.map_err(pg)?.rows_affected();
-    if n == 1 { Ok(()) } else { Err(Failure::Stale) }
-}
-/// Both scope rows move in one transaction, always public first. On a lost
-/// acknowledgement only the exact same cut and sealed batches are acceptable.
-pub async fn transition(pool: &PgPool, s: &State, activate: bool) -> Result<()> {
+/// Bind both rows before either import. A half-activated cut can still freeze
+/// both scopes atomically. Never adopt another generation on retry.
+pub async fn prepare(pool: &PgPool, s: &State) -> Result<()> {
     let mut tx = pool.begin().await.map_err(pg)?;
+    for wid in [s.edge, s.wid] {
+        let n=sqlx::query("UPDATE control.authority SET cut_id=$2,cut_epoch=$3,phase='IMPORTING'
+          WHERE wid=$1 AND owner_boot IS NULL AND first_write_at IS NULL AND
+          ((phase IN ('HOLD','NODE_ACTIVE') AND cut_epoch<$3 AND NOT EXISTS(SELECT FROM control.import_batch WHERE wid=$1))
+          OR (phase='IMPORTING' AND cut_id=$2 AND cut_epoch=$3))")
+          .bind(wid).bind(s.cut_id).bind(s.cut_epoch as i64).execute(&mut *tx).await.map_err(pg)?.rows_affected();
+        if n != 1 {
+            return Err(Failure::Stale);
+        }
+    }
+    tx.commit().await.map_err(pg)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Public,
+    Primary,
+    Freeze,
+}
+
+pub async fn transition(pool: &PgPool, s: &State, change: Change) -> Result<()> {
+    let mut tx = pool.begin().await.map_err(pg)?;
+    if let Some(id) = s.pg_system_id {
+        let actual: i64 = sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg)?;
+        if actual != id {
+            return Err(Failure::Stale);
+        }
+    }
     let mut phases = Vec::new();
     for wid in [s.edge, s.wid] {
-        let row: Option<String> = sqlx::query_scalar(
+        let phase: String = sqlx::query_scalar(
             "SELECT phase FROM control.authority
             WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3 FOR UPDATE",
         )
         .bind(wid)
         .bind(s.cut_id)
         .bind(s.cut_epoch as i64)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(pg)?;
-        phases.push(row.ok_or(Failure::Stale)?);
+        phases.push(phase);
     }
-    if activate {
-        if phases[0] != phases[1] || !matches!(phases[0].as_str(), "IMPORTING" | "RUST_ACTIVE") {
-            return Err(Failure::SingleWriter);
-        }
-        for public in [true, false] {
-            let proof = if public {
-                &s.public_import
-            } else {
-                &s.primary_import
-            }
-            .as_ref()
-            .ok_or(Failure::Import)?;
-            proof.check(s, public)?;
-            let valid: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM control.import_batch WHERE wid=$1 AND batch_id=$2
-                AND cut_id=$3 AND cut_epoch=$4 AND snapshot=decode($5,'hex') AND state='sealed')",
-            )
-            .bind(proof.wid)
-            .bind(proof.batch)
-            .bind(s.cut_id)
-            .bind(s.cut_epoch as i64)
-            .bind(&proof.source_hash)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(pg)?;
-            if !valid {
-                return Err(Failure::Import);
-            }
-        }
-        if phases[0] == "IMPORTING" {
-            let n=sqlx::query("UPDATE control.authority SET phase='RUST_ACTIVE' WHERE wid IN ($1,$2) AND owner_boot IS NULL AND first_write_at IS NULL")
-                .bind(s.edge).bind(s.wid).execute(&mut *tx).await.map_err(pg)?.rows_affected();
-            if n != 2 {
-                return Err(Failure::Stale);
-            }
-        }
-    } else {
+    if change == Change::Freeze {
         for wid in [s.edge, s.wid] {
             sqlx::query("SELECT control.freeze($1,$2,$3)")
                 .bind(wid)
@@ -270,6 +256,54 @@ pub async fn transition(pool: &PgPool, s: &State, activate: bool) -> Result<()> 
                 .execute(&mut *tx)
                 .await
                 .map_err(pg)?;
+        }
+    } else {
+        let public = change == Change::Public;
+        let (phase, proof) = if public {
+            if phases[1] != "IMPORTING" {
+                return Err(Failure::SingleWriter);
+            }
+            (&phases[0], &s.public_import)
+        } else {
+            if phases[0] != "RUST_ACTIVE" {
+                return Err(Failure::SingleWriter);
+            }
+            (&phases[1], &s.primary_import)
+        };
+        let proof = proof.as_ref().ok_or(Failure::Import)?;
+        proof.check(s, public)?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.import_batch WHERE wid=$1 AND batch_id=$2
+                AND cut_id=$3 AND cut_epoch=$4 AND snapshot=decode($5,'hex') AND state='sealed')",
+        )
+        .bind(proof.wid)
+        .bind(proof.batch)
+        .bind(s.cut_id)
+        .bind(s.cut_epoch as i64)
+        .bind(&proof.source_hash)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg)?;
+        if !valid {
+            return Err(Failure::Import);
+        }
+        match phase.as_str() {
+            "IMPORTING" => {
+                let n = sqlx::query(
+                    "UPDATE control.authority SET phase='RUST_ACTIVE'
+                 WHERE wid=$1 AND owner_boot IS NULL AND first_write_at IS NULL",
+                )
+                .bind(proof.wid)
+                .execute(&mut *tx)
+                .await
+                .map_err(pg)?
+                .rows_affected();
+                if n != 1 {
+                    return Err(Failure::Stale);
+                }
+            }
+            "RUST_ACTIVE" => (), // already committed, acknowledgement lost
+            _ => return Err(Failure::SingleWriter),
         }
     }
     tx.commit().await.map_err(pg)

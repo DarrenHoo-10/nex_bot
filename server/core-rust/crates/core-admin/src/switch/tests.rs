@@ -13,8 +13,8 @@ fn lost_activation_is_treated_as_a_write() {
     let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
     std::fs::create_dir(&dir).unwrap();
     let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), "a".repeat(64), 7).unwrap();
-    s.phase = Phase::RustReady;
-    s.next = Step::Activate;
+    s.phase = Phase::Stopped;
+    s.next = Step::ActivatePublic;
     let mut j = Journal::init(&dir, &s).unwrap();
     assert!(matches!(Journal::resume(&dir), Err(Failure::Locked)));
     assert_eq!(advance(&mut j, &mut s, &mut Stop), Err(Failure::Uncertain));
@@ -23,7 +23,8 @@ fn lost_activation_is_treated_as_a_write() {
     assert!(s.pending);
     s.begin_return();
     j.append(&s).unwrap();
-    assert_eq!((s.epoch(), s.next), (8, Step::Hold));
+    assert_eq!((s.epoch(), s.next), (8, Step::StopAll));
+    assert!(s.switched);
     let id = s.rollback_id;
     s.begin_return();
     assert_eq!(s.rollback_id, id);
@@ -33,7 +34,7 @@ fn lost_activation_is_treated_as_a_write() {
 }
 
 #[tokio::test]
-async fn public_and_primary_postgres_authority_are_atomic() {
+async fn public_precedes_primary_and_both_freeze_atomically() {
     use core_store::postgres::fixture::isolated;
     use sqlx::Executor;
     isolated(|db| async move {
@@ -47,8 +48,14 @@ async fn public_and_primary_postgres_authority_are_atomic() {
             .execute(&db.admin)
             .await
             .unwrap();
-        for public in [false, true] {
-            postgres::prepare(&db.admin, &state, public).await.unwrap();
+        postgres::prepare(&db.admin, &state).await.unwrap();
+        use postgres::Change::*;
+        state.primary = Some(digest(b"snapshot"));
+        assert_eq!(
+            postgres::transition(&db.admin, &state, Primary).await,
+            Err(Failure::SingleWriter)
+        );
+        for public in [true, false] {
             let wid = if public { edge } else { db.wid };
             let key = digest(wid.as_bytes());
             // A transaction-local throwaway import principal exercises real
@@ -98,7 +105,7 @@ async fn public_and_primary_postgres_authority_are_atomic() {
                 cut_epoch: 2,
                 wid,
                 batch,
-                snapshot: key.clone(),
+                snapshot: state.primary.clone().unwrap(),
                 source_hash: key.clone(),
                 tables: 1,
                 verified_tables: 1,
@@ -110,24 +117,35 @@ async fn public_and_primary_postgres_authority_are_atomic() {
                 chains: true,
             };
             if public {
-                state.public = Some(key);
-                state.public_import = Some(report)
+                state.public_import = Some(report);
+                postgres::transition(&db.admin, &state, Public)
+                    .await
+                    .unwrap();
+                postgres::transition(&db.admin, &state, Public)
+                    .await
+                    .unwrap();
             } else {
-                state.primary = Some(key);
-                state.primary_import = Some(report)
+                state.primary_import = Some(report);
             }
         }
         let mut wrong = state.clone();
         wrong.primary_import.as_mut().unwrap().batch = Uuid::new_v4();
         assert_eq!(
-            postgres::transition(&db.admin, &wrong, true).await,
+            postgres::transition(&db.admin, &wrong, Primary).await,
             Err(Failure::Import)
         );
         let view = postgres::status(&db.admin, &state).await.unwrap();
         assert_eq!(view.writers.len(), 2);
-        assert!(view.writers.iter().all(|row| row.1 == "IMPORTING"));
+        assert!(view.writers.iter().all(|row| row.1
+            == if row.0 == edge {
+                "RUST_ACTIVE"
+            } else {
+                "IMPORTING"
+            }));
         for _ in 0..2 {
-            postgres::transition(&db.admin, &state, true).await.unwrap();
+            postgres::transition(&db.admin, &state, Primary)
+                .await
+                .unwrap();
         }
         assert!(
             postgres::status(&db.admin, &state)
@@ -140,10 +158,10 @@ async fn public_and_primary_postgres_authority_are_atomic() {
         let mut stale = state.clone();
         stale.cut_epoch = 1;
         assert_eq!(
-            postgres::transition(&db.admin, &stale, false).await,
+            postgres::transition(&db.admin, &stale, Freeze).await,
             Err(Failure::Stale)
         );
-        postgres::transition(&db.admin, &state, false)
+        postgres::transition(&db.admin, &state, Freeze)
             .await
             .unwrap();
         assert!(
@@ -154,7 +172,11 @@ async fn public_and_primary_postgres_authority_are_atomic() {
                 .iter()
                 .all(|row| row.1 == "FROZEN" && !row.5)
         );
-        assert!(postgres::transition(&db.admin, &state, true).await.is_err());
+        assert!(
+            postgres::transition(&db.admin, &state, Primary)
+                .await
+                .is_err()
+        );
     })
     .await
 }
@@ -248,7 +270,6 @@ async fn controller_role_requires_bypassrls_and_permission_error_is_never_offlin
         // Reproduces P1-4: without BYPASSRLS, seals() and status() hit SQLSTATE 42501
         // and MUST surface Failure::InvalidConfig instead of degrading to Ok(None)/offline.
         let r_seals_before = postgres::seals(&ctrl_pool, &state).await;
-        let r_opt_before = host::optional_seals(r_seals_before.clone());
         let r_status_before = postgres::status(&ctrl_pool, &state).await;
 
         // Grant read-only BYPASSRLS and verify both seals() and status() succeed.
@@ -266,7 +287,6 @@ async fn controller_role_requires_bypassrls_and_permission_error_is_never_offlin
             .unwrap();
 
         assert_eq!(r_seals_before, Err(Failure::InvalidConfig));
-        assert_eq!(r_opt_before, Err(Failure::InvalidConfig));
         assert_eq!(r_status_before.err(), Some(Failure::InvalidConfig));
 
         let seals = r_seals_after.unwrap();
@@ -277,4 +297,46 @@ async fn controller_role_requires_bypassrls_and_permission_error_is_never_offlin
         assert!(view.writers.iter().all(|row| row.1 == "FROZEN"));
     })
     .await
+}
+
+#[tokio::test]
+async fn freeze_after_only_the_public_writer_started_is_atomic() {
+    core_store::postgres::fixture::isolated(|db| async move {
+        let edge: Uuid = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        let s = State::new(db.wid, edge, digest(b"release"), 2).unwrap();
+        sqlx::query("UPDATE control.authority SET phase='HOLD'")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        postgres::prepare(&db.admin, &s).await.unwrap();
+        sqlx::query("UPDATE control.authority SET phase='RUST_ACTIVE' WHERE wid=$1")
+            .bind(edge)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        let mut wrong = s.clone();
+        wrong.cut_id = Uuid::new_v4();
+        assert_eq!(
+            postgres::transition(&db.admin, &wrong, postgres::Change::Freeze).await,
+            Err(Failure::Stale)
+        );
+        for _ in 0..2 {
+            postgres::transition(&db.admin, &s, postgres::Change::Freeze)
+                .await
+                .unwrap();
+            assert!(
+                postgres::status(&db.admin, &s)
+                    .await
+                    .unwrap()
+                    .writers
+                    .iter()
+                    .all(|row| row.1 == "FROZEN" && !row.5)
+            );
+        }
+    })
+    .await;
 }

@@ -1,18 +1,19 @@
 use super::*;
 use Step::*;
-use returning::ReturnProvider;
+use postgres::Change;
 
 /// Operations in the import service or host supervisor are keyed by
 /// (cut_id,epoch,step). Only a positive "not started" probe permits apply.
-pub trait Platform: ReturnProvider {
+pub trait Platform {
     fn database_id(&self) -> Result<i64>;
     fn reconcile_jobs(&mut self, s: &State) -> Result<()>;
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>>;
     fn perform(&mut self, s: &State) -> Result<()>;
+    fn supplement(&mut self, s: &State) -> Result<Supplement>;
     fn capacity(&self) -> Result<(u64, u64)>;
     fn pg_backup(&mut self, dir: &Path, kind: &str, restore: bool) -> Result<String>;
-    fn prepare_pg(&mut self, s: &State, public: bool) -> Result<()>;
-    fn switch_pg(&mut self, s: &State, activate: bool) -> Result<()>;
+    fn prepare_pg(&mut self, s: &State) -> Result<()>;
+    fn switch_pg(&mut self, s: &State, change: Change) -> Result<()>;
 }
 
 pub struct Engine<'a, T> {
@@ -54,8 +55,8 @@ impl<T: Platform> Engine<'_, T> {
         let ok = |start: Option<i64>, limit: i64| {
             start.is_none_or(|t| (0..limit).contains(&now().saturating_sub(t)))
         };
-        if !ok(s.drain_ms, 600_000)
-            || (s.public_live_ms.is_none() && !ok(s.public_ms, self.public_timeout_ms))
+        if !ok(s.stopped_ms, 600_000)
+            || (s.public_live_ms.is_none() && !ok(s.stopped_ms, self.public_timeout_ms))
         {
             return Err(Failure::Window);
         }
@@ -83,7 +84,7 @@ impl<T: Platform> Engine<'_, T> {
         files::save(&path, &proof)?;
         let others: BTreeSet<Uuid> = self.inventory.accounts.keys().copied().collect();
         proof.verify(s, self.supervisor_sha256, &others)?;
-        if matches!(s.next, Preflight | Verify | Ready | Activate) {
+        if s.next == Preflight {
             let audit = proof.audit.as_ref().ok_or(Failure::Drill)?;
             for drill in &audit.drills {
                 let path = self.root.join("drills").join(format!("{}.json", drill.id));
@@ -100,10 +101,15 @@ impl<T: Platform> Engine<'_, T> {
 impl<T: Platform> Driver for Engine<'_, T> {
     fn execute(&mut self, s: &mut State, _recover: bool) -> Result<()> {
         self.window(s)?;
-        if !matches!(s.next, StartSafe | RouteLegacy) {
-            self.platform.reconcile_jobs(s)?;
-        }
         let dir = files::generation(self.root, s)?;
+        if matches!(s.next, StartPublic | StartPrimary)
+            && (!s.switched
+                || s.public_import.is_none()
+                || s.next == StartPrimary && s.primary_import.is_none())
+        {
+            return Err(Failure::SingleWriter);
+        }
+        self.platform.reconcile_jobs(s)?;
         match s.next {
             Backup => {
                 s.pg_system_id = Some(self.platform.database_id()?);
@@ -113,177 +119,107 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 backup::restore(&dir, s, true)?;
                 s.before_pg = Some(self.platform.pg_backup(&dir, "before", true)?);
             }
-            SnapshotPrimary | SnapshotPublic => {
+            Snapshot => {
+                if Some(self.platform.database_id()?) != s.pg_system_id {
+                    return Err(Failure::Stale);
+                }
                 self.budget(&dir)?;
-                let public = s.next == SnapshotPublic;
-                // A repeated snapshot may reuse only a fully published and
-                // verified image. The public snapshot is taken after both fences.
                 self.confirm(s)?;
+                s.primary = Some(self.inventory.snapshot(&dir, s, "primary")?);
+                protections::prepare(self.protection, s)?;
+                self.platform.prepare_pg(s)?;
+            }
+            ImportPublic | ImportPrimary => {
+                let public = s.next == ImportPublic;
+                let proof = self.confirm(s)?.report.ok_or(Failure::Import)?;
+                proof.check(s, public)?;
+                if proof.source_hash != backup::source_hash(&dir, s, public)? {
+                    return Err(Failure::Import);
+                }
                 if public {
-                    s.public = Some(self.inventory.snapshot(&dir, s, "public")?);
+                    s.public_import = Some(proof);
                 } else {
-                    s.primary = Some(self.inventory.snapshot(&dir, s, "primary")?);
+                    s.primary_import = Some(proof);
                 }
-                self.platform.prepare_pg(s, public)?;
-                return self.window(s);
             }
-            ArchivePrimary => {
-                for (kind, expected) in [("backup", &s.backup_hash), ("primary", &s.primary)] {
-                    if expected.as_ref() != Some(&self.inventory.snapshot(&dir, s, kind)?) {
-                        return Err(Failure::Backup);
-                    }
+            ActivatePublic | ActivatePrimary => {
+                let public = s.next == ActivatePublic;
+                if Some(self.platform.database_id()?) != s.pg_system_id {
+                    return Err(Failure::Stale);
                 }
-                if s.before_pg.as_ref() != Some(&self.platform.pg_backup(&dir, "before", false)?) {
+                let proof = if public {
+                    &s.public_import
+                } else {
+                    &s.primary_import
+                }
+                .as_ref()
+                .ok_or(Failure::Import)?;
+                proof.check(s, public)?;
+                if proof.source_hash != backup::source_hash(&dir, s, public)? {
+                    return Err(Failure::Import);
+                }
+                if s.before_pg.is_none() {
                     return Err(Failure::Backup);
                 }
-                self.budget(&dir)?;
-                s.primary_pg = Some(self.platform.pg_backup(&dir, "primary_pg", false)?);
-                return self.window(s);
+                backup::metadata(&dir, s, "backup", s.backup_hash.as_deref())?;
+                self.confirm(s)?;
+                self.window(s)?;
+                self.platform.switch_pg(
+                    s,
+                    if public {
+                        Change::Public
+                    } else {
+                        Change::Primary
+                    },
+                )?;
             }
-            ArchiveSealed => {
-                if s.primary_pg.is_none() || s.public_import.is_none() || s.work_live_ms.is_none()
-                {
-                    return Err(Failure::Backup);
-                }
+            // Archiving after a verified takeover may be retried without
+            // transferring traffic back across a completed cut.
+            Archive => {
                 self.budget(&dir)?;
                 s.pg_backup = Some(self.platform.pg_backup(&dir, "sealed", false)?);
-                return Ok(());
             }
-            Observe => {
-                if s.pg_backup.is_none() {
-                    return Err(Failure::Backup);
-                }
-            }
-            Verify => {
-                protections::prepare(self.protection, s)?;
-                for public in [false, true] {
-                    let proof = if public {
-                        &s.public_import
-                    } else {
-                        &s.primary_import
-                    }
-                    .as_ref()
-                    .ok_or(Failure::Import)?;
-                    proof.check(s, public)?;
-                    if proof.source_hash != backup::source_hash(&dir, s, public)? {
-                        return Err(Failure::Import);
-                    }
-                }
-            }
-            RouteLegacy => {
-                // Prepare a scoped denial ledger before any public request.
-                // The primary remains fenced until its candidate is verified.
-                let path = dir.join(format!(
-                    "legacy-{}.db",
-                    s.rollback_id.ok_or(Failure::Stale)?
-                ));
-                if !path.exists() {
-                    files::create(&path)?;
-                }
-                files::private(&path, false)?;
-                let mut db = rusqlite::Connection::open_with_flags(
-                    &path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-                )
-                .map_err(|_| Failure::Ledger)?;
-                returning::initialize(&db, s)?;
-                let seals = self.platform.seals(s)?;
-                protections::replay(self.protection, s, &mut db, seals.as_ref(), false)?;
-                db.close().map_err(|_| Failure::Ledger)?;
-                self.platform.reconcile_jobs(s)?;
+            Freeze => {
+                // A DB outage is not an exit proof. Require a fresh process-tree
+                // observation and a full lease interval *after* the last writer.
+                s.pg_offline = match self.platform.switch_pg(s, Change::Freeze) {
+                    Ok(()) => false,
+                    Err(Failure::Postgres) => true,
+                    Err(e) => return Err(e),
+                };
+                self.confirm(s)?;
             }
             Restore => {
                 self.confirm(s)?;
                 backup::restore(&dir, s, false)?;
-                return Ok(());
             }
-            PrepareReturn => {
-                self.confirm(s)?;
-                return returning::prepare_return(&dir, self.protection, s, self.platform);
-            }
-            StartSafe => {
-                let candidate = dir.join(s.rollback_id.ok_or(Failure::Stale)?.to_string());
-                let path = candidate.join("return.json");
-                if s.policy.as_ref() != Some(&files::hash(&path)?) {
-                    return Err(Failure::Ledger);
+            Sanitize => {
+                if !s.emergency {
+                    let supplement = self.platform.supplement(s)?;
+                    supplement.check(s)?;
+                    s.supplement = Some(supplement);
                 }
-                let p: returning::Policy = files::json(&path)?;
-                if p.cut_id != s.cut_id
-                    || p.boot != s.boot
-                    || Some(p.rollback_id) != s.rollback_id
-                    || p.epoch != s.epoch()
-                    || p.paused != s.paused
-                {
-                    return Err(Failure::Stale);
-                }
-                // A completed safe boot may have changed the candidate. Probe
-                // that boot first, then check both files before a new start.
-                if let Some(proof) = self.platform.probe(s)? {
-                    return self.record(s, proof).map(|_| ());
-                }
-                if files::hash(&candidate.join("core.db"))? != p.candidate_hash
-                    || files::hash(&candidate.join("runtime.db"))? != p.runtime_hash
-                {
-                    return Err(Failure::Restore);
-                }
-                self.platform.reconcile_jobs(s)?;
-            }
-            Preserve if !s.pg_offline => {
-                // Node has already taken over. A late PG failure is reported
-                // and retried by preserve, never an excuse to switch back.
-                s.preserved = self.budget(&dir).is_ok()
-                    && self.platform.pg_backup(&dir, "returned", false).is_ok();
-            }
-            _ => (),
-        }
-        let proof = self.confirm(s)?;
-        match s.next {
-            Preflight => {
-                s.resource_digest = Some(proof.audit.as_ref().ok_or(Failure::Drill)?.inventory()?)
-            }
-            ImportPrimary | ImportPublic => {
-                let p = proof.report.ok_or(Failure::Import)?;
-                p.check(s, s.next == ImportPublic)?;
-                if p.source_hash != backup::source_hash(&dir, s, s.next == ImportPublic)? {
-                    return Err(Failure::Import);
-                }
-                if s.next == ImportPublic {
-                    s.public_import = Some(p)
-                } else {
-                    s.primary_import = Some(p)
-                }
-            }
-            Activate => {
-                if Some(self.platform.database_id()?) != s.pg_system_id {
-                    return Err(Failure::Stale);
-                }
-                if s.phase != Phase::RustReady
-                    || s.primary_pg.is_none()
-                    || s.before_pg.is_none()
-                {
-                    return Err(Failure::Backup);
-                }
-                for (kind, expected) in [
-                    ("backup", &s.backup_hash),
-                    ("primary", &s.primary),
-                    ("public", &s.public),
-                ] {
-                    backup::metadata(&dir, s, kind, expected.as_deref())?;
-                }
-                self.window(s)?;
-                self.platform.switch_pg(s, true)?;
-            }
-            Freeze => {
-                s.pg_offline = proof.facts.contains(&Fact::PgOffline);
-                if !s.pg_offline {
-                    match self.platform.switch_pg(s, false) {
-                        Ok(()) => (),
-                        Err(Failure::Postgres) => s.pg_offline = true,
-                        Err(e) => return Err(e),
+                if s.pg_offline && !s.emergency {
+                    match protections::read(self.protection, s) {
+                        Err(Failure::Ledger) => return Err(Failure::ProtectionUnavailable),
+                        result => {
+                            result?;
+                        }
                     }
                 }
+                s.report_hash = self.confirm(s)?.report_hash;
             }
-            _ => (),
+            Preserve => {
+                // A lost PG connection after Node takeover must not reopen Rust.
+                s.preserved = !s.switched
+                    || (!s.pg_offline
+                        && self.budget(&dir).is_ok()
+                        && self.platform.pg_backup(&dir, "returned", false).is_ok());
+            }
+            Complete => return Err(Failure::Stale),
+            _ => {
+                self.confirm(s)?;
+            }
         }
         self.window(s)
     }
@@ -302,8 +238,8 @@ pub fn drive(j: &mut Journal, s: &mut State, d: &mut impl Driver) -> Result<()> 
     while s.next != Complete {
         if let Err(e) = advance(j, s, d) {
             if s.rollback_id.is_none()
-                && !matches!(s.next, Backup | Preflight)
-                && !matches!(e, Failure::Journal | Failure::Locked | Failure::Stale)
+                && !matches!(s.next, Backup | Preflight | Archive)
+                && !matches!(e, Failure::Journal)
             {
                 // Persist HOLD before any cancellation. Once activation was
                 // attempted a rollback always fences both writers and Pi.
