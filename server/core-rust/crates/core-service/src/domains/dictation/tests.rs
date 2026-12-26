@@ -256,6 +256,56 @@ async fn closed(ws: &mut Client, stage: &str) {
     assert!(matches!(frame(ws, stage).await, Wire::Close(_)), "{stage}");
 }
 #[tokio::test]
+async fn recorded_cancel_cannot_become_a_second_transcript() {
+    use core_store::{postgres::fixture::call, test_support::workspace};
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let key = EffectKey::new("dictation", "fixture", "stt", 0).unwrap();
+        tx.enqueue(Effect {
+            wid: db.wid,
+            kind: "dictation.fixture".into(),
+            key,
+            payload_ref: "session".into(),
+            due_ms: 1,
+        })
+        .await
+        .unwrap();
+        let attempt = tx
+            .claim_due("dictation.fixture", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        tx.sending(&attempt).await.unwrap();
+        tx.commit().await.unwrap();
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &f, &DictationResult::Cancelled(&attempt))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .register_result(&ctx, &f, &DictationResult::Final(&attempt))
+                .await,
+            Err(CoreError::InputMismatch)
+        );
+        let rows:(i64,i64)=sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE state='cancelled') FROM app.outbox JOIN control.effect_decision USING(wid,effect_key,attempt_id)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(rows, (1, 1));
+    }
+    isolated(run).await;
+}
+#[tokio::test]
 async fn isolated_stream_does_not_replay_after_disconnect() {
     isolated(|db| run_streams(db, false)).await
 }

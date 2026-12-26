@@ -1,7 +1,11 @@
 //! D05 · dictation (group 4).
 
 use crate::ReadTx;
-use crate::postgres::{Attempt, PgWrite, db_error};
+use crate::postgres::{
+    Attempt, Outcome, PgWrite, db_error,
+    registration::{Registration, sealed},
+};
+use core_domain::CoreError;
 use core_domain::{Result, legacy_digest::hash};
 
 impl PgWrite {
@@ -35,6 +39,38 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        Ok(())
+    }
+}
+
+/// The provider has already consumed the audio. Only the stream outcome and
+/// any explicit client cancellation are retained, never the PCM or text.
+pub enum DictationResult<'a> {
+    Final(&'a Attempt),
+    Cancelled(&'a Attempt),
+    Interrupted(&'a Attempt),
+}
+impl sealed::Sealed for DictationResult<'_> {}
+impl Registration for DictationResult<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        let (a, label, outcome) = match *self {
+            Self::Final(a) => (a, "final", Outcome::Sent("final")),
+            Self::Cancelled(a) => (a, "cancelled", Outcome::Unknown),
+            Self::Interrupted(a) => (a, "interrupted", Outcome::Unknown),
+        };
+        if !a.kind.starts_with("dictation.") {
+            return Err(CoreError::Invalid);
+        }
+        if tx
+            .first_attempt_result(a, false, serde_json::json!(label))
+            .await?
+        {
+            tx.finish(a, outcome).await?;
+            if matches!(self, Self::Cancelled(_)) {
+                tx.cancel_dictation(a).await?;
+            }
+        }
         Ok(())
     }
 }
