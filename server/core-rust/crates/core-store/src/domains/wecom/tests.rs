@@ -1,0 +1,99 @@
+use super::*;
+use crate::{
+    Store, WriteTx,
+    postgres::fixture::{call, isolated},
+    test_support::workspace,
+};
+#[tokio::test]
+async fn global_registration() {
+    isolated(|db| async move {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let other: Uuid =
+            sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1 LIMIT 1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        let register = |target, action| {
+            let store = &store;
+            let ctx = &ctx;
+            let fence = &fence;
+            async move {
+                let mut tx = store.write(ctx, fence).await?;
+                tx.wecom_registry(target, action, "w", "c").await?;
+                tx.commit().await?;
+                Ok::<_, CoreError>(())
+            }
+        };
+        let (a, b) = tokio::join!(register(db.wid, "claim"), register(other, "claim"));
+        assert_ne!(a.is_ok(), b.is_ok());
+        let (winner, loser) = if a.is_ok() {
+            (db.wid, other)
+        } else {
+            (other, db.wid)
+        };
+        register(winner, "verify").await.unwrap();
+        register(loser, "release").await.unwrap();
+        assert!(register(loser, "claim").await.is_err());
+        register(winner, "release").await.unwrap();
+        register(loser, "claim").await.unwrap();
+    })
+    .await
+}
+#[tokio::test]
+async fn generation_dedupe_recovery() {
+    isolated(|db|async move{
+        sqlx::raw_sql(r#"DO $$ BEGIN
+IF to_regclass('app.personal_connectors') IS NULL THEN
+ CREATE TABLE app.personal_connectors(wid uuid,id text,workspace_id text DEFAULT 'personal',owner_user_id text DEFAULT 'local-owner',kind text,name text,enabled boolean DEFAULT true,version bigint DEFAULT 1,transport text,url text,tools_json jsonb DEFAULT '[]',checked_at bigint,created_at bigint,error text,PRIMARY KEY(wid,id));
+ PERFORM control.protect('app.personal_connectors');
+ PERFORM control.guard('app.personal_connectors');
+ PERFORM control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';
+END IF;
+END $$;"#).execute(&db.admin).await.unwrap();
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+        let seed="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+        INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+        INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','local-owner','active'),(app.current_wid(),'b','local-owner','active');
+        INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at) VALUES(app.current_wid(),'c','personal','local-owner','wecom','test',true,1,'wss://example.test','http',1);
+        INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,owner_userid) VALUES(app.current_wid(),'c','w','fixture','a','connected',1,'u');
+        INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid) VALUES(app.current_wid(),'t','c','a',1,'u','single','u');";
+        db.seed(&store,&ctx,&fence,seed).await;
+        let key=WorkspaceCipher::from_root(&[7;32],None).unwrap();
+        let row=store.read(&ctx).await.unwrap().wecom_app("c").await.unwrap();
+        let r=Receiver::from_row(&row).unwrap();
+        assert!(db.other.read(&ctx).await.is_err());
+        let mut msg=Incoming::parse(&json!({"body":{"aibotid":"w","from":{"userid":"wrong"},"chattype":"single","msgid":"m","msgtype":"text","text":{"content":"hello"}}}),"w","").unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(tx.wecom_receive(&r,&msg,&key).await.is_err());
+        msg.sender="u".into();msg.chat="u".into();
+        let Intake::Claim(token)=tx.wecom_receive(&r,&msg,&key).await.unwrap() else{panic!("expected lease")};
+        tx.wecom_finish(&r,&msg,&token,true,None).await.unwrap();
+        assert!(matches!(tx.wecom_receive(&r,&msg,&key).await.unwrap(),Intake::Ignore));
+        let send=||Outgoing{key:"answer:m",answer:Some("m"),chat:"u",card:false};
+        let Reservation::New(attempt)=tx.wecom_reserve(&r,send()).await.unwrap() else{panic!("reserve")};
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.wecom_maintain(true).await.unwrap();
+        assert!(matches!(tx.wecom_reserve(&r,send()).await.unwrap(),Reservation::Blocked));
+        assert!(tx.wecom_receipt("answer:m",attempt,Outcome::Sent(None)).await.is_err());
+        tx.commit().await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM app.personal_wecom_outbound").fetch_one(&db.admin).await.unwrap(),"unknown");
+        db.seed(&store,&ctx,&fence,"UPDATE app.personal_wecom_apps SET bot_id='b' WHERE connector_id='c'").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let latest=tx.wecom_app("c").await.unwrap();
+        assert_eq!(latest["receiver_generation"],2);assert_eq!(latest["version"],2);
+        assert!(tx.wecom_receive(&r,&msg,&key).await.is_err());
+        assert!(tx.wecom_status(&r,"connected",None).await.is_err());
+        assert!(tx.wecom_reserve(&r,send()).await.is_err());
+        assert!(tx.wecom_allowed(&r,"t",None).await.is_err());
+        assert!(tx.wecom_answers("c",(0,0)).await.unwrap().is_empty());
+        tx.commit().await.unwrap();
+        db.seed(&store,&ctx,&fence,"DELETE FROM app.personal_wecom_apps WHERE connector_id='c'").await;
+        let tomb=store.read(&ctx).await.unwrap().wecom_origin("t").await.unwrap().unwrap();
+        assert!(tomb["chat_id"].is_null() && tomb["sender_userid"].is_null());
+    }).await
+}
