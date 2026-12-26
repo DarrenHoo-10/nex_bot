@@ -1,0 +1,419 @@
+use super::*;
+
+pub struct Work {
+    pub operation: V,
+    attempt: Option<Attempt>,
+    key: EffectKey,
+    proof: Option<Uuid>,
+}
+impl Work {
+    pub fn lookup(&self) -> bool {
+        self.attempt.is_none()
+    }
+}
+impl PgWrite {
+    pub(super) async fn stage(&mut self, cipher: &WorkspaceCipher, op: V, now: i64) -> Result<()> {
+        let key = EffectKey::new(TOPIC, s(&op, "id"), s(&op, "op"), 0)?;
+        let payload = cipher.encrypt_json(&op)?;
+        if exec!(
+            self,
+            "INSERT INTO app.cli_team_effects(wid,effect_key,operation,run_id,worker_id,mail_id,payload,due_ms) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+            key.as_str(),
+            s(&op, "op"),
+            op["runId"].as_str(),
+            op["workerId"].as_str(),
+            op["mailId"].as_str(),
+            payload,
+            now
+        ) == 1
+        {
+            self.enqueue(Effect {
+                wid: self.context().wid(),
+                key,
+                kind: TOPIC.into(),
+                payload_ref: s(&op, "id").to_owned(),
+                due_ms: now,
+            })
+            .await?;
+            self.notify_on_commit(TOPIC)
+        }
+        Ok(())
+    }
+    pub(super) async fn mail(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        run: &str,
+        m: V,
+        now: i64,
+    ) -> Result<String> {
+        let mid = id();
+        // seq is a per-run cursor. Take the run lock even for inserts from recovery.
+        let lead:String=sqlx::query_scalar("SELECT lead_key FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1 FOR UPDATE").bind(run).fetch_one(self.connection()).await.map_err(db_error)?;
+        let recipient = s(&m, "recipient");
+        let w = recipient.strip_prefix("worker:");
+        let target = if let Some(worker) = w {
+            one!(
+                self,
+                "SELECT to_jsonb(session_key) FROM app.cli_team_workers WHERE wid=app.current_wid() AND run_id=$1 AND id=$2 AND session_key IS NOT NULL",
+                run,
+                worker
+            )
+        } else {
+            V::String(lead)
+        };
+        let req = format!("team:{mid}");
+        exec!(self,"INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,payload_json,status,reply_to,created_at,delivery_request_id)
+ SELECT app.current_wid(),$1,$2,coalesce(max(seq),0)+1,$3,$4,$5,$6,$7,$8,'pending',$9,$10,$11 FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$2",
+ &mid,run,s(&m,"sender"),recipient,s(&m,"type"),s(&m,"subject"),cipher.encrypt(s(&m,"body"))?,m.get("payload").map(V::to_string),m["replyTo"].as_str(),now,&req);
+        exec!(
+            self,
+            "UPDATE app.cli_team_runs SET updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+            run,
+            now
+        );
+        if !target.is_null() {
+            let text = if m["type"] == "task" {
+                "[NexAgent] The lead assigned you a task. Run `nex task` and follow it."
+            } else {
+                s(&m, "body")
+            };
+            self.stage(cipher,json!({"op":"send","runId":run,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"mode":m["mode"],"payload":m["payload"]}),now).await?
+        }
+        Ok(mid)
+    }
+    /// Claim only one item per transaction. A corrupt item cannot roll back
+    /// previous results. Delay it independently before opening its envelope.
+    pub async fn team_claim(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        lookup: bool,
+    ) -> Result<Option<Work>> {
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let (key, attempt, proof) = if lookup {
+            let Some(raw)=sqlx::query_scalar::<_,String>("SELECT e.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key) WHERE e.wid=app.current_wid() AND e.due_ms<=$1 AND o.state='unknown' ORDER BY e.due_ms,e.effect_key LIMIT 1 FOR UPDATE OF e SKIP LOCKED").bind(now).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(None)};
+            let key = EffectKey::from_stored(&raw)?;
+            let proof = self.unknown_attempt(&key).await?;
+            exec!(
+                self,
+                "UPDATE app.cli_team_effects SET due_ms=$2 WHERE wid=app.current_wid() AND effect_key=$1",
+                &raw,
+                now + 30000
+            );
+            (key, None, proof)
+        } else {
+            let Some(a) = self.claim_due(TOPIC, 1).await?.pop() else {
+                return Ok(None);
+            };
+            (a.key.clone(), Some(a), None)
+        };
+        let ciphertext:String=sqlx::query_scalar("SELECT payload FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1").bind(key.as_str()).fetch_one(self.connection()).await.map_err(db_error)?;
+        let op: V = cipher.decrypt_json(&ciphertext)?;
+        if let Some(a) = &attempt {
+            let run = s(&op, "runId");
+            if !run.is_empty() && matches!(s(&op, "op"), "start" | "send" | "snapshot") {
+                let state = one!(
+                    self,
+                    "SELECT to_jsonb(r.status) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
+                    run
+                );
+                let stopped = one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.cli_team_workers WHERE wid=app.current_wid() AND id=$1 AND status IN ('failed','stopped')",
+                    s(&op, "workerId")
+                );
+                let closed = one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND status<>'pending'",
+                    s(&op, "mailId")
+                );
+                if state != "active" || stopped == true || closed == true {
+                    let next = if state == "paused" && stopped != true && closed != true {
+                        "ready"
+                    } else {
+                        "cancelled"
+                    };
+                    exec!(
+                        self,
+                        "UPDATE app.outbox SET state=$3,claim_until=NULL,claim_epoch=NULL,attempt_id=NULL,due_at=clock_timestamp()+interval '5 seconds' WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
+                        key.as_str(),
+                        a.attempt_id,
+                        next
+                    );
+                    return Ok(None);
+                }
+            }
+            self.sending(a).await?;
+        }
+        Ok(Some(Work {
+            operation: op,
+            attempt,
+            key,
+            proof,
+        }))
+    }
+    pub async fn team_settle(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        job: Work,
+        reply: &V,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let op = job.operation;
+        let ok = reply["ok"] == true;
+        let uncertain =
+            reply["uncertain"] == true || reply["status"] == "unknown" || !reply["ok"].is_boolean();
+        let reference = s(&op, "id");
+        if let Some(attempt) = job.attempt {
+            self.finish(
+                &attempt,
+                if uncertain {
+                    Outcome::Unknown
+                } else if ok {
+                    Outcome::Sent(reference)
+                } else {
+                    Outcome::Failed
+                },
+            )
+            .await?;
+        } else if uncertain {
+            return Ok(());
+        } else {
+            self.reconcile(
+                &job.key,
+                job.proof.ok_or(CoreError::Conflict)?,
+                "cli.team",
+                reference,
+                if ok {
+                    Decision::ConfirmedSent(reference)
+                } else {
+                    Decision::ConfirmedNotExecuted { retry: false }
+                },
+            )
+            .await?;
+        }
+        let run = s(&op, "runId");
+        let result = match s(&op, "op") {
+            "start" => {
+                self.settle_start(cipher, &op, reply, uncertain, now)
+                    .await?
+            }
+            "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
+            "send" => {
+                self.settle_mail(cipher, &op, reply, uncertain, now).await?;
+                reply.clone()
+            }
+            _ => reply.clone(),
+        };
+        if !op["receipt"].is_null() && !uncertain {
+            self.team_finish_call(&op["receipt"], &result, now).await?
+        }
+        if !uncertain {
+            exec!(
+                self,
+                "DELETE FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1",
+                job.key.as_str()
+            );
+        }
+        if !run.is_empty() {
+            exec!(
+                self,
+                "UPDATE app.cli_team_runs SET updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                run,
+                now
+            );
+        }
+        self.team_changed(now).await
+    }
+    async fn settle_start(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        op: &V,
+        reply: &V,
+        uncertain: bool,
+        now: i64,
+    ) -> Result<V> {
+        let run = s(op, "runId");
+        let worker = s(op, "workerId");
+        let task = s(op, "taskId");
+        let dispatch = s(op, "assignmentId");
+        let name = s(op, "workerName");
+        let row = one!(
+            self,
+            "SELECT to_jsonb(d)||jsonb_build_object('run',r.status,'worker',w.status,'spec',t.spec,'cwd',w.cwd) FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id) JOIN app.cli_team_tasks t ON (t.wid,t.id,t.worker_id)=(d.wid,d.task_id,w.id) JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id) WHERE d.wid=app.current_wid() AND d.id=$1 AND d.start_op_id=$2 AND t.id=$3 AND w.id=$4 AND r.id=$5",
+            dispatch,
+            s(op, "id"),
+            task,
+            worker,
+            run
+        );
+        let key = s(reply, "sessionKey");
+        let cancelled = !matches!(s(&row, "run"), "active" | "paused")
+            || row["worker"] != "starting"
+            || !matches!(s(&row, "status"), "starting" | "unknown");
+        if reply["ok"] == true && !uncertain {
+            if !key.starts_with(&format!("{}:", s(op, "deviceId"))) || key.is_empty() {
+                return Err(CoreError::Invalid);
+            }
+            if cancelled {
+                self.stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true}),now).await?;
+                return Ok(fail(format!("工人 {name} 在启动期间已被停止")));
+            }
+            let bound = one!(
+                self,
+                "SELECT to_jsonb(true) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id) WHERE w.wid=app.current_wid() AND w.session_key=$1 AND w.id<>$2 AND r.status IN ('active','paused') LIMIT 1",
+                key,
+                worker
+            );
+            if bound == true {
+                return Err(CoreError::Conflict);
+            }
+            let cwd = reply["cwd"].as_str().unwrap_or_else(|| s(&row, "cwd"));
+            exec!(
+                self,
+                "UPDATE app.cli_team_workers SET status='active',session_key=$2,cwd=$3,base_ref=$4,workbench_id=$5,updated_at=$6 WHERE wid=app.current_wid() AND id=$1",
+                worker,
+                key,
+                cwd,
+                reply["baseRef"].as_str(),
+                reply["workbenchId"].as_str(),
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_dispatches SET status='running',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                dispatch,
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_tasks SET status='running',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                task,
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_reviews SET action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1 AND action='baseline'",
+                worker,
+                now
+            );
+            let spec = cipher.decrypt(s(&row, "spec"))?;
+            self.mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","taskTitle":op["title"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
+            let mut data = op["data"].clone();
+            data["sessionKey"] = key.into();
+            data["cwd"] = cwd.into();
+            data["permissions"] = "full".into();
+            return Ok(success(
+                if op["native"] == true {
+                    format!(
+                        "{name} started. Reports will not auto-wake this session: unread reports will be attached on the next user prompt if hooks are enabled, otherwise run `nex inbox` to check."
+                    )
+                } else {
+                    format!(
+                        "{name} started. End your turn now; its report will be delivered to you. Do not poll."
+                    )
+                },
+                data,
+            ));
+        }
+        if !cancelled {
+            exec!(
+                self,
+                "UPDATE app.cli_team_dispatches SET status=$2,updated_at=$3,settled_at=CASE WHEN $2='failed' THEN $3 END, failures=failures+CASE WHEN $2='failed' THEN 1 ELSE 0 END WHERE wid=app.current_wid() AND id=$1",
+                dispatch,
+                if uncertain { "unknown" } else { "failed" },
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_tasks SET status=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+                task,
+                if uncertain { "blocked" } else { "failed" },
+                now
+            );
+            if !uncertain {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_workers SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                    worker,
+                    now
+                );
+            }
+            let reason = if uncertain {
+                "启动结果未确认，请核对设备"
+            } else {
+                reply["error"].as_str().unwrap_or("启动失败")
+            };
+            self.notice(cipher, run, &format!("工人 {name} 启动失败：{reason}"), now)
+                .await?;
+        }
+        Ok(reply.clone())
+    }
+    pub(super) async fn notice(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        run: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.mail(
+            cipher,
+            run,
+            json!({"type":"notice","subject":text,"body":text,"sender":"nex","recipient":"lead"}),
+            now,
+        )
+        .await?;
+        Ok(())
+    }
+    async fn settle_mail(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        op: &V,
+        reply: &V,
+        uncertain: bool,
+        now: i64,
+    ) -> Result<()> {
+        let mid = s(op, "mailId");
+        let delivered = reply["ok"] == true && !uncertain && reply["status"] != "queued";
+        let state = if uncertain || reply["ok"] != true {
+            "held"
+        } else if delivered {
+            "delivered"
+        } else {
+            "queued"
+        };
+        let changed = exec!(
+            self,
+            "UPDATE app.cli_team_mail SET status=$2,outbox_id=coalesce($3,outbox_id),hold_reason=$4,delivered_at=CASE WHEN $2='delivered' THEN $5 END WHERE wid=app.current_wid() AND id=$1 AND (status IN ('pending','queued') OR hold_reason='uncertain') AND read_at IS NULL",
+            mid,
+            state,
+            reply["outboxId"].as_str(),
+            if uncertain {
+                Some("uncertain")
+            } else if state == "held" {
+                Some("denied")
+            } else {
+                None
+            },
+            now
+        );
+        if changed == 0 && state == "queued" {
+            self.stage(cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":reply["outboxId"],"requestId":op["id"],"sessionKey":op["sessionKey"]}),now).await?;
+        }
+        if changed > 0 && state == "held" && !op["workerId"].is_null() {
+            self.notice(
+                cipher,
+                s(op, "runId"),
+                if uncertain {
+                    "引导结果未确认，请核对工人会话"
+                } else {
+                    "工人消息投递失败，请核对设备和会话"
+                },
+                now,
+            )
+            .await?
+        }
+        Ok(())
+    }
+}

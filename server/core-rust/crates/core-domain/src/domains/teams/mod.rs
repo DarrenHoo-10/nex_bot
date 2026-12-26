@@ -157,3 +157,36 @@ mod tests {
         assert!(valid_effort("pi", "minimal"));
     }
 }
+
+/// The D25 adapter resolves the caller against a single authenticated link
+/// generation. Devices and accounts must be limited to this workspace.
+#[derive(Default)]
+pub struct Snapshot {
+    pub device: String,
+    pub key: String,
+    pub cwd: String,
+    pub current_link: bool,
+    pub active: bool,
+    pub synced: bool,
+    pub managed: bool,
+    pub detached_worker: bool,
+    pub automation_paused: bool,
+    pub devices: Vec<Value>,
+    pub sessions: std::collections::HashMap<String, Value>,
+}
+pub type Reply<'a> = std::pin::Pin<Box<dyn Future<Output = crate::Result<Value>> + Send + 'a>>;
+/// D25 owns session operations, the workbench queue, and request lookup.
+/// Reconcile is read-only. An unknown result must never issue another command.
+pub trait Sessions: Send + Sync {
+    fn perform<'a>(
+        &'a self,
+        ctx: &'a crate::access::WorkspaceContext,
+        fence: &'a crate::access::WriteFence,
+        operation: &'a Value,
+    ) -> Reply<'a>;
+    fn reconcile<'a>(
+        &'a self,
+        ctx: &'a crate::access::WorkspaceContext,
+        operation: &'a Value,
+    ) -> Reply<'a>;
+}

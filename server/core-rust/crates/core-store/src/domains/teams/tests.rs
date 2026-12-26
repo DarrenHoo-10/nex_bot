@@ -1,0 +1,137 @@
+use super::*;
+use crate::{
+    Store, WriteTx,
+    postgres::fixture::{Database, call, isolated},
+};
+use core_domain::{
+    access::{Grant, GrantVerifier, SignedEnvelope, Verification, WorkspaceContext},
+    ports::{Authorize, Call},
+};
+use core_wire::{
+    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+    public::RouteId,
+};
+struct Owner(Uuid);
+impl GrantVerifier for Owner {
+    async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+        Ok(req.grant(
+            RouteTarget {
+                wid: self.0,
+                target: Target::Workspace,
+            },
+            Principal::Device("dev".into()),
+            Default::default(),
+            1,
+            None,
+        ))
+    }
+}
+async fn context(wid: Uuid) -> WorkspaceContext {
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid,
+        target: Target::Workspace,
+        route: "POST /fixture".into(),
+        session_id: None,
+        session_version: None,
+        cut_epoch: 1,
+        request_id: Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "test".into(),
+    })
+    .expect("request");
+    Owner(wid)
+        .check(
+            SignedEnvelope {
+                raw: &raw,
+                signature: b"fixture",
+            },
+            "POST",
+            RouteId("/fixture"),
+            &call(),
+        )
+        .await
+        .expect("authorized")
+}
+
+#[tokio::test]
+async fn dispatch_replay_and_late_receipt() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());",
+        )
+        .await;
+        assert!(db.other.write(&ctx, &fence).await.is_err());
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let mut facts = Snapshot {
+            device: "dev".into(),
+            key: "dev:pi:lead".into(),
+            cwd: "/src".into(),
+            current_link: true,
+            active: true,
+            synced: true,
+            managed: true,
+            devices: vec![json!({"id":"dev","online":true,"engines":["pi"]})],
+            ..Default::default()
+        };
+        let frame = TeamCall {
+            kind: "cli.team.call".into(),
+            call_id: "c".into(),
+            request_id: Some("r1".into()),
+            r#ref: Some("pi:lead".into()),
+            native: false,
+            command: "start".into(),
+            args: json!({"agent":"pi","title":"worker","body":"synthetic","runTitle":"demo"}),
+        };
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        facts.key = "forged:pi:lead".into();
+        assert_eq!(
+            tx.team_call(&frame, &facts, &cipher).await,
+            Err(CoreError::Forbidden)
+        );
+        facts.key = "dev:pi:lead".into();
+        drop(tx);
+        let submit = || async {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let res = tx.team_call(&frame, &facts, &cipher).await.unwrap();
+            tx.commit().await.unwrap();
+            res
+        };
+        let (a, b) = tokio::join!(submit(), submit());
+        assert_eq!(a, b);
+        assert_eq!(a["data"]["worker"], "pi-1");
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let job = tx.team_claim(&cipher, false).await.unwrap().unwrap();
+        assert_eq!(job.operation["op"], "start");
+        assert!(tx.team_claim(&cipher, false).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_settle(&cipher, job, &json!({"ok":false,"uncertain":true}))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let job = tx.team_claim(&cipher, true).await.unwrap().unwrap();
+        assert!(job.lookup());
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_settle(
+            &cipher,
+            job,
+            &json!({"ok":true,"sessionKey":"dev:pi:worker","cwd":"/src"}),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let res = submit().await;
+        assert_eq!(res["data"]["sessionKey"], "dev:pi:worker");
+        assert_eq!(res["data"]["taskId"], a["data"]["taskId"]);
+    }
+    isolated(scenario).await
+}
