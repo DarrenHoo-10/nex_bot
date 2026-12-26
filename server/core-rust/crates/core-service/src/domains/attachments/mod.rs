@@ -2,6 +2,7 @@ mod media;
 mod objects;
 pub mod oss;
 mod preview;
+mod syntax;
 use crate::http::{
     ApiError, AppState, LegacyJson, LegacyPath, LegacyQuery, Required, Route, Timeout, jobs, legacy,
 };

@@ -1,8 +1,9 @@
 use super::media::{Media, Source};
+use super::syntax::highlights;
 use super::*;
 use cap_std::fs::Dir;
 use std::{io::Read, sync::LazyLock};
-static CATALOG: LazyLock<Value> = LazyLock::new(|| {
+pub(super) static CATALOG: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../../../apps/apple/Packages/NexClientKit/Sources/NexClientKit/Resources/file-formats.json"))).expect("checked file format catalog")
 });
 fn title(name: &str) -> &str {
@@ -278,6 +279,7 @@ pub(super) async fn raw(
 fn utf16_prefix(value: &str, n: usize) -> String {
     String::from_utf16_lossy(&value.encode_utf16().take(n).collect::<Vec<_>>())
 }
+// Shared canonical JSON integration point: replace serde formatting and equality checks together.
 fn pretty(content: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(content).ok()?;
     let pretty = serde_json::to_string_pretty(&parsed).ok()?;
@@ -341,6 +343,7 @@ fn describe(input: Input, bot: bool) -> Value {
     } else {
         None
     };
+    // Use the shared JSON.stringify equivalent for both the full and prefix hash inputs.
     out["revision"] = json!(hash(json!([origin, content, formatted]).to_string()));
     if !attached && len > 24000 {
         out["prefixRevision"] = json!(hash(
@@ -517,47 +520,6 @@ pub(super) async fn annotate(
     Ok(ok(json!({"annotations":notes})))
 }
 
-fn highlights(syntax: &str, source: &str) -> Value {
-    use regex::Regex;
-    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?m)(?P<comment>//[^\r\n]*|/\*(?s:.*?)(?:\*/|\z))|(?P<string>"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?)|(?P<number>\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b)|(?P<keyword>\b(?:true|false|null|None|nil|undefined|True|False|let|fn|def|class|const|function|return|import|export|if|else|for|while|match|use|pub|async|await|struct|enum|trait|impl|var)\b)"#).expect("syntax pattern")
-    });
-    static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)(?P<heading>^ {0,3}#{1,6}[ \t]+[^\r\n]+)|(?P<property>\[[^\]\[\r\n]+\]\([^\s)\r\n]+\))").expect("markdown")
-    });
-    static DIFF: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^(?:(?P<heading>(?:@@|diff |index |--- |\+\+\+ )[^\r\n]*)|(?P<added>\+[^\r\n]*)|(?P<removed>-[^\r\n]*))").expect("diff")
-    });
-    let lexer = match syntax {
-        "markdown" => &MARKDOWN,
-        "diff" => &DIFF,
-        _ => &TOKEN,
-    };
-    let mut prev = 0;
-    let mut offset = 0;
-    let mut spans = vec![];
-    for cap in lexer.captures_iter(source).take(4096) {
-        let Some(m) = cap.get(0) else { continue };
-        let Some(mut kind) = lexer
-            .capture_names()
-            .flatten()
-            .find(|name| cap.name(name).is_some())
-        else {
-            continue;
-        };
-        let start = offset + source[prev..m.start()].encode_utf16().count();
-        offset = start + m.as_str().encode_utf16().count();
-        prev = m.end();
-        if matches!(syntax, "json" | "jsonc")
-            && kind == "string"
-            && source[prev..].trim_start().starts_with(':')
-        {
-            kind = "property"
-        }
-        spans.push(json!({"kind":kind,"start":start,"end":offset}));
-    }
-    Value::Array(spans)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
