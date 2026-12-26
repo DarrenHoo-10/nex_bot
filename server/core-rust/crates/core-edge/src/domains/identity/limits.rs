@@ -16,7 +16,6 @@ pub(super) struct Budgets {
     pub login: Bucket<1000, 20>,
     pub poll: Bucket<1000, 600>,
     pub transaction: Bucket<2000, 60>,
-    pub pair: Bucket<1000, 20>,
 }
 #[derive(Default)]
 pub(super) struct Bucket<const CAP: usize, const MAX: usize>(Mutex<VecDeque<(String, i64, usize)>>);

@@ -1,0 +1,2 @@
+-- Keep this version empty. core_store::postgres::migrate attaches bot
+-- scope once after all migrations, even if SQLx applied no new files.

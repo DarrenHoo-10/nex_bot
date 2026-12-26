@@ -9,7 +9,12 @@ use crate::{
     test_support::workspace,
 };
 use core_domain::access::{WorkspaceContext, WriteFence};
-use std::time::Instant;
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+    time::Instant,
+};
 
 const HEAD: &str =
     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())";
@@ -139,6 +144,11 @@ async fn a_workflow_lock_taken_inside_an_undone_item_is_taken_again() {
                 .expect("undo")
                 .is_err()
         );
+        let undone: i64 = sqlx::query_scalar(HELD)
+            .fetch_one(&mut *tx.sql)
+            .await
+            .expect("undone");
+        assert_eq!(undone, before);
         tx.lock_workflow().await.expect("again");
         let after: i64 = sqlx::query_scalar(HELD)
             .fetch_one(&mut *tx.sql)
@@ -168,15 +178,77 @@ async fn a_batch_stops_early_and_never_commits_an_open_item() {
             tx.end_item(Err::<(), _>(CoreError::StaleFence)).await,
             Err(CoreError::StaleFence)
         );
-        drop(tx);
+        // Its rows are still there, so nobody may commit by mistake.
+        assert_eq!(tx.begin_item().await, Err(CoreError::Internal));
+        assert!(matches!(tx.commit().await, Err(CoreError::Internal)));
 
         let mut tx = store.write(&ctx, &fence).await.expect("write");
         assert_eq!(tx.end_item(Ok(())).await, Err(CoreError::Internal));
+        drop(tx);
+
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
         tx.begin_item().await.expect("item");
         assert!(!tx.batch_full());
         run(&mut tx, "SELECT pg_sleep(0.85)").await.expect("work");
         assert!(tx.batch_full());
         assert!(matches!(tx.commit().await, Err(CoreError::Internal)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_end_never_commits_the_failed_item() {
+    isolated(|db| async move {
+        let (store, ctx, fence) = open(&db).await;
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        tx.begin_item().await.expect("item");
+        post(&mut tx, &db, "failed").await.expect("row");
+        // Poll once, so that it stops at the first answer from the server.
+        {
+            let mut end = pin!(tx.end_item(Err::<(), _>(CoreError::Invalid)));
+            assert!(poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx).is_pending())).await);
+        }
+        assert!(matches!(tx.commit().await, Err(CoreError::Internal)));
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM app.outbox")
+            .fetch_one(&db.admin)
+            .await
+            .expect("outbox");
+        assert_eq!(rows, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_busy_item_counts_once_and_waiting_for_a_connection_is_free() {
+    isolated(|db| async move {
+        let store = db.single_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        for _ in 0..3 {
+            tx.begin_item().await.expect("nested");
+        }
+        for _ in 0..3 {
+            let result = tx.end_item(Err::<(), _>(CoreError::Busy)).await;
+            assert_eq!(result, Ok(Err(CoreError::Busy)));
+        }
+        assert_eq!(tx.mode.busy, 1);
+        assert!(!tx.batch_full());
+
+        // The pool's only connection is taken for longer than a batch may run.
+        let hold = async {
+            tokio::time::sleep(BATCH_TIME + Duration::from_millis(200)).await;
+            drop(tx);
+        };
+        let (next, ()) = tokio::join!(store.write(&ctx, &fence), hold);
+        let mut next = next.expect("waited");
+        assert!(!next.batch_full());
+        next.begin_item().await.expect("item");
+        let failed = run(&mut next, "SELECT 1/0").await;
+        assert!(next.end_item(failed).await.expect("undo").is_err());
+        run(&mut next, "SELECT pg_sleep(1.2)")
+            .await
+            .expect("most of the limit is left");
     })
     .await;
 }

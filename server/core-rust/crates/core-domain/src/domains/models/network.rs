@@ -58,7 +58,16 @@ fn literal(host: &str) -> std::result::Result<Option<IpAddr>, ()> {
 }
 
 pub fn image_forbidden(ip: IpAddr) -> bool {
-    matches!(ip.to_canonical(), IpAddr::V4(v) if matches!(v.octets(), [0, ..] | [169, 254, ..]))
+    match ip.to_canonical() {
+        IpAddr::V4(v) => matches!(v.octets(), [0, ..] | [169, 254, ..]),
+        IpAddr::V6(v) => {
+            if let [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] = v.segments() {
+                let addr = (u32::from(hi) << 16) | u32::from(lo);
+                return forbidden(IpAddr::V4(addr.into()));
+            }
+            v.is_unspecified() || v.is_unicast_link_local()
+        }
+    }
 }
 
 pub fn private_name(host: &str) -> bool {

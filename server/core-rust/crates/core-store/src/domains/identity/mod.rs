@@ -1,4 +1,5 @@
-//! G-only queries; all operations use the caller's scoped transaction.
+//! Scoped identity queries and the shared durable protection journal.
+pub mod protection;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -10,8 +11,14 @@ use core_wire::{
 };
 use serde_json::Value;
 use uuid::Uuid;
+mod ports;
+mod projection;
+pub use ports::*;
 mod challenges;
+mod directory;
+mod links;
 mod recovery;
+mod resolution;
 pub use recovery::Receipt;
 mod resources;
 mod sessions;
@@ -65,7 +72,27 @@ impl<M: Send> PgTx<M> {
         digest: Option<&str>,
         session: Option<&Session>,
     ) -> Result<Option<Active>> {
-        self.primary_at(digest, session, now()).await
+        let active = self.primary_at(digest, session, now()).await?;
+        // A missing joined row does not prove a logout. A rotated or
+        // incompletely loaded account must not trigger a client reset.
+        if active.is_none()
+            && self
+                .has_live_session(digest, session.map(|x| x.id.as_str()))
+                .await?
+        {
+            return Err(CoreError::Busy);
+        }
+        Ok(active)
+    }
+    pub(super) async fn has_live_session(
+        &mut self,
+        digest: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.user_sessions s WHERE s.wid=$1
+            AND (s.token_hash=$2 OR s.id=$3) AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>$4
+            AND NOT EXISTS(SELECT FROM control.revocation r WHERE r.wid=s.wid AND r.kind='session' AND r.digest=decode(s.token_hash,'hex')))")
+            .bind(self.context().wid()).bind(digest).bind(id).bind(now()).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn primary_exchange(&mut self, r: &Receipt) -> Result<Active> {
         self.primary_at(Some(&r.previous), None, 0)
@@ -267,12 +294,24 @@ impl<M: Send> PgTx<M> {
             .await
             .map_err(db_error)?;
         let nick = nick.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let onboarding = if nick.is_none() {
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT value_json FROM control.user_preferences WHERE wid=$1 AND key='user.nickname.onboarding'"
+            ).bind(w).fetch_optional(self.connection()).await.map_err(db_error)?;
+            raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .filter(|v| v["pending"] == true)
+        } else {
+            None
+        };
         let used = n as u32;
         Ok(Profile {
             nickname: nick
                 .map(str::to_owned)
                 .unwrap_or_else(|| default_name(&display, mail.as_deref().unwrap_or_default())),
             is_custom: nick.is_some(),
+            needs_nickname: onboarding.is_some(),
+            suggested_nickname: onboarding
+                .and_then(|v| v["suggestedNickname"].as_str().and_then(suggested_nickname)),
             version,
             quota: NicknameQuota {
                 used,
@@ -342,7 +381,32 @@ impl PgWrite {
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?
-            .ok_or(CoreError::Unauthorized)?;
+            .ok_or(CoreError::Busy)?;
+        Ok(())
+    }
+    /// Called under the owner lock in the issuing/renaming transaction.
+    pub async fn nickname_onboarding(&mut self, suggestion: Option<&str>) -> Result<()> {
+        let mut value = serde_json::json!({"pending":suggestion.is_some()});
+        if let Some(s) = suggestion {
+            let nick: Option<String> = sqlx::query_scalar(
+                "SELECT nickname FROM control.users WHERE wid=$1 AND id='local-owner'",
+            )
+            .bind(self.context().wid())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if nick.is_some_and(|s| !s.trim().is_empty()) {
+                return Ok(());
+            }
+            if let Some(clean) = suggested_nickname(s) {
+                value["suggestedNickname"] = Value::String(clean);
+            }
+        }
+        sqlx::query("INSERT INTO control.user_preferences AS p(wid,key,value_json,updated_at)
+            VALUES($1,'user.nickname.onboarding',$2,$3)
+            ON CONFLICT(wid,key) DO UPDATE SET value_json=excluded.value_json,version=p.version+1,updated_at=excluded.updated_at")
+            .bind(self.context().wid()).bind(value.to_string()).bind(now())
+            .execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn identity_rename(&mut self, s: &Session, value: &Value) -> Result<Profile> {
@@ -352,21 +416,32 @@ impl PgWrite {
             .await?
             .ok_or(CoreError::Unauthorized)?;
         let p = self.identity_profile().await?;
-        if name == p.nickname {
-            return Ok(p);
-        }
-        if p.quota.used >= 3 {
-            return Err(CoreError::NicknameRateLimited(p.quota));
-        }
-        let w = self.context().wid();
-        sqlx::query("INSERT INTO control.user_nickname_changes VALUES($1,$2,'local-owner',$3,$4)")
-            .bind(w)
+        if p.needs_nickname {
+            self.nickname_onboarding(None).await?;
+            let audit = Uuid::new_v4().to_string();
+            let metadata = serde_json::json!({"version":p.version+1,"used":p.quota.used,"limit":p.quota.limit,"onboarding":true});
+            self.start_identity_effect(&audit, "user.nickname.update", &metadata.to_string())
+                .await?;
+            self.finish_identity_effect(&audit, "done").await?;
+        } else {
+            if name == p.nickname {
+                return Ok(p);
+            }
+            if p.quota.used >= 3 {
+                return Err(CoreError::NicknameRateLimited(p.quota));
+            }
+            sqlx::query(
+                "INSERT INTO control.user_nickname_changes VALUES($1,$2,'local-owner',$3,$4)",
+            )
+            .bind(self.context().wid())
             .bind(Uuid::new_v4().to_string())
             .bind(name)
             .bind(now())
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        }
+        let w = self.context().wid();
         let sql = "UPDATE control.users SET nickname=$2,display_name=$2,version=version+1
                    WHERE wid=$1 AND id='local-owner'";
         sqlx::query(sql)
@@ -392,7 +467,7 @@ impl PgWrite {
             .map_err(db_error)?
             .rows_affected();
         if changed != 1 {
-            return Err(CoreError::Unauthorized);
+            return Err(CoreError::Busy);
         }
         Ok(())
     }
