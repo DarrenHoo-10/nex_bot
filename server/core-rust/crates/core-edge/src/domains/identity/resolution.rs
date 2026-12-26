@@ -46,8 +46,12 @@ impl Gateway {
         }
         tx.commit().await?;
         let Some((id, wid)) = next else { return Ok(()) };
-        if call.cancel.is_cancelled() {
-            return Ok(());
+        // The committed reservation consumes a probe. Drain that read-only
+        // lookup even if shutdown races the commit, without starting a new
+        // isolation command. Keep the original three-second deadline.
+        #[cfg(test)]
+        if self.fault(20).is_err() {
+            call.cancel.cancel();
         }
         let pending = Call {
             deadline: call.deadline,

@@ -142,6 +142,66 @@ async fn due(db: &Database, f: &Fixture) {
     .await;
 }
 #[tokio::test]
+async fn shutdown_after_committing_the_tenth_deletion_probe_does_not_waste_it() {
+    struct Confirmed;
+    impl DeletionChecks for Confirmed {
+        fn lookup<'a>(
+            &'a self,
+            target: Uuid,
+            operation: Uuid,
+            call: &'a Call,
+        ) -> Pending<'a, Option<DeletionReceipt>> {
+            Box::pin(async move {
+                assert!(!call.cancel.is_cancelled());
+                Ok(Some(DeletionReceipt {
+                    target,
+                    operation,
+                    deleted: true,
+                    reference: "confirmed".into(),
+                }))
+            })
+        }
+    }
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let old = seed_old(&f, "delete").await;
+        f.counts.delete.store(503, SeqCst);
+        run(
+            &f.public,
+            req(
+                "/api/account/delete",
+                "delete",
+                Some(json!({"confirm":"DELETE"})),
+            ),
+            503,
+        )
+        .await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_effect SET attempts=9,due_ms=0 WHERE kind='delete'",
+        )
+        .await;
+        let probe = call();
+        inject(&f, 20);
+        f.g.check_deletion(&Confirmed, &probe).await.unwrap();
+        assert!(probe.cancel.is_cancelled());
+        let row: (String, i32) = sqlx::query_as(
+            "SELECT state,attempts FROM control.identity_effect WHERE kind='delete'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(row, ("done".into(), 10));
+        assert!(f.g.bindings.protection.check(&old.wid.to_string()).is_err());
+        assert_eq!(f.counts.delete_sent.load(SeqCst), 1);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn unknown_deletion_only_accepts_matching_receipts_and_never_resends() {
     isolated(|db|async move{
         let f=fixture(&db).await;
