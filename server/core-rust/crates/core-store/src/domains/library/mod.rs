@@ -116,6 +116,35 @@ impl<M: Send> PgTx<M> {
         inv.unloaded_projects.remove(key);
         Ok(())
     }
+    /// Intersect all D26 views with the current body lifetime even if a
+    /// source adapter supplied cached headers. This may only narrow the
+    /// owner's authorized set. D26 can also be installed without D27.
+    async fn live_documents(
+        &mut self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let installed:(bool,bool)=sqlx::query_as("SELECT to_regclass('app.memory_documents') IS NOT NULL,to_regclass('app.memory_content') IS NOT NULL")
+            .fetch_one(self.connection()).await.map_err(db_error)?;
+        match installed {
+            (false, false) => return Ok(ids.iter().cloned().collect()),
+            (true, true) => {}
+            _ => return Ok(Default::default()),
+        }
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT d.id FROM app.memory_documents d
+            JOIN app.memory_content c ON (c.wid,c.document_id)=(d.wid,d.id)
+            WHERE d.wid=$1 AND d.id=ANY($2) AND d.status='active' AND octet_length(c.content)>0",
+        )
+        .bind(self.context().wid())
+        .bind(ids)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(live.into_iter().collect())
+    }
     async fn load_inventory(
         &mut self,
         mut input: Snapshot,
@@ -141,7 +170,10 @@ impl<M: Send> PgTx<M> {
             .iter()
             .map(|d| d.page.id.clone())
             .collect::<Vec<_>>();
+        let visible = self.live_documents(&ids).await?;
+        input.documents.retain(|d| visible.contains(&d.page.id));
         let mut matters = HashMap::new();
+        let ids = visible.into_iter().collect::<Vec<_>>();
         for batch in ids.chunks(256) {
             for (id,data) in sqlx::query_as::<_,(String,String)>("SELECT document_id,(to_jsonb(m)-'wid')::text FROM app.matter_pages m WHERE wid=$1 AND document_id=ANY($2) LIMIT 256").bind(wid).bind(batch).fetch_all(self.connection()).await.map_err(db_error)?{
                 let mut data=parse(&data)?;

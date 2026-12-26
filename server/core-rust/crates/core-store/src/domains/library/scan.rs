@@ -212,6 +212,11 @@ impl PgWrite {
             .into_iter()
             .filter(|id| ids.contains(id))
             .collect::<Vec<_>>();
+        let live = self.live_documents(&page_ids).await?;
+        let page_ids = page_ids
+            .into_iter()
+            .filter(|id| live.contains(id))
+            .collect::<Vec<_>>();
         let mut pages = HashMap::new();
         if !page_ids.is_empty() {
             for doc in mem.pages(self, &page_ids).await? {

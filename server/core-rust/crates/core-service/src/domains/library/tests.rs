@@ -1462,3 +1462,6 @@ mod index_tests;
 
 #[path = "batch_tests.rs"]
 mod batch_tests;
+
+#[path = "retention_tests.rs"]
+mod retention_tests;

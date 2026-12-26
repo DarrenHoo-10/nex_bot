@@ -101,7 +101,7 @@ async fn verify(tx: &mut PgWrite, op: &str, prefix: &str, n: i64) {
     let note = prefix == "n";
     let retired = matches!(
         op,
-        "withdraw" | "note_withdraw" | "forget" | "delete" | "erase"
+        "withdraw" | "note_withdraw" | "forget" | "delete" | "erase" | "content"
     );
     let mut tables = vec![
         ("library_drafts", "chapter_id", 20000, n),
@@ -109,13 +109,22 @@ async fn verify(tx: &mut PgWrite, op: &str, prefix: &str, n: i64) {
         ("matter_vectors", "document_id", 20000, n),
     ];
     let doc_count = if note { 0 } else { n };
-    let gone = if retired { doc_count } else { 0 };
+    let gone = if retired && op != "withdraw" {
+        doc_count
+    } else {
+        0
+    };
     tables.extend([
         ("document_chunks", "document_id", 10000, doc_count),
         ("document_chunk_vectors", "document_id", 10000, doc_count),
         ("library_page_catalog", "document_id", 10000, doc_count),
         ("matter_pages", "document_id", 10000, gone),
-        ("kb_links", "from_document_id", 10000, gone),
+        (
+            "kb_links",
+            "from_document_id",
+            10000,
+            if retired { doc_count } else { 0 },
+        ),
     ]);
     for (table, col, total, removed) in tables {
         let query = format!(
@@ -159,7 +168,7 @@ async fn verify(tx: &mut PgWrite, op: &str, prefix: &str, n: i64) {
     );
     assert_eq!(
         empty,
-        if matches!(op, "withdraw" | "acl" | "content" | "erase") {
+        if matches!(op, "acl" | "content" | "erase") {
             n
         } else {
             0
