@@ -5,5 +5,6 @@ pub mod legacy_crypto;
 pub mod legacy_digest;
 pub mod ports;
 pub mod session;
+pub mod zone;
 
 pub use error::{CoreError, Result};
