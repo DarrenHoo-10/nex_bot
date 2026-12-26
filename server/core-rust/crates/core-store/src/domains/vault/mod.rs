@@ -256,7 +256,15 @@ impl PgWrite {
         self.unique_scene(scene, "", "，请刷新后更新").await?;
         let values = vault::merge(&form, &body["values"], None)?;
         let mut id = "sec_".to_owned();
-        for byte in &Uuid::new_v4().as_bytes()[..12] {
+        // Skip the fixed version and variant bits when drawing 12 base32 characters.
+        let random = Uuid::new_v4();
+        for byte in random
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (!matches!(i, 6 | 8)).then_some(v))
+            .take(12)
+        {
             id.push(b"abcdefghijklmnopqrstuvwxyz234567"[(byte & 31) as usize] as char);
         }
         let wid = self.context().wid();
