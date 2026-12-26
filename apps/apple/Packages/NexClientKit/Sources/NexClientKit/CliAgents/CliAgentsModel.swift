@@ -1915,8 +1915,8 @@ public final class CliAgentsModel {
 
     public func supportsCompact(_ session: CliSession) -> Bool {
         guard !CliLaunches.isLaunchKey(session.key), !isArchived(session), !isDeleted(session),
-              session.engine == .claude || session.engine == .codex,
-              CliSessions.canAttach(session), session.terminal?.isEmpty == false,
+              (session.engine == .pi && session.sendVia == "rpc" && session.liveIn == .background && session.online && session.state != .stopped) ||
+                ((session.engine == .claude || session.engine == .codex) && CliSessions.canAttach(session) && session.terminal?.isEmpty == false),
               let host = device(session.deviceId), host.online else { return false }
         return host.cliAgents?.features.contains("compact") == true
     }

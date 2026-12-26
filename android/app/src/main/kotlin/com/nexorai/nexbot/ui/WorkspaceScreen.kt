@@ -1697,7 +1697,7 @@ private const val FRAME_BATCH_MAX_BYTES = 128 * 1024
 private const val FRAME_BATCH_WINDOW_MS = 8L
 private const val CLI_RELAY_MAX_ID = 40
 private val CLI_STREAM_METHODS = setOf("streamOpen", "dictationOpen", "streamText", "streamBinary", "streamClose")
-internal val CLI_SESSION_KEY_PATTERN = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:(claude|codex|zcode|agy):[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$")
+internal val CLI_SESSION_KEY_PATTERN = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:(claude|codex|zcode|agy|pi):[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$")
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()
 private val WORKSPACE_DARK_BG: Int = 0xFF161616.toInt()
 private const val THEME_BOOT_CSP_HASH = "'sha256-sqmx+b1AW17cx2Gmam7NxvAI0F9Aj8v1ZQQXHuQXtPY='"

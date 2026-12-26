@@ -53,7 +53,7 @@ describe("unified item builders and input summarization", () => {
 });
 
 describe("extensible harness registry and strategies", () => {
-  it.each(["agy", "zcode"] as const)("defaults new %s sessions to full access but keeps an explicit permission mode", async (engine) => {
+  it.each(["agy", "zcode", "pi"] as const)("defaults new %s sessions to full access but keeps an explicit permission mode", async (engine) => {
     const launches: CliLaunchOptions[] = [];
     const start = async (_cwd: string, options: CliLaunchOptions) => {
       launches.push(options);
@@ -68,10 +68,11 @@ describe("extensible harness registry and strategies", () => {
   });
 
   it("declares features and configDir env declaratively for every built-in harness", () => {
-    expect(allHarnesses().map((h) => h.id)).toEqual(["claude", "codex", "zcode", "agy"]);
+    expect(allHarnesses().map((h) => h.id)).toEqual(["claude", "codex", "zcode", "agy", "pi"]);
     expect(harnessFor("claude")?.features).toMatchObject({ fork: true, hooks: true, modelPicker: true, screenPrompts: true });
     expect(harnessFor("codex")?.features).toMatchObject({ fork: true, transcriptTurnTails: true, unknownWriterCheck: true });
     expect(harnessFor("zcode")?.features).toMatchObject({ probe: "directory", fork: false, modelPicker: true });
+    expect(harnessFor("pi")?.features).toMatchObject({ probe: "cli", fork: true, modelPicker: true });
     expect(harnessFor("agy")?.features).toMatchObject({ probe: "cli", fork: false, modelPicker: true, statusTurnFallback: true });
     expect(harnessConfigEnv("claude", "/home/u/.claude", "/home/u", "linux")).toEqual({});
     expect(harnessConfigEnv("claude", "/custom/claude", "/home/u", "linux")).toEqual({ CLAUDE_CONFIG_DIR: "/custom/claude" });

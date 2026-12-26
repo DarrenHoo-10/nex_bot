@@ -14,6 +14,7 @@ import {
   CLI_LIMITS,
   MAX_SEND_TEXT,
   cliQuestionToSteer,
+  isExternalCliSession,
   isHiddenQueueCommand,
   parseClaudeSettings,
   parseCliPasteRanges,
@@ -204,7 +205,7 @@ const LIVE_STATUSES: readonly CliQueueStatus[] = ["pending", "claimed", "sent", 
  * of waiting for a turn end nobody reports. */
 const OUTSIDE_VIA = new Set(["inbox", "daemon"]);
 const isManagedProtocol = (session: CliSessionView): boolean =>
-  session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background");
+  session.sendVia === "rpc" || session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background");
 const isOutsideChannel = (session: CliSessionView): boolean =>
   OUTSIDE_VIA.has(session.sendVia ?? "") || (session.sendVia === "host" && session.liveIn !== "background");
 
@@ -1150,7 +1151,7 @@ export class CliAgentWorkbench {
     const wb = this.find(key);
     if (!wb) return { key };
     const engine = wb.engine ?? parseCliKey(key)?.engine;
-    if (engine === "agy" || engine === "zcode") {
+    if (engine === "agy" || engine === "zcode" || engine === "pi") {
       throw new CliOpError("conflict", "该引擎不支持远程终端");
     }
     const res = await this.materializePendingHandoff(actor, String(wb.id), undefined, launch);
@@ -1237,8 +1238,7 @@ export class CliAgentWorkbench {
       const target = accounts.find((a) => a.id === targetAccountId);
       if (!target || target.engine !== session.engine) throw new CliOpError("not_found", "账号不存在");
       if (target.status !== "ok") throw new CliOpError("conflict", target.statusDetail || "目标账号尚未登录或不可用");
-      const externalRunning = session.liveIn !== "nexbot" && session.sendVia !== "acp" && session.state !== "stopped";
-      if (externalRunning) throw new CliOpError("conflict", "该会话正在外部终端运行，请先在外部结束");
+      if (isExternalCliSession(session)) throw new CliOpError("conflict", "该会话正在外部终端运行，请先在外部结束");
 
       const baseAccountId = (pendingRevert ? existingPending?.sourceAccountId : undefined)
         ?? session.accountId
@@ -2127,7 +2127,7 @@ export class CliAgentWorkbench {
       if (managed && session.engine === "claude" && session.state === "waiting") return;
       throw new CliOpError("turn_changed");
     }
-    if ((managed || session.sendVia === "acp" || session.sendVia === "host") && session.state === "running") return;
+    if ((managed || session.sendVia === "rpc" || session.sendVia === "acp" || session.sendVia === "host") && session.state === "running") return;
     if (session.engine === "claude" && session.sendVia === "inbox" && session.state === "running") {
       this.hub.requireFeature(session.deviceId, "inboxSteer");
       return;
@@ -2817,7 +2817,7 @@ export class CliAgentWorkbench {
     const before = this.hub.lastTurn(key);
     const failure = await this.dispatch(actor, key, session.deviceId, "send", String(head.id), outcome);
     if (!failure) {
-      // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
+      // A managed protocol response (RPC, ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
       // Internal `/model` and `/effort` switches never open an LLM turn.
       const hiddenCommand = isHiddenQueueCommand(this.entryText(head));
@@ -2852,7 +2852,7 @@ export class CliAgentWorkbench {
     if (typeof expected === "number" && expected !== event.turn) return;
     this.awaitingTurnEnd.delete(id);
     const engine = this.hub.session(event.key)?.engine;
-    if (event.reason === "error" && (engine === "agy" || engine === "zcode") && this.headEntry(id)) {
+    if (event.reason === "error" && (engine === "agy" || engine === "zcode" || engine === "pi") && this.headEntry(id)) {
       this.pause(id, "failed");
       this.pushQueue(id);
       return;

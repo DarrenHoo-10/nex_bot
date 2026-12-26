@@ -96,7 +96,7 @@ export interface TeamSchedulerTuning {
   now?: () => number;
 }
 
-const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy", "pi"];
 const STRUCTURED_MAX_BYTES = 8 * 1024;
 const STATUS_POLL_WINDOW_MS = 15_000;
 const STATUS_POLL_WARN_COUNT = 3;
@@ -143,7 +143,12 @@ const ENGINE_DISPLAY: Record<CliEngine, string> = {
   codex: "Codex",
   agy: "AGY",
   zcode: "ZCode",
+  pi: "Pi",
 };
+
+function usesDirectProtocol(session: CliSessionView): boolean {
+  return session.engine === "pi" || session.sendVia === "rpc" || session.engine === "agy" || session.sendVia === "acp";
+}
 
 function formatModelEntry(model: CliModelOption): string {
   const label = model.label && model.label.trim() && model.label.trim().toLowerCase() !== model.id.toLowerCase()
@@ -1248,7 +1253,7 @@ export class CliAgentTeamScheduler {
     let targets: CliEngine[];
     if (rawEngine) {
       if (!isCliEngine(rawEngine) || !(SUPPORTED_TEAM_ENGINES as readonly string[]).includes(rawEngine)) {
-        return { ok: false, error: `不支持的 Agent：${rawEngine}。可用：claude, codex, agy` };
+        return { ok: false, error: `不支持的 Agent：${rawEngine}。可用：claude, codex, agy, pi` };
       }
       if (!installed.has(rawEngine)) return { ok: false, error: `${ENGINE_DISPLAY[rawEngine]} 未在这台电脑上安装` };
       targets = [rawEngine];
@@ -1439,7 +1444,7 @@ export class CliAgentTeamScheduler {
 
     const rawEngine = asStr(args.agent ?? args.engine, 32).trim().toLowerCase();
     if (!isCliEngine(rawEngine) || !(SUPPORTED_TEAM_ENGINES as readonly string[]).includes(rawEngine)) {
-      return { ok: false, error: `不支持的 Agent：${rawEngine || "(空)"}。可用：claude, codex, agy` };
+      return { ok: false, error: `不支持的 Agent：${rawEngine || "(空)"}。可用：claude, codex, agy, pi` };
     }
     const engine = rawEngine;
     if (!device.cliAgents.engines.includes(engine)) return { ok: false, error: `${ENGINE_DISPLAY[engine]} 未在这台电脑上安装` };
@@ -3472,7 +3477,7 @@ export class CliAgentTeamScheduler {
   }
 
   private supportsStructuredChannel(session: CliSessionView, isLead: boolean, workerRow?: Row): boolean {
-    if (session.engine === "agy" || session.sendVia === "acp") return true;
+    if (usesDirectProtocol(session)) return true;
     if (session.engine === "codex" && (session.sendVia === "daemon" || session.liveIn === "nexbot")) return true;
     if (session.engine === "claude") {
       // External inbox sessions, OR managed Claude sessions running in full mode (Phase 0 verified direct inbox delivery)
@@ -3500,8 +3505,7 @@ export class CliAgentTeamScheduler {
     // First task to a worker (design §7.5)
     if (!isLead && type === "task") {
       const canSendStructuredTask =
-        session.engine === "agy" ||
-        session.sendVia === "acp" ||
+        usesDirectProtocol(session) ||
         session.sendVia === "inbox" ||
         session.sendVia === "daemon";
       if (canSendStructuredTask) {
@@ -3545,7 +3549,7 @@ export class CliAgentTeamScheduler {
           "",
           body,
         ].filter(Boolean).join("\n"));
-        const maxBytes = session.engine === "agy" || session.sendVia === "acp" ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
+        const maxBytes = usesDirectProtocol(session) ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
         const fullText = buildTeamEnvelope(cardMeta, fullBody);
         // Never exceed the channel send limit; oversized tasks stay in the ledger for `nex task`
         // while keeping the compact card envelope so clients still render a rich dispatch card with summary.
@@ -3662,7 +3666,7 @@ export class CliAgentTeamScheduler {
             : "";
       const bodyWithDetails = leadExtra.length ? `${body}\n\n${leadExtra.join("\n")}` : body;
       const fullText = buildTeamEnvelope(cardMeta, `[NexAgent team] From ${senderLabel} · ${type} · ${String(first.subject)}\n\n${bodyWithDetails}${footer}`);
-      const maxBytes = session.engine === "agy" || session.sendVia === "acp" ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
+      const maxBytes = usesDirectProtocol(session) ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
       if (utf8ByteLength(fullText) <= maxBytes) {
         return { text: fullText, coalesceAll: false };
       }

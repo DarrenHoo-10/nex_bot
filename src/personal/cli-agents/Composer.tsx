@@ -399,11 +399,11 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const launchOptions=!!features?.includes("launchOptions");
   /** a Claude in a NexBot terminal switches at once (/model, /effort); anything else on its next start */
   const switchesNow=!draft && !starter && mode.kind==="send" && !mode.outside && session.engine==="claude";
-  const managedProtocol = !draft && (session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background"));
-  // External idle agy/zcode sessions without a host-only route are resumed into a managed process on send.
-  const takeoverProtocol = !draft && ((session.engine === "agy" && session.sendVia !== "acp") || (session.engine === "zcode" && !session.sendVia));
+  const managedProtocol = !draft && (session.sendVia === "rpc" || session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background"));
+  // External idle protocol sessions without a host-only route are resumed into a managed process on send.
+  const takeoverProtocol = !draft && ((session.engine === "agy" && session.sendVia !== "acp") || ((session.engine === "pi" || session.engine === "zcode") && !session.sendVia));
   const configurableProtocol = managedProtocol || takeoverProtocol;
-  const protocolModelBlocked = !starter && !draft && (session.engine === "agy" || session.engine === "zcode") && session.state !== "stopped" && (!configurableProtocol || session.state !== "idle");
+  const protocolModelBlocked = !starter && !draft && (session.engine === "agy" || session.engine === "zcode" || session.engine === "pi") && session.state !== "stopped" && (!configurableProtocol || session.state !== "idle");
   const pickerOff=(!launchOptions && !switchesNow) || protocolModelBlocked;
   const pickerNote=protocolModelBlocked ? (configurableProtocol ? "会话空闲时可更改模型" : "当前无法更改模型") : pickerOff ? "电脑端版本过旧，升级后可用" : "";
   const canOpenModelMenu = true;
@@ -602,7 +602,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   };
   // Only these transports already have a guarded native compaction operation.
   // A command advertised by another protocol (e.g. ACP) belongs to that protocol.
-  const compactMatch = (session.engine === "claude" || session.engine === "codex") && hasText && text.charCodeAt(textRange.start) === 0x2f
+  const compactMatch = (session.engine === "pi" || session.engine === "claude" || session.engine === "codex") && hasText && text.charCodeAt(textRange.start) === 0x2f
     ? /^\/compact(?:\s+([\s\S]*))?$/i.exec(text.slice(textRange.start, textRange.end)) : null;
   const compactCommand = !!compactMatch;
   const tooLarge = exceedsPasteBodyLimit(fixedParts, text, extra.pastes, MAX_SEND_TEXT, textRange);
@@ -1002,7 +1002,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           event.preventDefault();const buttons=Array.from(event.currentTarget.querySelectorAll("button"));const at=buttons.indexOf(document.activeElement as HTMLButtonElement);buttons[(at+(event.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length]?.focus();
         }} aria-label="添加到消息">
           <button type="button" onClick={()=>{setPanel(null);picker.current?.click()}}><Paperclip size={16}/><span>添加附件</span></button>
-          {(session.engine === "codex" || session.engine === "claude" || session.engine === "zcode") && <button type="button" onClick={() => { setSlashSearch(false); setPanel("skill"); }}><BookOpen size={16}/><span>技能</span></button>}
+          {(session.engine === "codex" || session.engine === "claude" || session.engine === "pi" || session.engine === "zcode") && <button type="button" onClick={() => { setSlashSearch(false); setPanel("skill"); }}><BookOpen size={16}/><span>技能</span></button>}
           <button type="button" aria-pressed={extra.goal!==null} onClick={()=>{setPanel(null);changeExtra({...extra,goal:extra.goal===null?"":null})}}><Target size={16}/><span>目标模式</span>{extra.goal!==null && <Check size={14}/>}</button>
           {permissions?.modes.length ? <button type="button" aria-haspopup="true" onClick={()=>setPanel("permissions")}><Shield size={16}/><span>权限模式</span>{permissions.value ? <small>{cliPermissionLabel(session.engine, permissions.value)}</small> : null}<ChevronRight size={14}/></button> : null}
         </div>}

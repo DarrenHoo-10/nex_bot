@@ -1196,7 +1196,7 @@ struct AgentTeamSettingsView: View {
     @State private var scriptError = ""
 
     private let workerCounts = Array(1...10)
-    private let supportedEngines: [CliEngine] = [.claude, .codex, .agy]
+    private let supportedEngines: [CliEngine] = [.claude, .codex, .agy, .pi]
     private let scriptPlaceholder = """
     用自然语言描述协作规则，主会话开启协作时注入提示词，例如：
     - 主会话只负责规划、派发与审查闭环，不直接改业务代码

@@ -43,6 +43,7 @@ const ENGINE_LABEL: Record<CliEngine, string> = {
   claude: "Claude",
   codex: "Codex",
   zcode: "ZCode",
+  pi: "Pi",
   agy: "Antigravity",
 };
 

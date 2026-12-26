@@ -10,7 +10,7 @@ import { AGENT_LABEL } from "./session-model";
 import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 /** The CLIs a new session can start in. */
-export const STARTABLE: readonly CliEngine[] = ["claude", "codex", "zcode", "agy"];
+export const STARTABLE: readonly CliEngine[] = ["claude", "codex", "zcode", "agy", "pi"];
 
 export function HarnessPicker({
   engines,

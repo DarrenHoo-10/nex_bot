@@ -4130,6 +4130,7 @@ struct AgentEngineIcon: View {
         case .claude: "HarnessClaude"
         case .codex: "HarnessCodex"
         case .agy: "HarnessAgy"
+        case .pi: "HarnessPi"
         case .zcode: "HarnessZCode"
         }
     }
@@ -4139,6 +4140,7 @@ struct AgentEngineIcon: View {
         case .claude: Color(hex: 0xFAF9F5)
         case .codex: Color.white
         case .agy: Color.white
+        case .pi: Color(hex: 0xFFF8F1)
         case .zcode: Color(hex: 0x171717)
         }
     }
@@ -4148,6 +4150,7 @@ struct AgentEngineIcon: View {
         case .claude: Color(hex: 0xE8E0D6)
         case .codex: Color(hex: 0xE4E4E7)
         case .agy: Color(hex: 0xDCE4F2)
+        case .pi: Color(hex: 0xE8E0D6)
         case .zcode: Theme.dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0, darkAlpha: 0.16)
         }
     }

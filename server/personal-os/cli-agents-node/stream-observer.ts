@@ -108,7 +108,7 @@ interface ExternalStreamState {
   streamId: symbol;
   rate: LiveOutputRate;
   ref: CliSessionRef;
-  engine: "agy" | "zcode";
+  engine: "agy" | "zcode" | "pi";
   nativeId: string;
   model?: string;
   turnStartedAt?: number;
@@ -199,12 +199,14 @@ function harnessFileFor(engine: CliEngine): string | null {
   switch (engine) {
     case "claude": return "claude-code.jsonl";
     case "codex": return "codex.jsonl";
+    case "pi": return "pi.jsonl";
     case "agy": return "antigravity.jsonl";
     default: return null;
   }
 }
 
 function providerFor(engine: CliEngine, model?: string): string {
+  if (engine === "pi") return model?.split("/", 1)[0] || "pi";
   const lower = (model ?? "").toLowerCase();
   if (lower.includes("claude")) return "anthropic";
   if (lower.includes("gpt") || lower.includes("o1") || lower.includes("o3") || lower.includes("codex")) return "openai";
@@ -878,7 +880,7 @@ export class StreamObserver {
   /** Tracks incremental streaming chunks from ACP (Antigravity) or App-Server (ZCode). */
   noteExternalChunk(
     ref: CliSessionRef,
-    info: { engine: "agy" | "zcode"; nativeId: string; model?: string; text: string; turnStartedAt?: number },
+    info: { engine: "agy" | "zcode" | "pi"; nativeId: string; model?: string; text: string; turnStartedAt?: number },
   ): void {
     if (this.closed || !info.text) return;
     const now = Date.now();
@@ -886,7 +888,7 @@ export class StreamObserver {
     const existing = this.externalStreams.get(ref);
 
     if (existing && now - existing.lastChunkAt > EXTERNAL_STALL_MS) {
-      this.finishExternalStream(ref, { persistToDisk: existing.engine === "agy" });
+      this.finishExternalStream(ref, { persistToDisk: existing.engine === "agy" || existing.engine === "pi" });
     }
 
     let state = this.externalStreams.get(ref);

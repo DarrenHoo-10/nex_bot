@@ -198,6 +198,12 @@ describe("new session blockers", () => {
     expect(deviceBlocker(device({ online: false }))).toBe("电脑离线");
     expect(deviceBlocker(device({ cliAgents: null }))).toBe("未开启 Agent 会话");
     expect(deviceBlocker(device({ cliAgents: { version: 1, engines: [], terminal: { name: "herdr-core", version: "0.1.21", ready: true } } }))).toBe("找不到可用的运行工具");
+    const pi = device({ cliAgents: { version: 1, engines: ["pi"], terminal: { name: "herdr-core", version: "0.1.21", ready: false } } });
+    expect(deviceBlocker(pi, "pi")).toBeNull();
+    const rpc = session({ engine: "pi", liveIn: "background", sendVia: "rpc", state: "running", terminal: undefined });
+    expect(terminalBlocker(rpc)).toBe("unmanaged");
+    expect(sendsOutside(rpc)).toBe(true);
+    expect(composerMode(rpc)).toEqual({ kind: "send", running: true });
     const agy = device({ cliAgents: { version: 1, engines: ["agy"], terminal: { name: "herdr-core", version: "0.1.21", ready: false } } });
     expect(deviceBlocker(agy, "agy")).toBeNull();
     expect(deviceBlocker(agy, "codex")).toBe("终端组件不可用");

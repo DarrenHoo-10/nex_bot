@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  canCompactSession,
   cliPermissionLabel,
   cliRegenerationTarget,
   cliPermissionModes,
@@ -28,6 +29,7 @@ import {
   cliRef,
   isAbsoluteCwd,
   isCliEngine,
+  isExternalCliSession,
   isCliKey,
   isCliRef,
   isSafeCliArg,
@@ -82,6 +84,22 @@ function wire(extra: Record<string, unknown> = {}): Record<string, unknown> {
 function view(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return { ...wire(), key: `dev-1:claude:${UUID}`, deviceId: "dev-1", hidden: false, online: true, ...extra };
 }
+
+it("accepts Pi protocol launches, provider paths, managed sessions and native compact", () => {
+  const ref = "pi:" + UUID, model = "cloudflare-workers-ai/@cf/a/b";
+  expect(parseCliOpArgs("start", { engine: "pi", cwd: "/code", model, effort: "minimal" })).toMatchObject({ model });
+  expect(isCliModel("@cf/a")).toBe(false);
+  expect(cliPermissionModes("pi")).toEqual(["readonly", "ask", "edits", "full"]);
+  expect(parseCliOpResult("start", { ref, cwd: "/code" })).toEqual({ ref, cwd: "/code" });
+  expect(parseCliOpResult("continue", { ref })).toEqual({ ref });
+  const session = parseCliSessionView(view({ key: "dev-1:" + ref, engine: "pi", sendVia: "rpc", liveIn: "background" }))!;
+  expect(canCompactSession(session, ["compact"])).toBe(true);
+  expect(isExternalCliSession(session)).toBe(false);
+  expect(isExternalCliSession({ state: "idle", liveIn: "terminal" })).toBe(true);
+  expect(isExternalCliSession({ state: "idle", liveIn: "background", sendVia: "acp" })).toBe(false);
+  expect(isExternalCliSession({ state: "stopped" })).toBe(false);
+  expect(parseCliOpArgs("compact", { ref, requestedAt: 1, instructions: "focus" })).toMatchObject({ instructions: "focus" });
+});
 
 const capability = {
   version: 1,
@@ -660,7 +678,23 @@ describe("parseCliOpResult", () => {
     expect(parseCliOpResult("interrupt", { outcome: "interrupted" })).toEqual({ outcome: "interrupted" });
     expect(parseCliOpResult("archive", {})).toEqual({});
     expect(parseCliOpResult("delete", {})).toEqual({});
-    const capability = { version: 1, engines: ["codex", "claude"], features: ["probe", "later"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+    it("accepts Pi protocol launches, provider paths, managed sessions and native compact", () => {
+  const ref = "pi:" + UUID, model = "cloudflare-workers-ai/@cf/a/b";
+  expect(parseCliOpArgs("start", { engine: "pi", cwd: "/code", model, effort: "minimal" })).toMatchObject({ model });
+  expect(isCliModel("@cf/a")).toBe(false);
+  expect(cliPermissionModes("pi")).toEqual(["readonly", "ask", "edits", "full"]);
+  expect(parseCliOpResult("start", { ref, cwd: "/code" })).toEqual({ ref, cwd: "/code" });
+  expect(parseCliOpResult("continue", { ref })).toEqual({ ref });
+  const session = parseCliSessionView(view({ key: "dev-1:" + ref, engine: "pi", sendVia: "rpc", liveIn: "background" }))!;
+  expect(canCompactSession(session, ["compact"])).toBe(true);
+  expect(isExternalCliSession(session)).toBe(false);
+  expect(isExternalCliSession({ state: "idle", liveIn: "terminal" })).toBe(true);
+  expect(isExternalCliSession({ state: "idle", liveIn: "background", sendVia: "acp" })).toBe(false);
+  expect(isExternalCliSession({ state: "stopped" })).toBe(false);
+  expect(parseCliOpArgs("compact", { ref, requestedAt: 1, instructions: "focus" })).toMatchObject({ instructions: "focus" });
+});
+
+const capability = { version: 1, engines: ["codex", "claude"], features: ["probe", "later"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
     expect(parseCliOpResult("probe", { capability })).toEqual({ capability: { ...capability, features: ["probe"] } });
     expect(parseCliOpResult("probe", {})).toBeNull();
     expect(parseCliOpResult("probe", { capability: { ...capability, engines: ["vim"] } })).toBeNull();

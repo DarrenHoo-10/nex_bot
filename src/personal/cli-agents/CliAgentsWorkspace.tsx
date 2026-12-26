@@ -734,7 +734,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     if (teams.index.workerBySession.has(target.key)) return false;
     const parent = listMeta.get(target.key)?.parent;
     if (parent && listMeta.get(parent)?.parent) return false;
-    return !!dev?.online && dev.cliAgents?.terminal?.ready !== false && !!dev.cliAgents?.forkEngines?.includes(target.engine);
+    return !!dev?.online && (target.engine === "pi" || dev.cliAgents?.terminal?.ready !== false) && !!dev.cliAgents?.forkEngines?.includes(target.engine);
   }, [teams.index.workerBySession, listMeta]);
 
   /** From a reply (`at`): the branch ends there on executors that can cut a session; older ones carry it whole. */
@@ -1005,7 +1005,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [windowsChrome, sideChats.selected?.id, sideChats.execution]);
   /** Side chats start a new session on the session's computer, so it must run there (the preview fixture only has Claude). */
   const canSide = (entry: CliSessionView) => review ? entry.engine==="claude"
-    : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
+    : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="pi" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
   const {draft:sideDraft,session:side,file:sideFile}=sideChats;
   const localDeviceId=useLocalDeviceId();
   const localDeviceIdRef = useRef(localDeviceId);

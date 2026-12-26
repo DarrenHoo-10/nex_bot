@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 export const OPS_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS archived_sessions (ref TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS scan_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL,
   engine TEXT NOT NULL, native_id TEXT NOT NULL, head_json TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS terminals (address TEXT PRIMARY KEY, engine TEXT NOT NULL, native_id TEXT NOT NULL,
@@ -364,6 +365,14 @@ export class CliLocalStore {
   }
 
   // -- scan files -----------------------------------------------------------
+
+  isArchived(ref: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM archived_sessions WHERE ref=?").get(ref);
+  }
+
+  setArchived(ref: string, archived: boolean): void {
+    this.db.prepare(archived ? "INSERT OR IGNORE INTO archived_sessions(ref) VALUES (?)" : "DELETE FROM archived_sessions WHERE ref=?").run(ref);
+  }
 
   putScanFile(row: ScanFileRow): void {
     this.db

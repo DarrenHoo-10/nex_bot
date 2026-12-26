@@ -221,6 +221,14 @@ describe("history image transfer", () => {
 });
 
 describe("capability and first report", () => {
+  it("reports Pi fork and upgrade support when the terminal manager is absent", async () => {
+    const t = setup({ hc: undefined, binary: null, piDir: path.join(root, "pi"), resolveCli: async engine => engine === "pi" ? "/fake/bin/pi" : null });
+    await t.start();
+    expect(t.bridge.capability()).toMatchObject({ engines: ["pi"], forkEngines: ["pi"], terminal: { ready: false } });
+    const reply = await t.call("harness_status", { refresh: false });
+    expect(reply.result?.harnesses).toContainEqual(expect.objectContaining({ engine: "pi", installed: true, canUpgrade: true }));
+  });
+
   it("reports the engines found and sends every session once linked", async () => {
     claudeTranscript(CID(1), "hello claude");
     codexRollout(XID(1), "hello codex");

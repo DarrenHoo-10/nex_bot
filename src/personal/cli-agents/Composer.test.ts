@@ -202,7 +202,7 @@ it("selects a session command immediately while skills load without switching pa
   expect(onSend).not.toHaveBeenCalled();
 });
 
-it.each(["claude", "codex"] as const)("retains the protected transport for explicitly typed /compact on %s", async engine => {
+it.each(["claude", "codex", "pi"] as const)("retains the protected transport for explicitly typed /compact on %s", async engine => {
   const onCompact = vi.fn(async () => true);
   const onSend = vi.fn(async () => ({}));
   await act(async () => root.render(createElement(Composer, {
@@ -215,8 +215,8 @@ it.each(["claude", "codex"] as const)("retains the protected transport for expli
   expect(onCompact).toHaveBeenCalledWith(undefined);
   await type("/compact 保留接口约定");
   await submit();
-  expect(onCompact).toHaveBeenCalledTimes(engine === "claude" ? 2 : 1);
-  expect(area().value).toBe(engine === "claude" ? "" : "/compact 保留接口约定");
+  expect(onCompact).toHaveBeenCalledTimes(engine === "codex" ? 1 : 2);
+  expect(area().value).toBe(engine === "codex" ? "/compact 保留接口约定" : "");
   expect(onSend).not.toHaveBeenCalled();
   await type("");
 });

@@ -12,7 +12,7 @@ export function openTargets(hub: CliAgentHub, sourceId: string, enabled: readonl
   return devices.map(({ id, name, platform, capability }) => {
     const engines = capability?.engines.filter((engine) => {
       if ((engine === "claude" || engine === "codex") && !capability.terminal.ready) return false;
-      // ZCode can open standalone sessions but is not in the collaboration worker settings.
+      // Pi follows the team engine setting. Only standalone ZCode has no worker setting.
       if (engine !== "zcode" && !enabled.includes(engine)) return false;
       return cliPermissionModes(engine, capability.features ?? []).includes(DISPATCH_PERMISSIONS);
     }) ?? [];

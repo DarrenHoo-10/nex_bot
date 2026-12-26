@@ -724,14 +724,18 @@ export class CliAgentHub {
     }
   }
 
+  private managedRoute(engine: unknown, liveIn: unknown, sendVia: unknown): boolean {
+    return liveIn === "nexbot" || (liveIn === "background" &&
+      ((engine === "pi" && sendVia === "rpc") || (engine === "agy" && sendVia === "acp")));
+  }
+
   private isNexbotManagedWire(wire: CliSessionWire): boolean {
-    if (wire.state === "stopped") return false;
-    return wire.liveIn === "nexbot" || (wire.engine === "agy" && wire.sendVia === "acp" && wire.liveIn === "background");
+    return wire.state !== "stopped" && this.managedRoute(wire.engine, wire.liveIn, wire.sendVia);
   }
 
   /** Whether `ref` may use `nex secret`: Core itself started or continued it on `deviceId` (an op record
    * the device cannot write), and the device's current connection reports it live in a NexBot terminal or
-   * ACP. A session the device only reports, without such a record, is refused. */
+   * a managed ACP/RPC process. A session the device only reports, without such a record, is refused. */
   isLiveNexbotSession(deviceId: string, ref: CliSessionRef): boolean {
     if (this.closed || !this.caps.has(deviceId)) return false;
     const key = cliKey(deviceId, ref);
@@ -739,7 +743,7 @@ export class CliAgentHub {
     if (gen === undefined || this.liveNexbotSessions.get(key) !== gen) return false;
     const row = this.sessionRow(key);
     if (!row || String(row.device_id) !== deviceId || String(row.state) === "stopped") return false;
-    if (!(row.live_in === "nexbot" || (row.engine === "agy" && this.sendVia.get(key) === "acp" && row.live_in === "background"))) return false;
+    if (!this.managedRoute(row.engine, row.live_in, this.sendVia.get(key))) return false;
     return Boolean(this.store.get(
       "SELECT 1 FROM cli_agent_ops WHERE device_id=? AND session_key=? AND op IN ('start','continue') AND status='succeeded' LIMIT 1",
       deviceId, key,
@@ -1735,7 +1739,7 @@ export class CliAgentHub {
   private async sendCardGuidance(actor: string, key: string, text: string, asyncQuestion: boolean) {
     const { deviceId, ref, engine } = this.requireKey(key);
     const state = this.session(key)?.state;
-    if (engine === "agy" || state === "waiting" || state === "running") {
+    if (engine === "agy" || engine === "pi" || state === "waiting" || state === "running") {
       try {
         const result = await this.op(actor, deviceId, key, "steer", { ref, text });
         if (result.delivery === "unconfirmed") throw new CliOpError("unknown");

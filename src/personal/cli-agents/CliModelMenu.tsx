@@ -171,7 +171,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
     }
     return customRow ? [...models, customRow] : models;
   }, [open, models, choice.model, query, activeGroup, defaultProviderId]);
-  const dynamicCatalog = engine === "agy" || engine === "zcode";
+  const dynamicCatalog = engine === "agy" || engine === "zcode" || engine === "pi";
   const levelsFor = (model: string) => models.find((row) => row.id === (model || fallback))?.efforts ?? [];
   const levels = dynamicCatalog ? levelsFor(choice.model) : CLI_REASONING_LEVELS;
   const selectedEffort = dynamicCatalog ? resolveCliEffort(engine, levels, choice.effort || catalog.currentEffort) ?? ""

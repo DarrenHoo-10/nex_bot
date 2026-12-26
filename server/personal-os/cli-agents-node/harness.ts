@@ -160,6 +160,7 @@ export interface HarnessDriver {
   steer?(args: CliOpArgs["steer"], row: CliSessionWire, managedAddress: string | null, deadline: number): Promise<CliOpResult["steer"] | null>;
   /** Interrupt a session running outside nex_bot's managed terminals. */
   interruptOutside?(args: CliOpArgs["interrupt"], row: CliSessionWire): Promise<{ outcome: string } | null>;
+  compact?(args: CliOpArgs["compact"], row: CliSessionWire, deadline: number): Promise<CliOpResult["compact"] | null>;
   /** Custom model catalog provider (falls back to `cliModels(id, ...)`). */
   models?(accountId?: string, deadlineAt?: number): Promise<CliModelCatalog>;
   /** Skill catalog provider (returns null when unsupported). */
@@ -302,7 +303,22 @@ const agy: HarnessAdapter = {
   },
 };
 
-const BUILTIN_ADAPTERS: readonly HarnessAdapter[] = [claude, codex, zcode, agy];
+const pi: HarnessAdapter = {
+  id: "pi",
+  label: "Pi",
+  features: {
+    probe: "cli", fork: true, modelPicker: true, screenPrompts: false, statusTurnFallback: false,
+    transcriptTurnTails: false, hooks: false, unknownWriterCheck: false,
+    configDirEnv: { variable: "PI_CODING_AGENT_DIR", defaultSubdir: path.join(".pi", "agent") },
+  },
+  caps(session) {
+    return session.sendVia === "rpc" && session.liveIn === "background"
+      ? { sendVia: "rpc", steer: true, interrupt: true, terminal: false, fork: "native" }
+      : { ...none(), fork: "native" };
+  },
+};
+
+const BUILTIN_ADAPTERS: readonly HarnessAdapter[] = [claude, codex, zcode, agy, pi];
 
 /** Extensible registry of harness adapters; tests and plugins may instantiate
  * isolated registries or register overrides with a clean disposer. */

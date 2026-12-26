@@ -211,14 +211,14 @@ async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win
           cwd,
           title: message.args.team?.title || nativeId,
           state: "idle",
-          liveIn: engine === "agy" ? "background" : "nexbot",
-          sendVia: engine === "agy" ? "acp" : "terminal",
-          ...(engine === "agy" ? {} : { terminal: `hc://${nativeId}` }),
+          liveIn: engine === "agy" || engine === "pi" ? "background" : "nexbot",
+          sendVia: engine === "pi" ? "rpc" : engine === "agy" ? "acp" : "terminal",
+          ...(engine === "agy" || engine === "pi" ? {} : { terminal: `hc://${nativeId}` }),
           lastActivityAt: Date.now(),
         }]);
         return {
           ok: true,
-          result: { ref, ...(engine === "agy" ? {} : { terminal: `hc://${nativeId}` }), cwd },
+          result: { ref, ...(engine === "agy" || engine === "pi" ? {} : { terminal: `hc://${nativeId}` }), cwd },
         };
       }
       if (message.op === "send") {
@@ -1250,6 +1250,23 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.archivedOps.some((op) => op.ref === leadRef && op.archived)).toBe(true);
     expect(dev.archivedOps.some((op) => op.ref === agyRef && op.archived)).toBe(true);
     expect(dev.archivedOps.some((op) => op.ref === codexRef && op.archived)).toBe(true);
+  });
+
+  it("delivers Pi tasks as structured messages to a full access RPC worker", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f);
+    const ref: CliSessionRef = "pi:lead";
+    dev.sessions([{
+      engine: "pi", nativeId: "lead", configDir: "C:/cfg", cwd: "C:/repo", title: "Pi", state: "idle",
+      liveIn: "background", sendVia: "rpc", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(dev.id + ":" + ref));
+    const worker = await dev.teamCall(ref, "start", { agent: "pi", title: "检查", body: "检查 Pi 数据流" });
+    expect(worker.ok).toBe(true);
+    expect(dev.started[0]).toMatchObject({ engine: "pi", permissions: "full" });
+    const sent = await until(() => dev.sentTexts.find(s => s.ref === dev.started[0].ref));
+    expect(sent.text).toContain("<!-- nexagent-team:");
+    expect(sent.text).toContain("检查 Pi 数据流");
   });
 
   it("handles --after dependencies, prompt-level boundary rules, silent-worker nudge/escalation, and disconnect/reconnect with no lost or duplicated mail", async () => {

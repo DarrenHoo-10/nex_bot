@@ -14,13 +14,13 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-it("clears live TPS on turn end and waits for fresh chunks in the next turn", () => {
+it.each(["pi", "zcode"] as const)("clears live %s TPS on turn end and waits for fresh chunks in the next turn", engine => {
   const start = 10_000;
   const clock = vi.spyOn(Date, "now").mockReturnValue(start);
   const onTelemetry = vi.fn();
   const observer = new StreamObserver({ onTelemetry });
-  const ref = cliRef("zcode", "live-speed");
-  const chunk = { engine: "zcode", nativeId: "live-speed", text: "x".repeat(64), turnStartedAt: start - 100 } as const;
+  const ref = cliRef(engine, "live-speed");
+  const chunk = { engine, nativeId: "live-speed", text: "x".repeat(64), turnStartedAt: start - 100 } as const;
   for (const elapsed of [0, 300, 600]) {
     clock.mockReturnValue(start + elapsed);
     observer.noteExternalChunk(ref, chunk);

@@ -1,6 +1,7 @@
 // Agent mode hub: capability gating, session list, item cache, operations,
 // terminal stream routing. Everything runs against a disposable Core in a temp
 // directory and simulated devices; nothing touches a real account or device.
+import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
 import { DAY_MS } from "../../../shared/cli-timeline.ts";
 import { CLI_OSS_MEDIA_TYPE, CLI_OSS_UPLOAD_THRESHOLD } from "../../../shared/cli-oss.ts";
 import { OssAttachmentObjects } from "../attachment-objects.ts";
@@ -913,6 +914,39 @@ describe("operations", () => {
     expect((await f.call("cli-agents/send", { key, text: "x".repeat(32 * 1024 + 1) })).status).toBe(413);
     expect((await f.call("cli-agents/send", { key, text: "你".repeat(11000) })).status).toBe(413);
     expect((await f.call("cli-agents/send", { key: "bad key", text: "x" })).status).toBe(400);
+  });
+
+  it.each(["discuss", "skip"] as const)("forwards %s once for a Pi dialog even if the session already appears idle", async decision => {
+    const f = await fixture();
+    const device = await connectDevice(f, "pi-dialog", { cap: { ...CAP, engines: ["pi"] } });
+    const ref = "pi:dialog", key = keyOf(device, "dialog", "pi");
+    device.sessions([wire("dialog", { engine: "pi", liveIn: "background", sendVia: "rpc" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = m => {
+      if (m.op === "answer") return { ok: true, result: { outcome: m.args.id === "guard" ? "ok" : "denied_without_reason" } };
+      if (m.op === "steer") return { ok: true, result: { accepted: true } };
+      return defaultOp(m);
+    };
+    const request = { type: "cli.request", ref, kind: "question", tool: "Pi", summary: "Choose", expiresAt: Date.now() + 60_000 };
+    device.send({ ...request, id: "dialog", questions: [{ question: "Choose", options: [{ label: "A" }] }] });
+    await until(() => f.app.cliHub.requests(key).some(r => r.id === "dialog"));
+    expect((await f.call("cli-agents/answer", { id: "dialog", decision })).status).toBe(200);
+    expect(device.ops("answer")[0].args).toEqual({ id: "dialog", decision: "deny", message: CARD_GUIDANCE[decision] });
+    expect(device.ops("steer")[0].args).toEqual({ ref, text: CARD_GUIDANCE[decision] });
+    device.send({ ...request, id: "guard", kind: "permission", tool: "bash", always: true });
+    await until(() => f.app.cliHub.requests(key).some(r => r.id === "guard"));
+    expect((await f.call("cli-agents/answer", { id: "guard", decision: "discuss" })).status).toBe(200);
+    expect(device.ops("steer")).toHaveLength(1);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+
+  it("starts Pi with no terminal and keeps its provider-qualified model", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "pi", { cap: { ...CAP, engines: ["pi"], features: ["launchOptions", "permissions"], terminal: { ...CAP.terminal, ready: false } } });
+    device.onOp = m => m.op === "start" ? { ok: true, result: { ref: "pi:s", cwd: "C:/work" } } : defaultOp(m);
+    const result = await f.call("cli-agents/start", { deviceId: device.id, engine: "pi", cwd: "C:/work", model: "cf/@cf/a" });
+    expect(result).toMatchObject({ status: 200, data: { key: keyOf(device, "s", "pi") } });
+    expect(device.ops("start")[0].args.model).toBe("cf/@cf/a");
   });
 
   it("starts a session and reports interrupt results", async () => {

@@ -479,6 +479,7 @@ public struct CliStatsQuotasResponse: Decodable, Sendable {
                 case "agy", "antigravity-cli": "antigravity"
                 case "claude": "claude-code"
                 case "codex-cli": "codex"
+                case "pi-coding-agent": "pi"
                 case "z-code": "zcode"
                 default: agent.harnessId.lowercased()
                 }
@@ -488,7 +489,7 @@ public struct CliStatsQuotasResponse: Decodable, Sendable {
                     }
                     continue
                 }
-                let provider = harness == "zcode" ? agent.windows.first?.provider : nil
+                let provider = harness == "zcode" || harness == "pi" ? agent.windows.first?.provider : nil
                 let id = agent.accountId ?? "\(device.installationId):\(harness):\(provider ?? "")"
                 let sources = agent.sources.flatMap { $0.isEmpty ? nil : $0 } ?? [source]
                 groups[harness, default: []].append(.init(id: id, agent: agent, sources: sources))

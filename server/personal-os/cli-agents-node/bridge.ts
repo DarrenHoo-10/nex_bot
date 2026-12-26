@@ -29,6 +29,7 @@ import {
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
   HERDR_CORE_VERSION,
+  isExternalCliSession,
   isHiddenQueueCommand,
   MAX_ITEMS_PER_MESSAGE,
   MAX_SESSIONS,
@@ -94,6 +95,8 @@ import { canQueueCodexAnswer, CODEX_INPUT_HINTS, type CodexInputBlock } from "..
 import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
+import { PiRuntime } from "./pi.ts";
+import { PiError } from "./pi-native.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { replacementGuidance } from "./regeneration.ts";
 import { AccountConfigError, CLAUDE_STRIP_ENV_VARS, CliAccountManager, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars, type ResolvedAccount } from "./accounts.ts";
@@ -193,6 +196,7 @@ export interface CliAgentBridgeOptions {
   /** ZCode database homes; defaults to ~/.zcode/cli */
   zcodeHomes?: string[];
   /** Isolated Antigravity CLI profile, used by the release fixture. */
+  piDir?: string;
   agyDir?: string;
   agyDesktopDir?: string;
   agyWriters?: typeof agyWriters;
@@ -442,6 +446,7 @@ export class CliAgentBridge {
   private readonly settingChanges = new Map<CliSessionRef, AbortController>();
   private readonly regenerating = new Set<CliSessionRef>();
   private readonly regenerationStops = new Map<CliSessionRef, (reason: string) => void>();
+  private readonly pi: PiRuntime;
   private readonly agy: AgyRuntime;
   private readonly zcode: ZcodeRuntime;
   private ledger?: TurnLedger;
@@ -577,6 +582,29 @@ export class CliAgentBridge {
     });
     // Sessions that outlived the previous client call the relay at once, so it does not wait for a launch.
     void this.streamObserver.listen().then(() => this.scheduleStaleSweep());
+    const piEnv = options.env ?? process.env;
+    const piHome = options.homedir ?? os.homedir();
+    const piDir = options.piDir || piEnv.PI_CODING_AGENT_DIR || path.join(piHome, ".pi", "agent");
+    this.pi = new PiRuntime({
+      dir: path.resolve(piDir.replace(/^~(?=[\\/]|$)/, () => piHome)),
+      dataDir: options.dir, platform: this.platform, env: piEnv, store: this.store,
+      executable: () => this.cliPath("pi"),
+      proxy: () => this.resolveAccountProxyEnv(this.platform, piEnv),
+      fetch: options.fetch,
+      teamConfig: () => this.teamConfig,
+      teamEnv: id => this.teamSessionEnv(cliRef("pi", id)),
+      origin: () => this.scope.origin,
+      changed: () => this.discovery.reapply({ flush: true }),
+      emit: message => { this.sendJson(message); },
+      ended: (id, turn, reason, error) => {
+        const ref = cliRef("pi", id);
+        this.regenerationStops.get(ref)?.(reason);
+        this.sendJson({ type: "cli.turn", ref, turn, reason, endedAt: Date.now(),
+          ...(error ? { error: clipUnits(error, CLI_LIMITS.turnError) } : {}) });
+      },
+      onStreamChunk: (id, info) => this.streamObserver.noteExternalChunk(cliRef("pi", id), { engine: "pi", nativeId: id, ...info }),
+      onStreamDone: (id, info) => this.streamObserver.finishExternalStream(cliRef("pi", id), { model: info.model, persistToDisk: true }),
+    });
     this.agy = new AgyRuntime({
       dir: agyDir, desktopDir, platform: this.platform,
       modelCacheFile: path.join(options.dir, "agy-models-cache.json"),
@@ -703,7 +731,7 @@ export class CliAgentBridge {
       codexDaemon: { threads: (home) => this.codexDaemons.threads(home), refresh: (home) => this.codexDaemons.refresh(home) },
       ...(this.codexDesktopQueue ? { codexDesktopQueue: this.codexDesktopQueue } : {}),
       ...options.discovery,
-      extraSources: [this.zcode, ...(options.discovery?.extraSources ?? [])],
+      extraSources: [this.zcode, ...(!options.claudeDirs || options.piDir ? [this.pi] : []), ...(options.discovery?.extraSources ?? [])],
       nexbotTerminals: () => this.nexbotTerminals(),
       terminalEffort: address => this.terminals.get(address)?.effort,
       resolveAccountId: (row) => {
@@ -739,6 +767,8 @@ export class CliAgentBridge {
       homedir: this.options.homedir,
       discovery: this.discovery,
       agy: this.agy,
+      pi: this.pi,
+      shouldProbePi: !options.claudeDirs || !!options.piDir,
       zcode: this.zcode,
       codexDaemons: this.codexDaemons,
       codexDesktopQueue: this.codexDesktopQueue,
@@ -794,6 +824,10 @@ export class CliAgentBridge {
     const version = this.options.cliVersion ?? ((file: string) => cliVersion(file, { platform: this.platform, timeoutMs: 3000, ...(this.options.env ? { env: this.options.env } : {}) }));
     const file = await find(engine);
     if (!file) return { available: false, version: null };
+    if (engine === "pi" && !this.options.cliVersion) {
+      const env = { ...(this.options.env ?? process.env), PI_SKIP_VERSION_CHECK: "1" };
+      return { available: true, version: await cliVersion(file, { platform: this.platform, env, timeoutMs: 3000 }).catch(() => null) };
+    }
     return { available: true, version: await version(file).catch(() => null) };
   }
 
@@ -813,7 +847,7 @@ export class CliAgentBridge {
           engine,
           installed: probed.available,
           ...(version ? { version } : {}),
-          canUpgrade: engine === "codex" || engine === "claude" || engine === "agy",
+          canUpgrade: engine === "pi" || engine === "codex" || engine === "claude" || engine === "agy",
           running: Math.min(runningByEngine.get(engine) ?? 0, MAX_SESSIONS),
         };
       }),
@@ -822,7 +856,7 @@ export class CliAgentBridge {
   }
 
   private async opHarnessUpgrade(engine: CliEngine, deadline: number): Promise<CliHarnessUpgradeResult> {
-    if (engine !== "codex" && engine !== "claude" && engine !== "agy") {
+    if (engine !== "codex" && engine !== "claude" && engine !== "agy" && engine !== "pi") {
       throw new OpFailure("invalid", "该工具暂不支持在线升级，请手动更新");
     }
     if (this.upgradingHarnesses.has(engine)) {
@@ -1016,6 +1050,7 @@ export class CliAgentBridge {
     this.streams.closeAll("link_lost");
     this.closeWatches();
     this.hooks?.linkLost();
+    this.pi.unlink();
     this.failPendingTeamCalls("设备与 Core 断开连接，请运行 `nex status` 确认状态");
     this.failPendingSecretCalls("设备与 Core 断开连接");
     this.failPendingTodoCalls("设备与 Core 断开连接");
@@ -1263,6 +1298,7 @@ export class CliAgentBridge {
 
   private isTeamSessionLive(ref: CliSessionRef): boolean {
     if (this.nexbotTerminals().has(ref)) return true;
+    if (ref.startsWith("pi:") && this.pi.hasManagedSession(ref.slice(3))) return true;
     if (ref.startsWith("agy:") && this.agy.hasManagedSession(ref.slice(4))) return true;
     return false;
   }
@@ -1535,8 +1571,10 @@ export class CliAgentBridge {
     }
     if (this.ledger) for (const row of diff.upserts) {
       const ref = cliRef(row.engine, row.nativeId);
-      const file = this.discovery.transcriptFor(ref);
-      const app = file ? null : this.discovery.appChatFor(ref) ?? this.discovery.zcodeChatFor(ref);
+      // Pi files contain abandoned tree branches. Use the same active path as the viewer.
+      const file = row.engine === "pi" ? null : this.discovery.transcriptFor(ref);
+      const app = row.engine === "pi" ? this.watchSourceFor(ref, row)
+        : file ? null : this.discovery.appChatFor(ref) ?? this.discovery.zcodeChatFor(ref);
       if (file || app) this.ledger.offer({ ref, activity: row.lastActivityAt, engine: row.engine,
         ...(file ? { file } : {}), ...(app ? { app } : {}) });
     }
@@ -2166,7 +2204,7 @@ export class CliAgentBridge {
   /** Poll once for both views. The legacy stream still uses exactly its raw
    * PAGE_SIZE window; the local turn index can seek further behind that page. */
   private async startAppWatch(watch: Watch, source: HarnessWatchSource): Promise<void> {
-    const hasOverlays = watch.engine === "agy" || watch.engine === "zcode";
+    const hasOverlays = watch.engine === "pi" || watch.engine === "agy" || watch.engine === "zcode";
     const previous = this.transcriptEpochs.get(watch.ref);
     const checkpoint = previous?.epoch === watch.initialEpoch ? previous.persisted : undefined;
     let marker: string | undefined, polling: Promise<void> | undefined;
@@ -2368,7 +2406,7 @@ export class CliAgentBridge {
   }
 
   private failure(error: unknown): { code: CliErrorCode; message: string } {
-    if (error instanceof OpFailure || error instanceof AgyError || error instanceof ZcodeError || error instanceof FileReadError) return { code: error.code, message: clipUnits(error.message, CLI_LIMITS.message) };
+    if (error instanceof OpFailure || error instanceof PiError || error instanceof AgyError || error instanceof ZcodeError || error instanceof FileReadError) return { code: error.code, message: clipUnits(error.message, CLI_LIMITS.message) };
     if (error instanceof DeadlineError) return { code: "unknown", message: CLI_ERROR_TEXT.unknown };
     if (error instanceof LaunchError) {
       const code: CliErrorCode = error.kind === "invalid_cwd" ? "cwd_missing" : error.kind === "cli_not_found" ? "cli_missing" : "invalid";
@@ -2555,10 +2593,13 @@ export class CliAgentBridge {
         if (!parsed) throw new OpFailure("invalid");
         return this.exclusive(q.ref, async () => {
           const row = this.discovery.get(q.ref);
-          const externalRunning = row && row.liveIn !== "nexbot" && row.sendVia !== "acp" && row.state !== "stopped";
-          if (externalRunning) throw new OpFailure("conflict", "该会话正在外部终端运行，请先在外部结束");
+          if (row && isExternalCliSession(row)) throw new OpFailure("conflict", "该会话正在外部终端运行，请先在外部结束");
           if (row && (row.state === "running" || row.state === "waiting") && !q.force) {
             throw new OpFailure("busy", "session_busy");
+          }
+          if (parsed.engine === "pi") {
+            await this.pi.stopSession(parsed.nativeId);
+            return { stopped: true };
           }
           if (parsed.engine === "agy") {
             const stopped = await this.agy.stopSession(parsed.nativeId);
@@ -3000,7 +3041,7 @@ export class CliAgentBridge {
     const row = this.session(ref);
     const file = this.discovery.transcriptFor(ref);
     const live = this.watches.get(ref)?.reader;
-    const reader = file ? live ?? new TranscriptReader({ path: file, engine: row.engine, watch: false }) : undefined;
+    const reader = file && row.engine !== "pi" ? live ?? new TranscriptReader({ path: file, engine: row.engine, watch: false }) : undefined;
     const chat = !reader ? this.watchSourceFor(ref, row) : null;
     try {
       const source = reader ? await reader.imageSource(itemId, locator)
@@ -3491,9 +3532,10 @@ export class CliAgentBridge {
       const parsed = parseCliOpResult("start", cached.reply.result);
       if (
         parsed &&
+        (!parsed.ref.startsWith("pi:") || this.pi.rows().some(row => cliRef("pi", row.nativeId) === parsed.ref)) &&
         (!parsed.ref.startsWith("agy:") || this.agy.rows().some((row) => cliRef("agy", row.nativeId) === parsed.ref)) &&
         (!parsed.ref.startsWith("zcode:") || this.zcode.rows().some((row) => cliRef("zcode", row.nativeId) === parsed.ref)) &&
-        (parsed.ref.startsWith("agy:") || parsed.ref.startsWith("zcode:") || !!this.discovery.get(parsed.ref) || !!this.addressFor(parsed.ref))
+        (parsed.ref.startsWith("pi:") || parsed.ref.startsWith("agy:") || parsed.ref.startsWith("zcode:") || !!this.discovery.get(parsed.ref) || !!this.addressFor(parsed.ref))
       ) {
         return parsed;
       }
@@ -3531,7 +3573,7 @@ export class CliAgentBridge {
           });
         }
       }
-      let cwd = args.cwd;
+      let cwd = fork?.row.cwd ?? args.cwd;
       if (args.worktree) {
         const built = await this.git.worktree(cwd, args.worktree.branch, args.worktree.requestId, {
           platform: this.platform,
@@ -3948,7 +3990,10 @@ export class CliAgentBridge {
   private async sendCompact({ ref, requestedAt, instructions }: CliOpArgs["compact"], deadline: number, signal: AbortSignal): Promise<CliOpResult["compact"]> {
     const link = this.link_, hc = this.hc;
     if (!link || this.detached) throw new OpFailure("device_offline");
-    const { engine, nativeId, configDir } = this.session(ref);
+    const row = this.session(ref);
+    const { engine, nativeId, configDir } = row;
+    const custom = await this.driver(engine)?.compact?.({ ref, requestedAt, instructions }, row, deadline);
+    if (custom) return custom;
     if (engine !== "claude" && engine !== "codex") throw new OpFailure("invalid");
     const address = this.terminalOf(ref);
     if (!hc || hc.state().status !== "ready") throw new OpFailure("hc_unavailable");
@@ -4838,7 +4883,7 @@ export class CliAgentBridge {
         continue;
       }
       const file = this.discovery.transcriptFor(ref);
-      if (file) {
+      if (file && row.engine !== "pi") {
         sources.push({ ref, engine: row.engine, file });
         continue;
       }

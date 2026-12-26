@@ -48,7 +48,7 @@ export interface SessionDiscoveryOptions {
   zcodeHomes?: string[];
   zcode?: ZcodeScannerOptions;
   agy?: { scan(): Promise<void>; rows(): LocalSession[] };
-  /** Additional pluggable harness session sources (future harnesses or tests). */
+  /** Additional harnesses, including Pi RPC and ZCode, plus test sources. */
   extraSources?: readonly HarnessSessionSource[];
   /** Claude desktop app data folders (the sessions' archive and fork state). Defaults to the
    * platform's own folders when `claudeDirs` is not overridden, and to none otherwise. */

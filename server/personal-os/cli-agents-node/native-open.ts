@@ -9,7 +9,7 @@ function skill(windows: boolean): string {
   const command = windows ? '& "$HOME\\.nexbot\\bin\\nex.cmd"' : '"$HOME/.nexbot/bin/nex"';
   return `---
 name: nex-open
-description: 用户要求查看 NexAgent 设备，或在本机、其他电脑上另开独立 Claude Code、Codex、Antigravity 或 ZCode 会话时使用。
+description: 用户要求查看 NexAgent 设备，或在本机、其他电脑上另开独立 Claude Code、Codex、Antigravity、Pi 或 ZCode 会话时使用。
 ---
 <!-- ${MARKER} -->
 
@@ -17,7 +17,7 @@ Only on an explicit user request, from this session's project directory, run${wi
 
     ${command} devices
     ${command} open --list [--device <ID or unique name>]
-    ${command} open <claude|codex|agy|zcode> [--device <ID or unique name> --cwd "target directory"] [--text "first message" | --file <UTF-8 file>] [--model <id>] [--effort <level>]
+    ${command} open <claude|codex|agy|zcode|pi> [--device <ID or unique name> --cwd "target directory"] [--text "first message" | --file <UTF-8 file>] [--model <id>] [--effort <level>]
 
 New sessions have full access even if the caller is read-only or in plan mode. Default: current computer and project. For another computer, first list devices, then choose an online target by ID or unique name. Use an absolute path or a quoted "~/Projects/app" on that target. Never guess a remote directory or silently switch devices. --file sends the contents of a local file. Omit the message for an empty session. Return the target, session key and queue status. Do not wait for a report or repeat an uncertain launch; check the NexAgent session list instead.
 `;
@@ -90,7 +90,7 @@ export function publishNativeOpen(options: {
     throw error;
   }
   const cleanup = [removeWrapper];
-  const roots = [[".agents"], [".claude"], [".gemini", "config"], [".zcode", "cli"]];
+  const roots = [[".agents"], [".claude"], [".gemini", "config"], [".zcode", "cli"], [".pi", "agent"]];
   const content = skill(windows);
   for (const root of roots) {
     if (root[0] !== ".agents" && !existsSync(path.join(home, root[0]))) continue;

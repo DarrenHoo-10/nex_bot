@@ -383,7 +383,7 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices | nex open --list [--device <设备名或ID>]",
-    "独立会话（完全访问）: nex open <claude|codex|agy|zcode> [--device <设备名或ID> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]",
+    "独立会话（完全访问）: nex open <claude|codex|agy|zcode|pi> [--device <设备名或ID> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]",
     "跨设备时，--cwd 需为目标电脑上的绝对路径或带引号的 ~/ 路径。",
     "主会话命令: agents | models | start | status | inbox | send | reply | approve | read | stop | done | guide",
     "工人命令:   task | ask | report | escalate | inbox | note",
@@ -510,7 +510,7 @@ function buildPayload(command, positional, flags) {
     if (flags.device !== undefined) args.device = flags.device;
     if (flags.list && !positional.length && Object.keys(flags).every((key) => key === "device" || key === "list")) return { ...args, list: true };
     if (positional.length !== 1 || Object.keys(flags).some((key) => !["device", "cwd", "text", "file", "model", "effort"].includes(key))) {
-      throw new Error("用法: nex open --list [--device <设备>] 或 nex open <claude|codex|agy|zcode> [--device <设备> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]");
+      throw new Error("用法: nex open --list [--device <设备>] 或 nex open <claude|codex|agy|zcode|pi> [--device <设备> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]");
     }
     if (flags.cwd !== undefined) args.cwd = flags.cwd;
     if (flags.file !== undefined && flags.text !== undefined) throw new Error("--text 和 --file 不能同时使用");
@@ -1262,7 +1262,7 @@ const TOOLS = [
     name: "nex_models", command: "models", description: "查看指定（或全部）Agent 当前可用模型 ID、名称与推理强度，启动协作前用于选择准确 model。",
     inputSchema: {
       type: "object",
-      properties: { agent: { type: "string", enum: ["claude", "codex", "agy"] } },
+      properties: { agent: { type: "string", enum: ["claude", "codex", "agy", "pi"] } },
     },
   },
   {
@@ -1270,7 +1270,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        agent: { type: "string", enum: ["claude", "codex", "agy"] },
+        agent: { type: "string", enum: ["claude", "codex", "agy", "pi"] },
         title: { type: "string" },
         body: { type: "string", description: "任务说明正文（直接传 UTF-8 字符串）" },
         role: { type: "string" },
@@ -1293,7 +1293,7 @@ const TOOLS = [
       properties: {
         device: { type: "string", description: "同账号电脑的设备 ID 或唯一名称" },
         cwd: { type: "string", description: "仅跨设备创建时必填：目标电脑上的绝对路径或 ~/ 路径" },
-        agent: { type: "string", enum: ["claude", "codex", "agy", "zcode"] },
+        agent: { type: "string", enum: ["claude", "codex", "agy", "zcode", "pi"] },
         list: { type: "boolean" },
         body: { type: "string", description: "可选首条消息" },
         model: { type: "string" },

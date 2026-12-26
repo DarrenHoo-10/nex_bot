@@ -503,8 +503,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     savePermission(session.key, synced);
   }, [session.key, session.permissions, permission?.pending, permission?.mode]);
   const permissionModes = review || compact ? [] : cliPermissionModes(session.engine, features ?? []);
-  const managedProtocol = session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background");
-  const takeoverProtocol = (session.engine === "agy" && session.sendVia !== "acp") || (session.engine === "zcode" && !session.sendVia);
+  const managedProtocol = session.sendVia === "rpc" || session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background");
+  const takeoverProtocol = (session.engine === "agy" && session.sendVia !== "acp") || ((session.engine === "pi" || session.engine === "zcode") && !session.sendVia);
   const takesNow = session.state === "stopped" || managedProtocol || takeoverProtocol;
   const effectivePermission = permission?.pending ? permission.mode : (session.permissions ?? permission?.mode);
   const choosePermission = (mode: CliPermissionMode) => {
