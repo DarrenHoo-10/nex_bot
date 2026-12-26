@@ -22,6 +22,7 @@ mod index;
 mod jobs;
 mod mutations;
 mod projects;
+mod reconciliation;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 

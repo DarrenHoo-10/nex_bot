@@ -20,14 +20,17 @@ pub(super) async fn regroup(
     let safe = |s: &str| !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s);
     let mut pages = vec![];
     let mut former_count = 0;
-    if state.flight.is_none() {
+    let reserved = tx.library_reserved_pages().await?;
+    let held = |b: &Book| b.pages.iter().any(|p| reserved.contains(&p.id));
+    if state.flight.as_ref().is_none_or(|f| f.pages.is_empty()) {
         for (folder, targets) in &inv.source.folder_targets.clone() {
             let Some(target) = projects::repository(folder, targets).filter(|s| safe(s)) else {
                 continue;
             };
             let old = projects::existing(inv, folder);
-            if old.is_some_and(|b| !projects::visible(inv, b) || !projects::former(b, state.since))
-                || tx.library_retired(target).await?
+            if old.is_some_and(|b| {
+                held(b) || !projects::visible(inv, b) || !projects::former(b, state.since)
+            }) || tx.library_retired(target).await?
             {
                 continue;
             }
@@ -55,6 +58,10 @@ pub(super) async fn regroup(
             .pages
             .iter()
             .filter(|p| p.id > state.cursor && p.matter.is_some())
+            .filter(|p| match state.flight.as_ref() {
+                Some(f) if !f.range_key.is_empty() => f.pages.iter().any(|r| r.matches(p, key)),
+                _ => !reserved.contains(&p.id),
+            })
         {
             if safe(key) && safe(&p.title) && safe(&p.summary) {
                 pages.push((p, key, loose))
@@ -108,7 +115,7 @@ pub(super) async fn regroup(
         && pages.is_empty()
         && (!state.cursor.is_empty() || former_count < 2 || projects.len() < 2)
     {
-        return finish(tx, svc, inv, state.since, at).await;
+        return finish(tx, svc, inv, state.since, at, &reserved).await;
     }
     let items = pages
         .iter()
@@ -154,16 +161,20 @@ pub(super) async fn regroup(
         flight = current();
         dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
     } else {
-        let result = poll(tx, w, &mut flight, None, at).await?;
+        let result = poll(tx, w, &mut flight).await?;
         match result {
-            Answer::Pending => return Ok(false),
+            Answer::Pending => Answer::Pending,
             _ if flight.source_hash != hash(&bot) => {
-                tx.library_sorted(&flight.end.1, 0, flight.last, at).await?;
+                tx.library_finish_sort(&flight, at).await?;
                 return Ok(true);
             }
             Answer::Ready(ref v) if v["items"].is_array() => result,
             _ if flight.external && flight.result_hash.is_empty() => {
+                let previous = flight;
                 flight = current();
+                flight.range_key = previous.range_key;
+                flight.end = previous.end;
+                flight.last = previous.last;
                 flight.external = false;
                 dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
             }
@@ -172,14 +183,19 @@ pub(super) async fn regroup(
     };
     let reply = match response {
         Answer::Pending => {
-            tx.library_save_flight(None, &flight).await?;
+            flight.defer(at);
+            tx.library_defer_sort(&mut flight, at).await?;
             return Ok(false);
         }
         Answer::Ready(v) if v["items"].is_array() => v,
         _ if !flight.result_hash.is_empty() => {
-            flight.unknown = true;
-            tx.library_save_flight(None, &flight).await?;
+            flight.park();
+            tx.library_defer_sort(&mut flight, at).await?;
             return Ok(false);
+        }
+        _ if !flight.range_key.is_empty() => {
+            tx.library_finish_sort(&flight, at).await?;
+            return Ok(true);
         }
         _ if state.failures < 3 => {
             tx.library_sorted(&state.cursor, state.failures + 1, false, at)
@@ -190,7 +206,9 @@ pub(super) async fn regroup(
     };
     let digest = hash(&reply.to_string());
     if !flight.result_hash.is_empty() && flight.result_hash != digest {
-        return Err(CoreError::Invalid);
+        flight.park();
+        tx.library_defer_sort(&mut flight, at).await?;
+        return Ok(false);
     }
     flight.result_hash = digest;
     // Preserve the numbered items across edits, reordering and prior batches.
@@ -232,6 +250,14 @@ pub(super) async fn regroup(
         let keys = array(&group["keys"])
             .iter()
             .filter(|k| counts_by_key.contains_key(string(k)))
+            .filter(|k| {
+                projects::existing(inv, string(k)).is_some_and(|b| {
+                    !held(b)
+                        || b.pages.iter().all(|p| {
+                            !reserved.contains(&p.id) || flight.pages.iter().any(|r| r.id == p.id)
+                        })
+                })
+            })
             .cloned()
             .collect::<Vec<_>>();
         let Some((first, others)) =
@@ -371,10 +397,10 @@ pub(super) async fn regroup(
         tx.library_save_flight(None, &flight).await?;
         return Ok(true);
     }
-    if flight.last && end == 0 {
-        return finish(tx, svc, inv, state.since, at).await;
+    if flight.range_key.is_empty() && flight.last && end == 0 {
+        return finish(tx, svc, inv, state.since, at, &reserved).await;
     }
-    tx.library_sorted(&flight.end.1, 0, false, at).await?;
+    tx.library_finish_sort(&flight, at).await?;
     Ok(true)
 }
 
@@ -384,19 +410,25 @@ async fn finish(
     inv: &mut Inventory,
     since: i64,
     at: i64,
+    reserved: &std::collections::HashSet<String>,
 ) -> Result<bool> {
     for (folder, targets) in &inv.source.folder_targets.clone() {
         if folder == "日常" || !projects::loose_targets(targets) {
             continue;
         }
         if let Some(b) = projects::existing(inv, folder)
-            && (!projects::former(b, since) || !projects::visible(inv, b))
+            && (!projects::former(b, since)
+                || !projects::visible(inv, b)
+                || b.pages.iter().any(|p| reserved.contains(&p.id)))
         {
             continue;
         }
         if move_folder(tx, svc, inv, folder, "日常", Some(since), at).await? {
             return Ok(true);
         }
+    }
+    if !reserved.is_empty() {
+        return Ok(false);
     }
     tx.library_sorted("", 0, true, at).await?;
     Ok(true)

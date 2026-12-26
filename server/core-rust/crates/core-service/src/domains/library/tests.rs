@@ -618,6 +618,10 @@ async fn library_owner_http_and_conflicting_edits() {
 #[derive(Default, Clone)]
 struct Model {
     saved: Arc<std::sync::Mutex<String>>,
+    second: Arc<std::sync::atomic::AtomicBool>,
+    unavailable: Arc<std::sync::atomic::AtomicBool>,
+    error: Arc<std::sync::atomic::AtomicBool>,
+    lookups: Arc<std::sync::atomic::AtomicUsize>,
     pending: Arc<std::sync::atomic::AtomicBool>,
     ready: Arc<std::sync::Mutex<Option<Value>>>,
     more: Arc<std::sync::atomic::AtomicBool>,
@@ -633,12 +637,12 @@ impl work::Organizer<PgWrite> for Model {
         128000
     }
     fn inbox<'a>(&'a self, _: &'a mut PgWrite, r: work::Request<'a>) -> Reply<'a, work::Answer> {
-        assert_eq!(r.purpose, "nexagent-matters");
         *self.saved.lock().unwrap() = r.key.into();
-        if self.pending.load(Ordering::SeqCst) {
+        if self.pending.load(Ordering::SeqCst) || r.purpose.starts_with("library-") {
             self.inbox.fetch_add(1, Ordering::SeqCst);
             return Box::pin(async { Ok(work::Answer::Pending) });
         }
+        assert_eq!(r.purpose, "nexagent-matters");
         if r.instruction == prompts::REGROUP {
             assert!(array(&r.data["items"]).is_empty());
             assert_eq!(array(&r.data["projects"]).len(), 3);
@@ -669,6 +673,13 @@ impl work::Organizer<PgWrite> for Model {
         external: bool,
     ) -> Reply<'a, work::Answer> {
         assert!(external);
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(work::Answer::Unavailable) });
+        }
+        if self.error.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(CoreError::Timeout) });
+        }
         assert_eq!(*self.saved.lock().unwrap(), key);
         let answer = if self.pending.load(Ordering::SeqCst) {
             work::Answer::Pending
@@ -696,7 +707,11 @@ impl work::Organizer<PgWrite> for Model {
         _: &'a str,
         _: i64,
     ) -> Reply<'a, Vec<(String, String)>> {
-        Box::pin(async { Ok(vec![("repo".into(), "b".into())]) })
+        let mut folders = vec![("repo".into(), "b".into())];
+        if self.second.load(Ordering::SeqCst) {
+            folders.push(("z-other".into(), "b".into()));
+        }
+        Box::pin(async move { Ok(folders) })
     }
     fn turns<'a>(
         &'a self,
@@ -711,7 +726,7 @@ impl work::Organizer<PgWrite> for Model {
                 turns.push(json!({"turnId":"u","ref":"cli:d:e:s:u","at":124,"speaker":"user","prompt":"另一轮"}));
             }
             Ok((c.covered.0 == 0).then(|| work::Batch {
-                project: "repo".into(),
+                project: c.key.clone(),
                 turns,
             }))
         })
@@ -827,6 +842,10 @@ async fn organizer_recovery_and_cli_confirmation() {
         scheduler(run(Phase::Recover)).await.unwrap();
         assert_eq!(model.model.load(Ordering::SeqCst), 0);
         scheduler(run(Phase::Tick)).await.unwrap();
+        let mut wake = state.store().unwrap().write(&ctx, &fence).await.unwrap();
+        let key = model.saved.lock().unwrap().clone();
+        assert!(wake.library_reconciled(&key).await.unwrap());
+        wake.commit().await.unwrap();
         scheduler(run(Phase::Recover)).await.unwrap();
         assert_eq!(model.model.load(Ordering::SeqCst), 1);
         assert_eq!(model.inbox.load(Ordering::SeqCst), 1);
@@ -1082,7 +1101,7 @@ async fn pending_turns_survive_restart_and_split_mixed_reply() {
         }
         scheduler(run()).await.unwrap();
         assert_eq!(cursor().await.unwrap().1,f);
-        db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET inflight=jsonb_set(inflight,'{started}','1')").await;
+        db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0,inflight=jsonb_set(inflight,'{started}','1')").await;
         scheduler(run()).await.unwrap();
         assert_eq!(cursor().await.unwrap().1["unknown"],true);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -1144,7 +1163,7 @@ async fn regroup_receipt_preserves_numbers_and_commits_eight_at_a_time() {
             tx.library_lock().await.unwrap();
             let mut inv=tx.library_projects(&m).await.unwrap();
             inv.source.compose_bot=Some("b".into());
-            regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass).await.unwrap();
+            regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass*300_000).await.unwrap();
             tx.commit().await.unwrap();
             let moved=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.matter_pages WHERE project_key='target'").fetch_one(&db.admin).await.unwrap();
             assert_eq!(moved,[0,0,7,9][pass as usize]);
@@ -1220,3 +1239,6 @@ async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
         assert!(tx.library_inventory(other,&cipher).await.unwrap().books.is_empty());
     }).await;
 }
+
+#[path = "reconciliation_tests.rs"]
+mod reconciliation_tests;

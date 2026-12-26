@@ -108,7 +108,7 @@ impl PgWrite {
                 },
             )
         };
-        sqlx::query("UPDATE app.library_drafts SET failures=$4,next_at=$5,ciphertext=$6 WHERE wid=$1 AND chapter_id=$2 AND fingerprint=$3 AND ciphertext IS NULL AND failures=$7 AND ticket=$8")
+        sqlx::query("UPDATE app.library_drafts SET failures=$4,next_at=$5,ciphertext=$6,inflight='{}',review_cipher='' WHERE wid=$1 AND chapter_id=$2 AND fingerprint=$3 AND ciphertext IS NULL AND failures=$7 AND ticket=$8")
          .bind(self.context().wid()).bind(&c.id).bind(&c.fingerprint).bind(failures).bind(due).bind(encrypted).bind(n).bind(ticket).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
@@ -122,11 +122,11 @@ impl PgWrite {
         let keys = folders.iter().map(|v| &v.0).collect::<Vec<_>>();
         sqlx::query("INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn)
         SELECT $1,unnest($2::text[]),$3,$4,0,0,0,'' ON CONFLICT DO NOTHING").bind(wid).bind(&keys).bind(legacy.0).bind(&legacy.1).execute(self.connection()).await.map_err(db_error)?;
-        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64,Value)>("SELECT project_key,covered_until,covered_turn,retry_until,retry_turn,failures,coalesce(last_success,0),inflight FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2) AND next_at<=$3 ORDER BY coalesce(last_success,0),project_key LIMIT 32 FOR UPDATE")
+        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64,Value,bool)>("SELECT project_key,covered_until,covered_turn,retry_until,retry_turn,failures,coalesce(last_success,0),inflight,next_at>$3 FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2) AND (next_at<=$3 OR inflight<>'{}') ORDER BY coalesce(last_success,0),project_key LIMIT 32 FOR UPDATE")
          .bind(wid).bind(keys).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
         rows.into_iter()
             .map(
-                |(key, start, first, end, last, failures, last_success, raw)| {
+                |(key, start, first, end, last, failures, last_success, raw, waiting)| {
                     let bot = folders
                         .iter()
                         .find(|v| v.0 == key)
@@ -135,6 +135,7 @@ impl PgWrite {
                         .clone();
                     Ok(Cursor {
                         flight: flight(raw)?,
+                        waiting,
                         key,
                         bot,
                         last_success,
@@ -290,7 +291,7 @@ impl PgWrite {
     }
 }
 
-fn flight(raw: Value) -> Result<Option<Flight>> {
+pub(super) fn flight(raw: Value) -> Result<Option<Flight>> {
     if raw == json!({}) {
         Ok(None)
     } else {
@@ -310,6 +311,19 @@ pub struct Sorting {
 }
 impl PgWrite {
     pub async fn library_sorting(&mut self, at: i64) -> Result<Option<Sorting>> {
+        let deferred=sqlx::query_scalar::<_,Value>("SELECT inflight FROM app.library_sort_wait WHERE wid=$1 AND next_at<=$2 ORDER BY next_at,range_key LIMIT 1 FOR UPDATE")
+            .bind(self.context().wid()).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
+        if let Some(raw) = deferred {
+            let f = flight(raw)?.ok_or(CoreError::Internal)?;
+            return Ok(Some(Sorting {
+                since: f.end.0,
+                failures: 0,
+                cursor: String::new(),
+                finished: false,
+                due: true,
+                flight: Some(f),
+            }));
+        }
         let row=sqlx::query_as::<_,(i64,i64,String,bool,bool,Value)>("SELECT since,failures,page_cursor,done_at IS NOT NULL,next_at<=$2,inflight FROM app.matter_sorting WHERE wid=$1 AND id=1 FOR UPDATE").bind(self.context().wid()).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
         row.map(|(since, failures, cursor, finished, due, raw)| {
             Ok(Sorting {
@@ -413,49 +427,5 @@ fn replace_book(inv: &mut Inventory, book: Book) {
         }
     } else if !book.pages.is_empty() {
         inv.books.push(book);
-    }
-}
-
-impl PgWrite {
-    /// The workflow and cursor rows are already locked. Save the request
-    /// together with outbox acceptance or the last successfully applied slice.
-    pub async fn library_save_flight(&mut self, folder: Option<&str>, f: &Flight) -> Result<()> {
-        let wid = self.context().wid();
-        let due = if f.unknown { i64::MAX } else { 0 };
-        let result=if let Some(folder)=folder {
-            sqlx::query("UPDATE app.matter_state SET inflight=$3,next_at=$4,last_error=$5 WHERE wid=$1 AND project_key=$2")
-            .bind(wid).bind(folder).bind(json!(f)).bind(due).bind(f.unknown.then_some("整理结果待核实")).execute(self.connection()).await
-        }else{
-            sqlx::query("UPDATE app.matter_sorting SET inflight=$2,next_at=$3 WHERE wid=$1 AND id=1")
-            .bind(wid).bind(json!(f)).bind(due).execute(self.connection()).await
-        }.map_err(db_error)?;
-        if result.rows_affected() != 1 {
-            return Err(stale());
-        }
-        Ok(())
-    }
-    /// D15/D22 calls this after reconciling an unknown outcome. Wake only
-    /// the exact parked key. The worker may only poll its durable receipt.
-    pub async fn library_reconciled(&mut self, key: &str) -> Result<bool> {
-        let wid = self.context().wid();
-        let mut resumed = false;
-        for q in [
-            "UPDATE app.matter_state SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=$2 AND next_at=$3",
-            "UPDATE app.matter_sorting SET next_at=0 WHERE wid=$1 AND inflight->>'key'=$2 AND next_at=$3",
-        ] {
-            resumed |= sqlx::query(q)
-                .bind(wid)
-                .bind(key)
-                .bind(i64::MAX)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?
-                .rows_affected()
-                > 0;
-        }
-        if resumed {
-            self.notify_on_commit("library.matters");
-        }
-        Ok(resumed)
     }
 }

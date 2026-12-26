@@ -67,6 +67,8 @@ pub const ROUTES: &[Route] = &[
     read_route!("/collected"),
     read_route!("/toc"),
     read_route!("/memories"),
+    read_route!("/unknown"),
+    write_route!("close-unknown"),
     Route::new("/api/memory/library/memory", Timeout::Normal, || {
         get(detail)
     }),
@@ -146,6 +148,12 @@ async fn read(
     }
     let svc = state.service::<Services>()?;
     let mut tx = state.store()?.read(&ctx).await?;
+    if path(&p) == "unknown" {
+        let source = svc.reader.catalog(&mut tx).await?;
+        return Ok(ok(
+            json!({"items":tx.library_unknown(&source,now(&state)?,None).await?}),
+        ));
+    }
     let mut inv = if matches!(path(&p), "shelf" | "toc" | "book" | "collected") {
         tx.library_catalog(&*svc.reader, &svc.cipher).await?
     } else {
@@ -294,6 +302,17 @@ async fn write(
     let mut tx = state.store()?.write(&ctx, &fence).await?;
     let body = &input.value;
     let op = path(&p);
+    if op == "close-unknown" {
+        if body["confirmed"] != true {
+            return Err(CoreError::Invalid.into());
+        }
+        let key = text(&body["key"], 64)?;
+        tx.library_lock().await?;
+        let source = svc.memory.catalog(&mut tx).await?;
+        tx.library_close_unknown(&source, key, at).await?;
+        tx.commit().await?;
+        return Ok(ok(json!({"ok":true})));
+    }
     let inv = if op == "reading-state" {
         tx.library_lock().await?;
         tx.library_catalog(&*svc.memory, &svc.cipher).await?

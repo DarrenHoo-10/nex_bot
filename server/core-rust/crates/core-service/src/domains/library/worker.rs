@@ -277,37 +277,98 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
     tx.commit().await?;
     Ok(None)
 }
-pub(super) async fn answer(
+fn delivery(reply: Result<Answer>) -> Result<Answer> {
+    match reply {
+        Err(CoreError::UnknownEffect) => Ok(Answer::Pending),
+        other => other,
+    }
+}
+/// Resume the exact stage of a draft. Never re-enqueue composition just to
+/// reconstruct a review candidate. It is encrypted with the draft ticket.
+pub(super) async fn draft_step(
     tx: &mut PgWrite,
+    svc: &Services,
     w: &Workers,
-    bot: &str,
-    purpose: &'static str,
-    data: &Value,
+    c: &shelf::Chapter,
     stamp: &Value,
-    valid: impl Fn(&Value) -> bool,
-) -> Result<Answer> {
-    let instruction = prompts::instruction(purpose, data);
-    let key = hash(&json!([purpose, bot, stamp, &instruction, data]).to_string());
-    let request = || Request {
-        instruction: &instruction,
-        purpose,
-        bot,
-        data,
-        key: &key,
-    };
-    let lane = if purpose.starts_with("library-") {
-        format!("library:{bot}")
-    } else {
-        "matters".into()
-    };
-    if w.0.organized(&lane) {
-        match w.0.inbox(tx, request()).await? {
-            Answer::Pending => return Ok(Answer::Pending),
-            Answer::Ready(v) if valid(&v) => return Ok(Answer::Ready(v)),
-            _ => {}
+    ticket: uuid::Uuid,
+    at: i64,
+) -> Result<Option<Option<String>>> {
+    let bot = string(&c.material["composeBot"]);
+    let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+    let (mut saved, mut review) = tx.library_draft_flight(&c.id, ticket).await?;
+    if !review.is_empty() {
+        data["draft"] = svc.cipher.decrypt_json(&review)?;
+        if edition(c, &data["draft"], &*svc.memory).is_none() {
+            return Ok(Some(None));
         }
     }
-    w.0.model(tx, request()).await
+    loop {
+        let reviewing = !review.is_empty();
+        let purpose = if reviewing {
+            "library-review"
+        } else {
+            "library-compose"
+        };
+        let instruction = prompts::instruction(purpose, &data);
+        let digest = hash(&json!([purpose, bot, stamp, &instruction, &data]).to_string());
+        let valid = |v: &Value| {
+            if reviewing {
+                v["supported"].is_boolean()
+            } else {
+                edition(c, v, &*svc.memory).is_some()
+            }
+        };
+        let resumed = saved.is_some();
+        let mut f = saved.take().unwrap_or_else(|| Flight {
+            key: digest.clone(),
+            started: at,
+            external: w.0.organized(&format!("library:{bot}")),
+            ..Default::default()
+        });
+        let req = || Request {
+            instruction: &instruction,
+            purpose,
+            bot,
+            data: &data,
+            key: &digest,
+        };
+        let mut answer = if resumed {
+            let a = tx.library_receipt(&*w.0, &f).await?;
+            if !matches!(a, Answer::Pending) && digest != f.key {
+                return Ok(Some(None));
+            }
+            a
+        } else if f.external {
+            delivery(w.0.inbox(tx, req()).await)?
+        } else {
+            delivery(w.0.model(tx, req()).await)?
+        };
+        if f.external
+            && !matches!(&answer, Answer::Pending)
+            && !matches!(&answer,Answer::Ready(v) if valid(v))
+        {
+            f.external = false;
+            f.started = at;
+            f.polls = 0;
+            answer = delivery(w.0.model(tx, req()).await)?;
+        }
+        match answer {
+            Answer::Pending => {
+                f.defer(at);
+                tx.library_wait_draft(&c.id, ticket, &f, &review).await?;
+                return Ok(None);
+            }
+            Answer::Ready(v) if valid(&v) && !reviewing => {
+                review = svc.cipher.encrypt_json(&v)?;
+                data["draft"] = v;
+            }
+            Answer::Ready(v) if reviewing && v["supported"] == true => {
+                return Ok(Some(Some(review)));
+            }
+            _ => return Ok(Some(None)),
+        }
+    }
 }
 async fn compose(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
@@ -332,7 +393,7 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
         if organized && *count >= 8 || !organized && model_busy {
             continue;
         }
-        let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+        let data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
         if prompts::tokens(&data.to_string()) > w.0.window(bot).min(5000) {
             continue;
         }
@@ -340,7 +401,9 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
             continue;
         };
         *count += 1;
-        model_busy |= !organized;
+        if !organized {
+            model_busy = tx.library_draft_flight(&c.id, ticket).await?.0.is_none();
+        }
         let stamp = json!([
             ticket,
             inv.settings_version,
@@ -349,25 +412,8 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
             c.material["settingsVersion"],
             n
         ]);
-        let valid = |v: &Value| edition(c, v, &*svc.memory).is_some();
-        let result = answer(&mut tx, &w, bot, "library-compose", &data, &stamp, valid).await?;
-        let value = match result {
-            Answer::Ready(draft) if valid(&draft) => {
-                data["draft"] = draft;
-                match answer(&mut tx, &w, bot, "library-review", &data, &stamp, |v| {
-                    v["supported"].is_boolean()
-                })
-                .await?
-                {
-                    Answer::Pending | Answer::Unavailable => continue,
-                    Answer::Ready(v) if v["supported"] == true => {
-                        Some(svc.cipher.encrypt_json(&data["draft"])?)
-                    }
-                    _ => None,
-                }
-            }
-            Answer::Pending | Answer::Unavailable => continue,
-            _ => None,
+        let Some(value) = draft_step(&mut tx, &svc, &w, c, &stamp, ticket, at).await? else {
+            continue;
         };
         tx.library_edition(c, n, ticket, value, at).await?;
     }
@@ -398,28 +444,18 @@ pub(super) async fn dispatch(
         key: &f.key,
     };
     if f.external {
-        match w.0.inbox(tx, request()).await? {
+        match delivery(w.0.inbox(tx, request()).await)? {
             Answer::Pending => return Ok(Answer::Pending),
             Answer::Ready(v) if v[field].is_array() => return Ok(Answer::Ready(v)),
             _ => f.external = false,
         }
     }
-    w.0.model(tx, request()).await
+    delivery(w.0.model(tx, request()).await)
 }
-pub(super) async fn poll(
-    tx: &mut PgWrite,
-    w: &Workers,
-    flight: &mut Flight,
-    folder: Option<&str>,
-    at: i64,
-) -> Result<Answer> {
-    let reply = w.0.receipt(tx, &flight.key, flight.external).await?;
-    // A reconciled reply can span more than one committed slice.
+pub(super) async fn poll(tx: &mut PgWrite, w: &Workers, flight: &mut Flight) -> Result<Answer> {
+    let reply = tx.library_receipt(&*w.0, flight).await?;
     flight.unknown = false;
-    if matches!(reply, Answer::Pending) && at.saturating_sub(flight.started) >= 1_800_000 {
-        flight.unknown = true;
-        tx.library_save_flight(folder, flight).await?;
-    }
+    flight.next_at = 0;
     Ok(reply)
 }
 
@@ -470,14 +506,16 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
     }
 
     let (lanes, serial) = work::lanes(queue, &inv.source, organized);
-    let mut pending = false;
     let n = lanes.len();
     let mut budget = WRITE_BATCH;
     'jobs: for (i, lane) in lanes.into_iter().chain([serial]).enumerate() {
-        if i == n && pending {
-            break;
-        }
         'lane: for mut c in lane {
+            if c.waiting {
+                if i < n {
+                    break 'lane;
+                }
+                continue;
+            }
             for pass in 0..3 {
                 if r.stop.is_cancelled() {
                     break 'jobs;
@@ -485,8 +523,12 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
                 match organize(&mut tx, &svc, &w, &mut inv, &c, at, budget).await? {
                     Outcome::Idle => break,
                     Outcome::Waiting => {
-                        pending = true;
-                        break 'lane;
+                        // Preserve ordering within a single project. Other
+                        // folders in the serial scan are independent.
+                        if i < n {
+                            break 'lane;
+                        }
+                        break;
                     }
                     Outcome::More => {
                         again = true;
@@ -539,8 +581,10 @@ async fn organize(
     let mut flight = c.flight.clone().unwrap_or_default();
     let mut reply = None;
     if c.flight.is_some() {
-        let answer = poll(tx, w, &mut flight, Some(&c.key), at).await?;
+        let answer = poll(tx, w, &mut flight).await?;
         if matches!(answer, Answer::Pending) {
+            flight.defer(at);
+            tx.library_save_flight(Some(&c.key), &flight).await?;
             return Ok(Outcome::Waiting);
         }
         reply = Some(answer);
@@ -675,6 +719,7 @@ async fn organize(
     };
     match result {
         Answer::Pending => {
+            flight.defer(at);
             tx.library_save_flight(Some(&c.key), &flight).await?;
             Ok(Outcome::Waiting)
         }
@@ -684,7 +729,9 @@ async fn organize(
             let digest = hash(&v.to_string());
             if !flight.result_hash.is_empty() && flight.result_hash != digest || flight.offset > end
             {
-                return Err(CoreError::Invalid);
+                flight.park();
+                tx.library_save_flight(Some(&c.key), &flight).await?;
+                return Ok(Outcome::Waiting);
             }
             let refs = flight
                 .pages
@@ -750,7 +797,7 @@ async fn organize(
         _ if !flight.result_hash.is_empty() => {
             // A missing receipt cannot authorize a second dispatch of pages
             // already committed. Keep the original key for reconciliation.
-            flight.unknown = true;
+            flight.park();
             tx.library_save_flight(Some(&c.key), &flight).await?;
             Ok(Outcome::Waiting)
         }

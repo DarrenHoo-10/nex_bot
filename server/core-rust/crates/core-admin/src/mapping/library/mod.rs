@@ -155,7 +155,7 @@ pub const TABLES: &[Mapping] = &[
         ],
     ),
     Mapping {
-        defaults: &["ticket"],
+        defaults: &["ticket", "inflight", "review_cipher"],
         ..Mapping::copy(
             "library_drafts",
             "app.library_drafts",

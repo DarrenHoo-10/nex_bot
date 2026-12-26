@@ -126,8 +126,12 @@ pub fn lines(
 /// Both return a previously recorded receipt when the stable key already exists.
 /// A send with an unknown result remains Pending until reconciliation.
 pub enum Answer {
+    /// Accepted, in transit or outcome unknown. Never submit again.
     Pending,
+    /// No provider at enqueue time. During lookup this means unreachable,
+    /// not evidence that the previous operation was never performed.
     Unavailable,
+    /// A definitive terminal failure or authoritative proof of non-execution.
     Failed,
     Ready(Value),
 }
@@ -165,6 +169,7 @@ pub const WRITE_BATCH: usize = 8;
 /// No prompts, page bodies or replies are retained in D26. The adapter owns
 /// the durable response. Match numbered references against the original IDs.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Flight {
     pub key: String,
     pub external: bool,
@@ -179,6 +184,29 @@ pub struct Flight {
     pub merge: Option<(String, String, Vec<String>)>,
     pub last: bool,
     pub unknown: bool,
+    pub polls: u32,
+    pub next_at: i64,
+    /// Stable original key for a detached range, including model fallback.
+    pub range_key: String,
+}
+impl Flight {
+    /// Core wall clock only. Wait at most five minutes between lookups and
+    /// stop after 30 minutes. A matching receipt or owner close can resume.
+    pub fn defer(&mut self, at: i64) {
+        let deadline = self.started.saturating_add(1_800_000);
+        self.unknown = at >= deadline;
+        self.next_at = if self.unknown {
+            i64::MAX
+        } else {
+            let delay = (30_000i64 << self.polls.min(4)).min(300_000);
+            at.saturating_add(delay).min(deadline)
+        };
+        self.polls = self.polls.saturating_add(1);
+    }
+    pub fn park(&mut self) {
+        self.unknown = true;
+        self.next_at = i64::MAX;
+    }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PageRef {
@@ -216,9 +244,12 @@ pub struct Cursor {
     pub last_success: i64,
     pub limit: usize,
     pub flight: Option<Flight>,
+    /// Waiting folders reserve their project, never the entire serial queue.
+    pub waiting: bool,
 }
 /// The first outstanding folder per single-project lane runs concurrently.
-/// Ambiguous and unassigned folders wait for all such lanes to finish.
+/// Ambiguous and unassigned folders are visited serially. A delayed
+/// receipt in another folder cannot suppress their own work.
 pub fn lanes(
     mut queue: Vec<Cursor>,
     snapshot: &Snapshot,
