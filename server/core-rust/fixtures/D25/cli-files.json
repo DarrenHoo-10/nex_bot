@@ -1,0 +1,114 @@
+[
+  {
+    "path": "a.RS",
+    "data": "//5hAD3YAN4=",
+    "kind": "text",
+    "mime": "application/octet-stream",
+    "partial": false,
+    "content": "a😀"
+  },
+  {
+    "path": "c:/a/.svg",
+    "data": "/v8AYdg93gA=",
+    "kind": "text",
+    "mime": "application/octet-stream",
+    "partial": true,
+    "content": "a😀"
+  },
+  {
+    "path": "index.HTML",
+    "data": "77u/QQ==",
+    "kind": "html",
+    "mime": "text/html; charset=utf-8",
+    "partial": false,
+    "content": "﻿A"
+  },
+  {
+    "path": "a.webmanifest",
+    "data": "gPCf",
+    "kind": "text",
+    "mime": "application/manifest+json; charset=utf-8",
+    "partial": true,
+    "content": "�"
+  },
+  {
+    "path": "PAGE.SVG",
+    "data": "//4A2Jk=",
+    "kind": "image",
+    "mime": "image/svg+xml; charset=utf-8",
+    "partial": false,
+    "content": "�"
+  },
+  {
+    "path": "b.js",
+    "data": "//4A2Jk=",
+    "kind": "text",
+    "mime": "text/javascript; charset=utf-8",
+    "partial": true,
+    "content": ""
+  },
+  {
+    "path": "a.txt",
+    "data": "/v9h",
+    "kind": "text",
+    "mime": "text/plain; charset=utf-8",
+    "partial": false,
+    "content": "�"
+  },
+  {
+    "path": "note.mdx",
+    "data": "//5hAD3YAN4=",
+    "kind": "markdown",
+    "mime": "application/octet-stream",
+    "partial": true,
+    "content": "a😀"
+  },
+  {
+    "path": "doc.docx",
+    "data": "/v8AYdg93gA=",
+    "kind": "binary",
+    "mime": "application/octet-stream",
+    "partial": false,
+    "content": "a😀"
+  },
+  {
+    "path": "hi.mov",
+    "data": "77u/QQ==",
+    "kind": "video",
+    "mime": "video/quicktime",
+    "partial": true,
+    "content": "﻿A"
+  },
+  {
+    "path": "a.m4a",
+    "data": "gPCf",
+    "kind": "audio",
+    "mime": "audio/mp4",
+    "partial": false,
+    "content": "��"
+  },
+  {
+    "path": "a.css",
+    "data": "//4A2Jk=",
+    "kind": "text",
+    "mime": "text/css; charset=utf-8",
+    "partial": true,
+    "content": ""
+  },
+  {
+    "path": "x.md",
+    "data": "//4A2Jk=",
+    "kind": "markdown",
+    "mime": "text/plain; charset=utf-8",
+    "partial": false,
+    "content": "�"
+  },
+  {
+    "path": "f.woff",
+    "data": "/v9h",
+    "kind": "binary",
+    "mime": "font/woff",
+    "partial": true,
+    "content": ""
+  }
+]

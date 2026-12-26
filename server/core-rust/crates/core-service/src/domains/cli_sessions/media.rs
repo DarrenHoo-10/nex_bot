@@ -1,0 +1,515 @@
+use super::*;
+use crate::domains::attachments::oss::{ImageTickets, cli_records};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use core_domain::{
+    domains::attachments::{MB, RAW, mime},
+    legacy_digest::hash,
+};
+use regex::Regex;
+mod history;
+mod preview;
+pub(super) use history::private_links;
+pub(super) const OSS_MIME: &str = "application/vnd.nexbot.oss-download+json";
+use std::collections::HashSet;
+use zeroize::Zeroizing;
+
+fn media_type(b: &[u8]) -> Result<&'static str> {
+    media_type_for_size(b, b.len())
+}
+fn media_type_for_size(b: &[u8], size: usize) -> Result<&'static str> {
+    let mime = mime(b);
+    let limit = if mime.starts_with("video/") {
+        25 * MB
+    } else if matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
+        5 * MB
+    } else {
+        return Err(CoreError::Invalid);
+    };
+    if size > limit {
+        return Err(CoreError::TooLarge);
+    }
+    Ok(mime)
+}
+fn oss_size(n: usize) -> usize {
+    n + if n > 4096 { 56 } else { 28 }
+}
+fn open(data: &[u8], file_key: &str, size: usize) -> Result<Vec<u8>> {
+    if size > 25 * MB {
+        return Err(CoreError::Invalid);
+    }
+    let secret = Zeroizing::new(STANDARD.decode(file_key).map_err(|_| CoreError::Invalid)?);
+    cli_records(data, &secret, size, false)
+}
+fn verify(key: &ImageTickets, id: &str, ticket: &str, now: i64) -> Result<()> {
+    key.valid(id, ticket, now)
+        .then_some(())
+        .ok_or(CoreError::Forbidden)
+}
+
+fn download(f: &Files, cipher: &WorkspaceCipher, row: &Image) -> Result<Option<Value>> {
+    let id = &row.id;
+    let Some(secret) = row.ciphertext.strip_prefix("oss-gcm-v1:") else {
+        return Ok(None);
+    };
+    let object = f.resources.object(id)?;
+    if row.object.as_deref() != Some(&object) || !(1..=25 * MB as i64).contains(&row.size) {
+        return Err(CoreError::Invalid);
+    }
+    let Some(url) = f.resources.signed_get(&object)? else {
+        return Ok(None);
+    };
+    let etag = row.digest.as_deref().ok_or(CoreError::Invalid)?;
+    let key = cipher.decrypt(secret)?;
+    let tag = etag
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or(CoreError::Invalid)?;
+    if !(1..=128).contains(&tag.len())
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || STANDARD
+            .decode(key.as_str())
+            .map_err(|_| CoreError::Invalid)?
+            .len()
+            != 32
+    {
+        return Err(CoreError::Invalid);
+    }
+
+    Ok(Some(
+        json!({"url":url,"size":row.size,"fileKey":key.as_str(),"etag":etag}),
+    ))
+}
+
+async fn offloaded(
+    f: &Files,
+    c: &WorkspaceCipher,
+    row: &Image,
+    n: usize,
+    call: &Call,
+) -> Result<Vec<u8>> {
+    let object = f.resources.object(&row.id)?;
+    if row.object.as_deref() != Some(&object) {
+        return Err(CoreError::Forbidden);
+    }
+    let digest = row.digest.as_deref().ok_or(CoreError::Invalid)?;
+    let b = if let Some(key) = row.ciphertext.strip_prefix("oss-gcm-v1:") {
+        let (data, etag) = f
+            .resources
+            .get(&object, oss_size(n), Some(digest), call)
+            .await?;
+        if etag != digest {
+            return Err(CoreError::Conflict);
+        }
+        open(&data, &c.decrypt(key)?, n)?
+    } else {
+        let size = (n.div_ceil(3) * 4 + 28).div_ceil(3) * 4;
+        let (data, _) = f.resources.get(&object, size, None, call).await?;
+        let ciphertext = std::str::from_utf8(&data).map_err(|_| CoreError::Invalid)?;
+        if ciphertext.len() != size || hash(ciphertext) != digest {
+            return Err(CoreError::Conflict);
+        }
+        STANDARD
+            .decode(c.decrypt(ciphertext)?.as_bytes())
+            .map_err(|_| CoreError::Invalid)?
+    };
+    Ok(b)
+}
+impl Hub {
+    pub(super) async fn device_download(
+        &self,
+        ctx: &WorkspaceContext,
+        id: &str,
+        ticket: &str,
+    ) -> Result<Option<Value>> {
+        let f = self.files()?;
+        if ctx.wid() != self.0.job.wid() || Uuid::parse_str(id).is_err() {
+            return Err(CoreError::Forbidden);
+        }
+        verify(&f.signing, id, ticket, now_ms())?;
+        let row = self.0.store.read(ctx).await?.cli_image(id).await?;
+        let grant = download(f, &self.0.cipher, &row)?;
+        verify(&f.signing, id, ticket, now_ms())?;
+        Ok(grant)
+    }
+    pub(super) async fn upload_image(
+        &self,
+        ctx: &WorkspaceContext,
+        key: &str,
+        bytes: &[u8],
+        call: &Call,
+    ) -> Result<Value> {
+        let (d, _) = split(key)?;
+        let mime = media_type(bytes)?;
+        let id = Uuid::new_v4().to_string();
+        let cipher = self.0.cipher.clone();
+        let raw = bytes.to_vec();
+        let ciphertext = tokio::task::spawn_blocking(move || cipher.encrypt(&STANDARD.encode(raw)))
+            .await
+            .map_err(|_| CoreError::Internal)??;
+        let file = Image {
+            id: id.clone(),
+            device: d.into(),
+            origin: self.files()?.resources.origin(d)?,
+            mime: mime.into(),
+            size: bytes.len() as i64,
+            ciphertext,
+            object: None,
+            digest: None,
+        };
+        let mut tx = self.write_workflow(ctx, call).await?;
+        if tx.cli_list(Some(key)).await?.is_empty() {
+            return Err(CoreError::NotFound);
+        }
+        tx.cli_save_image(&file).await?;
+        tx.commit().await?;
+        Ok(json!({"path":format!("/api/cli-agents/images/{id}")}))
+    }
+    pub(super) async fn image(
+        &self,
+        ctx: &WorkspaceContext,
+        id: &str,
+        ticket: Option<&str>,
+        mut preview: bool,
+        call: &Call,
+    ) -> Result<(String, Vec<u8>)> {
+        if ctx.wid() != self.0.job.wid() || Uuid::parse_str(id).is_err() {
+            return Err(CoreError::Forbidden);
+        }
+        let f = self.files()?;
+        let mut file_id = id.to_owned();
+        if let Some(t) = ticket {
+            verify(&f.signing, id, t, now_ms())?
+        } else {
+            self.owner(ctx, call).await?;
+            let lock = f.image_lock(id)?;
+            let _guard = tokio::select! {
+                g=lock.lock()=>g,
+                _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+                _=tokio::time::sleep_until(call.deadline)=>return Err(CoreError::Timeout)
+            };
+            let history = self.0.store.read(ctx).await?.cli_history_image(id).await?;
+            if let Some((key, item, locator, bound)) = history {
+                preview = false;
+                if let Some(target) = bound {
+                    file_id = target
+                } else {
+                    if !history::valid(&locator) {
+                        return Err(CoreError::Invalid);
+                    }
+                    let (d, r) = split(&key)?;
+                    let v = self
+                        .op(
+                            ctx,
+                            &format!("history:{id}"),
+                            d,
+                            "history_image",
+                            json!({"ref":r,"itemId":item,"locator":locator}),
+                            call,
+                        )
+                        .await?;
+                    let cipher = self.0.cipher.clone();
+                    let (b, mime, ciphertext) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            let b = STANDARD
+                                .decode(string(&v, "data")?)
+                                .map_err(|_| CoreError::Invalid)?;
+                            let mime = media_type(&b)?;
+                            let ciphertext = cipher.encrypt(&STANDARD.encode(&b))?;
+                            Ok((b, mime, ciphertext))
+                        })
+                        .await
+                        .map_err(|_| CoreError::Internal)??;
+                    self.owner(ctx, call).await?;
+                    let image = Image {
+                        id: Uuid::new_v4().to_string(),
+                        device: d.into(),
+                        origin: f.resources.origin(d)?,
+                        mime: mime.into(),
+                        size: b.len() as i64,
+                        ciphertext,
+                        object: None,
+                        digest: None,
+                    };
+                    let mut tx = self.write_workflow(ctx, call).await?;
+                    tx.cli_save_image(&image).await?;
+                    tx.cli_bind_image(id, &image.id).await?;
+                    tx.cli_publish_image(&image.id, d).await?;
+                    tx.commit().await?;
+                    return Ok((mime.into(), b));
+                }
+            }
+        }
+        let c = &self.0.cipher;
+        let row = self.0.store.read(ctx).await?.cli_image(&file_id).await?;
+        let n = usize::try_from(row.size)
+            .ok()
+            .filter(|n| *n <= 25 * MB)
+            .ok_or(CoreError::Invalid)?;
+        let data = if row.ciphertext.is_empty() || row.ciphertext.starts_with("oss-gcm-v1:") {
+            let b = offloaded(f, c, &row, n, call).await?;
+            let live = self.0.store.read(ctx).await?.cli_image(&file_id).await?;
+            if live.object != row.object
+                || live.digest != row.digest
+                || live.size != row.size
+                || live.mime != row.mime
+            {
+                return Err(CoreError::Conflict);
+            }
+            b
+        } else {
+            STANDARD
+                .decode(c.decrypt(&row.ciphertext)?.as_bytes())
+                .map_err(|_| CoreError::Invalid)?
+        };
+        if data.len() != n || media_type(&data)? != row.mime {
+            return Err(CoreError::Invalid);
+        }
+        if preview && ticket.is_none() && row.mime.starts_with("image/") {
+            return Ok(("image/webp".into(), preview::compress(data, call).await?));
+        }
+        Ok((row.mime, data))
+    }
+    pub(super) async fn direct(
+        &self,
+        ctx: &WorkspaceContext,
+        b: &Value,
+        prepare: bool,
+        call: &Call,
+    ) -> Result<Value> {
+        let key = string(b, "key")?;
+        let (d, r) = split(key)?;
+        let session = &ctx.session().ok_or(CoreError::Unauthorized)?.id;
+        if self.sessions(ctx, Some(key)).await?.is_empty() {
+            return Err(CoreError::NotFound);
+        }
+        let resources = &self.files()?.resources;
+        if prepare {
+            let kind = string(b, "kind")?;
+            let name = string(b, "name")?;
+            if !matches!(kind, "images" | "attach")
+                || name.trim().is_empty()
+                || name.encode_utf16().count() > 200
+            {
+                return Err(CoreError::Invalid);
+            }
+            let n = b["size"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or(CoreError::Invalid)? as usize;
+            if n > if kind == "images" { 25 * MB } else { RAW } {
+                return Err(CoreError::TooLarge);
+            }
+            if n <= MB {
+                return Ok(json!({"mode":"core"}));
+            }
+            let id = Uuid::new_v4().to_string();
+            let object = resources.object(&id)?;
+            let expires = now_ms() + 600000;
+            let Some((url, fields)) = resources.form(&object, oss_size(n), expires)? else {
+                return Ok(json!({"mode":"core"}));
+            };
+            let file_key = STANDARD.encode(files::random()?);
+            let grant = json!({"purpose":"cli-upload-v1","sessionId":session,"key":key,"kind":kind,"name":name,"size":n,"fileId":id,"expires":expires,"fileKey":file_key,"objectUrl":url});
+            let mut tx = self.write_workflow(ctx, call).await?;
+            if kind == "images" {
+                tx.cli_media_quota(n as i64).await?
+            }
+            tx.cli_stage_upload(&object, expires).await?;
+            tx.commit().await?;
+            return Ok(
+                json!({"mode":"oss","objectUrl":url,"fileKey":file_key,"fields":fields,"ticket":self.0.cipher.encrypt_json(&grant)?}),
+            );
+        }
+        let ticket = string(b, "ticket")?;
+        if ticket.len() > 8192 {
+            return Err(CoreError::Invalid);
+        }
+        let g: Value = self
+            .0
+            .cipher
+            .decrypt_json(ticket)
+            .map_err(|_| CoreError::Invalid)?;
+        let expires = g["expires"].as_i64().ok_or(CoreError::Invalid)?;
+        if g["purpose"] != "cli-upload-v1"
+            || g["sessionId"] != session.as_str()
+            || g["key"] != key
+            || expires <= now_ms()
+        {
+            return Err(CoreError::Invalid);
+        }
+        let id = string(&g, "fileId")?;
+        let size = g["size"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 25 * MB as u64)
+            .ok_or(CoreError::Invalid)? as usize;
+        let object = resources.object(id)?;
+        let url = if let Some(url) = g["objectUrl"].as_str() {
+            url.to_owned()
+        } else {
+            resources
+                .form(&object, oss_size(size), expires)?
+                .ok_or(CoreError::Invalid)?
+                .0
+        };
+        if b["objectUrl"] != url {
+            return Err(CoreError::Invalid);
+        }
+        let _unique = self
+            .files()?
+            .image_lock(&format!("upload:{id}"))?
+            .try_lock_owned()
+            .map_err(|_| CoreError::Busy)?;
+        if !self
+            .0
+            .store
+            .read(ctx)
+            .await?
+            .cli_upload_ready(&object, expires)
+            .await?
+        {
+            return Err(CoreError::Conflict);
+        }
+        let image = g["kind"] == "images";
+        if !image && (g["kind"] != "attach" || size > RAW) {
+            return Err(CoreError::Invalid);
+        }
+        let secret = string(&g, "fileKey")?;
+        let length = size.min(4096);
+        let (bytes, etag) = resources
+            .prefix(&object, oss_size(size), length + 28, call)
+            .await?;
+        let header = open(&bytes, secret, length)?;
+        let mut payload = json!({"ref":r,"name":g["name"]});
+        if !image {
+            let direct = self.links()?.get(d).is_some_and(|l| l.cap.has("ossAttach"));
+            if direct && let Some(url) = resources.signed_get(&object)? {
+                payload["download"] = json!({"url":url,"size":size,"fileKey":secret,"etag":etag});
+            } else {
+                let (bytes, tag) = resources
+                    .get(&object, oss_size(size), Some(&etag), call)
+                    .await?;
+                if tag != etag {
+                    return Err(CoreError::Conflict);
+                }
+                payload["data"] = json!(STANDARD.encode(open(&bytes, secret, size)?));
+            }
+        }
+        let file = if image {
+            Some(Image {
+                id: id.into(),
+                device: d.into(),
+                origin: resources.origin(d)?,
+                mime: media_type_for_size(&header, size)?.into(),
+                size: size as i64,
+                ciphertext: format!("oss-gcm-v1:{}", self.0.cipher.encrypt(secret)?),
+                object: Some(object.clone()),
+                digest: Some(etag),
+            })
+        } else {
+            None
+        };
+        let mut tx = self.write_workflow(ctx, call).await?;
+        tx.cli_claim_upload(&object, expires, image).await?;
+        if let Some(file) = file {
+            tx.cli_save_image(&file).await?;
+            tx.commit().await?;
+            Ok(json!({"path":format!("/api/cli-agents/images/{id}")}))
+        } else {
+            tx.commit().await?;
+            drop(_unique);
+            self.op(ctx, &format!("upload:{id}"), d, "attach", payload, call)
+                .await
+        }
+    }
+    pub(super) async fn deliver_media(
+        &self,
+        tx: &mut PgWrite,
+        d: &str,
+        args: &mut Value,
+    ) -> Result<()> {
+        let Some(text) = args["text"]
+            .as_str()
+            .filter(|s| s.contains("/api/cli-agents/images/"))
+        else {
+            return Ok(());
+        };
+        let pattern=Regex::new(r"(!\[[^\]\n]*\]\()((?:https?://[^/\s()]+)?/api/cli-agents/images/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\?ticket=[0-9]+\.[0-9a-f]{64})?)\)").map_err(|_|CoreError::Internal)?;
+        let ids = pattern
+            .captures_iter(text)
+            .filter_map(|m| m.get(3).map(|v| v.as_str()))
+            .collect::<HashSet<_>>();
+        if ids.len() > 5 {
+            return Err(CoreError::Invalid);
+        }
+        let mut replace = HashMap::new();
+        for id in ids {
+            let origin = tx.cli_publish_image(id, d).await?;
+            let f = self.files()?;
+            if origin != f.resources.origin(d)? {
+                return Err(CoreError::Forbidden);
+            }
+            replace.insert(
+                id,
+                format!(
+                    "{}/api/cli-agents/images/{id}?ticket={}",
+                    origin.trim_end_matches('/'),
+                    f.signing.issue(id, now_ms())
+                ),
+            );
+        }
+        let result = pattern
+            .replace_all(text, |m: &regex::Captures<'_>| {
+                format!(
+                    "{}{})",
+                    &m[1],
+                    replace.get(&m[3]).map_or(&m[2], String::as_str)
+                )
+            })
+            .into_owned();
+        args["text"] = json!(result);
+        Ok(())
+    }
+}
+impl Hub {
+    pub(super) async fn register_images(&self, args: &Value) -> Result<()> {
+        let Some(text) = args["text"].as_str().filter(|s| s.contains("?ticket=")) else {
+            return Ok(());
+        };
+        let re =
+            Regex::new(r"/api/cli-agents/images/([0-9a-f-]{36})\?ticket=([0-9]{13}\.[0-9a-f]{64})")
+                .map_err(|_| CoreError::Internal)?;
+        for m in re.captures_iter(text) {
+            let f = self.files()?;
+            if verify(&f.signing, &m[1], &m[2], now_ms()).is_ok() {
+                f.resources
+                    .register(
+                        &self.0.job,
+                        "cli_image",
+                        hash(&m[1]),
+                        now_ms() + 3600000,
+                        &self.call(),
+                    )
+                    .await?
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expires_and_binds_id() {
+        let k = ImageTickets::new(&[17; 32]).unwrap();
+        let t = k.issue("a", 1700000000000 - 3600000);
+        assert!(verify(&k, "a", &t, 1699999999999).is_ok());
+        assert!(verify(&k, "a", &t, 1700000000000).is_err());
+        assert!(verify(&k, "b", &t, 1699999999999).is_err());
+        assert_eq!(oss_size(4096), 4124);
+        assert_eq!(oss_size(4097), 4153)
+    }
+}
+#[cfg(test)]
+mod objects;
