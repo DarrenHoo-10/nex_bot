@@ -1,4 +1,5 @@
 //! Public (edge wid) projection of the frozen primary database.
+pub mod directory;
 use crate::import::{Column, Disposition, Kind, Mapping, Value};
 
 pub fn identity_secret(id: &str) -> bool {
@@ -14,19 +15,74 @@ const fn optional(name: &'static str, kind: Kind) -> Column {
 
 /// W needs only the existing owner FK row. Include this in the distinct
 /// workspace plan before app.bots. Never copy credentials to the W role.
-pub const WORKSPACE: &[Mapping] = &[Mapping {
-    disposition: Disposition::Split,
-    ignored: &["display_name", "created_at", "version", "nickname", "email"],
-    ..Mapping::copy(
-        "users",
-        "app.users",
-        &["id"],
-        &[
-            Column::new("id", Kind::Text),
-            Column::new("status", Kind::Text),
+pub const WORKSPACE: &[Mapping] = &[
+    Mapping {
+        disposition: Disposition::Split,
+        ignored: &["version", "created_at"],
+        ..Mapping::copy(
+            "memberships",
+            "app.memberships",
+            &["workspace_id", "user_id"],
+            &[
+                Column::new("workspace_id", Kind::Text),
+                Column::new("user_id", Kind::Text),
+                Column::new("status", Kind::Text),
+            ],
+        )
+    },
+    Mapping {
+        disposition: Disposition::Split,
+        ignored: &[
+            "token_hash",
+            "external_identity_id",
+            "upstream_session_ref",
+            "revocation_mode",
+            "status_checked_at",
+            "created_at",
         ],
-    )
-}];
+        ..Mapping::copy(
+            "user_sessions",
+            "app.user_sessions",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("workspace_id", Kind::Text),
+                Column::new("user_id", Kind::Text),
+                Column::new("protocol", Kind::Text),
+                Column::new("expires_at", Kind::Integer),
+                optional("revoked_at", Kind::Integer),
+                Column::new("version", Kind::Integer),
+            ],
+        )
+    },
+    Mapping {
+        disposition: Disposition::Split,
+        ignored: &["last_seen_at"],
+        ..Mapping::copy(
+            "client_sessions",
+            "app.client_sessions",
+            &["session_id"],
+            &[
+                Column::new("session_id", Kind::Text),
+                Column::new("name", Kind::Text),
+                optional("client_instance_hash", Kind::Text),
+            ],
+        )
+    },
+    Mapping {
+        disposition: Disposition::Split,
+        ignored: &["display_name", "created_at", "version", "nickname", "email"],
+        ..Mapping::copy(
+            "users",
+            "app.users",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("status", Kind::Text),
+            ],
+        )
+    },
+];
 
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(

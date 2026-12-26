@@ -245,7 +245,10 @@ impl Gateway {
             if normalized.is_empty() {
                 return Err(CoreError::Invalid);
             }
-            return Ok(self.bindings.index_key.routing_digest(kind, &normalized));
+            return Ok(self
+                .bindings
+                .index_key
+                .routing_digest(kind, &hash(&normalized)));
         }
         Ok(hash(value))
     }

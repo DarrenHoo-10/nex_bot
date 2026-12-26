@@ -1,5 +1,7 @@
+use super::directory::*;
 use super::*;
-use crate::import::{Plan, Secrets, Snapshot};
+use crate::import::{Plan, Secrets};
+use core_domain::domains::identity::{Key, sha};
 use core_domain::domains::identity::{Vault, hash};
 use core_store::postgres::fixture::isolated;
 use uuid::Uuid;
@@ -12,7 +14,7 @@ async fn frozen_sessions_are_not_reissued_or_trimmed() {
         let upstream = core_wire::domains::identity::Upstream {
             cookie: format!("nexbot_{}", "3".repeat(64)),
             csrf: "csrf".into(),
-            subject: "subject".into(),
+            subject: "account-0".into(),
             display_name: "fixture".into(),
             expires_at: 4102444800000,
             email: None,
@@ -65,6 +67,92 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
                 }
             }
         }
+        let out = path.with_extension("stage");
+        std::fs::create_dir(&out).unwrap();
+        let mut paths = Vec::new();
+        let mut ids = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..=12 {
+            let id = Uuid::new_v4();
+            let key = hash(&format!(r#"["issuer","account-{i}"]"#));
+            sqlx::query("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES($1,$2,'personal','public')").bind(id).bind(&key).execute(&db.admin).await.unwrap();
+            let file = out.join(format!("snapshot-{i}"));
+            std::fs::copy(&path, &file).unwrap();
+            let source = rusqlite::Connection::open(&file).unwrap();
+            source.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY,status TEXT,version INTEGER);
+            CREATE TABLE device_credentials(device_id TEXT PRIMARY KEY,status TEXT,access_expires_at INTEGER,access_hash TEXT);
+            CREATE TABLE bots(id TEXT PRIMARY KEY,status TEXT);
+            CREATE TABLE external_bots(bot_id TEXT PRIMARY KEY,token_hash TEXT,signal_key_hash TEXT);
+            CREATE TABLE personal_connector_monitors(id TEXT PRIMARY KEY);
+            CREATE TABLE external_bot_pairing_codes(code_hash TEXT PRIMARY KEY,status TEXT,expires_at INTEGER);
+            INSERT INTO devices VALUES('dev','bound',9),('dead','revoked',9);
+            INSERT INTO bots VALUES('bot','active');
+            INSERT INTO login_transactions(id,status,expires_at) VALUES('expired','pending',1),('missing','pending',7000);
+            INSERT INTO login_transactions(id,status,expires_at,secret_ref) VALUES('dangling','pending',7000,'identity-login:none'),('empty','pending',7000,'identity-login:empty');
+            INSERT INTO secrets VALUES('identity-login:empty','');").unwrap();
+            source
+                .execute(
+                    "UPDATE external_identities SET subject=?",
+                    [format!("account-{i}")],
+                )
+                .unwrap();
+            source
+                .execute(
+                    "INSERT INTO external_bots VALUES('bot',?,?)",
+                    [hash(&format!("bot-{i}")), hash(&format!("sig-{i}"))],
+                )
+                .unwrap();
+            source.execute("INSERT INTO device_credentials VALUES('dev','active',4102444800000,?),('dead','active',4102444800000,?)",[hash(&format!("device-{i}")),hash("duplicate-revoked")]).unwrap();
+            source
+                .execute(
+                    "INSERT INTO personal_connector_monitors VALUES(?)",
+                    [format!("monitor-{i}")],
+                )
+                .unwrap();
+            source
+                .execute(
+                    "INSERT INTO external_bot_pairing_codes VALUES(?,'pending',4102444800000)",
+                    [hash(&format!("CODE{i}"))],
+                )
+                .unwrap();
+            if i > 0 {
+                source
+                    .execute_batch("DELETE FROM user_sessions WHERE id!='s0';")
+                    .unwrap();
+                source
+                    .execute(
+                        "UPDATE user_sessions SET token_hash=?",
+                        [hash(&format!("client-{i}"))],
+                    )
+                    .unwrap();
+            }
+            paths.push(file);
+            ids.push(id);
+            keys.push(key);
+        }
+        let snapshots = (0..13)
+            .map(|i| Frozen {
+                path: &paths[i],
+                target: ids[i],
+                account: &keys[i],
+            })
+            .collect::<Vec<_>>();
+        let before = paths
+            .iter()
+            .map(|p| sha(&std::fs::read(p).unwrap()))
+            .collect::<Vec<_>>();
+        let key = Key::new(&[4; 32]).unwrap();
+        assert!(
+            prepare_directory(&out, &snapshots[0], &snapshots[1..12], "issuer", 100, &key).is_err()
+        );
+        let stage =
+            prepare_directory(&out, &snapshots[0], &snapshots[1..], "issuer", 100, &key).unwrap();
+        assert_eq!(stage.counts.sessions, 12);
+        assert_eq!(stage.counts.resources, 65);
+        assert_eq!((stage.counts.expired, stage.counts.missing), (1, 3));
+        for (p, original) in paths.iter().zip(before) {
+            assert_eq!(sha(&std::fs::read(p).unwrap()), original);
+        }
         db.phase("IMPORTING").await;
         let secrets = Secrets::from_root(&[7; 32], None).unwrap();
         let plan = Plan {
@@ -74,13 +162,22 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
             secrets: Some(&secrets),
             seal: false,
         };
-        let files = [Snapshot {
-            path: &path,
-            tables: TABLES,
-        }];
+        let mut tables = TABLES.to_vec();
+        for name in [
+            "devices",
+            "device_credentials",
+            "bots",
+            "external_bots",
+            "personal_connector_monitors",
+            "external_bot_pairing_codes",
+        ] {
+            tables.push(Mapping::omit(name, Disposition::Skip));
+        }
+        let files = stage.snapshots(&tables);
         assert!(plan.run(&db.import, &files, |_| false).await.is_err());
         let result = plan.run(&db.import, &files, |_| true).await;
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(out).unwrap();
         result.expect("resumed D02 import");
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT count(*),count(c.session_id),count(k.ciphertext) FROM control.user_sessions s LEFT JOIN control.client_sessions c ON c.session_id=s.id JOIN control.identity_secrets k ON k.id=s.upstream_session_ref WHERE s.version=9 AND s.status_checked_at=5")
  .fetch_one(&db.admin).await.unwrap();
@@ -109,6 +206,37 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
         let held: core_wire::domains::identity::Upstream = vault.open(&old.cipher).unwrap();
         assert!(held.cookie == upstream.cookie);
         assert_eq!(held.subject, old.subject);
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                let l = tx
+                    .legacy(&sha(format!("client-{i}").as_bytes()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(l.wid, *id);
+                assert_eq!(l.session.version, 9);
+            }
+            for (kind, digest) in [
+                ("device", hash(&format!("device-{i}"))),
+                ("github", hash(&format!("monitor-{i}"))),
+                ("ext", hash(&format!("bot-{i}"))),
+                ("signal", hash(&format!("sig-{i}"))),
+                (
+                    "ext_pair",
+                    key.routing_digest("ext_pair", &hash(&format!("CODE{i}"))),
+                ),
+            ] {
+                let r = tx.resource_route(kind, &digest).await.unwrap();
+                assert_eq!(r.destination.wid, *id);
+                assert_eq!(
+                    r.destination.target == core_wire::internal::Target::Workspace,
+                    i == 0
+                );
+                if kind == "github" {
+                    assert_eq!(r.principal, format!("github.hook:monitor-{i}"));
+                }
+            }
+        }
     }
     isolated(scenario).await
 }
