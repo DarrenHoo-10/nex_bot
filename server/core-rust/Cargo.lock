@@ -398,6 +398,7 @@ dependencies = [
  "icu_locale_core",
  "indexmap",
  "regex",
+ "reqwest",
  "ring",
  "ryu-js",
  "serde",
