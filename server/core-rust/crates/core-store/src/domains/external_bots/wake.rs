@@ -42,7 +42,7 @@ impl PgWrite {
         let wid = self.context().wid();
         let identity = EffectKey::new(WAKE, source, &job.bot, 0)?;
         let id = sha(identity.as_str());
-        let envelope = key.encrypt(json!([job.url, job.raw, job.key]).to_string().as_bytes())?;
+        let envelope = key.encrypt_json(&(&job.url, &job.raw, &job.key))?;
         let n=sqlx::query("INSERT INTO app.external_wakes(wid,id,bot_id,kind,binding,envelope,created_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(wid,id) DO NOTHING")
  .bind(wid).bind(&id).bind(&job.bot).bind(&job.kind).bind(job.binding).bind(envelope).bind(now).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() == 1 {
@@ -66,7 +66,7 @@ impl PgWrite {
     ) -> Result<Response> {
         let url = net::webhook(&v["url"])?;
         let enc = if v["secret"].is_string() && v["secret"] != "" {
-            svc.key.encrypt(text(&v["secret"], 512)?.as_bytes())?
+            svc.key.encrypt(text(&v["secret"], 512)?)?
         } else {
             r["pending_secret_enc"]
                 .as_str()
@@ -145,6 +145,7 @@ impl PgWrite {
         bot: &str,
         chat: &str,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         if !chat.starts_with("task:") {
             return Err(CoreError::Forbidden);
@@ -169,6 +170,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn relay_group_wake(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<()> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         if a.kind != "groups.external" {
             return Err(CoreError::Forbidden);
@@ -227,8 +229,7 @@ impl PgWrite {
             return Ok(None);
         };
         let (url, raw, key): (String, String, String) =
-            serde_json::from_slice(&svc.key.decrypt(&envelope)?)
-                .map_err(|_| CoreError::Internal)?;
+            serde_json::from_str(&svc.key.decrypt(&envelope)?).map_err(|_| CoreError::Internal)?;
         let job = Dispatch {
             url,
             raw,
@@ -313,6 +314,10 @@ impl PgWrite {
         job: &Dispatch,
     ) -> Result<bool> {
         trusted(self.context())?;
+        // Fetch resolves vault references in this transaction after marking the attempt.
+        if job.kind == "fetch" {
+            self.lock_workflow().await?;
+        }
         self.sending_for(
             a,
             Duration::from_secs(if job.kind == "fetch" { 40 } else { 15 }),

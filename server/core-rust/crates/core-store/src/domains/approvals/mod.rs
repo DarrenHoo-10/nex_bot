@@ -74,6 +74,7 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     pub async fn approval_rule(&mut self, call: &Call) -> Result<Option<String>> {
+        self.lock_workflow().await?;
         self.match_rule(call, true).await
     }
     async fn approval_now(&mut self) -> Result<i64> {
@@ -104,6 +105,7 @@ impl PgWrite {
         id: &str,
         bot: &str,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let status:Option<String>=sqlx::query_scalar("SELECT status FROM app.bots WHERE wid=$1 AND id=$2 AND owner_user_id='local-owner' FOR SHARE")
             .bind(wid).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -134,6 +136,7 @@ impl PgWrite {
         hash: &str,
         policy: i64,
     ) -> Result<String> {
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let now = self.approval_now().await?;
         let id = Uuid::new_v4().to_string();
@@ -165,6 +168,7 @@ impl PgWrite {
         port: &dyn Runtime<PgWrite>,
         d: &Decision<'_>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         d.validate()?;
         let wid = self.context().wid();
         let (call, policy, expires): (String, i64, i64) = sqlx::query_as(
@@ -207,6 +211,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cancel_approval(&mut self, call: &str) -> Result<bool> {
+        self.lock_workflow().await?;
         Ok(sqlx::query("UPDATE app.approvals SET status='cancelled',version=version+1 WHERE wid=$1 AND tool_call_id=$2 AND status IN ('pending','approved')")
             .bind(self.context().wid()).bind(call).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1)
     }
@@ -218,6 +223,7 @@ impl PgWrite {
         facts: &Call,
         external: Option<Effect>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         if facts.device && external.is_none() {
             return Err(CoreError::Forbidden);
         }
@@ -242,6 +248,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn expire_approvals(&mut self, port: &dyn Runtime<PgWrite>) -> Result<u64> {
+        self.lock_workflow().await?;
         let now = self.approval_now().await?;
         let wid = self.context().wid();
         let calls:Vec<String>=sqlx::query_scalar("UPDATE app.approvals SET status='expired',version=version+1

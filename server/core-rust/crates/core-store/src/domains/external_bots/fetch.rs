@@ -37,6 +37,7 @@ impl PgWrite {
         svc: &Services<'_>,
         job: &Dispatch,
     ) -> Result<(Value, Masks)> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         if job.kind != "fetch" || !self.external_fetch_live(job).await? {
             return Err(CoreError::Forbidden);
@@ -103,7 +104,7 @@ impl PgWrite {
         trusted(self.context())?;
         let result = if let Some(v) = body {
             self.finish(a, Outcome::Sent(&a.payload_ref)).await?;
-            json!({"response":svc.key.encrypt(v.to_string().as_bytes())?})
+            json!({"response":svc.key.encrypt_json(v)?})
         } else {
             self.finish(a, Outcome::Unknown).await?;
             json!({"unknown":true})
@@ -124,7 +125,7 @@ impl PgWrite {
             .key
             .decrypt(v["response"].as_str().ok_or(CoreError::UnknownEffect)?)?;
         Ok(Some(
-            serde_json::from_slice(&raw).map_err(|_| CoreError::Internal)?,
+            serde_json::from_str(&raw).map_err(|_| CoreError::Internal)?,
         ))
     }
 }
