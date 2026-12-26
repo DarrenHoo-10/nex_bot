@@ -37,18 +37,7 @@ pub struct Services {
     pub identity: Arc<dyn stats::Identity>,
     pub audit: Arc<dyn Audit>,
 }
-/// The adapter writes D08 audit rows in the caller's transaction. It only
-/// receives the projection below, never arbitrary args or operation replies.
-pub trait Audit: Send + Sync {
-    fn record<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        action: &'static str,
-        entity: &'static str,
-        id: &'a str,
-        info: Value,
-    ) -> Pending<'a, ()>;
-}
+pub use core_store::domains::cli_environment::Audit;
 macro_rules! route {
     ($path:literal,$method:ident,$handler:ident,$limit:ident) => {
         Route::new(concat!("/api/cli-agents/", $path), Timeout::$limit, || {
@@ -69,23 +58,23 @@ pub const ROUTES: &[Route] = &[
     route!("accounts/probe", post),
     route!("accounts/remove", post),
     route!("accounts/shell-import", post),
-    route!("accounts/shell-scan", post),
+    route!("accounts/shell-scan", post, read_post, Normal).authenticate_only(),
     route!("accounts/upsert", post),
     route!("auth/cancel", post),
     route!("auth/flow", get),
     route!("auth/start", post),
     route!("auth/submit", post),
-    route!("branches", get, device_query, Normal).write(),
-    route!("dirs", get, device_query, Normal).write(),
+    route!("branches", get),
+    route!("dirs", get),
     route!("harnesses/install", post, write, Long),
-    route!("harnesses/status", post),
+    route!("harnesses/status", post, read_post, Normal).authenticate_only(),
     route!("harnesses/upgrade", post, write, Long),
-    route!("models", get, device_query, Normal).write(),
+    route!("models", get),
     route!("sessions/branch", post),
-    route!("sessions/git", get, device_query, Normal).write(),
+    route!("sessions/git", get),
     route!("sessions/materialize-handoff", post, write, Long),
     route!("sessions/switch-account", post, write, Long),
-    route!("skills", get, device_query, Normal).write(),
+    route!("skills", get),
     route!("stats/activity", get),
     route!("stats/models", get),
     route!("stats/overview", get),
@@ -115,15 +104,14 @@ async fn read(
 ) -> std::result::Result<Response, ApiError> {
     handle(&state, &ctx, None, &call, &path, &v, false).await
 }
-async fn device_query(
+async fn read_post(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
     Required(call): Required<Call>,
     path: MatchedPath,
-    LegacyQuery(v): LegacyQuery<Value>,
+    v: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    handle(&state, &ctx, Some(&fence), &call, &path, &v, false).await
+    handle(&state, &ctx, None, &call, &path, &v.value, true).await
 }
 async fn write(
     State(state): State<AppState>,

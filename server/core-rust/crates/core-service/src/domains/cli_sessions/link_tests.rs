@@ -276,6 +276,97 @@ async fn history(h: &Hub, socket: Uuid, v: Value) {
 }
 
 #[tokio::test]
+async fn environment_receipts_require_an_active_generation_and_definitive_result() {
+    use core_domain::domains::cli_environment::sessions::{Executor, ReceiptStatus};
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let source = Uuid::new_v4();
+        let lookup = async |socket| {
+            Executor::receipt(&h, job, "d", socket, source, &call())
+                .await
+                .unwrap()
+        };
+        assert!(matches!(lookup(socket).await, ReceiptStatus::Unavailable));
+        let mut tx = h.write(job, &call()).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        fn reserve(source: &str, socket: Uuid) -> Operation<'_> {
+            Operation {
+                source,
+                device: "d",
+                actor: "user",
+                op: "harness_install",
+                socket,
+                args: &Value::Null,
+                via: None,
+                timeout: 30000,
+            }
+        }
+        let Reservation::New(op) = tx
+            .cli_reserve(
+                &reserve(&format!("environment:d:{source}"), socket),
+                &h.0.cipher,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.commit().await.unwrap();
+        assert!(matches!(lookup(socket).await, ReceiptStatus::Unavailable));
+        let mut frames = IncomingFrames::new(Round::default());
+        let mut reply = json!({"type":"cli.reply","opId":op,"ok":false,"error":{"code":"unknown"}});
+        h.receive_frame("d", socket, &mut frames, &mut reply)
+            .await
+            .unwrap();
+        assert!(matches!(lookup(socket).await, ReceiptStatus::Unavailable));
+        let mut reply = json!({"type":"cli.reply","opId":op,"ok":true,"result":{"installed":true}});
+        h.receive_frame("d", socket, &mut frames, &mut reply)
+            .await
+            .unwrap();
+        assert!(
+            matches!(lookup(socket).await, ReceiptStatus::Completed(v) if v["installed"] == true)
+        );
+        assert!(matches!(
+            lookup(Uuid::new_v4()).await,
+            ReceiptStatus::Unavailable
+        ));
+        let other = Uuid::new_v4();
+        let mut tx = h.write(job, &call()).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let Reservation::New(op) = tx
+            .cli_reserve(
+                &reserve(&format!("environment:d:{other}"), socket),
+                &h.0.cipher,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.commit().await.unwrap();
+        let mut reply =
+            json!({"type":"cli.reply","opId":op,"ok":false,"error":{"code":"cli_missing"}});
+        h.receive_frame("d", socket, &mut frames, &mut reply)
+            .await
+            .unwrap();
+        assert!(matches!(
+            Executor::receipt(&h, job, "d", socket, other, &call())
+                .await
+                .unwrap(),
+            ReceiptStatus::Failed(CliErrorCode::CliMissing)
+        ));
+        h.links().unwrap().get_mut("d").unwrap().ready = false;
+        assert!(matches!(lookup(socket).await, ReceiptStatus::Unavailable));
+        h.links().unwrap().get_mut("d").unwrap().ready = true;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        db.seed(&h.0.store,job,&f,"UPDATE app.devices SET connection=gen_random_uuid() WHERE wid=app.current_wid() AND id='d'").await;
+        assert!(matches!(lookup(socket).await, ReceiptStatus::Unavailable));
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn replaced_device_cannot_write_from_the_old_lane_before_new_cli_hello() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
