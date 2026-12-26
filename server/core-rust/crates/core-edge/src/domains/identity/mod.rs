@@ -344,7 +344,7 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     name: "identity.maintenance",
     owner: http::jobs::Owner::Edge,
     schedule: http::jobs::Schedule::Every(std::time::Duration::from_secs(1)),
-    stop: http::jobs::Stop::Drain(std::time::Duration::from_secs(12)),
+    stop: http::jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Arc<Gateway>>()?;

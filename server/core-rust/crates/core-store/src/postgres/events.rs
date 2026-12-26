@@ -154,7 +154,20 @@ impl WriteTx for PgWrite {
         }
         Ok(key)
     }
-    async fn commit(mut self) -> Result<Committed> {
+    async fn commit(self) -> Result<Committed> {
+        self.commit_with(db_error).await
+    }
+}
+
+impl PgWrite {
+    // Only an idempotent registration may retry an ambiguous COMMIT.
+    pub(super) async fn commit_with(
+        mut self,
+        commit_error: fn(sqlx::Error) -> CoreError,
+    ) -> Result<Committed> {
+        if !self.mode.items.is_empty() {
+            return Err(CoreError::Internal);
+        }
         if !self.mode.pending.is_empty() {
             return Err(CoreError::Conflict);
         }
@@ -173,7 +186,7 @@ impl WriteTx for PgWrite {
         if self.mode.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
         }
-        self.sql.commit().await.map_err(db_error)?;
+        self.sql.commit().await.map_err(commit_error)?;
         self.mode.topics.insert("state");
         for topic in self.mode.topics {
             let _ = self.mode.notices.send(Notice { wid, topic, cursor });
