@@ -57,6 +57,12 @@ pub enum Action {
 pub mod supervision;
 pub mod sync;
 
+/// The CLI reporting calendar defaults to Shanghai, independently of the host.
+pub static REPORTING_ZONE: std::sync::LazyLock<crate::zone::Zone> =
+    std::sync::LazyLock::new(|| {
+        crate::zone::Zone::parse("Asia/Shanghai").expect("bundled reporting zone")
+    });
+
 /// Match questions only in the last prose paragraph, never in code examples.
 pub fn reply_question(text: &str) -> bool {
     let mut paragraph = Vec::new();

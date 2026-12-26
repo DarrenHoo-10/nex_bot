@@ -2,8 +2,8 @@ use super::*;
 use crate::domains::models::{Receipt, Reservation};
 const DAY: i64 = 86_400_000;
 
-pub fn day_start(now: i64) -> i64 {
-    (now + 28_800_000).div_euclid(DAY) * DAY - 28_800_000
+pub fn day_start(now: i64) -> Result<i64> {
+    REPORTING_ZONE.at(REPORTING_ZONE.local_date(now)?, "00:00")
 }
 
 const TOTAL:&str="
@@ -44,7 +44,7 @@ impl PgWrite {
             .bind(if t.kind == "triage" {
                 now - DAY
             } else {
-                day_start(now)
+                day_start(now)?
             })
             .fetch_one(self.connection())
             .await
