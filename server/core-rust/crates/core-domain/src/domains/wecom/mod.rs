@@ -52,6 +52,10 @@ pub fn code() -> Result<String> {
 pub type Reply<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 /// G derives target_wid from the authenticated peer. Claims must be acknowledged before dialing.
 pub trait Registry: Send + Sync {
+    /// G returns at most 64 verified (BotID, connector ID) pairs after
+    /// the supplied BotID, scoped to this authenticated W or N only.
+    fn verified<'a>(&'a self, wid: Uuid, after: &'a str) -> Reply<'a, Vec<(String, String)>>;
+
     fn update<'a>(
         &'a self,
         wid: Uuid,
@@ -194,8 +198,10 @@ mod tests {
         assert!(Incoming::parse(&v, "other", "").is_err());
         assert!(approval(&json!({"arguments_json":"{\"token\":1}"}), false)["card"].is_null());
         assert_eq!(
-            approval(&json!({"argument_hash":"h","arguments_json":"{}"}), false)["card"]["button_list"]
-                [0]["key"],
+            approval(
+                &json!({"argument_hash":"h","arguments_json":"{}","policy":"{}"}),
+                false
+            )["card"]["button_list"][0]["key"],
             "allow:h"
         );
         assert_eq!(

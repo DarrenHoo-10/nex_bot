@@ -50,6 +50,38 @@ pub async fn connect(url: &str, bot: &str, secret: &str) -> Result<Socket> {
         }
     }).await.map_err(|_|CoreError::Timeout)?
 }
+fn clean_frame(frame: &Value) -> bool {
+    let body = &frame["body"];
+    let id = s(&frame["headers"]["req_id"]);
+    if id.len() > 512 || id.chars().any(char::is_control) {
+        return false;
+    }
+    for value in [
+        &frame["cmd"],
+        &body["from"]["userid"],
+        &body["chatid"],
+        &body["msgid"],
+        &body["aibotid"],
+        &body["event"]["event_key"],
+        &body["event"]["task_id"],
+    ] {
+        if s(value).chars().any(char::is_control) {
+            return false;
+        }
+    }
+    // JSON-escaped control bytes must never reach a PostgreSQL text field.
+    fn safe(v: &Value) -> bool {
+        match v {
+            Value::String(t) => !t
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')),
+            Value::Array(a) => a.iter().all(safe),
+            Value::Object(o) => o.values().all(safe),
+            _ => true,
+        }
+    }
+    safe(body)
+}
 pub async fn pump(
     mut socket: Socket,
     events: mpsc::Sender<Event>,
@@ -72,14 +104,18 @@ pub async fn pump(
                 let id=s(&req.packet["headers"]["req_id"]).to_owned();
                 if pending.contains_key(&id){let _=req.reply.send(Outcome::NotSent);continue}
                 let frame=packet(req.packet.take());
+                // The caller can cancel while the socket is backpressured.
+                std::future::poll_fn(|cx|socket.poll_ready_unpin(cx)).await.map_err(lost)?;
                 if req.claimed.swap(true,Ordering::AcqRel){continue}
                 pending.insert(id,(Instant::now(),req));
-                socket.send(frame).await.map_err(lost)?;
+                socket.start_send_unpin(frame).map_err(lost)?;
+                socket.flush().await.map_err(lost)?;
             }
             message=socket.next()=>{
                 match message.ok_or(CoreError::Timeout)?.map_err(lost)?{
                     Message::Text(raw)=>{
-                        let frame:Value=serde_json::from_str(&raw).map_err(lost)?;
+                        let Ok(frame)=serde_json::from_str::<Value>(&raw) else{continue};
+                        if !clean_frame(&frame){continue}
                         let id=s(&frame["headers"]["req_id"]);
                         if frame["body"]["event"]["eventtype"]=="disconnected_event"{return Err(CoreError::Conflict)}
                         match s(&frame["cmd"]){
@@ -196,6 +232,48 @@ fn decrypt(data: &mut [u8], secret: &str) -> Result<Vec<u8>> {
     }
     Ok(bytes[..bytes.len() - pad].to_vec())
 }
+fn attachment_name(disposition: &str, image: bool) -> String {
+    let mut plain = None;
+    let mut encoded = None;
+    for part in disposition.split(';') {
+        let Some((key, raw)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let raw = raw.trim().trim_matches('"').trim();
+        if key.trim().eq_ignore_ascii_case("filename*") {
+            if let Some((encoding, tail)) = raw.split_once('\'')
+                && encoding.eq_ignore_ascii_case("utf-8")
+                && let Some((_, value)) = tail.split_once('\'')
+            {
+                encoded = percent_encoding::percent_decode_str(value)
+                    .decode_utf8()
+                    .ok();
+            }
+        } else if key.trim().eq_ignore_ascii_case("filename") {
+            plain = Some(raw)
+        }
+    }
+    for candidate in [encoded.as_deref(), plain].into_iter().flatten() {
+        let name: String = candidate
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .collect();
+        let name = name.trim().trim_matches('.').trim();
+        if !name.is_empty() && name.encode_utf16().count() <= 200 {
+            return name.into();
+        }
+    }
+    if image {
+        "图片".into()
+    } else {
+        "文件".into()
+    }
+}
+
 pub async fn download(file: &Value) -> Result<File> {
     let secret = text(&file["aeskey"], 128)?;
     let mut url = Url::parse(text(&file["url"], 8192)?).map_err(lost)?;
@@ -238,27 +316,7 @@ pub async fn download(file: &Value) -> Result<File> {
             return Err(CoreError::Invalid);
         }
         let disposition = h("content-disposition");
-        let name = disposition
-            .split(';')
-            .find_map(|s| s.trim().strip_prefix("filename*=UTF-8''"))
-            .map(|s| {
-                percent_encoding::percent_decode_str(s)
-                    .decode_utf8_lossy()
-                    .into_owned()
-            })
-            .or_else(|| {
-                disposition
-                    .split(';')
-                    .find_map(|s| s.trim().strip_prefix("filename="))
-                    .map(|n| n.trim_matches('"').into())
-            })
-            .unwrap_or_else(|| {
-                if file["image"] == true {
-                    "图片".into()
-                } else {
-                    "文件".into()
-                }
-            });
+        let name = attachment_name(disposition, file["image"] == true);
         let mut bytes = vec![];
         while let Some(chunk) = r.chunk().await.map_err(lost)? {
             if bytes.len() + chunk.len() > FILE_LIMIT + 65536 {
@@ -276,6 +334,49 @@ pub async fn download(file: &Value) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hostile_control_bytes_do_not_reach_the_receiver() {
+        assert!(!clean_frame(&json!({"body":{"from":{"userid":"u\n"}}})));
+        assert!(!clean_frame(&json!({"headers":{"req_id":"r\r"}})));
+        assert!(!clean_frame(&json!({"body":{"text":{"content":"x\0"}}})));
+        assert!(clean_frame(&json!({"body":{"text":{"content":"a\nb\tc"}}})));
+    }
+    #[test]
+    fn disposition_always_produces_a_valid_d14_filename() {
+        let key = WorkspaceCipher::from_root(&[5; 32], None).unwrap();
+        for (raw, image, expected) in [
+            (r#"attachment; filename="""#, false, "文件"),
+            (
+                "attachment; filename*=utf-8''%2e%2e%2f%E5%9B%BE.png",
+                true,
+                "图.png",
+            ),
+            (
+                "filename=backup; FILENAME*=UtF-8'zh'..%5Cnote%00.txt",
+                false,
+                "note.txt",
+            ),
+            ("filename=../../", true, "图片"),
+            ("filename*=UTF-8''%FF; filename=other", false, "other"),
+            ("filename=..", true, "图片"),
+            (&format!("filename={}", "x".repeat(201)), false, "文件"),
+        ] {
+            let name = attachment_name(raw, image);
+            assert_eq!(name, expected);
+            assert!(
+                files::prepare(
+                    File {
+                        name,
+                        data: vec![1]
+                    },
+                    "bot",
+                    &key
+                )
+                .is_ok()
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn unsent_queue_can_be_cancelled_but_started_send_is_unknown() {
         let (out, mut requests) = mpsc::channel(1);

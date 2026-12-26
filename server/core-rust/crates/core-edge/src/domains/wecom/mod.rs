@@ -37,6 +37,19 @@ async fn registry(
         .ok_or(CoreError::Forbidden)?;
     let v = &input.value;
     let op = text(&v["action"], 12)?;
+    if op == "verified" {
+        let after = core_domain::domains::wecom::optional(&v["after"], 128)?;
+        let rows = state
+            .store()?
+            .read(&ctx)
+            .await?
+            .wecom_verified(&fence, target, after)
+            .await?;
+        return Ok(legacy(LegacyResponse {
+            status: 200,
+            body: json!({"items":rows}),
+        }));
+    }
     let bot = text(&v["botId"], 128)?;
     let connector = text(&v["connectorId"], 100)?;
     let db = state.store()?;

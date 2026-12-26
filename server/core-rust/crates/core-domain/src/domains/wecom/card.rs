@@ -1,34 +1,11 @@
 use super::*;
-use crate::domains::approvals::app_only;
+use crate::domains::approvals::{app_only, sensitive};
 use regex::Regex;
 use std::sync::LazyLock;
 
-// shared/secrets.ts uses a non-Unicode JS regexp: count UTF-16 code units,
-// use ASCII word boundaries and ignore ASCII case. Preserve the original
-// strings for vault masking, Unicode control checks and the card itself.
-fn js_units(text: &str) -> String {
-    text.encode_utf16()
-        .map(|unit| match unit {
-            0xfeff => ' ',
-            0x85 => '!',
-            n => char::from_u32(u32::from(n))
-                .unwrap_or(char::REPLACEMENT_CHARACTER)
-                .to_ascii_lowercase(),
-        })
-        .collect()
-}
-
-fn looks_secret(raw: &str) -> bool {
-    static LIKE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"-----begin [^\r\n\x{2028}\x{2029}]*private key-----|(?-u:\bsk-[\w-]{16,})|(?:密码|密钥|password|api[_ -]?key)\s*[:=：]\s*\S{6,}")
-            .expect("shared credential pattern")
-    });
-    LIKE.is_match(&js_units(raw))
-}
-
 fn hidden(tool: &str, args: &str, policy: &Value, redacted: bool) -> bool {
     static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""(?:[^"\\]*(?:password|secret|token|api[_-]?key|private[_-]?key|authorization|credential)|密码|密钥)"\s*:"#)
+        Regex::new(r#"(?i)"(?:[^"\\]*(?:password|secret|token|api[_-]?key|private[_-]?key|authorization|credential)|密码|密钥)"\s*:"#)
             .expect("WeCom sensitive field")
     });
     static CONTROL: LazyLock<Regex> =
@@ -41,15 +18,13 @@ fn hidden(tool: &str, args: &str, policy: &Value, redacted: bool) -> bool {
     {
         return true;
     }
-    let Ok(snapshot) = serde_json::from_str::<Value>(policy.as_str().unwrap_or("{}")) else {
+    let Ok(snapshot) = serde_json::from_str::<Value>(policy.as_str().unwrap_or_default()) else {
         return true;
     };
-    let blocked = snapshot.is_null()
+    let blocked = !snapshot.is_object()
         || snapshot["secretOriginMismatch"] == true
         || snapshot["rememberDisabled"] == true;
-    app_only(tool, args, blocked)
-        || looks_secret(&format!("{tool} {args}"))
-        || FIELD.is_match(&js_units(args))
+    app_only(tool, args, blocked) || sensitive(tool) || sensitive(args) || FIELD.is_match(args)
 }
 
 pub fn approval(row: &Value, redacted: bool) -> Value {
@@ -67,39 +42,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credential_boundaries_follow_js_code_units() {
-        for label in [
-            "密码", "密钥", "password", "PASSword", "ApiKey", "api key", "API_KEY", "api-key",
+    fn refuses_credentials_invalid_snapshots_and_malformed_arguments() {
+        let card = |args: &str, policy: Value| {
+            approval(
+                &json!({"tool_name":"run","arguments_json":args,"policy":policy}),
+                false,
+            )
+        };
+        for marker in [
+            ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat(),
+            ["sec_", "abcdefghijkl.field"].concat(),
+            ["api key", " = ", "sample"].concat(),
+            format!("{}{}", "ghp_", "x".repeat(24)),
         ] {
-            for delimiter in [":", "：", "="] {
-                for space in ["", "\u{feff}", "\u{3000}", "\n"] {
-                    let prefix = format!("{label}{space}{delimiter}{space}");
-                    assert!(!looks_secret(&format!("{prefix}12🙂3")));
-                    assert!(looks_secret(&format!("{prefix}12🙂34")));
-                }
-            }
+            assert!(card(&json!({"value":marker}).to_string(), json!("{}"))["card"].is_null());
         }
-        let prefix = ["-----", "BEGIN "].concat();
-        let suffix = ["PRIVATE", " KEY-----"].concat();
-        for (middle, expected) in [
-            ("", true),
-            ("Some ", true),
-            ("\r", false),
-            ("\n", false),
-            ("\u{2028}", false),
-            ("\u{2029}", false),
+        for snapshot in [
+            Value::Null,
+            json!("null"),
+            json!("[1]"),
+            json!("broken"),
+            json!(1),
         ] {
-            assert_eq!(looks_secret(&format!("{prefix}{middle}{suffix}")), expected);
+            assert!(card("{}", snapshot)["card"].is_null());
         }
-        for length in [15, 16, 17] {
-            let candidate = format!("sK-{}", "x".repeat(length));
-            for before in ["", "中", "-", "🙂"] {
-                assert_eq!(looks_secret(&format!("{before}{candidate}")), length >= 16);
-            }
-            for before in ["a", "0", "_"] {
-                assert!(!looks_secret(&format!("{before}{candidate}")));
-            }
-        }
+        assert!(card("broken", json!("{}"))["card"].is_null());
+        assert!(card(r#"{"limit":5}"#, json!("{}"))["card"].is_object());
     }
 
     #[test]
@@ -126,7 +94,6 @@ mod tests {
             assert!(blocked("run", &json!({(field):1}).to_string(), "{}", false));
         }
         for args in [
-            r#"{"secretary":"token count"}"#,
             r#"{"tokenCount":1}"#,
             r#"{"密码提示":"yes"}"#,
             r#"{"value":"short sk-"}"#,
@@ -134,6 +101,7 @@ mod tests {
             assert!(!blocked("report.tokens", args, "{}", false));
         }
         for args in [
+            r#"{"secretary":"token count"}"#,
             r#"{"x":"\u0073ec_abcdefghijkl.field"}"#,
             r#"{"sec_abcdefghijkl.field":1}"#,
             "{",

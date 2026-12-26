@@ -1,34 +1,68 @@
 use super::*;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use transport::Output;
+
+// Keep the socket pump independent of downloads, database work and ACKs.
+// These futures are owned by the receiver and cannot survive replacement.
+async fn dispatch<E, F: Future<Output = ()>>(
+    mut events: mpsc::Receiver<E>,
+    mut handle: impl FnMut(E) -> F,
+) {
+    let mut active = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            item=events.recv(),if active.len()<512=>match item{
+                Some(item)=>active.push(handle(item)),
+                None=>break,
+            },
+            _=active.next(),if !active.is_empty()=>(),
+        }
+    }
+    while active.next().await.is_some() {}
+}
+async fn periodically<F: Future<Output = Result<()>>>(mut scan: impl FnMut() -> F) {
+    loop {
+        let _ = scan().await;
+        sleep(Duration::from_secs(15)).await;
+    }
+}
 impl Channel {
     pub(super) async fn process(
         &self,
-        mut events: mpsc::Receiver<transport::Event>,
+        events: mpsc::Receiver<transport::Event>,
         out: Output,
+        name: &str,
     ) -> Result<()> {
-        let name = self.row().await?["name"].as_str().unwrap_or("").to_string();
-        let mut scan = tokio::time::interval(Duration::from_secs(15));
-        loop {
-            tokio::select! {
-                event=events.recv()=>{
-                    let frame=match event {
-                        Some(transport::Event::Frame(_)) if out.is_closed()=>continue,
-                        Some(transport::Event::Frame(frame))=>frame,
-                        Some(transport::Event::Late(key,attempt,outcome))=>{
-                            let mut tx=self.write().await?;
-                            if tx.wecom_receipt(&key,attempt,outcome).await.is_ok(){tx.commit().await?;}
-                            continue
-                        }
-                        None=>return Ok(())
-                    };
-                    match s(&frame["cmd"]){
-                        "aibot_msg_callback"=>if let Ok(m)=Incoming::parse(&frame,&self.r.account,&name){let _=self.receive(&out,m).await;},
-                        "aibot_event_callback" if frame["body"]["event"]["eventtype"]=="template_card_event"=>{let _=self.click(&out,&frame).await;},
-                        _=>()
+        let out = &out;
+        let callbacks = dispatch(events, |event| async move {
+            match event {
+                transport::Event::Late(key, attempt, outcome) => {
+                    if let Ok(mut tx) = self.write().await
+                        && tx.wecom_receipt(&key, attempt, outcome).await.is_ok()
+                    {
+                        let _ = tx.commit().await;
                     }
+                }
+                transport::Event::Frame(frame) if !out.is_closed() => match s(&frame["cmd"]) {
+                    "aibot_msg_callback" => {
+                        if let Ok(m) = Incoming::parse(&frame, &self.r.account, name) {
+                            let _ = self.receive(out, m).await;
+                        }
+                    }
+                    "aibot_event_callback"
+                        if frame["body"]["event"]["eventtype"] == "template_card_event" =>
+                    {
+                        let _ = self.click(out, &frame).await;
+                    }
+                    _ => (),
                 },
-                _=scan.tick()=>{self.row().await?;self.scan(&out).await?}
+                _ => (),
             }
+        });
+        tokio::select! {
+            _=callbacks=>Ok(()),
+            _=periodically(||self.scan_answers(out))=>Ok(()),
+            _=periodically(||self.scan_approvals(out))=>Ok(()),
         }
     }
     async fn receive(&self, out: &Output, m: Incoming) -> Result<()> {
@@ -227,7 +261,7 @@ impl Channel {
         self.deliver(out,reservation,&key,sender,request,&json!({"update":{"card_type":"text_notice","task_id":id,"main_title":{"title":title}}})).await?;
         Ok(())
     }
-    async fn scan(&self, out: &Output) -> Result<()> {
+    async fn scan_answers(&self, out: &Output) -> Result<()> {
         let db = self.run.state.store()?;
         let mut cursor = (i64::MIN, i64::MIN);
         loop {
@@ -250,12 +284,16 @@ impl Channel {
                 break;
             }
         }
+        Ok(())
+    }
+    async fn scan_approvals(&self, out: &Output) -> Result<()> {
+        let db = self.run.state.store()?;
         let mut after = String::new();
         loop {
             let list = db
                 .read(&self.run.context)
                 .await?
-                .wecom_pending(&after)
+                .wecom_pending(&self.r.id, &after)
                 .await?;
             for approval in &list {
                 if out.is_closed() {
@@ -361,5 +399,49 @@ impl Channel {
         self.deliver(out, reservation, &key, user, &req, &payload)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn slow_download_does_not_delay_click_and_busy_scan_retries() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send("download").unwrap();
+        tx.try_send("click").unwrap();
+        let (sent, mut clicks) = mpsc::channel(1);
+        let worker = tokio::spawn(dispatch(rx, move |kind| {
+            let sent = sent.clone();
+            async move {
+                if kind == "download" {
+                    sleep(Duration::from_secs(150)).await;
+                } else {
+                    sent.try_send(kind).unwrap();
+                }
+            }
+        }));
+        assert_eq!(
+            timeout(Duration::from_secs(5), clicks.recv())
+                .await
+                .unwrap(),
+            Some("click")
+        );
+        let (scanned, mut scans) = mpsc::channel(2);
+        let scan = tokio::spawn(periodically(move || {
+            let _ = scanned.try_send(());
+            async { Err(CoreError::Busy) }
+        }));
+        for _ in 0..2 {
+            assert!(
+                timeout(Duration::from_secs(16), scans.recv())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(!worker.is_finished());
+        worker.abort();
+        scan.abort();
     }
 }

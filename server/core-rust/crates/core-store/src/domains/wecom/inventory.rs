@@ -95,6 +95,28 @@ impl PgWrite {
 }
 
 impl crate::postgres::PgRead {
+    pub async fn wecom_verified(
+        &mut self,
+        fence: &core_domain::access::WriteFence,
+        target: Uuid,
+        after: &str,
+    ) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT r.wecom_bot_id,r.connector_id FROM control.wecom_registry r
+            JOIN control.wecom_participant p ON p.wid=r.wid AND p.target_wid=r.target_wid
+            WHERE r.wid=$1 AND p.cut_id=$2 AND p.cut_epoch=$3 AND r.target_wid=$4
+            AND r.expires_at IS NULL AND r.wecom_bot_id>$5 ORDER BY r.wecom_bot_id LIMIT 64",
+        )
+        .bind(self.context().wid())
+        .bind(fence.cut_id())
+        .bind(fence.cut_epoch() as i64)
+        .bind(target)
+        .bind(after)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn wecom_check_registry(
         &mut self,
         fence: &core_domain::access::WriteFence,
@@ -133,6 +155,19 @@ impl crate::postgres::PgRead {
 }
 
 impl PgWrite {
+    /// Include disabled apps and apps whose assistant has been removed.
+    /// Use the existing stop-before-release queue and its backoff.
+    pub async fn wecom_reconcile(&mut self, bot: &str, connector: &str) -> Result<bool> {
+        Ok(run!(
+            self,
+            "INSERT INTO app.wecom_releases(wid,connector_id,wecom_bot_id)
+                   SELECT $1,$2,$3 WHERE NOT EXISTS(SELECT FROM app.personal_wecom_apps
+                   WHERE wid=$1 AND connector_id=$2 AND wecom_bot_id=$3)
+                   ON CONFLICT DO NOTHING",
+            connector,
+            bot
+        ) == 1)
+    }
     // A new save is an explicit request to finish a previously abandoned
     // release. Never bypass the supervisor's receiver shutdown barrier.
     pub async fn wecom_retry_release(&mut self, bot: &str) -> Result<bool> {

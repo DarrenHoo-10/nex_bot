@@ -187,6 +187,7 @@ INSERT INTO personal_wecom_outbound VALUES('s','w','u',NULL,NULL,0,2,'sending',N
             let result=plan.run(&db.import,&files,|_|true).await;
             std::fs::remove_file(path).unwrap();
             result.expect("legacy import");
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT receiver_generation FROM app.personal_wecom_messages WHERE message_id='m'").fetch_one(&db.admin).await.unwrap(),2);
 
         }).await;
     }

@@ -16,6 +16,7 @@ use core_domain::{
 };
 mod delivery;
 mod inventory;
+mod queue;
 pub use delivery::*;
 const APP: &str = "SELECT (to_jsonb(a)-'wid')||jsonb_build_object('version',c.version,'enabled',c.enabled=1,'bot_status',b.status,'bot_name',b.name) FROM app.personal_wecom_apps a JOIN app.personal_connectors c ON c.wid=a.wid AND c.id=a.connector_id JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id WHERE a.wid=$1 AND c.kind='wecom' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' AND b.owner_user_id=c.owner_user_id AND b.workspace_id=c.workspace_id AND b.status<>'deleted'";
 impl<M: Send> PgTx<M> {
@@ -29,7 +30,7 @@ impl<M: Send> PgTx<M> {
         let at = now();
         match op {
             "held" | "dial" => {
-                // Do not begin a ten-second connection attempt on an expiring
+                // Do not begin a bounded connection attempt on an expiring
                 // provisional lease. Verified owners must already be seeded.
                 if one!(
                     self,
@@ -40,7 +41,7 @@ impl<M: Send> PgTx<M> {
                     target,
                     id,
                     op == "dial",
-                    at + 10000
+                    at + 30000
                 )
                 .is_none()
                 {
@@ -221,7 +222,7 @@ impl PgWrite {
                 } else {
                     run!(
                         self,
-                        "UPDATE app.personal_wecom_apps SET name=$3,bot_id=$4,bot_secret=$5,connection=CASE WHEN connection='disabled' THEN connection ELSE 'idle' END,error=NULL WHERE wid=$1 AND connector_id=$2",
+                        "UPDATE app.personal_wecom_apps SET name=$3,bot_id=$4,bot_secret=$5,request_claim=(verified_at IS NULL AND connection<>'disabled'),connection=CASE WHEN connection='disabled' THEN connection ELSE 'idle' END,error=NULL WHERE wid=$1 AND connector_id=$2",
                         id,
                         name,
                         bot,
@@ -264,7 +265,7 @@ impl PgWrite {
                 );
                 run!(
                     self,
-                    "UPDATE app.personal_wecom_apps SET connection=$3,error=NULL WHERE wid=$1 AND connector_id=$2",
+                    "UPDATE app.personal_wecom_apps SET connection=$3,request_claim=($3='idle' AND verified_at IS NULL),error=NULL WHERE wid=$1 AND connector_id=$2",
                     id,
                     if enabled { "idle" } else { "disabled" }
                 );
@@ -285,6 +286,18 @@ impl PgWrite {
             }
             _ => Err(CoreError::Invalid),
         }
+    }
+    pub async fn wecom_take_claim(&mut self, r: &Receiver) -> Result<bool> {
+        Ok(run!(
+            self,
+            "UPDATE app.personal_wecom_apps a SET request_claim=false
+            FROM app.personal_connectors c WHERE a.wid=$1 AND a.connector_id=$2
+            AND a.request_claim AND a.receiver_generation=$3 AND c.wid=a.wid AND c.id=a.connector_id
+            AND c.version=$4 AND c.enabled=1 AND a.verified_at IS NULL",
+            &r.id,
+            r.generation,
+            r.version
+        ) == 1)
     }
     pub async fn wecom_live(&mut self, r: &Receiver) -> Result<Value> {
         one!(self,&format!("{APP} AND a.connector_id=$2 AND a.bot_id=$3 AND a.receiver_generation=$4 AND a.wecom_bot_id=$5 AND c.version=$6 AND c.enabled=1 AND b.status='active' AND a.connection='connected' FOR UPDATE OF a,c"),&r.id,&r.bot,r.generation,&r.account,r.version).ok_or_else(||invalid(CHANGED))

@@ -68,6 +68,16 @@ async fn global_registration() {
         register(winner, "verify").await.unwrap();
         register(winner, "cancel").await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.wecom_verified(&fence, winner, "").await.unwrap(),
+            [("w".to_string(), "c".to_string())]
+        );
+        assert!(
+            read.wecom_verified(&fence, loser, "")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         read.wecom_check_registry(&fence, winner, "held", "w", "c")
             .await
             .unwrap();
@@ -264,6 +274,9 @@ async fn generation_dedupe_recovery() {
             let row = tx.wecom_app("c").await.unwrap();
             assert_eq!(row["enabled"], enabled);
             assert_eq!(row["version"], version + 1);
+            let current = Receiver::from_row(&row).unwrap();
+            assert_eq!(tx.wecom_take_claim(&current).await.unwrap(), enabled);
+            assert!(!tx.wecom_take_claim(&current).await.unwrap());
             tx.commit().await.unwrap();
         }
         let current = Receiver::from_row(
@@ -518,6 +531,9 @@ async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
         .await
         .unwrap();
         assert_eq!(expiry, created + WINDOW);
+        db.seed(&store,&ctx,&fence,"UPDATE control.wecom_registry SET expires_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint+20000 WHERE wecom_bot_id='recent'").await;
+        assert!(reg(other, "dial", "recent", "temp").await.is_err());
+        assert!(reg(db.wid, "claim", "recent", "new").await.is_err());
         reg(db.wid, "claim", "expired", "new").await.unwrap();
         for op in ["claim", "held", "dial", "verify"] {
             assert!(reg(db.wid, op, "occupied", "primary").await.is_err());
@@ -534,4 +550,121 @@ async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
         reg(db.wid, "held", "occupied", "primary").await.unwrap();
     }
     isolated(scenario).await
+}
+
+#[tokio::test]
+async fn incremental_queue_isolates_receivers_and_excludes_active_reviews() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = chat::context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+        INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+        INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'b','personal','local-owner','active','first'),(app.current_wid(),'separate','personal','local-owner','active','second');
+        INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,owner_userid)
+        VALUES(app.current_wid(),'c','w','fixture','b','connected',1,'u'),(app.current_wid(),'c2','w2','fixture','b','disabled',1,'u');
+        INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid)
+        VALUES(app.current_wid(),'root','c','b',1,'u','single','u');
+        INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
+        VALUES(app.current_wid(),'topic','personal','local-owner','b','topic','open',1);
+        INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at,workspace_id)
+        SELECT app.current_wid(),i,'b','local-owner','topic','succeeded',1,10,4,'personal' FROM unnest(ARRAY['root','unrelated']) i;
+        INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+        VALUES(app.current_wid(),'run','root','personal','local-owner','topic','b','run',1,'worker','model',1,'m','active',1);
+        INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
+        SELECT app.current_wid(),i,CASE WHEN i='local' THEN 'root' ELSE 'unrelated' END,'run','personal','local-owner','topic','b','run','entry',i,'run','1','device','d','{}','{}',repeat('a',64),'awaiting_approval','{}',1 FROM unnest(ARRAY['local','foreign']) i;
+        INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+        SELECT wid,id,id,workspace_id,owner_user_id,argument_hash,1,'pending',1,9000000000000 FROM app.tool_calls;
+        INSERT INTO app.approval_reviews VALUES(app.current_wid(),'r','NexBot','local',decode('00','hex'),1,1,9000000000000);
+        INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner'),(app.current_wid(),'separate','local-owner');
+        INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+        SELECT app.current_wid(),i::text,'b','local-owner',i,'assistant','result','job-report:'||i,'unrelated',i FROM generate_series(1,129) i;
+        INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id)
+        VALUES(app.current_wid(),'answer','b','local-owner',130,'assistant','message','answer:test','direct',1,'root');
+        INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
+        VALUES(app.current_wid(),'j','b','topic','background','{}','test',1);
+        INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
+        VALUES(app.current_wid(),'1','j','unrelated','ready','test',1,'1',1);
+        UPDATE app.message SET task_id='unrelated' WHERE id='1';").await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.wecom_collect(false).await.unwrap());
+        assert!(!tx.wecom_collect(false).await.unwrap());
+        assert!(!tx.wecom_collect(true).await.unwrap());
+        tx.commit().await.unwrap();
+        let key = core_domain::domains::vault::VaultKey::from_root(&[7; 32], None).unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(!read.wecom_new_candidates(true).await.unwrap());
+        assert!(!read.wecom_new_candidates(false).await.unwrap());
+        assert!(read.wecom_pending("c", "").await.unwrap().is_empty());
+        assert!(read.wecom_approval("local", &key).await.is_err());
+        let answers = read.wecom_answers("c", (0, 0)).await.unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["id"], "answer");
+        assert!(read.wecom_answers("c2", (0, 0)).await.unwrap().is_empty());
+        drop(read);
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.approval_reviews SET deadline=0",
+        )
+        .await;
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(read.wecom_pending("c", "").await.unwrap(), [json!("local")]);
+        assert!(read.wecom_pending("c2", "").await.unwrap().is_empty());
+        assert!(read.wecom_approval("local", &key).await.unwrap().1["card"].is_object());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.wecom_queue")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            2
+        );
+        drop(read);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        // Two publishers allocate ids in order but commit in reverse.
+        let insert="INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id)
+                    VALUES(app.current_wid(),$1,$3,'local-owner',$2,'assistant','message','answer:'||$1,'new',1,$4)";
+        sqlx::query(insert)
+            .bind("late")
+            .bind(131_i64)
+            .bind("b")
+            .bind(Some("root"))
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let mut second = store.write(&ctx, &fence).await.unwrap();
+        sqlx::query(insert)
+            .bind("early")
+            .bind(132_i64)
+            .bind("separate")
+            .bind(None::<&str>)
+            .execute(second.connection())
+            .await
+            .unwrap();
+        second.commit().await.unwrap();
+        let mut collector = store.write(&ctx, &fence).await.unwrap();
+        collector.wecom_collect(false).await.unwrap();
+        collector.commit().await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.wecom_new_candidates(false).await.unwrap());
+        tx.wecom_collect(false).await.unwrap();
+        assert_eq!(tx.wecom_answers("c", (0, 0)).await.unwrap().len(), 2);
+        assert!(!tx.wecom_reconcile("w2", "c2").await.unwrap());
+        assert!(tx.wecom_reconcile("orphan", "missing").await.unwrap());
+        assert!(!tx.wecom_reconcile("orphan", "missing").await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_releases(now())
+                .await
+                .unwrap(),
+            [("missing".into(), "orphan".into())]
+        );
+    }
+    isolated(scenario).await;
 }

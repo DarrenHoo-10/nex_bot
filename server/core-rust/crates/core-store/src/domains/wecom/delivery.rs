@@ -23,7 +23,8 @@ pub enum Outcome {
     Unknown,
 }
 const ORIGIN: &str = "SELECT to_jsonb(o)-'wid' FROM app.personal_wecom_task_origins o WHERE o.wid=$1 AND o.task_id=$2";
-const APPROVAL: &str = "SELECT jsonb_build_object('id',a.id,'status',a.status,'expires',a.expires_at,'argument_hash',a.argument_hash,'task_id',t.task_id,'tool_name',t.tool_name,'arguments_json',t.arguments_json,'policy',t.authorization_snapshot_json) FROM app.approvals a JOIN app.tool_calls t ON t.wid=a.wid AND t.id=a.tool_call_id WHERE a.wid=$1 AND a.id=$2";
+const APPROVAL: &str = "SELECT jsonb_build_object('id',a.id,'status',a.status,'expires',a.expires_at,'argument_hash',a.argument_hash,'task_id',t.task_id,'tool_name',t.tool_name,'arguments_json',t.arguments_json,'policy',t.authorization_snapshot_json) FROM app.approvals a JOIN app.tool_calls t ON t.wid=a.wid AND t.id=a.tool_call_id WHERE a.wid=$1 AND a.id=$2 AND NOT EXISTS
+    (SELECT FROM app.approval_reviews r WHERE r.wid=a.wid AND r.request_id=a.id AND r.source='NexBot' AND r.deadline>$3)";
 impl<M: Send> PgTx<M> {
     pub async fn wecom_origin(&mut self, task: &str) -> Result<Option<Value>> {
         let mut pending = std::collections::VecDeque::from([task.to_string()]);
@@ -79,7 +80,7 @@ impl<M: Send> PgTx<M> {
         Ok(one!(self,"SELECT to_jsonb(coalesce(req_id,'')) FROM app.personal_wecom_messages WHERE wid=$1 AND task_id=$2 AND state='completed' AND input_seq<$3 ORDER BY input_seq DESC LIMIT 1",task,seq).and_then(|v|v.as_str().map(String::from)).unwrap_or_default())
     }
     pub async fn wecom_approval(&mut self, id: &str, key: &VaultKey) -> Result<(Value, Value)> {
-        let row = one!(self, APPROVAL, id).ok_or(CoreError::NotFound)?;
+        let row = one!(self, APPROVAL, id, now()).ok_or(CoreError::NotFound)?;
         let tool = s(&row["tool_name"]);
         let args = s(&row["arguments_json"]);
         let masks = self.vault_masks(key).await?;
@@ -91,21 +92,28 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn wecom_answers(&mut self, id: &str, after: (i64, i64)) -> Result<Vec<Value>> {
         Ok(all!(self,"SELECT jsonb_build_object('id',m.id,'task_id',m.task_id,'role',m.role,'content',m.content,'report',j.id,'audience',t.audience,'seq',m.seq,'time',m.created_ms,'pos',m.legacy_seq)
-        FROM app.message m LEFT JOIN app.agent_job_reports j ON j.wid=m.wid AND j.task_id=m.task_id AND j.message_id=m.id AND m.source_key='job-report:'||j.id
+        FROM app.wecom_queue q JOIN app.message m ON m.wid=q.wid AND m.id=q.id
+        LEFT JOIN app.agent_job_reports j ON j.wid=m.wid AND j.task_id=m.task_id AND j.message_id=m.id AND m.source_key='job-report:'||j.id
         LEFT JOIN app.agent_topics t ON t.wid=m.wid AND t.conversation_id=m.conversation_id
         JOIN app.personal_wecom_apps w ON w.wid=m.wid AND w.connector_id=$2
         LEFT JOIN app.personal_wecom_task_origins o ON o.wid=m.wid AND o.task_id=m.task_id
-        WHERE m.wid=$1 AND (m.created_ms,m.legacy_seq)>($3,$4) AND m.deleted_ms IS NULL AND m.role IN ('assistant','system')
+        WHERE q.wid=$1 AND q.connector_id=$2 AND q.kind='answer' AND q.generation=w.receiver_generation AND (q.created_at,q.position)>($3,$4) AND m.deleted_ms IS NULL AND m.role IN ('assistant','system')
         AND ((o.connector_id=w.connector_id AND o.receiver_generation=w.receiver_generation AND ((m.role='assistant' AND m.kind='message' AND m.source_key LIKE 'answer:%') OR (m.role='system' AND m.kind='error'))) OR j.id IS NOT NULL)
         AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=m.wid AND x.answer_id=m.id AND (x.state IN ('unknown','sending','closed') OR (x.state='retry' AND x.retry_at>$5) OR (x.state='sent' AND x.source_key='answer:'||m.id)))
-        ORDER BY m.created_ms,m.legacy_seq LIMIT 32",id,after.0,after.1,now()))
+        ORDER BY q.created_at,q.position LIMIT 32",id,after.0,after.1,now()))
     }
-    pub async fn wecom_pending(&mut self, after: &str) -> Result<Vec<Value>> {
+    pub async fn wecom_pending(&mut self, connector: &str, after: &str) -> Result<Vec<Value>> {
         Ok(all!(
             self,
-            "SELECT to_jsonb(a.id) FROM app.approvals a WHERE a.wid=$1 AND a.id>$2 AND a.status='pending' AND a.expires_at>$3 AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=a.wid AND x.source_key='approval:'||a.id AND (x.state<>'retry' OR x.retry_at>$3)) ORDER BY a.id LIMIT 32",
+            "SELECT to_jsonb(a.id) FROM app.wecom_queue q
+             JOIN app.personal_wecom_apps w ON w.wid=q.wid AND w.connector_id=q.connector_id AND w.receiver_generation=q.generation
+             JOIN app.approvals a ON a.wid=q.wid AND a.id=q.id
+             WHERE q.wid=$1 AND q.kind='approval' AND q.connector_id=$4 AND q.id>$2
+             AND NOT EXISTS (SELECT FROM app.approval_reviews r WHERE r.wid=a.wid
+                   AND r.source='NexBot' AND r.request_id=a.id AND r.deadline>$3)
+             AND a.status='pending' AND a.expires_at>$3 AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=a.wid AND x.source_key='approval:'||a.id AND (x.state<>'retry' OR x.retry_at>$3)) ORDER BY q.id LIMIT 32",
             after,
-            now()
+            now(),connector
         ))
     }
 }
