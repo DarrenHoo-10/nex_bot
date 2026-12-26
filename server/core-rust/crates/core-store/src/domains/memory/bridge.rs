@@ -218,6 +218,13 @@ impl LibraryBridge {
     }
 }
 impl Sources<PgRead> for LibraryBridge {
+    fn note_index_input<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+    ) -> Reply<'a, Option<lib::NoteIndexInput>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
     fn catalog<'a>(&'a self, _: &'a mut PgRead) -> Reply<'a, Snapshot> {
         Box::pin(async { Err(core_domain::CoreError::MissingService) })
     }
@@ -246,6 +253,13 @@ impl Sources<PgRead> for LibraryBridge {
     }
 }
 impl Sources<PgWrite> for LibraryBridge {
+    fn note_index_input<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+    ) -> Reply<'a, Option<lib::NoteIndexInput>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
     fn catalog<'a>(&'a self, _: &'a mut PgWrite) -> Reply<'a, Snapshot> {
         Box::pin(async { Err(core_domain::CoreError::MissingService) })
     }
@@ -351,6 +365,14 @@ impl<M: Send> PgTx<M> {
 
 impl MemoryWrite<PgWrite> for LibraryBridge {
     fn document_ids_after<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: usize,
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn note_ids_after<'a>(
         &'a self,
         _: &'a mut PgWrite,
         _: &'a str,
