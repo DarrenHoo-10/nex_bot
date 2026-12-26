@@ -36,6 +36,7 @@ impl Cli for Hub {
     }
     fn offline(&self, d: &str, socket: Uuid) {
         self.close_terms(socket);
+        self.cancel_queries(socket);
         if let Ok(mut l) = self.links()
             && l.get(d).is_some_and(|s| s.socket == socket)
         {
@@ -94,6 +95,28 @@ impl Hub {
         tx.commit().await?;
         let page = self.0.store.read(job).await?.cli_unknown(d, &round).await?;
         self.frame(d, socket, round.page(page))?;
+        let keys = self
+            .0
+            .streams
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .watchers
+            .keys()
+            .filter(|k| session_key(k).is_some_and(|(device, _)| device == d))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            let page = self
+                .0
+                .store
+                .read(job)
+                .await?
+                .cli_page(&key, None, false, &self.0.cipher)
+                .await?;
+            if self.current(d, socket) {
+                self.watch_key(&key, page["epoch"].as_i64())?
+            }
+        }
         let mut lanes = HashMap::<String, mpsc::Sender<Value>>::new();
         let slots = Arc::new(Semaphore::new(4));
         let stop = self.0.store.revoked();
@@ -171,12 +194,20 @@ impl Hub {
                     }
                 }
                 "cli.reply" => {
+                    if self.resolve_query(socket, &v)? {
+                        continue;
+                    }
+
                     let mut tx = self.write(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     let valid = tx.cli_reply(d, &v, &self.0.cipher).await?;
+                    let key = tx.cli_queue_key(string(&v, "opId")?).await?;
                     tx.commit().await?;
                     round.reply(string(&v, "opId")?, valid);
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                    if let Some(key) = key {
+                        let _ = self.publish_queue(&key).await;
+                    }
                     self.emit(json!({"type":"settled","opId":v["opId"]}));
                 }
                 "cli.items" | "cli.turns" | "cli.turn" | "cli.request" | "cli.suggestion" => {
@@ -283,10 +314,17 @@ impl Hub {
                     };
                     let mut tx = self.write(&self.0.job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
+                    tx.cli_bind_pastes(&key, &mut v, &self.0.cipher).await?;
                     if !tx.cli_history(&key, &v, &self.0.cipher).await? {
                         continue;
                     }
                     tx.commit().await?;
+                    if v["items"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|x| x["kind"] == "user"))
+                    {
+                        let _ = self.publish_queue(&key).await;
+                    }
                     v["type"] = json!("items");
                     v
                 }

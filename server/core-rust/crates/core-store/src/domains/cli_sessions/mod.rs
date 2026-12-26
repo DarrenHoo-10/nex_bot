@@ -176,3 +176,6 @@ pub use settings::scope;
 mod tasks;
 mod timeline;
 pub use tasks::*;
+mod pastes;
+mod proofs;
+pub use pastes::paste_layout;

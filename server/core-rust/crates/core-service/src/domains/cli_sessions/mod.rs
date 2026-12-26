@@ -3,7 +3,9 @@ mod files;
 mod http;
 mod media;
 pub use files::{Files, Resources};
+mod launch;
 mod link;
+mod queries;
 mod stream;
 mod tasks;
 mod terminal;
@@ -42,6 +44,15 @@ use tokio::{
 use uuid::Uuid;
 
 pub trait Extensions: Send + Sync {
+    /// D04 must persist its wake intent against this source before touching the
+    /// host. The hub only waits for the new, reconciled CLI generation.
+    fn wake<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        source: &'a str,
+        device: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
     /// Cross-domain DCP calls. Implementations authorize the live device, ref,
     /// command and request id before invoking D23, D16, D10, D27 or D26.
     fn handle<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, Value>;
@@ -49,6 +60,7 @@ pub trait Extensions: Send + Sync {
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
+    queries: Mutex<queries::PendingReads>,
     assistance: OnceLock<Arc<dyn Assistance>>,
     drafts: Mutex<HashMap<String, i64>>,
     files: OnceLock<Files>,
@@ -113,6 +125,7 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         Ok(Self(Arc::new(Inner {
+            queries: Mutex::default(),
             assistance: OnceLock::new(),
             drafts: Mutex::default(),
             files: OnceLock::new(),
@@ -212,6 +225,35 @@ impl Hub {
         )
         .map_err(|_| CoreError::UnknownEffect)
     }
+    async fn awake(
+        &self,
+        ctx: &WorkspaceContext,
+        device: &str,
+        source: &str,
+        call: &Call,
+    ) -> Result<()> {
+        self.check(ctx)?;
+        if self.links()?.contains_key(device) {
+            return Ok(());
+        }
+        let g = self.gateway()?;
+        if !g
+            .ports
+            .views
+            .wakeable(&mut self.0.store.read(ctx).await?, device)
+            .await?
+        {
+            return Ok(());
+        }
+        self.0.ext.wake(ctx, source, device, call).await?;
+        let deadline = call.deadline.min(Instant::now() + Duration::from_secs(60));
+        loop {
+            if self.links()?.get(device).is_some_and(|s| s.ready) {
+                return Ok(());
+            }
+            tokio::select! {_=call.cancel.cancelled()=>return Err(CoreError::Busy),_=tokio::time::sleep_until(deadline)=>return Err(err(CliErrorCode::DeviceOffline)),_=tokio::time::sleep(Duration::from_millis(100))=>{}}
+        }
+    }
     async fn op(
         &self,
         ctx: &WorkspaceContext,
@@ -225,12 +267,16 @@ impl Hub {
         if source.is_empty() || !device_id(device) || !args.is_object() {
             return Err(CoreError::Invalid);
         }
+        if !queries::read_only(op, &args) || matches!(op, "dirs" | "attach") {
+            self.awake(ctx, device, source, call).await?
+        }
         let (socket, via) = {
             let links = self.links()?;
             let link = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
-            if !link.ready && !matches!(op, "read" | "watch" | "unwatch" | "interrupt") {
+            if !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt") {
                 return Err(CoreError::Busy);
             }
+            launch::validate(ctx, &link.cap, op, &args)?;
             let via = if let Some(r) = args.get("ref") {
                 let r = r
                     .as_str()
@@ -245,8 +291,17 @@ impl Hub {
             };
             (link.socket, via)
         };
+        if queries::read_only(op, &args) {
+            return self.query_op(device, socket, op, args, call).await;
+        }
         let timeout = timeout_ms(op);
         let mut tx = self.write(ctx, call).await?;
+        if matches!(op, "send" | "steer")
+            && matches!(ctx.principal(), Principal::Job(_))
+            && tx.cli_paused().await?
+        {
+            return Err(err(CliErrorCode::Paused));
+        }
         let actor = ctx.session().map_or("core", |s| s.id.as_str());
         let req = Operation {
             source,
@@ -314,9 +369,67 @@ impl Hub {
         b: &Value,
         call: &Call,
     ) -> Result<Value> {
-        split(key)?;
+        let (device, reference) = split(key)?;
+        let mut body = b.clone();
+        let text = string(&body, "text")?;
+        if text.len() > 32768 {
+            return Err(CoreError::TooLarge);
+        }
+        let human = matches!(ctx.principal(), Principal::User(_));
+        self.awake(ctx, device, string(b, "requestId")?, call)
+            .await?;
+        let recovery = {
+            let links = self.links()?;
+            if let Some(l) = links.get(device) {
+                if !l.ready {
+                    return Err(CoreError::Busy);
+                }
+                if body["regenerate"] == true && !l.cap.has("regenerate") {
+                    return Err(CoreError::Invalid);
+                }
+                if body.get("claudeSettings").is_some()
+                    && (!human
+                        || !l.cap.has("claudeSettings")
+                        || !reference.starts_with("claude:")
+                        || body["delivery"] == "steer"
+                        || body.get("revisesMessageId").is_some())
+                {
+                    return Err(CoreError::Invalid);
+                }
+                l.sessions
+                    .get(key)
+                    .filter(|s| {
+                        human
+                            && l.cap.has("terminalRecovery")
+                            && matches!(s["engine"].as_str(), Some("codex" | "claude"))
+                            && s["liveIn"] == "nexbot"
+                            && body["delivery"] != "steer"
+                            && body.get("revisesMessageId").is_none()
+                            && !text.trim_start().starts_with('/')
+                    })
+                    .and_then(|s| s.get("terminal").cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("recoverTerminal");
+        }
+        if let Some(id) = recovery {
+            body["recoverTerminal"] = id
+        }
         let mut tx = self.write(ctx, call).await?;
-        let v = tx.cli_submit(key, b, &self.0.cipher).await?;
+        if !human && tx.cli_paused().await? {
+            return Err(err(CliErrorCode::Paused));
+        }
+        let v = tx.cli_submit(key, &body, &self.0.cipher).await?;
+        if let Some(text) = body["text"]
+            .as_str()
+            .filter(|s| s.contains("/api/cli-agents/images/"))
+        {
+            let mut image_args = json!({"text":text});
+            self.deliver_media(&mut tx, device, &mut image_args).await?;
+        }
         tx.commit().await?;
         let _ = self.pump(key).await;
         self.publish_queue(key).await?;

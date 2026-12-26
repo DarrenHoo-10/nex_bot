@@ -37,7 +37,7 @@ impl<M> PgTx<M> {
     }
     pub async fn cli_summary_keys(&mut self) -> Result<Vec<String>> {
         sqlx::query_scalar("SELECT s.key FROM app.cli_agent_sessions s LEFT JOIN app.cli_agent_summaries m ON s.wid=m.wid AND m.session_key=s.key
- WHERE s.wid=app.current_wid() AND s.summary_attempt_at<=$1-600000 AND coalesce(m.retry_at,0)<=$1
+ WHERE s.wid=app.current_wid() AND s.summary_attempt_at<=$1::bigint-600000 AND coalesce(m.retry_at,0)<=$1
  AND EXISTS(SELECT FROM app.cli_agent_turns t WHERE t.wid=s.wid AND t.session_key=s.key AND (t.ended_at,t.turn_id)>(coalesce(m.covered_until,0),coalesce(m.covered_turn_id,'')))
  AND NOT EXISTS(SELECT FROM app.cli_tasks q WHERE q.wid=s.wid AND q.kind='summary' AND q.session_key=s.key AND q.state IN ('pending','running','unknown'))
  ORDER BY s.summary_attempt_at,s.key LIMIT 32")
@@ -53,9 +53,9 @@ impl<M> PgTx<M> {
  .bind(key).bind(ended).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_attention(&mut self) -> Result<Value> {
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('key',session_key,'phase',phase,'phaseSince',phase_since,'seenAt',seen_at,'turnEndedAt',turn_ended_at,'turnReason',turn_reason,'turnByBot',turn_by_bot=1)) FROM app.cli_session_attention WHERE wid=app.current_wid() AND phase IS NOT NULL ORDER BY phase_since DESC,session_key LIMIT 5000")
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('key',session_key,'phase',phase,'rank',CASE phase WHEN 'error' THEN 0 WHEN 'needs_you' THEN 10 WHEN 'decide' THEN 11 WHEN 'done' THEN 20 WHEN 'working' THEN 30 WHEN 'dispatched' THEN 31 WHEN 'reviewing' THEN 32 ELSE 40 END,'counted',phase IN ('error','needs_you','decide'),'since',coalesce(phase_since,0),'seenAt',seen_at,'turnEndedAt',turn_ended_at,'turnReason',turn_reason,'turnByBot',turn_by_bot=1)) FROM app.cli_session_attention WHERE wid=app.current_wid() AND phase IS NOT NULL ORDER BY phase_since DESC,session_key LIMIT 5000")
  .fetch_all(self.connection()).await.map_err(db_error)?;
-        let needs = rows.iter().filter(|v| v["phase"] == "needs_you").count();
+        let needs = rows.iter().filter(|v| v["counted"] == true).count();
         let unread = rows
             .iter()
             .filter(|v| v["turnEndedAt"].as_i64().unwrap_or(0) > v["seenAt"].as_i64().unwrap_or(0))
@@ -173,7 +173,7 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<Option<Task>> {
         let row:Option<(String,String,String,String)>=sqlx::query_as("WITH pick AS (SELECT * FROM app.cli_tasks WHERE wid=app.current_wid() AND kind=$1 AND ($2::text IS NULL OR source_key=$2)
- AND ((state IN ('pending','unknown') AND due_at<=$3) OR (state='running' AND updated_at<$3-120000))
+ AND ((state IN ('pending','unknown') AND due_at<=$3) OR (state='running' AND updated_at<$3::bigint-120000))
  ORDER BY due_at,source_key LIMIT 1 FOR UPDATE SKIP LOCKED)
  UPDATE app.cli_tasks t SET state='running',attempts=t.attempts+1,updated_at=$3 FROM pick p WHERE t.wid=p.wid AND t.source_key=p.source_key AND t.kind=p.kind
  RETURNING t.session_key,t.source_key,t.input,p.state")
@@ -213,7 +213,7 @@ impl PgWrite {
             .ok()
             .map(|v| c.encrypt_json(v))
             .transpose()?;
-        let n=sqlx::query("UPDATE app.cli_tasks SET state=$3,result=$4,updated_at=$5,due_at=$5+30000 WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='running'")
+        let n=sqlx::query("UPDATE app.cli_tasks SET state=$3,result=$4,updated_at=$5,due_at=$5::bigint+30000 WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='running'")
  .bind(&t.kind).bind(&t.source).bind(state).bind(body).bind(now).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() == 0 {
             return Err(CoreError::Conflict);

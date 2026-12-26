@@ -173,15 +173,18 @@ impl Hub {
             .await?
             .devices(&self.gateway()?.owner, None)
             .await?;
-        let links = self.links()?;
-        Ok(devices
-            .into_iter()
-            .filter(|d| d.status == "bound")
-            .map(|d| {
-                let l = links.get(&d.id);
-                json!({"id":d.id,"name":d.name,"online":l.is_some(),"cliAgents":l.map(|l|&l.cap)})
-            })
-            .collect())
+        let g = self.gateway()?;
+        let mut tx = self.0.store.read(ctx).await?;
+        let mut views = vec![];
+        for d in devices.into_iter().filter(|d| d.status == "bound") {
+            let l = self.links()?.get(&d.id).map(|l| l.cap.clone());
+            let mut v = json!({"id":d.id,"name":d.name,"online":l.is_some(),"cliAgents":l});
+            if l.is_none() && g.ports.views.wakeable(&mut tx, &d.id).await? {
+                v["wakeable"] = json!(true)
+            }
+            views.push(v)
+        }
+        Ok(views)
     }
     pub(super) async fn query(
         &self,
@@ -343,6 +346,43 @@ impl Hub {
             Some(_) => return Err(CoreError::Invalid),
             None => ctx.request_id().to_string(),
         };
+        if matches!(
+            path,
+            "sessions/rename"
+                | "sessions/delete"
+                | "sessions/restore"
+                | "sessions/archive"
+                | "interrupt"
+                | "queue/resume"
+        ) {
+            let by_id = !b["key"].is_string();
+            let reference = ["key", "id", "workbenchId", "parentId"]
+                .into_iter()
+                .find_map(|k| b[k].as_str())
+                .ok_or(CoreError::Invalid)?;
+            let wb = self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_board_ref(reference)
+                .await?;
+            let versioned = path.starts_with("sessions/");
+            if versioned && by_id && b.get("expectedVersion").is_none() {
+                return Err(CoreError::Invalid);
+            }
+            if let Some(w) = wb {
+                if versioned
+                    && let Some(ver) = b.get("expectedVersion")
+                    && ver != &w["version"]
+                {
+                    return Err(CoreError::Conflict);
+                }
+                b["key"] = w["session_key"].clone();
+            } else if by_id {
+                return Err(CoreError::NotFound);
+            }
+        }
         let key = b["key"].as_str().unwrap_or("").to_owned();
         let c = &self.0.cipher;
         match path {
@@ -370,16 +410,19 @@ impl Hub {
             }),
             "start" | "continue" => {
                 let mut args = select(&b, &["model", "effort", "permissions", "accountId"]);
+                if let Some(obj) = args.as_object_mut() {
+                    obj.retain(|_, v| !v.is_null() && v != "");
+                }
+                if args["permissions"] == "auto"
+                    && (b["engine"] == "claude" || key.contains(":claude:"))
+                {
+                    args["permissions"] = json!("ask")
+                }
                 let d = if path == "start" {
                     let d = string(&b, "deviceId")?;
                     let engine = string(&b, "engine")?;
                     let cwd = string(&b, "cwd")?;
-                    if !ENGINES.contains(&engine)
-                        || cwd.len() > 4096
-                        || !(cwd.starts_with('/')
-                            || cwd.starts_with(r"\\")
-                            || cwd.as_bytes().get(1) == Some(&b':'))
-                    {
+                    if !ENGINES.contains(&engine) || !valid_cwd(cwd) {
                         return Err(CoreError::Invalid);
                     }
                     for k in [
@@ -412,8 +455,47 @@ impl Hub {
                 let v = self.op(ctx, &source, d, path, args, call).await?;
                 Ok(select(&v, &["key", "cwd"]))
             }
+            "steer-waiting" if b.get("entryId").is_some() && b["questionId"].is_string() => {
+                let mut tx = self.write(ctx, call).await?;
+                let result = tx.cli_edit("queue/steer", &b, c).await?;
+                tx.commit().await?;
+                Ok(result)
+            }
             "send" | "regenerate" | "steer-waiting" => {
                 let (d, r) = split(&key)?;
+                if path == "steer-waiting" {
+                    if b["questionId"].is_string() == (b["interruptWaiting"] == true) {
+                        return Err(CoreError::Invalid);
+                    }
+                    if b["interruptWaiting"] == true {
+                        if b.get("entryId").is_some() {
+                            return Err(CoreError::Invalid);
+                        }
+                        let req = string(&b, "requestId")?;
+                        let interrupted = self
+                            .op(
+                                ctx,
+                                &format!("waiting:{req}"),
+                                d,
+                                "interrupt",
+                                json!({"ref":r}),
+                                call,
+                            )
+                            .await?;
+                        if interrupted["outcome"] != "interrupted"
+                            || !self
+                                .0
+                                .store
+                                .read(ctx)
+                                .await?
+                                .cli_requests(Some(&key), c)
+                                .await?
+                                .is_empty()
+                        {
+                            return Err(err(CliErrorCode::TurnChanged));
+                        }
+                    }
+                }
                 let text = string(&b, "text")?;
                 if text.len() > 32768 {
                     return Err(CoreError::TooLarge);
@@ -436,7 +518,11 @@ impl Hub {
                     if b["questionId"].is_string() == (b["interruptWaiting"] == true) {
                         return Err(CoreError::Invalid);
                     }
-                    b["delivery"] = json!("steer");
+                    b["delivery"] = if b["interruptWaiting"] == true {
+                        json!("send")
+                    } else {
+                        json!("steer")
+                    };
                 }
                 let mut safe = select(
                     &b,
@@ -458,16 +544,27 @@ impl Hub {
                 }
                 self.submit(ctx, &key, &safe, call).await
             }
-            "compact" | "interrupt" => {
-                let (d, r) = split(&key)?;
-                let mut args = json!({"ref":r});
-                if path == "compact" {
-                    args["requestedAt"] = json!(now_ms());
-                    if let Some(v) = b.get("instructions") {
-                        args["instructions"] = v.clone()
+            "compact" => {
+                let (device, _) = split(&key)?;
+                {
+                    let links = self.links()?;
+                    let l = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
+                    if !l.ready {
+                        return Err(CoreError::Busy);
+                    }
+                    if !l.cap.has("compact") {
+                        return Err(err(CliErrorCode::CliMissing));
                     }
                 }
-                self.op(ctx, &source, d, path, args, call).await
+                let mut tx = self.write(ctx, call).await?;
+                let queue = tx.cli_compact(&key, &b, c).await?;
+                tx.commit().await?;
+                self.emit(json!({"type":"queue","queue":queue}));
+                Ok(json!({"queue":queue}))
+            }
+            "interrupt" => {
+                let (d, r) = split(&key)?;
+                self.op(ctx, &source, d, path, json!({"ref":r}), call).await
             }
             "answer" => {
                 let id = string(&b, "id")?;
@@ -502,7 +599,15 @@ impl Hub {
             p if p.starts_with("queue/") => {
                 let mut tx = self.write(ctx, call).await?;
                 let v = tx.cli_edit(path, &b, c).await?;
+                let changed = if let Some(id) = b["entryId"].as_str() {
+                    tx.cli_queue_key(id).await?
+                } else {
+                    Some(key.clone())
+                };
                 tx.commit().await?;
+                if let Some(k) = changed {
+                    self.publish_queue(&k).await?
+                }
                 Ok(v)
             }
             _ => {
@@ -529,8 +634,49 @@ impl Hub {
                 let mut tx = self.write(ctx, call).await?;
                 let v = tx.cli_mark(path, &b).await?;
                 tx.commit().await?;
+                if v.get("session").is_some() {
+                    if path == "sessions/delete" {
+                        let (d, _) = split(&key)?;
+                        if let Some(link) = self.links()?.get_mut(d) {
+                            link.sessions.remove(&key);
+                        }
+                        self.emit(json!({"type":"list.delta","upserts":[],"removes":[key]}));
+                    }
+                    let sessions = self.0.store.read(ctx).await?.cli_board().await?;
+                    self.emit(json!({"type":"workbench","sessions":sessions}));
+                }
                 Ok(v)
             }
+        }
+    }
+}
+pub(super) fn valid_cwd(v: &str) -> bool {
+    if v.is_empty() || v.encode_utf16().count() > 4096 || v.contains('\0') {
+        return false;
+    }
+    let b = v.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
+        return true;
+    }
+    if b.len() >= 2 && b[..2].iter().all(|b| matches!(*b, b'/' | b'\\')) {
+        let mut parts = v[2..].split(['/', '\\']);
+        return parts
+            .next()
+            .is_some_and(|host| !host.is_empty() && !host.starts_with(['.', '?']))
+            && parts.next().is_some_and(|share| !share.is_empty());
+    }
+    v.starts_with('/')
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn absolute_directories() {
+        for path in ["/", "/tmp", r"C:\work", r"\\host\share"] {
+            assert!(valid_cwd(path))
+        }
+        for path in ["", "x:foo", "//", "//host", "..", "a\0b"] {
+            assert!(!valid_cwd(path))
         }
     }
 }

@@ -113,12 +113,23 @@ impl PgWrite {
  .bind(&key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
             meta["liveIn"] = json!(live);
         }
+        if let Some(key) = &key
+            && !matches!(req.op, "interrupt" | "stop_session")
+        {
+            sqlx::query("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
+            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1 AND status='sent' AND op NOT IN ('interrupt','stop_session'))").bind(key).fetch_one(self.connection()).await.map_err(db_error)?;
+            if busy {
+                return Err(CoreError::Busy);
+            }
+        }
         let now = now_ms();
         sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,'sent',$6,$7)")
  .bind(&id).bind(req.device).bind(&key).bind(req.op).bind(meta.to_string()).bind(req.actor).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO app.cli_op_receipts(wid,source_key,fingerprint,op_id,socket,deadline) VALUES(app.current_wid(),$1,$2,$3,$4,$5)")
  .bind(req.source).bind(fp).bind(&id).bind(req.socket).bind(now+req.timeout).execute(self.connection()).await.map_err(db_error)?;
-        if matches!(req.op, "stop_session" | "interrupt") {
+        if req.op == "stop_session"
+            || req.op == "interrupt" && req.source.starts_with("user:interrupt:")
+        {
             sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='stopped',updated_at=$2 WHERE wid=app.current_wid() AND session_key=$1").bind(&key).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
         Ok(Reservation::New(id))
@@ -171,12 +182,23 @@ impl PgWrite {
         }
         let now = now_ms();
         sqlx::query("UPDATE app.cli_agent_ops SET status=$2,error_code=$3,finished_at=$4,session_key=$5 WHERE wid=app.current_wid() AND id=$1").bind(id).bind(state).bind(code).bind(now).bind(&target).execute(self.connection()).await.map_err(db_error)?;
+        if op == "answer"
+            && ok
+            && !uncertain
+            && let Some(card) = args["id"].as_str()
+        {
+            sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='user' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
+        }
         if !uncertain {
             sqlx::query("UPDATE app.cli_op_receipts SET reply=$2 WHERE wid=app.current_wid() AND op_id=$1 AND reply IS NULL").bind(id).bind(cipher.encrypt_json(&reply)?).execute(self.connection()).await.map_err(db_error)?;
         }
         let wb:Option<String>=sqlx::query_scalar("UPDATE app.cli_agent_outbox SET status=$2,error_code=$3,updated_at=$4,version=version+1 WHERE wid=app.current_wid() AND op_id=$1 AND status IN ('claimed','uncertain') RETURNING workbench_id")
- .bind(id).bind(if uncertain{"uncertain"}else if ok{"sent"}else{"failed"}).bind(code).bind(now).fetch_optional(self.connection()).await.map_err(db_error)?;
+ .bind(id).bind(if uncertain{"uncertain"}else if ok&&op=="compact"{"confirmed"}else if ok{"sent"}else{"failed"}).bind(code).bind(now).fetch_optional(self.connection()).await.map_err(db_error)?;
         if let Some(wb) = wb {
+            if status == "unknown" && ok && !uncertain {
+                self.cli_clear_pause(&wb, op != "compact").await?;
+                return Ok(valid);
+            }
             sqlx::query("UPDATE app.cli_agent_queue_state SET paused=$2,pause_reason=$3,updated_at=$4 WHERE wid=app.current_wid() AND workbench_id=$1 AND (pause_reason IS NULL OR pause_reason='uncertain')")
  .bind(wb).bind(i64::from(uncertain||!ok)).bind(if uncertain{Some("uncertain")}else if !ok{Some("failed")}else{None}).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
@@ -189,9 +211,9 @@ impl PgWrite {
  ORDER BY o.created_at,o.id LIMIT 100 FOR UPDATE OF o SKIP LOCKED)
  UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2 WHERE wid=app.current_wid() AND id IN(SELECT id FROM expired)")
  .bind(restart).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        let m=sqlx::query("WITH lost AS (SELECT q.id FROM app.cli_agent_outbox q LEFT JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id WHERE q.wid=app.current_wid() AND q.status='claimed' AND (o.status='unknown' OR (o.id IS NULL AND ($1 OR q.updated_at<$2-300000))) ORDER BY q.created_at,q.id LIMIT 100 FOR UPDATE OF q SKIP LOCKED),
+        let m=sqlx::query("WITH lost AS (SELECT q.id FROM app.cli_agent_outbox q LEFT JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id WHERE q.wid=app.current_wid() AND q.status='claimed' AND (o.status='unknown' OR (o.id IS NULL AND ($1 OR q.updated_at<$2::bigint-300000))) ORDER BY q.created_at,q.id LIMIT 100 FOR UPDATE OF q SKIP LOCKED),
  changed AS (UPDATE app.cli_agent_outbox SET status='uncertain',version=version+1,updated_at=$2 WHERE wid=app.current_wid() AND id IN(SELECT id FROM lost) RETURNING workbench_id)
- UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='uncertain',updated_at=$2 WHERE wid=app.current_wid() AND workbench_id IN(SELECT workbench_id FROM changed)")
+ UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='uncertain',updated_at=$2 WHERE wid=app.current_wid() AND (pause_reason IS NULL OR pause_reason IN ('failed','uncertain')) AND workbench_id IN(SELECT workbench_id FROM changed)")
  .bind(restart).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         Ok(n == 100 || m == 100)
     }

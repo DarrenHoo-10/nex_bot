@@ -90,7 +90,7 @@ impl PgWrite {
     }
     pub async fn cli_clean_images(&mut self) -> Result<bool> {
         self.attachment_lock().await?;
-        let n:i64=sqlx::query_scalar("WITH gone AS (DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND id IN (SELECT id FROM app.cli_agent_images WHERE wid=app.current_wid() AND published=0 AND created_at<$1-86400000 AND NOT EXISTS(SELECT FROM app.cli_history_images WHERE wid=app.current_wid() AND file_id=cli_agent_images.id) ORDER BY created_at,id LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING object_key),
+        let n:i64=sqlx::query_scalar("WITH gone AS (DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND id IN (SELECT id FROM app.cli_agent_images WHERE wid=app.current_wid() AND published=0 AND created_at<$1::bigint-86400000 AND NOT EXISTS(SELECT FROM app.cli_history_images WHERE wid=app.current_wid() AND file_id=cli_agent_images.id) ORDER BY created_at,id LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING object_key),
  queued AS (INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at) SELECT app.current_wid(),object_key,$1 FROM gone WHERE object_key IS NOT NULL ON CONFLICT DO NOTHING) SELECT count(*) FROM gone").bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
         Ok(n == 64)
     }

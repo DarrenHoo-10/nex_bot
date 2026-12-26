@@ -130,13 +130,24 @@ impl PgWrite {
             "sessions/rename" | "sessions/archive" | "sessions/restore" | "sessions/delete" => {
                 let key = field(b, "key")?;
                 let id = self.cli_board_id(key).await?;
+                let expected = b.get("expectedVersion").map(counter).transpose()?;
+                if expected.is_some_and(|n| n < 1) {
+                    return Err(CoreError::Conflict);
+                }
                 let title = if action == "sessions/rename" {
-                    Some(field(b, "title")?)
+                    let title = field(b, "title")?.trim();
+                    if title.is_empty() || title.encode_utf16().count() > 200 {
+                        return Err(CoreError::Invalid);
+                    }
+                    Some(title)
                 } else {
                     None
                 };
-                sqlx::query("UPDATE app.cli_agent_workbench SET title=coalesce($2,title),archived=CASE WHEN $3='sessions/archive' THEN 1 WHEN $3='sessions/restore' THEN 0 ELSE archived END,deleted_at=CASE WHEN $3='sessions/delete' THEN $4 ELSE deleted_at END,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1")
- .bind(&id).bind(title).bind(action).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                let n=sqlx::query("UPDATE app.cli_agent_workbench SET title=coalesce($2,title),archived=CASE WHEN $3='sessions/archive' THEN 1 WHEN $3='sessions/restore' THEN 0 ELSE archived END,deleted_at=CASE WHEN $3='sessions/delete' THEN $4 ELSE deleted_at END,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND ($5::bigint IS NULL OR version=$5)")
+ .bind(&id).bind(title).bind(action).bind(now).bind(expected).execute(self.connection()).await.map_err(db_error)?;
+                if n.rows_affected() != 1 {
+                    return Err(CoreError::Conflict);
+                }
                 if action == "sessions/delete" {
                     for sql in [
                         "DELETE FROM app.cli_agent_notes WHERE wid=app.current_wid() AND workbench_id=$1",
@@ -161,6 +172,17 @@ impl PgWrite {
                             .map_err(db_error)?;
                     }
                 }
+                let session = self
+                    .cli_board()
+                    .await?
+                    .into_iter()
+                    .find(|v| v["id"] == id)
+                    .ok_or(CoreError::NotFound)?;
+                return Ok(if action == "sessions/delete" {
+                    json!({"session":session,"deleted":true,"deletedKeys":[key]})
+                } else {
+                    json!({"session":session})
+                });
             }
             _ => return Err(CoreError::Invalid),
         }

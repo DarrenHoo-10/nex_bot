@@ -281,6 +281,7 @@ impl Viewer {
                 let mut frames =
                     partition(json!({"type":"list","sessions":sessions,"devices":devices}))?;
                 let mut tx = h.0.store.read(ctx).await?;
+                frames.extend(partition(tx.cli_attention().await?)?);
                 let wb = tx.cli_board().await?;
                 frames.extend(partition(json!({"type":"workbench","sessions":wb}))?);
                 frames.extend(partition(json!({"type":"summary","paused":tx.cli_paused().await?,"running":sessions.iter().filter(|s|s["state"]=="running").count(),"waiting":sessions.iter().filter(|s|s["state"]=="waiting").count()}))?);

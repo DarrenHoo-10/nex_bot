@@ -87,6 +87,7 @@ impl PgWrite {
  "DELETE FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND legacy_seq IN
  (SELECT legacy_seq FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 ORDER BY seq DESC,ts DESC,legacy_seq DESC OFFSET 300)"
  }).bind(key).execute(self.connection()).await.map_err(db_error)?;
+        self.cli_confirm_items(key, items, cipher).await?;
         Ok(true)
     }
 }
