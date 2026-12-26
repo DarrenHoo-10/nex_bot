@@ -11,12 +11,15 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import com.nexorai.nexbot.core.ApprovalRow
 import com.nexorai.nexbot.core.BotRow
 import com.nexorai.nexbot.core.MessageRow
@@ -187,10 +190,21 @@ class ScreenRenderTest {
         compose.onNodeWithText("使用 Google 继续").assertExists()
         compose.onNodeWithText("使用 Apple 继续").assertExists()
         compose.onNodeWithText("去注册").assertExists().performClick()
-        compose.onNodeWithText("隐私政策").assertExists().performClick()
-        compose.runOnIdle {
-            assertEquals(listOf(RegisterUrl, "$DefaultOrigin/privacy.html"), opened)
-        }
+        compose.onNodeWithText("注册 NexBot").assertExists()
+        compose.onNode(emailTab).assertIsSelected()
+        compose.onNodeWithText("昵称").assertExists()
+        compose.onNodeWithText("邮箱验证码").assertExists()
+        compose.onNodeWithText("创建账号").assertExists()
+        compose.onNodeWithText("邀请码").assertDoesNotExist()
+        compose.onNodeWithText("使用 Google 继续").assertExists()
+        compose.onNodeWithText("使用 Apple 继续").assertExists()
+        compose.onNodeWithText("隐私政策").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf("$DefaultOrigin/privacy.html"), opened) }
+        compose.onNode(phoneTab).performScrollTo().performClick()
+        compose.onNodeWithText("短信验证码").assertExists()
+        compose.onNodeWithText("继续").assertExists()
+        compose.onNodeWithText("直接登录").performScrollTo().performClick()
+        compose.onNode(emailTab).assertIsSelected()
         save("connect-email")
 
         compose.onNode(phoneTab).performClick()
@@ -205,6 +219,64 @@ class ScreenRenderTest {
         compose.onNode(emailTab).performClick()
         compose.onNode(emailTab).assertIsSelected()
         compose.onNodeWithContentDescription("显示密码").assertExists()
+    }
+
+    @Test
+    fun `email registration keeps a draft across tabs and returns to login with only the email`() {
+        val origin = "https://other.example.test"
+        var loginCount = 0
+        var submitted = false
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(
+                        phase = Repository.Phase.Login,
+                        connection = StoredConnection(origin = origin, account = ""),
+                        loginMethods = listOf("password", "sms"), loginMethodsFor = origin,
+                    ),
+                    onLogin = { _, _, _ -> loginCount++ },
+                    onRequestRegistrationCode = { core, address, invite ->
+                        assertEquals(origin, core)
+                        assertEquals("new@example.test", address)
+                        assertEquals(null, invite)
+                    },
+                    onRegisterEmail = { core, name, address, code, password, invite ->
+                        assertEquals(origin, core)
+                        assertEquals("林", name)
+                        assertEquals("new@example.test", address)
+                        assertEquals("012345", code)
+                        assertEquals(" synthetic ", password)
+                        assertEquals(null, invite)
+                        submitted = true
+                    },
+                )
+            }
+        }
+        val fields = compose.onAllNodes(hasSetTextAction())
+        compose.onNodeWithText("去注册").performClick()
+        fields[0].performTextInput("林")
+        fields[1].performTextInput("new@example.test")
+        compose.onNodeWithText("获取验证码").performClick()
+        compose.onNodeWithText("秒后重发", substring = true).assertExists()
+        fields[2].performTextInput("012345")
+        fields[3].performTextInput(" synthetic ")
+        compose.onNodeWithText("手机号").performScrollTo().performClick()
+        fields[0].performTextInput("13800000000")
+        compose.onNodeWithText("邮箱").performClick()
+        compose.onNodeWithText("秒后重发", substring = true).assertExists()
+        compose.onNodeWithText("创建账号").performScrollTo().performClick()
+        compose.onNodeWithText("注册成功").assertExists()
+        compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+        compose.onNodeWithText("返回 NexBot 登录").performClick()
+        compose.onNodeWithText("new@example.test").assertExists()
+        compose.onNodeWithText("输入密码").assertExists()
+        compose.runOnIdle {
+            assertTrue(submitted)
+            assertEquals(0, loginCount)
+        }
+        compose.onNodeWithText("去注册").performClick()
+        compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        compose.onNodeWithText("登录 NexBot").assertExists()
     }
 
     @Test

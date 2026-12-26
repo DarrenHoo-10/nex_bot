@@ -7,6 +7,7 @@ const fixture = vi.hoisted(() => ({
   api: vi.fn(),
   desktop: undefined as undefined | {
     mode: string;
+    openExternal?: ReturnType<typeof vi.fn>;
     checkSessionAuth?: ReturnType<typeof vi.fn>;
     stopDevice?: ReturnType<typeof vi.fn>;
     forgetLogin?: ReturnType<typeof vi.fn>;
@@ -254,6 +255,31 @@ it("opens the standalone registration page from the homepage and defaults to ema
   await navigate("#login");
   expect(host.querySelector(".registration-screen")).toBeNull();
   expect(host.querySelector(".home-auth .login-tabs [aria-pressed=true]")?.textContent).toBe("邮箱");
+});
+
+it("keeps registration inside the desktop fallback and returns only the email to login", async () => {
+  const openExternal = vi.fn();
+  fixture.desktop = { mode: "client", openExternal };
+  fixture.api.mockImplementation(async route => {
+    if (route === "client/identity") return { loginMethods: ["password"] };
+    if (route === "auth/register") return { status: "registered" };
+    return { authenticated: false, initialized: true };
+  });
+  await render();
+  expect(host.querySelector(".login-signup a")?.getAttribute("href")).toBe("#register");
+  await navigate("#register");
+  const field = (name: string) => host.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+  field("email").value = "new@example.test";
+  field("displayName").value = "新用户";
+  field("code").value = "123456";
+  field("password").value = "synthetic-password";
+  await act(async () => host.querySelector<HTMLFormElement>(".login-form")!.requestSubmit());
+  expect(host.querySelector("h1")?.textContent).toBe("注册成功");
+  await navigate("#login");
+  expect(field("email").value).toBe("new@example.test");
+  expect(field("password").value).toBe("");
+  expect(field("code")).toBeNull();
+  expect(openExternal).not.toHaveBeenCalled();
 });
 
 it("focuses the email input when the login dialog opens instead of leaving focus on the close button (U7)", async () => {

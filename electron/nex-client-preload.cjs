@@ -37,6 +37,8 @@ contextBridge.exposeInMainWorld("nex", {
   },
   connect: (settings) => ipcRenderer.invoke("client:connect", settings),
   loginMethods: (origin) => ipcRenderer.invoke("client:login-methods", origin),
+  requestRegistrationCode: (fields) => ipcRenderer.invoke("client:registration", "code", fields),
+  registerEmail: (fields) => ipcRenderer.invoke("client:registration", "create", fields),
   startLogin: (settings) => ipcRenderer.invoke("client:login-start", settings),
   cancelLogin: () => ipcRenderer.invoke("client:cancel-login"),
   connection: () => ipcRenderer.invoke("client:connection"),

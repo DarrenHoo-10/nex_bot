@@ -174,7 +174,7 @@ function coreOrigin(value) {
 async function request(address, route, data, token) {
   const response = await fetch(address + route, { method: data ? "POST" : "GET", headers: { ...(data ? { "Content-Type": "application/json" } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) }, ...(data ? { body: JSON.stringify(data) } : {}), redirect: "error", signal: AbortSignal.timeout(15_000) });
   const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error ?? "无法连接 Core"), { status: response.status });
+  if (!response.ok) throw Object.assign(new Error(result.error ?? "无法连接 Core"), { status: response.status, inviteRequired: response.status === 409 && result.code === "invite_required" });
   return result;
 }
 // The cookie has no expiry, so Chromium never writes the token to disk (it is restored from connection.bin).
@@ -268,7 +268,7 @@ function webUrl(value) {
   } catch { return undefined; }
 }
 /** What this client offers, in display order. Native `apple` belongs to the Apple apps only. */
-const CLIENT_LOGIN_METHODS = ["sms", "password", "browser:google", "browser:apple"];
+const CLIENT_LOGIN_METHODS = ["password", "sms", "browser:google", "browser:apple"];
 /** Core's `loginMethods` narrowed to the ones shown here; an old, unlinked or unreachable Core keeps email and password. */
 function shownLoginMethods(identity) {
   const offered = identity?.version === 1 && identity.loginRequired === true && identity.initialized && Array.isArray(identity.loginMethods) ? identity.loginMethods : [];
@@ -1220,6 +1220,31 @@ else {
     ipcMain.handle("client:login-methods", async (event, value) => {
       validate(event, true);
       try { return shownLoginMethods(await request(coreOrigin(value || defaultOrigin), "/api/client/identity")); } catch { return ["password"]; }
+    });
+    // Registration never applies a session. Only the bundled connection page can submit these fields.
+    ipcMain.handle("client:registration", async (event, action, fields) => {
+      validate(event, true);
+      const create = action === "create";
+      if ((!create && action !== "code") || typeof fields?.email !== "string" ||
+          (fields.invite !== undefined && typeof fields.invite !== "string") ||
+          (create && !["displayName", "code", "password"].every(key => typeof fields[key] === "string"))) {
+        throw new Error("请检查填写的注册信息");
+      }
+      const address = coreOrigin(saved?.origin ?? targetOrigin ?? defaultOrigin), epoch = loginEpoch;
+      if (fixtureMode && !isPrivateOrigin(address)) throw new Error("Fixture mode only allows loopback or private-network Core origins");
+      await accountIdentity(address, "password", epoch);
+      const data = { email: fields.email.trim(), ...(fields.invite?.trim() && { invite: fields.invite.trim() }) };
+      if (create) Object.assign(data, { displayName: fields.displayName.trim(), code: fields.code.trim(), password: fields.password });
+      const expected = create ? "registered" : "accepted";
+      try {
+        const result = await request(address, create ? "/api/auth/register" : "/api/auth/register/code", data);
+        if (epoch !== loginEpoch) throw cancelled;
+        if (result?.status !== expected) throw new Error("注册暂时不可用，请稍后重试");
+        return { status: expected };
+      } catch (error) {
+        if (error.inviteRequired) return { status: "invite_required" };
+        throw error;
+      }
     });
     // Texts a login code or opens the system browser; client:connect then finishes the sign-in with the same method.
     ipcMain.handle("client:login-start", async (event, settings) => {
