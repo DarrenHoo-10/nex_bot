@@ -191,6 +191,133 @@ async fn outage_beyond_all_backoffs_drains_each_peer_in_original_order() {
 }
 
 #[tokio::test]
+async fn deleted_isolated_offline_and_paused_legacy_queues_do_not_block_other_workspaces() {
+    use axum::http::StatusCode;
+    let run = |db: Database| async move {
+        let receiver = Arc::new(Receiver::default());
+        receiver.offline.store(true, SeqCst);
+        let peer = receiver.clone();
+        let node = Router::new().fallback(move |h: HeaderMap| {
+            let peer = peer.clone();
+            async move {
+                let proof = Proof::decode(
+                    h[ENVELOPE].to_str().unwrap(),
+                    h[SIGNATURE].to_str().unwrap(),
+                )
+                .unwrap();
+                let env: core_wire::internal::RouteEnvelope =
+                    serde_json::from_slice(proof.signed().raw).unwrap();
+                let id = env.session_id.unwrap_or_else(|| "hold".into());
+                if id == "offline" && peer.offline.load(SeqCst) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+                }
+                if id == "rejected" {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"rejected":env.request_id,"reason":"invalid"})),
+                    );
+                }
+                peer.received.lock().await.push(id);
+                (StatusCode::OK, Json(json!({"ok":true})))
+            }
+        });
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let held = *f.g.network.legacy.iter().next().unwrap();
+        let [offline, deleted, paused, healthy, stuck] = std::array::from_fn(|_| Uuid::new_v4());
+        f.g.network
+            .enrolled
+            .write()
+            .unwrap()
+            .extend([offline, deleted, paused, healthy, stuck]);
+        let deletion = Uuid::new_v4();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        for (target, id, state) in [
+            (held, deletion, "unknown"),
+            (deleted, Uuid::new_v4(), "done"),
+            (stuck, Uuid::new_v4(), "unknown"),
+        ] {
+            tx.start_identity_effect(&id.to_string(), "delete", &target.to_string())
+                .await
+                .unwrap();
+            tx.finish_identity_effect(&id.to_string(), state)
+                .await
+                .unwrap();
+        }
+        for (target, id) in [
+            (deleted, "deleted"),
+            (held, "held"),
+            (offline, "offline"),
+            (offline, "after-offline"),
+            (paused, "rejected"),
+            (paused, "after-rejection"),
+            (stuck, "stuck"),
+            (healthy, "b1"),
+            (healthy, "b2"),
+        ] {
+            tx.queue_identity("legacy_logout", &json!([target, id, 1]).to_string())
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_effect SET attempts=9,rejection='invalid'
+            WHERE kind='legacy_logout' AND ref LIKE '%rejected%'",
+        )
+        .await;
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_effect SET attempts=10,rejection='invalid',paused=true
+            WHERE kind='legacy_logout' AND ref LIKE '%stuck%'",
+        )
+        .await;
+        edge_tick(&f, false).await;
+        // Both uncertain deletions reach the backend, although an older logout
+        // for the same workspace is waiting for them or was paused for good.
+        assert_eq!(
+            *receiver.received.lock().await,
+            ["b1", "b2", "hold", "hold"]
+        );
+        let retired: String = sqlx::query_scalar(
+            "SELECT resolution FROM control.identity_effect WHERE legacy_target=$1",
+        )
+        .bind(deleted)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(retired, "target_deleted");
+        let head:bool=sqlx::query_scalar("SELECT paused FROM control.identity_effect WHERE legacy_target=$1 ORDER BY queue_no LIMIT 1")
+            .bind(paused).fetch_one(&db.admin).await.unwrap();
+        assert!(head);
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.release_isolation(deletion, held, "fixture")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        receiver.offline.store(false, SeqCst);
+        edge_tick(&f, true).await;
+        assert_eq!(
+            *receiver.received.lock().await,
+            [
+                "b1",
+                "b2",
+                "hold",
+                "hold",
+                "held",
+                "offline",
+                "after-offline"
+            ]
+        );
+    };
+    isolated(run).await
+}
+
+#[tokio::test]
 async fn signed_refusals_pause_only_the_rejected_items_and_survive_recovery() {
     isolated(|db| async move {
         let receiver = Arc::new(Receiver::default());

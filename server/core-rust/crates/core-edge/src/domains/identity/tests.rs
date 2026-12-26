@@ -378,7 +378,7 @@ async fn fixture_settings(
         Backend::new(Endpoint::Loopback(workspace_addr), key(1), 10).unwrap(),
         Backend::new(Endpoint::Loopback(node), key(2), 10).unwrap(),
         key(3),
-        &["/api/thing/{id}"],
+        &[("GET", "/api/thing/{id}")],
     )
     .unwrap();
 
@@ -399,7 +399,7 @@ async fn fixture_settings(
             events,
             legacy: legacy_accounts,
             devices: Arc::new(Dependencies),
-            protection: ProtectionLog::memory(db.cut),
+            protection: ProtectionLog::memory(db.cut, db.wid),
             index_key: key(5),
         },
     )
@@ -2451,6 +2451,96 @@ async fn oauth_directory_tracks_both_providers_and_consumption() {
 }
 
 #[tokio::test]
+async fn image_ports_forward_the_original_transaction_and_result() {
+    use core_domain::domains::models::{Change as ModelChange, Links, network::Network};
+
+    struct Images;
+    impl ModelEvents for Images {
+        fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+        fn changed<'a>(&'a self, _: &'a mut PgWrite, _: ModelChange<'a>) -> Pending<'a, ()> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+        fn image_task<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            operation: &'a str,
+        ) -> Pending<'a, String> {
+            Box::pin(async move {
+                assert_eq!(operation, "draw");
+                tx.lock_workflow().await?;
+                Ok("task".into())
+            })
+        }
+        fn save_image<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            operation: &'a str,
+            model_id: &'a str,
+            mime: &'a str,
+            bytes: &'a [u8],
+        ) -> Pending<'a, String> {
+            Box::pin(async move {
+                assert_eq!(
+                    (operation, model_id, mime, bytes),
+                    ("draw", "model", "image/png", &b"data"[..])
+                );
+                let receipt = tx
+                    .accept_delivery(
+                        "image-test",
+                        operation,
+                        core_domain::access::RequestHash::of(bytes),
+                        "receipt",
+                    )
+                    .await?;
+                assert!(receipt.is_none());
+                Ok("receipt".into())
+            })
+        }
+    }
+    isolated(|db| async move {
+        let links = ModelLinks {
+            events: Images,
+            network: Network::Local,
+        };
+        let store = db.store().await;
+        let ctx = core_store::test_support::workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(links.image_task(&mut tx, "draw").await.unwrap(), "task");
+        assert_eq!(
+            links
+                .save_image(&mut tx, "draw", "model", "image/png", b"data")
+                .await
+                .unwrap(),
+            "receipt"
+        );
+        assert_eq!(
+            tx.accept_delivery(
+                "image-test",
+                "draw",
+                core_domain::access::RequestHash::of(b"data"),
+                "other"
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("receipt")
+        );
+        drop(tx);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.inbound_receipt WHERE source='image-test'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants() {
     use core_domain::domains::{
         devices::Identity,
@@ -2473,12 +2563,24 @@ async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants()
             network: Network::Public { exceptions: vec![] },
             events: Unused,
         };
+        let permit = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        let mut tx = f.g.store.write(&f.g.ctx, &permit).await.unwrap();
+        assert_eq!(
+            links.image_task(&mut tx, "op").await,
+            Err(CoreError::MissingService)
+        );
+        assert_eq!(
+            links
+                .save_image(&mut tx, "op", "model", "image/png", b"image")
+                .await,
+            Err(CoreError::MissingService)
+        );
+        drop(tx);
         let identity = DeviceIdentity {
             auth: f.auth.clone(),
             local_node: false,
             platform: None,
         };
-        let permit = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
         db.seed(
             &f.g.store,
             &f.g.ctx,

@@ -133,7 +133,7 @@ impl Reviewer<PgWrite> for Fixture {
 const SEED: &str =
     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');";
+INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active');";
 #[tokio::test]
 async fn click_race_revocation_expiry_and_interrupted_device() {
     async fn scenario(db: crate::postgres::fixture::Database) {

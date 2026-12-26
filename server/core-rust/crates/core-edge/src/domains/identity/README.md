@@ -6,6 +6,10 @@
 
 ## 冻结目录导入
 
+保护记录按切换批次和分区核对。G 使用 `ProtectionLog::open(dir, cut, edge_wid)`，W 使用 `open_workspace(dir, cut, wid)`。只读核对分别使用 `open_existing_edge(dir, cut, edge_wid)` 和 `open_existing(dir, cut, Some(wid))`，不创建文件或截断尾部。遇到 `Tail::Incomplete` 需保留已读记录，并暂停受影响的恢复操作。
+
+用绑定本分区的 edge 或 runtime 连接池调用 `log.reconcile(&pool, &record).await`。只有同批次同分区已冻结、日志记录完整且数据库确认没有对应封存行，才会返回 `CommitStatus::NotCommitted`。命中封存行返回 `Committed`。旧格式、错分区、数据库不可用等返回 `Unverifiable`，继续保留保护。账号注销和工作区停用均保留封存证据，不提供行删除命令。
+
 切换控制器应先建好分区和写权，将关闭的 SQLite 备份与分区 UUID、批准的账号目录键交给 `core_admin::mapping::identity::directory::prepare_directory`。账号键取旧版 JSON 数组 [issuer, subject] 的 SHA-256 小写十六进制值。参数依次为独占且权限受限的新目录、主账号 Frozen、旧区 Frozen 列表、独立批准的旧区 (UUID, 账号键) 清单、issuer、冻结时间毫秒和 G 短码索引密钥。清单须非空且与备份逐项匹配，禁止重复分区或账号。输入不能带未合并的 WAL。禁止使用运行中数据库。
 
 - G 导入用 `Prepared::snapshots(g_mappings)`，其中 g_mappings 是完整 G 源表映射，含 identity::TABLES。沿用导入内核的 Plan 和原主库密文校验。对照 Counts 的 expired、missing、sessions、resources。保存同一批次的两个文件与计数直至导入封存，续跑沿用已有文件，不重建。一次失败后不能采用半成品。
@@ -13,6 +17,8 @@
 - 旧区只读取在线路由需要的字段，不导入旧区业务表和会话密文。设备现存绑定与 Bot 令牌不轮换。旧版进程内存里的未完成 Linux 配对和连接器 OAuth 不在备份中，切换前应等用户操作结束。已绑定设备不受这项限制。
 
 ## 进程组合
+
+构造 `Network::new` 时，最后一个参数按 `(HTTP 方法, W 路径模板)` 列出已注册的路由，包括与参数路径同级的静态路径。同一路径接受多个方法时逐项列出。G 按方法选择匹配表，签名仍覆盖原始 URI。
 
 手机号登录默认关闭。需要时在 G 启动前设置 `NEXBOT_ENABLE_PHONE_LOGIN=1`，并配置与用户中心共用的服务认证密钥。仅已启用且上游支持时才在登录方式中列出短信。
 

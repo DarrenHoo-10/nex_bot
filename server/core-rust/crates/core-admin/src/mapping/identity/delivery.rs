@@ -153,6 +153,39 @@ mod tests {
     use core_store::postgres::fixture::{call, isolated};
 
     #[tokio::test]
+    async fn callback_admin_plans_use_pending_index_among_ten_thousand_rows() {
+        async fn scenario(db: core_store::postgres::fixture::Database) {
+            let store = db.store().await;
+            let ctx = core_store::test_support::workspace(db.wid, 1).0;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                INSERT INTO app.identity_callbacks(wid,kind,digest,principal,expires,version,pending,failures)
+                SELECT app.current_wid(),'github',lpad(to_hex(n),64,'0'),'fixture',10,1,n>9990,
+                    CASE WHEN n>9995 THEN 10 ELSE 0 END FROM generate_series(1,10000) n").await;
+            sqlx::query("ANALYZE app.identity_callbacks")
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            for statement in [
+                "SELECT jsonb_build_object('queue_no',queue_no,'kind',kind,'rejections',failures,'reason',coalesce(rejection,'legacy_unclassified'))
+                 FROM app.identity_callbacks WHERE wid=app.current_wid() AND pending AND failures>=10 ORDER BY queue_no",
+                "UPDATE app.identity_callbacks SET failures=0,due_ms=0,rejection=NULL WHERE wid=app.current_wid() AND pending AND failures>=10 AND queue_no=9999",
+                "UPDATE app.identity_callbacks SET failures=0,due_ms=0 WHERE wid=app.current_wid() AND pending AND failures>0 AND rejection IS NULL",
+            ]{
+                let mut tx=db.runtime.begin().await.unwrap();
+                sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.unwrap();
+                sqlx::query("SELECT control.bind_writer($1,1,$2,$3)").bind(db.cut).bind(fence.owner_boot()).bind(fence.epoch() as i64).execute(&mut *tx).await.unwrap();
+                let plan:Vec<String>=sqlx::query_scalar(&format!("EXPLAIN (ANALYZE,COSTS OFF) {statement}")).fetch_all(&mut *tx).await.unwrap();
+                let plan=plan.join("\n");
+                assert!(plan.contains("identity_callback_admin") && !plan.contains("Seq Scan on identity_callbacks"),"{plan}");
+                eprintln!("{}",plan.lines().find(|line|line.contains("identity_callback_admin")).unwrap());
+                tx.rollback().await.unwrap();
+            }
+        }
+        isolated(scenario).await
+    }
+
+    #[tokio::test]
     async fn status_is_scoped_and_only_the_current_writer_can_resume_a_paused_item() {
         const EDGE: &str = "INSERT INTO control.identity_effect
             (wid,id,kind,ref,state,updated_at,attempts,paused,rejection) VALUES
