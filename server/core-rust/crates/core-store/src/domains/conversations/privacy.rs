@@ -164,6 +164,7 @@ impl PgWrite {
              AND status<>'deleted'",&tasks);
 
         let mut work = Work::default();
+        let mut task_pages = tasks.chunks(PAGE);
         for (owner, messages) in &targets {
             work.add("message", owner, messages);
             // File and index permissions must change with the fence.
@@ -174,11 +175,29 @@ impl PgWrite {
                         Change::RevokeMessages {
                             bot: owner,
                             ids: page,
-                            tasks: &tasks,
+                            tasks: if owner == bot {
+                                task_pages.next().unwrap_or_default()
+                            } else {
+                                &[]
+                            },
                         },
                     )
                     .await?;
             }
+        }
+        // A topic can contain tasks without any published message. Copies
+        // on other bots never need another pass over the source bot's tasks.
+        for page in task_pages {
+            hooks
+                .change(
+                    self,
+                    Change::RevokeMessages {
+                        bot,
+                        ids: &[],
+                        tasks: page,
+                    },
+                )
+                .await?;
         }
         work.add("task", bot, &tasks);
         // The job insertion also advances privacy for an empty topic or

@@ -21,6 +21,10 @@ impl Hooks<PgRead, PgWrite> for Local {
         Box::pin(async move { Ok(String::new()) })
     }
     fn change<'a>(&'a self, tx: &'a mut PgWrite, change: Change<'a>) -> Pending<'a, ()> {
+        if let Change::RevokeMessages { ids, tasks, .. } = change {
+            assert!(!ids.is_empty() || !tasks.is_empty());
+            assert!(ids.len() <= 64 && tasks.len() <= 64);
+        }
         Box::pin(async move { Ok(()) })
     }
     fn destinations<'a>(&'a self, tx: &'a mut PgRead) -> Pending<'a, Vec<Value>> {
