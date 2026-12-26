@@ -5,6 +5,8 @@ mod legacy;
 pub use legacy::{LEGACY, workspace_paths};
 mod bridge;
 mod devices;
+#[cfg(all(test, feature = "compose-fixtures"))]
+mod restart;
 use crate::{
     domains::{
         self,
