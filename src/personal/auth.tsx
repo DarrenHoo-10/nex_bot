@@ -1,14 +1,13 @@
 import { userErrorText } from "../lib/http-errors";
-import type { UserNicknameQuota, UserProfile } from "../../shared/user-profile";
+import { NICKNAME_MAX_LENGTH, parseNicknameInput, type UserNicknameQuota, type UserProfile } from "../../shared/user-profile";
 import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { LogOut, UserX } from "lucide-react";
 import { NicknameField } from "./components/NicknameField";
 import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
-import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, desktop, getSessionAuthVersion, isSessionVersionNewer, resetSessionAuthVersion, updateSessionAuthVersion, type SessionAuthVersion } from "./api";
 import { clearLocalCache, purgeLocalCache } from "./local-content-cache";
-import { LoginMethods, RegistrationPage, SignupLink, type LoginSession } from "./LoginMethods";
-import { privacyPolicyUrl } from "./privacy-url";
+import { LegalFooter, LoginMethods, type LoginSession } from "./LoginMethods";
 export type { LoginSession } from "./LoginMethods";
 
 const HomePage = lazy(() => import("./HomePage").then(module => ({ default: module.HomePage })));
@@ -22,6 +21,8 @@ export interface IdentityStatus {
     nicknameIsCustom?: boolean;
     nicknameVersion?: number;
     nicknameQuota?: UserNicknameQuota;
+    needsNickname?: boolean;
+    suggestedNickname?: string;
     protocol?: string;
     deviceName?: string;
   };
@@ -45,6 +46,109 @@ function isNicknameQuota(value: unknown): value is UserNicknameQuota {
   return typeof q.used === "number" && typeof q.limit === "number" && typeof q.remaining === "number";
 }
 
+function mergeAuthenticatedStatus(
+  previous: IdentityStatus | undefined,
+  incoming: IdentityStatus,
+): IdentityStatus {
+  if (!incoming.authenticated || !previous?.authenticated) return incoming;
+  if (previous.coreId !== incoming.coreId || previous.sessionId !== incoming.sessionId) {
+    return incoming;
+  }
+  const prevAccount = previous.account;
+  const nextAccount = incoming.account;
+  if (!prevAccount || !nextAccount) return incoming;
+  const prevVersion = prevAccount.nicknameVersion;
+  const nextVersion = nextAccount.nicknameVersion;
+  const isStaleProfile =
+    typeof prevVersion === "number" && (
+      typeof nextVersion === "number"
+        ? nextVersion < prevVersion
+        : (prevAccount.needsNickname === false && nextAccount.needsNickname === true)
+    );
+  if (!isStaleProfile) return incoming;
+  return {
+    ...incoming,
+    account: {
+      ...nextAccount,
+      displayName: prevAccount.displayName,
+      nickname: prevAccount.nickname,
+      nicknameIsCustom: prevAccount.nicknameIsCustom,
+      nicknameVersion: prevAccount.nicknameVersion,
+      nicknameQuota: prevAccount.nicknameQuota,
+      needsNickname: prevAccount.needsNickname,
+      suggestedNickname: prevAccount.suggestedNickname,
+    },
+  };
+}
+
+function applyUserProfile(
+  prev: IdentityStatus | undefined,
+  profile: UserProfile,
+  expectedSession?: { coreId: string; sessionId?: string },
+): IdentityStatus | undefined {
+  if (!prev?.authenticated) return prev;
+  if (expectedSession && (prev.coreId !== expectedSession.coreId || prev.sessionId !== expectedSession.sessionId)) {
+    return prev;
+  }
+  const cur = prev.account;
+  if (
+    typeof cur?.nicknameVersion === "number" &&
+    typeof profile.version === "number" &&
+    profile.version < cur.nicknameVersion
+  ) {
+    return prev;
+  }
+  const nextNeedsNickname = profile.needsNickname === true;
+  const nextSuggestedNickname = nextNeedsNickname ? profile.suggestedNickname : undefined;
+  const sameQuota = cur?.nicknameQuota?.used === profile.quota.used
+    && cur?.nicknameQuota?.limit === profile.quota.limit
+    && cur?.nicknameQuota?.remaining === profile.quota.remaining
+    && cur?.nicknameQuota?.resetAt === profile.quota.resetAt;
+  if (
+    cur?.displayName === profile.nickname
+    && cur?.nickname === profile.nickname
+    && cur?.nicknameIsCustom === profile.isCustom
+    && cur?.nicknameVersion === profile.version
+    && (cur?.needsNickname === true) === nextNeedsNickname
+    && cur?.suggestedNickname === nextSuggestedNickname
+    && sameQuota
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    account: {
+      ...cur,
+      displayName: profile.nickname,
+      nickname: profile.nickname,
+      nicknameIsCustom: profile.isCustom,
+      nicknameVersion: profile.version,
+      nicknameQuota: profile.quota,
+      needsNickname: nextNeedsNickname,
+      suggestedNickname: nextSuggestedNickname,
+    },
+  };
+}
+
+function applyNicknameQuota(
+  prev: IdentityStatus | undefined,
+  quota: UserNicknameQuota,
+  expectedSession?: { coreId: string; sessionId?: string },
+): IdentityStatus | undefined {
+  if (!prev?.authenticated) return prev;
+  if (expectedSession && (prev.coreId !== expectedSession.coreId || prev.sessionId !== expectedSession.sessionId)) {
+    return prev;
+  }
+  return {
+    ...prev,
+    account: {
+      ...prev.account,
+      displayName: prev.account?.displayName || "NexorAI 用户",
+      nicknameQuota: quota,
+    },
+  };
+}
+
 type AccountExit = "logout" | "delete";
 const EXIT_COPY: Record<AccountExit, { title: string; detail: string; action: string; pending: string; failed: string }> = {
   logout: { title: "退出登录？", detail: "退出后需要重新登录。你的聊天和助手会保留。", action: "退出登录", pending: "正在退出…", failed: "退出未完成，请重试" },
@@ -62,6 +166,115 @@ function AccountExitConfirmation({ kind, close, confirm }: { kind: AccountExit; 
     {/* Core refuses to delete its owner account (403) with its own wording, shown as is. */}
     <div className="logout-actions"><button autoFocus disabled={pending} onClick={close}>取消</button><button className={deleting ? "danger" : "primary"} disabled={pending} onClick={() => { setPending(true); setError(""); void confirm().catch((e: unknown) => { setError(deleting ? userErrorText(e, copy.failed) : copy.failed); setPending(false); }); }}>{pending ? copy.pending : copy.action}</button></div>
   </dialog>;
+}
+
+/** Step 4 onboarding card shown after new-account sign-in until the user chooses a nickname. */
+function NicknameOnboardingCard({ suggestedNickname, onSubmit, onLogout }: {
+  suggestedNickname: string;
+  onSubmit(nickname: string): Promise<void>;
+  onLogout(): Promise<boolean>;
+}) {
+  const inputId = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const [draft, setDraft] = useState(suggestedNickname);
+  const [busy, setBusy] = useState<"" | "save" | "logout">("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    setDraft(suggestedNickname);
+    setError("");
+    inputRef.current?.focus({ preventScroll: true });
+  }, [suggestedNickname]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      setError("请输入昵称");
+      inputRef.current?.focus();
+      return;
+    }
+    let parsed: string;
+    try {
+      parsed = parseNicknameInput(draft);
+    } catch (e) {
+      setError(userErrorText(e, "请输入有效昵称"));
+      inputRef.current?.focus();
+      return;
+    }
+    setBusy("save");
+    setError("");
+    try {
+      await onSubmit(parsed);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setError(userErrorText(e, "设置昵称失败，请重试"));
+      setBusy("");
+      inputRef.current?.focus();
+    }
+  }
+
+  async function handleLogout() {
+    if (busy) return;
+    setBusy("logout");
+    setError("");
+    try {
+      const left = await onLogout();
+      if (!left && mountedRef.current) {
+        setBusy("");
+      }
+    } catch {
+      if (mountedRef.current) {
+        setError("退出未完成，请重试");
+        setBusy("");
+      }
+    }
+  }
+
+  return (
+    <section className="login-card" aria-label="设置昵称">
+      <div className="login-card-header"><BrandMark size={38} /><h1>怎么称呼你</h1></div>
+      <form className="login-form" noValidate onSubmit={(event) => void submit(event)}>
+        <div className="field">
+          <label className="field-label" htmlFor={inputId}>昵称</label>
+          <div className={error ? "input-box is-error" : "input-box"}>
+            <input
+              ref={inputRef}
+              id={inputId}
+              name="nickname"
+              type="text"
+              autoFocus
+              required
+              maxLength={NICKNAME_MAX_LENGTH}
+              autoComplete="nickname"
+              disabled={!!busy}
+              aria-invalid={error ? true : undefined}
+              placeholder="输入你的昵称"
+              value={draft}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                if (error) setError("");
+              }}
+            />
+          </div>
+        </div>
+        {error && <p className="login-error" role="alert">{error}</p>}
+        <button className="primary" disabled={!!busy}>{busy === "save" ? "正在进入…" : "进入 NexBot"}</button>
+      </form>
+      <div className="login-card-footer">
+        <button type="button" className="login-logout-link" disabled={!!busy} onClick={() => void handleLogout()}>
+          {busy === "logout" ? "正在退出…" : "退出登录"}
+        </button>
+      </div>
+    </section>
+  );
 }
 
 /** The last row of the account settings. */
@@ -101,16 +314,15 @@ export function AccountControls() {
   </section>;
 }
 
-function isHomeRoute() { return !desktop && ["#home", "#top", "#features", "#platforms", "#start", "#login"].includes(window.location.hash); }
-function isRegisterRoute() { return window.location.hash === "#register"; }
+function isHomeRoute() {
+  return !desktop && ["#home", "#top", "#features", "#platforms", "#start", "#login", "#register"].includes(window.location.hash);
+}
 
 export function LoginGate({ children, initialStatus }: { children: ReactNode; initialStatus?: Promise<IdentityStatus | undefined> }) {
   const startup = useRef(initialStatus);
   const [home, setHome] = useState(isHomeRoute);
-  const [registering, setRegistering] = useState(isRegisterRoute);
-  const [registeredEmail, setRegisteredEmail] = useState<string>();
   useEffect(() => {
-    const navigate = () => { setHome(isHomeRoute()); setRegistering(isRegisterRoute()); };
+    const navigate = () => { setHome(isHomeRoute()); };
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
@@ -124,7 +336,27 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
   const loggingOut = useRef(false);
   const returningToLogin = useRef(false);
   const checkingDenial = useRef(false);
+  const workspaceReadyConfirmedRef = useRef("");
+  const workspaceReadyInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const [verifying, setVerifying] = useState(false);
+  const requestWorkspaceReady = useCallback((key: string) => {
+    if (!key || desktop?.platform !== "win32" || !desktop.workspaceReady) return;
+    if (workspaceReadyConfirmedRef.current === key || workspaceReadyInFlightRef.current?.key === key) return;
+    const entry: { key: string; promise: Promise<void> } = { key, promise: Promise.resolve() };
+    entry.promise = Promise.resolve(desktop.workspaceReady())
+      .then((res) => {
+        const confirmed = !res || typeof res !== "object" || (res as { ready?: unknown }).ready !== false;
+        if (confirmed && checkedStatus.current?.authenticated && checkedStatus.current.account?.needsNickname !== true) {
+          const liveKey = JSON.stringify([checkedStatus.current.coreId, checkedStatus.current.sessionId]);
+          if (liveKey === key) workspaceReadyConfirmedRef.current = key;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (workspaceReadyInFlightRef.current === entry) workspaceReadyInFlightRef.current = null;
+      });
+    workspaceReadyInFlightRef.current = entry;
+  }, []);
   const refresh = useCallback(async (background = false, denied = checkingDenial.current) => {
     if (loggingOut.current || returningToLogin.current || checkInFlight.current !== undefined) return;
     if (background && Date.now() - lastCheckedAt.current < FOREGROUND_CHECK_MIN_INTERVAL) return;
@@ -163,13 +395,25 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
           const retried = await api<IdentityStatus>("auth/status").catch(() => null);
           if (current !== generation.current || loggingOut.current) return;
           if (retried?.authenticated) {
+            const prev = checkedStatus.current;
+            if (prev?.authenticated && (prev.sessionId !== retried.sessionId || prev.coreId !== retried.coreId)) {
+              clearLocalCache();
+            }
+            const merged = mergeAuthenticatedStatus(prev, retried);
+            const prevUnlockedKey = prev?.authenticated && prev.account?.needsNickname !== true
+              ? JSON.stringify([prev.coreId, prev.sessionId])
+              : "";
             checkingDenial.current = false;
             setVerifying(false);
-            checkedStatus.current = retried;
+            checkedStatus.current = merged;
             lastCheckedAt.current = Date.now();
             setFailedChecks(0);
             setError("");
-            setStatus(retried);
+            setStatus((currentStatus) => mergeAuthenticatedStatus(currentStatus, merged));
+            if (merged.account?.needsNickname !== true) {
+              const nextKey = JSON.stringify([merged.coreId, merged.sessionId]);
+              if (prevUnlockedKey === nextKey) requestWorkspaceReady(nextKey);
+            }
             return;
           }
           // Daemon confirmed session is still valid/newer: treat stale unauthenticated response as transient (S2.09).
@@ -227,11 +471,12 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
       setVerifying(false);
       const saved = checkedStatus.current;
       if (saved?.authenticated && (!result.authenticated || saved.sessionId !== result.sessionId || saved.coreId !== result.coreId)) clearLocalCache();
-      checkedStatus.current = result;
+      const merged = mergeAuthenticatedStatus(saved, result);
+      checkedStatus.current = merged;
       lastCheckedAt.current = Date.now();
       setFailedChecks(0);
-      if (result.authenticated) setError("");
-      if (!result.authenticated && desktop?.forgetLogin) {
+      if (merged.authenticated) setError("");
+      if (!merged.authenticated && desktop?.forgetLogin) {
         returningToLogin.current = true;
         try {
           const forgetRes = await desktop.forgetLogin();
@@ -249,7 +494,14 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
         }
         return;
       }
-      setStatus(result);
+      const prevUnlockedKey = saved?.authenticated && saved.account?.needsNickname !== true
+        ? JSON.stringify([saved.coreId, saved.sessionId])
+        : "";
+      setStatus((currentStatus) => mergeAuthenticatedStatus(currentStatus, merged));
+      if (merged.authenticated && merged.account?.needsNickname !== true) {
+        const nextKey = JSON.stringify([merged.coreId, merged.sessionId]);
+        if (prevUnlockedKey === nextKey) requestWorkspaceReady(nextKey);
+      }
     }
     catch (e) {
       if (current === generation.current) {
@@ -378,8 +630,8 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
     }, interval);
     return () => clearInterval(timer);
   }, [refresh, status?.authenticated, failedChecks]);
-  /** Logout and account deletion leave the same way: Core first, then this device's cache, then the login screen. */
-  async function leave(revoke: () => Promise<boolean | void>) {
+  /** Logout and account deletion leave the same way: Core first, then this device's cache, then the login screen. Returns false if kept by a newer session. */
+  async function leave(revoke: () => Promise<boolean | void>): Promise<boolean> {
     loggingOut.current = true;
     checkingDenial.current = false;
     setVerifying(false);
@@ -392,7 +644,10 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
         // ABORT immediately — NEVER call Core `/api/auth/logout`, NEVER purge cache, NEVER forgetLogin (S2.19)!
         setConfirmExit(undefined);
         window.dispatchEvent(new Event("nex-session-rotated"));
-        return;
+        loggingOut.current = false;
+        lastCheckedAt.current = -Infinity;
+        await refresh(false);
+        return false;
       }
       await purgeLocalCache();
       resetSessionAuthVersion();
@@ -401,12 +656,17 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
         if (forgetRes && typeof forgetRes === "object" && forgetRes.kept === true) {
           setConfirmExit(undefined);
           window.dispatchEvent(new Event("nex-session-rotated"));
+          loggingOut.current = false;
+          lastCheckedAt.current = -Infinity;
+          await refresh(false);
+          return false;
         }
-        return;
+        return true;
       }
       checkedStatus.current = undefined;
       setConfirmExit(undefined); setStatus(undefined); setError("");
       loggingOut.current = false; await refresh();
+      return true;
     }
     finally { loggingOut.current = false; }
   }
@@ -417,99 +677,141 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
     await api("auth/logout", {});
   });
   // Core has already revoked every session of the deleted account; logout only clears this browser's cookie.
-  const deleteAccount = () => leave(async () => { await api("account/delete", { confirm: "DELETE" }); await api("auth/logout", {}).catch(() => {}); });
+  const deleteAccount = async () => { await leave(async () => { await api("account/delete", { confirm: "DELETE" }); await api("auth/logout", {}).catch(() => {}); }); };
+  const clearAuthError = useCallback(() => setError(""), []);
+  const workspaceReadyKey = status?.authenticated && status.account?.needsNickname !== true
+    ? JSON.stringify([status.coreId, status.sessionId])
+    : "";
+  useEffect(() => {
+    if (!workspaceReadyKey) {
+      workspaceReadyConfirmedRef.current = "";
+      return;
+    }
+    if (workspaceReadyConfirmedRef.current && workspaceReadyConfirmedRef.current !== workspaceReadyKey) {
+      workspaceReadyConfirmedRef.current = "";
+    }
+    requestWorkspaceReady(workspaceReadyKey);
+    if (desktop?.platform !== "win32") return;
+    const retryReady = () => {
+      if (document.visibilityState !== "hidden") requestWorkspaceReady(workspaceReadyKey);
+    };
+    window.addEventListener("online", retryReady);
+    window.addEventListener("nex-session-rotated", retryReady);
+    document.addEventListener("visibilitychange", retryReady);
+    return () => {
+      window.removeEventListener("online", retryReady);
+      window.removeEventListener("nex-session-rotated", retryReady);
+      document.removeEventListener("visibilitychange", retryReady);
+    };
+  }, [workspaceReadyKey, requestWorkspaceReady]);
   /** Every sign-in method ends here with Core's login result, exactly as the password path always has. */
   async function finish(session: LoginSession) {
     await desktop?.rememberLogin?.(session);
-    setRegisteredEmail(undefined);
-    if (!desktop || isRegisterRoute()) { history.replaceState(null, "", `${location.pathname}${location.search}#workspace`); setHome(false); setRegistering(false); }
+    if (!desktop || window.location.hash === "#register" || window.location.hash === "#login") {
+      history.replaceState(null, "", `${location.pathname}${location.search}#workspace`);
+      setHome(false);
+    }
     ++generation.current;
     checkInFlight.current = undefined;
     await refresh();
   }
-  const syncUserProfile = useCallback((profile: UserProfile) => {
-    setStatus((prev) => {
-      if (!prev?.authenticated) return prev;
-      const cur = prev.account;
-      const sameQuota = cur?.nicknameQuota?.used === profile.quota.used
-        && cur?.nicknameQuota?.limit === profile.quota.limit
-        && cur?.nicknameQuota?.remaining === profile.quota.remaining
-        && cur?.nicknameQuota?.resetAt === profile.quota.resetAt;
-      if (
-        cur?.displayName === profile.nickname
-        && cur?.nickname === profile.nickname
-        && cur?.nicknameIsCustom === profile.isCustom
-        && cur?.nicknameVersion === profile.version
-        && sameQuota
-      ) {
-        return prev;
-      }
-      const next: IdentityStatus = {
-        ...prev,
-        account: {
-          ...cur,
-          displayName: profile.nickname,
-          nickname: profile.nickname,
-          nicknameIsCustom: profile.isCustom,
-          nicknameVersion: profile.version,
-          nicknameQuota: profile.quota,
-        },
-      };
-      checkedStatus.current = next;
-      return next;
-    });
+  const syncUserProfile = useCallback((profile: UserProfile, expectedSession?: { coreId: string; sessionId?: string }) => {
+    const nextChecked = applyUserProfile(checkedStatus.current, profile, expectedSession);
+    if (nextChecked !== checkedStatus.current) checkedStatus.current = nextChecked;
+    setStatus((prev) => applyUserProfile(prev, profile, expectedSession));
   }, []);
-  const syncNicknameQuota = useCallback((quota: UserNicknameQuota) => {
-    setStatus((prev) => {
-      if (!prev?.authenticated) return prev;
-      const next: IdentityStatus = {
-        ...prev,
-        account: {
-          ...prev.account,
-          displayName: prev.account?.displayName || "NexorAI 用户",
-          nicknameQuota: quota,
-        },
-      };
-      checkedStatus.current = next;
-      return next;
-    });
+  const syncNicknameQuota = useCallback((quota: UserNicknameQuota, expectedSession?: { coreId: string; sessionId?: string }) => {
+    const nextChecked = applyNicknameQuota(checkedStatus.current, quota, expectedSession);
+    if (nextChecked !== checkedStatus.current) checkedStatus.current = nextChecked;
+    setStatus((prev) => applyNicknameQuota(prev, quota, expectedSession));
   }, []);
   const updateNickname = useCallback(async (nickname: string): Promise<UserProfile> => {
+    const active = checkedStatus.current;
+    const expectedSession = active?.authenticated
+      ? { coreId: active.coreId, sessionId: active.sessionId }
+      : undefined;
     try {
       const profile = await api<UserProfile>("user/nickname", { nickname });
-      syncUserProfile(profile);
+      const live = checkedStatus.current;
+      if (expectedSession && (!live?.authenticated || live.coreId !== expectedSession.coreId || live.sessionId !== expectedSession.sessionId)) {
+        return profile;
+      }
+      syncUserProfile(profile, expectedSession);
       return profile;
     } catch (e) {
       const quota = (e as { quota?: unknown })?.quota;
-      if (isNicknameQuota(quota)) syncNicknameQuota(quota);
+      const live = checkedStatus.current;
+      if (
+        isNicknameQuota(quota)
+        && (!expectedSession || (live?.authenticated && live.coreId === expectedSession.coreId && live.sessionId === expectedSession.sessionId))
+      ) {
+        syncNicknameQuota(quota, expectedSession);
+      }
       throw e;
     }
   }, [syncUserProfile, syncNicknameQuota]);
-  if (status?.authenticated) return <Account.Provider key={JSON.stringify([status.coreId, status.sessionId])} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); }, updateNickname, syncUserProfile }}>
-    {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
-    <div inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
-    {!home && verifying && failedChecks > 0 && <main className="boot"><p role="alert">{error}</p><button onClick={() => void refresh()}>重新检查</button></main>}
-    {home && <Suspense fallback={null}><HomePage signedIn/></Suspense>}
-    {!verifying && confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
-  </Account.Provider>;
+
+  if (status?.authenticated) {
+    const providerKey = JSON.stringify([status.coreId, status.sessionId]);
+    if (status.account?.needsNickname === true) {
+      const submittedCoreId = status.coreId;
+      const submittedSessionId = status.sessionId;
+      return (
+        <Account.Provider key={providerKey} value={{ status, logout: async () => { await logout(); }, deleteAccount: async () => { setConfirmExit("delete"); }, updateNickname, syncUserProfile }}>
+          <main className="login-screen">
+            <NicknameOnboardingCard
+              suggestedNickname={status.account.suggestedNickname ?? ""}
+              onSubmit={async (nickname) => {
+                await updateNickname(nickname);
+                const live = checkedStatus.current;
+                if (!live?.authenticated || live.coreId !== submittedCoreId || live.sessionId !== submittedSessionId) {
+                  return;
+                }
+                if (!desktop && home) {
+                  history.replaceState(null, "", `${location.pathname}${location.search}#workspace`);
+                  setHome(false);
+                }
+              }}
+              onLogout={logout}
+            />
+          </main>
+        </Account.Provider>
+      );
+    }
+    return <Account.Provider key={providerKey} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); }, updateNickname, syncUserProfile }}>
+      {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
+      <div inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
+      {!home && verifying && failedChecks > 0 && <main className="boot"><p role="alert">{error}</p><button onClick={() => void refresh()}>重新检查</button></main>}
+      {home && <Suspense fallback={null}><HomePage signedIn/></Suspense>}
+      {!verifying && confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : async () => { await logout(); }}/>}
+    </Account.Provider>;
+  }
   const splash = <main className={desktop ? "boot" : "home-splash"} aria-busy="true"><LaunchMascot/></main>;
   if (loading && !status) return splash;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
-  const privacyLink = <div className="login-privacy"><a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer" onClick={(event) => {
-    if (desktop?.openExternal) {
-      event.preventDefault();
-      void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));
-    }
-  }}>隐私政策</a></div>;
-  if (registering) return <RegistrationPage finish={finish} available={!!status?.initialized} privacyLink={privacyLink}
-    onRegistered={email => { setRegisteredEmail(email); setError(""); }}/>;
-  const card = <section className="login-card"><BrandMark size={40}/><h1>登录 NexBot</h1>
-    {loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink/></>
-      : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink/></>
-        : <LoginMethods passwordOnly={!status?.initialized} initialEmail={registeredEmail} error={error} setError={setError} finish={finish}/>}
-    {privacyLink}
-  </section>;
+  const card = (
+    <section className="login-card">
+      {loading ? (
+        <>
+          <div className="login-card-header"><BrandMark size={38} /><h1>登录或注册 NexBot</h1></div>
+          <p className="login-checking" role="status">正在检查登录状态…</p>
+          {errorLine}
+          <LegalFooter onError={setError} />
+        </>
+      ) : !status?.initialized && !status?.canInitialize ? (
+        <>
+          <div className="login-card-header"><BrandMark size={38} /><h1>登录或注册 NexBot</h1></div>
+          <p className="login-subtle-copy">暂时无法登录，请稍后重试。</p>
+          <button type="button" className="login-secondary-btn" onClick={() => void refresh()}>重新检查</button>
+          {errorLine}
+          <LegalFooter onError={setError} />
+        </>
+      ) : (
+        <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish} />
+      )}
+    </section>
+  );
   // Browsers get the public homepage; desktop and Android shells keep the bare login screen.
-  if (!desktop) return <Suspense fallback={splash}><HomePage login={card}/></Suspense>;
+  if (!desktop) return <Suspense fallback={splash}><HomePage login={card} hasAuthError={Boolean(error)} onAuthClose={clearAuthError}/></Suspense>;
   return <main className="login-screen">{card}</main>;
 }

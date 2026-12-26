@@ -1267,7 +1267,7 @@ export function AgentDesktop() {
     },
   });
   const stickToBottom = transcriptScroll.followingRef;
-  useEffect(() => { void desktop?.workspaceReady?.(); }, []);
+  useEffect(() => { if (desktop?.platform !== "win32") void desktop?.workspaceReady?.(); }, []);
   const [update, setUpdate] = useState<ClientUpdateState>();
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [watchingUpdateDownload, setWatchingUpdateDownload] = useState(false);

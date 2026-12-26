@@ -3,7 +3,7 @@ import {
   MessagesSquare, Network, PanelsTopLeft, UsersRound, X,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
 import { privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
 import { DownloadCompanions, HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
@@ -193,9 +193,16 @@ function ProductFeatures() {
   </section>;
 }
 
+function isAuthHash(hash: string) {
+  return hash === "#login" || hash === "#register";
+}
+
 function focusLoginField(dialog: HTMLDialogElement) {
-  // Prefer the email field when visible, otherwise the first text field; never leave focus on the close button.
-  const field = dialog.querySelector<HTMLInputElement>('input[name="email"], input:not([type="hidden"])');
+  // Prefer the email field when visible, otherwise the first editable field; never leave focus on the close button.
+  const inputs = [...dialog.querySelectorAll<HTMLInputElement>('input:not([type="hidden"])')].filter(
+    (el) => !el.disabled && !el.readOnly && !el.closest("[hidden]"),
+  );
+  const field = inputs.find((el) => el.name === "email") ?? inputs[0];
   if (field) field.focus({ preventScroll: true });
   else dialog.focus({ preventScroll: true });
 }
@@ -205,37 +212,67 @@ function showLogin(dialog: HTMLDialogElement) {
   focusLoginField(dialog);
 }
 
-type HomePageProps = { login: ReactNode; signedIn?: false } | { login?: never; signedIn: true };
+type HomePageProps =
+  | { login: ReactNode; hasAuthError?: boolean; onAuthClose?(): void; signedIn?: false }
+  | { login?: never; hasAuthError?: never; onAuthClose?: never; signedIn: true };
 
-export function HomePage({ login, signedIn = false }: HomePageProps) {
+export function HomePage({ login, hasAuthError = false, onAuthClose, signedIn = false }: HomePageProps) {
   const downloads = useClientDownloads();
   const publishedClient = downloads && latestClientRelease(downloads);
   const published = releaseDate(publishedClient?.publishedAt);
   const dialog = useRef<HTMLDialogElement>(null);
+  const [authOpen, setAuthOpen] = useState(() => !signedIn && (isAuthHash(location.hash) || hasAuthError));
+  const [authGeneration, setAuthGeneration] = useState(0);
+  const closeAuthDialog = useCallback(() => {
+    setAuthOpen(false);
+    onAuthClose?.();
+    if (isAuthHash(location.hash)) history.replaceState(history.state, "", "#home");
+    if (dialog.current?.open) dialog.current.close();
+  }, [onAuthClose]);
   useLayoutEffect(() => {
     // The browser may resolve the QR fragment while LoginGate is still showing its splash.
     const hash = location.hash;
     if (hash === "#platforms" || hash === "#features") document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: "instant" });
   }, []);
   useEffect(() => {
+    if (!signedIn && hasAuthError) setAuthOpen(true);
+  }, [signedIn, hasAuthError]);
+  useEffect(() => {
+    if (signedIn) return;
     const node = dialog.current;
     if (!node) return;
+    if (authOpen) showLogin(node);
+    else if (node.open) node.close();
+  }, [signedIn, authOpen, authGeneration]);
+  useEffect(() => {
+    if (signedIn) return;
     const sync = () => {
-      if (location.hash === "#login") showLogin(node);
-      else if (node.open) node.close();
+      if (isAuthHash(location.hash)) {
+        setAuthOpen((prev) => {
+          if (!prev) setAuthGeneration((n) => n + 1);
+          return true;
+        });
+        if (dialog.current) showLogin(dialog.current);
+      } else {
+        setAuthOpen(false);
+        onAuthClose?.();
+        if (dialog.current?.open) dialog.current.close();
+      }
     };
-    // The gate can send a signed-in visitor back here with a session-expired error.
-    if (node.querySelector('[role="alert"]')) showLogin(node);
-    else sync();
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
-  }, [signedIn]);
+  }, [signedIn, onAuthClose]);
   function toLogin(event: MouseEvent) {
     if (!dialog.current || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
+    if (!authOpen) {
+      setAuthGeneration((n) => n + 1);
+      setAuthOpen(true);
+    }
     showLogin(dialog.current);
   }
   const webLink = signedIn ? { href: "#workspace" } : { href: "#login", onClick: toLogin, "aria-haspopup": "dialog" as const };
+  const registerLink = { href: "#register", onClick: toLogin, "aria-haspopup": "dialog" as const };
   return <div className="home">
     <a className="home-skip" href="#top">跳到正文</a>
     <header className="home-nav">
@@ -244,7 +281,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
         <div className="home-nav-actions">
           {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>
             <a {...webLink} title="使用邮箱、手机号、Google 或 Apple 登录">登录</a>
-            <a className="home-button" href="#register" title="使用邮箱、手机号、Google 或 Apple 注册">注册</a>
+            <a className="home-button" {...registerLink} title="使用邮箱、手机号、Google 或 Apple 注册">注册</a>
           </>}
         </div>
       </div>
@@ -275,13 +312,22 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
     </main>
     <footer className="home-width home-footer">
       <span><BrandMark size={26}/>NexBot · NexorAI</span>
-      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a>{!signedIn && <a href="#register">注册</a>}<a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer">隐私政策</a><a href={termsOfServiceUrl()} target="_blank" rel="noopener noreferrer">服务条款</a><a href={repo} {...external(repo)}>GitHub</a></nav>
+      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a>{!signedIn && <a {...registerLink}>注册</a>}<a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer">隐私政策</a><a href={termsOfServiceUrl()} target="_blank" rel="noopener noreferrer">服务条款</a><a href={repo} {...external(repo)}>GitHub</a></nav>
     </footer>
-    {!signedIn && <dialog id="login" className="home-auth" ref={dialog} tabIndex={-1} aria-label="登录 NexBot"
-      onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}
-      onClose={() => { if (location.hash === "#login") history.replaceState(history.state, "", "#home"); }}>
-      <div className="home-login login-screen">{login}</div>
-      <button type="button" className="home-close" aria-label="关闭登录" onClick={() => dialog.current?.close()}><X size={20}/></button>
+    {!signedIn && <dialog id="login" className="home-auth" ref={dialog} tabIndex={-1} aria-label="登录或注册 NexBot"
+      onCancel={event => {
+        if (event.currentTarget.querySelector('[aria-haspopup="listbox"][aria-expanded="true"]')) {
+          event.preventDefault();
+        }
+      }}
+      onClick={event => { if (event.target === event.currentTarget) closeAuthDialog(); }}
+      onClose={() => {
+        setAuthOpen(false);
+        onAuthClose?.();
+        if (isAuthHash(location.hash)) history.replaceState(history.state, "", "#home");
+      }}>
+      {authOpen && <div key={authGeneration} className="home-login login-screen">{login}</div>}
+      <button type="button" className="home-close" aria-label="关闭登录" onClick={closeAuthDialog}><X size={20}/></button>
     </dialog>}
   </div>;
 }

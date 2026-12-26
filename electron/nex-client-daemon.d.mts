@@ -1,3 +1,54 @@
+export function createWorkspaceFloatReadinessGate(options: {
+  isQuitting?: () => boolean;
+  getLoginEpoch: () => number;
+  getOrigin: () => string | undefined;
+  getSaved: () => { origin?: string; coreId?: string; sessionId?: string; token?: string } | undefined;
+  getDaemon?: () => {
+    sessionSnapshot?: () => {
+      state?: string;
+      origin?: string;
+      coreId?: string;
+      sessionId?: string;
+      token?: string;
+    } | null | undefined;
+  } | undefined;
+  requestAuthStatus: (origin: string, token: string) => Promise<{
+    authenticated?: boolean;
+    coreId?: string;
+    sessionId?: string;
+    account?: { needsNickname?: boolean };
+  }>;
+  onReset?: () => void;
+  onReady?: () => void;
+}): {
+  floatOrigin(): string | undefined;
+  reset(): void;
+  ensureReady(): Promise<boolean>;
+};
+
+export function createRegistrationResumeGuard(options?: {
+  getSaved?: () => { origin?: string; coreId?: string; sessionId?: string } | undefined;
+  getDaemon?: () => {
+    sessionSnapshot?: () => {
+      state?: string;
+      origin?: string;
+      coreId?: string;
+      sessionId?: string;
+    } | null | undefined;
+  } | undefined;
+  createId?: () => string;
+}): {
+  get(): { id: string; origin: string; coreId: string; sessionId: string } | undefined;
+  clear(): boolean;
+  arm(identity: { origin?: string; coreId?: string; sessionId?: string } | null | undefined): { id: string; origin: string; coreId: string; sessionId: string } | undefined;
+  isSuperseded(target?: { origin?: string; coreId?: string; sessionId?: string }): boolean;
+  clearIfDifferent(identity?: { origin?: string; coreId?: string; sessionId?: string } | null): boolean;
+  resolveManualResume(requestedResumeId?: unknown):
+    | { mode: "normal" }
+    | { mode: "cancelled" }
+    | { mode: "registration"; expected: { id: string; origin: string; coreId: string; sessionId: string } };
+};
+
 export function isSessionVersionNewerOrEqual(
   next: { loginGeneration?: number; tokenVersion?: number } | null | undefined,
   current: { loginGeneration?: number; tokenVersion?: number } | null | undefined,

@@ -241,44 +241,144 @@ it("keeps web login in the header and hero, separate from the installer and mobi
   expect(host.querySelectorAll('.home-others a[href$="/releases"]')).toHaveLength(3);
 });
 
-it("opens the standalone registration page from the homepage and defaults to email on both screens", async () => {
+it("opens the same unified auth modal on #login and #register without leaving the homepage", async () => {
   fixture.api.mockImplementation(async route => route === "client/identity"
     ? { loginMethods: ["sms", "password", "browser:google", "browser:apple"] }
     : { authenticated: false, initialized: true });
-  await render();
-  expect(host.querySelector(".home-nav-actions a[href='#register']")).not.toBeNull();
-  expect(host.querySelector(".login-signup a")?.getAttribute("href")).toBe("#register");
-  await navigate("#register");
-  expect(host.querySelector(".registration-screen h1")?.textContent).toBe("注册 NexBot");
-  expect(host.querySelector(".login-tabs [aria-pressed=true]")?.textContent).toBe("邮箱");
-  expect(host.querySelector(".login-signup a")?.getAttribute("href")).toBe("#login");
-  await navigate("#login");
-  expect(host.querySelector(".registration-screen")).toBeNull();
-  expect(host.querySelector(".home-auth .login-tabs [aria-pressed=true]")?.textContent).toBe("邮箱");
+  const origShowModal = HTMLDialogElement.prototype.showModal;
+  HTMLDialogElement.prototype.showModal = function showModalMock(this: HTMLDialogElement) {
+    this.setAttribute("open", "");
+  };
+  try {
+    await render();
+    expect(host.querySelector(".home-nav-actions a[href='#register']")).not.toBeNull();
+    expect(host.querySelector(".login-signup")).toBeNull();
+    await navigate("#register");
+    expect(host.querySelector(".home")).not.toBeNull();
+    expect(host.querySelector(".registration-screen")).toBeNull();
+    const dialog = host.querySelector<HTMLDialogElement>("dialog.home-auth")!;
+    expect(dialog.open).toBe(true);
+    expect(dialog.querySelector("h1")?.textContent).toBe("登录或注册 NexBot");
+    expect(dialog.querySelector(".select-trigger")?.textContent?.trim()).toBe("邮箱");
+    await navigate("#login");
+    expect(dialog.open).toBe(true);
+    expect(dialog.querySelector("h1")?.textContent).toBe("登录或注册 NexBot");
+  } finally {
+    HTMLDialogElement.prototype.showModal = origShowModal;
+  }
 });
 
-it("keeps registration inside the desktop fallback and returns only the email to login", async () => {
+it("unmounts and resets Step 2b sensitive inputs and cancels OAuth polling when the homepage auth modal closes", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let resolvePoll!: (value: unknown) => void;
+  let pollSignal: AbortSignal | undefined;
+  const poll = vi.fn().mockImplementation((_body: unknown, signal?: AbortSignal) => {
+    pollSignal = signal;
+    return new Promise((resolve) => { resolvePoll = resolve; });
+  });
+  const tab = { opener: null, closed: false, location: { replace: vi.fn() }, close: vi.fn() };
+  vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>, signal?: AbortSignal) => {
+    if (route === "client/identity") return { loginMethods: ["password", "browser:google"] };
+    if (route === "auth/email/continue") return { status: "register", email: body?.email, resendAfterSeconds: 60 };
+    if (route === "auth/start") return { transactionId: "web-t", bindingToken: "web-b", authorizeUrl: "https://user.example.test/authorize", expiresAt: Date.now() + 600_000, pollIntervalSeconds: 2 };
+    if (route === "auth/poll") return poll(body, signal);
+    return { authenticated: false, initialized: true };
+  });
+  const origShowModal = HTMLDialogElement.prototype.showModal;
+  const origClose = HTMLDialogElement.prototype.close;
+  HTMLDialogElement.prototype.showModal = function showModalMock(this: HTMLDialogElement) {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close = function closeMock(this: HTMLDialogElement) {
+    this.removeAttribute("open");
+    this.dispatchEvent(new Event("close"));
+  };
+  const type = (el: HTMLInputElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  try {
+    await render();
+    await navigate("#login");
+    const dialog = host.querySelector<HTMLDialogElement>("dialog.home-auth")!;
+    expect(dialog.open).toBe(true);
+
+    // Fill Step 2b sensitive fields then close the modal.
+    await type(dialog.querySelector<HTMLInputElement>('input[name="email"]')!, "secret@example.test");
+    await act(async () => dialog.querySelector<HTMLFormElement>(".login-form")!.requestSubmit());
+    expect(dialog.querySelector("h1")?.textContent).toBe("创建账号");
+    await type(dialog.querySelector<HTMLInputElement>('input[name="code"]')!, "654321");
+    await type(dialog.querySelector<HTMLInputElement>('input[name="password"]')!, "top-secret-password");
+    await type(dialog.querySelector<HTMLInputElement>('input[name="passwordConfirm"]')!, "top-secret-password");
+
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".home-close")!.click());
+    expect(dialog.open).toBe(false);
+    expect(dialog.querySelector(".login-card")).toBeNull();
+
+    // Reopening starts cleanly at Step 1 with empty email and no retained passwords.
+    await act(async () => host.querySelector<HTMLAnchorElement>('.home-nav-actions a[href="#login"]')!.click());
+    expect(dialog.open).toBe(true);
+    expect(dialog.querySelector("h1")?.textContent).toBe("登录或注册 NexBot");
+    expect(dialog.querySelector<HTMLInputElement>('input[name="email"]')?.value).toBe("");
+    expect(dialog.querySelector('input[name="password"]')).toBeNull();
+
+    // Start Google OAuth wait, advance into first poll, then close modal before poll resolves.
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".select-trigger")!.click());
+    const googleOpt = [...dialog.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((el) => el.textContent?.trim() === "Google")!;
+    await act(async () => googleOpt.click());
+    const googleBtn = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((el) => el.textContent?.trim() === "使用 Google 继续")!;
+    await act(async () => googleBtn.click());
+    expect(dialog.querySelector(".login-waiting")).not.toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(pollSignal).toBeInstanceOf(AbortSignal);
+    expect(pollSignal?.aborted).toBe(false);
+
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".home-close")!.click());
+    expect(pollSignal?.aborted).toBe(true);
+    expect(tab.close).toHaveBeenCalledTimes(1);
+
+    // A late poll reply after close MUST NOT finish login or poll again.
+    await act(async () => {
+      resolvePoll({ token: "t".repeat(43), coreId: "core-1", sessionId: "session-1", expiresAt: Date.now() + 3_600_000 });
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(host.querySelector("textarea")).toBeNull();
+  } finally {
+    HTMLDialogElement.prototype.showModal = origShowModal;
+    HTMLDialogElement.prototype.close = origClose;
+  }
+});
+
+it("keeps unified registration inside the desktop fallback and falls back to Step 2a when autoLoginFailed", async () => {
   const openExternal = vi.fn();
   fixture.desktop = { mode: "client", openExternal };
-  fixture.api.mockImplementation(async route => {
+  fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
     if (route === "client/identity") return { loginMethods: ["password"] };
-    if (route === "auth/register") return { status: "registered" };
+    if (route === "auth/email/continue") return { status: "register", email: body?.email, resendAfterSeconds: 60 };
+    if (route === "auth/register") return { status: "registered", autoLoginFailed: true };
     return { authenticated: false, initialized: true };
   });
   await render();
-  expect(host.querySelector(".login-signup a")?.getAttribute("href")).toBe("#register");
-  await navigate("#register");
+  const type = (el: HTMLInputElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   const field = (name: string) => host.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
-  field("email").value = "new@example.test";
-  field("displayName").value = "新用户";
-  field("code").value = "123456";
-  field("password").value = "synthetic-password";
+  await type(field("email"), "new@example.test");
   await act(async () => host.querySelector<HTMLFormElement>(".login-form")!.requestSubmit());
-  expect(host.querySelector("h1")?.textContent).toBe("注册成功");
-  await navigate("#login");
-  expect(field("email").value).toBe("new@example.test");
+  expect(host.querySelector("h1")?.textContent).toBe("创建账号");
+  await type(field("code"), "123456");
+  await type(field("password"), "synthetic-password");
+  await type(field("passwordConfirm"), "synthetic-password");
+  await act(async () => host.querySelector<HTMLFormElement>(".login-form")!.requestSubmit());
+  expect(host.querySelector("h1")?.textContent).toBe("输入密码");
+  expect(host.querySelector(".login-identity-pill")?.textContent).toBe("new@example.test");
+  expect(host.querySelector(".login-notice")?.textContent).toBe("账号已创建，请输入密码登录");
   expect(field("password").value).toBe("");
-  expect(field("code")).toBeNull();
   expect(openExternal).not.toHaveBeenCalled();
 });
 

@@ -14,8 +14,10 @@ import {
   ClientDaemonController,
   canRepairDefaultInstallProfile,
   createAuthoritativeSessionApplier,
+  createRegistrationResumeGuard,
   createWindowsLogoutCoordinator,
   createWindowsQuitCoordinator,
+  createWorkspaceFloatReadinessGate,
   hasAnyActiveProfileForInstall,
   repairDefaultInstallProfile,
   resolveClientInstallEntry,
@@ -72,7 +74,7 @@ if (process.platform === "win32") app.setAppUserModelId(activeAppUserModelId);
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
 let device, daemon, daemonModule, dpapiCodec, updater, tray, quitting = false, shuttingDown = false, installing = false;
 let waitingForUpdateIdle = false, quitRequest;
-let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
+let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false, needsCleanStorageOnResume = false;
 // The phone-code and browser sign-ins opened by client:login-start; their binding tokens never leave this process.
 let pendingSms, pendingBrowser, pendingChoice, choiceTimer;
 function clearChoice() {
@@ -80,15 +82,36 @@ function clearChoice() {
   pendingChoice = undefined;
 }
 let lastAuthoritativeSession = { loginGeneration: 0, tokenVersion: 0 };
-let floating, floatEpoch;
+let floating;
 const LOCAL_MEDIA_PREFIX = "/__nex-local-media/";
 const localMediaTokens = new Map();
-const floatOrigin = () => !quitting && saved && floatEpoch === loginEpoch ? origin : undefined;
-function resetFloat() {
-  floatEpoch = undefined;
-  floating?.close();
-  tray?.refresh();
+const registrationResume = createRegistrationResumeGuard({
+  getSaved: () => saved,
+  getDaemon: () => daemon,
+  createId: () => randomUUID(),
+});
+function clearPendingRegistrationResume({ clearError = false } = {}) {
+  registrationResume.clear();
+  if (clearError) connectionError = "";
 }
+const floatGate = createWorkspaceFloatReadinessGate({
+  isQuitting: () => quitting,
+  getLoginEpoch: () => loginEpoch,
+  getOrigin: () => origin,
+  getSaved: () => saved,
+  getDaemon: () => daemon,
+  requestAuthStatus: (addr, token) => request(addr, "/api/auth/status", undefined, token),
+  onReset: () => {
+    floating?.close();
+    tray?.refresh();
+  },
+  onReady: () => {
+    tray?.refresh();
+  },
+});
+const floatOrigin = () => floatGate.floatOrigin();
+function resetFloat() { floatGate.reset(); }
+function ensureWorkspaceReadyForFloat() { return floatGate.ensureReady(); }
 let sensitiveClipboardTimer = null, sensitiveClipboardValue = "";
 function clearSensitiveClipboard() {
   if (sensitiveClipboardTimer) { clearTimeout(sensitiveClipboardTimer); sensitiveClipboardTimer = null; }
@@ -173,8 +196,22 @@ function coreOrigin(value) {
 }
 async function request(address, route, data, token) {
   const response = await fetch(address + route, { method: data ? "POST" : "GET", headers: { ...(data ? { "Content-Type": "application/json" } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) }, ...(data ? { body: JSON.stringify(data) } : {}), redirect: "error", signal: AbortSignal.timeout(15_000) });
-  const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error ?? "无法连接 Core"), { status: response.status, inviteRequired: response.status === 409 && result.code === "invite_required" });
+  if (!response.ok) {
+    const result = await response.json().catch(() => null);
+    const errorText = result && typeof result === "object" && typeof result.error === "string" && result.error.trim()
+      ? result.error
+      : "无法连接 Core";
+    throw Object.assign(new Error(errorText), { status: response.status });
+  }
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw Object.assign(new Error("服务暂时不可用，请稍后重试"), { status: 502 });
+  }
+  if (!result || typeof result !== "object") {
+    throw Object.assign(new Error("服务暂时不可用，请稍后重试"), { status: 502 });
+  }
   return result;
 }
 // The cookie has no expiry, so Chromium never writes the token to disk (it is restored from connection.bin).
@@ -198,6 +235,10 @@ const sessionApplier = createAuthoritativeSessionApplier({
     );
     if (!sameIdentity) {
       localMediaTokens.clear();
+      resetFloat();
+    }
+    if (registrationResume.clearIfDifferent({ origin: nextOrigin, coreId: snap.coreId, sessionId: snap.sessionId })) {
+      connectionError = "";
     }
     saved = {
       ...(sameIdentity ? saved : {}),
@@ -220,6 +261,7 @@ function enqueueAuthoritativeSessionApply(snap, { broadcast = false, expectedIde
     lastAuthoritativeSession = sessionApplier.getLastVersion();
     if (res?.applied && (res.state === "logged_out" || res.state === "invalidated" || res.state === "revoked")) {
       localMediaTokens.clear();
+      clearPendingRegistrationResume({ clearError: true });
     }
     return res;
   });
@@ -237,7 +279,7 @@ const logoutCoordinator = createWindowsLogoutCoordinator({
   requestCoreLogout: (addr, token) => request(addr, "/api/auth/logout", {}, token),
   clearCredentialsAndResetWindow: async () => {
     resuming = false;
-    connectionError = "";
+    clearPendingRegistrationResume({ clearError: true });
     localMediaTokens.clear();
     if (existsSync(credentials)) unlinkSync(credentials);
     saved = undefined;
@@ -323,6 +365,107 @@ function beginChoice(pending, result) {
   choiceTimer = setTimeout(clearChoice, remaining);
   return { status: "choose_account", provider, expiresAt };
 }
+async function applySignedInSession(candidate, { address, epoch, resume, capturedCommandSeq, capturedVersion, onCommitted }) {
+  const isStartupAutoRelaunch = Boolean(resume && pendingAutoRelaunch);
+  if (!resume) {
+    // Explicit interactive login consumes any one-shot startup `--auto-relaunch` flag (S2.24).
+    pendingAutoRelaunch = false;
+  }
+  if (daemon) {
+    // Commit with authoritative Daemon FIRST BEFORE mutating global `saved`, cookies, or `origin` so a rejected
+    // or superseded login NEVER mutates `saved` or writes a cross-origin token into another origin's Cookie (S2.34)!
+    const setRes = await daemon.setSession(candidate, {
+      interactive: !isStartupAutoRelaunch,
+      isNewLogin: !resume,
+      autoRelaunch: isStartupAutoRelaunch,
+      loginGeneration: capturedVersion.loginGeneration,
+      tokenVersion: capturedVersion.tokenVersion,
+      ...(typeof capturedCommandSeq === "number" ? { expectedCommandSeq: capturedCommandSeq } : {}),
+    });
+    if (
+      !setRes ||
+      setRes.accepted !== true ||
+      setRes.session?.state !== "active" ||
+      !setRes.session.token ||
+      setRes.session.origin !== address ||
+      setRes.session.coreId !== candidate.coreId ||
+      setRes.session.sessionId !== candidate.sessionId
+    ) {
+      throw new Error(setRes?.reason === "non_interactive_blocked" ? "后台已停止，请手动重新连接" : "后台会话状态已更新，请重试");
+    }
+    onCommitted?.({
+      origin: setRes.session.origin,
+      account: candidate.account,
+      name: setRes.session.name || candidate.name,
+      token: setRes.session.token,
+      coreId: setRes.session.coreId,
+      sessionId: setRes.session.sessionId,
+      expiresAt: setRes.session.expiresAt,
+    });
+    if (epoch !== loginEpoch) throw cancelled;
+    if (!resume || needsCleanStorageOnResume) {
+      needsCleanStorageOnResume = true;
+      localMediaTokens.clear();
+      await window.webContents.session.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "websql", "filesystem", "serviceworkers", "cachestorage"] });
+      needsCleanStorageOnResume = false;
+    }
+    const applied = await enqueueAuthoritativeSessionApply(setRes.session, {
+      broadcast: false,
+      expectedIdentity: { origin: address, coreId: candidate.coreId, sessionId: candidate.sessionId },
+    });
+    if (!applied?.applied) {
+      throw new Error("后台会话状态已更新，请重试");
+    }
+    if (!resume) localMediaTokens.clear();
+    origin = setRes.session.origin;
+    connectionError = "";
+    resuming = false;
+    pendingSms = pendingBrowser = undefined;
+  } else {
+    const sameIdentity = Boolean(
+      saved &&
+      saved.origin === candidate.origin &&
+      saved.coreId === candidate.coreId &&
+      saved.sessionId === candidate.sessionId &&
+      (!origin || origin === candidate.origin),
+    );
+    if (!resume || !sameIdentity) localMediaTokens.clear();
+    // Resuming keeps the HTTP cache and the Agent view preferences in localStorage; a new login starts clean.
+    if (!resume || needsCleanStorageOnResume) {
+      needsCleanStorageOnResume = true;
+      await window.webContents.session.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "websql", "filesystem", "serviceworkers", "cachestorage"] });
+      needsCleanStorageOnResume = false;
+    }
+    await setSessionCookie(address, candidate.token);
+    if (epoch !== loginEpoch) throw cancelled;
+    if (!resume || !sameIdentity) localMediaTokens.clear();
+    saved = candidate;
+    if (!resume) writeSavedCredentials(saved);
+    onCommitted?.(saved);
+    origin = address;
+    connectionError = "";
+    resuming = false;
+    pendingSms = pendingBrowser = undefined;
+    if (epoch !== loginEpoch) throw cancelled;
+    await device?.start(saved);
+  }
+  if (isStartupAutoRelaunch) pendingAutoRelaunch = false;
+  if (epoch !== loginEpoch) throw cancelled;
+  if (process.platform === "win32" && app.isPackaged && !fixtureMode) {
+    // Enable per-user interactive login autostart (`HKCU\...\Run`, normalized default profile only, §4.1).
+    enableWindowsAutostart({
+      exePath: process.execPath,
+      profileArg: profile,
+      fixtureMode,
+      isPackaged: app.isPackaged,
+    });
+  }
+  // Keep floating window closed/unavailable until the main window confirms the session completed Step 4 nickname onboarding.
+  resetFloat();
+  await window.loadURL(origin + "/");
+  clearPendingRegistrationResume();
+  void updater?.check(origin, { background: true });
+}
 async function login(settings) {
   const epoch = loginEpoch;
   logoutCoordinator.clearVerifiedLogout();
@@ -332,6 +475,17 @@ async function login(settings) {
   // Capture commandSeq & session version at user-action start BEFORE any async network round-trips (S2.16).
   const capturedCommandSeq = daemon ? daemon.readCurrentCommandSeq() : undefined;
   const capturedVersion = { ...lastAuthoritativeSession };
+  const hasExpectedResumeIdentity = Boolean(settings.expectedOrigin || settings.expectedCoreId || settings.expectedSessionId);
+  if (settings.resume && hasExpectedResumeIdentity) {
+    if (
+      !old ||
+      (settings.expectedOrigin && old.origin !== settings.expectedOrigin) ||
+      (settings.expectedCoreId && old.coreId !== settings.expectedCoreId) ||
+      (settings.expectedSessionId && old.sessionId !== settings.expectedSessionId)
+    ) {
+      throw cancelled;
+    }
+  }
   const address = coreOrigin(settings.resume ? (saved?.origin || defaultOrigin) : (settings.origin || defaultOrigin));
   if (fixtureMode && !isPrivateOrigin(address)) {
     throw new Error("Fixture mode only allows loopback or private-network Core origins");
@@ -347,13 +501,36 @@ async function login(settings) {
       if (!old || old.coreId !== identity.coreId || identity.loginRequired !== true) throw Object.assign(new Error("Core 身份已变化，请重新登录"), { status: 409 });
     }
     if (!old) throw Object.assign(new Error("Core 身份已变化，请重新登录"), { status: 409 });
+    if (
+      hasExpectedResumeIdentity &&
+      ((settings.expectedOrigin && old.origin !== settings.expectedOrigin) ||
+        (settings.expectedCoreId && old.coreId !== settings.expectedCoreId) ||
+        (settings.expectedSessionId && old.sessionId !== settings.expectedSessionId))
+    ) {
+      throw cancelled;
+    }
     // If Daemon already rotated the token while GUI was closed, resume using Daemon's freshest token (R05).
     const daemonSnap = daemon?.sessionSnapshot?.();
-    const effective = !repointed && daemonSnap?.state === "active" && daemonSnap.token && daemonSnap.origin === address && daemonSnap.coreId === old.coreId
+    if (hasExpectedResumeIdentity && daemon) {
+      const sameDaemonSession = daemonSnap?.state === "active"
+        && daemonSnap.origin === (settings.expectedOrigin || address)
+        && daemonSnap.coreId === (settings.expectedCoreId || old.coreId)
+        && (!settings.expectedSessionId || daemonSnap.sessionId === settings.expectedSessionId);
+      if (!sameDaemonSession) throw cancelled;
+    }
+    const canAdoptDaemonSnap = !repointed
+      && daemonSnap?.state === "active"
+      && daemonSnap.token
+      && daemonSnap.origin === address
+      && daemonSnap.coreId === old.coreId
+      && (!settings.expectedSessionId || daemonSnap.sessionId === settings.expectedSessionId);
+    const effective = canAdoptDaemonSnap
       ? { ...old, token: daemonSnap.token, sessionId: daemonSnap.sessionId || old.sessionId, expiresAt: daemonSnap.expiresAt || old.expiresAt }
       : old;
     session = await request(address, "/api/session", { token: effective.token });
     if (epoch !== loginEpoch) throw cancelled;
+    if (settings.expectedCoreId && session.coreId !== settings.expectedCoreId) throw cancelled;
+    if (settings.expectedSessionId && session.sessionId !== settings.expectedSessionId) throw cancelled;
     if (session.coreId !== effective.coreId || !session.authenticated) throw Object.assign(new Error("Core 身份或登录状态不匹配"), { status: 409 });
     candidate = effective;
   } else if (["sms", "browser", "choice"].includes(settings.method)) {
@@ -414,87 +591,7 @@ async function login(settings) {
     if (session.coreId !== identity.coreId) throw new Error("Core 身份在登录期间发生变化");
     candidate = { origin: address, account: String(settings.email).trim().toLowerCase(), name: String(settings.name), token: session.token, coreId: session.coreId, sessionId: session.sessionId, expiresAt: session.expiresAt };
   }
-  const isStartupAutoRelaunch = Boolean(settings.resume && pendingAutoRelaunch);
-  if (!settings.resume) {
-    // Explicit interactive login consumes any one-shot startup `--auto-relaunch` flag (S2.24).
-    pendingAutoRelaunch = false;
-  }
-  if (daemon) {
-    // Commit with authoritative Daemon FIRST BEFORE mutating global `saved`, cookies, or `origin` so a rejected
-    // or superseded login NEVER mutates `saved` or writes a cross-origin token into another origin's Cookie (S2.34)!
-    const setRes = await daemon.setSession(candidate, {
-      interactive: !isStartupAutoRelaunch,
-      isNewLogin: !settings.resume,
-      autoRelaunch: isStartupAutoRelaunch,
-      loginGeneration: capturedVersion.loginGeneration,
-      tokenVersion: capturedVersion.tokenVersion,
-      ...(typeof capturedCommandSeq === "number" ? { expectedCommandSeq: capturedCommandSeq } : {}),
-    });
-    if (
-      !setRes ||
-      setRes.accepted !== true ||
-      setRes.session?.state !== "active" ||
-      !setRes.session.token ||
-      setRes.session.origin !== address ||
-      setRes.session.coreId !== candidate.coreId ||
-      setRes.session.sessionId !== candidate.sessionId
-    ) {
-      throw new Error(setRes?.reason === "non_interactive_blocked" ? "后台已停止，请手动重新连接" : "后台会话状态已更新，请重试");
-    }
-    if (epoch !== loginEpoch) throw cancelled;
-    if (!settings.resume) {
-      localMediaTokens.clear();
-      await window.webContents.session.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "websql", "filesystem", "serviceworkers", "cachestorage"] });
-    }
-    const applied = await enqueueAuthoritativeSessionApply(setRes.session, {
-      broadcast: false,
-      expectedIdentity: { origin: address, coreId: candidate.coreId, sessionId: candidate.sessionId },
-    });
-    if (!applied?.applied) {
-      throw new Error("后台会话状态已更新，请重试");
-    }
-    if (!settings.resume) localMediaTokens.clear();
-    origin = setRes.session.origin;
-    connectionError = "";
-    resuming = false;
-    pendingSms = pendingBrowser = undefined;
-  } else {
-    const sameIdentity = Boolean(
-      saved &&
-      saved.origin === candidate.origin &&
-      saved.coreId === candidate.coreId &&
-      saved.sessionId === candidate.sessionId &&
-      (!origin || origin === candidate.origin),
-    );
-    if (!settings.resume || !sameIdentity) localMediaTokens.clear();
-    saved = candidate;
-    if (!settings.resume) writeSavedCredentials(saved);
-    // Resuming keeps the HTTP cache and the Agent view preferences in localStorage; a new login starts clean.
-    if (!settings.resume) await window.webContents.session.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "websql", "filesystem", "serviceworkers", "cachestorage"] });
-    if (!settings.resume || !sameIdentity) localMediaTokens.clear();
-    await setSessionCookie(address, saved.token);
-    origin = address;
-    connectionError = "";
-    resuming = false;
-    pendingSms = pendingBrowser = undefined;
-    if (epoch !== loginEpoch) throw cancelled;
-    await device?.start(saved);
-  }
-  if (isStartupAutoRelaunch) pendingAutoRelaunch = false;
-  if (epoch !== loginEpoch) throw cancelled;
-  if (process.platform === "win32" && app.isPackaged && !fixtureMode) {
-    // Enable per-user interactive login autostart (`HKCU\...\Run`, normalized default profile only, §4.1).
-    enableWindowsAutostart({
-      exePath: process.execPath,
-      profileArg: profile,
-      fixtureMode,
-      isPackaged: app.isPackaged,
-    });
-  }
-  floatEpoch = epoch;
-  tray?.refresh();
-  await window.loadURL(origin + "/");
-  void updater?.check(origin, { background: true });
+  await applySignedInSession(candidate, { address, epoch, resume: Boolean(settings.resume), capturedCommandSeq, capturedVersion });
 }
 if (uninstallStopMode) {
   // Headless `--uninstall-stop` invoked by NSIS real uninstaller even when GUI is closed (R02 / S2.23 / S2.24 / S2.25 / S2.28).
@@ -696,9 +793,11 @@ else {
       const closeFloat = () => floating?.close();
       for (const event of ["show", "restore", "maximize", "enter-full-screen"]) window.on(event, closeFloat);
       window.once("closed", resetFloat);
-      ipcMain.handle("client:open-float", (event, key) => {
+      ipcMain.handle("client:open-float", async (event, key) => {
         validate(event);
-        if (!floatOrigin() || event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
+        if (event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
+        if (!floatOrigin() && !(await ensureWorkspaceReadyForFloat())) throw new Error("无法打开悬浮窗");
+        if (!floatOrigin()) throw new Error("无法打开悬浮窗");
         floating.open(key, { hideMain: true });
       });
       // Shell-owned chrome also works with older Core UI and the offline login page.
@@ -1171,7 +1270,21 @@ else {
       callback(permissionAllowed(contents, permission, details.requestingUrl, details)));
     window.webContents.session.setPermissionCheckHandler((contents, permission, requesting, details) =>
       permissionAllowed(contents, permission, requesting, details));
-    ipcMain.handle("client:connection", (event) => { validate(event, true); return { origin: saved?.origin ?? targetOrigin ?? defaultOrigin, name: saved?.name || os.hostname() || "我的电脑", saved: !!saved, resuming, error: connectionError }; });
+    ipcMain.handle("client:connection", (event) => {
+      validate(event, true);
+      if (registrationResume.isSuperseded()) {
+        clearPendingRegistrationResume({ clearError: true });
+      }
+      const pendingReg = registrationResume.get();
+      return {
+        origin: saved?.origin ?? targetOrigin ?? defaultOrigin,
+        name: saved?.name || os.hostname() || "我的电脑",
+        saved: !!saved,
+        resuming,
+        error: connectionError,
+        ...(pendingReg ? { registrationResumeId: pendingReg.id } : {}),
+      };
+    });
     ipcMain.handle("client:list-models", async (event, settings) => {
       validate(event);
       if (!saved || !origin || event.senderFrame?.url === connectionPage) throw new Error("请先登录");
@@ -1211,40 +1324,216 @@ else {
       validate(event);
       return logoutCoordinator.handleDeviceStop();
     });
-    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); resuming = false; if (!daemon) void device?.stop(); });
+    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); clearPendingRegistrationResume({ clearError: true }); resuming = false; if (!daemon) void device?.stop(); });
     ipcMain.handle("client:connect", async (event, settings) => {
       validate(event, true); loginEpoch++; resetFloat(); resuming = !!settings.resume;
       if (settings.method !== "choice") clearChoice();
-      try { return await login(settings); } catch (error) { resuming = false; if (!error.cancelled) connectionError = error.message; throw error; }
+      if (!settings.resume) {
+        clearPendingRegistrationResume();
+      }
+      const resolution = settings.resume
+        ? registrationResume.resolveManualResume(settings.registrationResumeId)
+        : { mode: "normal" };
+      if (resolution.mode === "cancelled") {
+        clearPendingRegistrationResume({ clearError: true });
+        resuming = false;
+        return { status: "resume_cancelled" };
+      }
+      const nextSettings = resolution.mode === "registration"
+        ? {
+          ...settings,
+          expectedOrigin: resolution.expected.origin,
+          expectedCoreId: resolution.expected.coreId,
+          expectedSessionId: resolution.expected.sessionId,
+        }
+        : settings;
+      try {
+        return await login(nextSettings);
+      } catch (error) {
+        resuming = false;
+        if (
+          resolution.mode === "registration" &&
+          (error?.cancelled ||
+            registrationResume.get()?.id !== resolution.expected.id ||
+            registrationResume.isSuperseded(resolution.expected))
+        ) {
+          clearPendingRegistrationResume({ clearError: true });
+          return { status: "resume_cancelled" };
+        }
+        if (!error.cancelled) connectionError = error.message;
+        throw error;
+      }
     });
     ipcMain.handle("client:login-methods", async (event, value) => {
       validate(event, true);
       try { return shownLoginMethods(await request(coreOrigin(value || defaultOrigin), "/api/client/identity")); } catch { return ["password"]; }
     });
-    // Registration never applies a session. Only the bundled connection page can submit these fields.
+    // Email entry branching (`continue`), verification code resend (`code`), and email registration (`create`, with autoLogin).
     ipcMain.handle("client:registration", async (event, action, fields) => {
       validate(event, true);
-      const create = action === "create";
-      if ((!create && action !== "code") || typeof fields?.email !== "string" ||
-          (fields.invite !== undefined && typeof fields.invite !== "string") ||
-          (create && !["displayName", "code", "password"].every(key => typeof fields[key] === "string"))) {
+      if (!["continue", "code", "create"].includes(action) || typeof fields?.email !== "string") {
+        throw new Error("请检查填写的信息");
+      }
+      const email = fields.email.trim();
+      if (!email || email.length > 254) throw new Error("请输入有效的邮箱地址");
+      const address = coreOrigin((typeof fields.origin === "string" && fields.origin.trim()) || saved?.origin || targetOrigin || defaultOrigin);
+      if (fixtureMode && !isPrivateOrigin(address)) throw new Error("Fixture mode only allows loopback or private-network Core origins");
+
+      if (action === "continue") {
+        const epoch = loginEpoch;
+        await accountIdentity(address, "password", epoch);
+        try {
+          const result = await request(address, "/api/auth/email/continue", { email });
+          if (epoch !== loginEpoch) throw cancelled;
+          const resolvedEmail = typeof result?.email === "string" && result.email ? result.email : email.toLowerCase();
+          if (result?.status === "register") {
+            const resend = Number(result.resendAfterSeconds);
+            return {
+              status: "register",
+              email: resolvedEmail,
+              resendAfterSeconds: Number.isFinite(resend) && resend >= 0 ? Math.min(resend, 3600) : 60,
+            };
+          }
+          if (result?.status === "login") return { status: "login", email: resolvedEmail };
+          throw new Error("请稍后重试");
+        } catch (error) {
+          if (epoch !== loginEpoch) throw cancelled;
+          if (error.status === 404) return { status: "login", email: email.toLowerCase() };
+          throw error;
+        }
+      }
+
+      if (action === "code") {
+        const epoch = loginEpoch;
+        await accountIdentity(address, "password", epoch);
+        const result = await request(address, "/api/auth/register/code", { email });
+        if (epoch !== loginEpoch) throw cancelled;
+        if (result?.status !== "accepted") throw new Error("验证码发送失败，请重试");
+        return { status: "accepted" };
+      }
+
+      if (!["code", "password", "passwordConfirm"].every((key) => typeof fields[key] === "string")) {
         throw new Error("请检查填写的注册信息");
       }
-      const address = coreOrigin(saved?.origin ?? targetOrigin ?? defaultOrigin), epoch = loginEpoch;
-      if (fixtureMode && !isPrivateOrigin(address)) throw new Error("Fixture mode only allows loopback or private-network Core origins");
-      await accountIdentity(address, "password", epoch);
-      const data = { email: fields.email.trim(), ...(fields.invite?.trim() && { invite: fields.invite.trim() }) };
-      if (create) Object.assign(data, { displayName: fields.displayName.trim(), code: fields.code.trim(), password: fields.password });
-      const expected = create ? "registered" : "accepted";
-      try {
-        const result = await request(address, create ? "/api/auth/register" : "/api/auth/register/code", data);
-        if (epoch !== loginEpoch) throw cancelled;
-        if (result?.status !== expected) throw new Error("注册暂时不可用，请稍后重试");
-        return { status: expected };
-      } catch (error) {
-        if (error.inviteRequired) return { status: "invite_required" };
-        throw error;
+      if (fields.password !== fields.passwordConfirm) {
+        throw new Error("两次输入的密码不一致");
       }
+      const epoch = ++loginEpoch;
+      resetFloat();
+      clearPendingRegistrationResume();
+      resuming = false;
+      clearChoice();
+      logoutCoordinator.clearVerifiedLogout();
+      if (!daemon) await device?.stop();
+      if (epoch !== loginEpoch) throw cancelled;
+      const capturedCommandSeq = daemon ? daemon.readCurrentCommandSeq() : undefined;
+      const capturedVersion = { ...lastAuthoritativeSession };
+      if (fixtureMode) assertFixtureChildPathSafe(effectiveUserData, credentials);
+      const identity = await accountIdentity(address, "password", epoch);
+      const deviceName = String(typeof fields.name === "string" && fields.name.trim() ? fields.name.trim() : (saved?.name || os.hostname() || "我的电脑"));
+      const data = {
+        email,
+        code: fields.code.trim(),
+        password: fields.password,
+        passwordConfirm: fields.passwordConfirm,
+        autoLogin: true,
+        name: deviceName,
+        clientInstanceId: clientInstanceId(),
+      };
+      const result = await request(address, "/api/auth/register", data);
+      if (epoch !== loginEpoch) throw cancelled;
+      if (result?.status !== "registered") throw new Error("注册暂时不可用，请稍后重试");
+      if (typeof result.token === "string" && result.token && typeof result.sessionId === "string" && result.sessionId) {
+        if (result.coreId && result.coreId !== identity.coreId) throw new Error("Core 身份在登录期间发生变化");
+        const candidate = {
+          origin: address,
+          account: email.toLowerCase(),
+          name: deviceName,
+          token: result.token,
+          coreId: result.coreId || identity.coreId,
+          sessionId: result.sessionId,
+          expiresAt: result.expiresAt,
+        };
+        let committedSession;
+        try {
+          await applySignedInSession(candidate, {
+            address,
+            epoch,
+            resume: false,
+            capturedCommandSeq,
+            capturedVersion,
+            onCommitted: (next) => { committedSession = next; },
+          });
+          return { status: "registered", loggedIn: true };
+        } catch (error) {
+          if (error?.cancelled || epoch !== loginEpoch) throw cancelled;
+          if (!committedSession) {
+            // Local Daemon/storage never committed this session: revoke the unused Core token and fall back to Step 2a.
+            void request(address, "/api/auth/logout", {}, candidate.token).catch(() => {});
+            return { status: "registered", autoLoginFailed: true };
+          }
+          // Verify epoch and authoritative Daemon identity BEFORE writing `saved` so a superseded registration
+          // never overwrites a newer login or recovers another account's session.
+          if (daemon) {
+            const snap = daemon.sessionSnapshot?.();
+            const sameActiveSession = snap?.state === "active"
+              && snap.origin === committedSession.origin
+              && snap.coreId === committedSession.coreId
+              && snap.sessionId === committedSession.sessionId;
+            if (!sameActiveSession) throw cancelled;
+            committedSession = {
+              ...committedSession,
+              token: snap.token || committedSession.token,
+              expiresAt: snap.expiresAt || committedSession.expiresAt,
+            };
+          } else if (
+            saved &&
+            (saved.origin !== committedSession.origin ||
+              saved.coreId !== committedSession.coreId ||
+              saved.sessionId !== committedSession.sessionId)
+          ) {
+            throw cancelled;
+          }
+          if (epoch !== loginEpoch) throw cancelled;
+          saved = committedSession;
+          try {
+            await login({
+              resume: true,
+              expectedOrigin: committedSession.origin,
+              expectedCoreId: committedSession.coreId,
+              expectedSessionId: committedSession.sessionId,
+            });
+            return { status: "registered", loggedIn: true };
+          } catch (resumeError) {
+            if (resumeError?.cancelled || epoch !== loginEpoch) {
+              clearPendingRegistrationResume({ clearError: true });
+              throw cancelled;
+            }
+            const armed = registrationResume.arm({
+              origin: committedSession.origin,
+              coreId: committedSession.coreId,
+              sessionId: committedSession.sessionId,
+            });
+            if (!armed) {
+              clearPendingRegistrationResume({ clearError: true });
+              throw cancelled;
+            }
+            const detail = resumeError instanceof Error && resumeError.message
+              ? resumeError.message
+              : (error instanceof Error && error.message ? error.message : "账号已创建，但恢复工作台失败，请点击重新连接");
+            connectionError = detail;
+            return { status: "registered", resumePending: true, resumeId: armed.id, error: detail };
+          }
+        }
+      }
+      return { status: "registered", autoLoginFailed: true };
+    });
+    // Unlock the floating window only after the main window confirms the active session is past Step 4 nickname onboarding.
+    ipcMain.handle("client:workspace-ready", async (event) => {
+      validate(event);
+      if (event.senderFrame?.url === connectionPage || !saved || !origin) return { ready: false };
+      const ready = await ensureWorkspaceReadyForFloat();
+      return { ready };
     });
     // Texts a login code or opens the system browser; client:connect then finishes the sign-in with the same method.
     ipcMain.handle("client:login-start", async (event, settings) => {
@@ -1275,7 +1564,7 @@ else {
       const opened = await shell.openExternal(url).then(() => true, () => false);
       return { url, opened };
     });
-    ipcMain.handle("client:cancel-login", (event) => { validate(event, true); loginEpoch++; pendingBrowser = undefined; clearChoice(); connectionError = ""; });
+    ipcMain.handle("client:cancel-login", (event) => { validate(event, true); loginEpoch++; pendingBrowser = undefined; clearChoice(); clearPendingRegistrationResume({ clearError: true }); });
     ipcMain.handle("client:check-session-auth", async (event, context) => {
       validate(event);
       if (!daemon) return { action: "invalidated", reason: "no_daemon" };
@@ -1307,6 +1596,7 @@ else {
       const capturedCommandSeq = daemon ? daemon.readCurrentCommandSeq() : undefined;
       const capturedVersion = { ...lastAuthoritativeSession };
       pendingAutoRelaunch = false;
+      clearPendingRegistrationResume();
       resetFloat();
       const verified = await request(origin, "/api/session", { token: loginSession.token });
       if (epoch !== loginEpoch || !saved) throw cancelled;
@@ -1345,7 +1635,7 @@ else {
         writeSavedCredentials(saved);
         await device?.start(saved);
       }
-      if (epoch === loginEpoch) { floatEpoch = epoch; tray?.refresh(); }
+      if (epoch === loginEpoch) { resetFloat(); }
     });
     ipcMain.handle("client:forget-login", async (event) => {
       // Final authoritative guard BEFORE clearing login or stopping Daemon (S2.09 / R05 / R6.02):

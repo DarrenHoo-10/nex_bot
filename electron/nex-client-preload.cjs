@@ -16,7 +16,7 @@ if (process.platform === "win32" && process.isMainFrame) {
 }
 contextBridge.exposeInMainWorld("nex", {
   mode: "client",
-  ...(process.isMainFrame ? { cancelCliRequest: id => ipcRenderer.send("client:cancel-cli-request", id) } : {}),
+  ...(process.isMainFrame ? { cancelCliRequest: id => ipcRenderer.send("client:cancel-cli-request", id), workspaceReady: () => ipcRenderer.invoke("client:workspace-ready") } : {}),
   platform: process.platform === "win32" ? "win32" : undefined,
   ...(process.platform === "win32" && process.isMainFrame ? { openFloat: key => ipcRenderer.invoke("client:open-float", key) } : {}),
   saveTranscriptPdf: () => ipcRenderer.invoke("client:save-transcript-pdf"),
@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld("nex", {
   },
   connect: (settings) => ipcRenderer.invoke("client:connect", settings),
   loginMethods: (origin) => ipcRenderer.invoke("client:login-methods", origin),
+  continueEmail: (fields) => ipcRenderer.invoke("client:registration", "continue", fields),
   requestRegistrationCode: (fields) => ipcRenderer.invoke("client:registration", "code", fields),
   registerEmail: (fields) => ipcRenderer.invoke("client:registration", "create", fields),
   startLogin: (settings) => ipcRenderer.invoke("client:login-start", settings),

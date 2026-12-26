@@ -25,6 +25,251 @@ import {
   verifyRuntimeDirectoryTrusted,
 } from "./runtime-manifest-verify.mjs";
 
+/**
+ * Gates the Windows floating window behind a verified `/api/auth/status` check for the exact
+ * active window `(origin, coreId, sessionId)`:
+ * - Never sends a Bearer token to an origin that does not match `saved.origin`.
+ * - Never falls back to `saved.token` when the authoritative Daemon snapshot belongs to a
+ *   different origin/coreId/sessionId or is not `active`.
+ * - Re-verifies origin, coreId, sessionId, loginEpoch, and Daemon snapshot after the response.
+ */
+export function createWorkspaceFloatReadinessGate({
+  isQuitting = () => false,
+  getLoginEpoch,
+  getOrigin,
+  getSaved,
+  getDaemon = () => undefined,
+  requestAuthStatus,
+  onReset,
+  onReady,
+}) {
+  let floatIdentity;
+  let inFlight;
+
+  const matchesDaemonSnapshot = (snap, expected) =>
+    Boolean(
+      snap &&
+      snap.state === "active" &&
+      snap.origin === expected.origin &&
+      snap.coreId === expected.coreId &&
+      snap.sessionId === expected.sessionId,
+    );
+
+  function reset() {
+    floatIdentity = undefined;
+    inFlight = undefined;
+    onReset?.();
+  }
+
+  function floatOrigin() {
+    const currentOrigin = getOrigin?.();
+    const currentSaved = getSaved?.();
+    if (
+      isQuitting() ||
+      !floatIdentity ||
+      !currentOrigin ||
+      !currentSaved ||
+      floatIdentity.epoch !== getLoginEpoch() ||
+      floatIdentity.origin !== currentOrigin ||
+      currentSaved.origin !== currentOrigin ||
+      currentSaved.coreId !== floatIdentity.coreId ||
+      currentSaved.sessionId !== floatIdentity.sessionId
+    ) {
+      return undefined;
+    }
+    const daemon = getDaemon?.();
+    if (daemon && !matchesDaemonSnapshot(daemon.sessionSnapshot?.(), floatIdentity)) {
+      return undefined;
+    }
+    return currentOrigin;
+  }
+
+  async function ensureReady() {
+    const currentOrigin = getOrigin?.();
+    const currentSaved = getSaved?.();
+    if (
+      isQuitting() ||
+      !currentOrigin ||
+      !currentSaved ||
+      currentSaved.origin !== currentOrigin ||
+      !currentSaved.coreId ||
+      !currentSaved.sessionId
+    ) {
+      return false;
+    }
+    const epoch = getLoginEpoch();
+    const expected = {
+      epoch,
+      origin: currentOrigin,
+      coreId: currentSaved.coreId,
+      sessionId: currentSaved.sessionId,
+    };
+    const daemonBefore = getDaemon?.();
+    const snapBefore = daemonBefore?.sessionSnapshot?.();
+    if (daemonBefore && !matchesDaemonSnapshot(snapBefore, expected)) {
+      return false;
+    }
+    if (
+      floatIdentity &&
+      floatIdentity.epoch === expected.epoch &&
+      floatIdentity.origin === expected.origin &&
+      floatIdentity.coreId === expected.coreId &&
+      floatIdentity.sessionId === expected.sessionId
+    ) {
+      return true;
+    }
+    if (
+      inFlight &&
+      inFlight.epoch === expected.epoch &&
+      inFlight.origin === expected.origin &&
+      inFlight.coreId === expected.coreId &&
+      inFlight.sessionId === expected.sessionId
+    ) {
+      return inFlight.promise;
+    }
+    const token = daemonBefore ? (snapBefore?.token || currentSaved.token) : currentSaved.token;
+    if (!token) return false;
+    const run = (async () => {
+      let authStatus;
+      try {
+        authStatus = await requestAuthStatus(expected.origin, token);
+      } catch {
+        return false;
+      }
+      const latestOrigin = getOrigin?.();
+      const latestSaved = getSaved?.();
+      const daemonAfter = getDaemon?.();
+      if (
+        isQuitting() ||
+        epoch !== getLoginEpoch() ||
+        !latestOrigin ||
+        !latestSaved ||
+        latestOrigin !== expected.origin ||
+        latestSaved.origin !== expected.origin ||
+        latestSaved.coreId !== expected.coreId ||
+        latestSaved.sessionId !== expected.sessionId ||
+        (daemonAfter && !matchesDaemonSnapshot(daemonAfter.sessionSnapshot?.(), expected))
+      ) {
+        return false;
+      }
+      const ready =
+        authStatus?.authenticated === true &&
+        authStatus?.account?.needsNickname !== true &&
+        authStatus?.coreId === expected.coreId &&
+        authStatus?.sessionId === expected.sessionId;
+      if (ready) {
+        floatIdentity = expected;
+        onReady?.();
+        return true;
+      }
+      reset();
+      return false;
+    })();
+    const entry = { ...expected, promise: run };
+    inFlight = entry;
+    try {
+      return await run;
+    } finally {
+      if (inFlight === entry) inFlight = undefined;
+    }
+  }
+
+  return {
+    floatOrigin,
+    reset,
+    ensureReady,
+  };
+}
+
+/**
+ * Tracks a post-registration pending resume so manual "重新连接" retries stay pinned to the
+ * exact registered `(origin, coreId, sessionId)` and cancel cleanly if Daemon switches sessions.
+ */
+export function createRegistrationResumeGuard({
+  getSaved,
+  getDaemon = () => undefined,
+  createId = () => randomBytes(16).toString("hex"),
+} = {}) {
+  let pending;
+
+  const matchesState = (target) => {
+    if (!target) return false;
+    const currentSaved = getSaved?.();
+    if (
+      !currentSaved ||
+      currentSaved.origin !== target.origin ||
+      currentSaved.coreId !== target.coreId ||
+      currentSaved.sessionId !== target.sessionId
+    ) {
+      return false;
+    }
+    const daemon = getDaemon?.();
+    if (daemon) {
+      const snap = daemon.sessionSnapshot?.();
+      const sameActive =
+        snap?.state === "active" &&
+        snap.origin === target.origin &&
+        snap.coreId === target.coreId &&
+        snap.sessionId === target.sessionId;
+      if (!sameActive) return false;
+    }
+    return true;
+  };
+
+  return {
+    get() {
+      return pending ? { ...pending } : undefined;
+    },
+    clear() {
+      const had = Boolean(pending);
+      pending = undefined;
+      return had;
+    },
+    arm(identity) {
+      if (!identity?.origin || !identity?.coreId || !identity?.sessionId || !matchesState(identity)) {
+        pending = undefined;
+        return undefined;
+      }
+      pending = {
+        id: createId(),
+        origin: identity.origin,
+        coreId: identity.coreId,
+        sessionId: identity.sessionId,
+      };
+      return { ...pending };
+    },
+    isSuperseded(target = pending) {
+      if (!target) return false;
+      return !matchesState(target);
+    },
+    clearIfDifferent(identity) {
+      if (!pending) return false;
+      if (
+        !identity ||
+        identity.origin !== pending.origin ||
+        identity.coreId !== pending.coreId ||
+        identity.sessionId !== pending.sessionId
+      ) {
+        pending = undefined;
+        return true;
+      }
+      return false;
+    },
+    resolveManualResume(requestedResumeId) {
+      const reqId = typeof requestedResumeId === "string" && requestedResumeId ? requestedResumeId : undefined;
+      if (!reqId && !pending) return { mode: "normal" };
+      if (!pending || (reqId && pending.id !== reqId) || !matchesState(pending)) {
+        pending = undefined;
+        return { mode: "cancelled" };
+      }
+      return {
+        mode: "registration",
+        expected: { ...pending },
+      };
+    },
+  };
+}
+
 /** Compares two `(loginGeneration, tokenVersion)` pairs monotonically. */
 export function isSessionVersionNewerOrEqual(next, current) {
   if (!next || typeof next.loginGeneration !== "number" || typeof next.tokenVersion !== "number") return false;

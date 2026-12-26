@@ -1,7 +1,10 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Check, ChevronDown, ChevronLeft, Mail, Smartphone } from "lucide-react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
+import { looksLikeEmail } from "../../shared/user-profile";
 import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api, desktop } from "./api";
 import { BrandMark } from "./components/BrandMark";
+import { privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
 import { PasswordField, RegistrationForm } from "./RegistrationForm";
 
 export interface LoginSession { token: string; coreId: string; sessionId: string; expiresAt: number }
@@ -9,16 +12,27 @@ interface LoginTransaction { transactionId: string; bindingToken: string; stepId
 interface SmsTransaction extends LoginTransaction { resendAfterSeconds?: number }
 interface SentCode extends LoginTransaction { phone: string; resendAt: number }
 interface BrowserTransaction { transactionId: string; bindingToken: string; authorizeUrl: string; expiresAt: number; pollIntervalSeconds?: number }
+interface EmailContinueResult { status: "login" | "register"; email?: string; resendAfterSeconds?: number }
 type Provider = "google" | "apple";
 export type LinkProvider = "phone" | Provider;
-interface AccountChoice extends LoginTransaction { status: "choose_account"; provider: LinkProvider; expiresAt: number }
+interface AccountChoice extends LoginTransaction { status: "choose_account"; provider: LinkProvider; expiresAt: number; label?: string }
 type LoginResult = LoginSession | AccountChoice;
 export type LoginMethod = "sms" | "password" | "browser:google" | "browser:apple";
 
 /** What this UI offers, in display order. Native `apple` belongs to the Apple apps only. */
 const SUPPORTED: readonly LoginMethod[] = ["password", "sms", "browser:google", "browser:apple"];
 const PASSWORD_ONLY: readonly LoginMethod[] = ["password"];
-const PROVIDER_LABELS: Record<Provider, string> = { google: "使用 Google 继续", apple: "使用 Apple 继续" };
+const METHOD_LABELS: Record<LoginMethod, string> = {
+  password: "邮箱",
+  sms: "手机号",
+  "browser:google": "Google",
+  "browser:apple": "Apple",
+};
+const NEW_IDENTITY_TITLES: Record<LinkProvider, string> = {
+  phone: "首次使用此手机号",
+  google: "首次使用此 Google 账号",
+  apple: "首次使用此 Apple 账号",
+};
 export const PROVIDER_NAMES: Record<LinkProvider, string> = { phone: "手机号", google: "Google", apple: "Apple" };
 
 /** Core's `loginMethods` narrowed to the ones shown here; an old or unreachable Core keeps email and password. */
@@ -58,30 +72,6 @@ function browserClientInstanceId(): string | undefined {
   } catch { return undefined; }
 }
 
-export function SignupLink() {
-  return <div className="login-signup">没有账号？<a href="#register">去注册</a></div>;
-}
-
-export function RegistrationPage({ available, finish, privacyLink, onRegistered }: {
-  available: boolean; finish(session: LoginSession): Promise<void>; privacyLink: ReactNode; onRegistered?(email: string): void;
-}) {
-  const [registered, setRegistered] = useState(false);
-  const [error, setError] = useState("");
-  return <main className={registered ? "login-screen registration-screen registration-complete" : "login-screen registration-screen"}>
-    <section className="login-card">
-      {registered ? <span className="registration-mark"><BrandMark size={60}/></span> : <BrandMark size={40}/>}
-      <h1>{registered ? "注册成功" : "注册 NexBot"}</h1>
-      {registered ? <>
-        <p role="status" className="login-registration-notice">现在可以用邮箱和密码登录 NexBot 了。</p>
-        <a className="primary" href="#login">返回 NexBot 登录</a>
-      </> : available ? <LoginMethods passwordOnly={false} finish={finish} error={error} setError={setError}
-        onRegistered={email => { setRegistered(true); onRegistered?.(email); }}/>
-        : <><p role="alert" className="login-error">注册暂时不可用，请稍后重试</p><a className="primary" href="#login">返回 NexBot 登录</a></>}
-      {privacyLink}
-    </section>
-  </main>;
-}
-
 function GoogleMark() {
   return <svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
     <path fill="#FBBC05" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/>
@@ -98,6 +88,187 @@ export function ProviderMark({ provider }: { provider: Provider }) {
   return provider === "google" ? <GoogleMark/> : <AppleMark/>;
 }
 
+function MethodIcon({ method }: { method: LoginMethod }) {
+  if (method === "password") return <Mail size={17} aria-hidden="true"/>;
+  if (method === "sms") return <Smartphone size={17} aria-hidden="true"/>;
+  if (method === "browser:google") return <GoogleMark/>;
+  return <AppleMark/>;
+}
+
+export function LegalFooter({ onError }: { onError(message: string): void }) {
+  const openDoc = (url: string, label: string) => (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!desktop?.openExternal) return;
+    event.preventDefault();
+    void desktop.openExternal(url).catch(() => onError(`无法打开${label}，请稍后重试`));
+  };
+  const terms = termsOfServiceUrl();
+  const privacy = privacyPolicyUrl();
+  return (
+    <div className="login-card-footer">
+      <span>
+        继续即同意{" "}
+        <a href={terms} target="_blank" rel="noopener noreferrer" onClick={openDoc(terms, "服务条款")}>服务条款</a>
+        {" "}和{" "}
+        <a href={privacy} target="_blank" rel="noopener noreferrer" onClick={openDoc(privacy, "隐私政策")}>隐私政策</a>
+      </span>
+    </div>
+  );
+}
+
+function MethodDropdown({ methods, selected, disabled, onSelect }: {
+  methods: readonly LoginMethod[];
+  selected: LoginMethod;
+  disabled: boolean;
+  onSelect(method: LoginMethod, fromKeyboard: boolean): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [placement, setPlacement] = useState<"bottom" | "top">("bottom");
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const labelId = useId();
+  const triggerId = useId();
+  const menuId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!containerRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+
+  if (methods.length <= 1) return null;
+
+  function computePlacement(): "bottom" | "top" {
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect || typeof window === "undefined") return "bottom";
+    const needed = Math.min(methods.length * 42 + 16, 260);
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    return spaceBelow < needed && spaceAbove > spaceBelow ? "top" : "bottom";
+  }
+
+  function openMenu() {
+    setPlacement(computePlacement());
+    setActiveIndex(Math.max(0, methods.indexOf(selected)));
+    setOpen(true);
+  }
+
+  function toggleMenu() {
+    if (disabled) return;
+    if (open) setOpen(false);
+    else openMenu();
+  }
+
+  function choose(method: LoginMethod, fromKeyboard: boolean) {
+    setOpen(false);
+    onSelect(method, fromKeyboard);
+    if (fromKeyboard) triggerRef.current?.focus();
+  }
+
+  function onTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (disabled) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!open) {
+        openMenu();
+      } else {
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        setActiveIndex((prev) => (prev + delta + methods.length) % methods.length);
+      }
+    } else if (event.key === "Home" && open) {
+      event.preventDefault();
+      setActiveIndex(0);
+    } else if (event.key === "End" && open) {
+      event.preventDefault();
+      setActiveIndex(methods.length - 1);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (open) choose(methods[activeIndex] ?? selected, true);
+      else openMenu();
+    } else if (event.key === "Escape" && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    } else if (event.key === "Tab" && open) {
+      setOpen(false);
+    }
+  }
+
+  return (
+    <div className="field">
+      <span className="field-label" id={labelId}>登录方式</span>
+      <div className="method-select" ref={containerRef}>
+        <button
+          ref={triggerRef}
+          type="button"
+          id={triggerId}
+          className="select-trigger"
+          disabled={disabled}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls={menuId}
+          aria-labelledby={`${labelId} ${triggerId}`}
+          onClick={toggleMenu}
+          onKeyDown={onTriggerKeyDown}
+        >
+          <span className="select-val">
+            <MethodIcon method={selected} />
+            <span>{METHOD_LABELS[selected]}</span>
+          </span>
+          <ChevronDown className="select-caret" size={16} aria-hidden="true" />
+        </button>
+        {open && (
+          <div
+            id={menuId}
+            className="select-menu"
+            role="listbox"
+            aria-labelledby={labelId}
+            data-placement={placement}
+          >
+            {methods.map((method, index) => {
+              const isSelected = method === selected;
+              const isActive = index === activeIndex;
+              return (
+                <button
+                  key={method}
+                  type="button"
+                  className="select-opt"
+                  role="option"
+                  data-method={method}
+                  aria-selected={isSelected}
+                  data-active={isActive ? "true" : "false"}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  onClick={() => choose(method, false)}
+                >
+                  <MethodIcon method={method} />
+                  <span className="opt-label">{METHOD_LABELS[method]}</span>
+                  {isSelected && <Check className="opt-check" size={16} aria-hidden="true" />}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function serverErrorText(error: unknown, status: number | undefined, fallback: string): string {
   const text = userErrorText(error, "");
   return !text || (status !== undefined && text === httpErrorText(status)) ? fallback : text;
@@ -106,47 +277,91 @@ function serverErrorText(error: unknown, status: number | undefined, fallback: s
 function ChooseAccount({ transaction, phone, finish, cancel }: {
   transaction: AccountChoice; phone: string; finish(session: LoginSession): Promise<void>; cancel(error?: string): void;
 }) {
-  const { transactionId, bindingToken, stepId, provider, expiresAt } = transaction;
-  const [step, setStep] = useState<"choose" | "link" | "register">("choose");
-  const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const { transactionId, bindingToken, stepId, provider, expiresAt, label } = transaction;
+  const [step, setStep] = useState<"choose" | "link">("choose");
+  const [busy, setBusy] = useState<"" | "register" | "link">("");
+  const [error, setError] = useState("");
+  const [errorField, setErrorField] = useState<"" | "email" | "password">("");
+  const [linkEmail, setLinkEmail] = useState("");
+  const [linkPassword, setLinkPassword] = useState("");
+  const linkEmailId = useId();
+  const linkEmailInput = useRef<HTMLInputElement>(null);
+  const linkPasswordInput = useRef<HTMLInputElement>(null);
   const exitedRef = useRef(false), cancelRef = useRef(cancel);
+  const requestController = useRef<AbortController | null>(null);
   cancelRef.current = cancel;
+  const abortInFlight = () => {
+    requestController.current?.abort();
+    requestController.current = null;
+  };
+  useEffect(() => {
+    exitedRef.current = false;
+    return () => {
+      exitedRef.current = true;
+      abortInFlight();
+    };
+  }, []);
   useEffect(() => {
     if (busy || exitedRef.current) return;
     const remaining = expiresAt - Date.now();
     if (remaining <= 0) {
       exitedRef.current = true;
+      abortInFlight();
       cancelRef.current("验证已过期，请重新登录");
       return;
     }
     const timer = setTimeout(() => {
       if (!exitedRef.current) {
         exitedRef.current = true;
+        abortInFlight();
         cancelRef.current("验证已过期，请重新登录");
       }
     }, remaining);
     return () => clearTimeout(timer);
   }, [expiresAt, busy]);
 
-  async function respond(choice: "link" | "register", form?: HTMLFormElement) {
+  async function respond(choice: "link" | "register") {
     if (busy || exitedRef.current) return;
     if (Date.now() >= expiresAt) {
       exitedRef.current = true;
+      abortInFlight();
       cancel("验证已过期，请重新登录");
       return;
     }
-    setBusy(true); setError("");
-    const fields = form ? new FormData(form) : undefined;
-    if (form) (form.elements.namedItem("password") as HTMLInputElement).value = "";
+    let trimmedEmail = "";
+    let submittedPassword = "";
+    if (choice === "link") {
+      trimmedEmail = linkEmail.trim();
+      if (!looksLikeEmail(trimmedEmail)) {
+        setError("请输入原账号邮箱");
+        setErrorField("email");
+        linkEmailInput.current?.focus();
+        return;
+      }
+      if (!linkPassword) {
+        setError("请输入原账号密码");
+        setErrorField("password");
+        linkPasswordInput.current?.focus();
+        return;
+      }
+      submittedPassword = linkPassword;
+      setLinkPassword("");
+    }
+    setBusy(choice); setError(""); setErrorField("");
+    abortInFlight();
+    const controller = new AbortController();
+    requestController.current = controller;
     try {
       const session = await api<LoginResult>("auth/respond", {
         transactionId, bindingToken, stepId, choice,
-        ...(fields && { email: String(fields.get("email")).trim(), password: fields.get("password") }),
-      });
+        ...(choice === "link" ? { email: trimmedEmail, password: submittedPassword } : {}),
+      }, controller.signal);
+      if (exitedRef.current || controller.signal.aborted) return;
       if (!("token" in session) || !session.token) throw new Error("登录未完成，请重试");
       await finish(session);
       exitedRef.current = true;
     } catch (e) {
+      if (exitedRef.current || controller.signal.aborted) return;
       const status = (e as { status?: number }).status;
       if (status === 409 || status === 410 || status === 401) {
         const fallback = status === 409
@@ -158,75 +373,177 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
         cancel(serverErrorText(e, status, fallback));
         return;
       }
-      if (choice === "link" && status === 400) setError(serverErrorText(e, status, "原邮箱或密码不正确，请重新输入"));
-      else setError(userErrorText(e, "登录失败，请重试"));
+      if (choice === "link" && status === 400) {
+        setError(serverErrorText(e, status, "原邮箱或密码不正确，请重新输入"));
+        setErrorField("password");
+        linkPasswordInput.current?.focus();
+      } else {
+        setError(userErrorText(e, "登录失败，请重试"));
+      }
     } finally {
-      setBusy(false);
-      if (!exitedRef.current && Date.now() >= expiresAt) {
-        exitedRef.current = true;
-        cancelRef.current("验证已过期，请重新登录");
+      if (requestController.current === controller) requestController.current = null;
+      if (!exitedRef.current && !controller.signal.aborted) {
+        setBusy("");
+        if (Date.now() >= expiresAt) {
+          exitedRef.current = true;
+          cancelRef.current("验证已过期，请重新登录");
+        }
       }
     }
   }
 
-  const link = () => { setError(""); setStep("link"); };
-  return <div className="login-choice">
-    {step === "choose" && <>
-      <h2>{provider === "phone" ? "这个号码还没有账号" : `此 ${PROVIDER_NAMES[provider]} 账号尚未绑定`}</h2>
-      <p>如果你以前用邮箱登录，绑定原账号就能继续使用原来的聊天和记忆。</p>
-      {provider === "phone" && phone && <strong>{phone}</strong>}
-      <button type="button" className="primary" onClick={link}>用原邮箱登录并绑定</button>
-      <button type="button" className="login-provider" onClick={() => setStep("register")}>注册新账号</button>
-    </>}
-    {step === "link" && <>
-      <h2>用原邮箱登录并绑定{PROVIDER_NAMES[provider]}</h2>
-      <form className="login-form" onSubmit={(event) => { event.preventDefault(); void respond("link", event.currentTarget); }}>
-        <label className="field">原邮箱<input name="email" type="email" required autoFocus autoComplete="username" maxLength={254} disabled={busy}/></label>
-        <label className="field">原账号密码<input name="password" type="password" required autoComplete="current-password" maxLength={4096} disabled={busy}/></label>
-        <button className="primary" disabled={busy}>{busy ? "正在绑定…" : "登录并绑定"}</button>
-      </form>
-    </>}
-    {step === "register" && <>
-      <h2>注册独立账号？</h2>
-      <p>新账号会创建空白工作区，不包含原账号的聊天、记忆和文件。</p>
-      <button type="button" className="primary" disabled={busy} onClick={link}>改为绑定原账号</button>
-      <button type="button" className="login-provider" disabled={busy} onClick={() => void respond("register")}>{busy ? "正在注册…" : "确认注册新账号"}</button>
-    </>}
-    {error && <p className="login-error" role="alert">{error}</p>}
-    <div className="login-signup">
-      {step !== "choose" && <button type="button" disabled={busy} onClick={() => { setStep("choose"); setError(""); }}>重新选择</button>}
-      <button type="button" disabled={busy} onClick={() => { exitedRef.current = true; cancel(); }}>取消</button>
+  const identityDisplay = label
+    || (provider === "phone" ? (phone ? `+86 ${phone}` : "已验证手机号") : provider === "google" ? "Google 账号" : "Apple 账号");
+
+  if (step === "link") {
+    return (
+      <div className="login-choice login-stack">
+        <div className="login-top-nav">
+          <button
+            type="button"
+            className="login-back"
+            disabled={!!busy}
+            onClick={() => { setStep("choose"); setLinkPassword(""); setError(""); setErrorField(""); }}
+          >
+            <ChevronLeft size={16} aria-hidden="true" />返回
+          </button>
+        </div>
+        <div className="login-card-header"><h1>绑定已有邮箱账号</h1></div>
+        <form className="login-form" noValidate onSubmit={(event) => { event.preventDefault(); void respond("link"); }}>
+          <div className="field">
+            <label className="field-label" htmlFor={linkEmailId}>原账号邮箱</label>
+            <div className={errorField === "email" ? "input-box is-error" : "input-box"}>
+              <input
+                ref={linkEmailInput}
+                id={linkEmailId}
+                name="email"
+                type="email"
+                required
+                autoFocus
+                autoComplete="username"
+                maxLength={254}
+                disabled={!!busy}
+                aria-invalid={errorField === "email" || undefined}
+                placeholder="输入原账号邮箱"
+                value={linkEmail}
+                onChange={(event) => {
+                  setLinkEmail(event.target.value);
+                  if (error) { setError(""); setErrorField(""); }
+                }}
+              />
+            </div>
+          </div>
+          <PasswordField
+            label="原账号密码"
+            name="password"
+            placeholder="输入原账号密码"
+            disabled={!!busy}
+            inputRef={linkPasswordInput}
+            value={linkPassword}
+            isError={errorField === "password"}
+            onChange={(next) => {
+              setLinkPassword(next);
+              if (error) { setError(""); setErrorField(""); }
+            }}
+          />
+          {error && <p className="login-error" role="alert">{error}</p>}
+          <button className="primary" disabled={!!busy}>{busy === "link" ? "正在绑定…" : "验证并绑定"}</button>
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div className="login-choice login-stack">
+      <div className="login-top-nav">
+        <button
+          type="button"
+          className="login-back"
+          disabled={!!busy}
+          onClick={() => { exitedRef.current = true; abortInFlight(); cancel(); }}
+        >
+          <ChevronLeft size={16} aria-hidden="true" />返回
+        </button>
+      </div>
+      <div className="login-card-header"><h1>{NEW_IDENTITY_TITLES[provider]}</h1></div>
+      <div className="login-identity-pill">
+        {provider === "phone" ? <Smartphone size={17} aria-hidden="true" /> : <ProviderMark provider={provider} />}
+        <span>{identityDisplay}</span>
+      </div>
+      <p className="login-subtle-copy">创建新账号会开启独立工作区，已有邮箱账号可选择绑定。</p>
+      {error && <p className="login-error" role="alert">{error}</p>}
+      <div className="login-stack">
+        <button type="button" className="primary" disabled={!!busy} onClick={() => void respond("register")}>
+          {busy === "register" ? "正在创建…" : "创建新账号"}
+        </button>
+        <button type="button" className="login-secondary-btn" disabled={!!busy} onClick={() => { setError(""); setErrorField(""); setStep("link"); }}>
+          绑定已有邮箱账号
+        </button>
+      </div>
     </div>
-  </div>;
+  );
 }
 
 /**
- * The sign-in choices Core offers: phone code, email and password, and a
- * system-browser sign-in through the user center. Every path ends in `finish`
- * with the same Core login result.
+ * Unified sign-in and registration flow: Step 1 method dropdown + email continue
+ * / SMS / browser OAuth, Step 2a password login, Step 2b email registration,
+ * OAuth wait, Step 2c single-screen new-identity confirmation, and Step 3 bind.
  */
-export function LoginMethods({ passwordOnly, error, setError, finish, onRegistered, initialEmail }: {
-  passwordOnly: boolean; error: string; setError(message: string): void; finish(session: LoginSession): Promise<void>; onRegistered?(email: string): void; initialEmail?: string;
+export function LoginMethods({ passwordOnly, error, setError, finish }: {
+  passwordOnly: boolean; error: string; setError(message: string): void; finish(session: LoginSession): Promise<void>;
 }) {
   const [offered, setOffered] = useState<readonly LoginMethod[]>();
-  const [tab, setTab] = useState<"sms" | "password">();
-  const [busy, setBusy] = useState<"" | "send" | "login" | "browser" | "email-code" | "register">("");
+  const [selectedMethod, setSelectedMethod] = useState<LoginMethod>();
+  const [step, setStep] = useState<"entry" | "email-login" | "email-register">("entry");
+  const [busy, setBusy] = useState<"" | "continue" | "send" | "login" | "browser" | "email-code" | "register">("");
+  const [email, setEmail] = useState("");
+  const [emailError, setEmailError] = useState(false);
+  const [password, setPassword] = useState("");
+  const [loginNotice, setLoginNotice] = useState("");
+  const [registerResendAt, setRegisterResendAt] = useState(0);
   const [phone, setPhone] = useState(""), [code, setCode] = useState(""), [sent, setSent] = useState<SentCode>();
   const [clock, setClock] = useState(() => Date.now());
   const [waiting, setWaiting] = useState<{ provider: Provider; url: string; opened: boolean }>();
   const [choice, setChoice] = useState<AccountChoice>();
-  const emailInput = useRef<HTMLInputElement>(null), phoneInput = useRef<HTMLInputElement>(null), codeInput = useRef<HTMLInputElement>(null);
-  const attempt = useRef(0), browserTab = useRef<Window | null>(null);
-  const codeId = useId();
+  const emailInput = useRef<HTMLInputElement>(null);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const phoneInput = useRef<HTMLInputElement>(null);
+  const codeInput = useRef<HTMLInputElement>(null);
+  const attempt = useRef(0), browserTab = useRef<Window | null>(null), mountedRef = useRef(true);
+  const requestController = useRef<AbortController | null>(null);
+  const emailId = useId(), phoneId = useId(), codeId = useId();
+
+  function beginRequest(): AbortController {
+    requestController.current?.abort();
+    const controller = new AbortController();
+    requestController.current = controller;
+    return controller;
+  }
+  function abortRequest() {
+    requestController.current?.abort();
+    requestController.current = null;
+  }
+
   useEffect(() => {
     if (passwordOnly) return;
     let live = true;
-    void api<{ loginMethods?: unknown }>("client/identity").then((identity) => identity.loginMethods, () => undefined)
-      .then((list) => { if (live) setOffered(shownLoginMethods(list)); });
-    return () => { live = false; };
+    const controller = new AbortController();
+    void api<{ loginMethods?: unknown }>("client/identity", undefined, controller.signal).then((identity) => identity.loginMethods, () => undefined)
+      .then((list) => { if (live && !controller.signal.aborted) setOffered(shownLoginMethods(list)); });
+    return () => { live = false; controller.abort(); };
   }, [passwordOnly]);
-  // Leaving the screen ends any browser sign-in still being polled.
-  useEffect(() => () => { attempt.current++; closeTab(); }, []);
+
+  // Leaving the screen aborts any in-flight auth request / browser polling and closes reserved tabs.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      attempt.current++;
+      abortRequest();
+      closeTab();
+    };
+  }, []);
+
   const wait = sent ? Math.max(0, Math.ceil((sent.resendAt - clock) / 1000)) : 0;
   useEffect(() => {
     if (!wait) return;
@@ -235,58 +552,157 @@ export function LoginMethods({ passwordOnly, error, setError, finish, onRegister
   }, [wait, clock]);
 
   const methods = passwordOnly ? PASSWORD_ONLY : offered;
-  const forms = methods ? (["password", "sms"] as const).filter(method => methods.includes(method)) : [];
-  const active = tab && forms.includes(tab) ? tab : forms[0];
+  const activeMethod: LoginMethod = methods && selectedMethod && methods.includes(selectedMethod)
+    ? selectedMethod
+    : (methods?.[0] ?? "password");
+
   useEffect(() => {
-    if (!methods || waiting || choice) return;
-    const target = active === "password" ? emailInput.current : phoneInput.current;
+    if (!methods || waiting || choice || step !== "entry") return;
+    const target = activeMethod === "password" ? emailInput.current : activeMethod === "sms" ? phoneInput.current : null;
     if (!target) return;
     const modal = target.closest("dialog");
     if (modal && !modal.open) return;
     const focused = document.activeElement;
     if (focused && modal?.contains(focused) && focused !== modal && !focused.classList.contains("home-close")) return;
     target.focus({ preventScroll: true });
-  }, [methods, active, waiting, choice]);
+  }, [methods, activeMethod, step, waiting, choice]);
+
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
-  if (!methods) return <><p role="status">正在检查登录状态…</p>{errorLine}</>;
-  const providers = (["google", "apple"] as const).filter((provider) => methods.includes(`browser:${provider}`));
+  if (!methods) {
+    return (
+      <>
+        <div className="login-card-header"><BrandMark size={38} /><h1>登录或注册 NexBot</h1></div>
+        <p className="login-checking" role="status">正在检查登录状态…</p>
+        {errorLine}
+        <LegalFooter onError={setError} />
+      </>
+    );
+  }
 
   function closeTab() { try { browserTab.current?.close(); } catch { /* already gone */ } browserTab.current = null; }
 
   async function accept(result: LoginResult) {
+    if (!mountedRef.current) return;
     if ("status" in result && result.status === "choose_account") {
       setSent(undefined); setCode(""); setError(""); setChoice(result);
     } else if ("token" in result && result.token) await finish(result);
     else throw new Error("登录未完成，请重试");
   }
 
-  function submitPassword(event: FormEvent<HTMLFormElement>) {
+  function backToEntry() {
+    if (busy) return;
+    abortRequest();
+    setStep("entry");
+    setPassword("");
+    setLoginNotice("");
+    setEmailError(false);
+    setError("");
+  }
+
+  function submitEmailContinue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || active !== "password") return;
-    const form = event.currentTarget, data = new FormData(form); setBusy("login"); setError("");
+    if (busy || activeMethod !== "password") return;
+    const trimmed = email.trim();
+    if (!looksLikeEmail(trimmed)) {
+      setEmailError(true);
+      setError("请输入有效的邮箱地址");
+      emailInput.current?.focus();
+      return;
+    }
+    const normalized = trimmed.toLowerCase();
+    setEmail(normalized);
+    setEmailError(false);
+    setError("");
+    setPassword("");
+    setLoginNotice("");
+    if (passwordOnly) {
+      setStep("email-login");
+      return;
+    }
+    setBusy("continue");
+    const controller = beginRequest();
     void (async () => {
       try {
-        const transaction = await api<LoginTransaction>("auth/start", { account: data.get("email"), name: clientName(), clientInstanceId: browserClientInstanceId() });
-        const result = await api<LoginResult>("auth/respond", { ...transaction, password: data.get("password") });
-        form.reset();
+        const result = await api<EmailContinueResult>("auth/email/continue", { email: normalized }, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) return;
+        const resolvedEmail = typeof result.email === "string" && result.email ? result.email : normalized;
+        setEmail(resolvedEmail);
+        if (result.status === "register") {
+          const resend = Number(result.resendAfterSeconds);
+          setRegisterResendAt(Date.now() + (Number.isFinite(resend) && resend >= 0 ? resend : 60) * 1000);
+          setStep("email-register");
+        } else {
+          setStep("email-login");
+        }
+      } catch (e) {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        const status = (e as { status?: number })?.status;
+        if (status === 404) {
+          setStep("email-login");
+        } else {
+          setEmailError(status === 400);
+          setError(userErrorText(e, "请稍后重试"));
+        }
+      } finally {
+        if (requestController.current === controller) requestController.current = null;
+        if (mountedRef.current && !controller.signal.aborted) setBusy("");
+      }
+    })();
+  }
+
+  function submitPassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || step !== "email-login") return;
+    if (!password) {
+      setError("请输入密码");
+      passwordInput.current?.focus();
+      return;
+    }
+    const submitted = password;
+    setPassword("");
+    setBusy("login"); setError("");
+    const controller = beginRequest();
+    void (async () => {
+      try {
+        const transaction = await api<LoginTransaction>("auth/start", { account: email, name: clientName(), clientInstanceId: browserClientInstanceId() }, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) return;
+        const result = await api<LoginResult>("auth/respond", { ...transaction, password: submitted }, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) return;
         await accept(result);
-      } catch (e) { setError(userErrorText(e, "登录失败，请重试")); const password = form.elements.namedItem("password") as HTMLInputElement; password.value = ""; }
-      finally { setBusy(""); }
+      } catch (e) {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setError(userErrorText(e, "登录失败，请重试"));
+        passwordInput.current?.focus();
+      } finally {
+        if (requestController.current === controller) requestController.current = null;
+        if (mountedRef.current && !controller.signal.aborted) setBusy("");
+      }
     })();
   }
 
   async function sendCode() {
-    if (busy || !phoneInput.current?.reportValidity()) return;
+    if (busy) return;
     const account = phone.trim();
+    if (!account) {
+      setError("请输入手机号");
+      phoneInput.current?.focus();
+      return;
+    }
     setBusy("send"); setError("");
+    const controller = beginRequest();
     try {
-      const started = await api<SmsTransaction>("auth/start", { method: "sms", account, name: clientName(), clientInstanceId: browserClientInstanceId() });
+      const started = await api<SmsTransaction>("auth/start", { method: "sms", account, name: clientName(), clientInstanceId: browserClientInstanceId() }, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
       const at = Date.now(), resend = Number(started.resendAfterSeconds);
       setSent({ transactionId: started.transactionId, bindingToken: started.bindingToken, stepId: started.stepId, phone: account, resendAt: at + (Number.isFinite(resend) && resend >= 0 ? resend : 60) * 1000 });
       setClock(at); setCode("");
       codeInput.current?.focus();
-    } catch (e) { setError(userErrorText(e, "验证码发送失败，请重试")); }
-    finally { setBusy(""); }
+    } catch (e) {
+      if (mountedRef.current && !controller.signal.aborted) setError(userErrorText(e, "验证码发送失败，请重试"));
+    } finally {
+      if (requestController.current === controller) requestController.current = null;
+      if (mountedRef.current && !controller.signal.aborted) setBusy("");
+    }
   }
 
   function submitSms(event: FormEvent<HTMLFormElement>) {
@@ -296,13 +712,20 @@ export function LoginMethods({ passwordOnly, error, setError, finish, onRegister
     if (!/^[0-9]{6}$/.test(code)) { setError("请输入 6 位验证码"); codeInput.current?.focus(); return; }
     const { transactionId, bindingToken, stepId } = sent;
     setBusy("login"); setError("");
+    const controller = beginRequest();
     void (async () => {
       try {
         // A wrong code (401) may be retried on the same transaction; a new code means a new start.
-        const result = await api<LoginResult>("auth/respond", { transactionId, bindingToken, stepId, code });
+        const result = await api<LoginResult>("auth/respond", { transactionId, bindingToken, stepId, code }, controller.signal);
+        if (!mountedRef.current || controller.signal.aborted) return;
         await accept(result);
-      } catch (e) { setError(userErrorText(e, "登录失败，请重试")); setCode(""); codeInput.current?.focus(); }
-      finally { setBusy(""); }
+      } catch (e) {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setError(userErrorText(e, "登录失败，请重试")); setCode(""); codeInput.current?.focus();
+      } finally {
+        if (requestController.current === controller) requestController.current = null;
+        if (mountedRef.current && !controller.signal.aborted) setBusy("");
+      }
     })();
   }
 
@@ -311,90 +734,285 @@ export function LoginMethods({ passwordOnly, error, setError, finish, onRegister
     const tab = reserveAuthTab();
     browserTab.current = tab;
     const current = ++attempt.current;
+    const controller = beginRequest();
     setBusy("browser"); setError("");
+    let handoff = false;
     try {
-      const started = await api<BrowserTransaction>("auth/start", { method: "browser", provider, name: clientName(), clientInstanceId: browserClientInstanceId() });
-      if (current !== attempt.current) { closeTab(); return; }
+      const started = await api<BrowserTransaction>("auth/start", { method: "browser", provider, name: clientName(), clientInstanceId: browserClientInstanceId() }, controller.signal);
+      if (!mountedRef.current || current !== attempt.current || controller.signal.aborted) { closeTab(); return; }
       const opened = await openAuthorization(tab, started.authorizeUrl);
-      if (current !== attempt.current) { closeTab(); return; }
+      if (!mountedRef.current || current !== attempt.current || controller.signal.aborted) { closeTab(); return; }
       setWaiting({ provider, url: started.authorizeUrl, opened });
-      void pollBrowser(started, current);
+      handoff = true;
+      void pollBrowser(started, current, controller);
     } catch (e) {
-      if (current === attempt.current) { closeTab(); setError(userErrorText(e, "无法开始登录，请重试")); }
-    } finally { if (current === attempt.current) setBusy(""); }
+      if (mountedRef.current && current === attempt.current && !controller.signal.aborted) { closeTab(); setError(userErrorText(e, "无法开始登录，请重试")); }
+      else closeTab();
+    } finally {
+      if (!handoff && requestController.current === controller) requestController.current = null;
+      if (mountedRef.current && current === attempt.current && !controller.signal.aborted) setBusy("");
+    }
   }
 
-  async function pollBrowser(started: BrowserTransaction, current: number) {
+  async function pollBrowser(started: BrowserTransaction, current: number, controller: AbortController) {
     const interval = Math.min(Math.max(Number(started.pollIntervalSeconds) || 2, 1), 30) * 1000;
     const deadline = Number(started.expiresAt) || Date.now() + 10 * 60_000;
-    const stop = (message: string) => { attempt.current++; closeTab(); setWaiting(undefined); setError(message); };
-    while (current === attempt.current) {
-      await new Promise((resolve) => setTimeout(resolve, interval));
-      if (current !== attempt.current) return;
+    const sleep = (ms: number) => new Promise<void>((resolve) => {
+      if (controller.signal.aborted) { resolve(); return; }
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      const timer = setTimeout(() => { controller.signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const stop = (message: string) => {
+      attempt.current++;
+      if (requestController.current === controller) requestController.current = null;
+      controller.abort();
+      closeTab();
+      if (!mountedRef.current) return;
+      setWaiting(undefined);
+      setError(message);
+    };
+    while (mountedRef.current && current === attempt.current && !controller.signal.aborted) {
+      await sleep(interval);
+      if (!mountedRef.current || current !== attempt.current || controller.signal.aborted) return;
       if (Date.now() >= deadline) { stop("登录已超时，请重试"); return; }
       let result: LoginResult | { status: "pending" };
-      try { result = await api<typeof result>("auth/poll", { transactionId: started.transactionId, bindingToken: started.bindingToken }); }
+      try { result = await api<typeof result>("auth/poll", { transactionId: started.transactionId, bindingToken: started.bindingToken }, controller.signal); }
       catch (e) {
-        if (current !== attempt.current) return;
+        if (!mountedRef.current || current !== attempt.current || controller.signal.aborted) return;
         // 4xx ends the sign-in (cancelled, expired or refused); a timeout, throttle, outage or network drop is retried until expiry.
         const status = (e as { status?: number }).status ?? 0;
         if (status >= 400 && status < 500 && status !== 408 && status !== 429) { stop(userErrorText(e, "登录未完成，请重试")); return; }
         continue;
       }
-      if (current !== attempt.current) return;
+      if (!mountedRef.current || current !== attempt.current || controller.signal.aborted) return;
       if ("status" in result && result.status === "pending") continue;
-      attempt.current++; closeTab();
+      attempt.current++;
+      if (requestController.current === controller) requestController.current = null;
+      closeTab();
       try { await accept(result); }
-      catch (e) { setError(userErrorText(e, "登录失败，请重试")); }
-      finally { setWaiting(undefined); }
+      catch (e) { if (mountedRef.current) setError(userErrorText(e, "登录失败，请重试")); }
+      finally { if (mountedRef.current) setWaiting(undefined); }
       return;
     }
   }
 
-  function cancelBrowser() { attempt.current++; closeTab(); setWaiting(undefined); setBusy(""); }
+  function cancelBrowser() { attempt.current++; abortRequest(); closeTab(); setWaiting(undefined); setBusy(""); }
 
-  if (choice) return <ChooseAccount transaction={choice} phone={phone} finish={finish} cancel={(message = "") => { setChoice(undefined); setError(message); }}/>;
+  if (choice) {
+    return (
+      <ChooseAccount
+        transaction={choice}
+        phone={phone}
+        finish={finish}
+        cancel={(message = "") => { setChoice(undefined); setError(message); }}
+      />
+    );
+  }
+
   if (waiting) {
     const { url, provider, opened } = waiting;
-    return <>
-      <div className="login-waiting">
-        <span className="spin" aria-hidden="true"/>
-        <p role="status">请在浏览器中完成 {PROVIDER_NAMES[provider]} 登录</p>
-        {!opened && (desktop
-          ? <button type="button" onClick={() => { void desktop?.openExternal(url).catch(() => setError("无法打开登录页，请稍后重试")); }}>打开登录页</button>
-          : <a href={url} target="_blank" rel="noopener noreferrer">打开登录页</a>)}
-        <button type="button" onClick={cancelBrowser}>取消</button>
-      </div>
-      {errorLine}
-    </>;
+    return (
+      <>
+        <div className="login-card-header">
+          <BrandMark size={36} />
+          <h1>{PROVIDER_NAMES[provider]} 授权</h1>
+        </div>
+        <div className="login-waiting">
+          <span className="spin" aria-hidden="true" />
+          <p role="status">请在浏览器中完成 {PROVIDER_NAMES[provider]} 授权</p>
+          {!opened && (desktop
+            ? <button type="button" className="login-secondary-btn" onClick={() => { void desktop?.openExternal(url).catch(() => setError("无法打开授权页，请稍后重试")); }}>打开授权页</button>
+            : <a className="login-secondary-btn" href={url} target="_blank" rel="noopener noreferrer">打开授权页</a>)}
+          <button type="button" className="login-secondary-btn" onClick={cancelBrowser}>取消</button>
+        </div>
+        {errorLine}
+      </>
+    );
   }
-  return <>
-    {forms.length > 1 && <div className="login-tabs" role="group" aria-label={onRegistered ? "注册方式" : "登录方式"}>
-      {forms.map((method) => <button key={method} type="button" aria-pressed={active === method} disabled={!!busy} onClick={() => { setTab(method); setError(""); }}>{method === "sms" ? "手机号" : "邮箱"}</button>)}
-    </div>}
-    {active === "sms" && <form className="login-form" onSubmit={submitSms}>
-      <label className="field">手机号<span className="login-phone"><span>+86</span><input ref={phoneInput} disabled={!!busy} name="phone" type="tel" inputMode="tel" autoComplete="tel-national" required maxLength={20} placeholder="输入手机号" value={phone} onChange={(event) => {
-        const value = event.target.value.replace(/^\+86\s*/, "");
-        setPhone(value);
-        if (sent && value.trim() !== sent.phone) { setSent(undefined); setCode(""); }
-      }}/></span></label>
-      <div className="field"><label htmlFor={codeId}>短信验证码</label><div className="login-code">
-        <input ref={codeInput} id={codeId} name="code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="输入 6 位验证码" value={code} onChange={(event) => setCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6))}/>
-        <button type="button" disabled={!!busy || wait > 0} onClick={() => void sendCode()}>{busy === "send" ? "正在发送…" : wait > 0 ? `${wait} 秒后重发` : sent ? "重新获取" : "获取验证码"}</button>
-      </div></div>
-      <button className="primary" disabled={!!busy}>{onRegistered ? "继续" : busy === "login" ? "正在登录…" : "登录"}</button>
-    </form>}
-    {onRegistered && methods.includes("password") && <RegistrationForm active={active === "password"} disabled={!!busy} setBusy={setBusy} complete={onRegistered}/>}
-    {!onRegistered && methods.includes("password") && <form hidden={active !== "password"} className="login-form" onSubmit={submitPassword}>
-      <label className="field">邮箱<input ref={emailInput} name="email" type="email" defaultValue={initialEmail} required maxLength={254} autoComplete="username" disabled={!!busy || active !== "password"} placeholder="输入邮箱地址"/></label>
-      <PasswordField disabled={!!busy || active !== "password"}/>
-      <button className="primary" disabled={!!busy || active !== "password"}>{busy === "login" ? "正在登录…" : "登录"}</button>
-    </form>}
-    {providers.length > 0 && <>
-      {forms.length > 0 && <div className="login-divider">或</div>}
-      <div className="login-providers">{providers.map((provider) => <button key={provider} type="button" className="login-provider" disabled={!!busy} onClick={() => void startBrowser(provider)}><ProviderMark provider={provider}/>{PROVIDER_LABELS[provider]}</button>)}</div>
-    </>}
-    {errorLine}
-    {onRegistered ? <div className="login-signup">已有账号？<a href="#login">直接登录</a></div> : <SignupLink/>}
-  </>;
+
+  if (step === "email-login") {
+    return (
+      <>
+        <div className="login-top-nav">
+          <button type="button" className="login-back" disabled={!!busy} onClick={backToEntry}>
+            <ChevronLeft size={16} aria-hidden="true" />返回
+          </button>
+        </div>
+        <div className="login-card-header"><h1>输入密码</h1></div>
+        <div className="login-identity-pill"><Mail size={17} aria-hidden="true" /><span>{email}</span></div>
+        {loginNotice && <p className="login-notice" role="status">{loginNotice}</p>}
+        <form className="login-form" noValidate onSubmit={submitPassword}>
+          <PasswordField
+            autoFocus
+            disabled={!!busy}
+            inputRef={passwordInput}
+            value={password}
+            isError={!!error}
+            onChange={(next) => {
+              setPassword(next);
+              if (error) setError("");
+            }}
+          />
+          {errorLine}
+          <button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "登录"}</button>
+        </form>
+      </>
+    );
+  }
+
+  if (step === "email-register") {
+    return (
+      <>
+        <div className="login-top-nav">
+          <button type="button" className="login-back" disabled={!!busy} onClick={backToEntry}>
+            <ChevronLeft size={16} aria-hidden="true" />返回
+          </button>
+        </div>
+        <div className="login-card-header"><h1>创建账号</h1></div>
+        <div className="login-identity-pill"><Mail size={17} aria-hidden="true" /><span>{email}</span></div>
+        <RegistrationForm
+          email={email}
+          initialResendAt={registerResendAt}
+          disabled={!!busy}
+          busy={busy}
+          setBusy={setBusy}
+          finish={finish}
+          onAutoLoginFailed={(registeredEmail) => {
+            setEmail(registeredEmail);
+            setPassword("");
+            setError("");
+            setLoginNotice("账号已创建，请输入密码登录");
+            setStep("email-login");
+          }}
+          clientName={clientName()}
+          clientInstanceId={browserClientInstanceId()}
+        />
+        <LegalFooter onError={setError} />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className="login-card-header"><BrandMark size={38} /><h1>登录或注册 NexBot</h1></div>
+      <div className="login-stack">
+        <MethodDropdown
+          methods={methods}
+          selected={activeMethod}
+          disabled={!!busy}
+          onSelect={(next, fromKeyboard) => {
+            setSelectedMethod(next);
+            setEmailError(false);
+            setError("");
+            if (!fromKeyboard) {
+              requestAnimationFrame(() => {
+                if (next === "password") emailInput.current?.focus({ preventScroll: true });
+                else if (next === "sms") phoneInput.current?.focus({ preventScroll: true });
+              });
+            }
+          }}
+        />
+        {activeMethod === "password" && (
+          <form className="login-form" noValidate onSubmit={submitEmailContinue}>
+            <div className="field">
+              <label className="field-label" htmlFor={emailId}>邮箱</label>
+              <div className={emailError ? "input-box is-error" : "input-box"}>
+                <input
+                  ref={emailInput}
+                  id={emailId}
+                  name="email"
+                  type="email"
+                  required
+                  maxLength={254}
+                  autoComplete="username"
+                  disabled={!!busy}
+                  aria-invalid={emailError || undefined}
+                  placeholder="输入邮箱地址"
+                  value={email}
+                  onChange={(event) => {
+                    setEmail(event.target.value);
+                    if (emailError) setEmailError(false);
+                    if (error) setError("");
+                  }}
+                />
+              </div>
+            </div>
+            {errorLine}
+            <button className="primary" disabled={!!busy}>{busy === "continue" ? "正在继续…" : "继续"}</button>
+          </form>
+        )}
+        {activeMethod === "sms" && (
+          <form className="login-form" noValidate onSubmit={submitSms}>
+            <div className="field">
+              <label className="field-label" htmlFor={phoneId}>手机号</label>
+              <div className="login-phone">
+                <span>+86</span>
+                <input
+                  ref={phoneInput}
+                  id={phoneId}
+                  disabled={!!busy}
+                  name="phone"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel-national"
+                  required
+                  maxLength={20}
+                  placeholder="输入手机号"
+                  value={phone}
+                  onChange={(event) => {
+                    const value = event.target.value.replace(/^\+86\s*/, "");
+                    setPhone(value);
+                    if (sent && value.trim() !== sent.phone) { setSent(undefined); setCode(""); }
+                    if (error) setError("");
+                  }}
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor={codeId}>短信验证码</label>
+              <div className="login-code">
+                <input
+                  ref={codeInput}
+                  id={codeId}
+                  name="code"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="输入 6 位验证码"
+                  value={code}
+                  onChange={(event) => {
+                    setCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6));
+                    if (error) setError("");
+                  }}
+                />
+                <button type="button" disabled={!!busy || wait > 0} onClick={() => void sendCode()}>
+                  {busy === "send" ? "正在发送…" : wait > 0 ? `${wait} 秒后重发` : sent ? "重新获取" : "获取验证码"}
+                </button>
+              </div>
+            </div>
+            {errorLine}
+            <button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "继续"}</button>
+          </form>
+        )}
+        {activeMethod === "browser:google" && (
+          <>
+            {errorLine}
+            <button type="button" className="login-provider is-google" disabled={!!busy} onClick={() => void startBrowser("google")}>
+              <ProviderMark provider="google" /><span>使用 Google 继续</span>
+            </button>
+          </>
+        )}
+        {activeMethod === "browser:apple" && (
+          <>
+            {errorLine}
+            <button type="button" className="login-provider is-apple" disabled={!!busy} onClick={() => void startBrowser("apple")}>
+              <ProviderMark provider="apple" /><span>使用 Apple 继续</span>
+            </button>
+          </>
+        )}
+      </div>
+      <LegalFooter onError={setError} />
+    </>
+  );
 }
