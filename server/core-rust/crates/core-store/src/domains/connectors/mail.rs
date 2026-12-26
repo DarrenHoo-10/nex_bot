@@ -1,11 +1,22 @@
 use super::*;
 use core_domain::domains::connectors::mail;
-impl PgWrite {
-    pub(super) async fn mail_active(&mut self, task: &str) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tasks t JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id) WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NULL AND b.status='active' AND t.owner_user_id='local-owner'
- AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE (g.wid,g.task_id)=(t.wid,t.id) AND g.execution=1) FOR SHARE OF t,b)")
- .bind(self.context().wid()).bind(task).fetch_one(self.connection()).await.map_err(db_error)
+impl<M: Send> PgTx<M> {
+    pub(super) async fn mail_active(&mut self, task: &str, lock: bool) -> Result<bool> {
+        let mut sql = String::from("SELECT EXISTS(SELECT FROM app.tasks t JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id) WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NULL AND b.status='active' AND t.owner_user_id='local-owner'
+ AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE (g.wid,g.task_id)=(t.wid,t.id) AND g.execution=1)");
+        if lock {
+            sql.push_str(" FOR SHARE OF t,b");
+        }
+        sql.push(')');
+        sqlx::query_scalar(&sql)
+            .bind(self.context().wid())
+            .bind(task)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
     }
+}
+impl PgWrite {
     /// D08 supplies its verified, private task and approved call. No raw credentials are returned.
     pub async fn gmail_call(
         &mut self,
@@ -17,7 +28,7 @@ impl PgWrite {
         job(self)?;
         let now = self.connector_lock().await?;
         let wid = self.context().wid();
-        if !self.mail_active(task).await? || call.is_empty() {
+        if !self.mail_active(task, true).await? || call.is_empty() {
             return Err(CoreError::Forbidden);
         }
         let id = text(&input["connectorId"], 100)?;

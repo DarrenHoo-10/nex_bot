@@ -60,7 +60,7 @@ struct Checked<'a> {
     port: &'a Connectors,
     key: &'a VaultKey,
     attempt: &'a Attempt,
-    verified: &'a SessionCheck,
+    verified: &'a SessionVerification,
     sent: AtomicBool,
     checking: AtomicBool,
 }
@@ -78,12 +78,9 @@ impl Checked<'_> {
         if self.run.stop.is_cancelled() {
             return Err(CoreError::Timeout);
         }
-        let mut tx = self
-            .run
-            .state
-            .store()?
-            .write(&self.run.context, &self.run.fence)
-            .await?;
+        let store = self.run.state.store()?;
+        store.validate(&self.run.context, &self.run.fence).await?;
+        let mut tx = store.read(&self.run.context).await?;
         if !tx
             .connector_live(&self.port.services(self.key), &verified, self.attempt)
             .await?
@@ -91,7 +88,7 @@ impl Checked<'_> {
             self.checking.store(false, Ordering::Release);
             return Err(CoreError::Forbidden);
         }
-        tx.commit().await?;
+        drop(tx);
         if self.run.stop.is_cancelled() {
             return Err(CoreError::Timeout);
         }

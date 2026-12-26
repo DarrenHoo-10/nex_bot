@@ -1,7 +1,7 @@
 use crate::{
     ReadTx, WriteTx,
     events::{Effect, EffectKey},
-    postgres::{Attempt, Outcome, PgWrite, db_error},
+    postgres::{Attempt, Outcome, PgRead, PgTx, PgWrite, db_error},
 };
 use core_domain::{
     CoreError, Result,
@@ -24,9 +24,9 @@ mod mail;
 mod monitors;
 mod oauth;
 mod verification;
-pub use verification::SessionCheck;
+pub use verification::SessionVerification;
 mod work;
-type Port = dyn Runtime<PgWrite>;
+type Port = dyn Runtime<PgWrite, PgRead>;
 pub struct Services<'a> {
     pub port: &'a Port,
     pub key: &'a VaultKey,
@@ -42,7 +42,7 @@ fn subject(tx: &PgWrite) -> Result<(String, i64)> {
         i64::try_from(s.version).map_err(|_| CoreError::Unauthorized)?,
     ))
 }
-fn job(tx: &PgWrite) -> Result<()> {
+fn job<M: Send>(tx: &PgTx<M>) -> Result<()> {
     if !matches!(tx.context().principal(), Principal::Job(_)) {
         return Err(CoreError::Forbidden);
     }
@@ -66,13 +66,18 @@ fn secret(svc: &Services<'_>, row: &Value, now: i64) -> Result<Value> {
     }
     credential(p, plain.as_bytes(), now)
 }
-impl PgWrite {
-    async fn connector_lock(&mut self) -> Result<i64> {
-        self.lock_workflow().await?;
+impl<M: Send> PgTx<M> {
+    async fn connector_now(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
             .map_err(db_error)
+    }
+}
+impl PgWrite {
+    async fn connector_lock(&mut self) -> Result<i64> {
+        self.lock_workflow().await?;
+        self.connector_now().await
     }
     async fn connector(&mut self, id: &str) -> Result<Value> {
         sqlx::query_scalar("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND kind NOT IN ('feishu','wecom') FOR UPDATE")

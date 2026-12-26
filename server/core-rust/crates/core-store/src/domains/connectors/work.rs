@@ -143,26 +143,35 @@ impl PgWrite {
         }
         Ok(answer)
     }
-    async fn work_row(&mut self, a: &Attempt) -> Result<Value> {
+}
+impl<M: Send> PgTx<M>
+where
+    Port: SessionCheck<PgTx<M>>,
+{
+    async fn work_row(&mut self, a: &Attempt, lock: bool) -> Result<Value> {
         job(self)?;
         if a.kind != WORK || sha(a.key.as_str()) != a.payload_ref {
             return Err(CoreError::Forbidden);
         }
-        sqlx::query_scalar(
-            "SELECT to_jsonb(w) FROM app.connector_work w WHERE wid=$1 AND id=$2 FOR UPDATE",
-        )
-        .bind(self.context().wid())
-        .bind(&a.payload_ref)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
+        let mut sql =
+            String::from("SELECT to_jsonb(w) FROM app.connector_work w WHERE wid=$1 AND id=$2");
+        if lock {
+            sql.push_str(" FOR UPDATE");
+        }
+        sqlx::query_scalar(&sql)
+            .bind(self.context().wid())
+            .bind(&a.payload_ref)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
     }
     async fn valid_work(
         &mut self,
         svc: &Services<'_>,
-        verified: &SessionCheck,
+        verified: &SessionVerification,
         r: &Value,
         now: i64,
+        lock: bool,
     ) -> Result<bool> {
         let wid = self.context().wid();
         let target = get(r, "target")?;
@@ -199,7 +208,7 @@ impl PgWrite {
         if op == "mail" {
             let args: Value = serde_json::from_str(&svc.key.decrypt(get(r, "material")?)?)
                 .map_err(|_| CoreError::Internal)?;
-            if !self.mail_active(get(&args, "task")?).await? {
+            if !self.mail_active(get(&args, "task")?, lock).await? {
                 return Ok(false);
             }
         }
@@ -215,38 +224,55 @@ impl PgWrite {
         } else {
             (target.to_owned(), num(r, "version")?)
         };
-        let active:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$4 AND (enabled=1 OR $5='test') FOR SHARE")
- .bind(wid).bind(&cid).bind(version).bind(get(r,"provider")?).bind(op).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let mut sql = String::from(
+            "SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$4 AND (enabled=1 OR $5='test')",
+        );
+        if lock {
+            sql.push_str(" FOR SHARE");
+        }
+        let active: Option<Value> = sqlx::query_scalar(&sql)
+            .bind(wid)
+            .bind(&cid)
+            .bind(version)
+            .bind(get(r, "provider")?)
+            .bind(op)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(active.is_some_and(|v| stamp(&v) == r["stamp"]))
     }
+}
+impl PgRead {
     pub async fn connector_live(
         &mut self,
         svc: &Services<'_>,
-        verified: &SessionCheck,
+        verified: &SessionVerification,
         a: &Attempt,
     ) -> Result<bool> {
-        let now = self.connector_lock().await?;
-        let row = self.work_row(a).await?;
+        let now = self.connector_now().await?;
+        let row = self.work_row(a, false).await?;
         let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND state='sending' AND claim_until>clock_timestamp())")
  .bind(self.context().wid()).bind(a.key.as_str()).bind(a.attempt_id).fetch_one(self.connection()).await.map_err(db_error)?;
         if !current {
             return Ok(false);
         }
-        self.valid_work(svc, verified, &row, now).await
+        self.valid_work(svc, verified, &row, now, false).await
     }
+}
+impl PgWrite {
     pub async fn start_connector(
         &mut self,
         svc: &Services<'_>,
-        verified: &SessionCheck,
+        verified: &SessionVerification,
         a: &Attempt,
     ) -> Result<Option<Task>> {
         let now = self.connector_lock().await?;
-        let row = self.work_row(a).await?;
+        let row = self.work_row(a, true).await?;
         self.sending_for(a, std::time::Duration::from_secs(60))
             .await?;
         let op = get(&row, "operation")?;
         let target = get(&row, "target")?;
-        if !self.valid_work(svc, verified, &row, now).await? {
+        if !self.valid_work(svc, verified, &row, now, true).await? {
             if auth(op) {
                 self.oauth_error(target, STALE).await?;
             }
@@ -284,13 +310,13 @@ impl PgWrite {
     pub async fn settle_connector(
         &mut self,
         svc: &Services<'_>,
-        verified: &SessionCheck,
+        verified: &SessionVerification,
         a: &Attempt,
         completion: Completion,
     ) -> Result<()> {
         let now = self.connector_lock().await?;
         let wid = self.context().wid();
-        let r = self.work_row(a).await?;
+        let r = self.work_row(a, true).await?;
         let target = get(&r, "target")?;
         let op = get(&r, "operation")?;
         let p = get(&r, "provider")?;
@@ -302,7 +328,7 @@ impl PgWrite {
         } else {
             Outcome::Sent(&a.payload_ref)
         };
-        if !self.valid_work(svc, verified, &r, now).await? {
+        if !self.valid_work(svc, verified, &r, now, true).await? {
             if auth(op) {
                 self.oauth_error(target, STALE).await?;
             }

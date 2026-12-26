@@ -139,7 +139,7 @@ impl PgWrite {
     pub async fn connector_callback(
         &mut self,
         svc: &Services<'_>,
-        verified: &SessionCheck,
+        verified: &SessionVerification,
         p: &str,
         query: &[(String, String)],
     ) -> Result<Option<String>> {

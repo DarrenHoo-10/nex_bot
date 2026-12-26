@@ -108,7 +108,17 @@ pub struct ConnectorLinks<T> {
     pub events: T,
     pub auth: std::sync::Arc<dyn ConnectorSessionCheck>,
 }
-impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
+impl<T: ConnectorEvents> c::SessionCheck<PgRead> for ConnectorLinks<T> {
+    fn session<'a>(&'a self, tx: &'a mut PgRead, id: &'a str, version: i64) -> Pending<'a, bool> {
+        Box::pin(tx.check_projection(id, version, false))
+    }
+}
+impl<T: ConnectorEvents> c::SessionCheck<PgWrite> for ConnectorLinks<T> {
+    fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
+        Box::pin(tx.check_projection(id, version, true))
+    }
+}
+impl<T: ConnectorEvents> c::Runtime<PgWrite, PgRead> for ConnectorLinks<T> {
     fn active<'a>(
         &'a self,
         ctx: &'a core_domain::access::WorkspaceContext,
@@ -116,9 +126,6 @@ impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
         version: i64,
     ) -> Pending<'a, bool> {
         self.auth.active(ctx, id, version)
-    }
-    fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
-        Box::pin(tx.check_projection(id, version, true))
     }
     fn route<'a>(&'a self, tx: &'a mut PgWrite, change: c::RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(tx.queue_callback(change))

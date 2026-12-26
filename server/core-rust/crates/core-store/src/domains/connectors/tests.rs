@@ -62,16 +62,18 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
 use core_domain::domains::connectors::provider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Mock(AtomicUsize);
-impl Runtime<PgWrite> for Mock {
+impl<M: Send> SessionCheck<PgTx<M>> for Mock {
+    fn session<'a>(&'a self, _: &'a mut PgTx<M>, id: &'a str, v: i64) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(id == "owner" && v == 1) })
+    }
+}
+impl Runtime<PgWrite, PgRead> for Mock {
     fn active<'a>(
         &'a self,
         _: &'a core_domain::access::WorkspaceContext,
         id: &'a str,
         v: i64,
     ) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(id == "owner" && v == 1) })
-    }
-    fn session<'a>(&'a self, _: &'a mut PgWrite, id: &'a str, v: i64) -> Pending<'a, bool> {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
@@ -280,9 +282,9 @@ async fn oauth_consume_refresh_race_and_revocation() {
                 .expect("prepare")
                 .expect("live");
             tx.commit().await.expect("sending");
-            let mut tx = store.write(&worker, &f).await.expect("tx");
+            let mut tx = store.read(&worker).await.expect("snapshot");
             assert!(tx.connector_live(&svc, &checked, &a).await.expect("valid"));
-            tx.commit().await.expect("ok");
+            drop(tx);
             (
                 a,
                 checked,
@@ -368,12 +370,14 @@ async fn oauth_consume_refresh_race_and_revocation() {
             .await
             .expect("remove");
         tx.commit().await.expect("revoked");
-        let mut tx = store.write(&worker, &f).await.expect("tx");
+        let mut tx = store.read(&worker).await.expect("snapshot");
         assert!(
             !tx.connector_live(&svc, &checked, &a)
                 .await
                 .expect("inactive")
         );
+        drop(tx);
+        let mut tx = store.write(&worker, &f).await.expect("tx");
         tx.settle_connector(&svc, &checked, &a, completion)
             .await
             .expect("late ignored");

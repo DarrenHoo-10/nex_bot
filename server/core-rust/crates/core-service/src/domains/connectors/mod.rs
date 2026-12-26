@@ -23,8 +23,8 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::connectors::{Services, SessionCheck},
-    postgres::{Attempt, PgWrite},
+    domains::connectors::{Services, SessionVerification},
+    postgres::{Attempt, PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ mod worker;
 pub use worker::JOBS;
 pub struct Connectors {
     pub config: Config,
-    pub port: Box<dyn Runtime<PgWrite>>,
+    pub port: Box<dyn Runtime<PgWrite, PgRead>>,
     pub transport: Box<dyn Transport>,
 }
 impl Connectors {
@@ -254,9 +254,9 @@ async fn callback(
         .into_response()
 }
 async fn recheck(
-    verified: &mut SessionCheck,
+    verified: &mut SessionVerification,
     ctx: &WorkspaceContext,
-    port: &dyn Runtime<PgWrite>,
+    port: &dyn Runtime<PgWrite, PgRead>,
 ) -> Result<()> {
     timeout(Duration::from_secs(13), async {
         let mut delay = Duration::from_millis(200);

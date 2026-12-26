@@ -67,7 +67,17 @@ struct Checks {
     probes: AtomicUsize,
     requests: AtomicUsize,
 }
-impl Runtime<PgWrite> for Mock {
+impl<M: Send> SessionCheck<core_store::postgres::PgTx<M>> for Mock {
+    fn session<'a>(
+        &'a self,
+        _: &'a mut core_store::postgres::PgTx<M>,
+        id: &'a str,
+        v: i64,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(id == "owner" && v == 1) })
+    }
+}
+impl Runtime<PgWrite, PgRead> for Mock {
     fn active<'a>(&'a self, _: &'a WorkspaceContext, id: &'a str, v: i64) -> Pending<'a, bool> {
         Box::pin(async move {
             self.1.probes.fetch_add(1, Ordering::SeqCst);
@@ -78,9 +88,6 @@ impl Runtime<PgWrite> for Mock {
                 _ => Ok(id == "owner" && v == 1),
             }
         })
-    }
-    fn session<'a>(&'a self, _: &'a mut PgWrite, id: &'a str, v: i64) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
