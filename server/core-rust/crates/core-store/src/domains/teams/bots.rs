@@ -25,14 +25,25 @@ const OPEN: &str = "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name)
     AND (d.group_id IS NULL OR EXISTS(SELECT FROM app.group_messages m WHERE
         (m.wid,m.id,m.group_id)=(d.wid,d.group_message_id,d.group_id) AND m.deleted_at IS NULL))
     ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT $1";
-pub(super) const HISTORY: &str = "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name)
+// Static predicates let generic prepared plans use the matching history index.
+macro_rules! history {
+    ($scope:literal) => {
+        concat!(
+            "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name)
     FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id)
     WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted'
-    AND d.status IN ('accepted','cancelled') AND d.updated_at>=$3
-    AND CASE WHEN $2::text IS NOT NULL THEN d.group_id=$2 ELSE ($1::text IS NULL OR d.bot_id=$1) END
+    AND d.status IN ('accepted','cancelled') AND d.updated_at>=$1 ",
+            $scope,
+            "
     AND (d.group_id IS NULL OR EXISTS(SELECT FROM app.group_messages m WHERE
         (m.wid,m.id,m.group_id)=(d.wid,d.group_message_id,d.group_id) AND m.deleted_at IS NULL))
-    ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT $4";
+    ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT $2"
+        )
+    };
+}
+pub(super) const HISTORY: &str = history!("");
+pub(super) const HISTORY_BOT: &str = history!("AND d.bot_id=$3");
+pub(super) const HISTORY_GROUP: &str = history!("AND d.group_id=$3");
 impl PgRead {
     pub(super) async fn team_dispatch_views(
         &mut self,
@@ -43,14 +54,14 @@ impl PgRead {
         let mut list = rows!(self, OPEN, board.then_some(50_i64));
         let limit = if board { 50 - list.len() as i64 } else { 20 };
         if limit > 0 {
-            list.extend(rows!(
-                self,
-                HISTORY,
-                params["botId"].as_str(),
-                params["groupId"].as_str(),
-                if board { now - 86400000 } else { 0 },
-                limit
-            ));
+            let since = if board { now - 86400000 } else { 0 };
+            list.extend(if let Some(group) = params["groupId"].as_str() {
+                rows!(self, HISTORY_GROUP, since, limit, group)
+            } else if let Some(bot) = params["botId"].as_str() {
+                rows!(self, HISTORY_BOT, since, limit, bot)
+            } else {
+                rows!(self, HISTORY, since, limit)
+            });
         }
         let mut result = vec![];
         for d in list {

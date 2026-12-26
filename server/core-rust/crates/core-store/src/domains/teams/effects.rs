@@ -202,7 +202,7 @@ impl PgWrite {
         let now = self.team_time().await?;
         let changed = exec!(
             self,
-            "UPDATE app.cli_team_effects e SET due_ms=$2 FROM app.outbox o WHERE e.wid=app.current_wid() AND (o.wid,o.effect_key)=(e.wid,e.effect_key) AND e.effect_key=$1 AND o.state='unknown' AND e.operation=$3 AND o.payload_ref=$4 AND e.due_ms>$2",
+            "UPDATE app.cli_team_effects e SET due_ms=$2 FROM app.outbox o WHERE e.wid=app.current_wid() AND (o.wid,o.effect_key)=(e.wid,e.effect_key) AND e.effect_key=$1 AND (o.state='unknown' OR (o.state='ready' AND e.lookup_only)) AND e.operation=$3 AND o.payload_ref=$4 AND e.due_ms>$2",
             key.as_str(),
             now,
             operation,
@@ -656,7 +656,7 @@ impl PgWrite {
                 && !matches!(s(reply, "status"), "withdrawn" | "cancelled" | "denied")
                 && matches!(
                     s(reply, "code"),
-                    "device_offline" | "busy" | "syncing" | "snapshot_unavailable"
+                    "device_offline" | "busy" | "syncing" | "paused" | "snapshot_unavailable"
                 )
                 && self
                     .team_defer_mail(attempt, op, reply["waitOnline"] == true, now)

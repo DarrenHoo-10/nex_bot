@@ -2,7 +2,7 @@ use super::notifications::MOBILE_ROOTS;
 use super::*;
 const HEAD:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'b','local-owner','active','Bot');";
+INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'b','personal','local-owner','active','Bot');";
 fn frame(keys: &[V], time: i64) -> V {
     let items=keys.iter().enumerate().map(|(i,key)|json!({"key":key,"since":time,"rank":if i%2==0{20}else{0},"phase":if i%2==0{"done"}else{"error"},"counted":i%2!=0,"mobileTitle":"保留标题"})).collect::<Vec<_>>();
     json!({"type":"attention","sessions":[{"key":"dev:pi:active","phase":"needs_you"}],"unread":3,"needsYou":1,"mobileCompletions":items})

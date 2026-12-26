@@ -263,7 +263,7 @@ async fn offline_mail_keeps_the_same_key_until_read_or_delivered() {
             tx.team_settle(
                 &cipher,
                 mail,
-                &json!({"ok":false,"notExecuted":true,"retryable":true,"code":"busy"}),
+                &json!({"ok":false,"notExecuted":true,"retryable":true,"code":if i==0 {"paused"} else {"busy"}}),
             )
             .await
             .unwrap();
@@ -342,7 +342,7 @@ async fn imported_mail_requires_definite_pre_dispatch_evidence() {
 }
 #[tokio::test]
 async fn review_replacement_waits_for_sync_and_rebinds_dependencies_before_cancellation() {
-    async fn scenario(db: Database) {
+    async fn check(db: Database, action: &'static str) {
         let ctx = context(db.wid).await;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -364,7 +364,8 @@ async fn review_replacement_waits_for_sync_and_rebinds_dependencies_before_cance
         assert_eq!(wait["data"]["status"], "waiting");
         sqlx::query("UPDATE app.cli_team_workers SET status='active',session_key='dev:pi:'||name WHERE name IN ('pi-1','pi-2')")
             .execute(tx.connection()).await.unwrap();
-        sqlx::query("UPDATE app.cli_team_reviews SET phase='reviewing',action='review'")
+        sqlx::query("UPDATE app.cli_team_reviews SET phase='reviewing',action=$1")
+            .bind(action)
             .execute(tx.connection())
             .await
             .unwrap();
@@ -376,6 +377,7 @@ async fn review_replacement_waits_for_sync_and_rebinds_dependencies_before_cance
         tx.team_advance(&cipher, &facts, &gate, 201).await.unwrap();
         let fresh = tx.team_gate(worker).await.unwrap();
         assert_ne!(fresh["reviewer"], old["id"]);
+        assert_eq!(fresh["action"], action);
         let new = tx.team_member(s(&fresh, "reviewer")).await.unwrap();
         let dependent = tx.team_worker(run, "pi-3").await.unwrap();
         let task = tx.team_task(s(&dependent, "id")).await.unwrap();
@@ -397,7 +399,9 @@ async fn review_replacement_waits_for_sync_and_rebinds_dependencies_before_cance
             "stopped"
         );
     }
-    isolated(scenario).await
+    for action in ["review", "recheck"] {
+        isolated(move |db| check(db, action)).await;
+    }
 }
 
 #[tokio::test]
@@ -836,6 +840,57 @@ async fn review_timeout_releases_both_worker_slots() {
     isolated(scenario).await
 }
 
+#[tokio::test]
+async fn stopping_before_the_first_imported_lookup_keeps_late_start_evidence() {
+    async fn scenario(db: Database) {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&format!("{HEAD}
+            INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+              VALUES(app.current_wid(),'r','dev:pi:lead','dev','demo','/src','{{}}','active',1,1);
+            INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,permissions,status,created_at,updated_at)
+              VALUES(app.current_wid(),'w','r','pi-1','pi','dev','/src','default','starting',1,1);
+            INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,status,created_at,updated_at)
+              VALUES(app.current_wid(),'t','r','w','demo','synthetic','running',1,1);
+            INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,start_op_id,status,created_at,updated_at)
+              VALUES(app.current_wid(),'d','t','w','imported','starting',1,1);")).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_sweep(&cipher, &facts()).await.unwrap();
+        let now = tx.team_time().await.unwrap();
+        tx.team_stop(&cipher, "r", "pi-1", "用户停止", true, now)
+            .await
+            .unwrap();
+        let pending: (String,bool,i64) = sqlx::query_as(
+            "SELECT state,lookup_only,due_ms FROM app.cli_team_effects JOIN app.outbox USING(wid,effect_key) WHERE operation='start'")
+            .fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(pending, ("ready".into(), true, i64::MAX));
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.team_receipt_ready("start", "imported").await.unwrap());
+        let work = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert!(work.lookup());
+        assert_eq!(work.operation["id"], "imported");
+        tx.team_settle(
+            &cipher,
+            work,
+            &json!({"ok":true,"sourceKey":"imported","deviceId":"dev","sessionKey":"dev:pi:late"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.team_worker("r", "pi-1").await.unwrap()["status"],
+            "stopped"
+        );
+        let stop = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop.operation["op"], "stop");
+        assert_eq!(stop.operation["sessionKey"], "dev:pi:late");
+        assert!(!tx.team_receipt_ready("start", "imported").await.unwrap());
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
 #[tokio::test]
 async fn stop_unknown_closes_receipt_releases_worker_and_contains_late_start() {
     async fn scenario(db: Database) {

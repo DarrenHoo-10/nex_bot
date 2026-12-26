@@ -201,6 +201,9 @@ pub trait Sessions: Send + Sync {
     fn git<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext, request: &'a Value)
     -> Reply<'a>;
     fn snapshot(&self, ctx: &crate::access::WorkspaceContext) -> crate::Result<Snapshot>;
+    /// For normal mail, Busy, Paused and DeviceOffline mean the operation
+    /// never entered the queue. After enqueue, return its receipt or
+    /// UnknownEffect even when publishing the new queue snapshot fails.
     fn perform<'a>(
         &'a self,
         ctx: &'a crate::access::WorkspaceContext,

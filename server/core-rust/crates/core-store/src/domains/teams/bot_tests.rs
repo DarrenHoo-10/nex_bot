@@ -120,7 +120,7 @@ impl Runtime<PgWrite> for TestPorts {
 }
 const SEED: &str = r#"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'b','local-owner','active','助手');
+INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'b','personal','local-owner','active','助手');
 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','b','local-owner','open');
 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES(app.current_wid(),'t','b','local-owner','chat','running',1,9999999999999);
 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
@@ -451,15 +451,27 @@ async fn ten_thousand_ended_dispatches_are_limited_in_postgres() {
         let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
-        db.seed(&store, &ctx, &fence, SEED).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "{SEED}{GROUP}
+            DELETE FROM app.bot_cli_dispatches WHERE id='d';
+            INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name)
+              VALUES(app.current_wid(),'cold','personal','local-owner','active','cold');"
+            ),
+        )
+        .await;
         // This fixture has no background lease supervisor. Keep each batch
         // below the transaction timeout even on a busy shared test host.
         for start in (0..10_000_i32).step_by(250) {
             store.renew(&ctx, &fence).await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             tx.lock_workflow().await.unwrap();
-            sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
-                SELECT app.current_wid(),i::text,'b','dev:pi:'||i,'title','accepted',1,1,i
+            sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_message_id)
+                SELECT app.current_wid(),i::text,CASE WHEN i=0 THEN 'cold' ELSE 'b' END,'dev:pi:'||i,'title','accepted',1,1,i,
+                    CASE WHEN i=1 THEN 'g' END,CASE WHEN i=1 THEN 'm' END
                 FROM generate_series($1::integer,$2::integer) i")
                 .bind(start).bind(start+249).execute(tx.connection()).await.unwrap();
             tx.commit().await.unwrap();
@@ -476,20 +488,131 @@ async fn ten_thousand_ended_dispatches_are_limited_in_postgres() {
         assert_eq!(history.len(), 20);
         assert_eq!(history[0]["id"], "9999");
         assert_eq!(history[19]["id"], "9980");
-        let explain = format!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {}", bots::HISTORY);
-        let plan: V = sqlx::query_scalar(&explain)
-            .bind(None::<&str>)
-            .bind(None::<&str>)
-            .bind(0_i64)
-            .bind(20_i64)
-            .fetch_one(read.connection())
+        for (filter, id) in [
+            (json!({"botId":"cold"}), "0"),
+            (json!({"botId":"cold","groupId":"g"}), "1"),
+        ] {
+            let rows = read
+                .team_dispatch_views(&filter, 10000, false)
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], id);
+        }
+        sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
+            .execute(read.connection())
             .await
             .unwrap();
-        let root = &plan[0]["Plan"];
-        assert_eq!(root["Node Type"], "Limit");
-        assert_eq!(root["Actual Rows"], 20);
-        assert!(root.to_string().contains("team_dispatch_history"), "{root}");
-        eprintln!("D23 10000 ended dispatches: {root}");
+        for (sql, name, args, count) in [
+            (bots::HISTORY, "team_dispatch_history", "0,20", 20),
+            (
+                bots::HISTORY_BOT,
+                "team_dispatch_history_bot",
+                "0,20,'cold'",
+                1,
+            ),
+            (
+                bots::HISTORY_GROUP,
+                "team_dispatch_history_group",
+                "0,20,'g'",
+                1,
+            ),
+        ] {
+            sqlx::query(&format!("PREPARE {name} AS {sql}"))
+                .execute(read.connection())
+                .await
+                .unwrap();
+            let explain = format!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) EXECUTE {name}({args})");
+            let plan: V = sqlx::query_scalar(&explain)
+                .fetch_one(read.connection())
+                .await
+                .unwrap();
+            sqlx::query(&format!("DEALLOCATE {name}"))
+                .execute(read.connection())
+                .await
+                .unwrap();
+            let root = &plan[0]["Plan"];
+            assert_eq!(root["Node Type"], "Limit");
+            assert_eq!(root["Actual Rows"], count, "{root}");
+            assert!(
+                root.to_string()
+                    .contains(&format!("\"Index Name\":\"{name}\"")),
+                "{root}"
+            );
+            let blocks = root["Shared Hit Blocks"].as_u64().unwrap()
+                + root["Shared Read Blocks"].as_u64().unwrap();
+            assert!(blocks < 100, "{root}");
+            eprintln!("D23 10000 ended dispatches: {name}, blocks={blocks}");
+        }
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn transfer_cancels_unresolved_sends_and_only_moves_live_group_work() {
+    async fn scenario(db: Database) {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&format!("{SEED}{GROUP}
+            INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name)
+              VALUES(app.current_wid(),'next','personal','local-owner','active','next');
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id)
+              SELECT app.current_wid(),x,'b','dev:pi:'||x,x,'running',10,1,1,'g','root','m'
+              FROM unnest(ARRAY['unknown','sending','ready']) x;
+            INSERT INTO app.bot_cli_tool_records(wid,tool_call_id,task_id,bot_id,dispatch_id,session_key,tool_name,action,sent_at)
+              SELECT wid,id,'t',bot_id,id,session_key,'cli.send','send',sent_at FROM app.bot_cli_dispatches;")).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let mut in_flight = None;
+        for id in ["unknown", "sending", "ready"] {
+            tx.team_stage(
+                &cipher,
+                json!({"op":"bot-send","actor":"bot:b","id":id,"toolCallId":id,
+                "dispatchId":id,"sessionKey":format!("dev:pi:{id}"),"sentAt":10}),
+                1,
+            )
+            .await
+            .unwrap();
+            if id != "ready" {
+                let work = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+                if id == "unknown" {
+                    tx.team_settle(&cipher, work, &json!({"ok":false,"uncertain":true}))
+                        .await
+                        .unwrap();
+                } else {
+                    in_flight = Some(work);
+                }
+            }
+        }
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for _ in 0..2 {
+            tx.team_group_dispatch("g", "transfer", &json!({"leadId":"next"}))
+                .await
+                .unwrap();
+        }
+        tx.team_settle(&cipher, in_flight.unwrap(), &json!({"ok":true}))
+            .await
+            .unwrap();
+        let state:(i64,i64,i64)=sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE status='cancelled' AND NOT send_uncertain AND bot_id='b'),
+                    count(*) FILTER (WHERE status='running' AND bot_id='next' AND id='d'),
+                    (SELECT count(*) FROM app.cli_team_closures WHERE kind='effect')
+             FROM app.bot_cli_dispatches").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(state, (3, 1, 3));
+        assert!(
+            tx.team_claim(&cipher, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(tx.team_claim(&cipher, true, false).await.unwrap().is_none());
+        sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
+            SELECT wid,'new-'||id,'next',session_key,title,'running',11,2,2 FROM app.bot_cli_dispatches WHERE status='cancelled'")
+            .execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
     }
     isolated(scenario).await
 }
