@@ -923,9 +923,7 @@ function validateLegacyAccount(config: LegacyConfig, account: LegacyConfig["acco
       WHERE p.connected=1 AND e.status='active' AND p.base_url=e.issuer AND e.issuer=?`).get(config.issuer);
     requireLegacy(row && row.core_id !== config.publicCoreId && typeof row.subject === "string" &&
       hash(JSON.stringify([config.issuer, row.subject])) === account.key);
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_delete_intent'").get()
-      && db.prepare("SELECT 1 FROM legacy_delete_intent").get()) return undefined;
-    return { dir, subject: row.subject, material: legacyKey(account.keyFile) };
+    return { dir, subject: row.subject };
   } finally { db.close(); }
 }
 
@@ -1073,8 +1071,8 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   if (pathname === "/internal/legacy/confirm") {
     const next = data.replacement, at = Date.now();
     requireLegacy(typeof next === "string" && keyPattern.test(next));
-    store.transaction(() => {
-      if (store.get("SELECT 1 FROM user_sessions WHERE id=? AND version=? AND token_hash=? AND revoked_at IS NULL", sid, version + 1, next)) return;
+    const rotated = store.transaction(() => {
+      if (store.get("SELECT 1 FROM user_sessions WHERE id=? AND version=? AND token_hash=? AND revoked_at IS NULL", sid, version + 1, next)) return false;
       const pending = store.get("SELECT * FROM legacy_refresh WHERE sid=? AND version=? AND replacement=? AND expires>?", sid, version, next, at);
       requireLegacy(pending);
       requireLegacy(store.run("UPDATE user_sessions SET token_hash=?,expires_at=?,status_checked_at=?,version=version+1 WHERE id=? AND version=? AND token_hash=? AND revoked_at IS NULL",
@@ -1082,7 +1080,12 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
       store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", at, sid);
       store.run("DELETE FROM legacy_refresh WHERE sid=?", sid);
       store.audit("identity.refresh", "session", sid, { protocol: "native-v1" });
+      return true;
     });
+    if (rotated) {
+      identity.rememberLegacyRefresh(sid, version + 1, at);
+      app.changed();
+    }
     return legacyJson(response, 200, { ok: true });
   }
   requireLegacy(typeof data.token === "string");
@@ -1165,7 +1168,7 @@ export async function runLegacyService(
     const entry = apps.get(wid);
     requireLegacy(entry);
     apps.delete(wid);
-    const task = entry.app.close().finally(() => closing.delete(task));
+    const task = entry.app.close().finally(() => { entry.app.store.key.fill(0); closing.delete(task); });
     closing.add(task);
     return task;
   };
@@ -1195,7 +1198,8 @@ export async function runLegacyService(
       verified.entry.app.server.emit("request", req, res);
     })().catch((error: unknown) => {
       if (res.headersSent) res.destroy();
-      else legacyJson(res, error instanceof IdentityError ? error.status : 503, { error: "旧区授权无效" });
+      else if (error instanceof IdentityError) legacyJson(res, error.status, { error: error.message });
+      else legacyJson(res, 503, { error: "旧区服务暂不可用" });
     });
   });
   server.on("upgrade", (req, socket, head) => {
@@ -1222,14 +1226,18 @@ export async function runLegacyService(
   process.once("SIGINT", stop); process.once("SIGTERM", stop); process.on("message", message);
   const held = (wid: string) => !!registry.prepare("SELECT 1 FROM quarantine WHERE wid=? AND held=1").get(wid);
   const open = async (account: { wid: string; key: string }, checked: { dir: string; material: Buffer; subject: string }, fresh = false) => {
-      if (apps.has(account.wid) || held(account.wid)) return;
       const { dir, material, subject } = checked;
-      requireLegacy(!timingSafeEqual(material, signingKey));
+      let liveKey: Buffer;
+      try {
+        if (apps.has(account.wid) || held(account.wid)) return;
+        requireLegacy(material.length === 32 && material.some(b => b !== 0) && !timingSafeEqual(material, signingKey));
+        liveKey = Buffer.from(material);
+      } finally { material.fill(0); }
       const app = await createPersonalApp({
-        ...options(dir, material), legacyOnly: true, accountWorkspaces: true, isAdmin: false, hostDevice: false, listen: false,
+        ...options(dir, liveKey), legacyOnly: true, accountWorkspaces: true, isAdmin: false, hostDevice: false, listen: false,
         publicOrigin: origin.origin, serviceOrigin: origin.origin, publicCoreId: config.publicCoreId,
         dictationGlobalLimit: limit, dictationProvider: provider ?? null,
-      });
+      }).catch(error => { liveKey.fill(0); throw error; });
       if (fresh && !app.identity?.connected()) app.store.run("UPDATE workspaces SET core_id=? WHERE id=?", account.wid, app.store.workspace);
       app.store.db.exec(`
         CREATE TABLE IF NOT EXISTS legacy_nonces(nonce TEXT PRIMARY KEY, request_id TEXT UNIQUE, deadline INTEGER NOT NULL) STRICT;
@@ -1250,26 +1258,29 @@ export async function runLegacyService(
   const loadEnrolled = async (wid: string) => {
     const row = registry.prepare("SELECT * FROM enrollment WHERE wid=?").get(wid);
     requireLegacy(row && typeof row.subject === "string" && typeof row.key === "string" && row.material instanceof Uint8Array);
-    const key = hash(JSON.stringify([config.issuer, row.subject]));
-    requireLegacy(key === row.key && key !== config.primaryKey && !keys.has(key) && uuidPattern.test(wid) && !ids.has(wid) && wid !== config.primaryWid);
-    if (held(wid) || apps.has(wid)) return;
-    const dir = path.join(config.directory, key), file = path.join(dir, "core.db");
-    if (!existsSync(dir)) mkdirSync(dir, { mode: 0o700 });
-    requireLegacy(lstatSync(dir).isDirectory() && realpathSync(dir) === dir);
-    if (existsSync(file)) {
-      const stat = lstatSync(file);
-      requireLegacy(stat.isFile() && stat.nlink === 1);
-      const db = new DatabaseSync(file, { readOnly: true });
-      try {
-        const owner = db.prepare("SELECT core_id FROM workspaces").get();
-        requireLegacy(owner && owner.core_id !== config.publicCoreId);
-        const identity = db.prepare("SELECT p.connected,e.subject,e.issuer FROM identity_provider p LEFT JOIN external_identities e ON e.id=p.external_identity_id").get();
-        requireLegacy(identity && (!identity.connected || identity.subject === row.subject && identity.issuer === config.issuer));
-      } finally { db.close(); }
+    try {
+      const key = hash(JSON.stringify([config.issuer, row.subject]));
+      requireLegacy(key === row.key && key !== config.primaryKey && !keys.has(key) && uuidPattern.test(wid) && !ids.has(wid) && wid !== config.primaryWid);
+      if (held(wid) || apps.has(wid)) return;
+      const dir = path.join(config.directory, key), file = path.join(dir, "core.db");
+      if (!existsSync(dir)) mkdirSync(dir, { mode: 0o700 });
+      requireLegacy(lstatSync(dir).isDirectory() && realpathSync(dir) === dir);
+      if (existsSync(file)) {
+        const stat = lstatSync(file);
+        requireLegacy(stat.isFile() && stat.nlink === 1);
+        const db = new DatabaseSync(file, { readOnly: true });
+        try {
+          const owner = db.prepare("SELECT core_id FROM workspaces").get();
+          requireLegacy(owner && owner.core_id !== config.publicCoreId);
+          const identity = db.prepare("SELECT p.connected,e.subject,e.issuer FROM identity_provider p LEFT JOIN external_identities e ON e.id=p.external_identity_id").get();
+          requireLegacy(identity && (!identity.connected || identity.subject === row.subject && identity.issuer === config.issuer));
+        } finally { db.close(); }
+      }
+      const material = Buffer.from(row.material);
+      await open({ wid, key }, { dir, material, subject: row.subject }, true);
+    } finally {
+      row.material.fill(0);
     }
-    const material = Buffer.from(row.material);
-    requireLegacy(material.length === 32 && material.some(b => b !== 0));
-    await open({ wid, key }, { dir, material, subject: row.subject }, true);
   };
   const enroll = async (wid: string, body: Record<string, unknown>) => {
     const { subject, material } = body;
@@ -1278,12 +1289,17 @@ export async function runLegacyService(
     requireLegacy(!ids.has(wid) && key !== config.primaryKey && !keys.has(key) && !held(wid));
     const old = registry.prepare("SELECT * FROM enrollment WHERE wid=?").get(wid);
     const bytes = Buffer.from(material, "hex");
-    requireLegacy(bytes.some(b => b !== 0) && !timingSafeEqual(bytes, signingKey));
-    if (old) requireLegacy(old.key === key && old.material instanceof Uint8Array && timingSafeEqual(old.material, bytes));
-    else {
-      // Never adopt a pre-existing, unregistered directory, even on retry.
-      requireLegacy(!existsSync(path.join(config.directory, key)));
-      registry.prepare("INSERT INTO enrollment VALUES(?,?,?,?)").run(wid, key, subject, bytes);
+    try {
+      requireLegacy(bytes.some(b => b !== 0) && !timingSafeEqual(bytes, signingKey));
+      if (old) requireLegacy(old.key === key && old.material instanceof Uint8Array && timingSafeEqual(old.material, bytes));
+      else {
+        // Never adopt a pre-existing, unregistered directory, even on retry.
+        requireLegacy(!existsSync(path.join(config.directory, key)));
+        registry.prepare("INSERT INTO enrollment VALUES(?,?,?,?)").run(wid, key, subject, bytes);
+      }
+    } finally {
+      bytes.fill(0);
+      if (old?.material instanceof Uint8Array) old.material.fill(0);
     }
     await loadEnrolled(wid);
   };
@@ -1316,7 +1332,7 @@ export async function runLegacyService(
       CREATE TABLE IF NOT EXISTS nonce(salt TEXT PRIMARY KEY,request_id TEXT UNIQUE,deadline INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS quarantine(id TEXT PRIMARY KEY,wid TEXT NOT NULL,held INTEGER NOT NULL,inventory TEXT) STRICT;
     `);
-    for (const { account, checked } of accounts) if (checked) await open(account, checked);
+    for (const { account, checked } of accounts) await open(account, { ...checked, material: legacyKey(account.keyFile) });
     for (const { wid } of registry.prepare("SELECT wid FROM enrollment").all()) await loadEnrolled(String(wid));
     provider?.warmup?.();
     await new Promise<void>((resolve, reject) => {
@@ -1331,7 +1347,7 @@ export async function runLegacyService(
     process.off("SIGINT", stop); process.off("SIGTERM", stop); process.off("message", message);
     server.close(); server.closeAllConnections();
     try {
-      await Promise.allSettled([...closing, ...[...apps.values()].map(v => v.app.close())]);
+      await Promise.allSettled([...closing, ...[...apps.values()].map(v => v.app.close().finally(() => v.app.store.key.fill(0)))]);
       await provider?.close?.();
     } finally { registry?.close(); signingKey.fill(0); release(); }
   }
