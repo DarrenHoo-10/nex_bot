@@ -2153,3 +2153,375 @@ async fn deletion_revokes_immediately_and_drains_bounded_history() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn send_registration_exhaustion_preserves_intent_then_replays_exactly_once() {
+    use crate::postgres::registration::{Registration, sealed};
+    // Force a transient failure *after* writing the result inside each attempt.
+    struct Busy<'a>(SendResult<'a>);
+    impl sealed::Sealed for Busy<'_> {}
+    impl Registration for Busy<'_> {
+        type Output = ();
+        async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+            self.0.record(tx).await?;
+            Err(CoreError::Busy)
+        }
+    }
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.enqueue_feishu(&reply(0)).await.unwrap();
+        let a = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let outcome = Outcome {
+            state: "sent".into(),
+            message_id: Some("om_reply".into()),
+            evidence: None,
+        };
+        let busy = Busy(SendResult {
+            attempt: &a,
+            outcome: &outcome,
+        });
+        assert_eq!(
+            store.register_result(&ctx, &f, &busy).await,
+            Err(CoreError::UnknownEffect)
+        );
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(tx.feishu_part(&a.part.id).await.unwrap().state, "sending");
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_chat_history")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        tx.commit().await.unwrap();
+        store.register_result(&ctx, &f, &busy.0).await.unwrap();
+        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        store.register_result(&ctx, &f, &busy.0).await.unwrap();
+        let other = Outcome {
+            message_id: Some("om_different".into()),
+            ..outcome.clone()
+        };
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &f,
+                    &SendResult {
+                        attempt: &a,
+                        outcome: &other
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+        assert!(store.read(&ctx).await.unwrap().cursor().await.unwrap() == cursor);
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_chat_history")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn confirmed_rotation_and_lookup_replay_one_audit_per_decision() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let scope = Scope {
+            app_id: "shared".into(),
+            actor_open_id: "alice".into(),
+            tenant_key: "t".into(),
+            chat_id: "direct".into(),
+            group: false,
+            identity_version: 1,
+            binding_version: 3,
+        };
+        sqlx::query("INSERT INTO app.feishu_destinations(wid,app_id,chat_id,actor_open_id,chat_type,binding) VALUES(app.current_wid(),'shared','direct','alice','p2p',$1)").bind(json!(scope)).execute(tx.connection()).await.unwrap();
+        tx.enqueue_feishu(&Intent {
+            app: "shared",
+            chat: "direct",
+            ..reply(0)
+        })
+        .await
+        .unwrap();
+        let a = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.settle_feishu(&a, &transport::unknown()).await.unwrap();
+        let p = tx.feishu_part(&a.part.id).await.unwrap();
+        tx.commit().await.unwrap();
+        let decision = Reconcile {
+            id: p.id.clone(),
+            action: "not_delivered".into(),
+            confirmed_not_delivered: true,
+            evidence: "owner verified".into(),
+            message_id: None,
+        };
+        let uuid = id();
+        let rotate = Confirmation::Decision {
+            part: &p,
+            actor: "local-owner",
+            decision: &decision,
+            replacement: Some(&uuid),
+        };
+        let first = store.register_result(&ctx, &f, &rotate).await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &f, &rotate).await.unwrap(),
+            first
+        );
+        assert_eq!(first["state"], "pending");
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let next = tx.claim_feishu_part().await.unwrap().unwrap();
+        assert_eq!(next.part.uuid, uuid);
+        tx.settle_feishu(&next, &transport::unknown())
+            .await
+            .unwrap();
+        let current = tx.feishu_part(&a.part.id).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &f, &rotate).await,
+            Err(CoreError::StaleFence)
+        );
+        let o = Outcome {
+            state: "sent".into(),
+            message_id: Some("om_delivered".into()),
+            evidence: None,
+        };
+        let lookup = Confirmation::Lookup(&current, &o);
+        let result = store.register_result(&ctx, &f, &lookup).await.unwrap();
+        assert_eq!(result["state"], "sent");
+        assert_eq!(
+            store.register_result(&ctx, &f, &lookup).await.unwrap(),
+            result
+        );
+        let other = Outcome {
+            message_id: Some("om_forged".into()),
+            ..o
+        };
+        assert_eq!(
+            store
+                .register_result(&ctx, &f, &Confirmation::Lookup(&current, &other))
+                .await,
+            Err(CoreError::Conflict)
+        );
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_delivery_reconciliations")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn connector_registration_fences_each_poll_and_applies_one_grant() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let cipher = WorkspaceCipher::from_root(&[9; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.feishu_manage(
+            "register/start",
+            &json!({"botId":"bot"}),
+            &cipher,
+            None,
+            &Fixture,
+        )
+        .await
+        .unwrap();
+        let first = tx.claim_feishu_flow(&cipher).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let wait = FlowResult {
+            flow: &first,
+            step: Ok(Step::Wait {
+                payload: json!({"code":"fixture"}),
+                url: None,
+                until: now() + 60000,
+                delay: 0,
+            }),
+            token: None,
+            cipher: &cipher,
+            shared: None,
+            hooks: &Fixture,
+        };
+        store.register_result(&ctx, &f, &wait).await.unwrap();
+        store.register_result(&ctx, &f, &wait).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let second = tx.claim_feishu_flow(&cipher).await.unwrap().unwrap();
+        assert_eq!(first.generation, second.generation);
+        assert_ne!(first.attempt, second.attempt);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &f, &wait).await,
+            Err(CoreError::StaleFence)
+        );
+        let create = FlowResult {
+            flow: &second,
+            step: Ok(Step::Registered {
+                app: "cli_fixture".into(),
+                secret: "sample".into(),
+                brand: "feishu".into(),
+                owner: Some("alice".into()),
+            }),
+            token: None,
+            cipher: &cipher,
+            shared: None,
+            hooks: &Fixture,
+        };
+        store.register_result(&ctx, &f, &create).await.unwrap();
+        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        store.register_result(&ctx, &f, &create).await.unwrap();
+        assert!(store.read(&ctx).await.unwrap().cursor().await.unwrap() == cursor);
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &f,
+                    &FlowResult {
+                        step: Err(CoreError::UnknownEffect),
+                        ..create
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.feishu_manage(
+            "user-auth/start",
+            &json!({"id":"connector"}),
+            &cipher,
+            None,
+            &Fixture,
+        )
+        .await
+        .unwrap();
+        let auth = tx.claim_feishu_flow(&cipher).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let grant =
+            json!({"accessToken":"old","expiresAt":now(),"refreshToken":"saved","scope":[]});
+        let authorized = FlowResult {
+            flow: &auth,
+            step: Ok(Step::Authorized {
+                actor: "alice".into(),
+                grant,
+            }),
+            token: None,
+            cipher: &cipher,
+            shared: None,
+            hooks: &Fixture,
+        };
+        store.register_result(&ctx, &f, &authorized).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let Access::Refresh { attempt, .. } = tx
+            .feishu_user_access("a", "owner", false, &cipher)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.commit().await.unwrap();
+        let fresh = json!({"accessToken":"new","refreshToken":"changed","expiresAt":now()+700000,"scope":[]});
+        let result = RefreshResult {
+            app: "a",
+            attempt,
+            cipher: &cipher,
+            grant: Ok(&fresh),
+        };
+        store.register_result(&ctx, &f, &result).await.unwrap();
+        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        store.register_result(&ctx, &f, &authorized).await.unwrap();
+        store.register_result(&ctx, &f, &result).await.unwrap();
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &f,
+                    &RefreshResult {
+                        grant: Err(CoreError::Unauthorized),
+                        ..result
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(read.cursor().await.unwrap() == cursor);
+        assert!(
+            read.feishu_cached_access("a", "owner", false, &cipher)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some("new")
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn private_socket_and_profile_results_are_generation_bound() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let attempt = Uuid::new_v4();
+        tx.claim_private_socket("a", attempt).await.unwrap();
+        tx.feishu_queue_profile("bot").await.unwrap();
+        let (connector, _, _, revision) = tx.feishu_claim_profile().await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let profile = ProfileResult {
+            connector: &connector,
+            revision,
+            response: Ok(0),
+        };
+        let info = json!({"open_id":"robot"});
+        let socket = PrivateSocketResult {
+            app: "a",
+            attempt,
+            status: "connected",
+            bot: Some(&info),
+        };
+        store.register_result(&ctx, &f, &profile).await.unwrap();
+        store.register_result(&ctx, &f, &socket).await.unwrap();
+        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        store.register_result(&ctx, &f, &profile).await.unwrap();
+        store.register_result(&ctx, &f, &socket).await.unwrap();
+        assert!(store.read(&ctx).await.unwrap().cursor().await.unwrap() == cursor);
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &f,
+                    &ProfileResult {
+                        response: Ok(210021),
+                        ..profile
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.claim_private_socket("a", Uuid::new_v4()).await.unwrap();
+        tx.feishu_queue_profile("bot").await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &f, &profile).await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(
+            store.register_result(&ctx, &f, &socket).await,
+            Err(CoreError::StaleFence)
+        );
+    })
+    .await
+}

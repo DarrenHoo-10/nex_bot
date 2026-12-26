@@ -38,6 +38,8 @@ mod inbound;
 mod media;
 pub use media::*;
 mod publication;
+mod registration;
+pub use registration::*;
 mod settings;
 mod tools;
 pub use delivery::*;
@@ -54,7 +56,7 @@ fn parse(s: &str) -> Value {
 impl<M: Send> PgTx<M> {
     pub async fn feishu_app(&mut self, connector: &str) -> Result<Value> {
         let w = self.context().wid();
-        opt!(self,"SELECT to_jsonb(a)-ARRAY['wid','app_secret','bind_code','user_token'] FROM app.personal_feishu_apps a WHERE wid=$1 AND connector_id=$2",w,connector).ok_or(error("应用不存在"))
+        opt!(self,"SELECT to_jsonb(a)-ARRAY['wid','app_secret','bind_code','user_token','refresh_receipt','profile_receipt','socket_attempt','socket_epoch','socket_receipt'] FROM app.personal_feishu_apps a WHERE wid=$1 AND connector_id=$2",w,connector).ok_or(error("应用不存在"))
     }
     pub async fn private_credentials(
         &mut self,

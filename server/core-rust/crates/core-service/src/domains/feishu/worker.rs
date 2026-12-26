@@ -5,32 +5,37 @@ use jobs::{Job, Owner, Phase, Run, Schedule, Stop};
 
 macro_rules! job {
     ($name:expr,$f:ident) => {
+        job!($name, $f, Stop::Cancel)
+    };
+    ($name:expr,$f:ident,$stop:expr) => {
         Job {
             name: $name,
             owner: Owner::Workspace,
             schedule: Schedule::Due,
-            stop: Stop::Cancel,
+            stop: $stop,
             run: |r| Box::pin($f(r)),
         }
     };
 }
 pub const JOBS: &[Job] = &[
-    job!(SEND, send),
-    job!("feishu.receipts", receipts),
+    job!(SEND, send, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
+    job!(
+        "feishu.receipts",
+        receipts,
+        Stop::Drain(crate::http::DRAIN_TIMEOUT)
+    ),
     job!(RECEIVE_JOB, inbound),
     job!(PUBLISH, publish),
-    job!(AUTHORIZE, authorize),
+    job!(
+        AUTHORIZE,
+        authorize,
+        Stop::Drain(crate::http::DRAIN_TIMEOUT)
+    ),
     job!("feishu.maintenance", maintenance),
-    job!(PROFILE, profile),
+    job!(PROFILE, profile, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
     job!("feishu.groups", groups),
     job!("feishu.approvals", approvals),
-    Job {
-        name: PRIVATE,
-        owner: Owner::Workspace,
-        schedule: Schedule::Due,
-        stop: Stop::Drain(Duration::from_secs(4)),
-        run: |r| Box::pin(private(r)),
-    },
+    job!(PRIVATE, private, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
 ];
 type Next = Result<Option<Instant>>;
 fn due(ms: i64) -> Next {
@@ -51,6 +56,9 @@ async fn send(r: Run) -> Next {
         return due(0);
     }
     for _ in 0..16 {
+        if r.stop.is_cancelled() {
+            return Ok(None);
+        }
         let mut tx = write(&r).await?;
         let a = tx.claim_feishu_part().await?;
         tx.commit().await?;
@@ -60,9 +68,16 @@ async fn send(r: Run) -> Next {
         let outcome = perform(&r, &cfg, &a.part)
             .await
             .unwrap_or_else(|e| transport::before_send(&e));
-        let mut tx = write(&r).await?;
-        tx.settle_feishu(&a, &outcome).await?;
-        tx.commit().await?;
+        store
+            .register_result(
+                &r.context,
+                &r.fence,
+                &SendResult {
+                    attempt: &a,
+                    outcome: &outcome,
+                },
+            )
+            .await?;
     }
     due((store.read(&r.context).await?.feishu_next_send().await? - now()).min(30000))
 }
@@ -283,17 +298,20 @@ async fn authorize(r: Run) -> Next {
         if let (Some(t), Ok(Step::Wait { until, .. })) = (&token, &step) {
             cfg.channels.scan(t, *until).await?
         }
-        let mut tx = write(&r).await?;
-        tx.settle_feishu_flow(
-            &flow,
-            step,
-            token.as_deref(),
-            &cfg.cipher,
-            cfg.shared_id(),
-            &*cfg.hooks,
-        )
-        .await?;
-        tx.commit().await?;
+        store
+            .register_result(
+                &r.context,
+                &r.fence,
+                &FlowResult {
+                    flow: &flow,
+                    step,
+                    token: token.as_deref(),
+                    cipher: &cfg.cipher,
+                    shared: cfg.shared_id(),
+                    hooks: &*cfg.hooks,
+                },
+            )
+            .await?;
     }
     due(store.read(&r.context).await?.next_feishu_flow().await? - now())
 }
@@ -358,19 +376,17 @@ async fn profile(r: Run) -> Next {
             .await
         }
         .await;
-        let mut tx = write(&r).await?;
-        tx.feishu_profile_finish(
-            &connector,
-            revision,
-            match work {
-                Ok(0) => "publication",
-                Ok(210021) => "unsupported",
-                Err(CoreError::UnknownEffect) => "unknown",
-                _ => "error",
-            },
-        )
-        .await?;
-        tx.commit().await?;
+        store
+            .register_result(
+                &r.context,
+                &r.fence,
+                &ProfileResult {
+                    connector: &connector,
+                    revision,
+                    response: work,
+                },
+            )
+            .await?;
         return due(0);
     }
     due(60000)
@@ -511,18 +527,20 @@ async fn private(r: Run) -> Next {
             let cfg = cfg.clone();
             let run = &r;
             sockets.push(async move {
-                let result = serve_private(run, &cfg, &app, &cancel).await;
-                if let Ok(mut tx) = write(run).await
-                    && tx
-                        .feishu_connect_state(
-                            &app,
-                            if result.is_ok() { "idle" } else { "error" },
-                            None,
-                        )
-                        .await
-                        .is_ok()
+                let attempt = uuid::Uuid::new_v4();
+                let result = serve_private(run, &cfg, &app, &cancel, attempt).await;
+                let closed = PrivateSocketResult {
+                    app: &app,
+                    attempt,
+                    status: if result.is_ok() { "idle" } else { "error" },
+                    bot: None,
+                };
+                if let Err(err) = store
+                    .register_result(&run.context, &run.fence, &closed)
+                    .await
+                    && !matches!(err, CoreError::StaleFence)
                 {
-                    let _ = tx.commit().await;
+                    eprintln!("Feishu private socket close could not be recorded");
                 }
                 // Back off this app only. Other private sockets continue serving.
                 tokio::select! {
@@ -534,7 +552,13 @@ async fn private(r: Run) -> Next {
         }
     }
 }
-async fn serve_private(r: &Run, cfg: &Feishu, app: &str, cancel: &CancellationToken) -> Result<()> {
+async fn serve_private(
+    r: &Run,
+    cfg: &Feishu,
+    app: &str,
+    cancel: &CancellationToken,
+    attempt: uuid::Uuid,
+) -> Result<()> {
     let permit = cfg.permit(app)?;
     let stopped = async {
         tokio::select! { _=permit.cancelled()=>(), _=cancel.cancelled()=>() }
@@ -543,7 +567,7 @@ async fn serve_private(r: &Run, cfg: &Feishu, app: &str, cancel: &CancellationTo
     let dial = async {
         let mut tx = write(r).await?;
         let creds = tx.private_credentials(app, &cfg.cipher).await?;
-        tx.feishu_connect_state(app, "busy", None).await?;
+        tx.claim_private_socket(app, attempt).await?;
         tx.commit().await?;
         let info = creds
             .authenticate()
@@ -560,10 +584,19 @@ async fn serve_private(r: &Run, cfg: &Feishu, app: &str, cancel: &CancellationTo
         _=&mut stopped=>return Ok(()),
         c=dial=>c?,
     };
-    let mut tx = write(r).await?;
-    tx.feishu_connect_state(app, "connected", Some(&info["bot"]))
+    r.state
+        .store()?
+        .register_result(
+            &r.context,
+            &r.fence,
+            &PrivateSocketResult {
+                app,
+                attempt,
+                status: "connected",
+                bot: Some(&info["bot"]),
+            },
+        )
         .await?;
-    tx.commit().await?;
     connection
         .serve_until(stopped, |v| private_event(r, cfg, app, v))
         .await
@@ -613,6 +646,9 @@ async fn receipts(r: Run) -> Next {
         return due(0);
     }
     for _ in 0..8 {
+        if r.stop.is_cancelled() {
+            return Ok(None);
+        }
         let mut tx = write(&r).await?;
         let part = tx.feishu_lookup_due().await?;
         tx.commit().await?;
@@ -635,9 +671,12 @@ async fn receipts(r: Run) -> Next {
             .post::<_, Outcome>(COMMAND, &Command::Lookup(request(&p)))
             .await
         {
-            let mut tx = write(&r).await?;
-            tx.feishu_accept_lookup(&p, &o).await?;
-            tx.commit().await?;
+            if matches!(o.state.as_str(), "sent" | "failed" | "cancelled") {
+                r.state
+                    .store()?
+                    .register_result(&r.context, &r.fence, &Confirmation::Lookup(&p, &o))
+                    .await?;
+            }
         }
     }
     due(0)

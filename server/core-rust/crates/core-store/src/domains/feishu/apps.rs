@@ -211,7 +211,7 @@ impl PgWrite {
             };
             let n = exec!(
                 self,
-                "INSERT INTO app.feishu_flows AS f(wid,kind,generation,stage,owner_id) VALUES($1,$2,$3,'preparing',$4) ON CONFLICT(wid,kind) DO UPDATE SET generation=excluded.generation,owner_id=excluded.owner_id,stage='preparing',payload=NULL,scan_digest=NULL,scan_cipher=NULL,url=NULL,expires_at=NULL,next_at=0,error=NULL WHERE f.stage IN ('done','error','unknown')",
+                "INSERT INTO app.feishu_flows AS f(wid,kind,generation,stage,owner_id) VALUES($1,$2,$3,'preparing',$4) ON CONFLICT(wid,kind) DO UPDATE SET generation=excluded.generation,step_attempt=NULL,step_epoch=NULL,step_receipt=NULL,owner_id=excluded.owner_id,stage='preparing',payload=NULL,scan_digest=NULL,scan_cipher=NULL,url=NULL,expires_at=NULL,next_at=0,error=NULL WHERE f.stage IN ('done','error','unknown')",
                 w,
                 kind,
                 Uuid::new_v4(),
@@ -286,7 +286,7 @@ impl PgWrite {
                     .await?;
                 exec!(
                     self,
-                    "UPDATE app.personal_feishu_apps SET connection=$3,error=NULL WHERE wid=$1 AND connector_id=$2",
+                    "UPDATE app.personal_feishu_apps SET connection=$3,socket_attempt=NULL,socket_epoch=NULL,socket_receipt=NULL,error=NULL WHERE wid=$1 AND connector_id=$2",
                     w,
                     connector,
                     if enabled { "idle" } else { "disabled" }
@@ -327,6 +327,21 @@ impl PgWrite {
         self.notify_on_commit(PRIVATE);
         Ok(json!({"ok":true}))
     }
+    pub async fn claim_private_socket(&mut self, app: &str, attempt: Uuid) -> Result<()> {
+        let w = self.context().wid();
+        if exec!(
+            self,
+            "UPDATE app.personal_feishu_apps SET connection='busy',socket_attempt=$3,socket_epoch=$4,socket_receipt=NULL WHERE wid=$1 AND app_id=$2 AND connection<>'disabled'",
+            w,
+            app,
+            attempt,
+            self.fence().epoch() as i64
+        ) != 1
+        {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
     pub async fn feishu_connect_state(
         &mut self,
         app: &str,
@@ -360,14 +375,15 @@ impl PgWrite {
             w,
             now()
         );
-        type FlowRow = (String, String, Uuid, Option<String>, Option<i64>);
+        type FlowRow = (String, String, Uuid, Option<String>, Option<i64>, Uuid);
         let next: Option<FlowRow> = row!(
             self,
-            "WITH due AS (SELECT kind FROM app.feishu_flows WHERE wid=$1 AND stage IN ('qr','preparing','polling') AND next_at<=$2 ORDER BY next_at,kind LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE app.feishu_flows SET stage='sending',next_at=$2+60000 WHERE wid=$1 AND kind IN (SELECT kind FROM due) RETURNING kind,owner_id,generation,payload,expires_at",
+            "WITH due AS (SELECT kind FROM app.feishu_flows WHERE wid=$1 AND stage IN ('qr','preparing','polling') AND next_at<=$2 ORDER BY next_at,kind LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE app.feishu_flows SET stage='sending',step_attempt=gen_random_uuid(),step_epoch=$3,step_receipt=NULL,next_at=$2+60000 WHERE wid=$1 AND kind IN (SELECT kind FROM due) RETURNING kind,owner_id,generation,payload,expires_at,step_attempt",
             w,
-            now()
+            now(),
+            self.fence().epoch() as i64
         );
-        let Some((kind, owner, generation, payload, expires)) = next else {
+        let Some((kind, owner, generation, payload, expires, attempt)) = next else {
             return Ok(None);
         };
         let payload = match payload.map(|s| cipher.decrypt_json(&s)).transpose() {
@@ -384,6 +400,7 @@ impl PgWrite {
             }
         };
         Ok(Some(Flow {
+            attempt,
             kind,
             owner,
             generation,
@@ -403,10 +420,12 @@ impl PgWrite {
         let w = self.context().wid();
         let row: Option<Uuid> = opt!(
             self,
-            "SELECT generation FROM app.feishu_flows WHERE wid=$1 AND kind=$2 AND generation=$3 AND stage='sending' FOR UPDATE",
+            "SELECT generation FROM app.feishu_flows WHERE wid=$1 AND kind=$2 AND generation=$3 AND stage='sending' AND step_attempt=$4 AND step_epoch=$5 FOR UPDATE",
             w,
             &flow.kind,
-            flow.generation
+            flow.generation,
+            flow.attempt,
+            self.fence().epoch() as i64
         );
         if row.is_none() {
             return Ok(());
@@ -463,7 +482,7 @@ impl PgWrite {
             Ok(Step::Authorized { actor, grant }) => {
                 if exec!(
                     self,
-                    "UPDATE app.personal_feishu_apps SET owner_open_id=$3,user_token=$4,user_scopes_json=$5,user_token_expires_at=$6,refresh_state=NULL,refresh_attempt=NULL,bind_code=NULL,bind_expires_at=NULL WHERE wid=$1 AND connector_id=$2 AND (owner_open_id IS NULL OR owner_open_id=$3)",
+                    "UPDATE app.personal_feishu_apps SET owner_open_id=$3,user_token=$4,user_scopes_json=$5,user_token_expires_at=$6,refresh_state=NULL,refresh_receipt=NULL,refresh_attempt=NULL,bind_code=NULL,bind_expires_at=NULL WHERE wid=$1 AND connector_id=$2 AND (owner_open_id IS NULL OR owner_open_id=$3)",
                     w,
                     &flow.owner,
                     &actor,
@@ -503,7 +522,7 @@ impl PgWrite {
     pub async fn feishu_claim_profile(&mut self) -> Result<Option<(String, String, String, i64)>> {
         let w = self.context().wid();
         Ok(row!(self,"WITH due AS (SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND profile_status='pending' AND connection<>'disabled' ORDER BY created_at,connector_id LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE app.personal_feishu_apps SET profile_status='sending',profile_started_at=$2,profile_epoch=$3 WHERE wid=$1 AND connector_id IN (SELECT connector_id FROM due) RETURNING connector_id,app_id,bot_id,profile_revision",w,now(),self.fence().epoch() as i64))
+ UPDATE app.personal_feishu_apps SET profile_status='sending',profile_receipt=NULL,profile_started_at=$2,profile_epoch=$3 WHERE wid=$1 AND connector_id IN (SELECT connector_id FROM due) RETURNING connector_id,app_id,bot_id,profile_revision",w,now(),self.fence().epoch() as i64))
     }
     pub async fn feishu_profile_finish(
         &mut self,
@@ -599,7 +618,7 @@ impl PgWrite {
         let attempt = Uuid::new_v4();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET refresh_state='sending',refresh_attempt=$3,refresh_epoch=$4,refresh_at=$5 WHERE wid=$1 AND app_id=$2",
+            "UPDATE app.personal_feishu_apps SET refresh_state='sending',refresh_receipt=NULL,refresh_attempt=$3,refresh_epoch=$4,refresh_at=$5 WHERE wid=$1 AND app_id=$2",
             w,
             app,
             attempt,

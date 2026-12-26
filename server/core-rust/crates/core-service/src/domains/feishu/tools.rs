@@ -82,15 +82,18 @@ impl Feishu {
                     .await
                     .and_then(|body| oauth::grant(&body, Some(&token)))
                 };
-                let mut tx = c.store.write(c.context, c.fence).await?;
-                tx.feishu_refresh_result(
-                    &app.app,
-                    attempt,
-                    &self.cipher,
-                    outcome.as_ref().map_err(Clone::clone),
-                )
-                .await?;
-                tx.commit().await?;
+                c.store
+                    .register_result(
+                        c.context,
+                        c.fence,
+                        &RefreshResult {
+                            app: &app.app,
+                            attempt,
+                            cipher: &self.cipher,
+                            grant: outcome.as_ref().map_err(Clone::clone),
+                        },
+                    )
+                    .await?;
                 let grant = outcome.map_err(|e| match e {
                     CoreError::Unauthorized | CoreError::StaleFence => e,
                     _ => CoreError::Busy,
