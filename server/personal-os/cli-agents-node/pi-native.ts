@@ -201,7 +201,9 @@ export async function scanPiHistory(dir: string, store: CliLocalStore, windows: 
       if (!name.isFile() || !name.name.endsWith(".jsonl")) continue;
       const file = path.join(folder, name.name);
       try {
-        const { size, mtimeMs } = await lstat(file);
+        const { size, mtimeMs: modified } = await lstat(file);
+        // scan_files.mtime_ms is an INTEGER, while file systems can provide fractional ms.
+        const mtimeMs = Math.round(modified);
         if (mtimeMs < cutoff || !size || store.isClosed) continue;
         const hit = store.scanFile(file), leaf = leaves.get(file);
         let cached = hit?.engine === "pi" && hit.size === size && hit.mtimeMs === mtimeMs
@@ -209,7 +211,11 @@ export async function scanPiHistory(dir: string, store: CliLocalStore, windows: 
         if (!cached || cached.leaf !== leaf) {
           const { row, parent } = await readPiHistory(dir, file, leaf, windows);
           cached = { row, parent, leaf };
-          if (!store.isClosed) store.putScanFile({ engine: "pi", path: file, size, mtimeMs, nativeId: row.nativeId, head: cached, updatedAt: Date.now() });
+          // Cache failure must not hide a readable transcript from discovery.
+          if (!store.isClosed) {
+            try { store.putScanFile({ engine: "pi", path: file, size, mtimeMs, nativeId: row.nativeId, head: cached, updatedAt: Date.now() }); }
+            catch { /* Read it again next scan. */ }
+          }
         }
         const row = { ...cached.row }, id = row.nativeId;
         if (row.context && row.model && windows.has(row.model)) row.context = { ...row.context, window: windows.get(row.model) };

@@ -2398,7 +2398,8 @@ describe("Claude hooks and turn ends", () => {
         if (closed) return false;
         const msg = JSON.parse(raw) as { id?: number; method?: string };
         if (msg.id !== undefined) {
-          const result = msg.method === "thread/loaded/list" ? { data: [XID(5)], nextCursor: null } : {};
+          // The terminal must own this thread before the daemon announces its completion.
+          const result = msg.method === "thread/loaded/list" ? { data: [], nextCursor: null } : {};
           if (msg.method === "initialize") daemonReady = true;
           queueMicrotask(() => push({ id: msg.id, result }));
         }
@@ -2419,9 +2420,11 @@ describe("Claude hooks and turn ends", () => {
       codexDaemon: { connect: async () => peer, detect: async () => true, listEveryMs: 0 },
     });
     await t.start();
-    await t.call("continue", { ref: `codex:${XID(5)}` });
+    expect((await t.call("continue", { ref: `codex:${XID(5)}` })).ok).toBe(true);
     await until(() => daemonReady);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    const tails = (t.bridge as unknown as { codexTails: Map<string, { reader: { poll(): Promise<void> } }> }).codexTails;
+    await until(() => tails.has(`codex:${XID(5)}`));
+    await tails.get(`codex:${XID(5)}`)!.reader.poll();
 
     // Daemon reports status=failed without error detail first; rollout provides specific reason at a different timestamp.
     push({ method: "turn/completed", params: { threadId: XID(5), turn: { id: "race-1", status: "failed" } } });

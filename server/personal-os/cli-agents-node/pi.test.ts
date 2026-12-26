@@ -35,7 +35,7 @@ function fixture() {
   cleanups.push(async () => { await runtime.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   const done = async (n: number) => vi.waitFor(() => expect(ended).toHaveBeenCalledTimes(n));
   const launches = () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  return { runtime, dir, team, env, requests, done, ended, chunk, launches };
+  return { runtime, dir, team, env, requests, done, ended, chunk, launches, store };
 }
 
 it("reads context windows from the Pi --list-models table, including abbreviated token counts", () => {
@@ -54,7 +54,7 @@ it("reads context windows from the Pi --list-models table, including abbreviated
 
 describe.skipIf(process.platform === "win32")("Pi RPC lifecycle (POSIX fixture launcher)", () => {
   it("streams before the first flush, converges after steering, resumes, compacts and forks", async () => {
-    const { runtime: r, dir, done, chunk, launches, team } = fixture();
+    const { runtime: r, dir, done, chunk, launches, team, store } = fixture();
     const id = await r.start(dir, { model: "cpa/alpha", effort: "high" });
     expect(launches()[0]).toMatchObject({ skip: "1", args: expect.arrayContaining(["--approve", "--append-system-prompt"]) });
     const { args } = launches()[0];
@@ -87,6 +87,11 @@ describe.skipIf(process.platform === "win32")("Pi RPC lifecycle (POSIX fixture l
     expect((await r.page(child)).items).toHaveLength(3);
     await r.stopSession(child);
     await r.archiveSession(child, true);
+    await r.scan();
+    const archived = r.rows().find(row => row.nativeId === child);
+    expect(archived?.archived).toBe(true);
+    const childPath = archived!.transcript;
+    expect(store.scanFile(childPath)?.mtimeMs).toBe(Math.round(statSync(childPath).mtimeMs));
     await r.scan();
     expect(r.rows().find(row => row.nativeId === child)?.archived).toBe(true);
     await r.deleteSession(child);
@@ -230,11 +235,15 @@ describe.skipIf(process.platform === "win32")("Pi RPC lifecycle (POSIX fixture l
   it("retires an idle process and reopens its file on the next send", async () => {
     const { runtime: r, dir, done, launches } = fixture();
     const id = await r.start(dir, {});
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await r.send(id, "first");
-    await done(1);
-    await vi.advanceTimersByTimeAsync(301_000);
-    vi.useRealTimers();
+    // Fire only the idle timeout. RPC replies and child process shutdown use real I/O.
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await r.send(id, "first");
+      await done(1);
+      const idle = timers.mock.calls.findLast(([, ms]) => ms === 300_000);
+      expect(idle).toBeDefined();
+      idle![0]();
+    } finally { timers.mockRestore(); }
     await r.send(id, "second");
     await done(2);
     expect(launches()[1].args).toContain("--session");

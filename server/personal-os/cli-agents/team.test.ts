@@ -2150,9 +2150,9 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const directory = await dev.teamCall(leadRef, "devices");
     expect(directory.ok).toBe(true);
     expect(directory.data.devices).toEqual([
-      { id: dev.id, name: "win-dev", platform: "windows", current: true, engines: ["claude", "codex"] },
-      { id: mac.id, name: "Mac Air", platform: "macos", current: false, engines: ["claude", "codex"] },
-      { id: outdated.id, name: "Old Linux", platform: "linux", current: false, engines: [], needsUpgrade: true },
+      { id: dev.id, name: "win-dev", platform: "windows", current: true, online: true, status: "online", engines: ["claude", "codex"] },
+      { id: mac.id, name: "Mac Air", platform: "macos", current: false, online: true, status: "online", engines: ["claude", "codex"] },
+      { id: outdated.id, name: "Old Linux", platform: "linux", current: false, online: true, status: "online", engines: [], needsUpgrade: true },
     ]);
     expect(directory.text).toContain("本机");
     expect(directory.text).toContain("需升级");
@@ -2483,7 +2483,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const { dev, leadRef } = await launchFixture(CLI_FEATURES.filter((feature) => feature !== "permissions"));
     const devices = await dev.teamCall(leadRef, "devices");
     expect(devices.ok).toBe(true);
-    expect(devices.data.devices).toEqual([{ id: dev.id, name: "win-dev", platform: "windows", current: true, engines: [], needsUpgrade: true }]);
+    expect(devices.data.devices).toEqual([{ id: dev.id, name: "win-dev", platform: "windows", current: true, online: true, status: "online", engines: [], needsUpgrade: true }]);
     expect(devices.text).toContain("需升级");
     expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "检查", body: "检查" })).ok).toBe(false);
     expect(dev.started).toHaveLength(0);
@@ -6431,8 +6431,8 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const grok = await connectDevice(f, "Grok 云电脑", CAP.features, "linux", { engines: ["claude", "codex", "pi"] });
     mac.sessions([
       { engine: "claude", nativeId: "lead-wake", configDir: "/cfg", cwd: "/repo", title: "主会话", state: "idle", liveIn: "nexbot", terminal: "hc://lead-wake", lastActivityAt: Date.now() },
-    ]);
-    grok.sessions([]);
+    ], { full: true });
+    grok.sessions([], { full: true });
     await until(() => f.app.cliHub.isSessionsSynced(mac.id) && f.app.cliHub.isSessionsSynced(grok.id), "both devices synced");
 
     // Put Grok cloud computer to sleep; lastCaps preserves cached engines for read-only discovery.
@@ -6448,7 +6448,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       wakeCalls += 1;
       if (deviceId !== grok.id) return { ok: false, online: false, detail: "不支持唤醒" };
       await grok.reconnect();
-      grok.sessions([]);
+      grok.sessions([], { full: true });
       await until(() => f.app.cliHub.isDeviceOnline(grok.id), "grok online after wake");
       return { ok: true, online: true, detail: "已唤醒" };
     };
