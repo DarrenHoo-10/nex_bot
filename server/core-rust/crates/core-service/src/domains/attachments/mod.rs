@@ -19,11 +19,10 @@ use core_domain::{
     access::{WorkspaceContext, WriteFence},
     domains::{
         attachments::*,
-        sync_push::{
-            crypto::{Cipher, hash},
-            error, now_ms, session,
-        },
+        sync_push::{error, now_ms, session},
     },
+    legacy_crypto::WorkspaceCipher,
+    legacy_digest::hash,
     ports::Call,
 };
 use core_store::{
@@ -54,7 +53,7 @@ pub const ROUTES: &[Route] = &[
     }),
 ];
 pub struct Files {
-    pub key: Cipher,
+    pub key: WorkspaceCipher,
     pub objects: Option<oss::Oss>,
     pub root: Option<PathBuf>,
     pub auth: Arc<dyn Authorization>,
@@ -64,7 +63,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "attachments.archive",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(60)),
+        schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
         run: |run| Box::pin(objects::sweep(run)),
     },
@@ -104,6 +103,7 @@ async fn save(
     .map_err(|_| CoreError::Internal)??;
     files.auth.recheck(&ctx, &call).await?;
     let mut tx = app.store()?.write(&ctx, &fence).await?;
+    tx.lock_workflow().await?;
     let bot = match &input {
         Archive::Cancel(_, bot) => bot,
         Archive::Part(data) => &data.file.bot_id,
@@ -120,7 +120,7 @@ async fn save(
                 .as_ref()
                 .map(|o| o.key(&data.file.id))
                 .transpose()?;
-            tx.attachment_lock().await?;
+
             if data.part.as_ref().is_none_or(|p| p.index == 0) {
                 for row in tx.sweep_attachments(now_ms(), false).await? {
                     if !files.references.retained(&mut tx, &row).await? {
@@ -176,7 +176,7 @@ impl Files {
         let mut out = Vec::new();
         for chunk in chunks {
             STANDARD
-                .decode_vec(self.key.open(&chunk)?.as_bytes(), &mut out)
+                .decode_vec(self.key.decrypt(&chunk)?.as_bytes(), &mut out)
                 .map_err(|_| CoreError::Internal)?;
         }
         if out.len() as i64 != row.file.size {

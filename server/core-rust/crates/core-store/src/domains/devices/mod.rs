@@ -8,8 +8,9 @@ use core_domain::{
     CoreError, Result,
     domains::{
         devices::*,
-        sync_push::{crypto::hash, error, now_ms},
+        sync_push::{error, now_ms},
     },
+    legacy_digest::hash,
 };
 use core_wire::domains::devices::Paired;
 use serde_json::{Value, json};
@@ -70,17 +71,8 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    pub async fn lock_devices(&mut self) -> Result<()> {
-        let w = self.context().wid();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,402))")
-            .bind(w.to_string())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(())
-    }
     pub async fn pairing_code(&mut self, name: &str) -> Result<Value> {
-        self.lock_devices().await?;
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let at = now_ms();
         sqlx::query("DELETE FROM app.device_pair_codes WHERE wid=$1 AND expires_at<=$2")
@@ -92,18 +84,18 @@ impl PgWrite {
         let code = make_code()?;
         let expires = at + 600000;
         let n=sqlx::query("INSERT INTO app.device_pair_codes SELECT $1,$2,$3,$4 WHERE (SELECT count(*) FROM app.device_pair_codes WHERE wid=$1)<20")
- .bind(w).bind(hash(normalize(&code))).bind(limited(name.trim(),80)).bind(expires).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+ .bind(w).bind(hash(&normalize(&code))).bind(limited(name.trim(),80)).bind(expires).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n == 0 {
             return Err(bad("未使用的配对码过多，请 10 分钟后再试"));
         }
         Ok(json!({"code":code,"expiresAt":expires}))
     }
     pub async fn claim_linux(&mut self, owner: &Owner, input: &Value) -> Result<Paired> {
-        self.lock_devices().await?;
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let code = normalize(input["code"].as_str().unwrap_or_default());
         let name:Option<String>=sqlx::query_scalar("DELETE FROM app.device_pair_codes WHERE wid=$1 AND digest=$2 AND expires_at>$3 RETURNING name")
- .bind(w).bind(hash(code)).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?;
+ .bind(w).bind(hash(&code)).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?;
         let name = name.ok_or(error(
             404,
             "配对码无效或已过期，请在 NexBot「设备」里重新生成",
@@ -141,7 +133,7 @@ impl PgWrite {
         machine: Option<&str>,
         legacy_sessions: &[String],
     ) -> Result<Paired> {
-        self.lock_devices().await?;
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let at = now_ms();
         let phone = platform == "android";
@@ -170,7 +162,7 @@ impl PgWrite {
         };
         let token = ticket()?;
         let access = hash(&token);
-        let refresh = hash(ticket()?);
+        let refresh = hash(&ticket()?);
         let expires = at + if phone { 60000 } else { 365 * 86400000_i64 };
         let credential = id();
         let rotated=phone&&sqlx::query("UPDATE app.device_credentials SET generation=generation+1,access_hash=$3,refresh_hash=$4,status='active',issued_at=$5,access_expires_at=$6,refresh_idle_expires_at=$6,family_expires_at=$6 WHERE wid=$1 AND device_id=$2")
@@ -200,7 +192,7 @@ impl PgWrite {
         caller: &str,
         login: &Login,
     ) -> Result<Value> {
-        self.lock_devices().await?;
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let mut row = self.devices(owner, Some(device)).await?.pop();
         let credential=sqlx::query_as::<_,(String,String)>("SELECT id,access_hash FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND status='active'")
@@ -248,7 +240,7 @@ impl PgWrite {
         if owner.host.as_deref() == Some(device) {
             return Err(bad("主设备无需撤销配对；可在助手的工具权限中限制能力"));
         }
-        self.lock_devices().await?;
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let Some(d) = self.devices(owner, Some(device)).await?.pop() else {
             return Ok(Some("not_found"));
@@ -290,7 +282,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn attach_device(&mut self, link: &Link) -> Result<()> {
-        self.lock_devices().await?;
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let n=sqlx::query("UPDATE app.devices SET connection=$3 WHERE wid=$1 AND id=$2 AND status='bound' AND EXISTS(SELECT FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND id=$4 AND generation=$5 AND status='active' AND access_expires_at>$6)")
  .bind(w).bind(&link.device).bind(link.socket).bind(&link.credential).bind(link.generation).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?.rows_affected();

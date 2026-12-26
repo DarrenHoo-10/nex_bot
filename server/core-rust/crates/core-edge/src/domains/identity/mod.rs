@@ -29,7 +29,11 @@ mod protection;
 mod provider;
 pub use protection::ProtectionLog;
 mod legacy;
+mod limits;
 mod login;
+mod uploads;
+use uploads::UPLOADS;
+mod exchange;
 mod proxy;
 mod routes;
 mod routing;
@@ -67,7 +71,22 @@ pub struct Bindings {
     pub index_key: Key,
     pub events: Arc<dyn IdentityChanges>,
 }
+type Flights<T> = Mutex<HashMap<String, std::sync::Weak<tokio::sync::OnceCell<T>>>>;
+async fn flight<T>(flights: &Flights<T>, id: &str) -> Arc<tokio::sync::OnceCell<T>> {
+    let mut table = flights.lock().await;
+    table.retain(|_, v| v.strong_count() > 0);
+    if let Some(cell) = table.get(id).and_then(std::sync::Weak::upgrade) {
+        return cell;
+    }
+    let cell = Arc::new(tokio::sync::OnceCell::new());
+    table.insert(id.to_owned(), Arc::downgrade(&cell));
+    cell
+}
 pub struct Gateway {
+    #[cfg(test)]
+    fault: std::sync::atomic::AtomicU8,
+    checking: Flights<Result<()>>,
+    callbacks: Flights<(bool, bool)>,
     store: PgStore,
     ctx: WorkspaceContext,
     network: Network,
@@ -78,7 +97,7 @@ pub struct Gateway {
     bindings: Bindings,
     security: Security,
     checked: Mutex<HashMap<String, (u64, i64, std::time::Instant)>>,
-    budgets: Mutex<HashMap<String, (i64, usize)>>,
+    budgets: limits::Budgets,
     choices: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 impl Gateway {
@@ -103,6 +122,8 @@ impl Gateway {
             return Err(CoreError::Invalid);
         }
         Ok(Self {
+            #[cfg(test)]
+            fault: Default::default(),
             store,
             ctx,
             network,
@@ -112,10 +133,23 @@ impl Gateway {
             origin: origin.into(),
             security: Security::new(origin, &[], None, None)?,
             bindings,
+            checking: Mutex::default(),
+            callbacks: Mutex::default(),
             checked: Mutex::default(),
-            budgets: Mutex::default(),
+            budgets: limits::Budgets::default(),
             choices: Mutex::default(),
         })
+    }
+    /// Configure the single trusted proxy header and local listen addresses
+    /// at startup. Without this opt-in forwarded IPs carry no authority.
+    pub fn ingress(
+        mut self,
+        local: &[String],
+        proxy: Option<&str>,
+        upload: Option<&str>,
+    ) -> Result<Self> {
+        self.security = Security::new(&self.origin, local, proxy, upload)?;
+        Ok(self)
     }
     pub fn install(
         self: Arc<Self>,
@@ -140,26 +174,22 @@ impl Gateway {
             make(Arc::new(InternalAuth(self.clone()))),
         )
     }
+    async fn exchange_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut pending = self.choices.lock().await;
+        pending.retain(|_, v| v.strong_count() > 0);
+        let lock = pending
+            .get(id)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| Arc::new(Mutex::new(())));
+        pending.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
     async fn configuration(&self) -> Result<Provider> {
         let config = self.read().await?.provider().await?;
         if config.base != self.provider.base {
             return Err(error(503, "用户中心配置不可用"));
         }
         Ok(config)
-    }
-    async fn budget(&self, key: String, limit: usize, message: &'static str) -> Result<()> {
-        let mut map = self.budgets.lock().await;
-        let at = now();
-        map.retain(|_, (t, _)| at - *t <= 60_000);
-        if map.len() >= 4000 && !map.contains_key(&key) {
-            return Err(error(429, message));
-        }
-        let entry = map.entry(key).or_insert((at, 0));
-        if entry.1 >= limit {
-            return Err(error(429, message));
-        }
-        entry.1 += 1;
-        Ok(())
     }
     // The edge principal has no privileges on business outboxes. Mark the
     // operation sending before I/O. A cancelled future is recovered as unknown.
@@ -229,23 +259,18 @@ pub const ROUTES: &[Route] = &[
 ];
 // Per-request authorization is inside the handler because the directory
 // distinguishes W from N and /api/session takes its credential from JSON.
-const fn upload(path: &'static str, limit: usize) -> Route {
-    Route::new(path, Timeout::Upload, || any(routes::proxy))
-        .public()
-        .body_limit(limit)
-}
 const fn stream(path: &'static str) -> Route {
     Route::new(path, Timeout::Stream, || any(routes::proxy)).public()
 }
 pub const PROXY_ROUTES: &[Route] = &[
-    upload("/api/attachments/archive", 8_390_656),
-    upload("/api/attachments", 36_000_000),
-    upload("/api/groups/upload", 36_000_000),
-    upload("/api/feishu/stickers/import", 36_000_000),
-    upload("/api/feishu/stickers/create", 15_000_000),
-    upload("/api/bots/avatars", 15_000_000),
-    upload("/api/cli-agents/attach", 8_388_608),
-    upload("/api/cli-agents/images", 26_214_400),
+    UPLOADS[0].route(),
+    UPLOADS[1].route(),
+    UPLOADS[2].route(),
+    UPLOADS[3].route(),
+    UPLOADS[4].route(),
+    UPLOADS[5].route(),
+    UPLOADS[6].route(),
+    UPLOADS[7].route(),
     stream("/api/events"),
     stream("/api/cli-agents/stream"),
     stream("/api/computer/stream"),
@@ -276,21 +301,9 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 .await?;
             tx.commit().await?;
             if let Some((id, cipher)) = next {
-                let held = if id.starts_with("logout:") {
-                    Some(g.vault.open::<Upstream>(&cipher)?)
-                } else {
-                    g.vault.open::<Challenge>(&cipher)?.upstream
-                };
-                let result = match held {
-                    Some(s) => g.provider.revoke(&s).await,
-                    None => Ok(()),
-                };
+                let result = g.revoke_pending(&id, cipher).await;
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                if result.is_ok() {
-                    tx.finish_revoke(&id).await?
-                } else {
-                    tx.finish_identity_effect(&id, "unknown").await?
-                }
+                tx.finish_revoke(&id, result).await?;
                 tx.commit().await?;
             }
             dispatch_changes(run).await
@@ -298,6 +311,28 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     },
 }];
 
+impl Gateway {
+    async fn revoke_pending(&self, id: &str, cipher: Option<String>) -> Option<bool> {
+        let held = cipher.and_then(|cipher| {
+            if id.starts_with("logout:") {
+                self.vault.open::<Upstream>(&cipher).ok().map(Some)
+            } else {
+                self.vault
+                    .open::<Challenge>(&cipher)
+                    .ok()
+                    .map(|c| c.upstream)
+            }
+        });
+        match held {
+            Some(Some(s)) => Some(self.provider.revoke(&s).await.is_ok()),
+            Some(None) => Some(true),
+            None => {
+                eprintln!("WARN: retiring unusable identity revocation");
+                None
+            }
+        }
+    }
+}
 async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
     let g = run.state.service::<Arc<Gateway>>()?;
     for _ in 0..32 {
@@ -310,18 +345,13 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
             cancel: run.stop.child_token(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
         };
-        let result =
-            tokio::time::timeout_at(call.deadline, g.bindings.events.deliver(&change, &call)).await;
+        let result = tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call)).await;
         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-        tx.finish_identity_effect(
-            &change.id,
-            if matches!(result, Ok(Ok(()))) {
-                "done"
-            } else {
-                "unknown"
-            },
-        )
-        .await?;
+        if matches!(result, Ok(Ok(()))) {
+            tx.finish_identity_effect(&change.id, "done").await?;
+        } else {
+            tx.retry_change(&change.id).await?;
+        }
         tx.commit().await?;
     }
     Ok(None)
