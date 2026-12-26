@@ -95,24 +95,37 @@ impl Hub {
         Ok(http::select(&answer, &["outcome"]))
     }
 
-    pub(super) async fn publish_summary(&self) -> Result<()> {
-        let paused = self.0.store.read(&self.0.job).await?.cli_paused().await?;
-        let mut running = 0;
-        let mut waiting = 0;
-        for l in self.links()?.values().filter(|l| l.ready) {
-            for s in l
-                .sessions
-                .values()
-                .filter(|s| s["hidden"] != true && s["archived"] != true)
-            {
-                match s["state"].as_str() {
-                    Some("running") => running += 1,
-                    Some("waiting") => waiting += 1,
-                    _ => {}
-                }
-            }
+    pub(super) fn overview_devices(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let mut online = Vec::new();
+        let mut archived = Vec::new();
+        for (device, link) in self.links()?.iter().filter(|(_, l)| l.ready) {
+            online.push(device.clone());
+            archived.extend(
+                link.sessions
+                    .iter()
+                    .filter(|(_, s)| s["archived"] == true)
+                    .map(|(k, _)| k.clone()),
+            );
         }
-        self.emit(json!({"type":"summary","running":running,"waiting":waiting,"paused":paused}));
+        Ok((online, archived))
+    }
+    pub(super) fn summary_frame(mut overview: Value) -> Value {
+        if let Some(o) = overview.as_object_mut() {
+            o.remove("needsYou");
+        }
+        overview["type"] = json!("summary");
+        overview
+    }
+    pub(super) async fn publish_summary(&self) -> Result<()> {
+        let (online, archived) = self.overview_devices()?;
+        let value = self
+            .0
+            .store
+            .read(&self.0.job)
+            .await?
+            .cli_overview(&online, &archived)
+            .await?;
+        self.emit(Self::summary_frame(value));
         Ok(())
     }
 }

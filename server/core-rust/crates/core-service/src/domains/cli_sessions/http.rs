@@ -633,7 +633,10 @@ impl Hub {
                 if path == "regenerate" {
                     safe["regenerate"] = json!(true)
                 }
-                self.submit(ctx, &key, &safe, call).await
+                let mut result = self.submit(ctx, &key, &safe, call).await?;
+                result["turn"] = json!(0);
+                result["started"] = json!(result["queued"] == false);
+                Ok(result)
             }
             "compact" => {
                 let (device, _) = split(&key)?;
@@ -651,7 +654,9 @@ impl Hub {
                 let queue = tx.cli_compact(&key, &b, c).await?;
                 tx.commit().await?;
                 self.emit(json!({"type":"queue","queue":queue}));
-                Ok(json!({"queue":queue}))
+                let _ = self.pump(&key).await;
+                self.publish_queue(&key).await?;
+                Ok(json!({"queue":self.0.store.read(ctx).await?.cli_queue(&key,c).await?}))
             }
             "interrupt" => {
                 let (d, r) = split(&key)?;
@@ -675,6 +680,18 @@ impl Hub {
             p if p.starts_with("queue/") => {
                 let mut tx = self.write(ctx, call).await?;
                 let v = tx.cli_edit(path, &b, c).await?;
+                if path == "queue/edit"
+                    && b["text"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("/api/cli-agents/images/"))
+                {
+                    let session = tx
+                        .cli_queue_key(string(&b, "entryId")?)
+                        .await?
+                        .ok_or(CoreError::NotFound)?;
+                    self.deliver_media(&mut tx, split(&session)?.0, &mut json!({"text":b["text"]}))
+                        .await?;
+                }
                 let changed = if let Some(id) = b["entryId"].as_str() {
                     tx.cli_queue_key(id).await?
                 } else {

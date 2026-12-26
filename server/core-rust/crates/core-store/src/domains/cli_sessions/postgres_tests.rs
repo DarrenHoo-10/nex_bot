@@ -1186,3 +1186,86 @@ async fn card_limits_denial_retry_and_uncertain_answer() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let key = "d:pi:sample";
+        let c = WorkspaceCipher::from_root(&[5; 32], None).unwrap();
+        let online = ["d".to_string()];
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("running")).await.unwrap();
+        let v = tx.cli_update_overview(&online, &[]).await.unwrap().unwrap();
+        assert_eq!(
+            v,
+            json!({"running":1,"waiting":0,"paused":false,"needsYou":0})
+        );
+        assert_eq!(tx.cli_queue(key, &c).await.unwrap()["entries"], json!([]));
+        assert!(tx.cli_board_ref(key).await.unwrap().is_none());
+        assert!(
+            tx.cli_page(key, None, true, &c)
+                .await
+                .unwrap()
+                .get("epoch")
+                .is_none()
+        );
+        assert_eq!(
+            tx.cli_submit(
+                key,
+                &json!({"delivery":"send","requestId":"r","clientMessageId":"c","text":"m"}),
+                &c
+            )
+            .await,
+            Err(CoreError::Busy)
+        );
+        let v = tx.cli_submit(key, &queued("a", "text"), &c).await.unwrap();
+        let id = v["messageId"].as_str().unwrap();
+        tx.cli_edit(
+            "queue/withdraw",
+            &json!({"entryId":id,"expectedVersion":1}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let mut b = queued("a", "new");
+        b["requestId"] = json!("second");
+        let next = tx.cli_submit(key, &b, &c).await.unwrap();
+        assert_ne!(next["messageId"], id);
+        tx.cli_history(
+            key,
+            &json!({"items":[{"id":"i","kind":"assistant","ts":1}]}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.cli_update_overview(&online, &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tx.cli_event(key,&json!({"type":"cli.request","kind":"permission","id":"card","tool":"Write","summary":"s","expiresAt":now_ms()+5000}),&c,"w","o").await.unwrap();
+        assert_eq!(
+            tx.cli_update_overview(&online, &[]).await.unwrap().unwrap()["waiting"],
+            1
+        );
+        tx.cli_mark("hide", &json!({"key":key,"hidden":true}))
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.cli_update_overview(&online, &[]).await.unwrap().unwrap()["waiting"],
+            0
+        );
+        let raw:i64=sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgname='cli_state' AND tgrelid='app.cli_agent_items'::regclass")
+            .fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(raw, 0);
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}

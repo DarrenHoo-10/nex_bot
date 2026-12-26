@@ -357,7 +357,10 @@ impl Viewer {
                 }
                 let wb = tx.cli_board().await?;
                 frames.extend(partition(json!({"type":"workbench","sessions":wb}))?);
-                frames.extend(partition(json!({"type":"summary","paused":tx.cli_paused().await?,"running":sessions.iter().filter(|s|s["state"]=="running").count(),"waiting":sessions.iter().filter(|s|s["state"]=="waiting").count()}))?);
+                let (online, archived) = h.overview_devices()?;
+                frames.extend(partition(Hub::summary_frame(
+                    tx.cli_overview(&online, &archived).await?,
+                ))?);
                 Ok(frames)
             }
             "unsub.session" => {

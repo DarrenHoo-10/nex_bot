@@ -594,16 +594,9 @@ impl Hub {
                 if matches!(op.op.as_str(), "send" | "steer") {
                     self.deliver_media(&mut tx, device, &mut op.args).await?;
                 }
-                let result = tx
-                    .cli_send_receipt(
-                        key,
-                        string(&body, "requestId")?,
-                        string(&body, "clientMessageId")?,
-                    )
-                    .await?;
                 self.commit_dispatch(tx, op, socket, call).await?;
                 self.publish_queue(key).await?;
-                return Ok(result);
+                return self.wait_delivery(ctx, id, call).await;
             }
         }
         if let Some(text) = body["text"]
@@ -614,10 +607,40 @@ impl Hub {
             self.deliver_media(&mut tx, device, &mut image_args).await?;
         }
         tx.commit().await?;
-        let _ = self.pump(key).await;
+        let immediate = body["delivery"] != "queue";
+        if v["status"] == "pending" {
+            let _ = self.pump(key).await;
+        }
         self.publish_queue(key).await?;
-        Ok(v)
+        if immediate {
+            self.wait_delivery(ctx, string(&v, "messageId")?, call)
+                .await
+        } else {
+            Ok(v)
+        }
     }
+    async fn wait_delivery(&self, ctx: &WorkspaceContext, id: &str, call: &Call) -> Result<Value> {
+        let mut changed = self.0.receipts.subscribe();
+        let until = call.deadline.min(Instant::now() + Duration::from_secs(80));
+        loop {
+            let (v, waiting) = self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_delivery(id, &self.0.cipher)
+                .await?;
+            if !waiting {
+                return Ok(v);
+            }
+            tokio::select! {
+                _=call.cancel.cancelled()=>return Err(CoreError::UnknownEffect),
+                _=tokio::time::sleep_until(until)=>return Err(CoreError::UnknownEffect),
+                _=changed.changed()=>{}
+            }
+        }
+    }
+
     async fn publish_queue(&self, key: &str) -> Result<()> {
         let q = self
             .0
@@ -859,12 +882,13 @@ pub const JOBS: &[jobs::Job] = &[
                     }
                 }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
-                let devices = h
-                    .links()?
-                    .iter()
-                    .filter(|(_, l)| l.ready)
-                    .map(|(d, _)| d.clone())
-                    .collect::<Vec<_>>();
+                let (devices, archived) = h.overview_devices()?;
+                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                let changed = tx.cli_update_overview(&devices, &archived).await?;
+                tx.commit().await?;
+                if let Some(value) = changed {
+                    h.emit(Hub::summary_frame(value));
+                }
                 if !devices.is_empty() {
                     h.cleanup_abandoned(&devices).await?;
                 }

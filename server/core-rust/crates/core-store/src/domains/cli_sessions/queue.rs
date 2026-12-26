@@ -117,13 +117,46 @@ impl<M> PgTx<M> {
         Ok(view)
     }
     pub async fn cli_send_receipt(&mut self, key: &str, req: &str, client: &str) -> Result<Value> {
-        let (id,status,version):(String,String,i64)=sqlx::query_as("SELECT id,status,version FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND client_message_id=$3")
+        let (id,status,version,op):(String,String,i64,Option<String>)=sqlx::query_as("SELECT id,status,version,op_id FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND client_message_id=$3")
  .bind(key).bind(req).bind(client).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
-        let mut v = json!({"messageId":id,"operationId":null,"status":public_status(&status),"version":version,"queued":!matches!(status.as_str(),"sent"|"confirmed")});
+        let mut v = json!({"messageId":id,"operationId":op,"status":public_status(&status),"version":version,"queued":!matches!(status.as_str(),"sent"|"confirmed")});
         if status == "failed" {
             v["errorMessage"] = json!("发送失败")
         }
         Ok(v)
+    }
+    pub async fn cli_delivery(&mut self, id: &str, c: &WorkspaceCipher) -> Result<(Value, bool)> {
+        let row: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(o) FROM app.cli_agent_outbox o WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::NotFound)?;
+        let status = field(&row, "status")?;
+        let queued = !matches!(status, "sent" | "confirmed");
+        let mut v = json!({"messageId":id,"operationId":row["op_id"],"version":row["version"],"status":public_status(status),"queued":queued,"turn":0,"started":!queued});
+        let mut waiting = status == "claimed";
+        if matches!(status, "sent" | "pending") {
+            let b: Value = c.decrypt_json(field(&row, "body")?)?;
+            if status == "sent" {
+                for k in ["delivery", "nativeQueued", "held"] {
+                    if let Some(value) = b.get(k) {
+                        v[k] = value.clone()
+                    }
+                }
+            }
+            waiting |= status == "pending" && b["afterInterrupt"].is_string();
+        } else if status == "failed" {
+            v["errorMessage"] = json!("发送失败");
+            if let Ok(code) =
+                serde_json::from_value::<core_wire::public::CliErrorCode>(row["error_code"].clone())
+            {
+                v["errorCode"] = json!(code);
+            }
+        }
+        Ok((v, waiting))
     }
     pub async fn cli_heads(&mut self, devices: &[String]) -> Result<Vec<String>> {
         sqlx::query_scalar(READY_HEADS)
@@ -197,6 +230,25 @@ impl PgWrite {
         .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
+        if b["delivery"] == "send"
+            && b["regenerate"] != true
+            && board["pending_handoff_json"].is_null()
+        {
+            if state == "stopped" {
+                return Err(CoreError::Cli {
+                    code: core_wire::public::CliErrorCode::Stopped,
+                    message: "".into(),
+                });
+            }
+            if matches!(state.as_str(), "running" | "waiting") && b.get("claudeSettings").is_none()
+            {
+                let compact:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND seq=0 AND status IN ('pending','claimed'))")
+                    .bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?;
+                if !compact {
+                    return Err(CoreError::Busy);
+                }
+            }
+        }
         if b["regenerate"] == true {
             if !matches!(state.as_str(), "running" | "waiting") {
                 return Err(CoreError::Cli {

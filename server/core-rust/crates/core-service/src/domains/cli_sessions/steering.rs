@@ -22,9 +22,16 @@ impl Hub {
             if matches!(op.op.as_str(), "send" | "steer") {
                 self.deliver_media(&mut tx, d, &mut op.args).await?;
             }
-            result = tx.cli_entry_view(id, &self.0.cipher).await?;
             self.commit_dispatch(tx, op, socket, call).await?;
             self.publish_queue(&key).await?;
+            self.wait_delivery(ctx, id, call).await?;
+            result = self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_entry_view(id, &self.0.cipher)
+                .await?;
         } else if result["entry"]["version"] != b["expectedVersion"] {
             return Err(CoreError::Busy);
         }

@@ -124,7 +124,13 @@ impl PgWrite {
                 if all == b["key"].is_string() {
                     return Err(CoreError::Invalid);
                 }
-                sqlx::query("UPDATE app.cli_session_attention SET seen_at=greatest(seen_at,$3) WHERE wid=app.current_wid() AND ($1 OR session_key=$2)").bind(all).bind(b["key"].as_str()).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                if all {
+                    sqlx::query("UPDATE app.cli_session_attention SET seen_at=$1 WHERE wid=app.current_wid() AND seen_at<$1")
+                        .bind(now).execute(self.connection()).await.map_err(db_error)?;
+                } else {
+                    sqlx::query("UPDATE app.cli_session_attention SET seen_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND seen_at<$2")
+                        .bind(field(b,"key")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                }
             }
             "hide" => {
                 let ids = if b.get("keys").is_some() {
