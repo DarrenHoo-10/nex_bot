@@ -344,17 +344,19 @@ impl PgWrite {
         }
         Ok(())
     }
+    // The locked ctids only live within each statement. A TID scan avoids
+    // joining the bounded batch back against the entire workspace history.
     pub async fn wecom_maintain(&mut self, recover: bool) -> Result<bool> {
         let at = now();
         let n = run!(
             self,
-            "UPDATE app.personal_wecom_outbound SET state='unknown' WHERE wid=$1 AND source_key IN (SELECT source_key FROM app.personal_wecom_outbound WHERE wid=$1 AND state='sending' AND ($2 OR created_at<$3) ORDER BY created_at LIMIT 256 FOR UPDATE SKIP LOCKED)",
+            "UPDATE app.personal_wecom_outbound SET state='unknown' WHERE wid=$1 AND ctid = ANY(ARRAY(SELECT ctid FROM app.personal_wecom_outbound WHERE wid=$1 AND state='sending' AND ($2 OR created_at<$3) ORDER BY created_at LIMIT 256 FOR UPDATE SKIP LOCKED))",
             recover,
             at - 60000
         );
         let m = run!(
             self,
-            "DELETE FROM app.personal_wecom_messages WHERE wid=$1 AND (wecom_bot_id,message_id) IN (SELECT wecom_bot_id,message_id FROM app.personal_wecom_messages WHERE wid=$1 AND created_at<$2 AND (state<>'processing' OR lease_until<=$3) ORDER BY created_at LIMIT 256 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM app.personal_wecom_messages WHERE wid=$1 AND ctid = ANY(ARRAY(SELECT ctid FROM app.personal_wecom_messages WHERE wid=$1 AND created_at<$2 AND (state<>'processing' OR lease_until<=$3) ORDER BY created_at LIMIT 256 FOR UPDATE SKIP LOCKED))",
             at - 86400000,
             at
         );

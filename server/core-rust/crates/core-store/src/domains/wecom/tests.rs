@@ -57,13 +57,14 @@ END $$;"#).execute(&db.admin).await.unwrap();
         let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
         let seed="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
         INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-        INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','local-owner','active'),(app.current_wid(),'b','local-owner','active');
+        INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'a','personal','local-owner','active','first'),(app.current_wid(),'b','personal','local-owner','active','second');
         INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at) VALUES(app.current_wid(),'c','personal','local-owner','wecom','test',true,1,'wss://example.test','http',1);
         INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,owner_userid) VALUES(app.current_wid(),'c','w','fixture','a','connected',1,'u');
         INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid) VALUES(app.current_wid(),'t','c','a',1,'u','single','u');";
         db.seed(&store,&ctx,&fence,seed).await;
         let key=WorkspaceCipher::from_root(&[7;32],None).unwrap();
         let row=store.read(&ctx).await.unwrap().wecom_app("c").await.unwrap();
+        assert_eq!(row["bot_name"],"first");
         let r=Receiver::from_row(&row).unwrap();
         assert!(db.other.read(&ctx).await.is_err());
         let mut msg=Incoming::parse(&json!({"body":{"aibotid":"w","from":{"userid":"wrong"},"chattype":"single","msgid":"m","msgtype":"text","text":{"content":"hello"}}}),"w","").unwrap();
@@ -76,6 +77,13 @@ END $$;"#).execute(&db.admin).await.unwrap();
         let send=||Outgoing{key:"answer:m",answer:Some("m"),chat:"u",card:false};
         let Reservation::New(attempt)=tx.wecom_reserve(&r,send()).await.unwrap() else{panic!("reserve")};
         tx.commit().await.unwrap();
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
+            .bind(db.wid).execute(&db.admin).await.unwrap();
+        let store=db.fresh_store().await;
+        let next=ctx.claim(&store,&call()).await.unwrap();
+        assert!(next.epoch()>fence.epoch());
+        assert!(store.write(&ctx,&fence).await.is_err());
+        let fence=next;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.wecom_maintain(true).await.unwrap();
         assert!(matches!(tx.wecom_reserve(&r,send()).await.unwrap(),Reservation::Blocked));
@@ -92,8 +100,40 @@ END $$;"#).execute(&db.admin).await.unwrap();
         assert!(tx.wecom_allowed(&r,"t",None).await.is_err());
         assert!(tx.wecom_answers("c",(0,0)).await.unwrap().is_empty());
         tx.commit().await.unwrap();
+        let current=Receiver::from_row(&latest).unwrap();
+        db.seed(&store,&ctx,&fence,"UPDATE app.bots SET workspace_id='other' WHERE id='b'").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(tx.wecom_app("c").await.is_err());
+        assert!(tx.wecom_status(&current,"connected",None).await.is_err());
+        assert!(tx.wecom_live(&current).await.is_err());
+        tx.commit().await.unwrap();
         db.seed(&store,&ctx,&fence,"DELETE FROM app.personal_wecom_apps WHERE connector_id='c'").await;
         let tomb=store.read(&ctx).await.unwrap().wecom_origin("t").await.unwrap().unwrap();
         assert!(tomb["chat_id"].is_null() && tomb["sender_userid"].is_null());
+    }).await
+}
+
+#[tokio::test]
+async fn registration_expiry_resumes_without_releasing_verified_bots() {
+    isolated(|db| async move {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO control.wecom_registry
+             SELECT app.current_wid(),i::text,app.current_wid(),'c',1 FROM generate_series(1,101) i;
+             INSERT INTO control.wecom_registry VALUES(app.current_wid(),'verified',app.current_wid(),'c',NULL);",
+        ).await;
+        for more in [true, false] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert_eq!(tx.wecom_expire().await.unwrap(), more);
+            tx.commit().await.unwrap();
+        }
+        let bots = sqlx::query_scalar::<_, String>("SELECT wecom_bot_id FROM control.wecom_registry")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(bots, ["verified"]);
     }).await
 }

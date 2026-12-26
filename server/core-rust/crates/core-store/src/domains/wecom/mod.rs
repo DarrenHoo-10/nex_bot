@@ -16,7 +16,7 @@ use core_domain::{
 };
 mod delivery;
 pub use delivery::*;
-const APP: &str = "SELECT (to_jsonb(a)-'wid')||jsonb_build_object('version',c.version,'enabled',c.enabled,'bot_status',b.status,'bot_name',coalesce(to_jsonb(b)->>'name',b.id)) FROM app.personal_wecom_apps a JOIN app.personal_connectors c ON c.wid=a.wid AND c.id=a.connector_id JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id WHERE a.wid=$1 AND c.kind='wecom' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' AND b.owner_user_id='local-owner' AND b.status<>'deleted'";
+const APP: &str = "SELECT (to_jsonb(a)-'wid')||jsonb_build_object('version',c.version,'enabled',c.enabled,'bot_status',b.status,'bot_name',b.name) FROM app.personal_wecom_apps a JOIN app.personal_connectors c ON c.wid=a.wid AND c.id=a.connector_id JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id WHERE a.wid=$1 AND c.kind='wecom' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' AND b.owner_user_id=c.owner_user_id AND b.workspace_id=c.workspace_id AND b.status<>'deleted'";
 impl<M: Send> PgTx<M> {
     pub async fn wecom_app(&mut self, id: &str) -> Result<Value> {
         one!(self, &format!("{APP} AND a.connector_id=$2"), id).ok_or_else(|| invalid(STALE))
@@ -90,7 +90,7 @@ impl PgWrite {
     pub async fn wecom_expire(&mut self) -> Result<bool> {
         Ok(run!(
             self,
-            "DELETE FROM control.wecom_registry WHERE wid=$1 AND wecom_bot_id IN (SELECT wecom_bot_id FROM control.wecom_registry WHERE wid=$1 AND expires_at<=$2 ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM control.wecom_registry WHERE wid=$1 AND ctid = ANY(ARRAY(SELECT ctid FROM control.wecom_registry WHERE wid=$1 AND expires_at<=$2 ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED))",
             now()
         ) == 100)
     }
@@ -122,7 +122,7 @@ impl PgWrite {
             "save" => {
                 let field = |k: &str, prev: &str| if d[k].is_null() { &app[prev] } else { &d[k] };
                 let bot = text(field("botId", "bot_id"), 100)?;
-                if one!(self,"SELECT to_jsonb(id) FROM app.bots WHERE wid=$1 AND id=$2 AND owner_user_id='local-owner' AND status='active' FOR SHARE",bot).is_none() || chat.external(self,bot).await?{return Err(invalid("助手不存在"))}
+                if one!(self,"SELECT to_jsonb(id) FROM app.bots WHERE wid=$1 AND id=$2 AND workspace_id='personal' AND owner_user_id='local-owner' AND status='active' FOR SHARE",bot).is_none() || chat.external(self,bot).await?{return Err(invalid("助手不存在"))}
                 let name = optional(field("name", "name"), 80)?;
                 let name = (!name.is_empty()).then_some(name);
                 let secret = optional(&d["secret"], 512)?;
@@ -242,7 +242,7 @@ impl PgWrite {
     ) -> Result<()> {
         if run!(
             self,
-            "UPDATE app.personal_wecom_apps a SET connection=$6,error=$7,verified_at=CASE WHEN $6='connected' THEN coalesce(a.verified_at,$8) ELSE a.verified_at END FROM app.personal_connectors c,app.bots b WHERE a.wid=$1 AND a.connector_id=$2 AND a.bot_id=$3 AND a.receiver_generation=$4 AND c.wid=a.wid AND c.id=a.connector_id AND c.version=$5 AND c.enabled AND b.wid=a.wid AND b.id=a.bot_id AND b.status='active'",
+            "UPDATE app.personal_wecom_apps a SET connection=$6,error=$7,verified_at=CASE WHEN $6='connected' THEN coalesce(a.verified_at,$8) ELSE a.verified_at END FROM app.personal_connectors c,app.bots b WHERE a.wid=$1 AND a.connector_id=$2 AND a.bot_id=$3 AND a.receiver_generation=$4 AND c.wid=a.wid AND c.id=a.connector_id AND c.version=$5 AND c.enabled AND c.kind='wecom' AND c.workspace_id='personal' AND c.owner_user_id='local-owner' AND b.wid=a.wid AND b.id=a.bot_id AND b.workspace_id=c.workspace_id AND b.owner_user_id=c.owner_user_id AND b.status='active'",
             &r.id,
             &r.bot,
             r.generation,
