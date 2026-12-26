@@ -120,6 +120,7 @@ impl PgWrite {
         &mut self,
         t: &Task,
         key: &str,
+        previous: Option<&str>,
         c: &WorkspaceCipher,
     ) -> Result<TranslationPart> {
         self.lock_workflow().await?;
@@ -141,9 +142,46 @@ impl PgWrite {
             if state == "running" {
                 return Ok(TranslationPart::Lookup(id));
             }
+            if t.reconcile {
+                return Err(CoreError::Conflict);
+            }
         }
         if t.reconcile {
-            return Err(CoreError::NotFound);
+            // Only continue a live claim after an earlier shard was confirmed.
+            // Manual and automatic translations can share a completed shard
+            // even though their task sources differ. A legacy task with no
+            // per-part evidence must keep using its original receipt key.
+            let input: Option<String> = sqlx::query_scalar(
+                "SELECT input FROM app.cli_tasks WHERE wid=app.current_wid()
+                 AND kind='translation' AND session_key=$1 AND source_key=$2
+                 AND attempts=$3 AND state='running' FOR UPDATE",
+            )
+            .bind(&t.key)
+            .bind(&t.source)
+            .bind(t.attempt)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            let Some(input) = input else {
+                return Err(CoreError::NotFound);
+            };
+            if c.decrypt_json::<Value>(&input)? != t.input {
+                return Err(CoreError::Conflict);
+            }
+            let ready: bool = sqlx::query_scalar(
+                "SELECT coalesce(bool_or(state='done') AND NOT bool_or(state='running'),false)
+                 FROM app.cli_translation_parts WHERE wid=app.current_wid() AND session_key=$1
+                 AND (starts_with(request_id,$2 || ':') OR part_key=$3)",
+            )
+            .bind(&t.key)
+            .bind(&t.source)
+            .bind(previous)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if !ready {
+                return Err(CoreError::NotFound);
+            }
         }
         let id = format!("{}:{}", t.source, Uuid::new_v4());
         sqlx::query(

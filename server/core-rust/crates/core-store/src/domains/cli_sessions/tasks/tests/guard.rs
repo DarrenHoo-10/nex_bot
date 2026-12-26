@@ -387,7 +387,10 @@ async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
             input: json!({}),
             reconcile: false,
         };
-        let TranslationPart::Send(first) = tx.cli_translation_part(&t, "first", &c).await.unwrap()
+        let TranslationPart::Send(first) = tx
+            .cli_translation_part(&t, "first", None, &c)
+            .await
+            .unwrap()
         else {
             panic!()
         };
@@ -395,8 +398,10 @@ async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
         tx.cli_translation_result(&t, "first", &first, Some(&translated), &c)
             .await
             .unwrap();
-        let TranslationPart::Send(second) =
-            tx.cli_translation_part(&t, "second", &c).await.unwrap()
+        let TranslationPart::Send(second) = tx
+            .cli_translation_part(&t, "second", None, &c)
+            .await
+            .unwrap()
         else {
             panic!()
         };
@@ -408,11 +413,16 @@ async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
         let mut retry = store.write(&ctx, &fence).await.unwrap();
         t.attempt += 1;
         assert_eq!(
-            retry.cli_translation_part(&t, "first", &c).await.unwrap(),
+            retry
+                .cli_translation_part(&t, "first", None, &c)
+                .await
+                .unwrap(),
             TranslationPart::Done(translated)
         );
-        let TranslationPart::Send(replacement) =
-            retry.cli_translation_part(&t, "second", &c).await.unwrap()
+        let TranslationPart::Send(replacement) = retry
+            .cli_translation_part(&t, "second", None, &c)
+            .await
+            .unwrap()
         else {
             panic!()
         };
@@ -421,7 +431,7 @@ async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
         let mut recover = store.write(&ctx, &fence).await.unwrap();
         assert_eq!(
             recover
-                .cli_translation_part(&t, "second", &c)
+                .cli_translation_part(&t, "second", None, &c)
                 .await
                 .unwrap(),
             TranslationPart::Lookup(replacement.clone())
@@ -429,13 +439,13 @@ async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
         t.reconcile = true;
         assert_eq!(
             recover
-                .cli_translation_part(&t, "second", &c)
+                .cli_translation_part(&t, "second", None, &c)
                 .await
                 .unwrap(),
             TranslationPart::Lookup(replacement.clone())
         );
         assert_eq!(
-            recover.cli_translation_part(&t, "judge", &c).await,
+            recover.cli_translation_part(&t, "judge", None, &c).await,
             Err(CoreError::NotFound)
         );
         assert!(
@@ -453,7 +463,7 @@ async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
         t.reconcile = false;
         assert_eq!(
             recover
-                .cli_translation_part(&t, "second", &c)
+                .cli_translation_part(&t, "second", None, &c)
                 .await
                 .unwrap(),
             TranslationPart::Done(no_change)
@@ -514,7 +524,8 @@ async fn external_completions_are_idempotent_and_fenced_by_attempt() {
             input: Value::Null,
             reconcile: false,
         };
-        let TranslationPart::Send(req) = tx.cli_translation_part(&part, "a", &c).await.unwrap()
+        let TranslationPart::Send(req) =
+            tx.cli_translation_part(&part, "a", None, &c).await.unwrap()
         else {
             panic!()
         };
@@ -642,4 +653,132 @@ async fn uncommitted_user_input_serializes_with_supervisor_admission() {
         assert_eq!(dispatch.args["text"],"user first");
         tx.commit().await.unwrap();
     }).await;
+}
+
+#[tokio::test]
+async fn translation_receipt_backoff_reuses_first_id_then_admits_only_the_next_part() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[28; 32], None).unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_schedule("translation", KEY, "source", &json!({"itemId":"a"}), 0, &c)
+            .await
+            .unwrap();
+        let mut task = tx
+            .cli_take_task("translation", Some("source"), &c)
+            .await
+            .unwrap()
+            .unwrap();
+        let TranslationPart::Send(id) = tx
+            .cli_translation_part(&task, "first", None, &c)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        for n in 1..=10 {
+            tx.cli_finish(&task, &Err(CoreError::UnknownEffect), &c)
+                .await
+                .unwrap();
+            let (state,due):(String,i64)=sqlx::query_as(
+                "SELECT state,due_at FROM app.cli_tasks WHERE wid=app.current_wid() AND kind='translation' AND source_key='source'")
+                .fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(state, "unknown");
+            assert_eq!(due == i64::MAX, n == 10);
+            assert!(
+                tx.cli_take_task("translation", Some("source"), &c)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                tx.cli_recheck_receipt("translation", "source")
+                    .await
+                    .unwrap()
+            );
+            task = tx
+                .cli_take_task("translation", Some("source"), &c)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(task.reconcile);
+            assert_eq!(
+                tx.cli_translation_part(&task, "first", None, &c)
+                    .await
+                    .unwrap(),
+                TranslationPart::Lookup(id.clone())
+            );
+            assert_eq!(
+                tx.cli_translation_part(&task, "second", Some("first"), &c)
+                    .await,
+                Err(CoreError::NotFound)
+            );
+        }
+        let translated = json!({"text":"first result"});
+        tx.cli_translation_result(&task, "first", &id, Some(&translated), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.cli_translation_part(&task, "first", None, &c)
+                .await
+                .unwrap(),
+            TranslationPart::Done(translated)
+        );
+        task.attempt -= 1;
+        assert_eq!(
+            tx.cli_translation_part(&task, "second", Some("first"), &c)
+                .await,
+            Err(CoreError::NotFound)
+        );
+        task.attempt += 1;
+        let TranslationPart::Send(next) = tx
+            .cli_translation_part(&task, "second", Some("first"), &c)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(id, next);
+        assert_eq!(
+            tx.cli_translation_part(&task, "second", Some("first"), &c)
+                .await
+                .unwrap(),
+            TranslationPart::Lookup(next.clone())
+        );
+        tx.cli_translation_result(
+            &task,
+            "second",
+            &next,
+            Some(&json!({"text":"second result"})),
+            &c,
+        )
+        .await
+        .unwrap();
+        tx.cli_schedule(
+            "translation",
+            KEY,
+            "legacy",
+            &json!({"generation":"legacy-1"}),
+            0,
+            &c,
+        )
+        .await
+        .unwrap();
+        let mut legacy = tx
+            .cli_take_task("translation", Some("legacy"), &c)
+            .await
+            .unwrap()
+            .unwrap();
+        legacy.reconcile = true;
+        assert_eq!(
+            tx.cli_translation_part(&legacy, "absent", None, &c).await,
+            Err(CoreError::NotFound)
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
 }
