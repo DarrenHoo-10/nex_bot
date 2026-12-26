@@ -39,15 +39,13 @@ pub(crate) fn verify_chain(rows: &[ChainRow], expected_tip: &str) -> Result<(Sta
     }
     let mut tip = START.to_owned();
     let mut states = Vec::with_capacity(rows.len());
-    let mut expected = 1i64;
-    for row in rows {
+    for (expected, row) in (1i64..).zip(rows.iter()) {
         if row.n != expected || digest(format!("{tip}\n{}", row.body).as_bytes()) != row.checksum {
             return Err(Failure::Journal);
         }
         let parsed: State = serde_json::from_str(&row.body).map_err(|_| Failure::Journal)?;
         states.push(parsed);
         tip = row.checksum.clone();
-        expected += 1;
     }
     if tip != expected_tip {
         return Err(Failure::Journal);

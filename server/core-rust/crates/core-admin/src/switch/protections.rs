@@ -75,12 +75,19 @@ impl ProtectionDirs {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Owner {
+    uid: u32,
+    gid: u32,
+}
+
+#[cfg(unix)]
 fn is_root() -> bool {
     nix::unistd::geteuid().as_raw() == 0
 }
 
 #[cfg(unix)]
-fn lookup_user(name: &str) -> Result<(u32, u32)> {
+fn lookup_user(name: &str) -> Result<Owner> {
     let user = nix::unistd::User::from_name(name)
         .map_err(|_| Failure::Permission)?
         .ok_or(Failure::Permission)?;
@@ -89,17 +96,17 @@ fn lookup_user(name: &str) -> Result<(u32, u32)> {
     if uid == 0 {
         return Err(Failure::Permission);
     }
-    Ok((uid, gid))
+    Ok(Owner { uid, gid })
 }
 
 #[cfg(unix)]
-fn resolve_owners(dirs: &ProtectionDirs) -> Result<Option<((u32, u32), (u32, u32))>> {
+fn resolve_owners(dirs: &ProtectionDirs) -> Result<Option<(Owner, Owner)>> {
     if !is_root() {
         return Ok(None);
     }
     let edge = lookup_user(&dirs.edge.user)?;
     let work = lookup_user(&dirs.workspace.user)?;
-    if edge.0 == work.0 {
+    if edge.uid == work.uid {
         return Err(Failure::Permission);
     }
     Ok(Some((edge, work)))
@@ -116,7 +123,7 @@ fn verify_dir_owner(dir: &Path, uid: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn hand_over(dir: &Path, path: &Path, owner: (u32, u32)) -> Result<()> {
+fn hand_over(dir: &Path, path: &Path, owner: Owner) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
     let file = OpenOptions::new()
         .read(true)
@@ -124,11 +131,14 @@ fn hand_over(dir: &Path, path: &Path, owner: (u32, u32)) -> Result<()> {
         .open(path)
         .map_err(|_| Failure::Permission)?;
     let m = file.metadata().map_err(|_| Failure::Permission)?;
-    if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 || (m.uid() != 0 && m.uid() != owner.0)
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.mode() & 0o077 != 0
+        || (m.uid() != 0 && m.uid() != owner.uid)
     {
         return Err(Failure::Permission);
     }
-    fchown(&file, Some(owner.0), Some(owner.1)).map_err(|_| Failure::Permission)?;
+    fchown(&file, Some(owner.uid), Some(owner.gid)).map_err(|_| Failure::Permission)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|_| Failure::Permission)?;
     files::full_sync(&file).map_err(|_| Failure::Disk)?;
@@ -168,9 +178,9 @@ pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
     #[cfg(unix)]
     let owners = resolve_owners(dirs)?;
     #[cfg(unix)]
-    if let Some(((edge_uid, _), (work_uid, _))) = owners {
-        verify_dir_owner(&dirs.edge.dir, edge_uid)?;
-        verify_dir_owner(&dirs.workspace.dir, work_uid)?;
+    if let Some((edge_owner, work_owner)) = owners {
+        verify_dir_owner(&dirs.edge.dir, edge_owner.uid)?;
+        verify_dir_owner(&dirs.workspace.dir, work_owner.uid)?;
     }
     {
         let _edge = ProtectionLog::open(&dirs.edge.dir, s.cut_id).map_err(|_| Failure::Ledger)?;
@@ -208,7 +218,7 @@ pub(crate) fn replay(
     for workspace in [None, Some(s.wid)] {
         let entry = dirs.entry(workspace);
         #[cfg(unix)]
-        let expected_uid = owners.map(|(e, w)| if workspace.is_none() { e.0 } else { w.0 });
+        let expected_uid = owners.map(|(e, w)| if workspace.is_none() { e.uid } else { w.uid });
         #[cfg(not(unix))]
         let expected_uid = None;
         #[cfg(unix)]
@@ -465,10 +475,10 @@ mod tests {
     fn test_dirs(edge_dir: PathBuf, work_dir: PathBuf) -> ProtectionDirs {
         if is_root() {
             let (u1, u2) = pick_two_unix_users();
-            let (uid1, gid1) = lookup_user(&u1).unwrap();
-            let (uid2, gid2) = lookup_user(&u2).unwrap();
-            std::os::unix::fs::chown(&edge_dir, Some(uid1), Some(gid1)).unwrap();
-            std::os::unix::fs::chown(&work_dir, Some(uid2), Some(gid2)).unwrap();
+            let o1 = lookup_user(&u1).unwrap();
+            let o2 = lookup_user(&u2).unwrap();
+            std::os::unix::fs::chown(&edge_dir, Some(o1.uid), Some(o1.gid)).unwrap();
+            std::os::unix::fs::chown(&work_dir, Some(o2.uid), Some(o2.gid)).unwrap();
             ProtectionDirs {
                 edge: ProtectionDir {
                     dir: edge_dir,
@@ -532,10 +542,10 @@ mod tests {
         ];
         let mut found: Vec<(String, u32)> = Vec::new();
         for name in candidates {
-            if let Ok((uid, _)) = lookup_user(name)
-                && found.iter().all(|(_, seen)| *seen != uid)
+            if let Ok(owner) = lookup_user(name)
+                && found.iter().all(|(_, seen)| *seen != owner.uid)
             {
-                found.push((name.to_owned(), uid));
+                found.push((name.to_owned(), owner.uid));
                 if found.len() == 2 {
                     return (found[0].0.clone(), found[1].0.clone());
                 }
@@ -561,8 +571,10 @@ mod tests {
             "unix_two_user_protection_dirs_isolate_edge_and_workspace must run as root"
         );
         let (edge_user, work_user) = pick_two_unix_users();
-        let (edge_uid, edge_gid) = lookup_user(&edge_user).unwrap();
-        let (work_uid, work_gid) = lookup_user(&work_user).unwrap();
+        let edge_owner = lookup_user(&edge_user).unwrap();
+        let work_owner = lookup_user(&work_user).unwrap();
+        let (edge_uid, edge_gid) = (edge_owner.uid, edge_owner.gid);
+        let (work_uid, work_gid) = (work_owner.uid, work_owner.gid);
         assert_ne!(edge_uid, work_uid);
 
         let root = std::env::temp_dir().join(format!("prot-2user-{}", Uuid::new_v4()));
