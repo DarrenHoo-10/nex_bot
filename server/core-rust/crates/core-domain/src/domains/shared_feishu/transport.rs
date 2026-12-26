@@ -65,10 +65,7 @@ impl Credentials {
     }
     pub async fn connect(&self) -> Result<Connection> {
         let api = self.authenticate().await?;
-        let status = api.get("/open-apis/event/v1/connection").await?;
-        if !offline(&status) {
-            return Err(CoreError::Busy);
-        }
+        api.require_offline().await?;
         let resp = read_response(
             api.http
                 .post(format!("{}/callback/ws/endpoint", api.origin))
@@ -133,6 +130,12 @@ pub fn identifier(s: &str) -> Result<&str> {
     Ok(s)
 }
 impl Api {
+    async fn require_offline(&self) -> Result<()> {
+        // Some providers omit the zero count. Only a successful query can
+        // establish that no other owner is connected.
+        let status = self.get("/open-apis/event/v1/connection").await?;
+        offline(&status).then_some(()).ok_or(CoreError::Busy)
+    }
     pub fn into_token(self) -> Zeroizing<String> {
         self.token
     }
@@ -768,6 +771,61 @@ mod tests {
 mod network_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn connection_query(answer: Option<&str>) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let api = Api {
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(if answer.is_some() {
+                    2000
+                } else {
+                    100
+                }))
+                .build()
+                .unwrap(),
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: Zeroizing::new(String::new()),
+        };
+        let provider = async {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n") {
+                assert!(io.read_buf(&mut data).await.unwrap() > 0);
+            }
+            assert!(data.starts_with(b"GET /open-apis/event/v1/connection "));
+            if let Some(reply) = answer {
+                io.write_all(reply.as_bytes()).await.unwrap();
+                io.shutdown().await.unwrap();
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            _=provider=>unreachable!(),
+            status=api.require_offline()=>status
+        }
+    }
+    #[tokio::test]
+    async fn successful_query_with_missing_online_count_allows_dial() {
+        assert_eq!(
+            connection_query(Some(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"code\":0}"
+            ))
+            .await,
+            Ok(())
+        );
+    }
+    #[tokio::test]
+    async fn failed_or_timed_out_query_prevents_dial() {
+        for answer in [
+            Some("HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n{\"code\":0}"),
+            Some("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"code\":123}"),
+            None,
+        ] {
+            assert_eq!(connection_query(answer).await, Err(CoreError::Busy));
+        }
+    }
     fn send_part() -> SendPart {
         SendPart {
             scope: Scope {
