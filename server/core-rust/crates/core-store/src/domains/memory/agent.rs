@@ -455,7 +455,7 @@ impl PgRead {
             if !allowed {
                 return Err(denied());
             }
-            let query=format!("WITH {SOURCES} SELECT jsonb_build_object('ref','message:'||x.id,'role',x.role,'content',x.content,'at',x.created_at)
+            let query=format!("WITH {SOURCES} SELECT jsonb_build_object('ref','message:'||x.id,'id',x.id,'botId',x.bot_id,'botName',(SELECT name FROM app.bots b WHERE b.id=x.bot_id),'role',x.role,'content',x.content,'at',x.created_at)
                 FROM originals x JOIN app.message m ON x.id=m.id WHERE x.id=$3 AND m.source_key NOT LIKE 'secret-submit:%' AND m.source_key NOT LIKE 'secret-dismiss:%'
                 AND trim(x.content)<>'' AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=m.conversation_id AND c.status='deleted')");
             let item: Value = opt!(self, &query, s.owner, false, id).ok_or_else(denied)?;

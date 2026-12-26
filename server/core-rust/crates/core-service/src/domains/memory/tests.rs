@@ -330,7 +330,9 @@ async fn device_writes_and_safe_receipts_commit_together_and_reads_are_fresh() {
         let val=frame("create","create",json!({"scope":"workspace","content":"private words","title":"private heading"}));
         let create=calls::Request::parse("device",&val).unwrap();
         let result=cmd.execute(&ctx,&live,&create,"first",&call()).await.unwrap().data.unwrap();
-        assert!(!result.to_string().contains("private"));
+        let safe=store.read(&ctx).await.unwrap().memory_command_result("first",&create.key,"create").await.unwrap();
+        assert!(!safe.to_string().contains("private"));
+        assert_eq!(result["item"]["content"],"private words");
         assert_eq!(result["created"],true);
         assert_eq!(cmd.execute(&ctx,&live,&create,"second",&call()).await.unwrap().data.unwrap(),result);
         assert_eq!(cmd.replay(&ctx,&live,&create,"first",&call()).await.unwrap().data.unwrap(),result);
@@ -338,7 +340,8 @@ async fn device_writes_and_safe_receipts_commit_together_and_reads_are_fresh() {
         assert!(matches!(cmd.execute(&ctx,&live,&calls::Request::parse("device",&other).unwrap(),"other",&call()).await,Err(CoreError::InputMismatch)));
         let next=cmd.execute(&ctx,&live,&list,"",&call()).await.unwrap().data.unwrap();
         assert_eq!(next["total"],1);
-        assert_eq!(next["items"][0]["content"],"private words");
+        assert_eq!(next["items"][0]["snippet"],"private words");
+        assert!(next["items"][0].get("content").is_none());
         let invalid=frame("bad","create",json!({"scope":"workspace","content":""}));
         let bad=calls::Request::parse("device",&invalid).unwrap();
         assert!(cmd.execute(&ctx,&live,&bad,"bad",&call()).await.is_err());
@@ -350,11 +353,115 @@ async fn device_writes_and_safe_receipts_commit_together_and_reads_are_fresh() {
         assert!(matches!(tx.save_memory_settings(OWNER,&json!({"enabled":false})).await,Err(CoreError::Forbidden)));
         assert!(matches!(tx.invalidate_document(OWNER,"doc",true).await,Err(CoreError::Forbidden)));
         assert!(matches!(tx.memory_preview(OWNER,&json!({})).await,Err(CoreError::Forbidden)));
-        let id=string(&result,"id");
+        let id=string(&result["item"],"id");
         let mutation=json!({"id":id,"expectedVersion":2});
         assert!(matches!(tx.device_note_write("delete",&mutation,Some((id,2)),None).await,Err(CoreError::Conflict)));
         drop(tx);
+        let show_frame=frame("show","show",json!({"id":format!("memory:{id}")}));
+        let show=calls::Request::parse("device",&show_frame).unwrap();
+        let shown=cmd.execute(&ctx,&live,&show,"",&call()).await.unwrap();
+        assert!(shown.text.unwrap().starts_with(&format!("ID: {id}  v1  状态: active")));
+        assert_eq!(shown.data.unwrap()["item"]["versions"][0]["actor"],"cli-session:device:pi:s");
+        let deletion=frame("delete","delete",json!({"id":id,"version":"1"}));
+        let mut delete=calls::Request::parse("device",&deletion).unwrap();
+        assert!(matches!(cmd.execute(&ctx,&live,&delete,"no",&call()).await,Err(CoreError::Forbidden)));
+        delete.confirm(&ctx,&live,"approved",&cmd,&AllowCard,&call()).await.unwrap();
+        let change=frame("edit","update",json!({"id":id,"version":"1","text":"updated words","tags":"alpha，beta"}));
+        let edit=calls::Request::parse("device",&change).unwrap();
+        let edited=cmd.execute(&ctx,&live,&edit,"edit",&call()).await.unwrap().data.unwrap();
+        assert_eq!(edited["item"]["version"],2);
+        assert_eq!(edited["item"]["tags"],json!(["alpha","beta"]));
+        assert!(matches!(cmd.execute(&ctx,&live,&delete,"late",&call()).await,Err(CoreError::Conflict)));
+        assert_eq!(store.read(&ctx).await.unwrap().cli_command_receipt(&delete).await.unwrap(),CommandReceipt::Missing);
+        let fresh=frame("fresh","delete",json!({"memoryId":id}));
+        let mut delete=calls::Request::parse("device",&fresh).unwrap();
+        delete.confirm(&ctx,&live,"fresh",&cmd,&AllowCard,&call()).await.unwrap();
+        let deleted=cmd.execute(&ctx,&live,&delete,"fresh",&call()).await.unwrap();
+        assert_eq!(deleted.text.unwrap(),format!("已删除记忆 {id}（private heading）"));
+        assert!(cmd.replay(&ctx,&live,&edit,"edit",&call()).await.is_err());
+        let res=cmd.replay(&ctx,&live,&delete,"fresh",&call()).await.unwrap();
+        assert!(!res.text.unwrap().contains("private heading"));
+        let deleted=frame("tomb","list",json!({"status":"deleted"}));
+        let tomb=cmd.execute(&ctx,&live,&calls::Request::parse("device",&deleted).unwrap(),"",&call()).await.unwrap().data.unwrap();
+        assert_eq!(tomb["total"],1);
+        assert!(!tomb.to_string().contains("private"));
+        assert!(!tomb.to_string().contains("updated words"));
         live.group=GroupScope::External;
         assert!(matches!(cmd.replay(&ctx,&live,&create,"first",&call()).await,Err(CoreError::Forbidden)));
     }).await;
+}
+
+use core_domain::domains::cli_environment::{Pending, calls as cli};
+struct AllowCard;
+impl cli::LiveSessions for AllowCard {
+    fn confirm<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a cli::Live,
+        card: cli::Confirmation<'a>,
+        _: &'a Call,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            assert!(card.preview.summary.starts_with("删除记忆「"));
+            assert!(card.preview.detail.contains("workspace"));
+            assert!(card.preview.snapshot.is_none());
+            Ok(true)
+        })
+    }
+    fn lookup<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a str,
+        _: Uuid,
+    ) -> Pending<'a, Option<cli::Live>> {
+        panic!("handled by D24")
+    }
+}
+
+#[test]
+fn cli_response_samples_match_legacy_memory_kb() {
+    let empty = wire::list(vec![], 0, None);
+    assert_eq!(
+        empty,
+        json!({"ok":true,"text":"暂无匹配的记忆。","data":{"items":[],"total":0,"truncated":false,"projectKey":null}})
+    );
+    let example = json!({"id":"abc","version":1,"kind":"fact","projectKey":"repo","title":"周报","content":"进展   清单","updatedAt":60000});
+    let one = wire::list(vec![example.clone()], 2, Some("repo"));
+    assert_eq!(
+        one["text"],
+        "abc  v1  [fact]  repo  周报 (1970-01-01 08:01)\n... 共 2 条，已截断显示前 1 条"
+    );
+    assert_eq!(one["data"]["items"][0]["snippet"], "进展 清单");
+    assert_eq!(
+        wire::write_answer("create", json!({"created":true,"item":example})).unwrap()["text"],
+        "已写入记忆: abc  v1  [fact]  repo  周报"
+    );
+    assert_eq!(
+        wire::write_answer("update", json!({"item":example,"supersededId":"old"})).unwrap()["text"],
+        "已用新记忆 abc 取代旧记忆 old（周报）"
+    );
+    assert_eq!(
+        wire::write_answer("forget", json!({"id":"abc","count":2,"title":"周报"})).unwrap()["text"],
+        "已彻底遗忘记忆 abc（周报，共清理 2 条记录）"
+    );
+    assert_eq!(
+        wire::write_answer(
+            "embed",
+            json!({"embedded":1,"pending":3,"embeddingEnabled":true})
+        )
+        .unwrap()["text"],
+        "向量化完成：本次嵌入 1 条，剩余待嵌入 3 条。"
+    );
+    let status = wire::status(
+        json!({"totalActive":1,"totalSuperseded":0,"embeddingEnabled":false,"rerankEnabled":false,"projects":[]}),
+    );
+    assert_eq!(status["data"]["status"]["totalActive"], 1);
+    assert_eq!(
+        status["text"],
+        "活跃记忆: 1 条（历史取代 0 条）\n向量覆盖: 未启用 Embedding（活跃 1 条）\nEmbedding: 未启用 · Rerank: 未启用"
+    );
+    assert_eq!(
+        wire::recall(json!({"hits":[]}), "问题", Some("repo"), false)["text"],
+        "未召回与「问题」相关的记忆（项目 repo）。"
+    );
 }

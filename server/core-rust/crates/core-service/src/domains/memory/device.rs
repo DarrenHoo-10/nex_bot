@@ -1,3 +1,4 @@
+use super::wire;
 use super::*;
 use core_domain::{
     domains::cli_environment::{
@@ -43,16 +44,15 @@ impl Commands for MemoryCommands {
             if req.confirmation_tool().is_none() {
                 return Err(CoreError::Invalid);
             }
-            let args = req.args;
-            let key = args["id"]
-                .as_str()
-                .or_else(|| args["memoryId"].as_str())
-                .ok_or(CoreError::Invalid)?
-                .trim();
-            let key = key
-                .strip_prefix("memory:")
-                .or_else(|| key.strip_prefix("note:"))
-                .unwrap_or(key);
+            let key = device_id(req.args);
+            let forget = req.command.wire_name() == "forget";
+            if key.is_empty() {
+                return Err(error(if forget {
+                    "用法: nex memory delete <标识> --purge [--version <v>]"
+                } else {
+                    "用法: nex memory delete <标识> [--purge] [--version <v>]"
+                }));
+            }
             let mut tx = self.0.store()?.read(ctx).await?;
             let row = tx
                 .memory_rows(
@@ -60,7 +60,7 @@ impl Commands for MemoryCommands {
                     Pool::Note,
                     &Filter {
                         all: true,
-                        metadata_only: true,
+                        include_superseded: true,
                         ids: &[key.to_owned()],
                         ..Default::default()
                     },
@@ -71,11 +71,41 @@ impl Commands for MemoryCommands {
                 .ok_or(CoreError::NotFound)?;
             // D24 parses both legacy version fields and validates them against this preview.
             validate_content(&row.title, "")?;
+            let title = &row.title;
+            let summary = if forget {
+                format!("彻底遗忘记忆「{title}」")
+            } else {
+                format!("删除记忆「{title}」")
+            };
+            let scope = row.extra["projectKey"].as_str().unwrap_or("workspace");
+            let action = if forget { "清理" } else { "删除" };
+            let chain = if forget {
+                "及其历史版本和取代链"
+            } else {
+                ""
+            };
+            let excerpt = if validate_content("", &row.content).is_ok() {
+                let body = row.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                let suffix = if row.content.encode_utf16().count() > 140 {
+                    "…"
+                } else {
+                    ""
+                };
+                format!("{}{suffix}", clip(&body, 140))
+            } else {
+                "[敏感信息]".into()
+            };
+            let detail = format!(
+                "将{action} {scope} 中的记忆 {}（v{}，类型 {}）{chain}：{excerpt}",
+                row.id,
+                row.version,
+                string(&row.extra, "kind")
+            );
             Ok(Preview {
                 id: row.id,
                 version: row.version,
-                summary: row.title,
-                detail: String::new(),
+                summary,
+                detail,
                 snapshot: None,
             })
         })
@@ -109,6 +139,45 @@ impl Commands for MemoryCommands {
         })
     }
 }
+fn integer(value: &Value, name: &str) -> Result<Option<i64>> {
+    if value.is_null() || value == "" {
+        return Ok(None);
+    }
+    let n = value
+        .as_f64()
+        .or_else(|| {
+            let raw = value
+                .as_str()?
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if raw.is_empty() {
+                return Some(0.);
+            }
+            for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+                if raw.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+                    let digits = &raw[2..];
+                    if digits.starts_with(['+', '-']) {
+                        return None;
+                    }
+                    return i64::from_str_radix(digits, radix).ok().map(|x| x as f64);
+                }
+            }
+            raw.parse::<f64>().ok()
+        })
+        .filter(|n| n.fract() == 0. && n.abs() <= 9007199254740991.)
+        .ok_or_else(|| error(format!("参数 {name} 必须为整数")))?;
+    Ok(Some(n as i64))
+}
+fn device_id(v: &Value) -> &str {
+    let raw = v["id"]
+        .as_str()
+        .or_else(|| v["memoryId"].as_str())
+        .unwrap_or_default()
+        .trim();
+    raw.strip_prefix("memory:")
+        .or_else(|| raw.strip_prefix("note:"))
+        .unwrap_or(raw)
+}
+
 async fn replay(
     store: &PgStore,
     ctx: &WorkspaceContext,
@@ -120,11 +189,94 @@ async fn replay(
     {
         return Err(CoreError::Forbidden);
     }
-    let data = tx
-        .memory_command_result(receipt, &req.key, req.command.wire_name())
-        .await?;
-    Ok(json!({"ok":true,"text":data.to_string(),"data":data}))
+    let command = req.command.wire_name();
+    let mut data = tx.memory_command_result(receipt, &req.key, command).await?;
+    if matches!(command, "create" | "update") {
+        let item = live_item(&mut tx, &data).await?;
+        data["item"] = item;
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("id");
+            obj.remove("version");
+        }
+    }
+    wire::write_answer(command, data)
 }
+
+async fn live_item(tx: &mut PgRead, safe: &Value) -> Result<Value> {
+    let key = required(safe, "id", 100)?;
+    let row = tx
+        .memory_rows(
+            &Reader::owner(OWNER),
+            Pool::Note,
+            &Filter {
+                ids: &[key.to_owned()],
+                all: true,
+                ..Default::default()
+            },
+            1,
+        )
+        .await?
+        .pop()
+        .ok_or(CoreError::NotFound)?;
+    if safe["version"] != row.version {
+        return Err(CoreError::Conflict);
+    }
+    Ok(row.item())
+}
+
+// Like embedOne in the legacy implementation, run only after the note and
+// receipt commit. Re-reading both before and after I/O avoids returning stale text.
+async fn embed_one(
+    state: &AppState,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    safe: &Value,
+) -> Result<()> {
+    let config = state.service::<Config>()?;
+    let store = state.store()?;
+    let mut tx = store.read(ctx).await?;
+    let providers = Providers::load(&mut tx, OWNER, &config).await?;
+    let Some(model) = providers.model() else {
+        return Ok(());
+    };
+    let reader = Reader::owner(OWNER);
+    let ids = [required(safe, "id", 100)?.to_owned()];
+    let row = tx
+        .memory_rows(
+            &reader,
+            Pool::Note,
+            &Filter {
+                all: true,
+                ids: &ids,
+                model: Some(model),
+                ..Default::default()
+            },
+            1,
+        )
+        .await?
+        .pop()
+        .ok_or(CoreError::NotFound)?;
+    drop(tx);
+    if row.version != safe["version"] || row.fresh() {
+        return Ok(());
+    }
+    validate_content(&row.title, &row.text())?;
+    let version = providers.view()["embedding"]["version"]
+        .as_i64()
+        .unwrap_or_default();
+    let Some(vector) = providers
+        .embed(&[row.embedding()])
+        .await?
+        .and_then(|mut batch| batch.pop())
+    else {
+        return Ok(());
+    };
+    let mut tx = store.write(ctx, fence).await?;
+    tx.store_embedding(&reader, &row, &vector, version).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn execute(
     state: &AppState,
     ctx: &WorkspaceContext,
@@ -137,16 +289,50 @@ async fn execute(
     let config = state.service::<Config>()?;
     let store = state.store()?;
     let mut v = req.args.clone();
-    let named = !matches!(string(&v, "project").trim(), "" | "all" | "auto");
-    if matches!(string(&v, "project"), "" | "auto") && v["all"] != true && v["scope"] != "workspace"
-    {
-        v["project"] = json!(live.project);
+    let raw = string(&v, "project").trim();
+    let all = v["all"] == true || raw == "all";
+    let named = !matches!(raw, "" | "auto" | "all");
+    let mut has_book = false;
+    let mut project = if all || matches!(raw, "workspace" | "global") || v["scope"] == "workspace" {
+        None
+    } else if named {
+        let key = core_domain::domains::library::projects::folder_key(raw)
+            .ok_or_else(|| error(format!("无效的项目标识「{raw}」")))?;
+        let (key, book) = store.read(ctx).await?.device_project(&key).await?;
+        has_book = book;
+        Some(key)
+    } else {
+        live.project.clone()
+    };
+    if command == "create" && project.as_deref() == Some("日常") {
+        project = None;
     }
-    if !v["id"].is_string() && v["memoryId"].is_string() {
-        v["id"] = v["memoryId"].clone();
+    v["project"] = json!(project);
+    v["all"] = json!(all);
+    if let Some(kind) = v["kind"].as_str() {
+        let kind = kind.trim().to_owned();
+        if matches!(
+            kind.as_str(),
+            "fact" | "decision" | "rule" | "lesson" | "observation"
+        ) {
+            v["kind"] = json!(kind);
+        } else if let Some(obj) = v.as_object_mut() {
+            obj.remove("kind");
+        }
     }
-    if let Some(key) = v["id"].as_str() {
-        v["id"] = json!(key.trim());
+    if matches!(command, "list" | "recall" | "embed") {
+        let default = match command {
+            "list" => 30,
+            "embed" => 64,
+            _ => {
+                if v["kind"].is_string() || v["includeKb"] == true || named && !has_book {
+                    8
+                } else {
+                    5
+                }
+            }
+        };
+        v["limit"] = json!(integer(&v["limit"], "limit")?.unwrap_or(default));
     }
     let filters = filter(&v);
     let scope = core_store::domains::memory::AgentScope {
@@ -155,140 +341,162 @@ async fn execute(
         others: !named && !filters.project_only,
         only: filters.project_only,
     };
-    if command == "show" {
-        let key = v["source"]
-            .as_str()
-            .or_else(|| v["open"].as_str())
-            .unwrap_or_else(|| string(&v, "id"));
-        return agent::open(&mut store.read(ctx).await?, &scope, key, &config).await;
-    }
-    if command == "recall" && filters.kind.is_none() && v["includeKb"] != true {
-        return agent::find(store, ctx, &config, &scope, &v).await;
-    }
-    if let Some(raw) = v["id"].as_str() {
-        v["id"] = json!(
-            raw.strip_prefix("memory:")
-                .or_else(|| raw.strip_prefix("note:"))
-                .unwrap_or(raw)
-        );
-    }
-    if command == "update" {
-        if let Some(input) = v
-            .get("expectedVersion")
-            .filter(|v| !v.is_null())
-            .or_else(|| v.get("version"))
-            .filter(|v| !v.is_null() && *v != "")
-        {
-            let number = input
-                .as_f64()
-                .or_else(|| input.as_str()?.trim().parse().ok())
-                .filter(|n| n.fract() == 0. && n.abs() <= 9007199254740991.)
-                .ok_or_else(|| error("参数 version 必须为整数"))?;
-            v["expectedVersion"] = json!(number as i64);
-        } else if let Some(obj) = v.as_object_mut() {
-            obj.remove("expectedVersion");
+    match command {
+        "show" => {
+            let key = v["id"]
+                .as_str()
+                .or_else(|| v["memoryId"].as_str())
+                .unwrap_or_default()
+                .trim();
+            return agent::open(&mut store.read(ctx).await?, &scope, key, &config).await;
         }
-    }
-    let data = match command {
         "list" => {
-            let f = filter(&v);
-            let n = limit(&v, 30, 500) as usize;
-            let mut tx = store.read(ctx).await?;
-            let total = tx
-                .memory_counts(&Reader::owner(OWNER), Pool::Note, &f)
-                .await?["active"]
-                .as_u64()
-                .unwrap_or_default();
-            let rows = tx
-                .memory_rows(&Reader::owner(OWNER), Pool::Note, &f, n as i64)
+            let (rows, total) = store
+                .read(ctx)
+                .await?
+                .device_memory_list(&filters, string(&v, "status").trim(), limit(&v, 30, 200))
                 .await?;
-            json!({"items":rows.iter().map(Row::item).collect::<Vec<_>>(),"total":total,"truncated":total>n as u64,"projectKey":f.project})
+            return Ok(wire::list(rows, total, filters.project));
         }
-        "recall" => lookup(store, ctx, None, &config, &format!("items/{command}"), &v).await?,
+        "recall" => {
+            let q = string(&v, "query").trim();
+            if q.is_empty() {
+                return Err(error("用法: nex find <问题>"));
+            }
+            if filters.kind.is_none()
+                && v["includeKb"] != true
+                && (!named || has_book)
+                && (!filters.project_only || filters.project.is_some())
+            {
+                return agent::find(store, ctx, &config, &scope, &v).await;
+            }
+            let result = lookup(store, ctx, None, &config, "items/recall", &v).await?;
+            return Ok(wire::recall(result, q, filters.project, filters.all));
+        }
         "status" => {
             let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
-            Search {
+            let summary = Search {
                 store,
                 ctx,
                 reader: Reader::owner(OWNER),
                 providers: &providers,
             }
             .status()
-            .await?
+            .await?;
+            return Ok(wire::status(summary));
         }
-        "delete" | "forget" | "create" | "update" | "embed" => {
-            if !v["content"].is_string() && (v["body"].is_string() || v["text"].is_string()) {
-                v["content"] = v.get("body").unwrap_or(&v["text"]).clone();
-            }
-            if !matches!(command, "create" | "embed") {
-                v["id"] = json!(required(&v, "id", 110)?.trim_start_matches("note:"));
-            }
-            if command == "create" {
-                v["sourceKind"] = json!("cli");
-                v["sourceRef"] = json!(req.key);
-            }
-            if matches!(command, "delete" | "forget") {
-                let (id, version) = req.approved().ok_or(CoreError::Forbidden)?;
-                if string(&v, "id") != id {
-                    return Err(CoreError::Forbidden);
-                }
-                v["expectedVersion"] = json!(version);
-            }
-            if req.command.read_only() || receipt.is_empty() {
-                return Err(CoreError::Invalid);
-            }
-            let prepared = if command == "embed" {
-                let providers =
-                    Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
-                Some(
-                    Search {
-                        store,
-                        ctx,
-                        reader: Reader::owner(OWNER),
-                        providers: &providers,
-                    }
-                    .prepare_embeddings(Pool::Note, limit(&v, 64, 512) as usize)
-                    .await?,
-                )
-            } else {
-                None
-            };
-            let fence = ctx.claim(store, call).await?;
-            let mut tx = store.write(ctx, &fence).await?;
-            tx.lock_workflow().await?;
-            if let Some(prior) = tx.cli_accept_command(req, receipt).await? {
-                drop(tx);
-                return replay(store, ctx, req, &prior).await;
-            }
-            let response = if let Some(batch) = prepared {
-                batch.save(&mut tx, &Reader::owner(OWNER)).await?
-            } else {
-                tx.device_note_write(command, &v, req.approved(), config.erasers.as_deref())
-                    .await?
-            };
-            let safe = tx
-                .record_memory_command(receipt, &req.key, command, &response)
-                .await?;
-            tx.commit().await?;
-            safe
-        }
+        "delete" | "forget" | "create" | "update" | "embed" => {}
         _ => return Err(CoreError::Invalid),
-    };
-    let text = if let Some(items) = data["items"].as_array().or_else(|| data["hits"].as_array()) {
-        items
-            .iter()
-            .map(|h| {
-                format!(
-                    "{} [note:{}]\n{}",
-                    string(h, "title"),
-                    string(h, "id"),
-                    string(h, "content")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    }
+    if req.command.read_only() || receipt.is_empty() {
+        return Err(CoreError::Invalid);
+    }
+    if !matches!(command, "create" | "embed") {
+        v["id"] = json!(device_id(&v));
+        if string(&v, "id").is_empty() {
+            return Err(error(
+                "用法: nex memory save <标识> --text <新内容> [--supersede]",
+            ));
+        }
+    }
+    if matches!(command, "create" | "update") {
+        if !v["content"].is_string() {
+            if let Some(body) = v["body"].as_str().or_else(|| v["text"].as_str()) {
+                v["content"] = json!(body);
+            } else if let Some(obj) = v.as_object_mut() {
+                obj.remove("content");
+            }
+        }
+        if command == "create" && string(&v, "content").trim().is_empty() {
+            return Err(error(
+                "用法: nex memory save --text <内容> 或 --file <路径>",
+            ));
+        }
+        if let Some(tags) = v["tags"].as_str() {
+            v["tags"] = json!(
+                tags.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，'))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            );
+        }
+        v["sourceKind"] = json!("cli");
+        v["sourceRef"] = json!(req.key);
+        if command == "create" {
+            v["scope"] = json!(if project.is_some() {
+                "project"
+            } else {
+                "workspace"
+            });
+        }
+        if command == "update" {
+            let version = integer(
+                if v["expectedVersion"].is_null() {
+                    &v["version"]
+                } else {
+                    &v["expectedVersion"]
+                },
+                "version",
+            )?;
+            if let Some(n) = version {
+                v["expectedVersion"] = json!(n);
+            } else if let Some(obj) = v.as_object_mut() {
+                obj.remove("expectedVersion");
+            }
+        }
+    }
+    if matches!(command, "delete" | "forget") {
+        let (id, version) = req.approved().ok_or(CoreError::Forbidden)?;
+        if string(&v, "id") != id {
+            return Err(CoreError::Forbidden);
+        }
+        v["expectedVersion"] = json!(version);
+    }
+    let prepared = if command == "embed" {
+        let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
+        Some(
+            Search {
+                store,
+                ctx,
+                reader: Reader::owner(OWNER),
+                providers: &providers,
+            }
+            .prepare_embeddings(
+                Pool::Note,
+                v["limit"].as_i64().unwrap_or(64).clamp(0, 512) as usize,
+            )
+            .await?,
+        )
     } else {
-        data.to_string()
+        None
     };
-    Ok(json!({"ok":true,"text":text,"data":data}))
+    let fence = ctx.claim(store, call).await?;
+    let mut tx = store.write(ctx, &fence).await?;
+    tx.lock_workflow().await?;
+    if let Some(prior) = tx.cli_accept_command(req, receipt).await? {
+        drop(tx);
+        return replay(store, ctx, req, &prior).await;
+    }
+    let response = if let Some(batch) = prepared {
+        batch.save(&mut tx, &Reader::owner(OWNER)).await?
+    } else {
+        tx.device_note_write(command, &v, req.approved(), config.erasers.as_deref())
+            .await?
+    };
+    let safe = tx
+        .record_memory_command(receipt, &req.key, command, &response)
+        .await?;
+    tx.commit().await?;
+    if matches!(command, "create" | "update") {
+        if (v["syncEmbed"] == true || v["sync"] == true) && response["deduplicated"] != true {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                embed_one(state, ctx, &fence, &safe),
+            )
+            .await;
+        }
+        // Same path on the first response and replay. A reply after a
+        // concurrent deletion or supersession never contains earlier text.
+        return replay(store, ctx, req, receipt).await;
+    }
+    wire::write_answer(command, response)
 }

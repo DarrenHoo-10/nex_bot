@@ -214,7 +214,7 @@ impl PgWrite {
             let key = required(data, "id", 100)?;
             let version: Option<i64> = opt!(
                 self,
-                "SELECT version FROM app.workspace_memories WHERE id=$1 AND status='active' AND owner_user_id='local-owner' AND scope<>'bot' FOR UPDATE",
+                "SELECT version FROM app.workspace_memories WHERE id=$1 AND status IN ('active','superseded') AND owner_user_id='local-owner' AND scope<>'bot' FOR UPDATE",
                 key
             );
             if approved != Some((key, version.ok_or(CoreError::NotFound)?)) {
@@ -249,7 +249,7 @@ impl PgWrite {
         let previous: Value = if create {
             Value::Null
         } else {
-            opt!(self,"SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n WHERE id=$1 AND owner_user_id=$2 AND workspace_id='personal' AND status='active' AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND (NOT $3 OR scope<>'bot') FOR UPDATE",&key,owner,cli).ok_or(error("记忆不存在或已删除"))?
+            opt!(self,"SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n WHERE id=$1 AND owner_user_id=$2 AND workspace_id='personal' AND (status='active' OR ($4 AND status='superseded')) AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND (NOT $3 OR scope<>'bot') FOR UPDATE",&key,owner,cli,cli && matches!(action,"delete"|"forget")).ok_or(error("记忆不存在或已删除"))?
         };
         let version = previous["version"].as_i64().unwrap_or(0);
         if !create
@@ -315,7 +315,7 @@ impl PgWrite {
             title = default_title(content);
         }
         validate_content(&title, content)?;
-        let source = if create {
+        let source = if create || (cli && data["supersede"] == true) {
             string(data, "sourceKind")
         } else {
             string(&previous, "source_kind")
@@ -325,7 +325,7 @@ impl PgWrite {
         } else {
             source
         };
-        let source_ref = if create && cli {
+        let source_ref = if (create || data["supersede"] == true) && cli {
             string(data, "sourceRef")
         } else {
             string(&previous, "source_ref")
@@ -457,7 +457,11 @@ impl PgWrite {
                 self,
                 "INSERT INTO app.workspace_memory_versions SELECT wid,id,version,title,content,tags_json,content_hash,$2,updated_at FROM app.workspace_memories WHERE id=$1",
                 &key,
-                if cli { "cli" } else { "owner" }
+                if cli {
+                    format!("cli-session:{}", string(data, "sourceRef"))
+                } else {
+                    "owner".to_owned()
+                }
             );
             self.notify_on_commit("memory.due");
         }

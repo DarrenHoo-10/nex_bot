@@ -456,4 +456,5 @@ async fn lookup(
     )
 }
 mod device;
+mod wire;
 pub use device::MemoryCommands;

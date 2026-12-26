@@ -56,7 +56,8 @@ pub(super) const NOTE: &str = r#"
 const DOCUMENT: &str = r#"
  SELECT d.id,d.title,c.content,d.version,d.updated_at,
  jsonb_build_object('scope',d.scope,'botId',d.bot_id,'accessLevel',d.access_level,
- 'bookId',d.book_id,'summary',d.summary,'contentHash',d.content_hash) extra
+ 'bookId',d.book_id,'summary',d.summary,'contentHash',d.content_hash,'pageSlug',d.page_slug,
+ 'bookSlug',(SELECT k.slug FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.owner_user_id=$1 AND k.status='active' AND k.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='matchedKbBooks'))) extra
  FROM app.memory_documents d JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
  WHERE (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted')) AND "#;
 const AUTO: &str = r#"
@@ -186,6 +187,12 @@ impl<M: Send> PgTx<M> {
                 Principal::Device(_) | Principal::ExternalBot(_)
             ) {
                 body.push_str(" AND n.scope<>'bot'");
+            }
+            if filter.include_superseded
+                && filter.ids.len() == 1
+                && matches!(self.context().principal(), Principal::Device(_))
+            {
+                body = body.replace("n.status='active'", "n.status IN ('active','superseded')");
             }
             body.push_str(" AND ($16 IS NULL OR n.kind=$16)");
         }
@@ -476,6 +483,7 @@ impl PgRead {
                 &Filter {
                     ids: &[key.to_owned()],
                     all: true,
+                    include_superseded: true,
                     ..Default::default()
                 },
                 1,
@@ -484,12 +492,22 @@ impl PgRead {
             .pop()
             .ok_or(CoreError::NotFound)?;
         let mut item = row.item();
-        let versions:Vec<Value>=vals!(self,"SELECT jsonb_build_object('version',v.version,'title',v.title,'content',v.content,'tags',v.tags_json::jsonb,'contentHash',v.content_hash,'actor',v.actor,'createdAt',v.created_at)
+        let mut versions:Vec<Value>=vals!(self,"SELECT jsonb_build_object('version',v.version,'title',v.title,'content',v.content,'tags',v.tags_json::jsonb,'contentHash',v.content_hash,'actor',v.actor,'createdAt',v.created_at)
     FROM app.workspace_memory_versions v JOIN app.workspace_memories n ON n.id=v.memory_id AND n.wid=v.wid
-    WHERE n.id=$1 AND n.owner_user_id=$2 AND n.scope<>'bot' AND n.status='active' ORDER BY v.version DESC LIMIT 64",key,owner);
+    WHERE n.id=$1 AND n.owner_user_id=$2 AND n.scope<>'bot' AND n.status IN ('active','superseded') ORDER BY v.version DESC LIMIT 20",key,owner);
+        let mut size = 0;
+        let keep = versions
+            .iter()
+            .take_while(|v| {
+                let first = size == 0;
+                size += v.to_string().len();
+                first || size <= 128 * 1024
+            })
+            .count();
+        versions.truncate(keep);
         let previous: Vec<String> = vals!(
             self,
-            "SELECT id FROM app.workspace_memories WHERE superseded_by=$1 AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND owner_user_id=$2 AND scope<>'bot' AND status='superseded' ORDER BY id LIMIT 100",
+            "SELECT id FROM app.workspace_memories WHERE superseded_by=$1 AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND owner_user_id=$2 AND scope<>'bot' AND status='superseded' ORDER BY id LIMIT 80",
             key,
             owner
         );
@@ -501,7 +519,13 @@ impl PgRead {
         item["versionsTotal"] = json!(count);
         item["versionsTruncated"] = json!(count > versions.len() as i64);
         item["versions"] = json!(versions);
-        item["supersedesTotal"] = json!(previous.len());
+        let previous_total: i64 = val!(
+            self,
+            "SELECT count(*) FROM app.workspace_memories WHERE superseded_by=$1 AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND owner_user_id=$2 AND scope<>'bot' AND status='superseded'",
+            key,
+            owner
+        );
+        item["supersedesTotal"] = json!(previous_total);
         item["supersedesIds"] = json!(previous);
         Ok(json!({"item":item}))
     }

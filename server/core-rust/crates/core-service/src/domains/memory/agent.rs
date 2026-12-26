@@ -34,28 +34,46 @@ pub(super) async fn open(
         return Err(error("用法: nex find --open <标识>"));
     }
     if key.starts_with("message:") || key.starts_with("cli:") {
-        let item = tx.agent_source(s, key, &config.cipher).await?;
-        let body = if key.starts_with("cli:") {
-            format!(
+        let mut item = tx.agent_source(s, key, &config.cipher).await?;
+        if key.starts_with("cli:") {
+            let body = format!(
                 "用户：{}\n回复：{}",
                 string(&item, "prompt"),
                 string(&item, "reply")
-            )
-        } else {
-            string(&item, "content").to_owned()
+            );
+            return Ok(wire::output(
+                format!("{REFERENCE}\n{body}"),
+                json!({"item":item,"projectKey":item["projectKey"]}),
+            ));
+        }
+        let date = wire::timestamp(item["at"].as_i64().unwrap_or_default(), false);
+        let text = clip(string(&item, "content"), 6000);
+        item["content"] = json!(text);
+        item["date"] = json!(date);
+        let speaker = match string(&item, "role") {
+            "user" => "用户",
+            "assistant" => item["botName"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bot"),
+            "peer" => "同伴",
+            _ => "系统",
         };
-        return Ok(
-            json!({"ok":true,"text":format!("{REFERENCE}\n{body}"),"data":{"item":item,"projectKey":item["projectKey"]}}),
-        );
+        return Ok(wire::output(
+            format!("{REFERENCE}\n{speaker}（{date}，{key}）：\n{text}"),
+            json!({"item":item,"projectKey":s.project}),
+        ));
+    }
+    let bare = key
+        .strip_prefix("memory:")
+        .or_else(|| key.strip_prefix("note:"))
+        .unwrap_or(key);
+    match tx.device_note(s.owner, bare).await {
+        Ok(detail) => return Ok(wire::show(detail)),
+        Err(CoreError::NotFound) => {}
+        Err(e) => return Err(e),
     }
     let mut rows = tx.agent_lookup(s, key).await?;
-    let note = rows[1].iter().find(|r| matches_ref(r, key));
-    if let Some(n) = note {
-        let detail = tx.device_note(s.owner, &n.id).await?;
-        return Ok(
-            json!({"ok":true,"text":format!("{REFERENCE}\n{}\n{}",n.title,n.content),"data":detail}),
-        );
-    }
     let row = rows
         .drain(..)
         .flatten()
@@ -79,15 +97,61 @@ pub(super) async fn open(
             .map(str::to_owned)
             .collect()
     };
-    let text = format!(
-        "{REFERENCE}\n{}\n{}\n{}",
-        row.title,
-        row.content,
-        refs.join("\n")
-    );
-    Ok(
-        json!({"ok":true,"text":text,"data":{"item":{"id":row.id,"title":row.title,"body":row.content,"content":row.content,"version":row.version,"sources":refs,"turns":row.extra["turns"],"ongoing":row.extra["ongoing"],"open":row.extra["open"],"slug":address(&row)},"projectKey":row.extra["projectKey"]}}),
-    )
+    let at = row.extra["concludedAt"].as_i64().unwrap_or(row.updated);
+    let date = wire::timestamp(at, false);
+    if row.pool == Pool::Memory {
+        let bot = string(&row.extra, "botName");
+        let mut lines = vec![
+            REFERENCE.to_owned(),
+            row.title.clone(),
+            row.content.clone(),
+            format!("日期：{date} · 来源：{bot}的记忆"),
+        ];
+        if !refs.is_empty() {
+            lines.push("来源消息（nex find --source <标识>）：".to_owned());
+            lines.extend(refs.iter().cloned());
+        }
+        let item = json!({"id":row.id,"ref":format!("memory:{}",row.id),"slug":address(&row),"title":row.title,"content":row.content,"version":row.version,"date":date,"botName":bot,"botId":row.extra["botId"],"updatedAt":row.updated,"kind":row.extra["kind"],"sources":refs});
+        return Ok(wire::output(
+            lines.join("\n"),
+            json!({"item":item,"projectKey":s.project}),
+        ));
+    }
+    let state = if row.extra["source"] != "matter" {
+        "有效"
+    } else if row.extra["ongoing"] == true {
+        "进行中"
+    } else {
+        "已记录"
+    };
+    let turns = row.extra["turns"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut lines = vec![
+        REFERENCE.to_owned(),
+        row.title.clone(),
+        conclusion(&row).into(),
+        row.content.clone(),
+        format!("状态：{state}（{date}）"),
+    ];
+    if !string(&row.extra, "open").is_empty() {
+        lines.push(format!("还差：{}", string(&row.extra, "open")));
+    }
+    lines.push("来源轮次（nex find --source <轮次>）：".to_owned());
+    lines.extend(turns.iter().map(|t| {
+        format!(
+            "{} {}",
+            wire::timestamp(t["at"].as_i64().unwrap_or_default(), false),
+            string(t, "ref")
+        )
+    }));
+    lines.push(wire::RELEASE_NOTE.into());
+    let item = json!({"id":row.id,"title":row.title,"content":row.content,"version":row.version,"conclusion":conclusion(&row),"concludedAt":at,"status":"active","turns":&turns[turns.len().saturating_sub(1000)..],"turnsTotal":turns.len(),"ongoing":row.extra["ongoing"]==true,"open":string(&row.extra,"open"),"slug":address(&row),"totalChars":row.content.encode_utf16().count(),"totalLines":row.content.split('\n').count(),"pageSlug":row.extra["pageSlug"],"bookSlug":row.extra["bookSlug"]});
+    Ok(wire::output(
+        lines.join("\n"),
+        json!({"item":item,"projectKey":row.extra["projectKey"]}),
+    ))
 }
 
 struct Candidate {
@@ -258,15 +322,29 @@ pub(super) async fn find(
         }
     }
     revalidate(store, ctx, s, &mut entries).await?;
-    let mut lines = vec![REFERENCE.to_owned()];
+    let mut lines = Vec::new();
     let hits:Vec<_>=entries.into_iter().take(limit(v,5,20) as usize).map(|e|{
         let r=e.row;
         let address=address(&r);
         let text=clip(conclusion(&r),200);
-        lines.push(format!("{} [{address}]\n{text}",r.title));
-        let (source,scope)=match r.pool{Pool::Note=>("memory",string(&r.extra,"scope")),Pool::Memory=>("assistant","bot"),_=>("kb","workspace")};
-        json!({"source":source,"scope":scope,"id":r.id,"slug":address,"title":r.title,"ref":format!("memory:{}",r.id),"version":r.version,"content":text,"snippet":text,"projectKey":r.extra["projectKey"],"updatedAt":r.updated,"tags":r.extra.get("aliases").unwrap_or(&r.extra["tags"]),"stages":e.stages,"kind":r.extra["kind"],"score":e.score,"bookSlug":r.extra["bookSlug"],"pageSlug":r.extra["pageSlug"]})
+        let at=r.extra["concludedAt"].as_i64().unwrap_or(r.updated);
+        let date=wire::timestamp(at,false);
+        let (source,scope,label,kind)=match r.pool{
+            Pool::Note=>("memory",string(&r.extra,"scope"),"笔记".to_owned(),string(&r.extra,"kind")),
+            Pool::Memory=>("assistant","bot",format!("{}的记忆",string(&r.extra,"botName")),string(&r.extra,"kind")),
+            _ if r.extra["source"]=="matter"=>("kb","workspace",string(&r.extra,"projectKey").to_owned(),"matter"),
+            _=>("kb","workspace","知识库".to_owned(),"document")
+        };
+        let mut meta=vec![date.clone()];
+        if kind!="matter"{meta.push(label.clone());}else if r.extra["projectKey"].as_str()!=s.project{meta.push(format!("项目 {label}"));}
+        let open=string(&r.extra,"open");
+        if !open.is_empty(){meta.push(open.into());}
+        lines.push(format!("{}（{}）[{address}]\n{text}",r.title,meta.join("，")));
+        let mut hit=json!({"source":source,"scope":scope,"id":r.id,"slug":address,"title":r.title,"ref":format!("memory:{}",r.id),"version":r.version,"content":text,"snippet":text,"conclusion":text,"sourceLabel":label,"date":date,"concludedAt":at,"open":open,"projectKey":r.extra["projectKey"],"updatedAt":r.updated,"tags":r.extra.get("aliases").unwrap_or(&r.extra["tags"]),"stages":e.stages,"kind":kind,"score":e.score});
+        if r.extra["bookSlug"].is_string(){hit["bookSlug"]=r.extra["bookSlug"].clone();hit["pageSlug"]=r.extra["pageSlug"].clone();}
+        hit
     }).collect();
+    lines.push("看正文：nex find --open <标识>；都不相关就说明没有记录，不要硬套。".to_owned());
     Ok(
         json!({"ok":true,"text":lines.join("\n"),"data":{"hits":hits,"degraded":degraded,"reranked":reranked,"vector":used,"projectKey":s.project}}),
     )

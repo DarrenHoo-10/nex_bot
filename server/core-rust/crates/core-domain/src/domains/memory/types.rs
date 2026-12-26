@@ -54,6 +54,8 @@ pub struct Filter<'a> {
     pub unified: bool,
     pub metadata_only: bool,
     pub missing_vector: bool,
+    /// Only for explicit CLI note detail and deletion approval, never recall.
+    pub include_superseded: bool,
     pub kind: Option<&'a str>,
 }
 

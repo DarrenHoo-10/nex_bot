@@ -576,7 +576,7 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
     }
 }
 impl PgWrite {
-    async fn memory_audit(
+    pub(super) async fn memory_audit(
         &mut self,
         op: &str,
         actor: &str,
