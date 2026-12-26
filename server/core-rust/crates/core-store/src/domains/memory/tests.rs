@@ -157,9 +157,6 @@ impl MemoryPorts<PgRead, PgWrite> for Inbox {
     fn allowed<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
         Box::pin(async { Ok(true) })
     }
-    fn usage<'a>(&'a self, _: &'a mut PgRead, _: Option<&'a str>, _: i64) -> Reply<'a, Value> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
     fn reflect<'a>(&'a self, _: &'a str, _: &'a str, _: Vec<Value>) -> Reply<'a, Value> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
@@ -547,5 +544,38 @@ async fn deletion_review_never_replays_deleted_sources() {
         assert!(tx.review_batch("fixture","a").await.unwrap().is_empty());
         let refs:String=sqlx::query_scalar("SELECT refs_json FROM app.assistant_memories WHERE id='f' AND version=2").fetch_one(tx.connection()).await.unwrap();
         assert!(!refs.contains("msg") && refs.contains("live"));
+    }).await;
+}
+
+#[tokio::test]
+async fn resident_editor_routes_and_usage_respect_revocation() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"UPDATE app.assistant_topics SET role='container' WHERE topic_id='parent';
+            UPDATE app.assistant_topics SET resident=1 WHERE topic_id='t';
+            INSERT INTO app.assistant_topic_members(wid,topic_id,kind,ref_id,bot_id,added_at) VALUES(app.current_wid(),'t','document','doc','b',0);
+            INSERT INTO app.assistant_usage(wid,id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at)
+              SELECT app.current_wid(),k,'b',k,'m','done',0,10,CASE WHEN k='retain' THEN 1 END,(extract(epoch FROM now())*1000)::bigint FROM unnest(ARRAY['retain','compact','topic']) k;").await;
+        let mut tx=store.read(&ctx).await.unwrap();
+        let reader=Reader{owner:"fixture",bot:"b",public:false,search_allowed:true};
+        assert!(string(&tx.memory_core("fixture","b").await.unwrap(),"rendered").contains("常驻主题：\n- 「敏感」周报"));
+        assert_eq!(tx.routing_members(&reader).await.unwrap().len(),1);
+        let mut root=tx.memory_rows(&reader,Pool::Memory,&Filter{ids:&["parent".into()],exact:true,..Default::default()},1).await.unwrap().remove(0);
+        tx.expand_memory_container(&reader,&mut root).await.unwrap();
+        assert!(root.content.contains("(memory:t)"));
+        let totals=tx.memory_statistics("fixture",None,7,"Asia/Shanghai").await.unwrap();
+        assert_eq!(totals["totalTokens"],21);assert_eq!(totals["incomplete"],true);
+        let view=tx.memory_statistics("fixture",Some("b"),7,"Asia/Shanghai").await.unwrap();
+        assert_eq!(view["totals"]["calls"],3);assert_eq!(view["totals"]["unknown_calls"],2);
+        assert_eq!(view["trend"][0]["tokens"],11);
+        assert!(!json!(tx.memory_index(&reader,None).await.unwrap()).to_string().contains("常驻主题"));
+        drop(tx);
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.user_topic_access VALUES(app.current_wid(),'parent','b','none','a','x','text',2)").await;
+        let mut tx=store.read(&ctx).await.unwrap();
+        assert!(tx.routing_members(&reader).await.unwrap().is_empty());
+        assert!(!string(&tx.memory_core("fixture","b").await.unwrap(),"rendered").contains("常驻主题"));
     }).await;
 }

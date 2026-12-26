@@ -177,7 +177,7 @@ async fn read(
 async fn summary(
     store: &PgStore,
     ctx: &WorkspaceContext,
-    config: &Config,
+    _config: &Config,
     bot: Option<&str>,
     days: i64,
 ) -> Result<Value> {
@@ -187,7 +187,9 @@ async fn summary(
     } else {
         tx.memory_settings(OWNER).await?
     };
-    let usage = config.ports.usage(&mut tx, bot, days).await?;
+    let usage = tx
+        .memory_statistics(OWNER, bot, days, "Asia/Shanghai")
+        .await?;
     v.as_object_mut()
         .ok_or(CoreError::Internal)?
         .extend(usage.as_object().ok_or(CoreError::Internal)?.clone());

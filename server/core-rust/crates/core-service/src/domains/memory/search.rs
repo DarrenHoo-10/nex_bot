@@ -94,6 +94,13 @@ fn topic_vote(all: &[Row], query: &str, vector: Option<&Vector>) -> Vec<String> 
         .iter()
         .filter(|r| r.pool == Pool::Memory && r.extra["role"] == "container")
     {
+        let children = all
+            .iter()
+            .filter(|c| c.pool == Pool::Memory && c.extra["parent"] == row.id)
+            .collect::<Vec<_>>();
+        if children.len() < 2 && row.extra["special"].is_null() {
+            continue;
+        }
         let names = std::iter::once(row.title.as_str())
             .chain(std::iter::once(string(&row.extra, "anchor")))
             .chain(
@@ -111,11 +118,24 @@ fn topic_vote(all: &[Row], query: &str, vector: Option<&Vector>) -> Vec<String> 
         if let Some(n) = size {
             named.push((n, row.id.clone()));
         }
-        if let Some(v) = vector
-            && row.fresh()
-            && let Some(score) = row.vector.as_ref().and_then(|b| similarity(&v.values, b))
-        {
-            nearest.push((score, row.id.clone()));
+        if let Some(v) = vector {
+            let mut sum = vec![0f32; v.values.len()];
+            for child in children {
+                if !child.fresh() {
+                    continue;
+                }
+                if let Some(bytes) = &child.vector
+                    && similarity(&v.values, bytes).is_some()
+                {
+                    for (x, y) in sum.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                        *x += f32::from_le_bytes(*y);
+                    }
+                }
+            }
+            let bytes: Vec<u8> = sum.into_iter().flat_map(f32::to_le_bytes).collect();
+            if let Some(score) = similarity(&v.values, &bytes) {
+                nearest.push((score, row.id.clone()));
+            }
         }
     }
     named.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -129,7 +149,16 @@ fn topic_vote(all: &[Row], query: &str, vector: Option<&Vector>) -> Vec<String> 
     }
     named.into_iter().take(2).map(|p| p.1).collect()
 }
+#[cfg(test)]
 fn fuse(pools: Vec<Vec<Row>>, query: &str, vector: Option<&Vector>) -> Vec<Hit> {
+    fuse_routes(pools, query, vector, &[])
+}
+fn fuse_routes(
+    pools: Vec<Vec<Row>>,
+    query: &str,
+    vector: Option<&Vector>,
+    members: &[(String, String, String)],
+) -> Vec<Hit> {
     let mut lexical_hits = Vec::new();
     let mut vectors = Vec::new();
     let mut all = Vec::new();
@@ -205,10 +234,13 @@ fn fuse(pools: Vec<Vec<Row>>, query: &str, vector: Option<&Vector>) -> Vec<Hit> 
     }
     let topics = topic_vote(&all, query, vector);
     for (&i, (score, stages, _)) in &mut scores {
-        if all[i].pool == Pool::Memory
+        if (all[i].pool == Pool::Memory
             && topics
                 .iter()
-                .any(|k| *k == all[i].id || all[i].extra["parent"] == *k)
+                .any(|k| *k == all[i].id || all[i].extra["parent"] == *k))
+            || members.iter().any(|(topic, kind, id)| {
+                all[i].pool.key() == kind && all[i].id == *id && topics.contains(topic)
+            })
         {
             *score += 1. / 61.;
             stages.push("topic");
@@ -329,7 +361,8 @@ impl Search<'_> {
                         | ("message", Pool::Message)
                         | ("note", Pool::Note)
                 ) {
-                    for row in tx.memory_rows(&self.reader, pool, &f, 1).await? {
+                    for mut row in tx.memory_rows(&self.reader, pool, &f, 1).await? {
+                        tx.expand_memory_container(&self.reader, &mut row).await?;
                         out.hits.push(Hit {
                             row,
                             score: 1.,
@@ -361,6 +394,7 @@ impl Search<'_> {
             }
         }
         let mut groups = vec![];
+        let mut members = Vec::new();
         let f = Filter {
             project: filter.project,
             unified: filter.unified,
@@ -373,6 +407,9 @@ impl Search<'_> {
         };
         {
             let mut tx = self.store.read(self.ctx).await?;
+            if pools.contains(&Pool::Memory) && pools.len() > 1 {
+                members = tx.routing_members(&self.reader).await?;
+            }
             for &pool in pools {
                 if pool != Pool::Message {
                     groups.push(tx.memory_rows(&self.reader, pool, &f, i64::MAX).await?);
@@ -380,9 +417,11 @@ impl Search<'_> {
             }
         }
         let query = q.to_owned();
-        out.hits = tokio::task::spawn_blocking(move || fuse(groups, &query, vector.as_ref()))
-            .await
-            .map_err(|_| CoreError::Internal)?;
+        out.hits = tokio::task::spawn_blocking(move || {
+            fuse_routes(groups, &query, vector.as_ref(), &members)
+        })
+        .await
+        .map_err(|_| CoreError::Internal)?;
         let mut scores = None;
         if self.providers.ranked() && !out.hits.is_empty() && Instant::now() < deadline {
             self.refresh(&mut out.hits, filter).await?;
@@ -547,6 +586,28 @@ mod tests {
             vector: Some(values.into_iter().flat_map(f32::to_le_bytes).collect()),
             vector_hash: Some(hash(&format!("{title}\nbody"))),
         }
+    }
+    #[test]
+    fn container_routing_uses_current_child_centroid() {
+        let mut root = candidate("星系漫游", [0., 1.]);
+        root.pool = Pool::Memory;
+        root.extra = json!({"role":"container"});
+        let child = |title: &str| {
+            let mut v = candidate(title, [1., 0.]);
+            v.pool = Pool::Memory;
+            v.extra = json!({"parent":"星系漫游"});
+            v
+        };
+        let mut rows = vec![root, child("行星"), child("恒星")];
+        let q = Vector {
+            model: "v".into(),
+            values: vec![1., 0.],
+        };
+        assert_eq!(topic_vote(&rows, "轨道", Some(&q)), vec!["星系漫游"]);
+        rows[1].title = "已改变".into();
+        rows[2].vector_hash = None;
+        assert!(topic_vote(&rows, "轨道", Some(&q)).is_empty());
+        assert_eq!(topic_vote(&rows, "星系漫游", None), vec!["星系漫游"]);
     }
     #[test]
     fn vector_and_rerank_thresholds() {

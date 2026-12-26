@@ -102,8 +102,10 @@ impl<M: Send> PgTx<M> {
         Ok(())
     }
 }
+mod editor;
 mod read;
 mod review;
+mod stats;
 mod topics;
 
 mod privacy;

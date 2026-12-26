@@ -242,7 +242,6 @@ pub type Journal = Vec<JournalEntry>;
 pub trait MemoryPorts<R, W>: Send + Sync {
     fn finance<'a>(&'a self, tx: &'a mut R, session: &'a str) -> Reply<'a, bool>;
     fn allowed<'a>(&'a self, tx: &'a mut R, bot: &'a str) -> Reply<'a, bool>;
-    fn usage<'a>(&'a self, tx: &'a mut R, bot: Option<&'a str>, days: i64) -> Reply<'a, Value>;
     fn reflect<'a>(&'a self, bot: &'a str, query: &'a str, facts: Vec<Value>) -> Reply<'a, Value>;
     fn submit<'a>(&'a self, tx: &'a mut W, job: &'a Work) -> Reply<'a, ()>;
 }

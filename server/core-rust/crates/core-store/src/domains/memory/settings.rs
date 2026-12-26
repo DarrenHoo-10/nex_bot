@@ -104,7 +104,7 @@ impl<M: Send> PgTx<M> {
             .await?;
         let mut counts = std::collections::BTreeMap::new();
         let mut topics = Vec::new();
-        for r in rows {
+        for r in rows.into_iter().filter(|r| r.extra["botId"] == bot) {
             *counts
                 .entry(string(&r.extra, "kind").to_owned())
                 .or_insert(0) += 1;
@@ -119,6 +119,12 @@ impl<M: Send> PgTx<M> {
                 .collect::<Vec<_>>()
         );
         v["topics"] = json!(topics);
+        if v["settings"]["cursor_offset"].as_i64().unwrap_or(0) > 0 {
+            v["pending"] = json!(v["pending"].as_i64().unwrap_or(0) + 1);
+        }
+        if v["settings"].is_object() {
+            v["settings"]["effective_daily_budget"] = Value::Null;
+        }
         Ok(v)
     }
     pub async fn memory_core(&mut self, owner: &str, bot: &str) -> Result<Value> {
@@ -204,16 +210,7 @@ impl<M: Send> PgTx<M> {
             .into(),
         ];
         lines.extend(about);
-        lines.push(
-            if topics.is_empty() {
-                "主题索引：暂无"
-            } else {
-                "主题索引："
-            }
-            .into(),
-        );
-        lines.extend(topics);
-        let rendered = lines.join("\n");
+        let rendered = super::editor::render_core(lines, topics, self.residents(owner, bot).await?);
         Ok(
             json!({"bot":entries[0],"workspace":entries[1],"limit":1500,"rendered":rendered,"tokens":tokens(&rendered)}),
         )
@@ -329,18 +326,7 @@ impl PgWrite {
         if old[scope]["version"] != v["version"] {
             return Err(error("核心记忆已被更新，请按最新版本重新提交"));
         }
-        for a in v["about"].as_array().ok_or(CoreError::Invalid)? {
-            if !a.as_str().is_some_and(|s| {
-                !s.trim().is_empty() && !s.contains('\n') && s.encode_utf16().count() <= 300
-            }) {
-                return Err(CoreError::Invalid);
-            }
-        }
-        for t in v["topics"].as_array().ok_or(CoreError::Invalid)? {
-            required(t, "title", 80)?;
-            required(t, "line", 200)?;
-        }
-        let content = json!({"about":v["about"],"topics":v["topics"]});
+        let content = super::editor::parse_core(v)?;
         if content == old[scope]["content"] {
             return Ok(old);
         }

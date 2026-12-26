@@ -61,7 +61,7 @@ const DOCUMENT: &str = r#"
  WHERE (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted')) AND "#;
 const AUTO: &str = r#"
  SELECT m.id,m.title,m.content,m.version,m.updated_at,
- jsonb_build_object('botId',m.bot_id,'kind',m.kind,'assertedBy',m.asserted_by,'refs',m.refs_json::jsonb,'sensitivity',m.sensitivity,'role',t.role,'anchor',t.anchor,'aliases',t.aliases_json::jsonb,'parent',t.parent_id) extra
+ jsonb_build_object('botId',m.bot_id,'kind',m.kind,'assertedBy',m.asserted_by,'refs',m.refs_json::jsonb,'sensitivity',m.sensitivity,'role',t.role,'anchor',t.anchor,'aliases',t.aliases_json::jsonb,'parent',t.parent_id,'summary',t.summary,'special',t.special) extra
  FROM app.assistant_memories m JOIN app.bots b ON b.id=m.bot_id
  LEFT JOIN app.assistant_topics t ON m.id=t.topic_id
  WHERE b.owner_user_id=$1 AND b.status<>'deleted' AND m.status='active' AND m.kind IN ('topic','fact','experience')
@@ -69,6 +69,9 @@ const AUTO: &str = r#"
  AND EXISTS(SELECT FROM app.assistant_memory_settings WHERE bot_id=$3 AND enabled=1)
  AND "#;
 
+pub(super) fn permitted_memories() -> String {
+    select(Pool::Memory, true).replace("$12", "true")
+}
 fn select(pool: Pool, exact: bool) -> String {
     match pool {
         Pool::Note => format!("{NOTE} {DOCUMENT_VISIBLE}))"),
@@ -183,7 +186,10 @@ impl<M: Send> PgTx<M> {
         }
         // The first trigram of every long term is a necessary condition.
         // Exact substring and frequency are checked on the live fields.
-        let candidates = if keys.is_empty() || filter.model.is_some() || pool == Pool::Message {
+        let candidates = if keys.is_empty()
+            || filter.model.is_some()
+            || matches!(pool, Pool::Message | Pool::Memory)
+        {
             ""
         } else if pool == Pool::Document {
             "AND l.id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind IN ('document','body') AND gram=ANY($13))"
@@ -453,5 +459,84 @@ impl PgRead {
         item["supersedesTotal"] = json!(previous.len());
         item["supersedesIds"] = json!(previous);
         Ok(json!({"item":item}))
+    }
+}
+
+impl PgRead {
+    pub async fn expand_memory_container(
+        &mut self,
+        reader: &Reader<'_>,
+        row: &mut Row,
+    ) -> Result<()> {
+        if row.pool != Pool::Memory
+            || row.extra["role"] != "container"
+            || reader.public
+            || !reader.search_allowed
+        {
+            return Ok(());
+        }
+        self.memory_bot(reader.owner, reader.bot).await?;
+        let visible = permitted_memories();
+        let sql=format!("WITH visible AS ({visible})
+         SELECT jsonb_build_object('id',c.id,'title',c.title,'summary',c.extra->>'summary','total',count(*) OVER())
+         FROM visible c JOIN visible p ON p.id=c.extra->>'parent' WHERE p.id=$4 AND p.extra->>'role'='container'
+         ORDER BY (SELECT count(DISTINCT u.task_id) FROM app.assistant_memory_uses u WHERE u.message_id IN (SELECT r->>'id' FROM jsonb_array_elements(c.extra->'refs') r)) DESC,c.updated_at DESC,c.id LIMIT 20");
+        let children: Vec<Value> = vals!(self, &sql, reader.owner, false, reader.bot, &row.id);
+        if children.is_empty() {
+            return Err(CoreError::NotFound);
+        }
+        let total = children[0]["total"].as_u64().unwrap_or_default();
+        if row.extra["special"] == "about_me" {
+            let about: Vec<String> = vals!(
+                self,
+                "SELECT '- '||v FROM app.assistant_core_memory c CROSS JOIN LATERAL jsonb_array_elements_text(c.content::jsonb->'about') v WHERE c.scope='workspace' AND c.bot_id='' AND NOT EXISTS(SELECT FROM app.memory_blocked WHERE kind='bots' AND id=$1)",
+                reader.bot
+            );
+            row.content = about.join("\n");
+        }
+        row.content.push_str(&if total > 20 {
+            format!("\n子主题（共 {total} 个，列出召回最多、最近更新的 20 个）：")
+        } else {
+            format!("\n子主题（{total} 个）：")
+        });
+        for c in children {
+            row.content.push_str(&format!(
+                "\n- {} — {} (memory:{})",
+                string(&c, "title"),
+                string(&c, "summary"),
+                string(&c, "id")
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl PgRead {
+    /// Intersect memberships with both sides of the live ACL before ranking.
+    pub async fn routing_members(
+        &mut self,
+        r: &Reader<'_>,
+    ) -> Result<Vec<(String, String, String)>> {
+        if !r.search_allowed
+            || r.bot.is_empty()
+            || matches!(
+                self.context().principal(),
+                Principal::Device(_) | Principal::ExternalBot(_)
+            )
+        {
+            return Ok(vec![]);
+        }
+        self.memory_bot(r.owner, r.bot).await?;
+        let sql=format!("WITH topics AS ({}),docs AS ({}),ep AS ({})
+           SELECT t.extra->>'parent',a.kind,a.ref_id FROM app.assistant_topic_members a JOIN topics t ON t.id=a.topic_id AND t.extra->>'parent' IS NOT NULL
+           WHERE a.bot_id=$3 AND ((a.kind='document' AND EXISTS(SELECT FROM docs d WHERE d.id=a.ref_id AND (d.extra->>'bookId' IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.id=d.extra->>'bookId' AND k.owner_user_id=$1 AND k.status='active'))))
+           OR (a.kind='episode' AND EXISTS(SELECT FROM ep e WHERE e.id=a.ref_id)))",permitted_memories(),select(Pool::Document,false),select(Pool::Episode,false));
+        sqlx::query_as(&sql)
+            .bind(r.owner)
+            .bind(r.public)
+            .bind(r.bot)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
     }
 }
