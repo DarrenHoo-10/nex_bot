@@ -326,6 +326,8 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
         let state=state.with_service(FinanceEdge{primary,stock,transfer:Arc::new(Target(primary))});
         let router=http::router(&[ROUTES],state.clone());
         let req=||Request::post("/api/finance/exchange").header("content-type","application/json").header("authorization",format!("Bearer {}","x".repeat(32)));
+        let missing = req().body(Body::from(r#"{"instanceId":"i"}"#)).unwrap();
+        assert_eq!(router.clone().oneshot(missing).await.unwrap().status(),400);
         for (code,status) in [("throttle",429),("offline",503)]{
             let send=|close:bool|{
                 let mut body=json!({"instanceId":"i","code":code});
@@ -359,4 +361,55 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
         drop(gateway);
         std::fs::remove_dir_all(dir).unwrap();
     }).await
+}
+
+#[test]
+fn failed_cleanup_preserves_the_original_exchange_error_only_on_conflict() {
+    let original = error(429, "请求过于频繁");
+    assert_eq!(
+        settle_exchange::<()>(Err(original.clone()), Err(CoreError::Conflict)),
+        Err(original.clone())
+    );
+    assert_eq!(
+        settle_exchange::<()>(Err(original), Err(CoreError::Busy)),
+        Err(CoreError::Busy)
+    );
+    assert_eq!(
+        settle_exchange(Ok(()), Err(CoreError::Conflict)),
+        Err(CoreError::Conflict)
+    );
+}
+
+#[tokio::test]
+async fn stock_version_conflict_is_distinct_from_receiver_still_running() {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let stock = Stock::new(&origin, "x".repeat(32), "i".into(), "core".into(), None).unwrap();
+    let server = tokio::spawn(async move {
+        let fake = Router::new().route(
+            "/api/v1/finance/channels/feishu",
+            post(|Json(body): Json<Value>| async move {
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    Json(json!({"detail":{"error":body["reason"]}})),
+                )
+            }),
+        );
+        axum::serve(listener, fake).await.unwrap();
+    });
+    for reason in [VERSION_CONFLICT, "OLD_RECEIVER_RUNNING"] {
+        let err = stock
+            .request(
+                "channels/feishu",
+                Some(json!({"reason":reason})),
+                Auth::Service,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err == version_conflict(), reason == VERSION_CONFLICT);
+    }
+    server.abort();
 }

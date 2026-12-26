@@ -284,7 +284,10 @@ pub trait Assistant<R, W>: Send + Sync {
 pub trait Managed: Send + Sync {
     fn ownership<'a>(&'a self, app: &'a str) -> Reply<'a, Value>;
     fn quiesce<'a>(&'a self, app: &'a str) -> Reply<'a, ()>;
+    /// Idempotent, including recovery after losing the final COMMIT reply.
     fn resume<'a>(&'a self, app: &'a str) -> Reply<'a, ()>;
+    /// Preserve VERSION_CONFLICT across the adapter. A CAS to the current
+    /// owner advances the version and fences delayed requests as well.
     fn transfer<'a>(&'a self, app: &'a str, version: i64, owner: &'a str) -> Reply<'a, Value>;
 }
 

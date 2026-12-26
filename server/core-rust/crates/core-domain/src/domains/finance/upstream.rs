@@ -3,6 +3,14 @@ use reqwest::{Client, redirect::Policy};
 use ring::hmac;
 use std::time::Duration;
 use zeroize::Zeroizing;
+pub const VERSION_CONFLICT: &str = "FINANCE_CHANNEL_VERSION_CONFLICT";
+pub fn version_conflict() -> CoreError {
+    CoreError::Identity {
+        status: 409,
+        message: "通道版本已变化，请刷新".into(),
+        code: Some(VERSION_CONFLICT),
+    }
+}
 /// Propagate positive evidence that an external mutation never started.
 pub fn not_sent(e: CoreError) -> CoreError {
     let public = e.public();
@@ -146,11 +154,18 @@ impl Stock {
             if status == 404 && path.starts_with("history?") {
                 return Err(error(502, "Stock 历史接口不可用"));
             }
-            let code = s(if v["detail"].is_object() {
-                &v["detail"]["error"]
+            let detail = if v["detail"].is_object() {
+                &v["detail"]
             } else {
-                &v["error"]
-            });
+                &v
+            };
+            let code = s(&detail["error"]);
+            if path == "channels/feishu"
+                && status == 409
+                && (code == VERSION_CONFLICT || detail["code"] == VERSION_CONFLICT)
+            {
+                return Err(version_conflict());
+            }
             let mut message = format!("Stock 请求失败 {}", status.as_u16());
             if !code.is_empty()
                 && code.len() <= 100

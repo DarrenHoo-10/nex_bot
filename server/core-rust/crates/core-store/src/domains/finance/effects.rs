@@ -1,5 +1,23 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelOutcome {
+    Applied,
+    Unsent,
+    NotApplied,
+    Cancelled,
+}
+impl ChannelOutcome {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Applied => "sent",
+            Self::Unsent => "unsent",
+            Self::NotApplied => "not_applied",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// Parsed only from W's own receipt keys. Never accept an operation or
 /// object identifier from the request as evidence of a completed effect.
 pub struct PendingEffect {
@@ -7,6 +25,8 @@ pub struct PendingEffect {
     pub operation: String,
     pub unknown: bool,
     pub due: bool,
+    pub previous_owner: Option<String>,
+    pub resume: Option<ChannelOutcome>,
     checks: i32,
 }
 impl PendingEffect {
@@ -16,8 +36,21 @@ impl PendingEffect {
 }
 impl<M: Send> PgTx<M> {
     pub async fn finance_pending(&mut self, object: &str) -> Result<Option<PendingEffect>> {
-        let row = sqlx::query_as::<_, (Uuid, String, bool,bool,i32)>(
-            "SELECT attempt,operation,state='unknown',checks<6 AND check_after<=$3,checks FROM app.finance_receipts
+        let row = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                String,
+                bool,
+                bool,
+                i32,
+                Option<String>,
+                Option<String>,
+            ),
+        >(
+            "SELECT attempt,operation,state='unknown',
+                    (checks<6 OR operation LIKE 'channel:%') AND check_after<=$3,
+                    checks,previous_owner,resume_reason FROM app.finance_receipts
              WHERE wid=$1 AND effect_object=$2 AND state IN ('sending','unknown')
              ORDER BY created_at,attempt LIMIT 1",
         )
@@ -27,18 +60,85 @@ impl<M: Send> PgTx<M> {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        Ok(
-            row.map(|(attempt, operation, unknown, due, checks)| PendingEffect {
-                checks,
-                due,
-                attempt,
-                operation,
-                unknown,
-            }),
-        )
+        let Some((attempt, operation, unknown, due, checks, previous_owner, reason)) = row else {
+            return Ok(None);
+        };
+        let resume = match reason.as_deref() {
+            None => None,
+            Some("sent") => Some(ChannelOutcome::Applied),
+            Some("unsent") => Some(ChannelOutcome::Unsent),
+            Some("not_applied") => Some(ChannelOutcome::NotApplied),
+            Some("cancelled") => Some(ChannelOutcome::Cancelled),
+            _ => return Err(CoreError::Invalid),
+        };
+        Ok(Some(PendingEffect {
+            attempt,
+            operation,
+            unknown,
+            due,
+            checks,
+            previous_owner,
+            resume,
+        }))
     }
 }
 impl PgWrite {
+    pub async fn finance_start_channel(
+        &mut self,
+        object: &str,
+        suffix: &str,
+        retry: Option<Uuid>,
+        previous_owner: &str,
+    ) -> Result<PendingEffect> {
+        if !object.starts_with("channel:") || !matches!(previous_owner, "core" | "stock" | "paused")
+        {
+            return Err(CoreError::Invalid);
+        }
+        let attempt = self.finance_start(object, suffix, retry).await?;
+        run!(
+            self,
+            "UPDATE app.finance_receipts SET previous_owner=$3 WHERE wid=$1 AND attempt=$2",
+            attempt,
+            previous_owner
+        );
+        self.finance_pending(object)
+            .await?
+            .filter(|p| p.attempt == attempt)
+            .ok_or(CoreError::Conflict)
+    }
+
+    pub(super) async fn finance_need_resume(
+        &mut self,
+        pending: &PendingEffect,
+        outcome: ChannelOutcome,
+    ) -> Result<()> {
+        let epoch = self.fence().epoch() as i64;
+        if run!(
+            self,
+            "UPDATE app.finance_receipts SET state='unknown',resume_reason=$4
+            WHERE wid=$1 AND attempt=$2 AND operation=$3
+              AND ((state='sending' AND claim_epoch=$5) OR state='unknown')
+              AND resume_reason IS NULL",
+            pending.attempt,
+            &pending.operation,
+            outcome.reason(),
+            epoch
+        ) != 1
+            && one!(
+                self,
+                "SELECT to_jsonb(attempt) FROM app.finance_receipts
+            WHERE wid=$1 AND attempt=$2 AND operation=$3 AND state='unknown' AND resume_reason=$4",
+                pending.attempt,
+                &pending.operation,
+                outcome.reason()
+            )
+            .is_none()
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Serialize the check and reservation, including competing requests
     /// for different owners of the same managed app. No I/O under this lock.
     pub async fn finance_start(
@@ -50,7 +150,7 @@ impl PgWrite {
         self.lock_workflow().await?;
         match (self.finance_pending(object).await?, retry) {
             (None, None) => (),
-            (Some(p), Some(id)) if p.attempt == id && p.unknown => {
+            (Some(p), Some(id)) if p.attempt == id && p.unknown && p.resume.is_none() => {
                 self.finance_retire(object, id, "restarted").await?;
             }
             (Some(_), None) => return Err(CoreError::UnknownEffect),
@@ -72,14 +172,26 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         let epoch = self.fence().epoch() as i64;
-        if run!(self,"WITH retired AS (
+        if run!(
+            self,
+            "WITH retired AS (
                     DELETE FROM app.finance_receipts
                     WHERE wid=$1 AND effect_object=$2 AND attempt=$3 AND
-                      (CASE WHEN $4='unsent' THEN state='sending' AND claim_epoch=$5 ELSE state='unknown' END)
+                      (resume_reason IS NULL OR resume_reason=$4) AND
+                      ((state='sending' AND $4='unsent' AND claim_epoch=$5) OR
+                       (state='unknown' AND ($4<>'unsent' OR resume_reason='unsent')))
                     RETURNING wid,attempt,operation,state)
                 INSERT INTO app.finance_closed(wid,attempt,operation,prior_state,reason,closed_at)
                 SELECT wid,attempt,operation,state,$4,$6 FROM retired",
-                object,attempt,reason,epoch,now())!=1{return Err(CoreError::Conflict)}
+            object,
+            attempt,
+            reason,
+            epoch,
+            now()
+        ) != 1
+        {
+            return Err(CoreError::Conflict);
+        }
         Ok(())
     }
     pub(super) async fn finance_remove_compactions(&mut self, conversation: &str) -> Result<()> {
@@ -104,7 +216,8 @@ impl PgWrite {
             || run!(
                 self,
                 "UPDATE app.finance_receipts SET state='sent'
-             WHERE wid=$1 AND operation=$2 AND attempt=$3 AND state='unknown'",
+             WHERE wid=$1 AND operation=$2 AND attempt=$3 AND state='unknown'
+               AND (resume_reason IS NULL OR resume_reason='sent')",
                 operation,
                 attempt
             ) != 1
@@ -125,8 +238,9 @@ impl PgWrite {
         run!(
             self,
             "UPDATE app.finance_receipts SET checks=checks+1,
-                        check_after=$3::bigint + (30000::bigint << checks)
-                    WHERE wid=$1 AND attempt=$2 AND state='unknown' AND checks<6 AND checks=$4",
+                        check_after=$3::bigint + (30000::bigint << LEAST(checks,5))
+                    WHERE wid=$1 AND attempt=$2 AND state='unknown' AND checks=$4
+                      AND (checks<6 OR operation LIKE 'channel:%')",
             pending.attempt,
             now(),
             pending.checks

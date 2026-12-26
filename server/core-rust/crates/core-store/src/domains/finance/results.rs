@@ -43,20 +43,9 @@ impl Registration for ExchangeResult<'_> {
 /// Only the observation enters the transaction. Managed transfer, quiesce,
 /// resume and ownership calls remain outside the retry boundary.
 pub enum TransferResult<'a> {
-    Unsent {
-        object: &'a str,
-        attempt: Uuid,
-        operation: &'a str,
-    },
-    Completed {
-        attempt: Uuid,
-        confirmed: bool,
-    },
-    Observed(&'a PendingEffect),
-    Unchanged {
-        object: &'a str,
-        pending: &'a PendingEffect,
-    },
+    Unknown(&'a PendingEffect),
+    NeedResume(&'a PendingEffect, ChannelOutcome),
+    Settled(&'a PendingEffect, ChannelOutcome),
     Deferred(&'a PendingEffect),
 }
 
@@ -65,26 +54,22 @@ impl Registration for TransferResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
         tx.lock_workflow().await?;
-        let (object, attempt, operation, reason) = match *self {
-            Self::Completed { attempt, confirmed } => {
-                return tx
-                    .finance_complete(attempt, if confirmed { "sent" } else { "unknown" })
-                    .await;
-            }
-            Self::Observed(p) => return tx.finance_observed_channel(&p.operation, p.attempt).await,
+        let (pending, outcome) = match *self {
+            Self::Unknown(p) => return tx.finance_complete(p.attempt, "unknown").await,
+            Self::NeedResume(p, outcome) => return tx.finance_need_resume(p, outcome).await,
             Self::Deferred(p) => return tx.finance_defer(p).await,
-            Self::Unsent {
-                object,
-                attempt,
-                operation,
-            } => (object, attempt, operation, "unsent"),
-            Self::Unchanged { object, pending } => (
-                object,
-                pending.attempt,
-                pending.operation.as_str(),
-                "not_applied",
-            ),
+            Self::Settled(p, outcome) => (p, outcome),
         };
+        let operation = &pending.operation;
+        let attempt = pending.attempt;
+        if outcome == ChannelOutcome::Applied {
+            return if pending.unknown {
+                tx.finance_observed_channel(operation, attempt).await
+            } else {
+                tx.finance_complete(attempt, "sent").await
+            };
+        }
+        let reason = outcome.reason();
         if one!(
             tx,
             "SELECT to_jsonb(attempt) FROM app.finance_closed
@@ -97,6 +82,10 @@ impl Registration for TransferResult<'_> {
         {
             return Ok(());
         }
+        let (object, _) = operation
+            .rsplit_once(':')
+            .and_then(|(key, _)| key.rsplit_once(':'))
+            .ok_or(CoreError::Invalid)?;
         tx.finance_retire(object, attempt, reason).await
     }
 }

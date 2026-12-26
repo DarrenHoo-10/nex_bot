@@ -62,10 +62,10 @@ async fn exchange(
             .and_then(|h| h.to_str().ok())
             .unwrap_or(""),
     )?;
+    let code = field(&data.value["code"], 512).map_err(|_| error(400, "金融授权码无效"))?;
     if data.value["instanceId"] != api.stock.instance {
         return Err(error(403, "Stock 实例不匹配").into());
     }
-    let code = field(&data.value["code"], 512)?;
     let session = Uuid::new_v4().to_string();
     let mut tx = gateway.write(&call).await?;
     if let Some(close) = data.value.get("closeUnknown") {
@@ -129,7 +129,7 @@ async fn exchange(
         Err(CoreError::StaleFence) => return Err(CoreError::StaleFence.into()),
         Err(_) => failure,
     };
-    state
+    let registered = state
         .store()?
         .register_result(
             &ctx,
@@ -139,12 +139,21 @@ async fn exchange(
                 outcome,
             },
         )
-        .await?;
-    let body = match result? {
+        .await;
+    let body = match settle_exchange(result, registered)? {
         Redeemed::Legacy(value) => value,
         Redeemed::Local { body, .. } => body,
     };
     Ok(legacy(LegacyResponse { status: 200, body }))
+}
+
+fn settle_exchange<T>(result: Result<T>, registered: Result<()>) -> Result<T> {
+    // A recovery worker may have already closed this failed exchange. Only
+    // that cleanup race can be ignored, never a failed success registration.
+    match (result, registered) {
+        (Err(upstream), Err(CoreError::Conflict)) => Err(upstream),
+        (result, registered) => registered.and(result),
+    }
 }
 
 enum Redeemed {
@@ -225,7 +234,7 @@ impl FinanceEdge {
         }
         let current = self.managed_channel(app).await.map_err(not_sent)?;
         if current["version"] != version {
-            return Err(not_sent(error(409, "通道版本已变化，请刷新")));
+            return Err(version_conflict());
         }
         self.stock
             .request(

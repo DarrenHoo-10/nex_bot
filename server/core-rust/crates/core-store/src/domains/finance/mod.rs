@@ -17,7 +17,7 @@ use core_domain::{
 mod assistant;
 mod effects;
 mod results;
-pub use effects::PendingEffect;
+pub use effects::{ChannelOutcome, PendingEffect};
 pub use results::*;
 mod history;
 pub use history::*;
@@ -345,7 +345,7 @@ impl PgWrite {
         let epoch = self.fence().epoch() as i64;
         if run!(
             self,
-            "UPDATE app.finance_receipts SET state=$3 WHERE wid=$1 AND attempt=$2 AND (state='sending' OR (state='unknown' AND $3='sent')) AND claim_epoch=$4",
+            "UPDATE app.finance_receipts SET state=$3 WHERE wid=$1 AND attempt=$2 AND (state='sending' OR (state='unknown' AND $3='sent' AND (resume_reason IS NULL OR resume_reason='sent'))) AND claim_epoch=$4",
             attempt,
             state,
             epoch

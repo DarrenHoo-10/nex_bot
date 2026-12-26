@@ -502,14 +502,23 @@ async fn uncertain_effects_are_isolated_and_restart_once_with_an_audit() {
         );
         let pending = tx.finance_pending(obj).await.unwrap().unwrap();
         tx.commit().await.unwrap();
-        let unsent = TransferResult::Unsent {
-            object: "channel:two",
-            attempt: independent,
-            operation: "channel:two:1:core",
-        };
+        let other = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .finance_pending("channel:two")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.attempt, independent);
+        let unsent = TransferResult::Settled(&other, ChannelOutcome::Unsent);
         for _ in 0..2 {
             store
-                .register_result(&ctx, &fence, &TransferResult::Observed(&pending))
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &TransferResult::Settled(&pending, ChannelOutcome::Applied),
+                )
                 .await
                 .unwrap();
             store.register_result(&ctx, &fence, &unsent).await.unwrap();

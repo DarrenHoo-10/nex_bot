@@ -19,7 +19,7 @@ use core_store::{
     Store, WriteTx,
     domains::{
         conversations::Services,
-        finance::{Accepted, History, RenewedLease, ReportBatch, TransferResult},
+        finance::{Accepted, ChannelOutcome, History, RenewedLease, ReportBatch, TransferResult},
     },
     postgres::{PgRead, PgStore, PgWrite},
 };
@@ -34,7 +34,6 @@ mod compact;
 mod flights;
 pub use flights::Flights;
 mod recovery;
-use recovery::{not_applied, reconcile};
 mod sync;
 pub use sync::Renewal;
 
@@ -46,6 +45,9 @@ pub struct Finance {
     pub chat: Arc<Services>,
     pub reports: Arc<dyn Reports<PgWrite>>,
     pub managed: Arc<dyn Managed>,
+    // One managed app per workspace. Serialize foreground and background
+    // receiver changes without holding database locks across external calls.
+    pub channel: Mutex<()>,
     pub renewal: Mutex<Renewal>,
     pub history: Flights<bool>,
     pub verification: Flights<()>,
@@ -487,10 +489,7 @@ async fn change(
     tx.commit().await?;
     Ok(reply(status, body))
 }
-async fn managed(
-    state: &AppState,
-    ctx: &WorkspaceContext,
-) -> Result<(Arc<Finance>, String, Value)> {
+async fn managed(state: &AppState, ctx: &WorkspaceContext) -> Result<(Arc<Finance>, String)> {
     let id = user(ctx)?;
     if state
         .store()?
@@ -507,25 +506,41 @@ async fn managed(
         .managed
         .clone()
         .ok_or(error(403, "仅受管飞书应用的工作区主人可以移交通道"))?;
-    let current = api.managed.ownership(&app).await?;
+    Ok((api, app))
+}
+async fn ownership(api: &Finance, app: &str) -> Result<Value> {
+    let current = api.managed.ownership(app).await?;
     if current["managed"] != true || current["appId"] != app {
         return Err(error(409, "Stock 与 Core 的受管飞书应用不一致"));
     }
-    Ok((api, app, current))
+    Ok(current)
 }
 async fn channel(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
 ) -> ResponseResult {
-    let (api, app, mut current) = managed(&state, &ctx).await?;
-    current["pendingTransfer"] = state
+    let (api, app) = managed(&state, &ctx).await?;
+    let mut current = ownership(&api, &app).await?;
+    let pending = state
         .store()?
         .read(&ctx)
         .await?
         .finance_pending(&format!("channel:{app}"))
         .await?
-        .map(|p| p.view())
+        .map(|p| {
+            let mut view = p.view();
+            if p.resume.is_some() {
+                view["message"] = json!("正在恢复通道接收");
+            } else if p.unknown
+                && !observed(&current, &app, &p.operation)
+                && recovery::version(&p, &app).ok() != number(&current["version"])
+            {
+                view["message"] = json!(recovery::REVIEW);
+            }
+            view
+        })
         .unwrap_or_default();
+    current["pendingTransfer"] = pending;
     current["reports"] = api.report_status.read().await.clone();
     Ok(reply(200, current))
 }
@@ -550,7 +565,9 @@ async fn transfer(
     Required(fence): Required<WriteFence>,
     input: LegacyJson<Value>,
 ) -> ResponseResult {
-    let (api, app, current) = managed(&state, &ctx).await?;
+    let (api, app) = managed(&state, &ctx).await?;
+    let _guard = api.channel.try_lock().map_err(|_| CoreError::Busy)?;
+    let current = ownership(&api, &app).await?;
     apply_transfer(
         state.store()?,
         &ctx,
@@ -571,66 +588,81 @@ async fn apply_transfer(
     current: Value,
     d: &Value,
 ) -> ResponseResult {
-    if d["appId"] != app {
+    let previous = s(&current["owner"]);
+    if d["appId"] != app
+        || !matches!(previous, "core" | "stock" | "paused")
+        || !owned_by(&current, app, previous)
+    {
         return Err(error(409, "应用或版本已变化").into());
     }
+    let channel = recovery::Channel {
+        db,
+        ctx,
+        fence,
+        port,
+        app,
+    };
     let object = format!("channel:{app}");
     let retry = action(d, "retryAttempt")?;
     let close = action(d, "closeAttempt")?;
     let pending = db.read(ctx).await?.finance_pending(&object).await?;
-    if let Some(p) = &pending
-        && p.unknown
-        && observed(&current, app, &p.operation)
-    {
-        reconcile(db, ctx, fence, port, app, p, Some(&current)).await?;
-        // Settle only the matching effect. A stale POST cannot start a
-        // second transfer or silently succeed for a different target.
-        if retry.or(close) == Some(p.attempt)
-            || (d["owner"] == current["owner"]
-                && number(&d["expectedVersion"]).map(|v| v + 1) == number(&current["version"]))
-        {
-            return Ok(reply(200, current));
+    let version = number(&current["version"]).ok_or(CoreError::Invalid)?;
+    if let Some(p) = &pending {
+        if !p.unknown || retry.or(close).is_some_and(|id| id != p.attempt) {
+            return Err(CoreError::Conflict.into());
         }
-        return Err(error(409, "通道版本已变化，请刷新").into());
+        let expected = recovery::version(p, app)?;
+        if p.resume.is_some() || observed(&current, app, &p.operation) || version == expected {
+            // Even explicit close/retry must first exclude a delayed request
+            // at this version. Never replace an outstanding resume obligation.
+            let (outcome, actual) = channel.reconcile(p, Some(&current)).await?;
+            if outcome == ChannelOutcome::Applied {
+                if retry.or(close) == Some(p.attempt)
+                    || (d["owner"] == actual["owner"] && d["expectedVersion"] == expected)
+                {
+                    return Ok(reply(200, actual));
+                }
+                return Err(error(409, "通道版本已变化，请刷新").into());
+            }
+            if close == Some(p.attempt) {
+                return Ok(reply(200, json!({"closed":true,"channel":actual})));
+            }
+            return Err(error(409, "移交未执行，已释放，请重新发起").into());
+        }
+        // An unexpected newer version is visible to the user. Only an
+        // explicit decision for this exact attempt can release it.
+        if version < expected || retry.or(close).is_none() {
+            return Err(error(409, recovery::REVIEW).into());
+        }
+    } else if retry.or(close).is_some() {
+        return Err(CoreError::Conflict.into());
     }
-    if let Some(p) = &pending
-        && p.unknown
-        && not_applied(&current, app, &p.operation)
-    {
-        reconcile(db, ctx, fence, port, app, p, Some(&current)).await?;
-        return if close == Some(p.attempt) {
-            Ok(reply(200, json!({"closed":true,"channel":current})))
-        } else {
-            Err(error(409, "移交未执行，已释放，请重新发起").into())
-        };
-    }
-    if d["expectedVersion"] != current["version"] {
+    if d["expectedVersion"] != version {
         return Err(error(409, "应用或版本已变化").into());
     }
-    let version = number(&d["expectedVersion"]).ok_or(error(400, "通道状态或版本无效"))?;
-    if let Some(id) = close {
-        let mut tx = db.write(ctx, fence).await?;
-        tx.finance_retire(&object, id, "cancelled").await?;
-        tx.commit().await?;
-        if current["owner"] == "core" {
-            port.resume(app).await?
-        }
+    if close.is_some() {
+        let p = pending.as_ref().ok_or(CoreError::Conflict)?;
+        channel
+            .finish(p, ChannelOutcome::Cancelled, previous == "core")
+            .await?;
         return Ok(reply(200, json!({"closed":true,"channel":current})));
     }
     let owner = s(&d["owner"]);
     if !matches!(owner, "paused" | "core" | "stock") {
         return Err(error(400, "通道状态或版本无效").into());
     }
-    if owner == "core" && current["owner"] == "core" && retry.is_none() && pending.is_none() {
+    if owner == "core" && previous == "core" && pending.is_none() {
         port.resume(app).await?;
         return Ok(reply(200, current));
     }
     let mut tx = db.write(ctx, fence).await?;
     let suffix = format!("{version}:{owner}");
-    let attempt = tx.finance_start(&object, &suffix, retry).await?;
+    let mut p = tx
+        .finance_start_channel(&object, &suffix, retry, previous)
+        .await?;
     tx.commit().await?;
     let result = async {
-        if current["owner"] == "core" && owner == "paused" {
+        if previous == "core" && owner != "core" {
             timeout(Duration::from_secs(20), port.quiesce(app))
                 .await
                 .map_err(|_| not_sent(CoreError::Timeout))?
@@ -641,61 +673,32 @@ async fn apply_transfer(
             .map_err(|_| CoreError::Timeout)?
     }
     .await;
-    let operation = format!("{object}:{suffix}");
-    let unsent = result.as_ref().is_err_and(is_unsent);
-    if unsent {
-        db.register_result(
-            ctx,
-            fence,
-            &TransferResult::Unsent {
-                object: &object,
-                attempt,
-                operation: &operation,
-            },
-        )
-        .await?;
-    }
-    // Once transfer may have left W, never call it again for reconciliation.
-    // An unchanged owner by itself does not rule out an in-flight operation.
-    let actual = match &result {
-        Ok(v) if observed(v, app, &operation) => Some(v.clone()),
-        _ => timeout(Duration::from_secs(5), port.ownership(app))
-            .await
-            .ok()
-            .and_then(Result::ok),
-    };
-    let confirmed = !unsent
-        && actual
-            .as_ref()
-            .is_some_and(|v| observed(v, app, &operation));
-    if !unsent {
-        db.register_result(
-            ctx,
-            fence,
-            &TransferResult::Completed { attempt, confirmed },
-        )
-        .await?;
-        if !confirmed
-            && let Some(ref current) = actual
-            && not_applied(current, app, &operation)
-        {
-            let pending = db.read(ctx).await?.finance_pending(&object).await?;
-            if let Some(p) = pending
-                && p.attempt == attempt
-            {
-                reconcile(db, ctx, fence, port, app, &p, Some(current)).await?;
+    match result {
+        Err(e) if is_unsent(&e) => {
+            channel
+                .finish(&p, ChannelOutcome::Unsent, previous == "core")
+                .await?;
+            Err(e.into())
+        }
+        Ok(v) if observed(&v, app, &p.operation) => {
+            channel
+                .finish(&p, ChannelOutcome::Applied, owner == "core")
+                .await?;
+            Ok(reply(200, v))
+        }
+        _ => {
+            // Commit uncertainty before probing. A restart can only replay
+            // the same-owner CAS against the original version.
+            channel.record(TransferResult::Unknown(&p)).await?;
+            p.unknown = true;
+            let (outcome, actual) = channel.reconcile(&p, None).await?;
+            if outcome == ChannelOutcome::Applied {
+                Ok(reply(200, actual))
+            } else {
+                Err(error(409, "移交未执行，已释放，请重新发起").into())
             }
         }
     }
-    if let Some(v) = actual {
-        if (confirmed || unsent) && owned_by(&v, app, "core") {
-            port.resume(app).await?
-        }
-        if confirmed {
-            return Ok(reply(200, v));
-        }
-    }
-    Err(result.err().unwrap_or(CoreError::UnknownEffect).into())
 }
 #[cfg(test)]
 mod tests;

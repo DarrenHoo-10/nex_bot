@@ -154,7 +154,7 @@ async fn quiesce_failure_releases_and_offline_transfer_waits_for_evidence() {
                 .await
                 .is_ok()
         );
-        assert_eq!(port.transfers.load(Ordering::SeqCst), 1);
+        assert_eq!(port.transfers.load(Ordering::SeqCst), 2);
         assert_eq!(port.resumes.load(Ordering::SeqCst), 0);
         assert!(
             store
@@ -193,74 +193,7 @@ fn duplicate_history_keys_are_rejected_and_outages_are_not_disconnection() {
     }
 }
 
-#[tokio::test]
-async fn unchanged_authoritative_owner_releases_and_resumes_without_resending() {
-    async fn scenario(db: Database) {
-        let store = db.store().await;
-        let ctx = workspace(db.wid, 1).0;
-        let fence = ctx.claim(&store, &call()).await.unwrap();
-        db.seed(
-            &store,
-            &ctx,
-            &fence,
-            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
-        )
-        .await;
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        let id = tx
-            .finance_start("channel:app", "1:paused", None)
-            .await
-            .unwrap();
-        tx.finance_complete(id, "unknown").await.unwrap();
-        tx.commit().await.unwrap();
-        let port = MockManaged::default();
-        let pending = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .finance_pending("channel:app")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(pending.due);
-        reconcile(&store, &ctx, &fence, &port, "app", &pending, None)
-            .await
-            .unwrap();
-        let pending = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .finance_pending("channel:app")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!pending.due && pending.unknown);
-        let actual = json!({"managed":true,"appId":"app","owner":"core","version":1});
-        reconcile(&store, &ctx, &fence, &port, "app", &pending, Some(&actual))
-            .await
-            .unwrap();
-        assert!(
-            store
-                .read(&ctx)
-                .await
-                .unwrap()
-                .finance_pending("channel:app")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(port.transfers.load(Ordering::SeqCst), 0);
-        assert_eq!(port.resumes.load(Ordering::SeqCst), 1);
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert_ne!(
-            tx.finance_start("channel:app", "1:paused", None)
-                .await
-                .unwrap(),
-            id
-        );
-    }
-    isolated(scenario).await;
-}
+mod channel;
 
 struct FlakyAssistant(AtomicUsize);
 impl Assistant<PgRead, PgWrite> for FlakyAssistant {
@@ -363,6 +296,7 @@ async fn transient_refresh_and_summary_failure_do_not_poison_same_input() {
             chat: Arc::new(Local),
             reports: model.clone(),
             managed: Arc::new(MockManaged::default()),
+            channel: Default::default(),
             renewal: Default::default(),
             history: Default::default(),
             verification: Default::default(),
