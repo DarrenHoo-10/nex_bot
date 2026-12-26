@@ -192,15 +192,19 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         true,
         Downloads::new(None)?,
     )?;
+    use axum::http::Method;
     let disabled = HashMap::from([
-        ("/api/client/downloads", "D01 release mirror"),
-        ("/api/client/update", "D01 release mirror"),
+        ((Method::GET, "/api/client/downloads"), "D01 release mirror"),
+        ((Method::GET, "/api/client/update"), "D01 release mirror"),
         (
-            "/api/client/installer/{platform}/{file}",
+            (Method::GET, "/api/client/installer/{platform}/{file}"),
             "D01 release mirror",
         ),
-        (core_wire::domains::dictation::PATH, "D05 dictation"),
-        ("/api/auth/email/continue", "D02 email"),
+        (
+            (Method::GET, core_wire::domains::dictation::PATH),
+            "D05 dictation",
+        ),
+        ((Method::POST, "/api/auth/email/continue"), "D02 email"),
     ]);
     eprintln!(
         "G unavailable: D01 downloads / D03 APNs / D04 client list / D05 dictation / D18 D20 D21"

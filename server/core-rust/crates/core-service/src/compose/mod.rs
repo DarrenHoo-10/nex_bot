@@ -2,6 +2,8 @@
 mod adapters;
 pub mod admission;
 mod legacy;
+#[cfg(test)]
+mod routing;
 pub use legacy::{LEGACY, workspace_paths};
 mod bridge;
 mod devices;
@@ -142,7 +144,26 @@ pub(super) fn missing(domain: &'static str) -> CoreError {
     }
 }
 
-fn unavailable() -> HashMap<&'static str, &'static str> {
+fn disable_route(map: &mut http::UnavailableRoutes, path: &'static str, why: &'static str) {
+    use axum::http::Method;
+    // HEAD inherits GET. Service installation can enable a subset of the
+    // methods without enabling any other handler at the same template.
+    for method in [
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::OPTIONS,
+        Method::TRACE,
+        Method::CONNECT,
+    ] {
+        map.insert((method, path), why);
+    }
+}
+
+fn unavailable() -> http::UnavailableRoutes {
+    use axum::http::Method;
     use domains::*;
     let mut map = HashMap::new();
     for (routes, why) in [
@@ -163,7 +184,7 @@ fn unavailable() -> HashMap<&'static str, &'static str> {
         (cli_environment::ROUTES, "D24 cli_environment"),
     ] {
         for r in routes {
-            map.insert(r.path(), why);
+            disable_route(&mut map, r.path(), why);
         }
     }
     for path in [
@@ -174,22 +195,41 @@ fn unavailable() -> HashMap<&'static str, &'static str> {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
-        "/api/todos/daily-panel",
-        "/api/models/limits",
-        "/api/image-models/save",
-        "/api/image-models/delete",
         "/api/attachments/{id}",
         "/api/preview",
         "/api/preview/raw",
-        "/api/preview/annotations",
-        "/api/preview/annotations/delete",
         "/dcp/v1/connect",
     ] {
-        map.remove(path);
+        map.remove(&(Method::GET, path));
     }
-    map.insert("/api/client/push/register", "D03 APNs / D02");
-    map.insert("/api/client/push/unregister", "D03 APNs / D02");
-    map.insert("/api/devices/phone", "D04 devices / D21 finance");
+    for path in [
+        "/api/todos/daily-panel",
+        "/api/preview/annotations",
+        "/api/preview/annotations/delete",
+    ] {
+        map.remove(&(Method::POST, path));
+    }
+    for path in [
+        "/api/models/limits",
+        "/api/image-models/save",
+        "/api/image-models/delete",
+    ] {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            map.remove(&(method, path));
+        }
+    }
+    map.insert(
+        (Method::POST, "/api/client/push/register"),
+        "D03 APNs / D02",
+    );
+    map.insert(
+        (Method::POST, "/api/client/push/unregister"),
+        "D03 APNs / D02",
+    );
+    map.insert(
+        (Method::POST, "/api/devices/phone"),
+        "D04 devices / D21 finance",
+    );
     map
 }
 // Only the integration fixture supplies an already seeded store. An
@@ -266,7 +306,7 @@ async fn compose(
     let placeholders: Vec<_> = legacy::missing_routes()
         .into_iter()
         .map(|(route, domain)| {
-            unavailable.insert(route.path(), domain);
+            disable_route(&mut unavailable, route.path(), domain);
             route
         })
         .collect();
