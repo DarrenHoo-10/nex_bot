@@ -9,11 +9,9 @@ use crate::{
     },
     http,
 };
-use core_domain::{
-    CoreError, Result,
-    domains::identity::{Key, Vault},
-    ports::Call,
-};
+use core_domain::domains::identity::Key;
+use core_domain::{CoreError, Result, domains::identity::Vault, ports::Call};
+use core_service::compose::{admission, workspace_paths};
 use core_store::postgres::{Permit, PgStore};
 use serde::Deserialize;
 use std::{
@@ -60,49 +58,78 @@ pub struct Application {
     pub internal: http::AppState,
 }
 impl Application {
-    pub async fn serve(self, public: TcpListener, internal: TcpListener) -> io::Result<()> {
-        if !public.local_addr()?.ip().is_loopback() || !internal.local_addr()?.ip().is_loopback() {
+    #[cfg(test)]
+    async fn serve(self, public: TcpListener, internal: TcpListener) -> io::Result<()> {
+        if !admission::endpoint(public.local_addr()?)
+            || !admission::endpoint(internal.local_addr()?)
+        {
             return Err(io::Error::other("local composition requires loopback"));
         }
-        self.listen(public, internal).await
+        http::supervise_with(
+            &self.public,
+            &[identity::JOBS],
+            self.listen(public, internal),
+        )
+        .await
     }
-    async fn listen<L>(self, public: TcpListener, internal: L) -> io::Result<()>
+
+    async fn bind(self, public: SocketAddr, internal: SocketAddr) -> io::Result<()> {
+        http::supervise_with(&self.public, &[identity::JOBS], async {
+            #[cfg(unix)]
+            if std::env::var_os("CORE_EDGE_INTERNAL_SOCKET").is_some() {
+                let (listener, _socket) =
+                    http::private_socket::bind("CORE_EDGE_INTERNAL_SOCKET").await?;
+                return self
+                    .listen(TcpListener::bind(public).await?, listener)
+                    .await;
+            }
+            let private = TcpListener::bind(internal).await?;
+            self.listen(TcpListener::bind(public).await?, private).await
+        })
+        .await
+    }
+    async fn listen<L>(&self, public: TcpListener, internal: L) -> io::Result<()>
     where
         L: axum::serve::Listener,
         L::Addr: std::fmt::Debug,
     {
         let shutdown = self.public.shutdown.clone();
-        let listeners = serve_pair(
+        serve_pair(
             shutdown.clone(),
             http::serve_tcp(public, crate::router(self.public.clone()), shutdown.clone()),
-            http::serve(internal, crate::internal_router(self.internal), shutdown),
-        );
-        http::supervise_with(&self.public, &[identity::JOBS], listeners).await
+            http::serve(
+                internal,
+                crate::internal_router(self.internal.clone()),
+                shutdown,
+            ),
+        )
+        .await
     }
 }
-const TEMPLATES: &[&str] = &[
-    "/api/bots/avatars/{id}",
-    "/api/bots/lifecycle/operations/{id}",
-    "/api/attachments/{id}",
-    "/api/secrets/{id}",
-    "/api/secrets/{id}/restore",
-    "/api/secrets/{id}/reveal-ticket",
-    "/api/secret-requests/{id}/submit",
-    "/api/secret-requests/{id}/dismiss",
-    "/api/secret-requests/{id}/reveal",
-    "/hooks/github/{monitor}",
-    "/feishu/s/{token}",
-];
-pub async fn assemble(
-    store: PgStore,
-    c: Settings,
-    shutdown: CancellationToken,
-) -> Result<Application> {
-    if c.cut_id.is_nil()
+
+#[cfg(test)]
+async fn assemble(store: PgStore, c: Settings, shutdown: CancellationToken) -> Result<Application> {
+    use core_store::Store;
+    let call = Call {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancel: shutdown.child_token(),
+    };
+    let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
+    if store.read(&job).await?.provider().await?.base != format!("http://{}", c.issuer) {
+        return Err(CoreError::Invalid);
+    }
+    compose(store, c, shutdown).await
+}
+
+async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Result<Application> {
+    if c.wid.is_nil()
+        || c.cut_id.is_nil()
+        || !admission::origin(&c.origin)
+        || !admission::endpoint(c.issuer)
         || c.cut_epoch == 0
         || c.workspace_epoch == 0
-        || !c.workspace.ip().is_loopback()
-        || !c.node.ip().is_loopback()
+        || !admission::endpoint(c.workspace)
+        || !admission::endpoint(c.node)
         || c.workspace == c.node
         || c.issuer == c.workspace
         || c.issuer == c.node
@@ -110,17 +137,18 @@ pub async fn assemble(
         return Err(CoreError::Invalid);
     }
     let mut keys = vec![];
-    for path in [
-        &c.g_to_w, &c.w_to_g, &c.g_to_n, &c.bridge, &c.index, &c.root,
-    ] {
-        let key = Key::load(path)?;
+    for path in [&c.g_to_w, &c.w_to_g, &c.g_to_n, &c.bridge, &c.index] {
+        let (key, _) = admission::key(path)?;
         if keys.iter().any(|other| key.same_as(other)) {
             return Err(CoreError::Invalid);
         }
         keys.push(key);
     }
-    let root = zeroize::Zeroizing::new(std::fs::read(c.root).map_err(|_| CoreError::Invalid)?);
-    let vault = Vault::new(&root, None)?;
+    let (master, root) = admission::key(&c.root)?;
+    if keys.iter().any(|key| key.same_as(&master)) {
+        return Err(CoreError::Invalid);
+    }
+    let vault = Vault::new(&*root, None)?;
     let workspace = Endpoint::Loopback(c.workspace);
     let node = Endpoint::Loopback(c.node);
     #[cfg(unix)]
@@ -138,7 +166,7 @@ pub async fn assemble(
         Backend::new(workspace.clone(), keys[0].clone(), 64)?,
         Backend::new(node, keys[2].clone(), 64)?,
         keys[1].clone(),
-        TEMPLATES,
+        &workspace_paths(),
     )?;
     let legacy = Arc::new(network.accounts());
     let link = Arc::new(bridge::Bridge::new(
@@ -152,7 +180,6 @@ pub async fn assemble(
         cancel: shutdown.child_token(),
     };
     let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
-    job.claim(&store, &call).await?;
     let gateway = Arc::new(Gateway::new(
         store,
         job,
@@ -168,9 +195,6 @@ pub async fn assemble(
             events: link,
         },
     )?);
-    if gateway.read().await?.provider().await?.base != format!("http://{}", c.issuer) {
-        return Err(CoreError::Invalid);
-    }
     let (public, internal) = gateway.install(shutdown);
     let assets = Assets::new(
         c.ui.as_deref(),
@@ -187,6 +211,7 @@ pub async fn assemble(
             "D01 release mirror",
         ),
         (core_wire::domains::dictation::PATH, "D05 dictation"),
+        ("/api/auth/email/continue", "D02 email"),
     ]);
     eprintln!(
         "G unavailable: D01 downloads / D03 APNs / D04 client list / D05 dictation / D18 D20 D21"
@@ -203,40 +228,36 @@ pub async fn start() -> io::Result<()> {
     let c: Settings = serde_json::from_slice(&std::fs::read(file)?).map_err(|_| invalid())?;
     let public = http::listen_addr("CORE_EDGE_ADDR", 8800)?;
     let internal = http::listen_addr("CORE_EDGE_INTERNAL_ADDR", 8802)?;
-    if !public.ip().is_loopback() || !internal.ip().is_loopback() {
-        return Err(invalid());
-    }
-    let public = TcpListener::bind(public).await?;
-    // Bind the return listener after startup validation.
-    let database = zeroize::Zeroizing::new(
-        std::env::var("CORE_EDGE_TEST_DATABASE_URL").map_err(|_| invalid())?,
-    );
-    let url = reqwest::Url::parse(&database).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "postgres" | "postgresql")
-        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        || !url.path().to_ascii_lowercase().contains("test")
-        || url.query().is_some()
+    let endpoints = [public, internal, c.workspace, c.node, c.issuer];
+    if !endpoints.iter().copied().all(admission::endpoint)
+        || endpoints.into_iter().collect::<HashSet<_>>().len() != endpoints.len()
+        || !admission::origin(&c.origin)
     {
         return Err(invalid());
     }
+    #[cfg(unix)]
+    admission::private_address(
+        "CORE_EDGE_INTERNAL_SOCKET",
+        &[c.workspace_socket.as_deref(), c.node_socket.as_deref()],
+    )
+    .map_err(|_| invalid())?;
     let permit = Permit {
         wid: c.wid,
         cut_id: c.cut_id,
         cut_epoch: c.cut_epoch,
         revoked: CancellationToken::new(),
     };
-    let store = PgStore::connect(&database, 6, permit)
+    let store = admission::connect(
+        "CORE_EDGE_TEST_DATABASE_URL",
+        permit,
+        admission::Process::Edge(c.issuer),
+    )
+    .await
+    .map_err(|_| invalid())?;
+    let app = compose(store, c, CancellationToken::new())
         .await
-        .map_err(|_| io::Error::other("edge database unavailable"))?;
-    let app = assemble(store, c, CancellationToken::new())
-        .await
-        .map_err(|_| io::Error::other("edge admission failed"))?;
-    #[cfg(unix)]
-    if std::env::var_os("CORE_EDGE_INTERNAL_SOCKET").is_some() {
-        let (listener, _socket) = http::private_socket::bind("CORE_EDGE_INTERNAL_SOCKET").await?;
-        return app.listen(public, listener).await;
-    }
-    app.serve(public, TcpListener::bind(internal).await?).await
+        .map_err(|_| invalid())?;
+    app.bind(public, internal).await
 }
 
 async fn serve_pair(
@@ -264,6 +285,46 @@ async fn serve_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_and_workspace_templates_are_complete() {
+        let paths = workspace_paths();
+        let mut matcher = matchit::Router::new();
+        for path in &paths {
+            matcher.insert(*path, *path).unwrap();
+        }
+        for route in core_service::domains::REGISTRY
+            .iter()
+            .flat_map(|r| r.iter())
+        {
+            let path = route.path();
+            let example = path
+                .split('/')
+                .map(|part| {
+                    if part.starts_with('{') {
+                        "fixture"
+                    } else {
+                        part
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            assert_eq!(*matcher.at(&example).unwrap().value, path);
+        }
+        let mut all: HashSet<_> = paths.into_iter().collect();
+        all.extend(
+            crate::domains::REGISTRY
+                .iter()
+                .flat_map(|r| r.iter().map(http::Route::path)),
+        );
+        let omitted: Vec<_> = core_service::compose::LEGACY
+            .lines()
+            .filter(|l| l.starts_with('/'))
+            .filter_map(|l| l.split_once(' '))
+            .map(|(path, _)| path)
+            .filter(|path| !all.contains(path))
+            .collect();
+        assert!(omitted.is_empty(), "unregistered legacy paths: {omitted:?}");
+    }
     #[tokio::test(start_paused = true)]
     async fn listener_error_waits_for_peer_in_both_directions() {
         for public_fails in [false, true] {

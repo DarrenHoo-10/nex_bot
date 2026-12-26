@@ -235,6 +235,8 @@ pub const ROUTES: &[Route] = &[
     get_route("/api/client/identity"),
     get_route("/api/auth/status"),
     get_route("/api/auth/callback"),
+    #[cfg(feature = "local-compose")]
+    login_route("/api/auth/email/continue"),
     login_route("/api/auth/start"),
     login_route("/api/auth/respond"),
     login_route("/api/auth/poll"),

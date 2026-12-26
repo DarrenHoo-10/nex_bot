@@ -1,5 +1,8 @@
 //! One workspace per process. There is no default account or implicit job grant.
 mod adapters;
+pub mod admission;
+mod legacy;
+pub use legacy::{LEGACY, workspace_paths};
 mod bridge;
 mod devices;
 use crate::{
@@ -19,10 +22,7 @@ use core_domain::{
     legacy_crypto::WorkspaceCipher,
     ports::{Authorize, Call},
 };
-use core_store::{
-    Store,
-    postgres::{Permit, PgStore},
-};
+use core_store::postgres::{Permit, PgStore};
 use core_wire::{
     internal::{RouteTarget, Target},
     public::RouteId,
@@ -46,21 +46,38 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
+const JOBS: &[&[http::jobs::Job]] = &[
+    domains::sync_push::JOBS.split_at(1).0,
+    domains::models::JOBS,
+];
 impl Application {
-    pub async fn serve<L>(self, listener: L) -> io::Result<()>
-    where
-        L: axum::serve::Listener,
-        L::Addr: std::fmt::Debug,
-    {
-        const JOBS: &[&[http::jobs::Job]] = &[
-            domains::sync_push::JOBS.split_at(1).0,
-            domains::models::JOBS,
-        ];
+    #[cfg(feature = "compose-fixtures")]
+    pub async fn serve(self, listener: tokio::net::TcpListener) -> io::Result<()> {
+        if !admission::endpoint(listener.local_addr()?) {
+            return Err(io::Error::other("workspace requires loopback"));
+        }
         http::supervise_with(
             &self.state,
             JOBS,
             http::serve(listener, self.router, self.state.shutdown.clone()),
         )
+        .await
+    }
+    async fn bind(self, addr: SocketAddr) -> io::Result<()> {
+        let shutdown = self.state.shutdown.clone();
+        http::supervise_with(&self.state, JOBS, async move {
+            #[cfg(unix)]
+            if std::env::var_os("CORE_SERVICE_SOCKET").is_some() {
+                let (listener, _socket) = http::private_socket::bind("CORE_SERVICE_SOCKET").await?;
+                return http::serve(listener, self.router, shutdown).await;
+            }
+            http::serve(
+                tokio::net::TcpListener::bind(addr).await?,
+                self.router,
+                shutdown,
+            )
+            .await
+        })
         .await
     }
 }
@@ -176,7 +193,29 @@ fn unavailable() -> HashMap<&'static str, &'static str> {
     map.insert("/api/devices/phone", "D04 devices / D21 finance");
     map
 }
+// Only the integration fixture supplies an already seeded store. An
+// unclaimed or swapped fixture must fail its normal, fenced read here.
+#[cfg(feature = "compose-fixtures")]
 pub async fn assemble(
+    store: PgStore,
+    settings: Settings,
+    shutdown: CancellationToken,
+) -> Result<Application> {
+    use core_store::Store;
+    let job = job_context(&settings.auth).await?;
+    store
+        .read(&job)
+        .await?
+        .sync_head(
+            &settings.public_core,
+            &settings.workspace_core,
+            core_domain::domains::sync_push::now_ms(),
+        )
+        .await?;
+    compose(store, settings, shutdown).await
+}
+
+async fn compose(
     store: PgStore,
     settings: Settings,
     shutdown: CancellationToken,
@@ -191,7 +230,15 @@ pub async fn assemble(
         files_key,
         vault,
     } = settings;
-    if public_core.is_empty()
+    let local = match &auth.endpoint {
+        EdgeEndpoint::Loopback(addr) => admission::endpoint(*addr),
+        #[cfg(unix)]
+        EdgeEndpoint::Unix(path) => path.is_absolute(),
+    };
+    if !local
+        || !admission::origin(&origin)
+        || auth.wid.is_nil()
+        || public_core.is_empty()
         || workspace_core.is_empty()
         || auth.epoch == 0
         || auth.incoming.same_as(&auth.outgoing)
@@ -201,25 +248,7 @@ pub async fn assemble(
         return Err(CoreError::Invalid);
     }
     let job = job_context(&auth).await?;
-    job.claim(
-        &store,
-        &Call {
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-            cancel: shutdown.child_token(),
-        },
-    )
-    .await?;
     let auth = Arc::new(auth);
-    // Validate the job's real PG role and initialized workspace before listening.
-    store
-        .read(&job)
-        .await?
-        .sync_head(
-            &public_core,
-            &workspace_core,
-            core_domain::domains::sync_push::now_ms(),
-        )
-        .await?;
     let owner = core_domain::domains::devices::Owner {
         workspace: "personal".into(),
         user: "local-owner".into(),
@@ -234,7 +263,14 @@ pub async fn assemble(
         cipher,
         store.clone(),
     )?);
-    let unavailable = unavailable();
+    let mut unavailable = unavailable();
+    let placeholders: Vec<_> = legacy::missing_routes()
+        .into_iter()
+        .map(|(route, domain)| {
+            unavailable.insert(route.path(), domain);
+            route
+        })
+        .collect();
     let missing: std::collections::BTreeSet<_> = unavailable.values().copied().collect();
     eprintln!(
         "W unavailable: {} / D03 state projections / D18-D21 / D23-D27",
@@ -258,11 +294,11 @@ pub async fn assemble(
     .with_service(links.files(files_key))
     .with_service(domains::identity::Avatars(links))
     .with_unavailable(unavailable);
-    let router = crate::router(state.clone()).merge(http::with_request_ids(bridge::router(
-        state.clone(),
-        job,
-        bridge,
-    )));
+    let mut routes = domains::REGISTRY.to_vec();
+    routes.push(&placeholders);
+    let router = http::router(&routes, state.clone()).merge(http::with_request_ids(
+        bridge::router(state.clone(), job, bridge),
+    ));
     Ok(Application { state, router })
 }
 
@@ -287,13 +323,20 @@ pub async fn start() -> io::Result<()> {
     let invalid = || io::Error::other("invalid workspace startup configuration");
     let file = std::env::var_os("CORE_SERVICE_CONFIG").ok_or_else(invalid)?;
     let c: Config = serde_json::from_slice(&std::fs::read(file)?).map_err(|_| invalid())?;
-    if c.wid.is_nil()
+    let addr = http::listen_addr("CORE_SERVICE_ADDR", 8801)?;
+    if !admission::endpoint(addr)
+        || addr == c.edge_internal
+        || !admission::origin(&c.origin)
+        || c.wid.is_nil()
         || c.cut_id.is_nil()
         || c.cut_epoch == 0
-        || !c.edge_internal.ip().is_loopback()
+        || !admission::endpoint(c.edge_internal)
     {
         return Err(invalid());
     }
+    #[cfg(unix)]
+    admission::private_address("CORE_SERVICE_SOCKET", &[c.edge_internal_socket.as_deref()])
+        .map_err(|_| invalid())?;
     let shutdown = CancellationToken::new();
     let permit = Permit {
         wid: c.wid,
@@ -301,32 +344,17 @@ pub async fn start() -> io::Result<()> {
         cut_epoch: c.cut_epoch,
         revoked: CancellationToken::new(),
     };
-    let database = zeroize::Zeroizing::new(
-        std::env::var("CORE_SERVICE_TEST_DATABASE_URL").map_err(|_| invalid())?,
-    );
-    let url = reqwest::Url::parse(&database).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "postgres" | "postgresql")
-        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        || !url.path().to_ascii_lowercase().contains("test")
-        || url.query().is_some()
-    {
-        return Err(invalid());
-    }
-    let store = PgStore::connect(&database, 8, permit)
-        .await
-        .map_err(|_| io::Error::other("workspace database unavailable"))?;
-    let keys = |p: &PathBuf| Key::load(p).map_err(|_| invalid());
+    let keys = |p: &PathBuf| admission::key(p).map(|v| v.0).map_err(|_| invalid());
     let incoming = keys(&c.incoming)?;
     let outgoing = keys(&c.outgoing)?;
     let bridge = keys(&c.bridge)?;
-    let master = keys(&c.workspace_key)?;
+    let (master, root) = admission::key(&c.workspace_key).map_err(|_| invalid())?;
     if [&incoming, &outgoing, &bridge]
         .iter()
         .any(|k| master.same_as(k))
     {
         return Err(invalid());
     }
-    let root = zeroize::Zeroizing::new(std::fs::read(c.workspace_key)?);
     let endpoint = EdgeEndpoint::Loopback(c.edge_internal);
     #[cfg(unix)]
     let endpoint = match c.edge_internal_socket {
@@ -334,7 +362,14 @@ pub async fn start() -> io::Result<()> {
         Some(_) => return Err(invalid()),
         None => endpoint,
     };
-    let app = assemble(
+    let store = admission::connect(
+        "CORE_SERVICE_TEST_DATABASE_URL",
+        permit,
+        admission::Process::Workspace,
+    )
+    .await
+    .map_err(|_| invalid())?;
+    let app = compose(
         store,
         Settings {
             auth: WorkspaceAuth {
@@ -348,22 +383,13 @@ pub async fn start() -> io::Result<()> {
             public_core: c.core_id,
             workspace_core: c.workspace_core_id,
             origin: c.origin,
-            cipher: Arc::new(WorkspaceCipher::from_root(&root, None).map_err(|_| invalid())?),
-            files_key: WorkspaceCipher::from_root(&root, None).map_err(|_| invalid())?,
-            vault: VaultKey::from_root(&root, None).map_err(|_| invalid())?,
+            cipher: Arc::new(WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?),
+            files_key: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
+            vault: VaultKey::from_root(&*root, None).map_err(|_| invalid())?,
         },
         shutdown,
     )
     .await
     .map_err(|_| io::Error::other("workspace admission failed"))?;
-    #[cfg(unix)]
-    if std::env::var_os("CORE_SERVICE_SOCKET").is_some() {
-        let (listener, _socket) = http::private_socket::bind("CORE_SERVICE_SOCKET").await?;
-        return app.serve(listener).await;
-    }
-    let addr = http::listen_addr("CORE_SERVICE_ADDR", 8801)?;
-    if !addr.ip().is_loopback() {
-        return Err(invalid());
-    }
-    app.serve(tokio::net::TcpListener::bind(addr).await?).await
+    app.bind(addr).await
 }

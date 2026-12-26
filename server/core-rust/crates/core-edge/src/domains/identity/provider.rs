@@ -287,6 +287,7 @@ impl ProviderClient {
         })
     }
     /// Only the explicit isolated deployment can substitute a local issuer.
+    #[cfg(feature = "local-compose")]
     pub(crate) fn loopback(addr: std::net::SocketAddr) -> Result<Self> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(CoreError::Invalid);

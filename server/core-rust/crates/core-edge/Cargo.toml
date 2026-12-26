@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+local-compose = ["dep:core-service"]
+
 [lints]
 workspace = true
 
 [dependencies]
+core-service = { path = "../core-service", optional = true, features = ["local-compose"] }
 brotli = "8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 percent-encoding = "2"
@@ -39,7 +43,7 @@ libc.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
-core-service = { path = "../core-service" }
+core-service = { path = "../core-service", features = ["compose-fixtures"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = "=0.29.0"
 tower.workspace = true

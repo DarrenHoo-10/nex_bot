@@ -1,3 +1,4 @@
+#[cfg(feature = "local-compose")]
 pub mod compose;
 pub mod domains;
 #[path = "../../../http/mod.rs"]

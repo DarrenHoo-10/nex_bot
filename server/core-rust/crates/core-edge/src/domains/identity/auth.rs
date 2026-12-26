@@ -287,6 +287,14 @@ impl http::RequestAuth for PublicAuth {
                 .await?;
             // Legacy routing is not permission to run an edge-local user action.
             if matches!(resolved, Resolved::Old(_)) {
+                #[cfg(feature = "local-compose")]
+                if route.0 == core_wire::domains::dictation::PATH {
+                    return Err(CoreError::Legacy {
+                        status: 503,
+                        message: "D05 dictation 服务不可用".into(),
+                        code: Some("domain_unavailable"),
+                    });
+                }
                 return Err(if route.0 == "/api/{*path}" {
                     CoreError::NotFound
                 } else {

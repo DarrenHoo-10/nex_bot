@@ -334,6 +334,23 @@ async fn scenario(db: Database, end: End) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    let mut tx = gstore.write(&ctx, &f).await.unwrap();
+    tx.register_resource(
+        "ext",
+        &core_domain::legacy_digest::hash("fixture-ext"),
+        &core_store::domains::identity::Resource {
+            destination: RouteTarget {
+                wid: primary,
+                target: Target::Workspace,
+            },
+            version: 1,
+            principal: "external".into(),
+        },
+        now() + 60000,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     let root = core_domain::domains::identity::random::<32>().unwrap();
     let wcfg = workspace::Settings {
         auth: WorkspaceAuth {
@@ -389,6 +406,28 @@ async fn scenario(db: Database, end: End) {
             .await
             .unwrap()
             .status(),
+        401
+    );
+    let old_d05 = get("/api/dictation/stream")
+        .bearer_auth("old-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_d05.status(), 503);
+    assert!(old_d05.text().await.unwrap().contains("D05"));
+    assert_eq!(
+        get("/api/dictation/stream").send().await.unwrap().status(),
+        401
+    );
+    let ext = get("/api/ext/v1/tasks/task1")
+        .bearer_auth("fixture-ext")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext.status(), 503);
+    assert!(ext.text().await.unwrap().contains("D22"));
+    assert_eq!(
+        get("/api/cli-agents/stream").send().await.unwrap().status(),
         401
     );
     let post = |path: &str| client.post(format!("{origin}{path}"));
@@ -482,6 +521,14 @@ async fn scenario(db: Database, end: End) {
     assert_eq!(denied.status(), 401);
     for (path, domain) in [
         ("/api/client/update", "D01"),
+        ("/api/cli-agents/stream", "D25"),
+        ("/api/cli-agents/accounts", "D24"),
+        ("/api/memory/items", "D27"),
+        ("/api/memory/library/book", "D26"),
+        ("/api/bots/collaborations", "D23"),
+        ("/api/feishu/accounts", "D19"),
+        ("/api/wecom", "D20"),
+        ("/api/finance/models", "D21"),
         ("/api/dictation/stream", "D05"),
         ("/api/jobs/detail", "D12"),
         ("/api/routines/occurrence", "D11"),
@@ -492,6 +539,12 @@ async fn scenario(db: Database, end: End) {
     }
     for (path, domain) in [
         ("/api/devices/phone", "D04"),
+        ("/api/cancel", "D08"),
+        ("/api/cli-agents/attach", "D25"),
+        ("/api/cli-agents/images", "D25"),
+        ("/api/feishu/stickers/import", "D19"),
+        ("/api/feishu/stickers/create", "D19"),
+        ("/api/resume", "D08"),
         ("/api/bots/avatars", "D06"),
         ("/api/approvals", "D09"),
         ("/api/todos/save", "D10"),
