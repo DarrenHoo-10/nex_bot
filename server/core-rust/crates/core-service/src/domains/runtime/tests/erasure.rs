@@ -184,3 +184,38 @@ async fn direct_forget_and_late_publication_share_the_same_transcript_fence() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn compacted_out_message_removes_descendant_summaries_without_an_exact_match() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,MESSAGES).await;
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+          INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms) VALUES
+            (app.current_wid(),'c',1,'sum','root',1,'summary','{"from":0,"through":0,"content":[{"type":"text","text":"PRIVATE-1"}]}',1),
+            (app.current_wid(),'c',2,'handover','sum',1,'handover','{"history_through":1,"from":0,"through":1,"summary":"PRIVATE-2",
+               "source_first_id":"root","source_first_ms":0,"source_last_id":"sum","source_last_ms":1,
+               "checkpoint":"cp","keep_from":"sum"}',2),
+            (app.current_wid(),'c',3,'last','handover',1,'summary','{"history_through":2,"from":0,"through":2,"content":[{"type":"text","text":"PRIVATE-3"}]}',3);
+          UPDATE app.session_checkpoint SET through=3,branch_head='last',summary_id='last';
+          UPDATE app.session_branch SET head_id='last';"#).await;
+        erase(&db,&d,true,&["sum","handover","last"]).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn no_event_hit_preserves_an_unrelated_excerpt() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,MESSAGES).await;
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+          INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref) VALUES
+            (app.current_wid(),'c',1,'kept','root',1,'notice','{"role":"user","content":[{"type":"text","text":"kept"}]}',1,'message:another'),
+            (app.current_wid(),'c',2,'clip','kept',1,'excerpt','{"target_id":"kept","content":[{"type":"text","text":"KEEP-CLIP"}]}',2,NULL);
+          UPDATE app.session_checkpoint SET through=2,branch_head='clip';
+          UPDATE app.session_branch SET head_id='clip';"#).await;
+        erase(&db,&d,true,&[]).await;
+        let value=d.store.read(&d.ctx).await.unwrap().search_history("b","entry:clip",&Local).await.unwrap();
+        assert!(value.to_string().contains("KEEP-CLIP"));
+    }).await;
+}
