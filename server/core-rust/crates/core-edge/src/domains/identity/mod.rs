@@ -119,6 +119,7 @@ impl Gateway {
         let (core_id, origin) = public;
         let url = url::Url::parse(origin).map_err(|_| CoreError::Invalid)?;
         if !matches!(ctx.principal(), core_domain::access::Principal::Job(_))
+            || !bindings.protection.is_edge_writer(ctx.wid())
             || core_id.is_empty()
             || url.origin().ascii_serialization() != origin
             || !matches!(url.scheme(), "https" | "http")

@@ -1,5 +1,7 @@
 //! Sync-before-commit protection for the edge and workspace writers.
 //! A frame is an intent. The matching PG row proves business commit.
+#[cfg(test)]
+mod verification;
 use super::*;
 use crate::{WriteTx, events::Committed};
 use std::{
@@ -158,6 +160,19 @@ pub fn scan(
         let mut len = [0; 4];
         file.read_exact(&mut len).map_err(io)?;
         let n = u32::from_be_bytes(len) as usize;
+        if n == 0 {
+            let mut remaining = available - 4;
+            let mut zeros = [0u8; 4096];
+            while remaining > 0 {
+                let size = remaining.min(zeros.len() as u64) as usize;
+                file.read_exact(&mut zeros[..size]).map_err(io)?;
+                if zeros[..size].iter().any(|&b| b != 0) {
+                    return Err(CoreError::Invalid);
+                }
+                remaining -= size as u64;
+            }
+            return Ok(Tail::Incomplete(start));
+        }
         if !(1..=4096).contains(&n) {
             return Err(CoreError::Invalid);
         }
@@ -229,6 +244,9 @@ impl State {
 pub struct ProtectionLog {
     cut: Uuid,
     workspace: Option<Uuid>,
+    wid: Uuid,
+    read_only: bool,
+    tail: Tail,
     state: Arc<Lock<State>>,
     journal: Arc<Lock<Journal>>,
 }
@@ -239,70 +257,123 @@ impl ProtectionLog {
             Some(w) => format!("workspace-{cut}-{w}.log"),
         })
     }
-    pub fn open(dir: &Path, cut: Uuid) -> Result<Self> {
-        Self::open_scoped(dir, cut, None, true)
+    pub fn open(dir: &Path, cut: Uuid, edge_wid: Uuid) -> Result<Self> {
+        Self::open_scoped(dir, cut, edge_wid, None, true)
     }
     pub fn open_workspace(dir: &Path, cut: Uuid, wid: Uuid) -> Result<Self> {
-        Self::open_scoped(dir, cut, Some(wid), true)
+        Self::open_scoped(dir, cut, wid, Some(wid), true)
     }
+    /// Read-only W verification. An edge caller must supply the edge wid
+    /// through open_existing_edge. Never infer scope from a journal.
     pub fn open_existing(dir: &Path, cut: Uuid, workspace: Option<Uuid>) -> Result<Self> {
-        Self::open_scoped(dir, cut, workspace, false)
+        Self::open_scoped(
+            dir,
+            cut,
+            workspace.ok_or(CoreError::Invalid)?,
+            workspace,
+            false,
+        )
     }
-    fn open_scoped(dir: &Path, cut: Uuid, workspace: Option<Uuid>, create: bool) -> Result<Self> {
+    pub fn open_existing_edge(dir: &Path, cut: Uuid, edge_wid: Uuid) -> Result<Self> {
+        Self::open_scoped(dir, cut, edge_wid, None, false)
+    }
+    pub fn tail(&self) -> Tail {
+        self.tail
+    }
+    fn open_scoped(
+        dir: &Path,
+        cut: Uuid,
+        wid: Uuid,
+        workspace: Option<Uuid>,
+        create: bool,
+    ) -> Result<Self> {
         let io = |_| CoreError::Busy;
         let meta = dir.symlink_metadata().map_err(io)?;
-        if !dir.is_absolute()
-            || !meta.is_dir()
-            || cut.is_nil()
-            || workspace.is_some_and(|w| w.is_nil())
-        {
+        if !dir.is_absolute() || !meta.is_dir() || cut.is_nil() || wid.is_nil() {
             return Err(CoreError::Invalid);
         }
         let path = Self::path(dir, cut, workspace);
         let mut options = OpenOptions::new();
         options
             .read(true)
-            .write(true)
+            .write(create)
             .create(create)
             .truncate(false);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let directory = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
             if meta.permissions().mode() & 0o077 != 0 {
                 return Err(CoreError::Forbidden);
             }
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)
+                .map_err(io)?;
+            let opened = directory.metadata().map_err(io)?;
+            if !opened.is_dir()
+                || opened.mode() & 0o077 != 0
+                || opened.dev() != meta.dev()
+                || opened.ino() != meta.ino()
+            {
+                return Err(CoreError::Forbidden);
+            }
+            directory
+        };
         if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
             return Err(CoreError::Forbidden);
         }
         let mut file = options.open(path).map_err(io)?;
-        file.try_lock().map_err(|_| CoreError::Busy)?;
+        let m = file.metadata().map_err(io)?;
+        if !m.is_file() {
+            return Err(CoreError::Forbidden);
+        }
+        if create {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }
+        .map_err(|_| CoreError::Busy)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let m = file.metadata().map_err(io)?;
             if m.permissions().mode() & 0o077 != 0 || m.nlink() != 1 {
                 return Err(CoreError::Forbidden);
             }
-            File::open(dir).and_then(|f| f.sync_all()).map_err(io)?;
+            if create {
+                directory.sync_all().map_err(io)?;
+            }
         }
         let mut state = State::default();
-        if let Tail::Incomplete(offset) = scan(&mut file, cut, |r| {
-            if r.action.edge() != workspace.is_none() || workspace.is_some() && r.wid != workspace {
+        let tail = scan(&mut file, cut, |r| {
+            // Legacy edge records lack both identifiers. Keep their deny
+            // entries, but never infer a negative commit from such a frame.
+            if r.action.edge() != workspace.is_none()
+                || r.wid.is_some_and(|id| id != wid)
+                || workspace.is_some() && r.wid.is_none()
+            {
                 return Err(CoreError::Invalid);
             }
             state.index(r);
             Ok(())
-        })? {
+        })?;
+        if create && let Tail::Incomplete(offset) = tail {
             file.set_len(offset)
                 .and_then(|_| file.sync_all())
                 .map_err(io)?;
             eprintln!("WARN: truncated incomplete final protection record");
         }
-        file.sync_all().map_err(io)?;
+        if create {
+            file.sync_all().map_err(io)?;
+        }
         Ok(Self {
             cut,
+            wid,
+            read_only: !create,
+            tail,
             workspace,
             state: Arc::new(Lock::new(state)),
             journal: Arc::new(Lock::new(Journal {
@@ -312,9 +383,12 @@ impl ProtectionLog {
         })
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub fn memory(cut: Uuid) -> Self {
+    pub fn memory(cut: Uuid, wid: Uuid) -> Self {
         Self {
             cut,
+            wid,
+            read_only: false,
+            tail: Tail::Complete,
             workspace: None,
             state: Default::default(),
             journal: Default::default(),
@@ -327,10 +401,13 @@ impl ProtectionLog {
     pub fn cut_id(&self) -> Uuid {
         self.cut
     }
+    pub fn is_edge_writer(&self, wid: Uuid) -> bool {
+        !self.read_only && self.workspace.is_none() && self.wid == wid && !wid.is_nil()
+    }
     /// Durable intents, including operations that crashed before PG commit.
     /// Absence of a receipt while PG is offline is not proof of deletion.
     pub fn operation(&self, wid: Uuid, operation_id: &str) -> Result<Vec<Record>> {
-        if self.workspace.is_some_and(|scope| scope != wid) {
+        if self.wid != wid {
             return Err(CoreError::Forbidden);
         }
         if wid.is_nil() || !valid_id(operation_id) {
@@ -368,7 +445,7 @@ impl ProtectionLog {
         Ok(())
     }
     fn records(&self, wid: Uuid, operation: &str, changes: Vec<Protection>) -> Result<Vec<Record>> {
-        if self.workspace.is_some_and(|w| w != wid) || !valid_id(operation) {
+        if self.read_only || self.wid != wid || !valid_id(operation) {
             return Err(CoreError::Invalid);
         }
         let mut unique = HashSet::new();
@@ -464,6 +541,89 @@ impl ProtectionLog {
         .map_err(|_| CoreError::Busy)?
     }
 }
+/// Missing evidence is conclusive only in a frozen, matching cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitStatus {
+    Committed,
+    NotCommitted,
+    Unverifiable,
+}
+impl ProtectionLog {
+    async fn sealed(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        operation: &str,
+        ids: &[&str],
+    ) -> Result<HashSet<String>> {
+        let table = if self.workspace.is_some() {
+            "app.protection_commit"
+        } else {
+            "control.protection_commit"
+        };
+        let query = format!(
+            "SELECT event_id FROM {table} WHERE wid=app.current_wid() AND cut_id=$1
+            AND operation_id=$2 AND sealed AND event_id=ANY($3)"
+        );
+        Ok(sqlx::query_scalar(&query)
+            .bind(self.cut)
+            .bind(operation)
+            .bind(ids)
+            .fetch_all(conn)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Use the pinned runtime/edge pool. Active PgRead leases cannot be
+    /// acquired after freeze. Read authority and seals in one MVCC snapshot.
+    pub async fn reconcile(&self, pool: &sqlx::PgPool, record: &Record) -> CommitStatus {
+        self.verify_record(pool, record)
+            .await
+            .unwrap_or(CommitStatus::Unverifiable)
+    }
+
+    async fn verify_record(&self, pool: &sqlx::PgPool, record: &Record) -> Result<CommitStatus> {
+        let op = record.operation_id.as_deref().ok_or(CoreError::Invalid)?;
+        if record.wid != Some(self.wid)
+            || record.cut_id != self.cut
+            || record.action.edge() != self.workspace.is_none()
+            || record.digest()? != record.event_id
+            || !self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Busy)?
+                .events
+                .contains(&record.event_id)
+        {
+            return Err(CoreError::Invalid);
+        }
+        let mut tx = pool.begin().await.map_err(db_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        sqlx::query("SELECT set_config('app.wid',$1,true),set_config('statement_timeout','2s',true),set_config('lock_timeout','200ms',true)")
+            .bind(self.wid.to_string()).execute(&mut *tx).await.map_err(db_error)?;
+        let (allowed,frozen):(bool,bool)=sqlx::query_as("SELECT control.allowed(app.current_wid(),ARRAY[$1::text]),control.protection_frozen($2)")
+            .bind(if record.action.edge(){"edge"}else{"runtime"}).bind(self.cut)
+            .fetch_one(&mut *tx).await.map_err(db_error)?;
+        if !allowed {
+            return Err(CoreError::Forbidden);
+        }
+        let sealed = self
+            .sealed(&mut tx, op, &[record.event_id.as_str()])
+            .await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(if sealed.contains(&record.event_id) {
+            CommitStatus::Committed
+        } else if frozen {
+            CommitStatus::NotCommitted
+        } else {
+            CommitStatus::Unverifiable
+        })
+    }
+}
 impl crate::postgres::PgRead {
     /// Only return durable records with a matching committed seal in this
     /// workspace and cut. A database failure remains an error.
@@ -473,25 +633,8 @@ impl crate::postgres::PgRead {
         operation_id: &str,
     ) -> Result<Vec<Record>> {
         let mut records = log.operation(self.context().wid(), operation_id)?;
-        let ids: Vec<_> = records.iter().map(|r| &r.event_id).collect();
-        let table = if log.workspace.is_some() {
-            "app.protection_commit"
-        } else {
-            "control.protection_commit"
-        };
-        let query = format!(
-            "SELECT event_id FROM {table} WHERE wid=app.current_wid() AND cut_id=$1
-            AND operation_id=$2 AND sealed AND event_id=ANY($3)"
-        );
-        let sealed: HashSet<String> = sqlx::query_scalar(&query)
-            .bind(log.cut)
-            .bind(operation_id)
-            .bind(ids)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?
-            .into_iter()
-            .collect();
+        let ids: Vec<_> = records.iter().map(|r| r.event_id.as_str()).collect();
+        let sealed = log.sealed(self.connection(), operation_id, &ids).await?;
         records.retain(|record| sealed.contains(&record.event_id));
         Ok(records)
     }
@@ -542,11 +685,12 @@ mod tests {
     use super::*;
     #[test]
     fn lookups_do_not_wait_on_the_append_lock() {
-        let log = ProtectionLog::memory(Uuid::new_v4());
+        let wid = Uuid::new_v4();
+        let log = ProtectionLog::memory(Uuid::new_v4(), wid);
         let _writing = log.journal.lock().unwrap();
         assert!(log.state.try_lock().is_ok());
         assert!(log.check(&hash("other")).is_ok());
-        assert!(log.operation(Uuid::new_v4(), "op").unwrap().is_empty());
+        assert!(log.operation(wid, "op").unwrap().is_empty());
     }
     #[tokio::test]
     async fn a_protection_without_a_commit_survives_restart() {
@@ -559,9 +703,9 @@ mod tests {
             builder.mode(0o700);
         }
         builder.create(&dir).unwrap();
-        let log = ProtectionLog::open(&dir, cut).unwrap();
-        let value = hash("synthetic");
         let wid = Uuid::new_v4();
+        let log = ProtectionLog::open(&dir, cut, wid).unwrap();
+        let value = hash("synthetic");
         log.append(
             log.records(
                 wid,
@@ -573,7 +717,7 @@ mod tests {
         .await
         .unwrap();
         drop(log);
-        let log = ProtectionLog::open(&dir, cut).unwrap();
+        let log = ProtectionLog::open(&dir, cut, wid).unwrap();
         assert_eq!(log.check(&value), Err(CoreError::Unauthorized));
         drop(log);
         let path = dir.join(format!("identity-{cut}.log"));
@@ -583,7 +727,7 @@ mod tests {
             .unwrap()
             .write_all(&[1])
             .unwrap();
-        let log = ProtectionLog::open(&dir, cut).unwrap();
+        let log = ProtectionLog::open(&dir, cut, wid).unwrap();
         assert_eq!(log.check(&value), Err(CoreError::Unauthorized));
         let next = hash("next");
         let before = std::fs::metadata(&path).unwrap().len();
@@ -601,7 +745,7 @@ mod tests {
         let mut bad = std::fs::read(&path).unwrap();
         bad[6] ^= 1;
         std::fs::write(&path, bad).unwrap();
-        assert!(ProtectionLog::open(&dir, cut).is_err());
+        assert!(ProtectionLog::open(&dir, cut, wid).is_err());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
@@ -622,7 +766,7 @@ mod commit_tests {
             let builder=&mut std::fs::DirBuilder::new();
             #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
             builder.create(&dir).unwrap();
-            let public=ProtectionLog::open(&dir,db.cut).unwrap();
+            let public=ProtectionLog::open(&dir,db.cut,db.wid).unwrap();
             let log=ProtectionLog::open_workspace(&dir,db.cut,db.wid).unwrap();
             let store=db.store().await;
             let ctx=crate::test_support::workspace(db.wid,1).0;

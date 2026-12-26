@@ -399,7 +399,7 @@ async fn fixture_settings(
             events,
             legacy: legacy_accounts,
             devices: Arc::new(Dependencies),
-            protection: ProtectionLog::memory(db.cut),
+            protection: ProtectionLog::memory(db.cut, db.wid),
             index_key: key(5),
         },
     )
