@@ -203,6 +203,20 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub async fn confirm_browser_exchange(
+        &mut self,
+        id: &str,
+        login: &str,
+        kind: &str,
+    ) -> Result<()> {
+        let changed=sqlx::query("UPDATE control.identity_effect SET state='done',updated_at=$4
+          WHERE wid=app.current_wid() AND id=$1 AND ref=$2 AND kind=$3 AND state IN ('sending','unknown')")
+          .bind(id).bind(login).bind(kind).bind(now()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if changed != 1 {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
     pub async fn close_login(&mut self, id: &str) -> Result<()> {
         let w = self.context().wid();
         let sql = "UPDATE control.login_transactions SET status='denied',secret_ref=NULL,version=version+1

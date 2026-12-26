@@ -16,6 +16,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+mod contention;
 mod csp;
 mod delivery;
 mod resolution;
@@ -1966,7 +1967,7 @@ async fn fresh_login_and_rotation_share_validation_and_enroll_only_new_legacy_su
     .await
 }
 #[tokio::test]
-async fn browser_double_callback_and_failed_issuance_revoke() {
+async fn browser_double_callback_and_only_definitive_issuance_failure_revokes() {
     isolated(|db| async move {
         let f = fixture(&db).await;
         let (_, p) = run(
@@ -2000,7 +2001,7 @@ async fn browser_double_callback_and_failed_issuance_revoke() {
         assert_eq!(r["error"], "登录事务已使用，请重新登录");
         inject(&f, 10);
         password_login(&f, "one@example.org", 503).await;
-        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
         let (_, pending) = run(
             &f.public,
             req(
@@ -2040,7 +2041,7 @@ async fn browser_double_callback_and_failed_issuance_revoke() {
             .await;
             assert_eq!(r["error"], "用户中心配置已变化，请重新登录");
         }
-        assert_eq!(f.counts.logout.load(SeqCst), 2);
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
     })
     .await
 }

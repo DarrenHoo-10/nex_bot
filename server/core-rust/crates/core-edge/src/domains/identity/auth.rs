@@ -386,9 +386,12 @@ impl GrantVerifier for InternalAuth {
             id: e.session_id.clone().ok_or(CoreError::Unauthorized)?,
             version: e.session_version.ok_or(CoreError::Unauthorized)?,
         };
-        let mut tx = g.write(call).await?;
-        tx.consume_nonce(&e.nonce, e.deadline).await?;
-        let live = tx
+        // An obsolete version must not burn the nonce for a valid proof.
+        // Validate locally first. Only one caller may pass the subsequent
+        // atomic insert and contact the provider.
+        let live = g
+            .read()
+            .await?
             .primary(None, Some(&session))
             .await?
             .ok_or_else(expired)?;
@@ -396,6 +399,8 @@ impl GrantVerifier for InternalAuth {
             .protection
             .check(&live.digest)
             .map_err(confirmed_failure)?;
+        let mut tx = g.write(call).await?;
+        tx.consume_nonce(&e.nonce, e.deadline).await?;
         tx.commit().await?;
         g.verify_user(live, false, call)
             .await

@@ -166,6 +166,7 @@ impl Gateway {
         }
         let (result, rejected) = self.provider.delete(&upstream, ip).await;
         let mut tx = self.write(call).await?;
+        tx.lock_owner().await?;
         if rejected {
             tx.finish_identity_effect(&id.to_string(), "failed").await?;
             tx.commit().await?;
@@ -214,6 +215,7 @@ impl Gateway {
             .quarantine(wid, id, false, call)
             .await?;
         let mut tx = self.write(call).await?;
+        tx.lock_owner().await?;
         tx.release_isolation(id, wid, evidence).await?;
         tx.commit().await?;
         Ok(())

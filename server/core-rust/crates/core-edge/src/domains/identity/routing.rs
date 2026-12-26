@@ -164,10 +164,11 @@ pub(super) struct Lifetime {
 }
 impl Lifetime {
     pub async fn expired(&self) {
+        let mut busy = false;
         loop {
             tokio::select! {
             _=self.connection.cancelled()=>return,
-            _=tokio::time::sleep(Duration::from_secs(5))=>{}
+            _=tokio::time::sleep(if busy {Duration::from_millis(200)}else{Duration::from_secs(5)})=>{}
             }
             let call = self.connection.operation();
             let verify = async {
@@ -214,7 +215,11 @@ impl Lifetime {
             };
             tokio::select! {
             _=self.connection.cancelled()=>return,
-            result=tokio::time::timeout_at(call.deadline,verify)=>if !matches!(result,Ok(Ok(()))){return}
+            result=tokio::time::timeout_at(call.deadline,verify)=>match result {
+                Ok(Ok(()))=>busy=false,
+                Ok(Err(CoreError::Busy)) if !busy=>busy=true,
+                _=>return,
+            }
             }
         }
     }
