@@ -1,0 +1,220 @@
+use super::{shelf::Chapter, wiki::*, *};
+use regex::Regex;
+use serde_json::json;
+use std::{collections::HashSet, sync::LazyLock};
+
+pub fn edition(c: &Chapter, raw: &Value, policy: &dyn Policy) -> Option<Vec<Value>> {
+    static NUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9]+(?:[.:/-][0-9]+)*%?").unwrap());
+    let valid = |s: &str, n| {
+        !s.trim().is_empty()
+            && units(s) <= n
+            && !s.contains(['\0', '\r', '\n'])
+            && !s.contains("http://")
+            && !s.contains("https://")
+            && !s.contains("```")
+            && !policy.looks_secret(s)
+            && policy.sensitive_words(s).is_empty()
+    };
+    let sections = array(&raw["sections"]);
+    if raw.as_object()?.len() != 1 || !(1..=8).contains(&sections.len()) {
+        return None;
+    }
+    let mut out = vec![];
+    let mut covered = HashSet::new();
+    for s in sections {
+        if s.as_object()?
+            .keys()
+            .any(|k| !matches!(k.as_str(), "heading" | "paragraphs"))
+            || array(&s["paragraphs"]).is_empty()
+        {
+            return None;
+        }
+        if let Some(h) = s.get("heading")
+            && h != ""
+        {
+            let t = h.as_str()?;
+            if !valid(t, 40) || NUM.is_match(t) {
+                return None;
+            }
+            out.push(json!({"kind":"heading","text":t,"sourceIds":[]}))
+        }
+        for p in array(&s["paragraphs"]) {
+            let t = p["text"].as_str()?;
+            if p.as_object()?.len() != 2
+                || !valid(t, 600)
+                || array(&p["refs"]).is_empty()
+                || out.len() >= 32
+            {
+                return None;
+            }
+            let mut refs = vec![];
+            let mut numbers = HashSet::new();
+            for r in array(&p["refs"]) {
+                let i = usize::try_from(r.as_u64()?).ok()?.checked_sub(1)?;
+                let source = c.sources.get(i)?;
+                if !refs.contains(&&source["id"]) {
+                    refs.push(&source["id"])
+                }
+                numbers.extend(
+                    NUM.find_iter(string(&source["content"]))
+                        .map(|m| m.as_str()),
+                );
+                covered.insert(i);
+            }
+            if NUM.find_iter(t).any(|n| !numbers.contains(n.as_str())) {
+                return None;
+            }
+            out.push(json!({"kind":"paragraph","text":t,"sourceIds":refs}))
+        }
+    }
+    (covered.len() == c.sources.len()).then_some(out)
+}
+#[derive(PartialEq, Eq)]
+pub struct Line {
+    pub chunk: i64,
+    pub line: i64,
+    pub text: String,
+}
+impl Vector {
+    pub fn valid(&self) -> bool {
+        !self.model.is_empty()
+            && !self.values.is_empty()
+            && self.values.iter().all(|x| x.is_finite())
+            && self.values.iter().any(|x| *x != 0.0)
+    }
+}
+pub fn lines(
+    title: &str,
+    summary: &str,
+    aliases: &[Value],
+    body: Option<&str>,
+    policy: &dyn Policy,
+) -> Vec<Line> {
+    let mut parts = vec![title];
+    parts.extend(aliases.iter().map(string));
+    parts.push(summary);
+    parts.retain(|v| !v.is_empty());
+    let mut lines = std::iter::once(parts.join("\n"))
+        .chain(parts.into_iter().map(String::from))
+        .enumerate()
+        .map(|(i, text)| Line {
+            chunk: -1,
+            line: i as i64,
+            text,
+        })
+        .collect::<Vec<_>>();
+    if let Some(content) = body {
+        for (i, c) in chunks::chunks(content).iter().enumerate() {
+            lines.extend(chunks::embed_lines(&c.content).into_iter().enumerate().map(
+                |(j, text)| Line {
+                    chunk: i as i64,
+                    line: j as i64,
+                    text,
+                },
+            ));
+        }
+    }
+    lines.retain(|l| {
+        !l.text.is_empty() && !policy.looks_secret(&l.text) && !policy.permission_memory(&l.text)
+    });
+    lines
+}
+
+/// All adapters below consume the same transaction. No network wait is allowed.
+/// D22 inserts into the external bot inbox, D15 enqueues the memory model only.
+/// Both return a previously recorded receipt when the stable key already exists.
+/// A send with an unknown result remains Pending until reconciliation.
+pub enum Answer {
+    Pending,
+    Unavailable,
+    Failed,
+    Ready(Value),
+}
+pub struct Request<'a> {
+    pub purpose: &'static str,
+    pub key: &'a str,
+    pub bot: &'a str,
+    pub data: &'a Value,
+}
+pub trait Organizer<T>: Send + Sync {
+    fn inbox<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
+    fn model<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
+    /// D25 supplies visible, sanitized turns ordered by (at, turnId). The
+    /// retry upper bound is inclusive. A batch must address a single project.
+    fn turns<'a>(&'a self, tx: &'a mut T, cursor: &'a Cursor) -> Reply<'a, Option<Batch>>;
+    /// Scan D25's active folders in key order. Each tuple is (folder, bot).
+    fn folders<'a>(
+        &'a self,
+        tx: &'a mut T,
+        after: &'a str,
+        limit: i64,
+    ) -> Reply<'a, Vec<(String, String)>>;
+}
+#[derive(Default)]
+pub struct Cursor {
+    pub key: String,
+    pub bot: String,
+    pub covered: (i64, String),
+    pub retry: (i64, String),
+    pub failures: i64,
+    pub limit: usize,
+}
+pub struct Batch {
+    pub project: String,
+    pub turns: Vec<Value>,
+}
+impl Batch {
+    pub fn end(&self, c: &Cursor) -> Result<(i64, String)> {
+        if self.turns.is_empty() || self.turns.len() > c.limit || self.project.trim().is_empty() {
+            return Err(CoreError::Invalid);
+        }
+        let mut prev = c.covered.clone();
+        for t in &self.turns {
+            let next = (
+                t["at"].as_i64().ok_or(CoreError::Invalid)?,
+                text(&t["turnId"], 256)?.to_owned(),
+            );
+            if next <= prev || c.retry.0 != 0 && next > c.retry || !t["ref"].is_string() {
+                return Err(CoreError::Invalid);
+            }
+            prev = next;
+        }
+        Ok(prev)
+    }
+}
+pub fn dependencies(c: &Chapter, bot: &str) -> Vec<String> {
+    let mut keys = HashSet::from([format!("bot:{bot}")]);
+    for m in std::iter::once(&c.material).chain(array(&c.material["evidence"])) {
+        keys.insert(string(&m["item"]["id"]).into());
+        if let Some(b) = m["botId"].as_str().filter(|s| !s.is_empty()) {
+            keys.insert(format!("bot:{b}"));
+        }
+        for r in array(&m["refs"]) {
+            let id = string(&r["id"]);
+            keys.insert(if id.starts_with("episode:") {
+                id.into()
+            } else {
+                format!("message:{id}")
+            });
+            if let Some(k) = r["conversationId"].as_str() {
+                keys.insert(format!("conversation:{k}"));
+            }
+        }
+    }
+    keys.into_iter().collect()
+}
+pub fn eligible(c: &Chapter, policy: &dyn Policy) -> bool {
+    let m = &c.material;
+    m["composeBot"].is_string()
+        && m["item"]["scope"] != "restricted"
+        && (2..=24).contains(&c.sources.len())
+        && (m["item"]["kind"] == "topic" || m["item"]["origin"] == "nexagent")
+        && array(&m["evidence"]).iter().all(|e| {
+            e["item"]["scope"] != "restricted"
+                && (m["item"]["scope"] != "bot" || m["botId"] == e["botId"])
+        })
+        && std::iter::once(c.title.as_str())
+            .chain(c.sources.iter().map(|s| string(&s["content"])))
+            .all(|v| !policy.looks_secret(v) && policy.sensitive_words(v).is_empty())
+}

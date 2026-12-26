@@ -1,0 +1,218 @@
+use super::{content::*, edit::*, shelf::Inventory, wiki::*, *};
+use crate::legacy_crypto::WorkspaceCipher;
+use serde_json::json;
+struct Rules;
+impl Policy for Rules {
+    fn sensitive_words(&self, s: &str) -> Vec<String> {
+        if s.contains("隐私") {
+            vec!["隐私".into()]
+        } else {
+            vec![]
+        }
+    }
+    fn looks_secret(&self, s: &str) -> bool {
+        s.contains("FAKE_KEY")
+    }
+    fn permission_memory(&self, s: &str) -> bool {
+        s.contains("永久放行")
+    }
+}
+#[test]
+fn block_ids_are_legacy_utf16_and_stable() {
+    let chapter = anchor(json!(["wiki-page", "书", "doc"]));
+    assert_eq!(chapter, "dff5ec2898d5440bf6db91af00445dd7");
+    let b = blocks("**你好**。", &[]);
+    assert_eq!(
+        revision(&chapter, "workspace", &b),
+        "392196c1807c5a59173ea3e73900120c"
+    );
+    assert_eq!(
+        identify(&chapter, b)[0]["id"],
+        "12e745ce7b13f3bd6a66efce8b91d9df"
+    );
+    assert_eq!(units("😀汉"), 3);
+    assert_eq!(clip("😀汉", 1), "");
+    let md = "# 一级\r\n\r\n- [ ] 甲\n- [ ] 乙\n\n> [!NOTE] 示例\n\n| 名 | 值 |\n| --- | --- |\n| A | 3 |\n\n~~~模板\n字\n~~~";
+    let b = blocks(md, &["s".into()]);
+    assert_eq!(
+        b.iter().map(|v| string(&v["kind"])).collect::<Vec<_>>(),
+        ["heading", "checklist", "callout", "table", "template"]
+    );
+    assert_eq!(block_text(&b[3]), "名 值 A 3");
+    assert_eq!(b[0]["sourceIds"], json!([]));
+    assert_eq!(b[4]["sourceIds"], json!(["s"]));
+}
+#[test]
+fn graph_and_chunk_locations_exclude_code_from_links() {
+    let md = "# 首章\n正文\n\n## 细节\n- 甲\n  乙\n- 丙\n\n```\n[[code]]\n```\n[[doc|标签]] [[doc]] `[[inline]]` [[/file]] [[miss]]";
+    let blocks = chunks::chunks(md);
+    assert_eq!(blocks[1].heading, "首章 > 细节");
+    assert_eq!((blocks[1].start, blocks[1].end), (5, 6));
+    assert!(
+        chunks::chunks(&"😀".repeat(900))
+            .iter()
+            .all(|c| units(&c.content) <= 800)
+    );
+    assert_eq!(chunks::embed_lines("> 甲\n甲\n- 乙\n---"), ["甲", "乙"]);
+    let mut b = create_book(
+        &[],
+        &json!({"title":"资料","indexContent":md}),
+        "owner",
+        1,
+        &Rules,
+    )
+    .unwrap();
+    let i = edit_page(
+        &mut b,
+        &[],
+        "create-page",
+        &json!({"title":"文档","slug":"doc","content":"[[index]]"}),
+        "owner",
+        2,
+        &Rules,
+    )
+    .unwrap();
+    assert_eq!(
+        b.toc()["brokenLinks"],
+        json!([{"fromSlug":"index","target":"miss"}])
+    );
+    assert_eq!(b.detail(i)["backLinks"][0]["linkText"], "标签");
+    b.pages.remove(i);
+    assert_eq!(b.detail(0)["outLinks"], json!([]));
+}
+#[test]
+fn reviewed_draft_cannot_cite_missing_evidence_or_invent_numbers() {
+    let mut inv = Inventory::default();
+    let evidence=(1..=2).map(|i|json!({"item":{"id":format!("memory:{i}"),"content":format!("保留 {i} 天"),"origin":"user","scope":"workspace","updatedAt":i},"refs":[{"id":format!("m{i}"),"conversationId":"c"}]})).collect::<Vec<_>>();
+    inv.source.materials.push(json!({"item":{"id":"memory:topic","scope":"workspace","kind":"topic","title":"合并","content":"原文","updatedAt":1},"evidence":evidence,"composeBot":"b"}));
+    let s = inv.render(&Rules);
+    let c = &s.chapters[0];
+    let draft =
+        |text: &str, refs: &[i64]| json!({"sections":[{"paragraphs":[{"text":text,"refs":refs}]}]});
+    assert!(work::eligible(c, &Rules));
+    assert!(work::dependencies(c, "b").contains(&"message:m2".into()));
+    assert!(work::edition(c, &draft("保留 3 天", &[1, 2]), &Rules).is_none());
+    assert!(work::edition(c, &draft("保留 2 天", &[2]), &Rules).is_none());
+    assert!(work::edition(c, &draft("保留 2 天", &[1, 2]), &Rules).is_some());
+    inv.compose = true;
+    inv.drafts.insert(
+        c.id.clone(),
+        (c.fingerprint.clone(), draft("整理稿", &[1, 2])),
+    );
+    assert_eq!(
+        inv.render(&Rules).views[0]["book"]["chapters"][0]["blocks"][0]["text"],
+        "整理稿"
+    );
+    inv.source.materials.clear();
+    let current = inv.render(&Rules);
+    assert!(current.search("整理稿", &[]).is_empty());
+    assert!(current.views.is_empty());
+}
+#[test]
+fn matter_cursor_and_user_quote_checks() {
+    let turn = json!({"turnId":"b","at":10,"ref":"cli:x","speaker":"assistant","prompt":"已确定"});
+    let batch = work::Batch {
+        project: "p".into(),
+        turns: vec![turn],
+    };
+    let mut cursor = work::Cursor {
+        limit: 1,
+        covered: (10, "a".into()),
+        ..Default::default()
+    };
+    assert_eq!(batch.end(&cursor).unwrap(), (10, "b".into()));
+    cursor.covered.1 = "b".into();
+    assert!(batch.end(&cursor).is_err());
+    let mut change = json!({"action":"create","slug":"item","title":"来源","conclusion":"已确定","ongoing":false,"open":"","aliases":[],"facts":[{"turns":["T1"],"text":"记录","label":"用户定","quote":"已确定"}]});
+    let data = matters::validate(&change, None, &batch.turns, &Rules).unwrap();
+    assert!(!string(&data["content"]).contains("用户定"));
+    change["facts"][0]["turns"] = json!(["T2"]);
+    assert!(matters::validate(&change, None, &batch.turns, &Rules).is_err());
+    assert_eq!(
+        projects::folder("/home/alice/repo/.claude/worktrees/a"),
+        (Some("repo".into()), false)
+    );
+    assert_eq!(
+        projects::folder(r"C:\Users\Owner\.codex\worktrees\4\myrepo")
+            .0
+            .as_deref(),
+        Some("myrepo")
+    );
+    assert!(projects::folder("/tmp/chat").1);
+    assert!(projects::copies("shop", "shop-git"));
+    assert!(!projects::copies("shop", "shopping"));
+}
+#[test]
+fn reminder_three_calendar_days_and_encrypted_interests() {
+    use reminders::Reminders;
+    let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+    let mut r = Reminders::load(1, json!({}), &cipher).unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-03-07T10:00:00-05:00")
+        .unwrap()
+        .timestamp_millis();
+    let bots = [json!({"id":"b"})];
+    r.update(&json!({"enabled":true,"botId":"b","hour":10,"timeZone":"America/New_York","days":7,"version":1,"focus":"读书"}),&r.view(&bots,&[],at).unwrap(),&Rules,at).unwrap();
+    let items = [json!({"key":"a","kind":"chapter","title":"读书","high":true,"muted":false})];
+    r.update(
+        &json!({"key":"a","action":"later","version":1}),
+        &r.view(&bots, &items, at).unwrap(),
+        &Rules,
+        at,
+    )
+    .unwrap();
+    assert_eq!(r.state["marks"]["a"]["later"], "2026-03-10");
+    let raw = r.encode(&cipher).unwrap();
+    assert!(!raw.contains("读书"));
+    let mut r = Reminders::load(2, serde_json::from_str(&raw).unwrap(), &cipher).unwrap();
+    assert!(r.digest(&items, false, at).unwrap().is_none());
+    let later = at + 71 * 3600000;
+    let (source, _) = r.digest(&items, false, later).unwrap().unwrap();
+    assert!(r.can_notify("b", &source, &items, later).unwrap());
+    assert!(!r.can_notify("b", &source, &[], later).unwrap());
+    assert!(!r.can_notify("c", &source, &items, later).unwrap());
+    assert!(r.digest(&items, false, later).unwrap().is_none());
+}
+#[test]
+fn review_uses_originals_and_excludes_retracted_fields() {
+    let mut b = create_book(&[], &json!({"title":"手册"}), "owner", 1, &Rules).unwrap();
+    for (title, content) in [
+        ("A", "版本号：v1.0"),
+        ("B", "版本号：v2.0"),
+        ("C", "```\n版本号：3\n```"),
+    ] {
+        edit_page(
+            &mut b,
+            &[],
+            "create-page",
+            &json!({"title":title,"content":content}),
+            "owner",
+            2,
+            &Rules,
+        )
+        .unwrap();
+    }
+    let id = anchor(json!(["wiki-page", b.id, b.pages[1].id]));
+    let mut inv = Inventory {
+        books: vec![b],
+        initialized: true,
+        ..Default::default()
+    };
+    inv.source.enabled = true;
+    inv.readings
+        .insert(id.clone(), json!({"saved":true,"seen_revision":"old"}));
+    let opts = json!({"enabled":true,"audit":true,"discover":true});
+    let scan = |inv: &Inventory| {
+        let s = inv.render(&Rules);
+        let mut inputs = reminders::Inputs {
+            can_read: true,
+            ..Default::default()
+        };
+        insights::evaluate(inv, &s, &mut inputs, &opts, &Rules, 100);
+        inputs
+    };
+    let first = scan(&inv);
+    assert_eq!(first.findings[0]["insight"]["kind"], "conflict");
+    assert!(first.disputed.contains(&id));
+    inv.books[0].pages.remove(2);
+    assert!(scan(&inv).findings.is_empty());
+}

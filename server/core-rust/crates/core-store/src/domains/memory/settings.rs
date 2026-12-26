@@ -1,0 +1,461 @@
+use super::*;
+use core_domain::{domains::models::Book, legacy_crypto::WorkspaceCipher};
+
+/// A toggle from an older client may echo the model but omit its provider.
+/// Never silently rebind that selection to the server's new default.
+fn selection(
+    book: &Book,
+    owner: &str,
+    old: &Value,
+    data: &Value,
+    backup: bool,
+) -> Result<(String, Option<String>)> {
+    let (name, key, label) = if backup {
+        ("fallbackModel", "fallbackConnectionId", "备用模型")
+    } else {
+        ("model", "modelConnectionId", "记忆模型")
+    };
+    let model = data
+        .get(name)
+        .unwrap_or(&old[name])
+        .as_str()
+        .map(str::trim)
+        .filter(|m| m.encode_utf16().count() <= 200)
+        .ok_or_else(|| error(format!("{label} ID 无效")))?;
+    if model.is_empty() {
+        return Ok((String::new(), None));
+    }
+    if data.get(key).is_none() && old[name] == model {
+        return Ok((model.to_owned(), old[key].as_str().map(str::to_owned)));
+    }
+    let connection = match data.get(key) {
+        None => book.default_connection(),
+        Some(value) => value.as_str().and_then(|id| book.find(id)),
+    }
+    .filter(|c| {
+        c.owner_user_id == owner
+            && c.available()
+            && c.credential_ref.as_deref().is_some_and(|s| !s.is_empty())
+            && c.visible(model)
+    })
+    .ok_or_else(|| error(format!("{label}或供应商不可用，请重新选择")))?;
+    Ok((model.to_owned(), Some(connection.id.clone())))
+}
+impl<M: Send> PgTx<M> {
+    pub async fn memory_config(
+        &mut self,
+        owner: &str,
+        kind: &str,
+        key: Option<&WorkspaceCipher>,
+    ) -> Result<Option<(Value, Option<String>)>> {
+        self.check_owner(owner)?;
+        let row:Option<(Value,Option<String>)>=sqlx::query_as("SELECT jsonb_build_object('version',r.version,'baseUrl',r.base_url,'model',r.model,'enabled',r.enabled=1,'format',r.format,'dimensions',r.dimensions,'hasKey',s.id IS NOT NULL),s.ciphertext
+     FROM app.memory_retrieval_settings r LEFT JOIN app.secrets s ON s.id='retrieval-'||r.kind||'-key' WHERE r.kind=$1").bind(kind).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((v, encrypted)) = row else {
+            return Ok(None);
+        };
+        let plain = match (key, encrypted) {
+            (Some(k), Some(e)) => Some(k.decrypt(&e)?.to_string()),
+            _ => None,
+        };
+        Ok(Some((v, plain)))
+    }
+    pub async fn memory_settings(&mut self, owner: &str) -> Result<Value> {
+        self.check_owner(owner)?;
+        let config: Option<Value> = opt!(
+            self,
+            "SELECT jsonb_build_object('enabled',enabled,'model',model,'modelConnectionId',model_connection_id,'fallbackModel',fallback_model,'fallbackConnectionId',fallback_connection_id,'organizerBotId',organizer_bot_id,'version',version) FROM app.workspace_memory_settings WHERE id=1"
+        );
+        Ok(config.unwrap_or_else(||json!({"enabled":0,"model":"","version":0,"fallbackModel":"","organizerBotId":null,"modelConnectionId":null,"fallbackConnectionId":null})))
+    }
+    pub async fn memory_enabled(&mut self, owner: &str, bot: &str) -> Result<bool> {
+        self.memory_bot(owner, bot).await?;
+        Ok(val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.workspace_memory_settings w JOIN app.assistant_memory_settings a ON a.bot_id=$1 WHERE w.enabled=1 AND a.enabled=1)",
+            bot
+        ))
+    }
+    pub async fn memory_monitor(&mut self, owner: &str, bot: &str) -> Result<Value> {
+        self.memory_bot(owner, bot).await?;
+        let mut v:Value=val!(self,"SELECT jsonb_build_object('settings',(SELECT to_jsonb(a)-'wid' FROM app.assistant_memory_settings a WHERE bot_id=$1),
+     'pending',(SELECT count(*) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq>a.cursor_seq AND m.role IN ('user','assistant','peer') AND m.source_key NOT LIKE 'stock-history:%'),
+     'compression',(SELECT jsonb_build_object('count',count(*),'largest',max(tokens_before)) FROM app.context_checkpoints WHERE bot_id=$1),
+     'historyRange',(SELECT jsonb_build_object('first',min(created_at),'last',max(created_at)) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq<=a.cursor_seq),
+     'imports',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid'-'legacy_seq') FROM app.assistant_memory_imports i WHERE bot_id=$1),'[]'),
+     'steps',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid') FROM app.assistant_memory_steps i WHERE bot_id=$1),'[]'),
+     'migration',(SELECT to_jsonb(i)-'wid' FROM app.assistant_memory_migrations i WHERE bot_id=$1 ORDER BY (state='running') DESC, (name='topics-v1') DESC,name LIMIT 1))",bot);
+        let reader = Reader {
+            owner,
+            bot,
+            public: false,
+            search_allowed: true,
+        };
+        let rows = self
+            .memory_counts(
+                &reader,
+                Pool::Memory,
+                &Filter {
+                    exact: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        v["counts"] = json!(
+            rows["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|g| json!({"kind":g["projectKey"],"count":g["active"]}))
+                .collect::<Vec<_>>()
+        );
+        let query=format!("WITH visible AS ({}) SELECT jsonb_build_object('ref','personal:'||id,'title',title,'kind','memory','version',version,'updatedAt',updated_at)
+            FROM visible WHERE extra->>'botId'=$3 AND extra->>'kind'='topic' ORDER BY updated_at DESC,id LIMIT 100",super::read::permitted_memories());
+        let topics: Vec<Value> = vals!(self, &query, owner, false, bot);
+        v["topics"] = json!(topics);
+        if v["settings"]["cursor_offset"].as_i64().unwrap_or(0) > 0 {
+            v["pending"] = json!(v["pending"].as_i64().unwrap_or(0) + 1);
+        }
+        if v["settings"].is_object() {
+            v["settings"]["effective_daily_budget"] = Value::Null;
+        }
+        Ok(v)
+    }
+    pub async fn memory_core(&mut self, owner: &str, bot: &str) -> Result<Value> {
+        self.memory_bot(owner, bot).await?;
+        let mut entries = vec![];
+        let mut about = Vec::new();
+        let mut topics = Vec::new();
+        for (scope, k, prefix) in [("bot", bot, ""), ("workspace", "", "[共享] ")] {
+            let raw:Option<Value>=opt!(self,"SELECT jsonb_build_object('version',version,'updatedAt',updated_at,'content',content::jsonb) FROM app.assistant_core_memory
+       WHERE scope=$1 AND bot_id=$2 AND bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')",scope,k);
+            let mut v = raw.unwrap_or_else(
+                || json!({"version":0,"updatedAt":0,"content":{"about":[],"topics":[]}}),
+            );
+            for line in v["content"]["about"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                about.push(format!("- {prefix}{line}"));
+            }
+            let mut visible = Vec::new();
+            for t in v["content"]["topics"].as_array().into_iter().flatten() {
+                let reference = string(t, "ref");
+                if !reference.is_empty() {
+                    let Some((kind, id)) = reference.split_once(':') else {
+                        continue;
+                    };
+                    let reader = Reader {
+                        owner,
+                        bot,
+                        public: false,
+                        search_allowed: true,
+                    };
+                    let ids = [id.to_owned()];
+                    let filter = Filter {
+                        ids: &ids,
+                        exact: true,
+                        ..Default::default()
+                    };
+                    let pools: &[Pool] = match kind {
+                        "episode" => &[Pool::Episode],
+                        "memory" => &[Pool::Document, Pool::Memory],
+                        _ => &[],
+                    };
+                    let mut found = false;
+                    for pool in pools {
+                        if !self
+                            .memory_rows(&reader, *pool, &filter, 1)
+                            .await?
+                            .is_empty()
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        continue;
+                    }
+                }
+                let suffix = if reference.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reference})")
+                };
+                topics.push(format!(
+                    "- {prefix}{} — {}{suffix}",
+                    string(t, "title"),
+                    string(t, "line")
+                ));
+                visible.push(t.clone());
+            }
+            v["content"]["topics"] = json!(visible);
+            entries.push(v);
+        }
+        let mut lines = vec![
+            format!("核心记忆（版本 {}）", entries[0]["version"]),
+            if about.is_empty() {
+                "关于用户：暂无"
+            } else {
+                "关于用户："
+            }
+            .into(),
+        ];
+        lines.extend(about);
+        let rendered = super::editor::render_core(lines, topics, self.residents(owner, bot).await?);
+        Ok(
+            json!({"bot":entries[0],"workspace":entries[1],"limit":1500,"rendered":rendered,"tokens":tokens(&rendered)}),
+        )
+    }
+}
+
+impl PgWrite {
+    pub async fn save_memory_config(
+        &mut self,
+        owner: &str,
+        v: &Value,
+        key: Option<&WorkspaceCipher>,
+        secret: Option<&str>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_manager(owner)?;
+        let kind = string(v, "kind");
+        if !matches!(kind, "embedding" | "rerank") {
+            return Err(error("检索设置类型无效"));
+        }
+        let version: i64 = val!(
+            self,
+            "SELECT coalesce((SELECT version FROM app.memory_retrieval_settings WHERE kind=$1),0)",
+            kind
+        );
+        if Some(version) != v["version"].as_i64() {
+            return Err(error("检索设置已变化，请刷新"));
+        }
+        let name = format!("retrieval-{kind}-key");
+        exec!(self, "DELETE FROM app.secrets WHERE id=$1", &name);
+        if v["reset"] == true {
+            exec!(
+                self,
+                "DELETE FROM app.memory_retrieval_settings WHERE kind=$1",
+                kind
+            );
+        } else {
+            exec!(self,"INSERT INTO app.memory_retrieval_settings VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,1,$7)
+       ON CONFLICT(wid,kind) DO UPDATE SET enabled=excluded.enabled,format=excluded.format,base_url=excluded.base_url,model=excluded.model,dimensions=excluded.dimensions,updated_at=excluded.updated_at,version=memory_retrieval_settings.version+1",kind,i64::from(v["enabled"]==true),v["format"].as_str(),string(v,"baseUrl"),string(v,"model"),v["dimensions"].as_i64().filter(|x|*x>0),now());
+            if let Some(secret) = secret {
+                let enc = key.ok_or(CoreError::MissingService)?.encrypt(secret)?;
+                exec!(
+                    self,
+                    "INSERT INTO app.secrets VALUES(app.current_wid(),$1,$2)",
+                    name,
+                    enc
+                );
+            }
+        }
+        if kind == "embedding" {
+            exec!(
+                self,
+                "DELETE FROM app.assistant_memory_steps WHERE step='embed'"
+            );
+        }
+        self.notify_on_commit("memory.due");
+        Ok(())
+    }
+    pub async fn save_memory_settings(&mut self, owner: &str, v: &Value) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_manager(owner)?;
+        if v.get("closeWorkId").is_some() || v.get("retryForgetId").is_some() {
+            if !matches!(self.context().principal(), Principal::User(_)) {
+                return Err(CoreError::Forbidden);
+            }
+            if v.get("closeWorkId").is_some() {
+                let key = required(v, "closeWorkId", 100)?;
+                // Close accepted-but-unanswered jobs as well. The
+                // memory_closed trigger records the terminal unknown state.
+                exec!(
+                    self,
+                    "UPDATE app.memory_work SET uncertain=true WHERE id=$1 AND bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$2)",
+                    key,
+                    owner
+                );
+                let bot: Option<String> = opt!(
+                    self,
+                    "DELETE FROM app.memory_work w WHERE w.id=$1 AND w.bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$2) RETURNING bot_id",
+                    key,
+                    owner
+                );
+                let bot = bot.ok_or(CoreError::Conflict)?;
+                exec!(
+                    self,
+                    "UPDATE app.assistant_memory_settings SET next_attempt=$2,last_error='结果不明，已关闭' WHERE bot_id=$1",
+                    bot,
+                    i64::MAX
+                );
+            } else {
+                let key = required(v, "retryForgetId", 100)?;
+                if exec!(
+                    self,
+                    "DELETE FROM app.memory_forget_retry WHERE rule_id=$1",
+                    key
+                ) != 1
+                {
+                    return Err(CoreError::Conflict);
+                }
+            }
+            self.notify_on_commit("memory.due");
+            return Ok(());
+        }
+        if !string(v, "botId").is_empty() {
+            return Err(error("记忆已改为统一开关，请更新客户端后设置"));
+        }
+        let old = self.memory_settings(owner).await?;
+        if v["version"] != old["version"] {
+            return Err(error("记忆设置已变化，请刷新"));
+        }
+        let enabled = i64::from(v["enabled"].as_bool().ok_or(error("记忆开关无效"))?);
+        let book = self.model_book(None).await?;
+        let primary = selection(&book, owner, &old, v, false)?;
+        let backup = selection(&book, owner, &old, v, true)?;
+        let get = |k| {
+            v.get(k)
+                .unwrap_or(&old[k])
+                .as_str()
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(bot) = get("organizerBotId") {
+            self.memory_bot(owner, bot).await?;
+        }
+        exec!(
+            self,
+            "DELETE FROM app.memory_work WHERE NOT uncertain AND bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
+            owner
+        );
+        exec!(self,"INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version)
+     VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1) ON CONFLICT(wid,id) DO UPDATE SET enabled=excluded.enabled,model=excluded.model,model_connection_id=excluded.model_connection_id,fallback_model=excluded.fallback_model,fallback_connection_id=excluded.fallback_connection_id,organizer_bot_id=excluded.organizer_bot_id,version=workspace_memory_settings.version+1",
+     enabled,primary.0,primary.1,backup.0,backup.1,get("organizerBotId"));
+        exec!(self,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,cursor_seq,episode_cursor,updated_at)
+     SELECT b.wid,b.id,$1,coalesce((SELECT max(seq) FROM app.message WHERE bot_id=b.id),0),coalesce((SELECT max(created_at) FROM app.conversation_episodes WHERE bot_id=b.id),0),$2 FROM app.bots b WHERE b.owner_user_id=$3
+     ON CONFLICT(wid,bot_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at,version=assistant_memory_settings.version+1,last_error=NULL,next_attempt=0,
+       cursor_seq=CASE WHEN $4 THEN excluded.cursor_seq ELSE assistant_memory_settings.cursor_seq END,
+       cursor_offset=CASE WHEN $4 THEN 0 ELSE assistant_memory_settings.cursor_offset END,
+       episode_cursor=CASE WHEN $4 THEN excluded.episode_cursor ELSE assistant_memory_settings.episode_cursor END",
+       enabled,now(),owner,old["enabled"]==0&&enabled==1);
+        exec!(
+            self,
+            "DELETE FROM app.assistant_memory_steps WHERE bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
+            owner
+        );
+        self.notify_on_commit("memory.due");
+        Ok(())
+    }
+    pub async fn save_memory_core(&mut self, owner: &str, v: &Value) -> Result<Value> {
+        self.lock_workflow().await?;
+        self.check_manager(owner)?;
+        let bot = required(v, "botId", 100)?;
+        let old = self.memory_core(owner, bot).await?;
+        let (scope, k) = if v["scope"] == "workspace" {
+            ("workspace", "")
+        } else {
+            ("bot", bot)
+        };
+        if old[scope]["version"] != v["version"] {
+            return Err(error("核心记忆已被更新，请按最新版本重新提交"));
+        }
+        let content = super::editor::parse_core(v)?;
+        if content == old[scope]["content"] {
+            return Ok(old);
+        }
+        exec!(
+            self,
+            "INSERT INTO app.assistant_core_memory VALUES(app.current_wid(),$1,$2,$3,1,$4) ON CONFLICT(wid,scope,bot_id) DO UPDATE SET content=excluded.content,version=assistant_core_memory.version+1,updated_at=excluded.updated_at",
+            scope,
+            k,
+            content.to_string(),
+            now()
+        );
+        let view = self.memory_core(owner, bot).await?;
+        if view["tokens"].as_u64().unwrap_or(1501) > 1500 || view[scope]["content"] != content {
+            return Err(error("核心记忆超过限制或包含不可用引用"));
+        }
+        Ok(view)
+    }
+    pub async fn memory_import(&mut self, owner: &str, data: &Value) -> Result<Value> {
+        self.lock_workflow().await?;
+        self.check_manager(owner)?;
+        let bot = required(data, "botId", 100)?;
+        if !self.memory_enabled(owner, bot).await? {
+            return Err(error("请先开启长期记忆"));
+        }
+        let range = if data.get("fromTime").is_some() {
+            ("fromTime", "toTime", "created_at")
+        } else {
+            ("from", "to", "seq")
+        };
+        let from = data[range.0].as_i64().ok_or(CoreError::Invalid)?;
+        let to = data[range.1]
+            .as_i64()
+            .filter(|n| *n >= from)
+            .ok_or(CoreError::Invalid)?;
+        let cursor: i64 = val!(
+            self,
+            "SELECT cursor_seq FROM app.assistant_memory_settings WHERE bot_id=$1",
+            bot
+        );
+        let (lo, hi) = if range.2 == "seq" {
+            if from < 1 || to > cursor {
+                return Err(error("请选择已处理位置之前的有效消息范围"));
+            }
+            (from, to)
+        } else {
+            if from < 0 {
+                return Err(error("日期范围无效"));
+            }
+            sqlx::query_as::<_,(i64,i64)>("SELECT min(seq),max(seq) FROM app.chat_visible WHERE bot_id=$1 AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND created_at BETWEEN $2 AND $3 AND seq<=$4 AND role IN ('user','assistant','peer') AND content<>'[已遗忘]' HAVING count(*)>0")
+            .bind(bot).bind(from).bind(to).bind(cursor).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(error("该时间段没有可导入的历史"))?
+        };
+        exec!(
+            self,
+            "INSERT INTO app.assistant_memory_imports(wid,id,bot_id,from_seq,to_seq) VALUES(app.current_wid(),$1,$2,$3,$4)",
+            id(),
+            bot,
+            lo,
+            hi
+        );
+        self.notify_on_commit("memory.due");
+        Ok(json!({"queued":true}))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn provider_binding_survives_toggles_and_rejects_unavailable_models() {
+    let connection=serde_json::from_value(json!({
+       "id":"current","owner_user_id":"local-owner","workspace_id":"personal","display_name":"Fixture",
+       "provider_id":"synthetic","endpoint":"https://test.invalid","default_model":"a","is_default":true,
+       "version":1,"models":["a"],"models_version":1,"image_models":[],"image_version":0,"names":{},"options":{},
+       "status":"active","enabled":true,"credential_ref":"fixture"
+    })).unwrap();
+    let book = Book(vec![connection]);
+    let old = json!({"model":"a","modelConnectionId":"pinned","fallbackModel":""});
+    let resolve = |v: &Value, backup| selection(&book, "local-owner", &old, v, backup);
+    assert_eq!(
+        resolve(&json!({"model":"a","enabled":false}), false)
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("pinned")
+    );
+    assert_eq!(
+        resolve(&json!({"fallbackModel":"a"}), true)
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("current")
+    );
+    assert_eq!(resolve(&json!({"model":""}), false).unwrap().1, None);
+    assert!(resolve(&json!({"model":"a","modelConnectionId":"missing"}), false).is_err());
+    assert!(resolve(&json!({"fallbackModel":"hidden"}), true).is_err());
+    assert!(selection(&book, "other", &old, &json!({"fallbackModel":"a"}), true).is_err());
+}

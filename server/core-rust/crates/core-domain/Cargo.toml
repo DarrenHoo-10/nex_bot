@@ -17,9 +17,15 @@ core-wire = { path = "../core-wire" }
 tokio.workspace = true
 tokio-util.workspace = true
 regex.workspace = true
+regress = { version = "0.11", features = ["utf16"] }
 ring.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+unicode-normalization = "=0.1.26"
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
+chrono-tz = "=0.10.4"
+icu_collator = "=2.4.1"
+icu_locale_core = "=2.4.0"
 ryu-js = { version = "=1.0.4", features = ["small"] }
 indexmap = { version = "=2.15.0", features = ["serde"] }
 uuid = { workspace = true, features = ["v4"] }
@@ -34,8 +40,6 @@ jiff-tzdb = "=0.1.8"
 
 # These versions are part of the stored digest format. Pin the transitive
 # collation data too. Upgrades require a replay audit and migration decision.
-icu_collator = "=2.4.1"
-icu_locale_core = "=2.4.0"
 icu_collator_data = { version = "=2.4.0", default-features = false }
 icu_collections = { version = "=2.4.0", default-features = false }
 icu_locale_fallback = { version = "=2.4.0", default-features = false }

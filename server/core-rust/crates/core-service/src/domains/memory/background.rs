@@ -1,0 +1,314 @@
+use super::*;
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    sync::{Mutex, OwnedMutexGuard},
+    time::Instant,
+};
+
+/// Only journal publishers serialize. Readers always use the committed
+/// per-plan SQL barriers, including before a publisher's first rename.
+#[derive(Default)]
+pub struct JournalState {
+    pub(super) publisher: Arc<Mutex<()>>,
+    loaded: std::sync::atomic::AtomicBool,
+}
+use std::sync::atomic::Ordering;
+
+async fn journal(config: &Config) -> Result<Journal> {
+    match fs::read_to_string(&config.journal).await {
+        Ok(v) => config.cipher.decrypt_json(&v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(_) => Err(CoreError::Internal),
+    }
+}
+/// The only stage that can fail before we commit a barrier. A temporary
+/// file is never a journal and is never replayed.
+async fn prepare(config: &Config, entries: &Journal) -> Result<PathBuf> {
+    let encrypted = config.cipher.encrypt_json(entries)?;
+    let temp = config
+        .journal
+        .with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temp).await.map_err(|_| CoreError::Internal)?;
+    let result = async {
+        file.write_all(encrypted.as_bytes()).await?;
+        file.sync_all().await
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(&temp).await;
+        return Err(CoreError::Internal);
+    }
+    Ok(temp)
+}
+/// If the caller times out, the blocking writer still owns the workspace
+/// journal mutex through rename and directory sync. Ambiguous failures leave
+/// their SQL intent intact for replay, never unlocking a different generation.
+async fn publish(
+    config: &Config,
+    guard: OwnedMutexGuard<()>,
+    temp: PathBuf,
+) -> Result<(OwnedMutexGuard<()>, bool)> {
+    let target = config.journal.clone();
+    tokio::task::spawn_blocking(move || {
+        if std::fs::rename(&temp, &target).is_err() {
+            if matches!(temp.try_exists(), Ok(true)) {
+                let _ = std::fs::remove_file(temp);
+                return Ok((guard, false));
+            }
+            return Err(CoreError::UnknownEffect);
+        }
+        #[cfg(unix)]
+        std::fs::File::open(target.parent().ok_or(CoreError::Internal)?)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| CoreError::UnknownEffect)?;
+        Ok((guard, true))
+    })
+    .await
+    .map_err(|_| CoreError::UnknownEffect)?
+}
+
+pub(super) async fn recover(
+    store: &PgStore,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    config: &Config,
+) -> Result<()> {
+    let state = &config.journal_state;
+    let Ok(mut guard) = state.publisher.clone().try_lock_owned() else {
+        return Ok(());
+    };
+    let staged = store.read(ctx).await?.memory_intents().await?;
+    let initial = !state.loaded.load(Ordering::Acquire);
+    if !initial && staged.is_empty() {
+        return Ok(());
+    }
+    let mut entries = journal(config).await?;
+    for pending in &staged {
+        if let Some(old) = entries.iter().find(|e| e.id == pending.id) {
+            if json!(&old.plan) != json!(&pending.plan) {
+                return Err(CoreError::Conflict);
+            }
+        } else {
+            entries.push(pending.clone());
+        }
+    }
+    if !staged.is_empty() {
+        let temp = prepare(config, &entries).await?;
+        let (locked, published) = publish(config, guard, temp).await?;
+        if !published {
+            return Err(CoreError::Internal);
+        }
+        guard = locked;
+    }
+    // A bounded transaction for each group of already-durable generations.
+    let replay = if initial { &entries } else { &staged };
+    for chunk in replay.chunks(32) {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.lock_workflow().await?;
+        for entry in chunk {
+            tx.confirm_memory_intent(entry).await?;
+        }
+        tx.commit().await?;
+    }
+    state.loaded.store(true, Ordering::Release);
+    drop(guard);
+    Ok(())
+}
+
+pub async fn forget(
+    store: &PgStore,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    config: &Config,
+    v: &Value,
+) -> Result<Value> {
+    let guard = config.journal_state.publisher.clone().lock_owned().await;
+    let plan = store.read(ctx).await?.memory_preview(OWNER, v).await?;
+    if string(v, "revision") != plan.revision {
+        return Err(error("清理范围已变化，请重新预览"));
+    }
+    let entry = JournalEntry {
+        id: Uuid::new_v4().to_string(),
+        plan,
+    };
+    let mut entries = journal(config).await?;
+    entries.push(entry.clone());
+    let temp = prepare(config, &entries).await?;
+    let staged = async {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.prepare_memory_intent(OWNER, v, &entry).await?;
+        tx.commit().await
+    }
+    .await;
+    if let Err(err) = staged {
+        let _ = fs::remove_file(temp).await;
+        return Err(err);
+    }
+    let guard = match publish(config, guard, temp).await {
+        Ok((guard, true)) => guard,
+        Ok((_guard, false)) => {
+            let mut tx = store.write(ctx, fence).await?;
+            tx.cancel_unpublished_memory_intent(&entry.id).await?;
+            tx.commit().await?;
+            return Err(CoreError::Internal);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut tx = store.write(ctx, fence).await?;
+    tx.confirm_memory_intent(&entry).await?;
+    tx.commit().await?;
+    drop(guard);
+    let mut tx = store.write(ctx, fence).await?;
+    let response = tx
+        .apply_forget(
+            OWNER,
+            &entry.id,
+            Some(config.chat.as_deref().ok_or(CoreError::MissingService)?),
+            config.erasers.as_deref(),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
+    let config = run.state.service::<Config>()?;
+    let store = run.state.store()?;
+    let ctx = &run.context;
+    let fence = &run.fence;
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(5), recover(store, ctx, fence, &config)).await,
+        Ok(Ok(()))
+    ) {
+        eprintln!("memory.due: journal replay deferred");
+    }
+    let mut tx = store.write(ctx, fence).await?;
+    let pending = tx.pending_forget().await?;
+    tx.commit().await?;
+    let backlog = pending.len() == 16;
+    if !pending.is_empty() {
+        for key in pending {
+            let mut tx = store.write(ctx, fence).await?;
+            match tx
+                .apply_forget(
+                    OWNER,
+                    &key,
+                    Some(config.chat.as_deref().ok_or(CoreError::MissingService)?),
+                    config.erasers.as_deref(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    tx.commit().await?;
+                }
+                Err(_) => {
+                    drop(tx);
+                    let mut retry = store.write(ctx, fence).await?;
+                    retry.defer_forget(&key).await?;
+                    retry.commit().await?;
+                    eprintln!("memory.due: forget replay failed");
+                }
+            }
+        }
+        if backlog {
+            return Ok(Some(Instant::now()));
+        }
+    }
+    if matches!(run.phase, jobs::Phase::Recover) {
+        return Ok(Some(Instant::now()));
+    }
+    let mut tx = store.write(ctx, fence).await?;
+    let bots = tx.memory_due(OWNER).await?;
+    tx.commit().await?;
+    let mut allowed = Vec::new();
+    for bot in &bots {
+        if config
+            .ports
+            .allowed(&mut store.read(ctx).await?, bot)
+            .await?
+        {
+            allowed.push(bot.clone());
+        }
+    }
+    let mut windows = std::collections::HashMap::new();
+    for bot in &allowed {
+        if let Some(pair) = store.read(ctx).await?.dedupe_window(OWNER, bot).await? {
+            windows.insert(bot.clone(), pair);
+        }
+    }
+    let mut tx = store.write(ctx, fence).await?;
+    let moved = tx
+        .memory_batch(OWNER, &*config.ports, &allowed, &windows)
+        .await?;
+    tx.commit().await?;
+    let embeddings = async {
+        let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
+        if providers.model().is_some() {
+            let lookup = Search {
+                store,
+                ctx,
+                reader: Reader::owner(OWNER),
+                providers: &providers,
+            };
+            for pool in [Pool::Note, Pool::Document] {
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(2), lookup.embed(fence, pool, 8))
+                        .await,
+                    Ok(Ok(_))
+                ) {
+                    eprintln!("memory.due: embedding pool unavailable");
+                }
+            }
+            for bot in allowed.iter().take(2) {
+                let lookup = Search {
+                    store,
+                    ctx,
+                    reader: Reader {
+                        owner: OWNER,
+                        bot,
+                        public: false,
+                        search_allowed: true,
+                    },
+                    providers: &providers,
+                };
+                for pool in [Pool::Memory, Pool::Episode] {
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(2), lookup.embed(fence, pool, 8))
+                            .await,
+                        Ok(Ok(_))
+                    ) {
+                        eprintln!("memory.due: embedding pool unavailable");
+                    }
+                }
+            }
+        }
+        Ok::<_, CoreError>(())
+    };
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(15), embeddings).await,
+        Ok(Ok(()))
+    ) {
+        eprintln!("memory.due: embedding cycle deferred");
+    }
+    Ok(Some(
+        Instant::now()
+            + if moved > 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(5)
+            },
+    ))
+}
+pub const JOBS: &[jobs::Job] = &[jobs::Job {
+    name: "memory.due",
+    owner: jobs::Owner::Workspace,
+    schedule: jobs::Schedule::Due,
+    stop: jobs::Stop::Cancel,
+    run: |run| Box::pin(pump(run)),
+}];
