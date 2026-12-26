@@ -174,4 +174,4 @@ async fn state(
     Ok(ok(body))
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
