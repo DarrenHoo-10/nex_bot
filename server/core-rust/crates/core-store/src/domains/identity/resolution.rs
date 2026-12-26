@@ -1,0 +1,86 @@
+use super::*;
+
+impl PgWrite {
+    // A new, user-initiated attempt supersedes only its own object. No worker
+    // calls this method to replay requests. Never supersede an account deletion.
+    pub async fn begin_interactive(&mut self, id: &str, kind: &str, object: &str) -> Result<()> {
+        if kind == "delete" || object.is_empty() {
+            return Err(CoreError::Invalid);
+        }
+        sqlx::query("UPDATE control.identity_effect SET state='closed',updated_at=$4,resolution='superseded:'||$1
+          WHERE wid=app.current_wid() AND kind=$2 AND ref=$3 AND state='unknown'")
+          .bind(id).bind(kind).bind(object).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+        self.start_identity_effect(id, kind, object).await
+    }
+
+    pub async fn cancel_unsent(&mut self, id: &str, claim: Option<&PendingLogin>) -> Result<()> {
+        let cancelled=sqlx::query("UPDATE control.identity_effect SET state='failed',resolution='not_dispatched',updated_at=$2
+         WHERE wid=app.current_wid() AND id=$1 AND state='sending'").bind(id).bind(now())
+         .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if cancelled == 1
+            && let Some(p) = claim
+        {
+            sqlx::query("UPDATE control.login_transactions SET attempts=attempts-1,version=version+1
+               WHERE wid=app.current_wid() AND id=$1 AND status='pending' AND version=$2 AND attempts>0")
+               .bind(&p.id).bind(p.version+1).execute(self.connection()).await.map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    /// Resume one idempotent internal delivery or one read-only deletion probe.
+    /// Never make an uncertain external mutation eligible for execution.
+    pub async fn resume_identity_check(&mut self, id: &str) -> Result<()> {
+        let n=sqlx::query("UPDATE control.identity_effect SET paused=false,attempts=0,due_ms=$2,rejection=NULL
+          WHERE wid=app.current_wid() AND id=$1 AND paused AND
+          ((kind='delete' AND state='unknown') OR (state='ready' AND kind IN
+          ('login','rotated','revoked','profile','legacy_hold','legacy_logout','rotation_log','isolate','deleted')))")
+          .bind(id).bind(now()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if n == 0 {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Contact failures leave the original operation and quarantine untouched.
+    /// Charge one probe before I/O, even if the caller subsequently crashes.
+    pub async fn next_deletion_probe(&mut self) -> Result<Option<(Uuid, Uuid)>> {
+        let row:Option<(String,String)>=sqlx::query_as("WITH probe AS (
+           SELECT id FROM control.identity_effect WHERE wid=app.current_wid() AND kind='delete'
+           AND state='unknown' AND NOT paused AND due_ms<=$1 ORDER BY due_ms,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+           UPDATE control.identity_effect AS e SET attempts=e.attempts+1,paused=e.attempts>=9,
+           due_ms=$1+5000*(1 << least(9,e.attempts)) FROM probe
+           WHERE e.wid=app.current_wid() AND e.id=probe.id RETURNING e.id,e.ref")
+            .bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
+        match row {
+            None => Ok(None),
+            Some((id, target)) => match (Uuid::parse_str(&id), Uuid::parse_str(&target)) {
+                (Ok(id), Ok(target)) => Ok(Some((id, target))),
+                _ => {
+                    sqlx::query("UPDATE control.identity_effect SET paused=true WHERE wid=app.current_wid() AND id=$1")
+                        .bind(id).execute(self.connection()).await.map_err(db_error)?;
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    pub async fn confirm_deleted(&mut self, id: Uuid, wid: Uuid, reference: &str) -> Result<()> {
+        if reference.trim().is_empty() {
+            return Err(CoreError::Invalid);
+        }
+        let n=sqlx::query("UPDATE control.identity_effect SET state='done',updated_at=$3,resolution='confirmed:'||$4
+         WHERE wid=app.current_wid() AND id=$1 AND ref=$2 AND kind='delete' AND state='unknown'")
+         .bind(id.to_string()).bind(wid.to_string()).bind(now()).bind(hash(reference))
+         .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if n != 1 {
+            return Err(CoreError::Conflict);
+        }
+        let (issuer,subject):(String,String)=sqlx::query_as("UPDATE control.identity SET revoked_at=clock_timestamp(),version=version+1
+            WHERE wid=app.current_wid() AND target_wid=$1 AND revoked_at IS NULL RETURNING issuer,subject")
+            .bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
+        sqlx::query("INSERT INTO control.deleted_subjects VALUES(app.current_wid(),$1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(issuer).bind(subject).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+        self.queue_identity("isolate", &wid.to_string()).await?;
+        self.queue_identity("deleted", &wid.to_string()).await
+    }
+}

@@ -5,7 +5,9 @@ use crate::{
 use serde_json::Value;
 use std::pin::Pin;
 mod review;
+mod sensitivity;
 pub use review::*;
+pub use sensitivity::{app_only, excerpt, sensitive};
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 pub fn problem(status: u16, s: &'static str) -> CoreError {
     CoreError::Legacy {

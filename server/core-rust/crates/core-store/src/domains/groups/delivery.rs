@@ -190,7 +190,7 @@ impl PgWrite {
         key: &EffectKey,
     ) -> Result<String> {
         trusted(self.context())?;
-        self.group_lock().await?;
+        self.lock_workflow().await?;
         let row:Value=sqlx::query_scalar("SELECT to_jsonb(m)||jsonb_build_object('stage',d.stage,'bot',d.bot_id,'attempt',d.attempt) FROM app.group_deliveries d
             JOIN app.group_messages m ON d.wid=m.wid AND m.id=d.message_id JOIN app.group_roots r ON d.wid=r.wid AND d.root_id=r.id
             WHERE d.wid=$1 AND d.id=$2 AND d.status='running' AND d.task_id LIKE 'ext:%' AND r.stopped=0 AND m.deleted_at IS NULL")

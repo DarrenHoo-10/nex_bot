@@ -162,7 +162,67 @@ fn change(s: &Snapshot) -> core_domain::Result<Bytes> {
         s.cursor
     )))
 }
+const HEARTBEAT: Duration = Duration::from_secs(15);
+
+async fn heartbeat_due(deadline: Instant) {
+    // A ready packet can wake us before the timer driver catches up.
+    // Check the deadline on every poll, including after a long suspension.
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            std::task::Poll::Ready(())
+        } else {
+            sleep.as_mut().poll(cx)
+        }
+    })
+    .await
+}
+
 impl Connection {
+    async fn verified_read(
+        &self,
+        call: &Call,
+        need_head: bool,
+    ) -> core_domain::Result<Option<Head>> {
+        let check = || async {
+            call.check()?;
+            self.sync
+                .access
+                .verify(&self.ctx, &self.bot, &self.conversation, call)
+                .await?;
+            if !need_head {
+                return Ok(None);
+            }
+            self.app
+                .store()?
+                .read(&self.ctx)
+                .await?
+                .sync_head(
+                    &self.app.config()?.core_id,
+                    &self.sync.workspace_core_id,
+                    now_ms(),
+                )
+                .await
+                .map(Some)
+        };
+        // SQL lock contention is Busy. A dropped database connection can
+        // surface as Internal. Retry only these reads under the original
+        // deadline, reauthorizing before each attempt. No cached grants.
+        let mut result = check().await;
+        for delay in [50, 200] {
+            if !matches!(
+                result,
+                Err(CoreError::Busy | CoreError::Timeout | CoreError::Internal)
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            result = check().await;
+        }
+        result
+    }
+
     async fn next(&mut self) -> core_domain::Result<Bytes> {
         if self.revoked.is_cancelled() {
             return Err(CoreError::Unauthorized);
@@ -176,71 +236,67 @@ impl Connection {
         loop {
             let mut refresh = false;
             let packet = tokio::select! {
-            biased;
-            ()=self.revoked.cancelled()=>return Err(CoreError::Unauthorized),
-            ()=self.slow.cancelled()=>return Err(CoreError::Busy),
-            ()=self.stream.cancelled()=>return Err(CoreError::Busy),
-            ()=tokio::time::sleep_until(self.heartbeat)=>{self.heartbeat=Instant::now()+Duration::from_secs(15);refresh=true;None},
-            result=self.changes.changed()=>{result.map_err(|_|CoreError::Busy)?;None},
-            notice=self.notices.recv()=>match notice{
-            Ok(n) if n.wid!=self.ctx.wid()||n.topic!="state"||n.cursor.0<=self.cursor as u64=>continue,
-            Err(broadcast::error::RecvError::Closed)=>return Err(CoreError::Busy),
-            _=>None
-            },
-            packet=self.rx.recv()=>Some(packet.ok_or(CoreError::Busy)?)
+                biased;
+                () = self.revoked.cancelled() => return Err(CoreError::Unauthorized),
+                () = self.slow.cancelled() => return Err(CoreError::Busy),
+                () = self.stream.cancelled() => return Err(CoreError::Busy),
+                () = heartbeat_due(self.heartbeat) => {
+                    self.heartbeat = Instant::now() + HEARTBEAT;
+                    refresh = true;
+                    None
+                },
+                result = self.changes.changed() => {
+                    result.map_err(|_| CoreError::Busy)?;
+                    None
+                },
+                notice = self.notices.recv() => match notice {
+                    Ok(n) if n.wid != self.ctx.wid() || n.topic != "state" || n.cursor.0 <= self.cursor as u64 => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Err(CoreError::Busy),
+                    _ => None,
+                },
+                packet = self.rx.recv() => Some(packet.ok_or(CoreError::Busy)?),
             };
             let call = self.stream.operation();
-            let data = timeout_at(call.deadline, async {
-                self.sync
-                    .access
-                    .verify(&self.ctx, &self.bot, &self.conversation, &call)
-                    .await?;
-                if let Some(packet) = packet {
-                    if packet.at.elapsed() > Duration::from_secs(15) {
-                        return Err(CoreError::Busy);
-                    }
-                    if !packet.data.is_empty() {
-                        return Ok(Some(packet.data));
-                    }
-                    refresh = true;
-                }
-                let head = self
-                    .app
-                    .store()?
-                    .read(&self.ctx)
-                    .await?
-                    .sync_head(
-                        &self.app.config()?.core_id,
-                        &self.sync.workspace_core_id,
-                        now_ms(),
-                    )
-                    .await?;
-                let reset = self.cursor < head.unsafe_before || self.cursor < head.minimum - 1;
-                let mut snap = head.snapshot;
-                if reset {
-                    snap.reset = Some(true)
-                }
-                snap.revision = snap
-                    .revision
-                    .saturating_add(*self.changes.borrow_and_update());
-                if !refresh && snap.cursor <= self.cursor && snap.revision <= self.revision {
-                    return Ok(None);
-                }
-                self.revision = snap.revision;
-                self.cursor = snap.cursor;
-                change(&snap).map(Some)
-            })
-            .await
-            .map_err(|_| CoreError::Timeout)??;
+            let need_head = packet.as_ref().is_none_or(|p| p.data.is_empty());
+            let head = tokio::select! {
+                biased;
+                () = self.revoked.cancelled() => return Err(CoreError::Unauthorized),
+                () = self.slow.cancelled() => return Err(CoreError::Busy),
+                () = self.stream.cancelled() => return Err(CoreError::Busy),
+                result = timeout_at(call.deadline, self.verified_read(&call, need_head)) =>
+                    result.map_err(|_| CoreError::Timeout)??,
+            };
             if self.revoked.is_cancelled() {
                 return Err(CoreError::Unauthorized);
             }
             if self.slow.is_cancelled() {
                 return Err(CoreError::Busy);
             }
-            if let Some(bytes) = data {
-                return Ok(bytes);
+            call.check()?;
+            if let Some(packet) = packet {
+                if packet.at.elapsed() > HEARTBEAT {
+                    return Err(CoreError::Busy);
+                }
+                if !packet.data.is_empty() {
+                    return Ok(packet.data);
+                }
+                refresh = true;
             }
+            let head = head.ok_or(CoreError::Internal)?;
+            let reset = self.cursor < head.unsafe_before || self.cursor < head.minimum - 1;
+            let mut snap = head.snapshot;
+            if reset {
+                snap.reset = Some(true)
+            }
+            snap.revision = snap
+                .revision
+                .saturating_add(*self.changes.borrow_and_update());
+            if !refresh && snap.cursor <= self.cursor && snap.revision <= self.revision {
+                continue;
+            }
+            self.revision = snap.revision;
+            self.cursor = snap.cursor;
+            return change(&snap);
         }
     }
 }
@@ -277,7 +333,7 @@ pub(super) async fn open(
         slow: slow.clone(),
         first: None,
         cursor: 0,
-        heartbeat: Instant::now() + Duration::from_secs(15),
+        heartbeat: Instant::now() + HEARTBEAT,
     };
     {
         let mut map = sync.streams.0.lock().map_err(|_| CoreError::Internal)?;

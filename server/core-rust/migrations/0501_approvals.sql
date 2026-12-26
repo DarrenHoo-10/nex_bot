@@ -15,6 +15,7 @@ CREATE TABLE app.approvals (
   status text NOT NULL CHECK(status IN ('pending','approved','rejected','expired','cancelled','consumed')),
   decided_by_session_id text, decided_at bigint, consumed_at bigint, effect_key text DEFAULT '', created_at bigint NOT NULL,
   expires_at bigint NOT NULL CHECK(expires_at>created_at), version bigint NOT NULL DEFAULT 1 CHECK(version>0),
+  legacy_seq bigint NOT NULL, UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id),
   CHECK(num_nonnulls(device_grant_id,grant_version,local_policy_version) IN (0,3)),
   CHECK(status NOT IN ('approved','rejected','consumed') OR (decided_by_session_id IS NOT NULL AND decided_at IS NOT NULL)),

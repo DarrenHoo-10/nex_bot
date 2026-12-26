@@ -146,6 +146,12 @@ async fn fill_once_reopen_revoke_and_expire() {
         )
         .await
         .expect("delete");
+        assert!(
+            !tx.vault_masks(&key)
+                .await
+                .expect("inactive")
+                .contains("other")
+        );
         assert!(tx.vault_issue("user", true, &issue).await.is_err());
         tx.vault_edit(
             &key,
@@ -156,6 +162,12 @@ async fn fill_once_reopen_revoke_and_expire() {
         )
         .await
         .expect("restore");
+        assert!(
+            tx.vault_masks(&key)
+                .await
+                .expect("active")
+                .contains("other")
+        );
         let request = tx
             .vault_issue("cli:q", false, &issue)
             .await

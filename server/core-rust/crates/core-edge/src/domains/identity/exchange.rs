@@ -190,10 +190,18 @@ impl Gateway {
             tx.record_legacy(&l, &sha(reply.token.as_bytes()), r.expires)
                 .await?;
         }
-        let reference = serde_json::to_string(&(&r.previous, r.session.version))
-            .map_err(|_| CoreError::Internal)?;
-        tx.queue_identity("rotation_log", &reference).await?;
         self.fault(6)?;
+        use core_store::domains::identity::protection::{Action, Protection};
+        tx.protect_changes(
+            &self.bindings.protection,
+            &format!("refresh:{}", r.replacement),
+            vec![Protection::new(
+                Action::SessionReplacement,
+                &r.previous,
+                r.session.version as i64,
+            )],
+        )
+        .await?;
         let committed = tx.commit().await;
         if committed.is_err() || self.fault(7).is_err() {
             // Never infer a commit from a transport failure, or a rollback
@@ -206,31 +214,39 @@ impl Gateway {
             }
         }
         self.fault(8)?;
-        // PG enforces the revocation immediately. A durable, idempotent job
-        // repairs a missing rollback-log entry after I/O failure or a crash.
-        let _ = self
-            .bindings
-            .protection
-            .protect(vec![(
-                "session".into(),
-                r.previous,
-                r.session.version as i64,
-            )])
-            .await;
+        self.bindings.protection.confirm_replacement(&r.previous)?;
         if primary && self.cached(&r.session.id, r.session.version).await {
             self.remember(&r.session.id, r.session.version + 1).await;
         }
         self.fault(9)
     }
 
-    pub(super) async fn logout_legacy(&self, l: &Locator, old: &str, call: &Call) -> Result<()> {
+    /// Logout consumes both halves of any in-flight receipt locally. It
+    /// never promotes a credential, contacts N, or waits for user status.
+    pub(super) async fn logout_local(&self, token: &str, call: &Call) -> Result<()> {
+        if token.is_empty() {
+            return Ok(());
+        }
+        let digest = hash(token);
         let mut tx = self.write(call).await?;
         tx.lock_owner().await?;
-        tx.revoke_legacy_client(l, &l.session.id).await?;
-        tx.block_credential(&hash(old), l.session.version).await?;
-        let reference = serde_json::to_string(&(l.wid, &l.session.id, l.session.version))
-            .map_err(|_| CoreError::Internal)?;
-        tx.queue_identity("legacy_logout", &reference).await?;
+        let previous = tx.refresh_receipt(&digest, true).await?;
+        if let Some(r) = previous {
+            if r.target == self.network.primary {
+                let live = tx.primary_exchange(&r).await?;
+                tx.revoke_session(&live.session.id, false, None, &self.vault)
+                    .await?;
+            } else {
+                let l = tx.legacy_exchange(&r).await?;
+                tx.revoke_legacy_client(&l, &l.session.id).await?;
+            }
+        } else if let Some(id) = tx.logout_session_id(&digest).await? {
+            tx.revoke_session(&id, false, None, &self.vault).await?;
+        } else if let Some(l) = tx.legacy(&sha(token.as_bytes())).await? {
+            tx.revoke_legacy_client(&l, &l.session.id).await?;
+        } else {
+            return Ok(());
+        }
         self.protected_commit(tx).await
     }
     pub(super) async fn deliver_change(&self, change: &Change, call: &Call) -> Result<()> {
@@ -259,10 +275,15 @@ impl Gateway {
             "rotation_log" => {
                 let (digest, version): (String, i64) =
                     serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
-                self.bindings
-                    .protection
-                    .protect(vec![("session".into(), digest, version)])
-                    .await
+                use core_store::domains::identity::protection::{Action, Protection};
+                let tx = self.write(call).await?;
+                tx.commit_protected(
+                    &self.bindings.protection,
+                    &change.id,
+                    vec![Protection::new(Action::Session, digest, version)],
+                )
+                .await?;
+                Ok(())
             }
             _ => self.bindings.events.deliver(change, call).await,
         }

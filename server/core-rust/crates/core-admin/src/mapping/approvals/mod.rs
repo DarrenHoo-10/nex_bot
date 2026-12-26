@@ -32,6 +32,7 @@ pub const TABLES: &[Mapping] = &[
             "app.approvals",
             &["id"],
             &[
+                Column::legacy_seq(),
                 Column::new("id", Kind::Text),
                 Column::new("tool_call_id", Kind::Text),
                 Column::new("workspace_id", Kind::Text),
@@ -183,7 +184,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                     core_domain::domains::vault::VaultKey::from_root(&[77; 32], None).expect("key");
                 conn.execute(
                     "INSERT INTO auto_approval_log VALUES(37,'NexBot','older',1,?1),(8042,'NexBot','recent',1,?1)",
-                    [key.encrypt(b"{}").expect("cipher")],
+                    [key.encrypt("{}").expect("cipher")],
                 )
                 .expect("history");
             }
@@ -192,7 +193,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
 
             let mut plan = Plan {
                 wid: db.wid,
-                version: "approvals.2",
+                version: "approvals.3",
                 chunk_size: 1,
                 secrets: Some(&secrets),
                 seal: false,
@@ -211,6 +212,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                     .await
                     .expect("import");
                 assert_eq!(report.checked, 4);
+                assert_eq!(report.absent_ciphertext_rows, 1);
             }
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.auto_approval_scripts")

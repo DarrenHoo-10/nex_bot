@@ -2,6 +2,7 @@
 //! Only the owning handler can validate or spend a capability.
 use super::*;
 use crate::http::LegacyJson;
+use axum::response::IntoResponse;
 use axum::{
     body::Body,
     extract::FromRequest,
@@ -10,6 +11,49 @@ use axum::{
 use core_domain::access::{Principal, Session};
 use core_wire::internal::{RouteTarget, Target};
 use std::time::Duration;
+fn expired_scan(method: &Method) -> Response {
+    use axum::http::StatusCode;
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [
+                (header::ALLOW, "GET, HEAD"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::GONE,
+        [(header::CACHE_CONTROL, "no-store")],
+        "二维码已失效，请回到 NexBot 重新生成。",
+    )
+        .into_response()
+}
+fn unknown(kind: &str, method: &Method) -> ResultResponse {
+    match kind {
+        "github" | "site" | "cli_image" => Err(CoreError::NotFound.into()),
+        "feishu_scan" => Ok(expired_scan(method)),
+        "device_pair" => {
+            Err(error(404, "配对码无效或已过期，请在 NexBot「设备」里重新生成").into())
+        }
+        "ext_pair" => Err(error(404, "配对码无效或已过期，请在 NexBot 中重新生成").into()),
+        "google_oauth" | "github_oauth" => {
+            let provider = if kind == "google_oauth" {
+                "gmail"
+            } else {
+                "github"
+            };
+            Ok((
+                axum::http::StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                axum::response::Html(core_domain::domains::connectors::html(provider, false)),
+            )
+                .into_response())
+        }
+        _ => Err(CoreError::Unauthorized.into()),
+    }
+}
 
 fn bearer(h: &HeaderMap) -> Result<&str> {
     let v = h
@@ -53,7 +97,7 @@ fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
             } else {
                 "github_oauth"
             },
-            query(r, "state").ok_or(CoreError::Unauthorized)?,
+            query(r, "state").unwrap_or_default(),
         )
     } else if let Some(file) = p.strip_prefix("/api/cli-agents/images/")
         && read
@@ -91,7 +135,9 @@ fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
     } else {
         return Ok(None);
     };
-    if found.1.is_empty() || found.1.len() > 4096 {
+    if (found.1.is_empty() || found.1.len() > 4096)
+        && !matches!(found.0, "google_oauth" | "github_oauth" | "site")
+    {
         return Err(CoreError::Unauthorized);
     }
     Ok(Some(found))
@@ -199,7 +245,10 @@ impl Gateway {
             if normalized.is_empty() {
                 return Err(CoreError::Invalid);
             }
-            return Ok(self.bindings.index_key.routing_digest(kind, &normalized));
+            return Ok(self
+                .bindings
+                .index_key
+                .routing_digest(kind, &hash(&normalized)));
         }
         Ok(hash(value))
     }
@@ -244,13 +293,30 @@ impl Gateway {
         call: &Call,
     ) -> ResultResponse {
         let path = req.uri().path().to_owned();
+        if path.starts_with("/hooks/github/") && req.method() == Method::POST {
+            let (parts, body) = req.into_parts();
+            // The signature covers the exact bytes, never a re-serialized JSON value.
+            let bytes = axum::body::to_bytes(body, 256_000)
+                .await
+                .map_err(|_| CoreError::TooLarge)?;
+            req = Request::from_parts(parts, Body::from(bytes));
+        }
         let resource = if req.method() == Method::POST
             && matches!(path.as_str(), "/api/devices/claim" | "/api/ext/v1/pair")
         {
+            if path == "/api/devices/claim"
+                && req
+                    .headers()
+                    .get_all("sec-fetch-site")
+                    .iter()
+                    .any(|h| h.as_bytes().eq_ignore_ascii_case(b"cross-site"))
+            {
+                return Err(CoreError::Forbidden.into());
+            }
             let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
             self.budgets
-                .pair
-                .take(limits::ip_key(peer.ip), "连接尝试过多，请稍后重试")
+                .login
+                .take(limits::ip_key(peer.ip), "登录尝试过多，请稍后重试")
                 .await?;
             let (parts, body) = req.into_parts();
             let data =
@@ -263,19 +329,24 @@ impl Gateway {
                 } else {
                     "ext_pair"
                 },
-                data.value["code"]
-                    .as_str()
-                    .ok_or(CoreError::Unauthorized)?
-                    .to_owned(),
+                data.value["code"].as_str().unwrap_or_default().to_owned(),
             ))
         } else {
-            classify(&req)?
+            match classify(&req) {
+                Err(_) if path.starts_with("/feishu/s/") => return Ok(expired_scan(req.method())),
+                other => other?,
+            }
         };
         let (target, check) = if let Some((kind, value)) = resource {
-            let digest = self
-                .resource_digest(kind, &value)
-                .map_err(|_| CoreError::Unauthorized)?;
-            let r = self.lookup_resource(kind, &digest).await?;
+            let Ok(digest) = self.resource_digest(kind, &value) else {
+                return unknown(kind, req.method());
+            };
+            let r = match self.lookup_resource(kind, &digest).await {
+                Err(CoreError::Unauthorized | CoreError::NotFound) => {
+                    return unknown(kind, req.method());
+                }
+                other => other?,
+            };
             (
                 r.destination,
                 Check::Resource {

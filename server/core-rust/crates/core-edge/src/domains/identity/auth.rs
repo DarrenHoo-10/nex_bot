@@ -88,7 +88,8 @@ impl Gateway {
                 self.admit_legacy(l.wid).await?;
                 Ok(Resolved::Old(l))
             }
-            _ => Err(CoreError::Unauthorized),
+            (None, None) => Err(CoreError::Unauthorized),
+            (Some(_), Some(_)) => Err(CoreError::Busy),
         }
     }
     pub(super) async fn remember(&self, id: &str, version: u64) {
@@ -133,7 +134,7 @@ impl Gateway {
                 let verified = self.provider.status(&upstream).await;
                 let user = match verified {
                     Ok(u) if u.subject == upstream.subject => u,
-                    Ok(_) | Err(CoreError::Identity { status: 401, .. }) => {
+                    Err(CoreError::Identity { status: 401, .. }) => {
                         let mut tx = self.write(call).await?;
                         tx.lock_owner().await?;
                         if tx.primary(None, Some(&s.session)).await?.is_some() {
@@ -142,7 +143,7 @@ impl Gateway {
                         }
                         return Err(CoreError::Unauthorized);
                     }
-                    Err(e) => return Err(e),
+                    _ => return Err(CoreError::Busy),
                 };
                 let mut tx = self.write(call).await?;
                 tx.checked_session(&s.session, user.is_internal).await?;
@@ -203,7 +204,8 @@ impl Directory for Gateway {
                     target: Target::Legacy,
                 })
             }
-            _ => Err(CoreError::Unauthorized),
+            (None, None) => Err(CoreError::Unauthorized),
+            (Some(_), Some(_)) => Err(CoreError::Busy),
         }
     }
 }
@@ -320,27 +322,28 @@ impl http::RequestAuth for InternalAuth {
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
         Box::pin(async move {
             let h = &p.headers;
-            if route.0 != CHECK
-                || p.uri.path_and_query().is_none_or(|v| v.as_str() != CHECK)
+            if !matches!(route.0, CHECK | DIRECTORY)
+                || p.uri.path_and_query().is_none_or(|v| v.as_str() != route.0)
                 || h.contains_key("authorization")
                 || h.contains_key("cookie")
             {
-                return Err(CoreError::Unauthorized);
+                return Err(CoreError::Busy);
             }
             let one = |name: &str| {
                 let mut all = h.get_all(name).iter();
                 let s = all
                     .next()
                     .and_then(|v| v.to_str().ok())
-                    .ok_or(CoreError::Unauthorized)?;
+                    .ok_or(CoreError::Busy)?;
                 if all.next().is_some() {
-                    return Err(CoreError::Unauthorized);
+                    return Err(CoreError::Busy);
                 }
                 Ok(s)
             };
             let proof = Proof::decode(one(ENVELOPE)?, one(SIGNATURE)?)?;
             self.check(proof.signed(), p.method.as_str(), route, call)
                 .await
+                .map_err(private_failure)
         })
     }
 }
@@ -349,15 +352,35 @@ impl GrantVerifier for InternalAuth {
         let g = &self.0;
         let e = v.envelope;
         let dest = g.network.main();
-        g.network
-            .return_key
-            .verify(v.signed, e, dest, g.network.epoch, CHECK)?;
+        let directory = e.route == format!("POST {DIRECTORY}");
+        g.network.return_key.verify(
+            v.signed,
+            e,
+            dest,
+            g.network.epoch,
+            if directory { DIRECTORY } else { CHECK },
+        )?;
+        let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
+        let mut caps = BTreeSet::new();
+        if directory {
+            let (_, body) = salt.split_once("~directory~").ok_or(CoreError::Busy)?;
+            if body.len() != 64 {
+                return Err(CoreError::Busy);
+            }
+            caps.insert(body.to_owned());
+        }
         if e.session_id.is_none() {
-            let principal = g.resource_principal(&e.nonce).await?;
+            let principal = if directory {
+                Principal::Job("identity.directory".into())
+            } else if let Some((_, body)) = salt.split_once("~changes~") {
+                Principal::Callback(format!("identity.changes:{body}"))
+            } else {
+                g.resource_principal(&e.nonce).await?
+            };
             let mut tx = g.write(call).await?;
             tx.consume_nonce(&e.nonce, e.deadline).await?;
             tx.commit().await?;
-            return Ok(v.grant(dest, principal, Default::default(), g.network.epoch, None));
+            return Ok(v.grant(dest, principal, caps, g.network.epoch, None));
         }
         let session = Session {
             id: e.session_id.clone().ok_or(CoreError::Unauthorized)?,
@@ -368,22 +391,43 @@ impl GrantVerifier for InternalAuth {
         let live = tx
             .primary(None, Some(&session))
             .await?
-            .ok_or(CoreError::Unauthorized)?;
-        g.bindings.protection.check(&live.digest)?;
+            .ok_or_else(expired)?;
+        g.bindings
+            .protection
+            .check(&live.digest)
+            .map_err(confirmed_failure)?;
         tx.commit().await?;
-        g.verify_user(live, false, call).await?;
+        g.verify_user(live, false, call)
+            .await
+            .map_err(confirmed_failure)?;
         Ok(v.grant(
             dest,
             Principal::User("local-owner".into()),
-            Default::default(),
+            caps,
             g.network.epoch,
             Some(session),
         ))
     }
 }
-pub(super) async fn check(http::Required(ctx): http::Required<WorkspaceContext>) -> ResultResponse {
+pub(super) async fn check(
+    axum::extract::State(app): axum::extract::State<http::AppState>,
+    http::Required(ctx): http::Required<WorkspaceContext>,
+) -> ResultResponse {
     Ok(match ctx.principal() {
-        Principal::User(owner) => reply(200, json!(owner)),
+        Principal::User(owner) => {
+            let s = ctx.session().ok_or(CoreError::Busy)?;
+            let f = app
+                .service::<Arc<Gateway>>()?
+                .read()
+                .await?
+                .session_facts(&s.id)
+                .await?
+                .ok_or(CoreError::Busy)?;
+            if f.version as u64 != s.version || f.revoked.is_some() || f.expires <= now() {
+                return Err(CoreError::Busy.into());
+            }
+            reply(200, json!({"owner":owner,"session":f}))
+        }
         Principal::Device(id) => reply(200, json!({"device":id})),
         Principal::ExternalBot(id) => reply(200, json!({"external":id})),
         Principal::Callback(id) => reply(200, json!({"callback":id})),

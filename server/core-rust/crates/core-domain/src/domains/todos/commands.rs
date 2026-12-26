@@ -1,6 +1,7 @@
+use crate::legacy_digest::{canonical, hash};
 use crate::{CoreError, Result};
 use regex::Regex;
-use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use serde_json::{Value, json};
 use std::{pin::Pin, sync::LazyLock};
 use time::{Date, Month};
@@ -144,37 +145,35 @@ pub fn steps(v: &Value) -> Result<String> {
     }
     Ok(Value::Array(out).to_string())
 }
-/// Known todo command fields are ASCII. Sort object keys recursively, independent of incoming key order.
-fn canonical(v: &Value) -> String {
-    match v {
-        Value::Object(o) => {
-            let mut keys: Vec<_> = o.keys().collect();
-            keys.sort_by_key(|k| k.to_lowercase());
-            format!(
-                "{{{}}}",
-                keys.into_iter()
-                    .map(|k| format!("{}:{}", json!(k), canonical(&o[k])))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        Value::Array(a) => format!(
-            "[{}]",
-            a.iter().map(canonical).collect::<Vec<_>>().join(",")
-        ),
-        Value::Number(n) if n.is_f64() => n
-            .as_f64()
-            .map(|f| f.to_string())
-            .unwrap_or_else(|| v.to_string()),
-        _ => v.to_string(),
-    }
-}
+/// The caller supplies the exact legacy receipt payload, including null array slots.
 pub fn request_hash(v: &Value) -> String {
-    digest(&SHA256, canonical(v).as_bytes())
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hash(&canonical(v))
+}
+#[test]
+fn stored_node_receipt_hashes_match_todos_archives_and_groups() {
+    // store.ts hash(canonical(...)), Node 24, en-US. Includes integer-like keys,
+    // case-sensitive collation ties and the JS exponent thresholds.
+    for (input, expected) in [
+        (
+            r#"{"action":"start","clientId":"run-A","id":"todo","metadata":{"1":1,"A":1,"a":0,"a_b":1e-7,"aB":1e+21}}"#,
+            "4c043861778e10293f62788ae803d604d2ff4b9f533761c4e3f13d14096b6b53",
+        ),
+        (
+            r#"["bot","manual","client"]"#,
+            "96b4fe71f7ed39a4b85c1d4a7d5b632ebb328f12f82aefa95d20f8928fe9ee60",
+        ),
+        (
+            r#"["archive",[{"id":"job","taskId":"task","version":1}],null]"#,
+            "781f7206813c7323d0521fd110fa69d050e331003883520ea42338e68faf5d05",
+        ),
+        (
+            r#"["send",{"groupId":"group","clientId":"msg","content":"旧版","extra":{"2":2,"10":10,"é":true,"Z":0}}]"#,
+            "4eecb6f9d4d7803facfc91a775d60ea200bee0308a0f22e569c182aed942ab9d",
+        ),
+    ] {
+        let value: Value = serde_json::from_str(input).expect("fixture");
+        assert_eq!(request_hash(&value), expected);
+    }
 }
 pub fn revision(fingerprint: &Value) -> u64 {
     // Legacy client cache key: first thirteen hex digits of SHA-1. Never used for authentication.

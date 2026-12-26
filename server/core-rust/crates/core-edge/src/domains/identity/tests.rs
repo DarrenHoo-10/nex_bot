@@ -16,6 +16,9 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+mod csp;
+mod delivery;
+mod resolution;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
@@ -134,6 +137,7 @@ fn key(b: u8) -> Key {
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 #[derive(Default)]
 struct Counters {
+    public_account: std::sync::atomic::AtomicBool,
     resume: tokio::sync::Notify,
     status: AtomicUsize,
     logout: AtomicUsize,
@@ -142,8 +146,10 @@ struct Counters {
     code: AtomicUsize,
     choice: AtomicUsize,
     delete: AtomicUsize,
+    delete_sent: AtomicUsize,
 }
 struct Fixture {
+    auth: Arc<WorkspaceAuth>,
     counts: Arc<Counters>,
     g: Arc<Gateway>,
     public: Router,
@@ -195,6 +201,13 @@ fn registration_reply(data: Value, code: bool) -> (axum::http::StatusCode, Json<
     )
 }
 async fn fixture(db: &Database) -> Fixture {
+    fixture_with_receivers(db, Arc::new(Dependencies), None).await
+}
+async fn fixture_with_receivers(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
     let (w, workspace_addr) = socket().await;
@@ -246,10 +259,11 @@ async fn fixture(db: &Database) -> Fixture {
             let id=if cookie.ends_with('3'){"old"}else if cookie.ends_with('4'){"new"}else{"one"};
             stats.status.fetch_add(1,SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":true}}))
+            Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":!stats.public_account.load(SeqCst)}}))
         }))
         .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{c.logout.fetch_add(1,SeqCst);Json(json!({}))}))
         .route(provider::DELETE,post(|Extension(c):Stats|async move{
+            c.delete_sent.fetch_add(1,SeqCst);
             let status=c.delete.load(SeqCst) as u16;
             (StatusCode::from_u16(status).unwrap(),Json(json!({"error":"admin_cannot_delete"})))
         }))
@@ -286,7 +300,7 @@ async fn fixture(db: &Database) -> Fixture {
         .route(
             "/v1/nexbot/account/methods",
             post(|| async { Json(json!({"canBind":true,"available":["apple","invalid"]})) }),
-        );
+        ).route("/v1/nexbot/account/link/poll",post(||async{Json(json!({"status":"pending"}))}));
     let vault = Vault::new(&[4; 32], None).unwrap();
     let s = Upstream {
         cookie: format!("nexbot_{}", "2".repeat(64)),
@@ -324,6 +338,12 @@ async fn fixture(db: &Database) -> Fixture {
     )
     .unwrap();
 
+    let events = Arc::new(network.changes(Arc::new(Dependencies)));
+    let legacy_accounts: Arc<dyn LegacyAccounts> = if node_router.is_some() {
+        Arc::new(network.accounts())
+    } else {
+        Arc::new(Dependencies)
+    };
     let g = Arc::new(
         Gateway::new(
             store,
@@ -333,8 +353,8 @@ async fn fixture(db: &Database) -> Fixture {
             vault,
             ("core", "https://example.org"),
             Bindings {
-                events: Arc::new(Dependencies),
-                legacy: Arc::new(Dependencies),
+                events,
+                legacy: legacy_accounts,
                 devices: Arc::new(Dependencies),
                 protection: ProtectionLog::memory(db.cut),
                 index_key: key(5),
@@ -343,15 +363,26 @@ async fn fixture(db: &Database) -> Fixture {
         .unwrap(),
     );
     let (a, b) = g.clone().install(CancellationToken::new());
-    let public = crate::router(a);
+    let assets = crate::domains::public_assets::Assets::new(
+        None,
+        "https://example.org",
+        true,
+        true,
+        crate::domains::public_assets::Downloads::new(None).unwrap(),
+    )
+    .unwrap();
+    let public = crate::router(a.with_service(assets));
     let private = crate::internal_router(b);
+    db.seed(&db.other,&w_ctx,&w_fence,"INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active'); INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active')").await;
     let auth = WorkspaceAuth {
+        store: db.other.clone(),
         wid: primary,
         epoch: 1,
         incoming: key(1),
         outgoing: key(3),
         endpoint: EdgeEndpoint::Loopback(internal),
     };
+    let auth = Arc::new(auth);
     let ws = wh::AppState::new(
         CancellationToken::new(),
         wh::Config {
@@ -359,8 +390,9 @@ async fn fixture(db: &Database) -> Fixture {
             now: std::time::SystemTime::now,
         },
         db.other.clone(),
-        Arc::new(auth),
-    );
+        auth.clone(),
+    )
+    .with_service(core_service::domains::identity::ChangeReceiver(receiver));
     let workspace = wh::router(
         &[
             core_service::domains::identity::ROUTES,
@@ -443,7 +475,7 @@ async fn fixture(db: &Database) -> Fixture {
                             );
                             assert!(!h.contains_key("cookie") && !h.contains_key("authorization"));
                             Json(
-                                json!({"version":ctx.session().unwrap().version,"requestId":ctx.request_id()}),
+                                json!({"version":ctx.session().unwrap().version,"requestId":ctx.request_id(),"native":ctx.capabilities().contains("native-bearer")}),
                             )
                         },
                     )
@@ -489,9 +521,10 @@ async fn fixture(db: &Database) -> Fixture {
         serve(issuer, server),
         serve(edge, private.clone()),
         serve(w, workspace.clone()),
-        serve(n, old),
+        serve(n, node_router.unwrap_or_else(|| old.fallback(csp::content))),
     ];
     Fixture {
+        auth,
         counts,
         g,
         public,
@@ -530,7 +563,18 @@ async fn old_cookie_proxy_envelope_nonce_and_revocation() {
         let (headers, v) = run(&f.public, request, 200).await;
         assert_eq!(v["version"], 9);
         assert_eq!(v["requestId"], headers["x-request-id"].to_str().unwrap());
-        run(&f.private, req(CHECK, "synthetic", Some(json!({}))), 401).await;
+        assert_eq!(v["native"], false);
+        let mut native = req(path, "wrong", None);
+        native
+            .headers_mut()
+            .insert("authorization", "Bearer synthetic".parse().unwrap());
+        let (_, v) = run(&f.public, native, 200).await;
+        assert_eq!(v["native"], true);
+        let mut fake = req(path, "synthetic", None);
+        fake.headers_mut()
+            .insert("authorization", "Bearer forged".parse().unwrap());
+        run(&f.public, fake, 401).await;
+        run(&f.private, req(CHECK, "synthetic", Some(json!({}))), 503).await;
         let session = Session {
             id: "s".into(),
             version: 9,
@@ -552,22 +596,26 @@ async fn old_cookie_proxy_envelope_nonce_and_revocation() {
                 .body(Body::empty())
                 .unwrap()
         };
-        run(&f.workspace, build(&env, &key(2)), 401).await;
+        run(&f.workspace, build(&env, &key(2)), 503).await;
+        let deadline = env.deadline;
+        env.deadline = now() - 1;
+        run(&f.workspace, build(&env, &key(1)), 503).await;
+        env.deadline = deadline;
         let original = env.wid;
         env.wid = db.wid;
-        run(&f.workspace, build(&env, &key(1)), 401).await;
+        run(&f.workspace, build(&env, &key(1)), 503).await;
         env.wid = original;
         env.cut_epoch = 2;
-        run(&f.workspace, build(&env, &key(1)), 401).await;
+        run(&f.workspace, build(&env, &key(1)), 503).await;
         env.cut_epoch = 1;
         env.session_version = Some(8);
-        run(&f.workspace, build(&env, &key(1)), 401).await;
+        run(&f.workspace, build(&env, &key(1)), 503).await;
         env.session_version = Some(9);
         let mut swapped = build(&env, &key(1));
         *swapped.uri_mut() = "/api/thing/43".parse().unwrap();
-        run(&f.workspace, swapped, 401).await;
+        run(&f.workspace, swapped, 503).await;
         run(&f.workspace, build(&env, &key(1)), 200).await;
-        run(&f.workspace, build(&env, &key(1)), 401).await;
+        run(&f.workspace, build(&env, &key(1)), 503).await;
         let mut tx = f.g.write(&call()).await.unwrap();
         tx.revoke_session("s", false, None, &f.g.vault)
             .await
@@ -794,7 +842,7 @@ async fn browser_state_binding_replay_and_recovery() {
         let mut tx = f.g.write(&call()).await.unwrap();
         assert!(matches!(
             tx.consume_nonce("once", now() + TTL).await,
-            Err(CoreError::Unauthorized)
+            Err(CoreError::Busy)
         ));
         assert!(matches!(
             tx.finish_identity_effect("lost", "done").await,
@@ -906,7 +954,7 @@ async fn avatar_version_and_owner_context_across_private_socket() {
                 })),
             )
         };
-        run(&f.workspace, change(0), 401).await;
+        run(&f.workspace, change(0), 503).await;
         let (_, v) = run(&f.public, change(0), 200).await;
         assert_eq!(v["animated"], true);
         assert_eq!(v["version"], 1);
@@ -1100,7 +1148,7 @@ async fn denied_browser_poll_is_terminal_and_only_visible_with_binding() {
         let uri = format!("/api/auth/callback?state={state}&code=abcdefghijklmnop");
         run(&f.public, req(&uri, "", None), 200).await;
         for _ in 0..2 {
-            let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 401).await;
+            let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 503).await;
             assert_eq!(v["error"], "该登录方式暂未开放");
         }
         p["bindingToken"] = json!("bad");
@@ -1147,36 +1195,63 @@ async fn special_routes_ignore_old_cookie_and_preserve_pairing_bytes() {
         let reply = f.public.clone().oneshot(request).await.unwrap();
         assert_eq!(reply.status(), 200);
         assert_eq!(to_bytes(reply.into_body(), 1024).await.unwrap(), body);
-        for path in [
-            "/api/connectors/oauth/google/callback?state=unknown",
-            "/api/connectors/oauth/github/callback?state=unknown",
-            "/api/cli-agents/site/missing/index.html",
-            "/api/devices/hold-status",
-            "/feishu/s/0123456789012345678901",
-            "/dcp/v1/connect",
+        for (path, status) in [
+            ("/api/connectors/oauth/google/callback?state=unknown", 400),
+            ("/api/connectors/oauth/github/callback?state=unknown", 400),
+            ("/api/cli-agents/site/missing/index.html", 404),
+            ("/api/devices/hold-status", 401),
+            ("/dcp/v1/connect", 401),
         ] {
-            run(&f.public, req(path, "synthetic", None), 401).await;
+            run(&f.public, req(path, "synthetic", None), status).await;
         }
-        run(
+        for path in [
+            "/feishu/s/0123456789012345678901",
+            "/feishu/s/bad",
+            "/feishu/s/",
+        ] {
+            let r = f
+                .public
+                .clone()
+                .oneshot(req(path, "synthetic", None))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 410);
+            assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
+            assert_eq!(
+                to_bytes(r.into_body(), 2048).await.unwrap().as_ref(),
+                "二维码已失效，请回到 NexBot 重新生成。".as_bytes()
+            );
+            let (h, _) = run(&f.public, req(path, "", Some(json!({}))), 405).await;
+            assert_eq!(h["allow"], "GET, HEAD");
+        }
+        let hook = "/hooks/github/11111111-1111-1111-1111-111111111111";
+        let (_, r) = run(&f.public, req(hook, "synthetic", Some(json!({}))), 404).await;
+        assert_eq!(r, json!({"accepted":false,"reason":"unknown monitor"}));
+        let (_, r) = run(
             &f.public,
-            req(
-                "/hooks/github/11111111-1111-1111-1111-111111111111",
-                "synthetic",
-                Some(json!({})),
-            ),
-            401,
+            req(hook, "", Some(json!({"data":"x".repeat(256001)}))),
+            413,
         )
         .await;
-        run(
+        assert_eq!(r, json!({"accepted":false,"reason":"payload too large"}));
+        let (_, r) = run(
             &f.public,
             req(
                 "/api/ext/v1/pair",
                 "synthetic",
                 Some(json!({"code":"test-key"})),
             ),
-            401,
+            404,
         )
         .await;
+        assert_eq!(r["error"], "配对码无效或已过期，请在 NexBot 中重新生成");
+        for _ in 0..21 {
+            let mut cross = req("/api/devices/claim", "", Some(json!({})));
+            cross
+                .headers_mut()
+                .insert("sec-fetch-site", "cross-site".parse().unwrap());
+            run(&f.public, cross, 403).await;
+        }
         let mut tx = g.write(&call()).await.unwrap();
         tx.revoke_resource(
             "device_pair",
@@ -1186,16 +1261,20 @@ async fn special_routes_ignore_old_cookie_and_preserve_pairing_bytes() {
         .await
         .unwrap();
         tx.commit().await.unwrap();
-        run(
+        let (_, r) = run(
             &f.public,
             req(
                 "/api/devices/claim",
                 "synthetic",
                 Some(json!({"code":"test-key"})),
             ),
-            401,
+            404,
         )
         .await;
+        assert_eq!(
+            r["error"],
+            "配对码无效或已过期，请在 NexBot「设备」里重新生成"
+        );
     })
     .await
 }
@@ -1456,10 +1535,12 @@ async fn register_routes_omit_empty_invites_and_support_in_place_retry() {
         // Only the operation reference is persisted. Malformed requests
         // never create an outbox row or contact the provider.
         let (total,redacted):(i64,i64)=sqlx::query_as(
-            "SELECT count(*),count(*) FILTER(WHERE ref='registration')
+            "SELECT count(*),count(*) FILTER(WHERE ref ~ '^[a-f0-9]{64}$')
              FROM control.identity_effect WHERE kind IN ('/v1/nexbot/register','/v1/nexbot/register/code')")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!((total, redacted), (10, 10));
+        let unique:i64=sqlx::query_scalar("SELECT count(DISTINCT ref) FROM control.identity_effect WHERE kind IN ('/v1/nexbot/register','/v1/nexbot/register/code')").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(unique, 6);
     }
     isolated(scenario).await
 }
@@ -1595,6 +1676,11 @@ async fn receipt_survives_stage_rollback_lost_reply_and_confirmation_crashes() {
             }
             inject(&f, 7);
             f.g.bindings.protection.fail_once();
+            assert!(matches!(
+                f.g.resolve_token(next, false, &call()).await,
+                Err(CoreError::Busy)
+            ));
+            assert!(alive(&f, t).await);
             assert!(alive(&f, next).await);
             assert!(!alive(&f, t).await);
             let mut tx = f.g.write(&call()).await.unwrap();
@@ -1703,9 +1789,13 @@ async fn deletion_preflight_refusal_ambiguity_recovery_and_confirmation() {
             run(&f.public, delete("delete"), public).await;
             assert!(alive(&f, "delete").await);
         }
-        for point in [0, 13] {
+        inject(&f,13);
+        run(&f.public,delete("delete"),503).await;
+        assert!(alive(&f,"delete").await);
+        let released:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.identity_effect WHERE kind='delete' AND state='failed' AND resolution='not_dispatched')").fetch_one(&db.admin).await.unwrap();
+        assert!(released);
+        {
             f.counts.delete.store(503, SeqCst);
-            inject(&f, point);
             run(&f.public, delete("delete"), 503).await;
             assert!(matches!(
                 f.g.resolve_token("delete", false, &call()).await,
@@ -1762,7 +1852,11 @@ async fn maintenance_recovers_internal_only_and_bounds_provider_retries() {
                 .await
                 .is_none()
         );
-        assert!(tx.claim_identity_change().await.unwrap().is_none());
+        assert_eq!(
+            tx.claim_identity_change().await.unwrap().unwrap().id,
+            event.id
+        );
+        tx.retry_change(&event.id, None).await.unwrap();
         tx.commit().await.unwrap();
         let states: Vec<(String, String)> =
             sqlx::query_as("SELECT id,state FROM control.identity_effect ORDER BY id")
@@ -1783,7 +1877,7 @@ async fn maintenance_recovers_internal_only_and_bounds_provider_retries() {
         let mut tx = f.g.write(&call()).await.unwrap();
         let replay = tx.claim_identity_change().await.unwrap().unwrap();
         assert_eq!(replay.id, event.id);
-        tx.retry_change(&replay.id).await.unwrap();
+        tx.retry_change(&replay.id, None).await.unwrap();
         tx.commit().await.unwrap();
         run(
             &f.public,
@@ -2106,6 +2200,383 @@ async fn concurrent_refreshes_and_first_use_converge_on_one_receipt() {
         let (l, r) = tokio::join!(alive(&f, t), alive(&f, t));
         assert!(l && r);
         assert!(!alive(&f, "synthetic").await);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unactivated_refresh_can_logout_without_remote_confirmation() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        seed_old(&f, "legacy-logout").await;
+        let mut tokens = vec![];
+        for t in ["synthetic", "legacy-logout"] {
+            let (_, r) = run(&f.public, req("/api/auth/refresh", t, Some(json!({}))), 200).await;
+            tokens.push((t, r["token"].as_str().unwrap().to_owned()));
+        }
+        f.g.checked.lock().await.clear();
+        f.servers[0].abort();
+        f.servers[3].abort();
+        for (old, new) in tokens {
+            let (h, v) = run(
+                &f.public,
+                req("/api/auth/logout", &new, Some(json!({}))),
+                200,
+            )
+            .await;
+            assert_eq!(v["ok"], true);
+            assert!(h["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+            for t in [old, &new] {
+                assert_eq!(
+                    f.g.bindings.protection.check(&hash(t)),
+                    Err(CoreError::Unauthorized)
+                );
+                run(
+                    &f.public,
+                    req("/api/client/logout", t, Some(json!({}))),
+                    200,
+                )
+                .await;
+            }
+            assert!(
+                f.g.read()
+                    .await
+                    .unwrap()
+                    .refresh_receipt(&hash(&new), true)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    })
+    .await
+}
+#[tokio::test]
+async fn legacy_self_kick_completes_with_an_offline_node() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let s = seed_old(&f, "self").await;
+        f.servers[3].abort();
+        let (_, r) = run(
+            &f.public,
+            req(
+                "/api/clients/revoke",
+                "self",
+                Some(json!({"sessionId":s.session.id})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(r, json!({"ok":true}));
+        assert!(!alive(&f, "self").await);
+        let mut tx = f.g.write(&call()).await.unwrap();
+        let row = tx.claim_identity_change().await.unwrap().unwrap();
+        assert_eq!(row.kind, "legacy_logout");
+        assert_eq!(
+            f.g.deliver_change(&row, &call()).await,
+            Err(CoreError::Busy)
+        );
+        tx.retry_change(&row.id, None).await.unwrap();
+        tx.commit().await.unwrap();
+    })
+    .await
+}
+#[tokio::test]
+async fn damaged_cipher_cannot_block_local_logout() {
+    isolated(|db|async move{
+        let f=fixture(&db).await;
+        let fence=f.g.ctx.claim(&f.g.store,&call()).await.unwrap();
+        db.seed(&f.g.store,&f.g.ctx,&fence,"UPDATE control.identity_secrets SET ciphertext='damaged' WHERE id='identity-session:s'").await;
+        run(&f.public,req("/api/user/profile","synthetic",None),503).await;
+        run(&f.public,req("/api/client/logout","synthetic",Some(json!({}))),200).await;
+        run(&f.public,req("/api/user/profile","synthetic",None),401).await;
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM control.identity_secrets WHERE id='identity-session:s'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(n,0);
+    }).await
+}
+
+#[tokio::test]
+async fn device_directory_ignores_stale_snapshots_and_proves_effects() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let g = &f.g;
+        let w = g.network.primary;
+        let d = hash("active token");
+        let mut tx = g.write(&call()).await.unwrap();
+        assert!(!tx.directory_applied(w, "a").await.unwrap());
+        tx.apply_device(w, "a", "device", 2, Some(&d))
+            .await
+            .unwrap();
+        drop(tx);
+        let mut tx = g.write(&call()).await.unwrap();
+        assert!(!tx.directory_applied(w, "a").await.unwrap());
+        tx.apply_device(w, "a", "device", 2, Some(&d))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let r = g.lookup_resource("device", &d).await.unwrap();
+        assert_eq!(r.principal, "device");
+        let mut tx = g.write(&call()).await.unwrap();
+        assert!(tx.directory_applied(w, "a").await.unwrap());
+        tx.apply_device(w, "a", "device", 2, Some(&d))
+            .await
+            .unwrap();
+        tx.apply_device(w, "b", "device", 3, None).await.unwrap();
+        tx.apply_device(w, "c", "device", 2, Some(&d))
+            .await
+            .unwrap();
+        tx.apply_device(w, "d", "device", 3, Some(&d))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(g.lookup_resource("device", &d).await.is_err());
+        let mut tx = g.write(&call()).await.unwrap();
+        for k in ["a", "b", "c", "d"] {
+            assert!(tx.directory_applied(w, k).await.unwrap())
+        }
+        assert!(matches!(
+            tx.apply_device(w, "a", "other", 2, None).await,
+            Err(CoreError::Conflict)
+        ));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn scoped_session_and_callbacks_cannot_be_resurrected_by_replay() {
+    use core_domain::domains::connectors::RouteChange;
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let g = &f.g;
+        let w = g.network.primary;
+        let ctx = core_store::test_support::workspace(w, 1).0;
+        let fence = ctx.claim(&db.other, &call()).await.unwrap();
+        run(&f.public, req("/api/thing/42", "synthetic", None), 200).await;
+        let mut grant = g
+            .read()
+            .await
+            .unwrap()
+            .session_facts("s")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tx = db.other.write(&ctx, &fence).await.unwrap();
+        assert!(tx.check_projection("s", 9, true).await.unwrap());
+        assert!(!tx.check_projection("s", 8, true).await.unwrap());
+        grant.revoked = Some(now());
+        grant.version = 10;
+        assert!(tx.project_session(&grant).await.unwrap());
+        grant.revoked = None;
+        grant.version = 9;
+        assert!(!tx.project_session(&grant).await.unwrap());
+        assert!(!tx.check_projection("s", 9, false).await.unwrap());
+        tx.queue_callback(RouteChange::Monitor("test", true))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        g.network
+            .changes(Arc::new(Dependencies))
+            .deliver(
+                &Change {
+                    id: "change1".into(),
+                    kind: "profile".into(),
+                    reference: "local-owner".into(),
+                    facts: None,
+                    session_version: None,
+                    instance: None,
+                },
+                &call(),
+            )
+            .await
+            .unwrap();
+        let mut first = None;
+        for enabled in [true, false, true] {
+            let mut tx = db.other.write(&ctx, &fence).await.unwrap();
+            if first.is_some() {
+                tx.queue_callback(RouteChange::Monitor("test", enabled))
+                    .await
+                    .unwrap();
+            }
+            let r = tx.pending_callback().await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            assert!(g.publish(db.wid, 1, &r, &call()).await.is_err());
+            f.auth.publish(w, 1, &r, &call()).await.unwrap();
+            if let Some(prior) = &first {
+                g.publish(w, 1, prior, &call()).await.unwrap();
+            }
+            let result = g.lookup_resource("github", &hash("test")).await;
+            assert_eq!(result.is_ok(), enabled);
+            if let Ok(v) = result {
+                assert_eq!(v.principal, "github.hook:test")
+            }
+            let mut tx = db.other.write(&ctx, &fence).await.unwrap();
+            tx.ack_callback(&r).await.unwrap();
+            tx.commit().await.unwrap();
+            first.get_or_insert(r);
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn checked_user_and_inflight_status_do_not_invalidate_rotated_session() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let s =
+            f.g.read()
+                .await
+                .unwrap()
+                .primary(Some(&hash("synthetic")), None)
+                .await
+                .unwrap()
+                .unwrap();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.rotate(&s, &hash("rotated"), s.expires + 10)
+            .await
+            .unwrap();
+        let event = tx.claim_identity_change().await.unwrap().unwrap();
+        assert_eq!(event.kind, "rotated");
+        assert_eq!(event.reference, s.session.id);
+        assert_eq!(event.facts.as_ref().unwrap().version, 10);
+        tx.commit().await.unwrap();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        assert!(matches!(
+            tx.checked_session(&s.session, true).await,
+            Err(CoreError::Busy)
+        ));
+        drop(tx);
+        assert!(matches!(
+            f.g.verify_user(s, true, &call()).await,
+            Err(CoreError::Busy)
+        ));
+        run(&f.public, req("/api/thing/42", "rotated", None), 200).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn oauth_directory_tracks_both_providers_and_consumption() {
+    use core_domain::domains::connectors::RouteChange;
+    isolated(|db| async move{
+        let f=fixture(&db).await;
+        let w=f.g.network.primary;
+        let ctx=core_store::test_support::workspace(w,1).0;
+        let fence=ctx.claim(&db.other,&call()).await.unwrap();
+        for (provider,kind) in [("gmail","google_oauth"),("github","github_oauth")]{
+            let digest=hash(provider);
+            let expires=now()+MONTH;
+            db.seed(&db.other,&ctx,&fence,&format!("INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,state_hash,redirect,expires_at,status)
+             VALUES(app.current_wid(),'{provider}','s',9,'{provider}','{digest}','',{expires},'pending')")).await;
+            for consumed in [false,true]{
+                let mut tx=db.other.write(&ctx,&fence).await.unwrap();
+                tx.queue_callback(if consumed{RouteChange::Consumed(&digest)}else{RouteChange::State{hash:&digest,session:"s",expires}}).await.unwrap();
+                let r=tx.pending_callback().await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!(r.kind,kind);
+                f.auth.publish(w,1,&r,&call()).await.unwrap();
+                let lookup=f.g.lookup_resource(kind,&digest).await;
+                if consumed{assert!(lookup.is_err())}else{assert_eq!(lookup.unwrap().principal,format!("oauth.{provider}"))}
+                let mut tx=db.other.write(&ctx,&fence).await.unwrap();
+                tx.ack_callback(&r).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+        }
+    }).await
+}
+
+#[tokio::test]
+async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants() {
+    use core_domain::domains::{
+        devices::Identity,
+        models::{Change as ModelChange, Links, network::Network},
+    };
+    use core_service::domains::identity::DeviceIdentity;
+    use core_service::http::RequestAuth;
+    struct Unused;
+    impl ModelEvents for Unused {
+        fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+            Box::pin(async { Err(CoreError::Internal) })
+        }
+        fn changed<'a>(&'a self, _: &'a mut PgWrite, _: ModelChange<'a>) -> Pending<'a, ()> {
+            Box::pin(async { Err(CoreError::Internal) })
+        }
+    }
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let links = ModelLinks {
+            network: Network::Public { exceptions: vec![] },
+            events: Unused,
+        };
+        let identity = DeviceIdentity {
+            auth: f.auth.clone(),
+            local_node: false,
+            platform: None,
+        };
+        let permit = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &permit,
+            "INSERT INTO control.client_sessions VALUES(app.current_wid(),'s','android',1,NULL)",
+        )
+        .await;
+        for (native, internal) in [(false, false), (true, false), (true, true)] {
+            f.g.checked.lock().await.clear();
+            f.counts.public_account.store(!internal, SeqCst);
+            let path = "/api/thing/42";
+            let mut env = envelope(
+                f.g.network.main(),
+                1,
+                Uuid::new_v4(),
+                Some(&Session {
+                    id: "s".into(),
+                    version: 9,
+                }),
+                "GET /api/thing/{id}".into(),
+                path,
+            )
+            .unwrap();
+            if native {
+                env.nonce = env.nonce.replace('.', "~native.");
+            }
+            let (raw, sig) = key(1).sign(&env).unwrap().encode();
+            let (parts, _) = HttpRequest::get(path)
+                .header(ENVELOPE, raw)
+                .header(SIGNATURE, sig)
+                .body(Body::empty())
+                .unwrap()
+                .into_parts();
+            let ctx = f
+                .auth
+                .authorize(
+                    core_wire::public::RouteId("/api/thing/{id}"),
+                    &parts,
+                    &call(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                identity
+                    .owner(&ctx, &call())
+                    .await
+                    .unwrap()
+                    .phone_grant_allowed,
+                native
+            );
+            assert!(identity.phone_active(&ctx, "s", &call()).await.unwrap());
+            let mut read = db.other.read(&ctx).await.unwrap();
+            let user = links.authorize_read(&mut read, None).await.unwrap();
+            assert!(user.owner);
+            assert_eq!(matches!(user.network, Network::Local), internal);
+            assert!(matches!(
+                links.authorize_read(&mut read, Some("absent")).await,
+                Err(CoreError::NotFound)
+            ));
+            drop(read);
+            let fence = ctx.claim(&db.other, &call()).await.unwrap();
+            let mut tx = db.other.write(&ctx, &fence).await.unwrap();
+            assert!(links.authorize(&mut tx, None).await.unwrap() == user);
+        }
     })
     .await
 }

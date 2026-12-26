@@ -356,7 +356,15 @@ dependencies = [
  "base64 0.22.1",
  "core-wire",
  "icu_collator",
+ "icu_collator_data",
+ "icu_collections",
  "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_locale_fallback_data",
+ "icu_normalizer",
+ "icu_normalizer_data",
+ "icu_properties",
+ "icu_provider",
  "indexmap",
  "regex",
  "ring",
@@ -486,12 +494,15 @@ version = "0.1.0"
 dependencies = [
  "core-domain",
  "core-wire",
+ "libc",
+ "serde",
  "serde_json",
  "sqlx",
  "subtle",
  "tokio",
  "tokio-util",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
