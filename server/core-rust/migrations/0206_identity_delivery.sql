@@ -13,6 +13,10 @@ CREATE INDEX identity_ready ON control.identity_effect(wid,queue_no)
 DROP INDEX app.identity_pending;
 CREATE INDEX identity_pending ON app.identity_callbacks(wid,queue_no)
   WHERE pending AND failures<10;
+-- Paused entries are absent from identity_pending. Include all pending
+-- rows for status, targeted resume and restart recovery.
+CREATE INDEX identity_callback_admin ON app.identity_callbacks(wid,queue_no)
+  WHERE pending;
 
 -- Before this migration a pause could be due entirely to connectivity.
 -- Only the active, fenced job can re-open these rows on recovery. A new
