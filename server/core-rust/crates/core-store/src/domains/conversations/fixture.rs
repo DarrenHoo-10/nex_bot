@@ -87,10 +87,9 @@ impl Hooks<PgRead, PgWrite> for Local {
     fn copy_files<'a>(
         &'a self,
         tx: &'a mut PgWrite,
-        source: &'a str,
         target: &'a str,
-        content: &'a str,
-    ) -> Pending<'a, String> {
-        Box::pin(async move { Ok(content.into()) })
+        entries: &'a mut [(String, String)],
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
     }
 }

@@ -308,6 +308,9 @@ impl PgWrite {
                 return Err(invalid("转发方式无效"));
             }
         }
+        if action == "forward" {
+            self.check_forward_size(bot, &s.message_ids).await?;
+        }
         let found = self.selection_rows(bot, &s, true).await?;
         if action == "delete" {
             return self.revoke_chat(bot, &s.message_ids, true, hooks).await;
@@ -331,36 +334,8 @@ impl PgWrite {
         {
             return Err(invalid("目标话题已关闭"));
         }
-        let stride = if s.mode == "merged" { entries.len() } else { 1 };
-        for (index, part) in entries.chunks(stride).enumerate() {
-            let mut texts = Vec::new();
-            for (message, entry) in part {
-                texts.push(hooks.copy_files(self, message, target, entry).await?);
-            }
-            let body = texts.join("\n\n");
-            if body.encode_utf16().count() > 1_000_000 {
-                return Err(invalid("转发内容过长，请分批转发"));
-            }
-            let copy = self
-                .publish_chat(Publication {
-                    bot: target,
-                    role: "user",
-                    kind: "message",
-                    content: &format!("[转发聊天记录]\n{body}"),
-                    source: &format!("forward:{}:{index}", s.client_id),
-                    conversation: topic,
-                    task: None,
-                    sender: None,
-                })
-                .await?;
-            let originals: Vec<_> = part.iter().map(|r| r.0.as_str()).collect();
-            exec!(
-                self,
-                "INSERT INTO app.chat_copies SELECT app.current_wid(),unnest($1::text[]),$2",
-                originals,
-                copy
-            );
-        }
+        self.forward_entries(target, topic, &s, entries, hooks)
+            .await?;
         exec!(
             self,
             "INSERT INTO app.message_forward_receipts(wid,id,request_hash) VALUES(app.current_wid(),$1,$2)",

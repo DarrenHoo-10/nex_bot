@@ -244,13 +244,14 @@ pub trait Hooks<R, W>: Send + Sync {
         action: &'a str,
         selection: &'a Selection,
     ) -> Pending<'a, Value>;
+    /// Validate attachments and rewrite references for this ordered batch.
+    /// Preserve the source IDs and order, including messages without files.
     fn copy_files<'a>(
         &'a self,
         tx: &'a mut W,
-        source: &'a str,
         target: &'a str,
-        content: &'a str,
-    ) -> Pending<'a, String>;
+        entries: &'a mut [(String, String)],
+    ) -> Pending<'a, ()>;
 }
 
 pub mod projection;

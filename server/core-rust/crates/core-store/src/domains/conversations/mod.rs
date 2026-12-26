@@ -39,6 +39,7 @@ macro_rules! val {
 }
 
 mod actions;
+mod forward;
 mod history;
 mod input;
 mod privacy;
