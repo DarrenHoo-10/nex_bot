@@ -22,9 +22,13 @@ pub(super) async fn context(tx: &mut PgRead, h: &History<'_>, legacy: &str) -> R
     let p = h.assistant.projection(tx, &conv).await?;
     let (entries, cut) = range(&p)?;
     let old = tx.finance_summary(&conv).await?;
+    let pending = tx
+        .finance_pending(&format!("compact:{conv}"))
+        .await?
+        .map(|p| p.view());
     let summary=(!old.is_null()).then(||json!({"content":old["summary"],"covered_message_count":old["covered_count"],"created_at":old["created_at"]}));
     Ok(
-        json!({"session_id":legacy,"conversationId":conv,"model":p["model"],"context_window":p["window"],"message_count":tx.finance_count(&conv).await?,
+        json!({"pendingCompaction":pending,"session_id":legacy,"conversationId":conv,"model":p["model"],"context_window":p["window"],"message_count":tx.finance_count(&conv).await?,
         "history_message_count":p["messageCount"],"history_tokens":p["tokens"],"compression_enabled":true,"trigger_tokens":p["trigger"],"protected_turns":4,"compactable_message_count":logical(&entries[..cut]),"summary":summary}),
     )
 }
@@ -35,9 +39,24 @@ impl Work<'_> {
         binding: &Value,
         session: &str,
         legacy: &str,
+        data: &Value,
     ) -> Result<Value> {
         let mut read = self.db.read(self.ctx).await?;
         let conv = read.finance_resolve(h, legacy).await?;
+        let object = format!("compact:{conv}");
+        let retry = action(data, "retryAttempt")?;
+        if let Some(id) = action(data, "closeAttempt")? {
+            drop(read);
+            let mut tx = self.write().await?;
+            tx.lock_workflow().await?;
+            tx.finance_current(binding).await?;
+            if tx.finance_resolve(h, legacy).await? != conv {
+                return Err(error(409, CHANGED));
+            }
+            tx.finance_retire(&object, id, "cancelled").await?;
+            tx.commit().await?;
+            return Ok(json!({"compacted":false,"closed":true}));
+        }
         if read.finance_busy(&conv).await? {
             return Err(error(409, "话题正在执行，不能手动压缩"));
         }
@@ -56,16 +75,6 @@ impl Work<'_> {
         let original = hash(&canonical(&projection));
         let digest = hash(&canonical(&json!(source)));
         let first = field(&entries[cut]["id"], 200)?;
-        let mut tx = self.write().await?;
-        tx.lock_workflow().await?;
-        tx.finance_current(binding).await?;
-        if tx.finance_busy(&conv).await? || tx.finance_resolve(h, legacy).await? != conv {
-            return Err(error(409, CHANGED));
-        }
-        let attempt = tx
-            .finance_reserve(&format!("compact:{conv}:{original}"))
-            .await?;
-        tx.commit().await?;
         let refs: Vec<_> = source
             .iter()
             .map(|v| json!({"ref":format!("entry:{}",s(&v["id"])),"text":v["text"]}))
@@ -73,32 +82,59 @@ impl Work<'_> {
         let limit = 4096
             .min(number(&projection["maxOutput"]).ok_or(CoreError::Invalid)?)
             .min(number(&projection["window"]).ok_or(CoreError::Invalid)? / 10);
-        let summary = timeout(
-            Duration::from_secs(30),
-            h.assistant
-                .summarize(&conv, INSTRUCTION, json!(refs), limit),
-        )
-        .await
-        .map_err(|_| CoreError::Timeout)??;
-        self.recheck(binding, Some(session)).await?;
-        self.api.verify_binding(binding).await?;
+        if limit == 0 {
+            return Err(CoreError::Invalid);
+        }
         let mut tx = self.write().await?;
         tx.lock_workflow().await?;
         tx.finance_current(binding).await?;
-        if tx.finance_busy(&conv).await?
-            || tx.finance_resolve(h, legacy).await? != conv
-            || tx.finance_summary(&conv).await? != prior
-        {
+        if tx.finance_busy(&conv).await? || tx.finance_resolve(h, legacy).await? != conv {
             return Err(error(409, CHANGED));
         }
-        let entry = h
-            .assistant
-            .compact(&mut tx, &conv, &original, &summary, first)
-            .await?;
-        tx.finance_compacted(&conv, &entry, &summary, covered, &digest)
-            .await?;
-        tx.finance_complete(attempt, "sent").await?;
+        let attempt = tx.finance_start(&object, &original, retry).await?;
         tx.commit().await?;
+        let mut summarized = false;
+        let result: Result<()> = async {
+            let summary = timeout(
+                Duration::from_secs(30),
+                h.assistant
+                    .summarize(&conv, INSTRUCTION, json!(refs), limit),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)??;
+            summarized = true;
+            self.recheck(binding, Some(session)).await?;
+            self.api.verify_binding(binding).await?;
+            let mut tx = self.write().await?;
+            tx.lock_workflow().await?;
+            tx.finance_current(binding).await?;
+            if tx.finance_busy(&conv).await?
+                || tx.finance_resolve(h, legacy).await? != conv
+                || tx.finance_summary(&conv).await? != prior
+            {
+                return Err(error(409, CHANGED));
+            }
+            let entry = h
+                .assistant
+                .compact(&mut tx, &conv, &original, &summary, first)
+                .await?;
+            tx.finance_compacted(&conv, &entry, &summary, covered, &digest)
+                .await?;
+            tx.finance_complete(attempt, "sent").await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let mut tx = self.write().await?;
+            if !summarized && (is_unsent(&e) || matches!(e, CoreError::MissingService)) {
+                tx.finance_retire(&object, attempt, "unsent").await?;
+            } else {
+                tx.finance_complete(attempt, "unknown").await?;
+            }
+            tx.commit().await?;
+            return Err(e);
+        }
         Ok(
             json!({"compacted":true,"context":context(&mut self.db.read(self.ctx).await?,h,legacy).await?}),
         )

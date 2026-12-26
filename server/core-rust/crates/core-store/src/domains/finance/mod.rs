@@ -15,6 +15,8 @@ use core_domain::{
     legacy_digest::{canonical, hash},
 };
 mod assistant;
+mod effects;
+pub use effects::PendingEffect;
 mod history;
 pub use history::*;
 
@@ -111,7 +113,9 @@ impl PgWrite {
     pub async fn finance_begin(&mut self, digest: &str, session: &str) -> Result<()> {
         if run!(
             self,
-            "INSERT INTO control.finance_exchange(wid,digest,session_id,state,created_at) VALUES($1,$2,$3,'sending',$4) ON CONFLICT DO NOTHING",
+            "INSERT INTO control.finance_exchange AS x(wid,digest,session_id,state,created_at) VALUES($1,$2,$3,'sending',$4)
+             ON CONFLICT(wid,digest) DO UPDATE SET session_id=excluded.session_id,state='sending',created_at=excluded.created_at
+             WHERE x.state='unsent'",
             digest,
             session,
             now()
@@ -150,7 +154,7 @@ impl PgWrite {
                 self.fence().epoch() as i64
             )
         };
-        Ok(n == 128)
+        Ok(n == 128 || (!edge && self.finance_clear_renewals().await?))
     }
     pub async fn finance_issue(
         &mut self,
@@ -255,7 +259,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn finance_current(&mut self, b: &Value) -> Result<()> {
-        one!(self,&format!("{BINDING} AND b.grant_id=$3 AND b.lease=$4 AND b.issuer=$5 AND b.subject=$6 AND c.version=$7 FOR UPDATE OF b FOR SHARE OF c"),s(&b["instance_id"]),s(&b["grant_id"]),s(&b["lease"]),s(&b["issuer"]),s(&b["subject"]),number(&b["version"])).ok_or(error(401,"金融授权已变更"))?;
+        one!(self,&format!("{BINDING} AND b.grant_id=$3 AND b.lease=$4 AND b.issuer=$5 AND b.subject=$6 AND c.version=$7 FOR UPDATE OF b FOR SHARE OF c"),s(&b["instance_id"]),s(&b["grant_id"]),s(&b["lease"]),s(&b["issuer"]),s(&b["subject"]),number(&b["version"])).ok_or(error(409,"金融授权已变化，请刷新"))?;
         Ok(())
     }
     pub async fn finance_reserve(&mut self, key: &str) -> Result<Uuid> {
@@ -270,7 +274,21 @@ impl PgWrite {
             now()
         ) != 1
         {
-            return Err(CoreError::UnknownEffect);
+            let state = one!(
+                self,
+                "SELECT to_jsonb(state) FROM app.finance_receipts WHERE wid=$1 AND operation=$2",
+                key
+            );
+            return Err(
+                if matches!(
+                    state.as_ref().and_then(Value::as_str),
+                    Some("sending" | "unknown")
+                ) {
+                    CoreError::UnknownEffect
+                } else {
+                    CoreError::Conflict
+                },
+            );
         }
         Ok(attempt)
     }
@@ -278,7 +296,7 @@ impl PgWrite {
         let epoch = self.fence().epoch() as i64;
         if run!(
             self,
-            "UPDATE app.finance_receipts SET state=$3 WHERE wid=$1 AND attempt=$2 AND state='sending' AND claim_epoch=$4",
+            "UPDATE app.finance_receipts SET state=$3 WHERE wid=$1 AND attempt=$2 AND (state='sending' OR (state='unknown' AND $3='sent')) AND claim_epoch=$4",
             attempt,
             state,
             epoch
@@ -299,7 +317,7 @@ impl PgWrite {
             expires
         ) != 1
         {
-            return Err(error(401, "金融授权已变更"));
+            return Err(error(409, "金融授权已变化，请刷新"));
         }
         Ok(())
     }

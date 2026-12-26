@@ -3,6 +3,24 @@ use reqwest::{Client, redirect::Policy};
 use ring::hmac;
 use std::time::Duration;
 use zeroize::Zeroizing;
+/// Propagate positive evidence that an external mutation never started.
+pub fn not_sent(e: CoreError) -> CoreError {
+    let public = e.public();
+    CoreError::Identity {
+        status: public.status,
+        message: public.message.into(),
+        code: Some("finance_unsent"),
+    }
+}
+pub fn is_unsent(e: &CoreError) -> bool {
+    matches!(
+        e,
+        CoreError::Identity {
+            code: Some("finance_unsent"),
+            ..
+        }
+    )
+}
 pub struct Stock {
     pub instance: String,
     pub core: String,
@@ -43,6 +61,7 @@ impl Stock {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| CoreError::Internal)?;
         Ok(Self {
@@ -64,15 +83,15 @@ impl Stock {
         let subject = field(&v["subject"], 250)?;
         let grant = field(&v["delegationId"], 250)?;
         if field(&v["issuer"], 2048)? != issuer
-            || v["instanceId"] != self.instance
-            || v["coreId"] != self.core
+            || field(&v["instanceId"], 250)? != self.instance
+            || field(&v["coreId"], 250)? != self.core
             || binding.is_some_and(|b| {
                 b["subject"] != subject || b["grant_id"] != grant || b["issuer"] != issuer
             })
         {
             return Err(error(403, MISMATCH));
         }
-        if number(&v["expiresAt"]).unwrap_or(0) <= now() {
+        if number(&v["expiresAt"]).ok_or(error(502, "Stock 返回的有效期无效"))? <= now() {
             return Err(error(401, "金融委托已过期"));
         }
         Ok(())
@@ -105,7 +124,15 @@ impl Stock {
             req = req.header("x-finance-audience", audience)
         }
         let failed = |_: reqwest::Error| error(503, "Stock 服务连接中断");
-        let mut r = req.send().await.map_err(failed)?;
+        let mut r = req.send().await.map_err(|e| {
+            // reqwest reports connect/build failures before the HTTP write.
+            // Timeouts while reading headers or bodies carry no such proof.
+            if e.is_connect() || e.is_builder() {
+                not_sent(error(503, "Stock 服务连接中断"))
+            } else {
+                failed(e)
+            }
+        })?;
         let status = r.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = r.chunk().await.map_err(failed)? {

@@ -65,26 +65,55 @@ async fn exchange(
     let code = field(&data.value["code"], 512)?;
     let session = Uuid::new_v4().to_string();
     let mut tx = gateway.write(&call).await?;
+    if let Some(close) = data.value.get("closeUnknown") {
+        if close != true {
+            return Err(CoreError::Invalid.into());
+        }
+        tx.finance_close_exchange(&hash(code)).await?;
+        tx.commit().await?;
+        return Ok(legacy(LegacyResponse {
+            status: 200,
+            body: json!({"closed":true}),
+        }));
+    }
     tx.finance_begin(&hash(code), &session).await?;
     tx.commit().await?;
-    let result = api.redeem(&gateway, &call, &session, code).await;
-    if let Err(e) = &result {
-        let mut tx = gateway.write(&call).await?;
-        tx.finance_end(
-            &session,
-            if matches!(
+    let upstream = api
+        .stock
+        .request(
+            "session-exchanges/redeem",
+            Some(json!({"code":code,"coreId":api.stock.core})),
+            Auth::Service,
+            None,
+        )
+        .await;
+    let (result, failure) = match upstream {
+        Ok(reply) => (
+            api.redeem(&gateway, &call, &session, reply).await,
+            "unknown",
+        ),
+        Err(e) => {
+            // Only the initial POST may release the digest. A later
+            // handoff failure cannot make a redeemed code reusable.
+            let state = if is_unsent(&e) {
+                "unsent"
+            } else if matches!(
                 e,
                 CoreError::Identity {
-                    status: 400..=499,
+                    status: 400 | 401 | 403 | 404 | 409 | 410 | 422,
                     ..
                 }
             ) {
                 "failed"
             } else {
                 "unknown"
-            },
-        )
-        .await?;
+            };
+            (Err(e), state)
+        }
+    };
+    if result.is_err() {
+        let mut tx = gateway.write(&call).await?;
+        tx.finance_end(&session, failure).await?;
         tx.commit().await?;
     }
     Ok(legacy(LegacyResponse {
@@ -93,16 +122,7 @@ async fn exchange(
     }))
 }
 impl FinanceEdge {
-    async fn redeem(&self, g: &Gateway, call: &Call, session: &str, code: &str) -> Result<Value> {
-        let reply = self
-            .stock
-            .request(
-                "session-exchanges/redeem",
-                Some(json!({"code":code,"coreId":self.stock.core})),
-                Auth::Service,
-                None,
-            )
-            .await?;
+    async fn redeem(&self, g: &Gateway, call: &Call, session: &str, reply: Value) -> Result<Value> {
         let target = {
             let mut tx = g.read().await?;
             let issuer = tx.provider().await?.base;
@@ -171,9 +191,9 @@ impl FinanceEdge {
         if !(0..=MAX).contains(&version) || !matches!(owner, "paused" | "stock" | "core") {
             return Err(error(400, "通道状态或版本无效"));
         }
-        let current = self.managed_channel(app).await?;
+        let current = self.managed_channel(app).await.map_err(not_sent)?;
         if current["version"] != version {
-            return Err(error(409, "通道版本已变化，请刷新"));
+            return Err(not_sent(error(409, "通道版本已变化，请刷新")));
         }
         self.stock
             .request(

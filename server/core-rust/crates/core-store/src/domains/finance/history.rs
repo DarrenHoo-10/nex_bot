@@ -190,6 +190,7 @@ impl PgWrite {
         if let Some(conv) = alias["conversation_id"].as_str()
             && alias["deleted_at"].is_null()
         {
+            self.finance_remove_compactions(conv).await?;
             self.invalidate_history(h, conv).await?;
             self.delete_topic(h.bot, conv, h.chat).await?;
         }

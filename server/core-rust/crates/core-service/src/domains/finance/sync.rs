@@ -1,4 +1,30 @@
 use super::*;
+
+/// Retry only a safe refresh. The regular public/private report feeds
+/// remain independent. A foreground action or a new lease can resume it.
+#[derive(Default)]
+pub struct Renewal {
+    lease_hash: String,
+    failures: u8,
+    next: Option<Instant>,
+}
+impl Renewal {
+    fn due(&self, key: &str) -> bool {
+        key != self.lease_hash
+            || self.failures == 0
+            || self.next.is_some_and(|t| Instant::now() >= t)
+    }
+    fn defer(&mut self, key: String) {
+        if self.lease_hash != key {
+            self.failures = 0;
+        }
+        self.lease_hash = key;
+        self.failures = self.failures.saturating_add(1);
+        self.next = (self.failures < 6)
+            .then(|| Instant::now() + Duration::from_secs(30 << (self.failures - 1)));
+    }
+}
+
 impl Finance {
     pub(super) async fn verify_binding(&self, b: &Value) -> Result<()> {
         let lease = self.key.decrypt(s(&b["lease"]))?;
@@ -28,25 +54,34 @@ impl Work<'_> {
         if previous["expires_at"].as_i64().unwrap_or(0) > now() + 5000 {
             return Ok(previous);
         }
-        let _guard = self.api.renewal.lock().await;
+        let mut guard = self.api.renewal.lock().await;
         let row = self.binding().await?;
         if previous["grant_id"] != row["grant_id"] {
-            return Err(error(401, "金融授权已变更"));
+            return Err(error(409, "金融授权已变化，请刷新"));
         }
         if row["expires_at"].as_i64().unwrap_or(0) > now() + 5000 {
             return Ok(row);
         }
+        let key = hash(s(&row["lease"]));
+        if self.ctx.session().is_none() && !guard.due(&key) {
+            return Err(error(503, "自动续期已暂缓，请稍后重试或手动检查连接器"));
+        }
+        let result = self.renew(&row).await;
+        if result.is_err() {
+            guard.defer(key)
+        } else {
+            *guard = Renewal::default()
+        }
+        result
+    }
+    async fn renew(&self, row: &Value) -> Result<Value> {
         let refresh = self.api.key.decrypt(
             row["renewal"]
                 .as_str()
                 .ok_or(error(401, "请在 Stock 重新连接金融助手"))?,
         )?;
-        let mut tx = self.write().await?;
-        tx.finance_current(&row).await?;
-        let attempt = tx
-            .finance_reserve(&format!("renew:{}", hash(s(&row["lease"]))))
-            .await?;
-        tx.commit().await?;
+        // Refresh is repeatable. Serialize only renewals of this binding
+        // and compare the old lease/version again when installing the result.
         let v = self
             .api
             .stock
@@ -57,12 +92,12 @@ impl Work<'_> {
                 None,
             )
             .await?;
-        self.api.stock.check(&v, s(&row["issuer"]), Some(&row))?;
+        self.api.stock.check(&v, s(&row["issuer"]), Some(row))?;
         let lease = self.api.key.encrypt(field(&v["delegationToken"], 1024)?)?;
         let mut tx = self.write().await?;
-        tx.finance_complete(attempt, "sent").await?;
+        tx.finance_current(row).await?;
         tx.finance_renew(
-            &row,
+            row,
             &lease,
             number(&v["expiresAt"]).ok_or(CoreError::Invalid)?,
         )
@@ -70,7 +105,7 @@ impl Work<'_> {
         tx.commit().await?;
         let result = self.binding().await?;
         if result["lease"] != lease {
-            return Err(error(401, "金融授权已变更"));
+            return Err(error(409, "金融授权已变化，请刷新"));
         }
         Ok(result)
     }
@@ -253,4 +288,24 @@ pub(super) async fn history(run: jobs::Run) -> Result<Option<Instant>> {
         }
     }
     Ok(Some(Instant::now() + Duration::from_secs(30)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn renewals_back_off_then_stop_for_the_same_lease() {
+        let mut state = Renewal::default();
+        for delay in [30, 60, 120, 240, 480] {
+            assert!(state.due("old"));
+            state.defer("old".into());
+            tokio::time::advance(Duration::from_secs(delay - 1)).await;
+            assert!(!state.due("old"));
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        state.defer("old".into());
+        tokio::time::advance(Duration::from_secs(86400)).await;
+        assert!(!state.due("old"));
+        assert!(state.due("new"));
+    }
 }

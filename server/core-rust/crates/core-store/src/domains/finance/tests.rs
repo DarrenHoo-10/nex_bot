@@ -171,6 +171,20 @@ impl Assistant<PgRead, PgWrite> for Local {
         Box::pin(async { Ok(()) })
     }
 }
+struct BrokenSink;
+impl Reports<PgWrite> for BrokenSink {
+    fn stage<'a>(&'a self, tx: &'a mut PgWrite, _: &'a str, _: &'a Value) -> Reply<'a, ()> {
+        Box::pin(async move {
+            sqlx::query(
+                "UPDATE app.stock_public_report_cursors SET cursor=99 WHERE instance_id='i'",
+            )
+            .execute(tx.connection())
+            .await
+            .map_err(db_error)?;
+            Err(CoreError::Busy)
+        })
+    }
+}
 struct Sink(AtomicUsize);
 impl Reports<PgWrite> for Sink {
     fn stage<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, v: &'a Value) -> Reply<'a, ()> {
@@ -250,7 +264,11 @@ async fn history_and_report_replay() {
         tx.finance_import(&h,&b,0,&HistoryPage::parse(&v2,0,2).unwrap()).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=store.read(&ctx).await.unwrap();
-        let view=tx.finance_messages(&h,"topic",None,None).await.unwrap();
+        let mut writer=store.write(&ctx,&fence).await.unwrap();
+        writer.lock_workflow().await.unwrap();
+        let view=tokio::time::timeout(std::time::Duration::from_secs(1),
+            tx.finance_messages(&h,"topic",None,None)).await.unwrap().unwrap();
+        drop(writer);
         assert_eq!(view["messages"].as_array().unwrap().len(),2);
         assert_eq!(view["messages"][1]["content"],"second");
         assert_eq!(tx.finance_aliases(&h).await.unwrap()["aliases"][0]["messageCount"],2);
@@ -269,7 +287,11 @@ async fn history_and_report_replay() {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
         assert!(!tx.finance_busy(s(&view["conversationId"])).await.unwrap());
+        let object=format!("compact:{}",s(&view["conversationId"]));
+        let attempt=tx.finance_start(&object,"old",None).await.unwrap();
+        tx.finance_complete(attempt,"unknown").await.unwrap();
         tx.finance_delete_alias(&h,"topic").await.unwrap();
+        assert!(tx.finance_pending(&object).await.unwrap().is_none());
         tx.commit().await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let replay=json!({"cursorVersion":2,"nextCursor":4,"hasMore":false,"messages":[{"sessionId":"topic","id":3,"cursor":4,"role":"user","createdAt":7,"content":"must not reappear"}]});
@@ -278,6 +300,14 @@ async fn history_and_report_replay() {
         assert!(store.read(&ctx).await.unwrap().finance_resolve(&h,"topic").await.is_err());
         let sink=Sink(AtomicUsize::new(0));
         let reports=json!({"nextCursor":42,"events":[{"cursor":42,"instanceId":"i","reportId":"r","kind":"summary","version":"1","views":[{"audience":"private","verified":true,"content":"report"}]}]});
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(matches!(tx.finance_reports(&b,Feed::Private,40,&reports,&BrokenSink).await,Err(CoreError::Busy)));
+        drop(tx);
+        let mut read=store.read(&ctx).await.unwrap();
+        assert_eq!(read.finance_cursor("i",Feed::Private).await.unwrap(),Some(40));
+        assert_eq!(read.finance_cursor("i",Feed::Public).await.unwrap(),Some(8));
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.finance_receipts WHERE operation LIKE 'stock-report:%'").fetch_one(&db.admin).await.unwrap(),0);
+        drop(read);
         let stage=||async{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
             tx.finance_reports(&b,Feed::Private,40,&reports,&sink).await.unwrap();
@@ -286,6 +316,15 @@ async fn history_and_report_replay() {
         tokio::join!(stage(),stage());
         stage().await;
         assert_eq!(sink.0.load(Ordering::SeqCst),1);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let rotated=cipher.encrypt("synthetic-renewal").unwrap();
+        tx.finance_current(&b).await.unwrap();
+        tx.finance_renew(&b,&rotated,now()+50000).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(matches!(tx.finance_renew(&b,"stale",now()+60000).await,Err(CoreError::Identity{status:409,..})));
+        assert_eq!(tx.finance_binding("i").await.unwrap().unwrap()["lease"],rotated);
+        drop(tx);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let mut fresh=grant.clone();fresh["delegationId"]=json!("new");
         tx.finance_accept(Accepted{grant:&fresh,session:"next",origin:"http://localhost",tools:&catalog,starts:vec![(Feed::Private,99)]},&cipher).await.unwrap();
@@ -502,6 +541,13 @@ async fn expired_exchanges_recover_in_batches_without_redeeming_twice() {
             Err(CoreError::Conflict)
         ));
         tx.finance_end("current", "sent").await.unwrap();
+        tx.finance_close_exchange("1").await.unwrap();
+        assert!(tx.finance_begin("1", "closed").await.is_err());
+        tx.finance_begin("other", "fresh").await.unwrap();
+        tx.finance_end("fresh", "unsent").await.unwrap();
+        tx.finance_begin("other", "another").await.unwrap();
+        assert!(tx.finance_end("fresh", "sent").await.is_err());
+        tx.finance_end("another", "sent").await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
@@ -510,8 +556,94 @@ async fn expired_exchanges_recover_in_batches_without_redeeming_twice() {
             .fetch_one(&db.admin)
             .await
             .unwrap(),
-            129
+            128
         );
     }
     isolated(scenario).await
+}
+
+#[tokio::test]
+async fn uncertain_effects_are_isolated_and_restart_once_with_an_audit() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ctx = context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let start = |object: &'static str, suffix: &'static str, retry: Option<Uuid>| {
+            let (store, ctx, fence) = (&store, &ctx, &fence);
+            async move {
+                let mut tx = store.write(ctx, fence).await?;
+                let id = tx.finance_start(object, suffix, retry).await?;
+                tx.commit().await?;
+                Ok::<_, CoreError>(id)
+            }
+        };
+        let obj = "channel:one";
+        let (a, b) = tokio::join!(start(obj, "5:core", None), start(obj, "5:stock", None));
+        assert_ne!(a.is_ok(), b.is_ok());
+        let prior = a.or(b).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.finance_retire(obj, prior, "cancelled").await.is_err());
+        tx.finance_complete(prior, "unknown").await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        let old = read.finance_pending(obj).await.unwrap().unwrap();
+        assert_eq!(old.view(), json!({"attempt":prior,"state":"unknown"}));
+        drop(read);
+        assert!(start(obj, "5:paused", None).await.is_err());
+        assert!(start(obj, "5:stock", Some(Uuid::new_v4())).await.is_err());
+        let independent = start("channel:two", "1:core", None).await.unwrap();
+        let (a, b) = tokio::join!(
+            start(obj, "5:core", Some(prior)),
+            start(obj, "5:core", Some(prior))
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let next = a.or(b).unwrap();
+        assert_ne!(prior, next);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.finance_complete(prior, "sent").await.is_err());
+        tx.finance_complete(next, "unknown").await.unwrap();
+        assert!(
+            tx.finance_observed_channel("channel:one:6:core", next)
+                .await
+                .is_err()
+        );
+        tx.finance_observed_channel("channel:one:5:core", next)
+            .await
+            .unwrap();
+        tx.finance_retire("channel:two", independent, "unsent")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        start("channel:two", "1:core", None).await.unwrap();
+        let compact = start("compact:topic", "snapshot", None).await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finance_complete(compact, "unknown").await.unwrap();
+        assert!(
+            tx.finance_retire("compact:other", compact, "cancelled")
+                .await
+                .is_err()
+        );
+        tx.finance_retire("compact:topic", compact, "cancelled")
+            .await
+            .unwrap();
+        let pending = tx.finance_reserve("renew:previous").await.unwrap();
+        tx.finance_complete(pending, "unknown").await.unwrap();
+        tx.finance_recover(false).await.unwrap();
+        tx.commit().await.unwrap();
+        let reasons = sqlx::query_scalar::<_, String>(
+            "SELECT reason FROM app.finance_closed ORDER BY reason",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(reasons, ["cancelled", "renewable", "restarted", "unsent"]);
+    }
+    isolated(scenario).await;
 }

@@ -147,6 +147,14 @@ async fn local_upstream() {
         .await
         .unwrap();
     stock.check(&v, "issuer", None).unwrap();
+    for field in ["instanceId", "coreId", "expiresAt"] {
+        let mut bad = v.clone();
+        bad[field] = Value::Null;
+        assert!(matches!(
+            stock.check(&bad, "issuer", None),
+            Err(CoreError::Identity { status: 502, .. })
+        ));
+    }
     assert!(stock.check(&v, "other", None).is_err());
     task.await.unwrap()
 }

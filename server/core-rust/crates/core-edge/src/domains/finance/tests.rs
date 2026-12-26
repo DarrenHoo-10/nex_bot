@@ -304,8 +304,14 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
         let addr=listener.local_addr().unwrap();
         let server=tokio::spawn(async move{
             let fake=Router::new().route("/api/v1/finance/session-exchanges/redeem",post(|Json(req):Json<Value>|async move{
+                if req["code"]=="throttle" {
+                    return Err(axum::http::StatusCode::TOO_MANY_REQUESTS);
+                }
+                if req["code"]=="offline" {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                }
                 assert_eq!(req,json!({"code":"code","coreId":"core"}));
-                Json(json!({"issuer":"iss","subject":"u","instanceId":"i","coreId":"core","delegationId":"g","expiresAt":now()+60000,"delegationToken":"grant","refreshToken":"refresh","extra":"private"}))
+                Ok(Json(json!({"issuer":"iss","subject":"u","instanceId":"i","coreId":"core","delegationId":"g","expiresAt":now()+60000,"delegationToken":"grant","refreshToken":"refresh","extra":"private"})))
             }));
             axum::serve(listener,fake).await.unwrap();
         });
@@ -319,6 +325,22 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
         let state=state.with_service(FinanceEdge{primary,stock,transfer:Arc::new(Target(primary))});
         let router=http::router(&[ROUTES],state.clone());
         let req=||Request::post("/api/finance/exchange").header("content-type","application/json").header("authorization",format!("Bearer {}","x".repeat(32)));
+        for (code,status) in [("throttle",429),("offline",503)]{
+            let send=|close:bool|{
+                let mut body=json!({"instanceId":"i","code":code});
+                if close{body["closeUnknown"]=json!(true)}
+                router.clone().oneshot(req().body(Body::from(body.to_string())).unwrap())
+            };
+            assert_eq!(send(false).await.unwrap().status(),status);
+            let digest=hash(code);
+            let state=||sqlx::query_scalar::<_,String>("SELECT state FROM control.finance_exchange WHERE digest=$1")
+                .bind(&digest).fetch_one(&db.admin);
+            assert_eq!(state().await.unwrap(),"unknown");
+            assert_eq!(send(false).await.unwrap().status(),409);
+            assert_eq!(send(true).await.unwrap().status(),200);
+            assert_eq!(state().await.unwrap(),"closed");
+            assert_eq!(send(false).await.unwrap().status(),409);
+        }
         let payload=||Body::from(r#"{"instanceId":"i","code":"code"}"#);
         let response=router.clone().oneshot(req().header("origin","https://example.org").body(payload()).unwrap()).await.unwrap();
         assert_eq!(response.status(),403);
