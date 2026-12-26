@@ -43,7 +43,7 @@ impl PgWrite {
             return Ok(empty());
         };
         let at = self.external_now().await?;
-        let items = self.open_items(port, &t, at).await?;
+        let items = self.open_items(port, &t, at, true).await?;
         if items.is_empty() {
             return Ok(empty());
         }
@@ -146,7 +146,7 @@ impl PgWrite {
             return Ok(closed());
         };
         let at = self.external_now().await?;
-        let mut items = self.open_items(port, &t, at).await?;
+        let mut items = self.open_items(port, &t, at, false).await?;
         if items.is_empty() {
             return Ok(closed());
         }

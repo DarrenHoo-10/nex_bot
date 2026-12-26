@@ -371,13 +371,24 @@ impl Item {
         }
         Ok(())
     }
-    async fn refresh(&mut self, tx: &mut PgWrite, port: &Port) -> Result<()> {
+    async fn refresh(&mut self, tx: &mut PgWrite, port: &Port, reading: bool) -> Result<()> {
         if !self.open {
             return Ok(());
         }
         let Some(owner) = port.organizer(self.source.domain) else {
             return self.save(tx, "failed", None).await;
         };
+        // Only delivery to a reader needs plaintext. For gathering, expiry
+        // and submissions validate the immutable revision and access in place.
+        if !reading {
+            if !owner
+                .current(tx, &self.bot, &self.source, &self.hash)
+                .await?
+            {
+                self.save(tx, "dropped", None).await?;
+            }
+            return Ok(());
+        }
         match owner.material(tx, &self.bot, &self.source).await? {
             Some(m) if m.digest() == self.hash => self.slot.material = Some(m),
             _ => self.save(tx, "dropped", None).await?,
@@ -409,13 +420,20 @@ impl PgWrite {
         .map_err(db_error)?;
         rows.into_iter().map(Item::from_row).collect()
     }
-    async fn open_items(&mut self, port: &Port, t: &Task, now: i64) -> Result<Vec<Item>> {
+    async fn open_items(
+        &mut self,
+        port: &Port,
+        t: &Task,
+        now: i64,
+        reading: bool,
+    ) -> Result<Vec<Item>> {
         let mut items = self.organizer_items(Some(&t.id)).await?;
         for item in &mut items {
             if item.bot != t.bot {
                 return Err(CoreError::Conflict);
             }
-            item.refresh(self, port).await?;
+            item.refresh(self, port, reading && now < t.deadline().0)
+                .await?;
         }
         if !items.iter().any(|i| i.open) {
             self.finish_task(t, "dropped", now).await?;
@@ -450,7 +468,7 @@ impl PgWrite {
             if now < t.deadline().0 {
                 return Ok(delay(t.deadline().0));
             }
-            self.open_items(svc.port, &t, now).await?;
+            self.open_items(svc.port, &t, now, false).await?;
             return Ok(delay(now));
         }
         let gather: Option<i64> = sqlx::query_scalar(
@@ -473,7 +491,7 @@ impl PgWrite {
         let mut size = 0;
         let mut selected = vec![];
         for item in &mut waiting {
-            item.refresh(self, svc.port).await?;
+            item.refresh(self, svc.port, false).await?;
             if !item.open {
                 continue;
             }

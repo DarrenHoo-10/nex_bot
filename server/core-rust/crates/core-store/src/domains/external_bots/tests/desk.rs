@@ -36,6 +36,10 @@ impl Sources<PgWrite> for Adapter {
         s: &'a Source,
     ) -> super::Pending<'a, Option<Material>> {
         Box::pin(async move {
+            assert!(
+                !s.id.starts_with("header-only-"),
+                "submission must not need material"
+            );
             assert_eq!(bot, "b");
             if s.version != 7 {
                 return Ok(None);
@@ -56,6 +60,29 @@ impl Sources<PgWrite> for Adapter {
                 m.content.push('改');
             }
             Ok(Some(m))
+        })
+    }
+    fn current<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        s: &'a Source,
+        digest: &'a str,
+    ) -> super::Pending<'a, bool> {
+        Box::pin(async move {
+            let marker: String = sqlx::query_scalar(
+                "SELECT intro FROM app.external_bots WHERE wid=$1 AND bot_id=$2",
+            )
+            .bind(tx.context().wid())
+            .bind(bot)
+            .fetch_one(tx.connection())
+            .await
+            .map_err(db_error)?;
+            Ok(bot == "b"
+                && s.version == 7
+                && digest.len() == 64
+                && marker != s.id
+                && !(marker == "changed" && s.id == "edit"))
         })
     }
     fn apply<'a>(
@@ -667,6 +694,30 @@ async fn batch_ends_at_budget_and_unkeyed_continuation_skips_accepted_answers() 
         assert_eq!(done["done"], true);
         assert_eq!(t.send(&chat, answers).await, done);
         assert_eq!(t.writes().await, original + 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ten_submissions_do_not_reconstruct_the_materials() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        let names = (1..=10)
+            .map(|i| format!("header-only-{i}"))
+            .collect::<Vec<_>>();
+        t.enqueue(&names.iter().map(String::as_str).collect::<Vec<_>>())
+            .await;
+        let chat = t.tick(true).await.unwrap();
+        let mut answers = json!({});
+        for n in 1..=10 {
+            answers[n.to_string()] = json!({"good":true});
+        }
+        let before = t.writes().await;
+        let start = std::time::Instant::now();
+        assert_eq!(t.send(&chat, answers).await["done"], true);
+        eprintln!("D22 ten submissions {:?}", start.elapsed());
+        assert_eq!(t.writes().await, before + 10);
     })
     .await;
 }
