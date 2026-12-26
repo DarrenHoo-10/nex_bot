@@ -7,7 +7,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { runInNewContext } from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 
-const source = (file) => readFileSync(new URL("../../../personal-os/" + file, import.meta.url), "utf8");
+const source = (file) => readFileSync(new URL("../../../personal-os/" + file, import.meta.url), "utf8").replace(/\r\n?/g, "\n");
 const ws = source("workspaces.ts");
 const id = source("identity.ts");
 const block = (s, from, to) => {
