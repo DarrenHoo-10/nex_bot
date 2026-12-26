@@ -483,6 +483,7 @@ pub async fn receive(input: Incoming<'_>, v: &Value) -> Result<Value> {
                 .await?;
             let rows = tx.cli_replace_accounts(dev, socket, &v["accounts"]).await?;
             tx.commit().await?;
+            input.ensure_current(&svc)?;
             svc.executor.publish(
                 ctx.wid(),
                 dev,

@@ -842,3 +842,89 @@ async fn harness_unknown_stops_after_eight_checks_and_closes_only_the_confirmed_
     }
     isolated(run).await
 }
+
+#[tokio::test]
+async fn device_errors_and_successful_upgrade_transport_never_return_raw_output() {
+    async fn run(db: Database) {
+        let f = setup(&db).await;
+        f.fake.mode.store(92, Ordering::SeqCst);
+        for (path, body) in [
+            ("harnesses/install", json!({"engine":"pi"})),
+            ("harnesses/upgrade", json!({"engine":"pi"})),
+            ("accounts/probe", json!({})),
+            ("accounts/shell-import", json!({"ids":["same"]})),
+            ("accounts/shell-scan", json!({})),
+            ("accounts/remove", json!({"id":"same"})),
+            ("accounts/upsert", json!({"engine":"codex","name":"sample"})),
+        ] {
+            let mut data = body;
+            data["deviceId"] = json!("a");
+            let (status, response) = request(&f.app, path, Some(data)).await;
+            assert_eq!(status, 409, "{path} {response}");
+            assert_eq!(response["error"], Code::Conflict.details().2, "{path}");
+        }
+        f.fake.mode.store(93, Ordering::SeqCst);
+        let (http, body) = request(
+            &f.app,
+            "harnesses/upgrade",
+            Some(json!({"deviceId":"a","engine":"pi"})),
+        )
+        .await;
+        assert_eq!(http, 200);
+        assert_eq!(body["error"], "升级失败，请重试");
+        assert!(body.get("output").is_none());
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn offline_git_skips_audit_and_stale_accounts_are_not_published() {
+    async fn run(db: Database) {
+        let f = setup(&db).await;
+        let fake = &f.fake;
+        fake.mode.store(1, Ordering::SeqCst);
+        let (http, response) = request(&f.app, "sessions/git?key=a:pi:s", None).await;
+        assert_eq!(http, 200);
+        assert_eq!(response["error"], Code::DeviceOffline.details().2);
+        assert_eq!(fake.audited.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.sent.load(Ordering::SeqCst), 0);
+        let c = call();
+        let ctx = fake
+            .context(RouteId("/dcp/v1/connect"), "GET", true, &c)
+            .await
+            .unwrap();
+        fake.mode.store(94, Ordering::SeqCst);
+        let input = dcp::Incoming {
+            state: &f.run.state,
+            ctx: &ctx,
+            fence: Some(&f.run.fence),
+            call: &c,
+            device: "a",
+            socket: fake.socket,
+        };
+        let frame = json!({"type":"cli.accounts","accounts":accounts()["accounts"]});
+        assert_eq!(dcp::receive(input, &frame).await, Err(CoreError::Forbidden));
+        assert!(fake.published.lock().unwrap().is_empty());
+        assert_eq!(
+            fake.store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .cli_accounts("a")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        db.seed(&fake.store,&ctx,&f.run.fence,&format!("INSERT INTO app.cli_environment_flows(wid,device_id,flow_id,actor,account_id,method,socket,expires_at)
+            VALUES(app.current_wid(),'a','without-engine','human','same','apikey','{}',{})",fake.socket,now_ms()+60000)).await;
+        f.svc
+            .on_disconnect(&f.run.state, &ctx, &f.run.fence, "a", fake.socket)
+            .await
+            .unwrap();
+        let events = fake.published.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0]["flow"].get("engine").is_none());
+    }
+    isolated(run).await
+}

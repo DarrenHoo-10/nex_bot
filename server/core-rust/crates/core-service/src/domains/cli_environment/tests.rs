@@ -109,12 +109,12 @@ impl http::RequestAuth for Fake {
 }
 impl Executor for Fake {
     fn link(&self, w: Uuid, d: &str) -> Option<Link> {
-        (w == self.wid && d == "a" && self.mode.load(Ordering::SeqCst) != 1).then(|| Link {
-            socket: if self.mode.load(Ordering::SeqCst) == 91 {
-                Uuid::nil()
-            } else {
-                self.socket
-            },
+        let mode = self.mode.load(Ordering::SeqCst);
+        if mode == 94 {
+            self.mode.store(1, Ordering::SeqCst);
+        }
+        (w == self.wid && d == "a" && mode != 1).then(|| Link {
+            socket: if mode == 91 { Uuid::nil() } else { self.socket },
             features: [
                 "models",
                 "accounts",
@@ -145,6 +145,20 @@ impl Executor for Fake {
             assert_eq!(socket, self.socket);
             assert_eq!(op.device, "a");
             self.sent.fetch_add(1, Ordering::SeqCst);
+            match self.mode.load(Ordering::SeqCst) {
+                92 => {
+                    return Err(cli(
+                        Code::Conflict,
+                        "执行失败 alice@example.invalid C:/Dev/work ~/config AKIAEXAMPLEONLY",
+                    ));
+                }
+                93 if op.name == "harness_upgrade" => {
+                    return Ok(
+                        json!({"ok":false,"upgraded":false,"engine":"pi","error":"alice@example.invalid", "output":"C:/Dev/work"}),
+                    );
+                }
+                _ => {}
+            }
             match op.name {
                 "dirs" => Ok(json!({"entries":[],"path":"","exists":true})),
                 "branches" => Ok(json!({"branches":[],"git":false})),

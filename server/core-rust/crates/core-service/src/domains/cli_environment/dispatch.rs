@@ -289,6 +289,31 @@ impl Request<'_> {
                 return Ok(json!({"ok":true}));
             }
         }
+        let Some(link) = link else {
+            if name == "git" {
+                return Ok(json!({"source":"failed","error":Code::DeviceOffline.details().2}));
+            }
+            return Err(cli(Code::DeviceOffline, ""));
+        };
+        link.ready()?;
+        op.negotiate(&link.features)?;
+        let source = self.ctx.request_id();
+        let read = op.read_only();
+        let sensitive = name.starts_with("auth_")
+            || name.starts_with("account_")
+            || name.starts_with("harness_");
+        if read {
+            store
+                .read(self.ctx)
+                .await?
+                .cli_environment_link(dev, link.socket)
+                .await?;
+        } else if let Err(e) = self.reserve(source, link.socket, &op).await {
+            if name == "auth_cancel" && matches!(code(&e), Code::DeviceOffline | Code::Busy) {
+                return Ok(json!({"ok":true}));
+            }
+            return Err(e);
+        }
         if name == "git" {
             let fence = self.ctx.claim(store, self.call).await?;
             let mut audit = store.write(self.ctx, &fence).await?;
@@ -303,29 +328,6 @@ impl Request<'_> {
                 )
                 .await?;
             audit.commit().await?;
-        }
-        let Some(link) = link else {
-            if name == "git" {
-                return Ok(json!({"source":"failed","error":Code::DeviceOffline.details().2}));
-            }
-            return Err(cli(Code::DeviceOffline, ""));
-        };
-        link.ready()?;
-        op.negotiate(&link.features)?;
-        let source = self.ctx.request_id();
-        let read = op.read_only();
-        let sensitive = name.starts_with("auth_") || op.args.get("api").is_some();
-        if read {
-            store
-                .read(self.ctx)
-                .await?
-                .cli_environment_link(dev, link.socket)
-                .await?;
-        } else if let Err(e) = self.reserve(source, link.socket, &op).await {
-            if name == "auth_cancel" && matches!(code(&e), Code::DeviceOffline | Code::Busy) {
-                return Ok(json!({"ok":true}));
-            }
-            return Err(e);
         }
         let engine = op.args["engine"].as_str().map(str::to_owned);
         let refresh = op.args["refresh"] == true;
@@ -350,6 +352,14 @@ impl Request<'_> {
                 }
             }),
             Err(CoreError::Busy) => Err(CoreError::Busy),
+            // Device diagnostics may contain short tokens or local paths.
+            // Retain only exact, known copy and use the shared CLI messages otherwise.
+            Err(CoreError::Cli {
+                code: Code::Conflict,
+                message,
+            }) if name == "account_remove" && message == "目录与已有账号冲突" => {
+                Err(cli(Code::Conflict, "目录与已有账号冲突"))
+            }
             Err(e) => Err(if sensitive {
                 cli(code(e), "")
             } else {
