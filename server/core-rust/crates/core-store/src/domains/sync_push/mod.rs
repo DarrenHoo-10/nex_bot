@@ -1,1 +1,110 @@
-//! D03 · sync_push (group 4).
+mod push;
+use crate::{
+    ReadTx,
+    postgres::{PgTx, PgWrite, db_error},
+};
+use core_domain::{Result, domains::sync_push::Head};
+use core_wire::domains::sync_push::{Removed, Retention, Snapshot};
+pub use push::*;
+use sqlx::Row;
+use uuid::Uuid;
+
+impl<M: Send> PgTx<M> {
+    /// Only one statement per refresh. Both ends of the cursor window and the
+    /// bounded removal suffix use (wid,seq) indexes; no business rows are read.
+    pub async fn sync_head(&mut self, public: &str, workspace: &str, at: i64) -> Result<Head> {
+        let w = self.context().wid();
+        let row=sqlx::query("SELECT cursor_value,privacy_epoch,revision,boot_id,
+ greatest(coalesce((SELECT min(seq) FROM app.sync_event WHERE wid=$1),0),resume_floor+1) AS first,
+ (SELECT jsonb_agg(jsonb_build_array(r.privacy_epoch,r.removed_id,r.seq,e.created_ms) ORDER BY r.seq DESC,r.removed_id)
+ FROM (SELECT seq,removed_id,privacy_epoch FROM app.removal WHERE wid=$1 ORDER BY seq DESC,removed_id LIMIT 51) r
+ JOIN app.sync_event e ON e.wid=$1 AND e.seq=r.seq) AS tail,
+ (SELECT jsonb_build_object('since',since,'tasks',tasks) FROM app.sync_retention t
+ WHERE t.wid=$1 AND t.epoch=h.privacy_epoch) AS retention
+ FROM app.sync_head h WHERE wid=$1").bind(w).fetch_one(self.connection()).await.map_err(db_error)?;
+        type Removal = (i64, String, i64, i64);
+        let tail: Option<sqlx::types::Json<Vec<Removal>>> =
+            row.try_get("tail").map_err(db_error)?;
+        let retention: Option<sqlx::types::Json<Retention>> =
+            row.try_get("retention").map_err(db_error)?;
+        let mut removed: Vec<Removed> = vec![];
+        let cursor: i64 = row.try_get("cursor_value").map_err(db_error)?;
+        let privacy_epoch: i64 = row.try_get("privacy_epoch").map_err(db_error)?;
+        let mut unsafe_before: i64 = 0;
+        let mut last = privacy_epoch;
+        for (i, (epoch, id, seq, ms)) in tail.into_iter().flat_map(|a| a.0).enumerate() {
+            if i == 50 || ms <= at - 600000 {
+                unsafe_before = unsafe_before.max(if epoch == last { seq } else { cursor });
+                if removed.last().is_some_and(|r| r.epoch == epoch) {
+                    removed.pop();
+                }
+                break;
+            }
+            if removed.last().is_none_or(|r| r.epoch != epoch) {
+                if epoch != last {
+                    unsafe_before = cursor;
+                }
+                last = epoch - 1;
+                removed.push(Removed {
+                    epoch,
+                    ids: vec![id],
+                });
+            } else if let Some(r) = removed.last_mut() {
+                r.ids.push(id)
+            }
+        }
+        removed.reverse();
+        // An unaccounted privacy change may be a redaction without a removal id.
+        // Conservatively request a window refresh when reconnecting across that gap.
+        if last > 0 && unsafe_before == 0 && retention.as_ref().is_none_or(|r| r.since > 0) {
+            unsafe_before = cursor;
+        }
+        Ok(Head {
+            minimum: row.try_get("first").map_err(db_error)?,
+            unsafe_before,
+            snapshot: Snapshot {
+                cursor,
+                privacy_epoch,
+                revision: row.try_get("revision").map_err(db_error)?,
+                boot_id: row.try_get::<Uuid, _>("boot_id").map_err(db_error)?,
+                core_id: public.into(),
+                workspace_core_id: (public != workspace).then(|| workspace.into()),
+                at,
+                removed,
+                call_retention: retention.map(|v| v.0),
+                reset: None,
+            },
+        })
+    }
+}
+impl PgWrite {
+    pub async fn prune_sync(&mut self) -> Result<()> {
+        let wid = self.context().wid();
+        sqlx::query("DELETE FROM app.sync_event WHERE wid=$1 AND seq<(SELECT cursor_value-10000 FROM app.sync_head WHERE wid=$1)")
+ .bind(wid).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    /// Called last by the isolated D08 retention transaction. Holding the head
+    /// until commit proves no intervening non-retention epoch can be skipped.
+    pub async fn record_call_retention(&mut self, tasks: &[String]) -> Result<()> {
+        let wid = self.context().wid();
+        let previous: i64 =
+            sqlx::query_scalar("SELECT privacy_epoch FROM app.sync_head WHERE wid=$1 FOR UPDATE")
+                .bind(wid)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+        sqlx::query(
+            "INSERT INTO app.sync_retention AS r(wid,epoch,since,tasks) VALUES($1,$2+1,$2,$3)
+ ON CONFLICT(wid) DO UPDATE SET epoch=excluded.epoch,tasks=excluded.tasks,
+ since=CASE WHEN r.epoch=excluded.since THEN r.since ELSE excluded.since END",
+        )
+        .bind(wid)
+        .bind(previous)
+        .bind(tasks)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+}
