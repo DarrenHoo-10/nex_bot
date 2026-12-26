@@ -298,7 +298,7 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         self.lock_channel(app).await?;
-        sqlx::query("INSERT INTO control.feishu_handoffs(wid,app_id,generation,last_key,disconnected_at,authenticated_at,catchup,pending_count,sending_count,unknown_count,unprocessed_count,missing_version_count,skip_counts)
+        sqlx::query("INSERT INTO control.feishu_handoffs(wid,app_id,generation,last_key,disconnected_at,authenticated_at,catchup,pending_count,sending_count,unknown_count,unprocessed_count,missing_version_count,skip_counts,registration_hash)
  SELECT $1,$2,$3,coalesce((SELECT latest_key FROM control.feishu_handoffs WHERE wid=$1 AND app_id=$2 AND latest_key IS NOT NULL ORDER BY authenticated_at DESC LIMIT 1),$4),
  coalesce((SELECT closed_at FROM control.feishu_handoffs WHERE wid=$1 AND app_id=$2 ORDER BY authenticated_at DESC LIMIT 1),$5),$6,$7,
  (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND state='pending'),
@@ -306,9 +306,9 @@ impl PgWrite {
  (SELECT count(*) FROM control.feishu_sends WHERE wid=$1 AND app_id=$2 AND state='unknown'),
  (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason IS NOT NULL),
  (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason IN ('missing_binding_version','unversioned_binding_request')),
- (SELECT coalesce(jsonb_object_agg(skip_reason,n),'{}') FROM (SELECT skip_reason,count(*) n FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason IS NOT NULL GROUP BY skip_reason) reasons)
+ (SELECT coalesce(jsonb_object_agg(skip_reason,n),'{}') FROM (SELECT skip_reason,count(*) n FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason IS NOT NULL GROUP BY skip_reason) reasons),$8
  ON CONFLICT DO NOTHING")
- .bind(self.context().wid()).bind(app).bind(generation).bind(last).bind(disconnected).bind(authenticated).bind(catchup).execute(self.connection()).await.map_err(db_error)?;
+ .bind(self.context().wid()).bind(app).bind(generation).bind(last).bind(disconnected).bind(authenticated).bind(catchup).bind(handoff_hash(last,disconnected,authenticated,catchup)).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn first_feishu(&mut self, app: &str, generation: Uuid, key: &str) -> Result<()> {

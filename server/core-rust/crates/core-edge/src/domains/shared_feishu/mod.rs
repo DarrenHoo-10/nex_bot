@@ -19,7 +19,7 @@ use core_domain::{
     legacy_crypto::WorkspaceCipher,
     ports::Call,
 };
-use core_store::{Store, WriteTx, domains::shared_feishu::*};
+use core_store::{ReadTx, Store, WriteTx, domains::shared_feishu::*};
 use core_wire::{
     domains::shared_feishu::*,
     internal::{RouteTarget, Target},
@@ -304,6 +304,8 @@ async fn command(
     let mut tx = g.write(&call).await?;
     tx.consume_nonce(&env.nonce, env.deadline).await?;
     let reservation = tx.reserve_feishu(target.wid, send, true).await?;
+    let context = tx.context().clone();
+    let fence = tx.fence().clone();
     if lease.revoked.is_cancelled() {
         return Err(CoreError::StaleFence.into());
     }
@@ -320,9 +322,17 @@ async fn command(
         api.send(send).await
     };
     let outcome = transport::send_outcome(sent);
-    let mut tx = g.write(&call).await?;
-    tx.confirm_feishu(attempt, &outcome).await?;
-    tx.commit().await?;
+    state
+        .store()?
+        .register_result(
+            &context,
+            &fence,
+            &GatewaySendResult {
+                attempt,
+                outcome: &outcome,
+            },
+        )
+        .await?;
     Ok(ok(outcome))
 }
 #[cfg(test)]

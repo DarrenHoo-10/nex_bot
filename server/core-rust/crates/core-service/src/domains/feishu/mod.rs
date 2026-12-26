@@ -394,10 +394,12 @@ async fn reconcile(
             .post(COMMAND, &Command::Lookup(request(&p)))
             .await?;
         cfg.auth.recheck(&ctx, &call).await?;
-        let mut tx = store.write(&ctx, &fence).await?;
-        tx.feishu_accept_lookup(&p, &outcome).await?;
-        let current = tx.feishu_part(&p.id).await?;
-        tx.commit().await?;
+        if matches!(outcome.state.as_str(), "sent" | "failed" | "cancelled") {
+            return Ok(ok(store
+                .register_result(&ctx, &fence, &Confirmation::Lookup(&p, &outcome))
+                .await?));
+        }
+        let current = store.read(&ctx).await?.feishu_part(&p.id).await?;
         return Ok(ok(json!({"id":p.id,"state":current.state})));
     }
     let mid = validate_reconciliation(&r)?;
@@ -457,6 +459,20 @@ async fn reconcile(
         }
     }
     cfg.auth.recheck(&ctx, &call).await?;
+    if (p.binding.is_some() && p.state != "cancelled") || mid.is_some() {
+        return Ok(ok(store
+            .register_result(
+                &ctx,
+                &fence,
+                &Confirmation::Decision {
+                    part: &p,
+                    decision: &r,
+                    actor: "local-owner",
+                    replacement: replacement.as_deref(),
+                },
+            )
+            .await?));
+    }
     let mut tx = store.write(&ctx, &fence).await?;
     let out = tx
         .reconcile_feishu_decision(&p, &r, "local-owner", replacement)

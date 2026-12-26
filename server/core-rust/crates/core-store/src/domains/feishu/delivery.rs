@@ -62,7 +62,7 @@ impl<M: Send> PgTx<M> {
     pub async fn feishu_deliveries(&mut self) -> Result<Value> {
         let w = self.context().wid();
         let at = now();
-        let rows=list!(self,"SELECT (to_jsonb(p)-ARRAY['wid','attempt','started_at','claim_epoch','binding','lookup_count']) ||
+        let rows=list!(self,"SELECT (to_jsonb(p)-ARRAY['wid','attempt','started_at','claim_epoch','binding','lookup_count','send_receipt','confirmation']) ||
  jsonb_build_object('dedupUntil',p.first_post_at+3600000,'state',CASE WHEN p.state='unknown' OR
  (p.state='pending' AND p.operation='send' AND ((p.attempts>0 AND p.post_tracking_version=0) OR p.first_post_at>$2 OR p.first_post_at<=$2-3600000)) THEN 'needs_reconciliation' ELSE p.state END,
  'reconciliation',COALESCE((SELECT jsonb_agg(to_jsonb(h)-'id' ORDER BY h.recorded_at,h.id) FROM
@@ -312,7 +312,7 @@ impl PgWrite {
         let attempt = Uuid::new_v4();
         exec!(
             self,
-            "UPDATE app.feishu_delivery_parts SET state='sending',lookup_count=0,attempt=$3,claim_epoch=$4,started_at=$5,attempts=attempts+1,root_id=$6,first_post_at=CASE WHEN operation='send' THEN coalesce(first_post_at,$5) ELSE first_post_at END,post_tracking_version=1 WHERE wid=$1 AND id=$2",
+            "UPDATE app.feishu_delivery_parts SET state='sending',lookup_count=0,send_receipt=NULL,confirmation=NULL,attempt=$3,claim_epoch=$4,started_at=$5,attempts=attempts+1,root_id=$6,first_post_at=CASE WHEN operation='send' THEN coalesce(first_post_at,$5) ELSE first_post_at END,post_tracking_version=1 WHERE wid=$1 AND id=$2",
             w,
             &p.id,
             attempt,

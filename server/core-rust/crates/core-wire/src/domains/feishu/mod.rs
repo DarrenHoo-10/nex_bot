@@ -30,7 +30,7 @@ pub struct Part {
     pub first_post_at: Option<i64>,
     pub binding: Option<Scope>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reconcile {
     pub id: String,
@@ -89,9 +89,11 @@ pub struct Flow {
     pub kind: String,
     pub owner: String,
     pub generation: uuid::Uuid,
+    pub attempt: uuid::Uuid,
     pub payload: Option<Value>,
     pub expires: Option<i64>,
 }
+#[derive(Clone)]
 pub enum Step {
     Wait {
         payload: Value,
