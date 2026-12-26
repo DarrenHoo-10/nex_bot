@@ -1221,3 +1221,77 @@ async fn device_review_is_atomic_idempotent_and_never_resends() {
         assert_eq!(result,("queued".into(),"cancelled".into(),1,1,1));
     }).await;
 }
+
+#[tokio::test]
+async fn real_pi_does_not_receive_forwarded_topic_while_erasure_is_pending() {
+    use axum::{Router, http::header, routing::post};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../pi-runner");
+    if !root
+        .join("../../../node_modules/@earendil-works/pi-coding-agent")
+        .exists()
+    {
+        eprintln!("SKIP Pi: workspace dependencies unavailable");
+        return;
+    }
+    isolated(move |db|async move{
+        let mut d=driver(&db).await;
+        Arc::get_mut(&mut d.engine).unwrap().supervisor.arguments=vec![root.join("index.ts").into_os_string()];
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+            UPDATE app.tasks SET status='succeeded',ended_at=101 WHERE id='t';
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+                VALUES(app.current_wid(),'old','b','fixture','open','personal');
+            INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+                VALUES(app.current_wid(),'old','b','private','{}',100);
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+                SELECT app.current_wid(),'m'||i,'personal','b','fixture',i,'user','message','WITHDRAWN-PI','m'||i,100,
+                CASE WHEN i=101 THEN 'c' ELSE 'old' END FROM generate_series(1,101) i;
+            UPDATE app.inbox SET next_seq=102;
+            INSERT INTO app.chat_copies VALUES(app.current_wid(),'m1','m101');
+            INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+                VALUES(app.current_wid(),'c',1,'forwarded','root',1,'notice','{"role":"user","content":[{"type":"text","text":"WITHDRAWN-PI"}]}',1,'message:m101'),
+                (app.current_wid(),'c',2,'old-summary','forwarded',1,'summary','{"from":1,"through":1,"content":[{"type":"text","text":"WITHDRAWN-PI"}]}',2,NULL);
+            UPDATE app.session_branch SET head_id='old-summary';
+            UPDATE app.session_checkpoint SET branch_head='old-summary',through=2,summary_id='old-summary';
+        "#).await;
+        let mut tx=d.tx().await;
+        tx.delete_topic("b","old",&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        assert!(tx.drain_erasure().await.unwrap());
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.accept_chat("c","NEW-QUESTION","next","s",None,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%WITHDRAWN-PI%')
+          AND EXISTS(SELECT FROM app.chat_erase_batch)").fetch_one(&db.admin).await.unwrap();
+        assert!(pending);
+        let (run,mut start)=d.claim(false).await;
+        let listener=loop {
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if !matches!(listener.local_addr().unwrap().port(),1719|1720|1723|2049|3659|4045|4190|5060|5061|6000|6566|6665..=6669|6679|6697|10080){break listener;}
+        };
+        start.endpoint=format!("http://{}/v1",listener.local_addr().unwrap());
+        // The supervisor fixture uses a local HTTP listener. Only this
+        // synthetic StartRun opts in, after checking the bound address.
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
+        start.restrict_private_network=false;
+        let (capture,mut requests)=tokio::sync::mpsc::unbounded_channel();
+        let app=Router::new().fallback(post(move |body:String|{
+            let capture=capture.clone();
+            async move{
+                capture.send(body).unwrap();
+                ([(header::CONTENT_TYPE,"text/event-stream")],concat!(
+                    "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
+                    "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
+                    "data: [DONE]\n\n"))
+            }
+        }));
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let outcome=d.run_one(&run,start).await;
+        server.abort();
+        let request=requests.try_recv().unwrap_or_else(|_|panic!("real Pi did not reach local model, outcome {outcome:?}"));
+        assert!(!request.contains("WITHDRAWN-PI"));
+        assert!(request.contains("NEW-QUESTION"));
+        assert_eq!(outcome.unwrap(),RunOutcome::Completed);
+    }).await;
+}

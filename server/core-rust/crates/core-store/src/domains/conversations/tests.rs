@@ -176,9 +176,12 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
         }
         // Keep the production read role and RLS. Report only node types
         // and row counts, never predicates with user data or identifiers.
-        {
+        for analyzed in [false,true] {
+            if analyzed {
+                sqlx::query("ANALYZE app.message").execute(&db.admin).await.unwrap();
+            }
             let mut r=store.read(&c).await.unwrap();
-            let plan:Value=sqlx::query_scalar("EXPLAIN (ANALYZE, FORMAT JSON)
+            let plan:Value=sqlx::query_scalar("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
                 SELECT m.* FROM app.chat_visible m WHERE m.bot_id=$1 AND m.seq<$2 AND m.seq>$3
                   AND ($4::bigint IS NULL OR m.created_at<=$4) AND m.conversation_id=$5
                 ORDER BY m.seq DESC LIMIT 41")
@@ -186,8 +189,12 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
                 .fetch_one(r.connection()).await.unwrap();
             let root=&plan[0]["Plan"];
             assert_eq!(root["Actual Rows"],41);
-            eprintln!("D07 page plan {} rows={} message_page={} ms={}",root["Node Type"],root["Actual Rows"],
-                plan.to_string().contains("message_page"),plan[0]["Execution Time"]);
+            let mut indexes=Vec::new();
+            collect_indexes(root,&mut indexes);
+            eprintln!("D07 page plan analyzed={analyzed} rows={} indexes={indexes:?} ms={}",root["Actual Rows"],plan[0]["Execution Time"]);
+            if analyzed {
+                assert!(indexes.iter().any(|s|s.starts_with("message_")));
+            }
         }
         macro_rules! measured {($name:literal,$r:ident.$method:ident($($arg:expr),*))=>{{let mut $r=store.read(&c).await.unwrap();let t=Instant::now();let v=$r.$method($($arg),*).await.unwrap();eprintln!("D07 10001 {} {:?}",$name,t.elapsed());v}}}
         let page=measured!("window",r.chat_messages(History{bot:"b".into(),conversation_id:Some(conv.clone()),before:Some(MAX_SEQ.to_string()),at:Some(now().to_string()),view:Some("window".into()),..Default::default()},&Local));
@@ -220,6 +227,28 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
         let t=Instant::now();
         assert!(!tx.drain_chat(&Local).await.unwrap());
         eprintln!("D07 10001 recovery {:?}",t.elapsed());
+        drop(tx);
+        // Same predicate, same bot. Only the conversation selectivity
+        // changes compared with the one-topic population above.
+        db.seed(&store,&c,&f,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+            VALUES(app.current_wid(),'sparse','b','fixture','open','personal');
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+            SELECT app.current_wid(),'s'||i,'personal','b','fixture',10001+i,'assistant','message','page','s:'||i,100,'sparse'
+            FROM generate_series(1,50) i;
+            UPDATE app.inbox SET next_seq=10052 WHERE bot_id='b'").await;
+        sqlx::query("ANALYZE app.message").execute(&db.admin).await.unwrap();
+        let mut r=store.read(&c).await.unwrap();
+        let plan:Value=sqlx::query_scalar("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+            SELECT m.* FROM app.chat_visible m WHERE m.bot_id=$1 AND m.seq<$2 AND m.seq>$3
+              AND ($4::bigint IS NULL OR m.created_at<=$4) AND m.conversation_id=$5
+            ORDER BY m.seq DESC LIMIT 41")
+            .bind("b").bind(MAX_SEQ).bind(-1_i64).bind(now()).bind("sparse")
+            .fetch_one(r.connection()).await.unwrap();
+        let mut indexes=Vec::new();
+        collect_indexes(&plan[0]["Plan"],&mut indexes);
+        eprintln!("D07 sparse 50/10051 page indexes={indexes:?} ms={}",plan[0]["Execution Time"]);
+        assert_eq!(plan[0]["Plan"]["Actual Rows"],41);
+        assert!(indexes.iter().any(|s|s.starts_with("message_")||*s=="chat_message_scope"));
     }).await;
 }
 
@@ -464,4 +493,15 @@ async fn history_entry_projects_withdrawals_and_omits_group_executions() {
             INSERT INTO app.group_task_origins SELECT wid,id,'root','dissolved',1 FROM app.tasks").await;
         assert_eq!(store.read(&c).await.unwrap().search_history("b","entry:res",&Local).await.unwrap(),json!([]));
     }).await;
+}
+
+fn collect_indexes<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+    if let Some(name) = node["Index Name"].as_str() {
+        out.push(name);
+    }
+    if let Some(plans) = node["Plans"].as_array() {
+        for child in plans {
+            collect_indexes(child, out)
+        }
+    }
 }

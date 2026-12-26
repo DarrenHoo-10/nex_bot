@@ -385,9 +385,13 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             tx.lock_workflow().await?;
             let moved = tx.drain_chat(&*run.state.service::<Links>()?.0).await?;
             tx.commit().await?;
+            // Keep cleanup on a separate short lease from message admission.
+            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            let cleaned = tx.drain_erasure().await?;
+            tx.commit().await?;
             Ok(Some(
                 tokio::time::Instant::now()
-                    + if moved {
+                    + if moved || cleaned {
                         Duration::ZERO
                     } else {
                         Duration::from_secs(30)
