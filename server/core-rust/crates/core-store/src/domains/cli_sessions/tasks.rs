@@ -1,8 +1,11 @@
 use super::*;
 use core_domain::legacy_digest::hash;
 
+mod mobile;
 mod suggestion;
 mod summary;
+mod supervise;
+mod translation;
 mod usage;
 pub use usage::{Booking, day_start};
 
@@ -59,12 +62,28 @@ impl<M> PgTx<M> {
  .bind(key).bind(ended).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_attention(&mut self) -> Result<Value> {
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('key',session_key,'phase',phase,'rank',CASE phase WHEN 'error' THEN 0 WHEN 'needs_you' THEN 10 WHEN 'decide' THEN 11 WHEN 'done' THEN 20 WHEN 'working' THEN 30 WHEN 'dispatched' THEN 31 WHEN 'reviewing' THEN 32 ELSE 40 END,'counted',phase IN ('error','needs_you','decide'),'since',coalesce(phase_since,0),'seenAt',seen_at,'turnEndedAt',turn_ended_at,'turnReason',turn_reason,'turnByBot',turn_by_bot=1)) FROM app.cli_session_attention WHERE wid=app.current_wid() AND phase IS NOT NULL ORDER BY phase_since DESC,session_key LIMIT 5000")
+        let mut rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('key',session_key,'phase',phase,'rank',CASE phase WHEN 'error' THEN 0 WHEN 'needs_you' THEN 10 WHEN 'decide' THEN 11 WHEN 'done' THEN 20 WHEN 'working' THEN 30 WHEN 'dispatched' THEN 31 WHEN 'reviewing' THEN 32 ELSE 40 END,'counted',phase IN ('error','needs_you','decide'),'since',coalesce(phase_since,0),'seenAt',seen_at,'turnEndedAt',turn_ended_at,'turnReason',turn_reason,'turnByBot',turn_by_bot=1)) FROM app.cli_session_attention WHERE wid=app.current_wid() AND phase IS NOT NULL ORDER BY phase_since DESC,session_key LIMIT 5000")
  .fetch_all(self.connection()).await.map_err(db_error)?;
+        let now = now_ms();
+        for row in &mut rows {
+            if matches!(row["phase"].as_str(), Some("error" | "done")) {
+                let ended = row["turnEndedAt"].as_i64().unwrap_or_default();
+                let seen = ended <= row["seenAt"].as_i64().unwrap_or_default();
+                let pending = ended.saturating_add(20000) > now;
+                if seen || pending || row["turnReason"] == "interrupted" {
+                    row["phase"] = json!("idle");
+                    row["rank"] = json!(40);
+                    row["counted"] = json!(false);
+                    if !seen && pending {
+                        row["pendingResult"] = json!(true)
+                    }
+                }
+            }
+        }
         let needs = rows.iter().filter(|v| v["counted"] == true).count();
         let unread = rows
             .iter()
-            .filter(|v| v["turnEndedAt"].as_i64().unwrap_or(0) > v["seenAt"].as_i64().unwrap_or(0))
+            .filter(|v| matches!(v["phase"].as_str(), Some("done" | "asked")))
             .count();
         Ok(json!({"type":"attention","sessions":rows,"needsYou":needs,"unread":unread}))
     }
@@ -135,37 +154,18 @@ impl PgWrite {
         let turn = counter(&v["turn"])?;
         let src = hash(&json!([key, turn, end]).to_string());
         let now = now_ms();
-        self.cli_schedule("attention", key, &src, v, now, c).await?;
+        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_tasks WHERE wid=app.current_wid() AND kind='attention' AND source_key=$1)").bind(&src).fetch_one(self.connection()).await.map_err(db_error)?{
+            return Ok(())
+        }
+        self.mobile_pending(key, v, c).await?;
+        self.cli_schedule("attention", key, &src, v, now + 300, c)
+            .await?;
         if self.cli_settings("next-step/settings").await?["enabled"] == true && v["reason"] == "end"
         {
             self.cli_schedule("next_step", key, &src, v, now + 1500, c)
                 .await?;
         }
-        if v["reason"] == "end" {
-            sqlx::query("UPDATE app.cli_agent_supervision_actions SET status='recovered',finished_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND status='sent'").bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        }
-        if v["reason"] == "error" && !self.cli_paused().await? {
-            let attempt:i64=sqlx::query_scalar("SELECT CASE WHEN status='sent' THEN attempt+1 ELSE 1 END FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND session_key=$1 AND reason IS DISTINCT FROM 'max_attempts' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(1);
-            let delay = supervision::backoff(v["error"].as_str().unwrap_or(""), attempt);
-            let due = now + delay.unwrap_or_default();
-            let reason = if delay.is_some() {
-                None
-            } else if attempt > 3 {
-                Some("max_attempts")
-            } else {
-                Some("not_transient")
-            };
-            let id = Uuid::new_v4().to_string();
-            let count=sqlx::query("INSERT INTO app.cli_agent_supervision_actions(wid,id,session_key,turn,ended_at,kind,attempt,due_at,status,created_at,reason,finished_at) VALUES(app.current_wid(),$1,$2,$3,$4,'retry',$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING")
-              .bind(&id).bind(key).bind(turn).bind(end).bind(attempt).bind(due).bind(if delay.is_some(){"pending"}else{"skipped"}).bind(now).bind(reason).bind(reason.map(|_|now)).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-            if count == 1 && delay.is_some() {
-                let mut event = v.clone();
-                event["id"] = json!(id);
-                self.cli_schedule("supervision", key, &id, &event, due, c)
-                    .await?
-            }
-        }
-        Ok(())
+        self.plan_supervision(key, v, c).await
     }
     pub async fn cli_restore_actions(&mut self, c: &WorkspaceCipher) -> Result<bool> {
         let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',a.id,'key',a.session_key,'endedAt',a.ended_at,'turn',a.turn,'due',a.due_at,'kind',a.kind) FROM app.cli_agent_supervision_actions a
@@ -249,12 +249,7 @@ impl PgWrite {
         let input = &t.input;
         let key = &t.key;
         if t.kind == "supervision" && state != "unknown" {
-            let status = match result {
-                Ok(v) if v["sent"] == true => "sent",
-                Ok(_) => "skipped",
-                _ => "failed",
-            };
-            sqlx::query("UPDATE app.cli_agent_supervision_actions SET status=$2,finished_at=$3 WHERE wid=app.current_wid() AND id=$1 AND status='pending'").bind(&t.source).bind(status).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            return self.finish_supervision(t, result, c).await;
         }
         let Ok(v) = result else { return Ok(()) };
         match t.kind.as_str() {
@@ -270,13 +265,19 @@ impl PgWrite {
                 if self.cli_source(key, item, c).await?["text"] != input["source"] {
                     return Err(CoreError::Conflict);
                 }
+                let Some(cache) = v["_cache"].as_str() else {
+                    return Ok(());
+                };
                 let data = v["translation"]
                     .as_str()
                     .map(|s| c.encrypt(s))
                     .transpose()?;
                 sqlx::query("INSERT INTO app.cli_agent_translations(wid,session_key,item_id,cache_key,ciphertext,updated_at) SELECT app.current_wid(),$1,$2,$3,$4,$5 FROM app.cli_translation_settings WHERE wid=app.current_wid() AND version=$6
  ON CONFLICT(wid,session_key,item_id,cache_key) DO UPDATE SET ciphertext=$4,updated_at=$5")
- .bind(key).bind(item).bind(&t.source).bind(data).bind(now).bind(counter(&input["settings"]["version"])?).execute(self.connection()).await.map_err(db_error)?;
+ .bind(key).bind(item).bind(cache).bind(data).bind(now).bind(counter(&input["settings"]["version"])?).execute(self.connection()).await.map_err(db_error)?;
+                sqlx::query("DELETE FROM app.cli_agent_translations WHERE wid=app.current_wid() AND legacy_seq=ANY(ARRAY(
+                    SELECT legacy_seq FROM app.cli_agent_translations WHERE wid=app.current_wid() ORDER BY updated_at DESC,legacy_seq DESC OFFSET 4000 LIMIT 64))")
+                    .execute(self.connection()).await.map_err(db_error)?;
             }
             _ => {}
         }

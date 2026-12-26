@@ -1,9 +1,18 @@
 use super::*;
-fn note(row: &Value, c: &WorkspaceCipher) -> Result<Value> {
-    let mut v = c.decrypt_json::<Value>(field(row, "content")?)?;
-    if !v.is_object() {
-        return Err(CoreError::Invalid);
+fn context(v: &Value) -> Option<Value> {
+    let get = |k: &str| v[k].as_str().filter(|s| s.encode_utf16().count() <= 32);
+    Some(json!({"prefix":get("prefix")?,"suffix":get("suffix")?}))
+}
+fn content(stored: &str, c: &WorkspaceCipher) -> Value {
+    let raw: Value = c.decrypt_json(stored).unwrap_or(Value::Null);
+    let mut out = json!({"quote":raw["quote"].as_str().unwrap_or_default(),"body":raw["body"].as_str().unwrap_or_default()});
+    if let Some(ctx) = context(&raw["context"]) {
+        out["context"] = ctx
     }
+    out
+}
+fn note(row: &Value, c: &WorkspaceCipher) -> Result<Value> {
+    let mut v = content(field(row, "content")?, c);
     for (k, col) in [
         ("id", "id"),
         ("sessionKey", "session_key"),
@@ -54,7 +63,7 @@ impl PgWrite {
             let mut content =
                 json!({"quote":checked(b,"quote",8000)?,"body":checked(b,"body",4000)?});
             if let Some(ctx) = b.get("context") {
-                content["context"] = ctx.clone()
+                content["context"] = context(ctx).ok_or(CoreError::Invalid)?
             }
             let start = b.get("start").map(counter).transpose()?;
             let end = b.get("end").map(counter).transpose()?;
@@ -102,10 +111,7 @@ impl PgWrite {
                 .map_err(db_error)?;
                 return Ok(json!({"ok":true}));
             }
-            let mut content: Value = c.decrypt_json(&stored)?;
-            if !content.is_object() {
-                return Err(CoreError::Invalid);
-            }
+            let mut content = content(&stored, c);
             content["body"] = json!(checked(b, "body", 4000)?);
             sqlx::query("UPDATE app.cli_agent_notes SET content=$2,version=version+1,updated_at=$3 WHERE wid=app.current_wid() AND id=$1").bind(id).bind(c.encrypt_json(&content)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
@@ -117,6 +123,15 @@ impl PgWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn note_context_and_damaged_cache() {
+        let cipher = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        assert_eq!(content("invalid", &cipher), json!({"quote":"","body":""}));
+        let ctx = json!({"prefix":"🌐".repeat(16),"suffix":"","extra":true});
+        assert!(context(&ctx).unwrap().get("extra").is_none());
+        assert!(context(&json!({"prefix":"🌐".repeat(17),"suffix":""})).is_none());
+        assert!(context(&json!({"prefix":"a"})).is_none());
+    }
     #[test]
     fn utf16_limits() {
         let v = json!({"body":"🌐".repeat(2001)});

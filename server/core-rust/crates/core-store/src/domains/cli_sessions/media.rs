@@ -134,6 +134,25 @@ impl PgWrite {
     }
 }
 impl<M> PgTx<M> {
+    pub async fn cli_existing_locators(
+        &mut self,
+        key: &str,
+        entries: &[(String, String)],
+    ) -> Result<Vec<(String, String, String)>> {
+        if entries.is_empty() || entries.len() > 200 {
+            return Err(CoreError::Invalid);
+        }
+        let values = entries
+            .iter()
+            .map(|(item, locator)| json!({"item":item,"locator":locator}))
+            .collect::<Vec<_>>();
+        sqlx::query_as(LOCATORS)
+            .bind(key)
+            .bind(Value::Array(values))
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
     pub async fn cli_search_times(&mut self, keys: &[&str]) -> Result<Vec<(String, i64)>> {
         if keys.len() > 100 {
             return Err(CoreError::Invalid);

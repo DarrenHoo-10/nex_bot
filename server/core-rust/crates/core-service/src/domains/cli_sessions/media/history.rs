@@ -46,6 +46,11 @@ fn rewrite(item: &mut Value, mut resolve: impl FnMut(&str) -> String) {
     }
 }
 
+enum HistoryTx<'a> {
+    Page(&'a mut core_store::postgres::PgRead),
+    Sync(&'a mut PgWrite),
+}
+
 impl Hub {
     /// Called after socket validation, before paste binding, caching and broadcast.
     /// The same transaction owns both the locator and its transcript item.
@@ -54,6 +59,21 @@ impl Hub {
         key: &str,
         frame: &mut Value,
     ) -> Result<()> {
+        Self::map_images(HistoryTx::Sync(tx), key, frame).await
+    }
+    /// A GET can use an existing mapping but never creates a locator or
+    /// claims the workflow lock. The device sync owns new mappings.
+    pub async fn resolve_page_images(
+        &self,
+        ctx: &WorkspaceContext,
+        key: &str,
+        frame: &mut Value,
+    ) -> Result<()> {
+        self.check(ctx)?;
+        let mut tx = self.0.store.read(ctx).await?;
+        Self::map_images(HistoryTx::Page(&mut tx), key, frame).await
+    }
+    async fn map_images(mut tx: HistoryTx<'_>, key: &str, frame: &mut Value) -> Result<()> {
         split(key)?;
         let items = frame
             .get_mut("items")
@@ -76,7 +96,11 @@ impl Hub {
         }
         let mut paths = HashMap::<String, HashMap<String, String>>::new();
         for batch in entries.into_iter().collect::<Vec<_>>().chunks(200) {
-            for (item, locator, id) in tx.cli_locators(key, batch).await? {
+            let resolved = match &mut tx {
+                HistoryTx::Page(tx) => tx.cli_existing_locators(key, batch).await?,
+                HistoryTx::Sync(tx) => tx.cli_locators(key, batch).await?,
+            };
+            for (item, locator, id) in resolved {
                 paths
                     .entry(item)
                     .or_default()

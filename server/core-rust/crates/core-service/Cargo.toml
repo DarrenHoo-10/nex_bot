@@ -32,6 +32,7 @@ cap-std = "3"
 time = { workspace = true, features = ["formatting","macros"] }
 tokio-util = { workspace = true, features = ["io"] }
 regex.workspace = true
+markdown = "=1.0.0"
 regress = { version = "0.11", features = ["utf16"] }
 ring.workspace = true
 zeroize.workspace = true

@@ -78,6 +78,12 @@ async fn scenario(db: Database) {
     first.sort();
     second.sort();
     assert_eq!(first, second);
+    let mut existing = tx
+        .cli_existing_locators("d:codex:2", &entries)
+        .await
+        .unwrap();
+    existing.sort();
+    assert_eq!(existing, first);
     assert_eq!(first[0].2, "h2");
     tx.cli_bind_image(&first[1].2, "1").await.unwrap();
     assert_eq!(

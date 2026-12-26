@@ -1,12 +1,23 @@
 use super::*;
 mod models;
 mod suggestions;
+mod supervise;
+mod translation;
 use core_domain::legacy_digest::hash;
 use core_store::domains::cli_sessions::State as TaskState;
 
 /// D15 supplies model availability, spending limits and completions. D07
 /// creates topics. Receipt lookups must never re-execute the original request.
 pub trait Assistance: Send + Sync {
+    /// Cutover coordinator grants only after Node supervision is drained and
+    /// holds rollback until this attempt has exited. A missing grant fails closed.
+    fn automation_lease<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a Call,
+    ) -> Pending<'a, Box<dyn Send + Sync>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
     fn available<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
@@ -26,6 +37,10 @@ pub trait Assistance: Send + Sync {
         source: &'a str,
         call: &'a Call,
     ) -> Pending<'a, Value>;
+}
+fn auto_translation() -> bool {
+    std::env::var("NEX_CLI_AUTO_TRANSLATION")
+        .is_ok_and(|x| matches!(x.trim().to_lowercase().as_str(), "1" | "true"))
 }
 fn summary(v: &Value) -> bool {
     let text = |s: &Value, n, empty| {
@@ -60,10 +75,7 @@ impl Hub {
     ) -> Result<Value> {
         let mut v = self.0.store.read(ctx).await?.cli_settings(path).await?;
         if path == "translation-settings" {
-            v["auto"] = json!(
-                std::env::var("NEX_CLI_AUTO_TRANSLATION")
-                    .is_ok_and(|x| matches!(x.trim().to_lowercase().as_str(), "1" | "true"))
-            )
+            v["auto"] = json!(auto_translation())
         }
         if v.get("selection").is_some() {
             v["available"] = json!(
@@ -115,21 +127,38 @@ impl Hub {
         let (kind, source, input) = if path == "translate" {
             let item = string(b, "itemId")?;
             let text = string(b, "source")?;
-            let settings = self.settings(ctx, "translation-settings", call).await?;
+            if item.encode_utf16().count() > 200
+                || ["manual", "settled"]
+                    .iter()
+                    .any(|key| b.get(key).is_some_and(|v| !v.is_boolean()))
+            {
+                return Err(CoreError::Invalid);
+            }
+            if text.contains("[[NEX_") || text.encode_utf16().count() > 32768 {
+                return Ok(json!({"translation":null}));
+            }
+            if b["manual"] != true && !auto_translation() {
+                return Ok(json!({"translation":null}));
+            }
+            let settings = self.translation_settings(ctx, call).await?;
             if settings["available"] != true
                 || text.encode_utf16().count() > 32768
                 || b["manual"] != true && settings["auto"] != true
             {
                 return Ok(json!({"translation":null}));
             }
-            let saved = self
-                .0
-                .store
-                .read(ctx)
-                .await?
-                .cli_source(key, item, c)
-                .await?;
-            if saved["kind"] != "assistant" || saved["text"] != text {
+            let mut read = self.0.store.read(ctx).await?;
+            let saved = match read.cli_source(key, item, c).await {
+                Ok(v) => v,
+                Err(CoreError::NotFound) => return Ok(json!({"translation":null})),
+                Err(e) => return Err(e),
+            };
+            if saved["kind"] != "assistant"
+                || saved["text"] != text
+                || b["manual"] != true
+                    && b["settled"] != true
+                    && !read.cli_translatable(key, item, c).await?
+            {
                 return Ok(json!({"translation":null}));
             }
             let src = hash(
@@ -138,6 +167,7 @@ impl Hub {
                     item,
                     hash(text),
                     settings["version"],
+                    settings["connectionVersion"],
                     b["manual"] == true
                 ])
                 .to_string(),
@@ -145,7 +175,7 @@ impl Hub {
             (
                 "translation",
                 src,
-                json!({"itemId":item,"source":text,"manual":b["manual"]==true,"settings":settings}),
+                json!({"itemId":item,"source":text,"manual":b["manual"]==true,"settings":settings,"generation":Uuid::new_v4().to_string()}),
             )
         } else {
             let bot = string(b, "botId")?;
@@ -164,6 +194,9 @@ impl Hub {
         let mut tx = self.write(ctx, call).await?;
         tx.lock_workflow().await?;
         match tx.cli_task_state(kind, &source, c).await? {
+            TaskState::Done(_) | TaskState::Failed if kind == "translation" => {
+                tx.cli_forget_translation_task(&source).await?
+            }
             TaskState::Done(result) => return Ok(result),
             TaskState::Failed => return Err(CoreError::CLI_TRANSLATION_FAILED),
             TaskState::Pending => return Err(CoreError::Busy),
@@ -200,74 +233,15 @@ impl Hub {
             return self.0.store.read(ctx).await?.cli_attention().await;
         }
         if t.kind == "supervision" {
-            let (device, r) = split(&t.key)?;
-            let source = format!("supervision:{}", t.source);
-            if t.reconcile {
-                let receipt = self
-                    .0
-                    .store
-                    .read(ctx)
-                    .await?
-                    .cli_receipt(&source, None, &self.0.cipher)
-                    .await?;
-                return receipt
-                    .map(|_| json!({"sent":true}))
-                    .ok_or(CoreError::UnknownEffect);
-            }
-            let mut tx = self.0.store.read(ctx).await?;
-            let settings = tx.cli_settings("supervision").await?;
-            let s = tx
-                .cli_list(Some(&t.key))
-                .await?
-                .pop()
-                .ok_or(CoreError::NotFound)?;
-            let cwd = scope(s["cwd"].as_str().unwrap_or(""));
-            let local = settings["workspaces"].as_array().and_then(|list| {
-                list.iter()
-                    .find(|w| w["cwd"].as_str().is_some_and(|s| scope(s) == cwd))
-            });
-            let flag = match t.input["kind"].as_str() {
-                Some("usage_limit") => "usageLimit",
-                Some("wakeup") => "wakeup",
-                _ => "transientRetry",
-            };
-            let enabled = local
-                .and_then(|v| v["settings"][flag].as_bool())
-                .or_else(|| settings["global"][flag].as_bool())
-                .unwrap_or(settings["defaults"][flag] == true);
-            let typing = self
-                .0
-                .drafts
-                .lock()
-                .map_err(|_| CoreError::Internal)?
-                .get(&t.key)
-                .is_some_and(|e| *e > now_ms());
-            if typing
-                || !enabled
-                || tx.cli_paused().await?
-                || !tx
-                    .cli_eligible(
-                        &t.key,
-                        t.input["endedAt"].as_i64().ok_or(CoreError::Invalid)?,
-                    )
-                    .await?
-            {
-                return Ok(json!({"sent":false}));
-            }
-            drop(tx);
-            self.op(
-                ctx,
-                &source,
-                device,
-                "send",
-                json!({"ref":r,"text":"[来自自动监督，不是用户本人]\n继续"}),
-                call,
-            )
-            .await?;
-            return Ok(json!({"sent":true}));
+            return self.supervise(ctx, t, call).await;
         }
         if matches!(t.kind.as_str(), "summary" | "next_step") {
             return self.model_effect(ctx, t, call).await;
+        }
+        if t.kind == "translation" {
+            let mut call = call.clone();
+            call.deadline = call.deadline.min(Instant::now() + Duration::from_secs(45));
+            return self.translate(ctx, t, &call).await;
         }
         let port = self.assistance()?;
         let v = if t.reconcile {
@@ -275,17 +249,21 @@ impl Hub {
         } else {
             port.perform(ctx, t, call).await?
         };
-        if t.kind == "translation"
-            && !matches!(v.get("translation"), Some(Value::Null | Value::String(_)))
-        {
-            return Err(CoreError::Invalid);
-        }
         Ok(v)
     }
     async fn execute(&self, ctx: &WorkspaceContext, t: &Task, call: &Call) -> Result<Value> {
-        let res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,t,call)=>v};
+        let mut res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,t,call)=>v};
         let mut tx = self.write(&self.0.job, &self.call()).await?;
         tx.lock_workflow().await?;
+        if t.kind == "attention"
+            && t.input["mobile"] == true
+            && let Ok(v) = &mut res
+        {
+            let mobile = tx.cli_mobile_batch(now_ms()).await?;
+            if !mobile.is_empty() {
+                v["mobileCompletions"] = json!(mobile)
+            }
+        }
         let emit_step = if t.kind == "next_step"
             && let Ok(v) = &res
         {
@@ -295,8 +273,25 @@ impl Hub {
         };
         tx.cli_finish(t, &res, &self.0.cipher).await?;
         tx.commit().await?;
-        let v = res?;
-        if t.kind == "attention" {
+        let mut v = res?;
+        if t.kind == "translation"
+            && let Some(m) = v.as_object_mut()
+        {
+            m.remove("_cache");
+        }
+        if t.kind == "supervision" && v.get("questions").is_some() {
+            let requests = self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_requests(Some(&t.key), &self.0.cipher)
+                .await?;
+            self.emit(json!({"type":"requests","key":t.key,"requests":requests}));
+        }
+        if t.kind == "attention"
+            && (t.input["mobile"] != true || v.get("mobileCompletions").is_some())
+        {
             self.emit(v.clone())
         }
         if t.kind == "summary" && v.get("summary").is_some() {
@@ -313,6 +308,12 @@ impl Hub {
     }
     pub(super) async fn tick(&self, kind: &str, run: &jobs::Run) -> Result<()> {
         let ctx = &run.context;
+        if kind == "attention" && matches!(run.phase, jobs::Phase::Recover) {
+            let mut tx = self.0.store.write(ctx, &run.fence).await?;
+            tx.lock_workflow().await?;
+            tx.cli_retire_mobile().await?;
+            tx.commit().await?;
+        }
         if kind == "summary" {
             let settings = self.settings(ctx, "summary-settings", &self.call()).await?;
             if settings["available"] != true {
@@ -345,6 +346,17 @@ impl Hub {
             }
         }
         for _ in 0..32 {
+            // Acquire before claiming any action and retain ownership until
+            // its result commits. A refused handoff must not consume the job.
+            let _exclusive = if kind == "supervision" {
+                let claim = Call {
+                    cancel: run.stop.child_token(),
+                    deadline: Instant::now() + Duration::from_secs(5),
+                };
+                Some(self.assistance()?.automation_lease(ctx, &claim).await?)
+            } else {
+                None
+            };
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
             tx.lock_workflow().await?;
             let task = tx.cli_take_task(kind, None, &self.0.cipher).await?;
