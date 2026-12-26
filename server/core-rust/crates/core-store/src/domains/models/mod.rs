@@ -1,6 +1,6 @@
 //! D15 scoped persistence. The unencrypted key never enters a query.
 mod commands;
-pub use commands::Listing;
+pub use commands::{DirectoryNames, Listing};
 mod usage;
 use crate::postgres::{PgTx, PgWrite, db_error};
 use core_domain::{
@@ -37,18 +37,26 @@ impl Catalog {
 impl<M: Send> PgTx<M> {
     /// No decrypted credential or transport response is kept in public state.
     pub async fn model_book(&mut self, bot: Option<&str>) -> Result<Book> {
+        self.load_book(bot, true).await
+    }
+    /// Runtime validation does not need display names from the provider catalog.
+    pub async fn selection_book(&mut self, bot: Option<&str>) -> Result<Book> {
+        self.load_book(bot, false).await
+    }
+    async fn load_book(&mut self, bot: Option<&str>, names: bool) -> Result<Book> {
         let rows=sqlx::query_scalar::<_,Value>(
         "SELECT to_jsonb(c) || jsonb_build_object('ciphertext',s.ciphertext,
         'selection',to_jsonb(a),'models',v.models_json::jsonb,'models_version',coalesce(v.version,0),
         'image_models',coalesce(i.models_json::jsonb,'[]'::jsonb),'image_version',coalesce(i.version,0),
         'options',coalesce((SELECT jsonb_object_agg(o.model,jsonb_build_object('imageInput',o.image_input,'version',o.version)) FROM app.model_options o WHERE o.wid=c.wid AND o.connection_id=c.id),'{}'),
-        'names',coalesce((SELECT jsonb_object_agg(n.model,n.display_name) FROM app.model_display_names n WHERE n.wid=c.wid AND n.provider=c.provider_id AND n.endpoint=rtrim(c.endpoint,'/')),'{}'))
+        'names',CASE WHEN $2 THEN coalesce((SELECT d.names FROM app.model_directory_names d WHERE d.wid=c.wid AND d.provider=c.provider_id AND d.endpoint=rtrim(c.endpoint,'/')),
+        (SELECT jsonb_object_agg(n.model,n.display_name) FROM app.model_display_names n WHERE n.wid=c.wid AND n.provider=c.provider_id AND n.endpoint=rtrim(c.endpoint,'/')),'{}') ELSE '{}'::jsonb END)
         FROM app.model_connections c LEFT JOIN app.secrets s ON s.wid=c.wid AND s.id=c.credential_ref
         LEFT JOIN app.model_visibility v ON v.wid=c.wid AND v.provider=c.provider_id AND v.endpoint=rtrim(c.endpoint,'/')
         LEFT JOIN app.image_model_selections i ON i.wid=c.wid AND i.provider=c.provider_id AND i.endpoint=rtrim(c.endpoint,'/')
         LEFT JOIN app.agent_model_settings a ON a.wid=c.wid AND a.bot_id=$1 AND a.provider=c.provider_id AND a.endpoint=c.endpoint
         WHERE c.wid=app.current_wid() AND c.status<>'revoked' AND c.workspace_id='personal' AND c.owner_user_id='local-owner'
-        ORDER BY c.is_default DESC,c.sort_order,c.created_at,c.legacy_seq").bind(bot).fetch_all(self.connection()).await.map_err(db_error)?;
+        ORDER BY c.is_default DESC,c.sort_order,c.created_at,c.legacy_seq").bind(bot).bind(names).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(Book(
             rows.into_iter()
                 .map(|v| serde_json::from_value(v).map_err(|_| CoreError::Internal))
@@ -113,7 +121,7 @@ impl<M: Send> PgTx<M> {
         } else {
             Use::Bot
         };
-        let book = self.model_book(Some(bot.id)).await?;
+        let book = self.selection_book(Some(bot.id)).await?;
         let r = book.resolve(bot, source)?;
         let s = Scope {
             provider: r.selection.provider.clone(),
@@ -157,7 +165,7 @@ impl PgWrite {
     /// Returns the connection to bind in D06 and the legacy response.
     pub async fn save_bot_model(&mut self, bot: &Bot<'_>, v: &Value) -> Result<(String, Value)> {
         self.lock_workflow().await?;
-        let book = self.model_book(Some(bot.id)).await?;
+        let book = self.selection_book(Some(bot.id)).await?;
         let current = book
             .bot_connection(bot)
             .ok_or_else(|| fail("请先配置模型连接"))?;

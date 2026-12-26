@@ -1,22 +1,19 @@
 use crate::http::{self, ApiError, LegacyJson, Required};
 use axum::{extract::State, response::Response};
 use core_domain::{
+    CoreError,
     access::{Principal, WorkspaceContext, WriteFence},
-    domains::identity::{Pending, error},
+    domains::{bots::avatar, identity::error},
 };
-use core_store::{Store, WriteTx, postgres::PgWrite};
+use core_store::{Store, WriteTx};
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// D06 owns bot_custom_avatars and checks references before deleting a file.
 pub trait CustomAvatars: Send + Sync {
-    fn dimensions<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        id: &'a str,
-    ) -> Pending<'a, Option<(u32, u32)>>;
-    fn remove_unused<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, ()>;
+    /// Pure image header inspection. Runs off the async executor.
+    fn dimensions(&self, bytes: &[u8]) -> Option<(u32, u32)>;
 }
 pub struct Avatars(pub Arc<dyn CustomAvatars>);
 
@@ -54,31 +51,49 @@ pub(super) async fn update(
     if data.get("animated").is_some_and(|v| !v.is_boolean()) {
         return Err(error(400, "头像动效设置无效").into());
     }
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let store = state.store()?;
     let version = data["version"].as_i64().unwrap_or(-1);
     let appearance = json!({"kind":kind,"id":id});
-    let old = tx.replace_user_avatar(&appearance, version).await?;
-    if kind == "custom" {
-        match state
-            .service::<Avatars>()?
-            .0
-            .dimensions(&mut tx, id)
+    let revision = if kind == "custom" {
+        let (encoded, revision) = store
+            .read(&ctx)
             .await?
-        {
-            None => return Err(error(400, "自定义头像不存在或已过期，请重新上传").into()),
-            Some((0, _) | (_, 0)) => return Err(error(400, "头像图片无效，请重新选择").into()),
+            .avatar_snapshot(id)
+            .await?
+            .ok_or_else(|| error(400, "自定义头像不存在或已过期，请重新上传"))?;
+        let cipher = state
+            .service::<crate::domains::bots::Bots>()?
+            .cipher
+            .clone();
+        let images = state.service::<Avatars>()?;
+        let dimensions = tokio::task::spawn_blocking(move || {
+            let (_, bytes) = avatar(&cipher.decrypt(&encoded)?)?;
+            Ok::<_, CoreError>(images.0.dimensions(&bytes))
+        })
+        .await
+        .map_err(|_| CoreError::Internal)??;
+        match dimensions {
+            None | Some((0, _) | (_, 0)) => {
+                return Err(error(400, "头像图片无效，请重新选择").into());
+            }
             Some((w, h)) if u64::from(w) * u64::from(h) > 40_000_000 => {
                 return Err(error(400, "图片分辨率过高，请缩小后再试").into());
             }
-            _ => {}
+            _ => Some(revision),
         }
+    } else {
+        None
+    };
+    let mut tx = store.write(&ctx, &fence).await?;
+    tx.lock_workflow().await?;
+    let old = tx.replace_user_avatar(&appearance, version).await?;
+    let new = revision.as_ref().map(|_| id);
+    tx.lock_avatar_change(old.as_deref(), new).await?;
+    if let Some(revision) = revision {
+        tx.verify_avatar_version(id, &revision).await?;
     }
-    if let Some(old) = old.filter(|s| s != id) {
-        state
-            .service::<Avatars>()?
-            .0
-            .remove_unused(&mut tx, &old)
-            .await?
+    if let Some(old) = old.filter(|s| Some(s.as_str()) != new) {
+        tx.drop_avatar(&old, None).await?;
     }
     tx.commit().await?;
     Ok(http::legacy(LegacyResponse {
