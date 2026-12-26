@@ -66,3 +66,54 @@ async fn entry_scope_and_checkpoint_purge_use_indexed_probes() {
         }
     }).await;
 }
+
+fn recursive_rows(node: &Value) -> u64 {
+    let rows = if node["Node Type"] == "Recursive Union" {
+        node["Actual Rows"].as_u64().unwrap()
+    } else {
+        0
+    };
+    rows + node["Plans"]
+        .as_array()
+        .map(|children| children.iter().map(recursive_rows).sum::<u64>())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn branched_history_visits_shared_trunk_once_and_spares_the_sibling() {
+    isolated(|db|async move{
+        let (store,c,f)=setup(&db).await;
+        let first=send(&store,&c,&f,submission("source","source",None)).await.unwrap();
+        let conv=&first.conversation_id;
+        for start in (1..=10000).step_by(100) {
+            if start%500==1{store.renew(&c,&f).await.unwrap();}
+            if matches!(start,1001|5001){sqlx::query("ANALYZE app.session_event").execute(&db.admin).await.unwrap();}
+            db.seed(&store,&c,&f,&format!(r#"SET CONSTRAINTS ALL IMMEDIATE;
+                INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms)
+                SELECT app.current_wid(),'{conv}',n,'n'||n,CASE WHEN n=1 THEN
+                 (SELECT event_id FROM app.session_event WHERE conversation_id='{conv}' AND seq=0)
+                  WHEN n=9999 THEN 'n1' WHEN n=10000 THEN 'n9998' ELSE 'n'||(n-1) END,1,
+                 CASE WHEN n=1 THEN 'branch' WHEN n%100=0 OR n=9999 THEN 'summary' ELSE 'notice' END,
+                 CASE WHEN n=1 THEN '{{"branch_id":"other","from_event_id":"root"}}'::jsonb
+                      WHEN n%100=0 OR n=9999 THEN jsonb_build_object('from',0,'through',n-1,'history_through',n-1,'content','[]'::jsonb)
+                      ELSE '{{"role":"user","content":[{{"type":"text","text":"body"}}]}}'::jsonb END,
+                 'message:'||n,n FROM generate_series({start},{end}) n"#,end=start+99)).await;
+        }
+        sqlx::query("ANALYZE app.session_event").execute(&db.admin).await.unwrap();
+        let mut r=store.read(&c).await.unwrap();
+        let ids=std::slice::from_ref(conv);
+        let refs=["message:2"];
+        let tasks:Vec<String>=vec![];
+        let plan:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ",include_str!("../withdrawal_targets.sql")))
+            .bind(ids).bind(&refs[..]).bind(&tasks).fetch_one(r.connection()).await.unwrap();
+        let visits=recursive_rows(&plan[0]["Plan"]);
+        eprintln!("D07 10000 branched 100 summaries visits={visits} ms={}",plan[0]["Execution Time"]);
+        assert!((9998..=10000).contains(&visits));
+        let (_,hit):(String,Vec<String>)=sqlx::query_as(include_str!("../withdrawal_targets.sql"))
+            .bind(ids).bind(&refs[..]).bind(&tasks).fetch_one(r.connection()).await.unwrap();
+        assert_eq!(hit.len(),101);
+        assert_eq!(hit.first().unwrap(),"n2");
+        assert_eq!(hit.last().unwrap(),"n10000");
+        assert!(!hit.iter().any(|id|id=="n9999"));
+    }).await;
+}

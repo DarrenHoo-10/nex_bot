@@ -40,16 +40,25 @@ WITH RECURSIVE direct AS MATERIALIZED (
     WHERE b.conversation_id=d.conversation_id AND b.kind='branch' AND b.seq<=t.seq) AS fork
     FROM derived d JOIN app.session_event t ON t.conversation_id=d.conversation_id AND t.event_id=d.target
    WHERE t.seq>=d.first_seq
-), paths(conversation_id,event_id,seq,ancestor,first_seq) AS (
-  SELECT conversation_id,event_id,seq,target,first_seq FROM candidates WHERE fork
+), bounds AS (
+  SELECT conversation_id,max(target_seq) AS last_seq FROM candidates WHERE fork GROUP BY conversation_id
+), paths(conversation_id,event_id,last_seq) AS (
+  -- Only branched conversations with affected derivatives need traversal.
+  -- UNION deduplicates shared descendants of nested seeds. The key does
+  -- not include the derivative, so the common trunk is visited just once.
+  SELECT s.conversation_id,s.event_id,b.last_seq FROM seed s JOIN bounds b USING(conversation_id)
+    WHERE s.seq<=b.last_seq
   UNION
-  SELECT p.conversation_id,p.event_id,p.seq,e.parent_id,p.first_seq FROM paths p
-    JOIN app.session_event e ON e.conversation_id=p.conversation_id AND e.event_id=p.ancestor
-    WHERE e.conversation_id=ANY($1) AND e.seq>p.first_seq
+  SELECT p.conversation_id,e.event_id,p.last_seq FROM paths p
+    CROSS JOIN LATERAL (
+      SELECT event_id FROM app.session_event
+       WHERE conversation_id=p.conversation_id AND parent_id=p.event_id AND seq<=p.last_seq
+       OFFSET 0
+    ) e
 ), affected AS (
   SELECT * FROM seed
   UNION SELECT conversation_id,event_id,seq FROM candidates WHERE NOT fork
-  UNION SELECT p.conversation_id,p.event_id,p.seq FROM paths p
-    JOIN seed d ON d.conversation_id=p.conversation_id AND d.event_id=p.ancestor
+  UNION SELECT c.conversation_id,c.event_id,c.seq FROM candidates c
+    JOIN paths p ON p.conversation_id=c.conversation_id AND p.event_id=c.target WHERE c.fork
 )
 SELECT conversation_id,array_agg(event_id ORDER BY seq) FROM affected GROUP BY conversation_id
