@@ -1,6 +1,8 @@
 //! D15 scoped persistence. The unencrypted key never enters a query.
 mod commands;
 pub use commands::{DirectoryNames, Listing};
+mod registration;
+pub use registration::{CatalogResult, DirectoryResult, ImageResult};
 mod usage;
 use crate::postgres::{PgTx, PgWrite, db_error};
 use core_domain::{

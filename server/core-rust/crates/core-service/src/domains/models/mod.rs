@@ -20,8 +20,13 @@ use core_domain::{
 };
 use core_store::{
     ReadTx, Store, WriteTx,
-    domains::models::{DirectoryNames, Listing, RECOVERY_PAGE},
-    postgres::{Attempt, Outcome, PgRead, PgStore, PgWrite},
+    domains::models::{
+        CatalogResult, DirectoryNames, DirectoryResult, ImageResult, Listing, RECOVERY_PAGE,
+    },
+    postgres::{
+        Attempt, Outcome, PgRead, PgStore, PgWrite,
+        registration::{OutboxResult, Registration},
+    },
 };
 use core_wire::public::LegacyResponse;
 pub use image::*;
@@ -252,6 +257,11 @@ impl Request<'_> {
     async fn write(&self) -> Result<PgWrite> {
         self.store.write(self.ctx, self.fence().await?).await
     }
+    async fn register<R: Registration>(&self, result: &R) -> Result<R::Output> {
+        self.store
+            .register_result(self.ctx, self.fence().await?, result)
+            .await
+    }
     async fn authorized_read(&self, bot: Option<&str>, action: Action) -> Result<PgRead> {
         if self.ctx.session().is_none() || !matches!(self.ctx.principal(), Principal::User(_)) {
             return Err(CoreError::Forbidden);
@@ -328,30 +338,19 @@ impl Request<'_> {
                 let res = self
                     .active(provider::list(&listing, &account.network))
                     .await?;
-                let names = res.as_ref().ok().map(DirectoryNames::prepare).transpose()?;
-                let mut tx = self.write().await?;
-                if names.is_some() {
-                    tx.lock_workflow().await?;
+                if let Ok(items) = &res {
+                    self.register(&DirectoryResult {
+                        attempt: &attempt,
+                        links: m.links.as_ref(),
+                        bot,
+                        provider: &listing.provider,
+                        endpoint: &listing.endpoint,
+                        names: DirectoryNames::prepare(items)?,
+                    })
+                    .await??;
+                } else {
+                    self.register(&OutboxResult::Failed(&attempt)).await?;
                 }
-                tx.finish(
-                    &attempt,
-                    if res.is_ok() {
-                        Outcome::Sent("listed")
-                    } else {
-                        Outcome::Failed
-                    },
-                )
-                .await?;
-                if let Some(items) = &names {
-                    // The remote request completed even if the session or bot
-                    // disappeared. Commit its receipt without changing names.
-                    if let Err(error) = m.authorize(&mut tx, bot, action).await {
-                        tx.commit().await?;
-                        return Err(error);
-                    }
-                    tx.save_model_names(&listing, items).await?;
-                }
-                tx.commit().await?;
                 Ok(json!(res?))
             }
             _ => {
@@ -465,16 +464,18 @@ impl Request<'_> {
                 provider::download(&m.catalog_url, old.as_ref()),
             ))
             .await?;
-        let mut tx = self.write().await?;
         let status = if let Ok(Ok((catalog, status))) = result {
-            tx.save_model_catalog(&catalog).await?;
-            tx.finish(&attempt, Outcome::Sent(status)).await?;
+            self.register(&CatalogResult {
+                attempt: &attempt,
+                catalog: &catalog,
+                status,
+            })
+            .await?;
             status
         } else {
-            tx.finish(&attempt, Outcome::Failed).await?;
+            self.register(&OutboxResult::Failed(&attempt)).await?;
             "failed"
         };
-        tx.commit().await?;
         *recent = Some((Instant::now(), status));
         Ok(status)
     }
