@@ -118,7 +118,9 @@ impl PgWrite {
     ) -> Result<Sent> {
         self.lock_workflow().await?;
         self.topic_scope(bot, conv).await?;
-        let prior:Option<(String,Option<Value>)>=get!(self,"SELECT t.objective,d.selection FROM app.tasks t LEFT JOIN app.chat_dispatch d ON d.task_id=t.id
+        let prior:Option<(String,Option<Value>)>=get!(self,"SELECT t.objective,coalesce(nullif(d.selection,'{}'::jsonb),m.selection_json::jsonb)
+            FROM app.tasks t LEFT JOIN app.chat_dispatch d ON d.task_id=t.id
+            LEFT JOIN app.task_model_selections m ON m.task_id=t.id AND m.wid=t.wid
             WHERE t.id=$1 AND t.conversation_id=$2 AND t.ended_at IS NOT NULL AND t.status IN ('failed','cancelled')
             AND NOT EXISTS (SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id) FOR UPDATE OF t",task,conv);
         let (content, model) = prior.ok_or_else(|| invalid("本任务不可重试"))?;

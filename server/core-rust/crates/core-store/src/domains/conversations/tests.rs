@@ -343,3 +343,81 @@ async fn workflow_serializes_chat_admission_but_not_export() {
 }
 
 mod locking;
+
+#[tokio::test]
+async fn imported_retry_restores_override_and_legacy_request_hash() {
+    isolated(|db| async move {
+        let (store, c, f) = setup(&db).await;
+        for (default, status) in [(false, "failed"), (true, "cancelled")] {
+            let original = send(&store, &c, &f, submission(status, "retry", Some("new")))
+                .await
+                .unwrap();
+            let task = original.task_id.unwrap();
+            let conv = original.conversation_id;
+            let selection = core_wire::domains::models::Selection {
+                connection_id: "legacy".into(),
+                provider: "fixture".into(),
+                endpoint: "local".into(),
+                model: "override".into(),
+                reasoning: "off".into(),
+                bot_default: default,
+            };
+            let mut tx = store.write(&c, &f).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            tx.remember_selection(&task, &selection).await.unwrap();
+            sqlx::query("UPDATE app.tasks SET status=$2,ended_at=created_at+1 WHERE id=$1")
+                .bind(&task)
+                .bind(status)
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            if default {
+                sqlx::query("UPDATE app.chat_dispatch SET selection='{}' WHERE task_id=$1")
+                    .bind(&task)
+                    .execute(tx.connection())
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("DELETE FROM app.chat_dispatch WHERE task_id=$1")
+                    .bind(&task)
+                    .execute(tx.connection())
+                    .await
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+            let client = format!("again-{status}");
+            let mut tx = store.write(&c, &f).await.unwrap();
+            let accepted = tx
+                .retry_topic("b", &conv, &task, &client, "fixture", &Local)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&c, &f).await.unwrap();
+            assert_eq!(
+                tx.retry_topic("b", &conv, &task, &client, "fixture", &Local)
+                    .await
+                    .unwrap(),
+                accepted
+            );
+            let (digest, saved): (String, Value) = sqlx::query_as(
+                "SELECT request_hash,model_selection_json::jsonb
+                FROM app.agent_topic_inputs WHERE client_id=$1",
+            )
+            .bind(client)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            let options = Topic {
+                conversation_id: Some(conv),
+                model_selection: (!default).then(|| json!(selection)),
+                ..Default::default()
+            };
+            assert_eq!(digest, topic_hash("retry", &options).unwrap());
+            assert_eq!(
+                saved["model"],
+                if default { "loopback" } else { "override" }
+            );
+        }
+    })
+    .await;
+}
