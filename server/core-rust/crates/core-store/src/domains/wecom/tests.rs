@@ -69,20 +69,22 @@ async fn global_registration() {
         register(winner, "cancel").await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
         assert_eq!(
-            read.wecom_verified(&fence, winner, "").await.unwrap(),
+            read.wecom_verified(winner, "").await.unwrap(),
             [("w".to_string(), "c".to_string())]
         );
-        assert!(
-            read.wecom_verified(&fence, loser, "")
+        assert!(read.wecom_verified(loser, "").await.unwrap().is_empty());
+        for op in ["held", "dial", "available"] {
+            read.wecom_check_registry(winner, op, "w", "c")
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap();
+        }
+        assert_eq!(
+            read.wecom_check_registry(Uuid::new_v4(), "held", "w", "c")
+                .await,
+            Err(CoreError::Forbidden)
         );
-        read.wecom_check_registry(&fence, winner, "held", "w", "c")
-            .await
-            .unwrap();
         assert!(
-            read.wecom_check_registry(&fence, loser, "available", "w", "c")
+            read.wecom_check_registry(loser, "available", "w", "c")
                 .await
                 .is_err()
         );
@@ -96,6 +98,40 @@ async fn global_registration() {
     })
     .await
 }
+#[tokio::test]
+async fn broken_binding_code_only_hides_the_affected_code() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = chat::context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let key = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        let good = key.encrypt("123456").unwrap();
+        let secret = key.encrypt("synthetic").unwrap();
+        let seed=format!("INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+         INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+         INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'a','personal','local-owner','active','first'),(app.current_wid(),'b','personal','local-owner','active','second');
+         INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at)
+           SELECT app.current_wid(),x,'personal','local-owner','wecom',x,1,1,'wss://example.test','http',1 FROM unnest(ARRAY['a','b']) x;
+         INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,bind_code,bind_expires_at)
+           VALUES(app.current_wid(),'a','w1','{secret}','a','idle',1,'broken',9999999999999),
+                 (app.current_wid(),'b','w2','{secret}','b','idle',2,'{good}',9999999999999);");
+        db.seed(&store, &ctx, &fence, &seed).await;
+        let mut read = store.read(&ctx).await.unwrap();
+        let list = read.wecom_state(&key).await.unwrap();
+        let apps = list["apps"].as_array().unwrap();
+        assert_eq!(apps.len(), 2);
+        assert!(apps[0]["bindCode"].is_null() && apps[0]["bindExpiresAt"].is_null());
+        assert_eq!(apps[0]["error"], "绑定码不可用，请重新生成");
+        assert_eq!(apps[1]["bindCode"], "123456");
+        assert_eq!(apps[1]["bindExpiresAt"], 9999999999999_i64);
+        assert!(!list.to_string().contains("broken"));
+        let raw = read.wecom_app("a").await.unwrap();
+        assert_eq!(raw["bind_code"], "broken");
+        assert_eq!(raw["bot_secret"], secret);
+    }
+    isolated(scenario).await;
+}
+
 #[tokio::test]
 async fn generation_dedupe_recovery() {
     async fn scenario(db: crate::postgres::fixture::Database) {
@@ -334,7 +370,8 @@ async fn generation_dedupe_recovery() {
             &store,
             &ctx,
             &fence,
-            "UPDATE app.bots SET workspace_id='other' WHERE id='b'",
+            "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'fixture-owner','active');
+             UPDATE app.bots SET owner_user_id='fixture-owner' WHERE id='b'",
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();

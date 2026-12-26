@@ -3,8 +3,9 @@ use crate::http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, jobs
 use axum::{extract::State, response::Response, routing::post};
 use core_domain::{
     CoreError,
-    access::{Principal, WorkspaceContext, WriteFence},
+    access::{Principal, WorkspaceContext},
     domains::wecom::{Inventory, text},
+    ports::Call,
 };
 use core_store::{Store, WriteTx};
 use core_wire::public::LegacyResponse;
@@ -17,15 +18,15 @@ pub struct Cutover {
 }
 
 pub const ROUTES: &[Route] = &[];
-pub const INTERNAL_ROUTES: &[Route] = &[Route::new(
-    "/internal/wecom/registry",
-    Timeout::Normal,
-    || post(registry),
-)];
+pub const INTERNAL_ROUTES: &[Route] =
+    &[Route::new("/internal/wecom/registry", Timeout::Normal, || {
+        post(registry)
+    })
+    .authenticate_only()];
 async fn registry(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
+    Required(call): Required<Call>,
     input: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
     let Principal::Callback(peer) = ctx.principal() else {
@@ -43,7 +44,7 @@ async fn registry(
             .store()?
             .read(&ctx)
             .await?
-            .wecom_verified(&fence, target, after)
+            .wecom_verified(target, after)
             .await?;
         return Ok(legacy(LegacyResponse {
             status: 200,
@@ -56,12 +57,15 @@ async fn registry(
     if matches!(op, "held" | "dial" | "available") {
         db.read(&ctx)
             .await?
-            .wecom_check_registry(&fence, target, op, bot, connector)
+            .wecom_check_registry(target, op, bot, connector)
             .await?;
-    } else {
+    } else if matches!(op, "claim" | "verify" | "cancel" | "release") {
+        let fence = ctx.claim(db, &call).await?;
         let mut tx = db.write(&ctx, &fence).await?;
         tx.wecom_registry(target, op, bot, connector).await?;
         tx.commit().await?;
+    } else {
+        return Err(CoreError::Invalid.into());
     }
     Ok(legacy(LegacyResponse {
         status: 200,
@@ -102,3 +106,6 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
         })
     },
 }];
+
+#[cfg(test)]
+mod tests;

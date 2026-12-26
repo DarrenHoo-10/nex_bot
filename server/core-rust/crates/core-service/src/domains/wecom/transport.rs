@@ -334,6 +334,142 @@ pub async fn download(file: &Value) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn replacement_and_shutdown_drain_unsent_and_keep_started_writes_unknown() {
+        use core_store::{
+            postgres::fixture::{Database, call, isolated},
+            test_support::workspace,
+        };
+        async fn scenario(db: Database) {
+            let store = Arc::new(db.store().await);
+            let ctx = Arc::new(workspace(db.wid, 1).0);
+            let fence = Arc::new(ctx.claim(&*store, &call()).await.unwrap());
+            db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+             INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+             INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'a','personal','local-owner','active','first');
+             INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at)
+               VALUES(app.current_wid(),'a','personal','local-owner','wecom','a',1,1,'wss://example.test','http',1);
+             INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at)
+               VALUES(app.current_wid(),'a','w1','synthetic','a','connected',1);").await;
+            for (key, replace, started) in [
+                ("notice:replace", true, false),
+                ("notice:stop", false, false),
+                ("notice:replace-started", true, true),
+                ("notice:stop-started", false, true),
+            ] {
+                let mut r = Receiver::from_row(
+                    &store
+                        .read(&ctx)
+                        .await
+                        .unwrap()
+                        .wecom_app("a")
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                let message = || Outgoing {
+                    key,
+                    chat: "chat",
+                    card: false,
+                    answer: None,
+                };
+                let Reservation::New(attempt) = tx.wecom_reserve(&r, message()).await.unwrap()
+                else {
+                    panic!()
+                };
+                tx.commit().await.unwrap();
+                let (out, mut queue) = mpsc::channel::<Request>(1);
+                let (queued, waiting) = oneshot::channel();
+                let mut workers = JoinSet::new();
+                let stop = CancellationToken::new();
+                let token = stop.clone();
+                let pump = async move {
+                    let request = queue.recv().await.unwrap();
+                    if started {
+                        assert!(!request.claimed.swap(true, Ordering::AcqRel));
+                    }
+                    queued.send(()).unwrap();
+                    std::future::pending::<Result<()>>().await
+                };
+                let process = {
+                    let (store, ctx, fence) = (store.clone(), ctx.clone(), fence.clone());
+                    async move {
+                        let outcome = send(
+                            &out,
+                            "chat",
+                            "",
+                            &json!({"markdown":"fixture"}),
+                            (key, attempt),
+                        )
+                        .await;
+                        sleep(Duration::from_millis(20)).await;
+                        store
+                            .register_result(
+                                &ctx,
+                                &fence,
+                                &ChannelResult::Receipt {
+                                    key,
+                                    attempt,
+                                    outcome,
+                                },
+                            )
+                            .await
+                    }
+                };
+                let handle =
+                    workers.spawn(async move { drive_socket(&token, pump, process).await });
+                let mut active = HashMap::from([(
+                    "a".into(),
+                    Running {
+                        receiver: r.clone(),
+                        stop,
+                        handle,
+                    },
+                )]);
+                waiting.await.unwrap();
+                let mut desired = HashMap::new();
+                if replace {
+                    db.seed(
+                        &store,
+                        &ctx,
+                        &fence,
+                        "UPDATE app.personal_connectors SET version=version+1 WHERE id='a'",
+                    )
+                    .await;
+                    r.version += 1;
+                    desired.insert("a".into(), r.clone());
+                }
+                timeout(
+                    CHANNEL_STOP,
+                    stop_obsolete(&mut workers, &mut active, &desired),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(active.is_empty() && workers.is_empty());
+                let status: String = sqlx::query_scalar(
+                    "SELECT state FROM app.personal_wecom_outbound WHERE source_key=$1",
+                )
+                .bind(key)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+                assert_eq!(status, if started { "unknown" } else { "retry" });
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                tx.wecom_maintain(true).await.unwrap();
+                tx.commit().await.unwrap();
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                let blocked = matches!(
+                    tx.wecom_reserve(&r, message()).await.unwrap(),
+                    Reservation::Blocked
+                );
+                assert_eq!(blocked, started);
+            }
+        }
+        isolated(scenario).await;
+    }
+
     #[test]
     fn hostile_control_bytes_do_not_reach_the_receiver() {
         assert!(!clean_frame(&json!({"body":{"from":{"userid":"u\n"}}})));

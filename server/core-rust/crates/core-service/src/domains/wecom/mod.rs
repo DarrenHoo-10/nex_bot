@@ -27,8 +27,9 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, Semaphore, mpsc, oneshot},
     task::JoinSet,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 mod files;
 mod receiver;
@@ -165,6 +166,7 @@ async fn change(
     // when the socket and all of its in-flight work have been dropped.
     Ok(ok(value))
 }
+const CHANNEL_STOP: Duration = Duration::from_secs(5);
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "wecom.collect",
@@ -200,7 +202,7 @@ pub const JOBS: &[jobs::Job] = &[
         name: "wecom.channels",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(1)),
-        stop: jobs::Stop::Drain(Duration::from_secs(5)),
+        stop: jobs::Stop::Drain(CHANNEL_STOP),
         run: |run| Box::pin(supervise(run)),
     },
 ];
@@ -273,11 +275,14 @@ impl Channel {
         tx.commit().await?;
         Ok(())
     }
-    async fn run(&self) -> Result<()> {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
         let mut failures = 0;
         let mut auth = 0;
         loop {
-            let row = self.row().await?;
+            let Some(row) = stop.run_until_cancelled(self.row()).await else {
+                return Ok(());
+            };
+            let row = row?;
             let reg = |op| {
                 self.api
                     .registry
@@ -287,40 +292,44 @@ impl Channel {
                 // G requires >30s remaining at dial. Bound preflight,
                 // handshake and verify to 20s from before that check.
                 // On timeout the socket drops before the lease can expire.
-                let socket = timeout(Duration::from_secs(20), async {
-                    prepare_dial(&row, reg, self.register(ChannelResult::Claimed(&self.r))).await?;
-                    self.row().await?;
-                    let secret = self.api.key.decrypt(s(&row["bot_secret"]))?;
-                    let socket = transport::connect(ENDPOINT, &self.r.account, &secret).await?;
-                    reg("verify").await?;
-                    Ok::<_, CoreError>(socket)
-                })
-                .await
-                .map_err(|_| CoreError::Timeout)??;
+                let Some(socket) = stop
+                    .run_until_cancelled(timeout(Duration::from_secs(20), async {
+                        prepare_dial(&row, reg, self.register(ChannelResult::Claimed(&self.r)))
+                            .await?;
+                        self.row().await?;
+                        let secret = self.api.key.decrypt(s(&row["bot_secret"]))?;
+                        let socket = transport::connect(ENDPOINT, &self.r.account, &secret).await?;
+                        reg("verify").await?;
+                        Ok::<_, CoreError>(socket)
+                    }))
+                    .await
+                else {
+                    return Ok(());
+                };
+                let socket = socket.map_err(|_| CoreError::Timeout)??;
                 self.register(ChannelResult::Connected(&self.r)).await?;
                 failures = 0;
                 auth = 0;
                 let (out, requests) = mpsc::channel(32);
                 let (events, input) = mpsc::channel(512);
-                let process = self.process(input, out, s(&row["name"]));
-                tokio::pin!(process);
-                tokio::select! {
-                    result=transport::pump(socket,events,requests)=>{
-                        // Dropping the pump closes queued requests. Allow a
-                        // pending receipt to record whether writing started.
-                        let _=timeout(Duration::from_secs(5),process).await;
-                        result
-                    },
-                    result=&mut process=>result
-                }
+                drive_socket(
+                    &stop,
+                    transport::pump(socket, events, requests),
+                    self.process(input, out, s(&row["name"])),
+                )
+                .await
             }
             .await;
+            if stop.is_cancelled() {
+                return Ok(());
+            }
             if session == Err(CoreError::Conflict) || session == Err(invalid(DUPLICATE)) {
                 self.status("error", Some("此机器人已在其他位置连接"))
                     .await?;
                 // The other owner may release its registration without a
                 // local configuration update. Recheck at a bounded rate.
-                sleep(Duration::from_secs(30)).await;
+                stop.run_until_cancelled(sleep(Duration::from_secs(30)))
+                    .await;
                 continue;
             }
             if session == Err(CoreError::Unauthorized) {
@@ -332,45 +341,81 @@ impl Channel {
             )
             .await?;
             if auth > 5 {
-                return std::future::pending().await;
+                stop.cancelled().await;
+                return Ok(());
             }
-            sleep(backoff(failures)).await;
+            stop.run_until_cancelled(sleep(backoff(failures))).await;
             failures += 1;
         }
     }
 }
-type Active = HashMap<String, (Receiver, tokio::task::AbortHandle)>;
+// Drop the pump (and its queued writers) before waiting for receipts. The
+// transport's claim flag distinguishes an unstarted write from a lost ACK.
+async fn drive_socket(
+    stop: &CancellationToken,
+    pump: impl Future<Output = Result<()>>,
+    process: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::pin!(process);
+    let result = tokio::select! {
+        biased;
+        _ = stop.cancelled() => Ok(()),
+        result = pump => result,
+        result = &mut process => return result,
+    };
+    let _ = timeout(CHANNEL_STOP, process).await;
+    result
+}
+
+struct Running {
+    receiver: Receiver,
+    stop: CancellationToken,
+    handle: tokio::task::AbortHandle,
+}
+type Active = HashMap<String, Running>;
 async fn stop_obsolete(
     workers: &mut JoinSet<Result<()>>,
     active: &mut Active,
     desired: &HashMap<String, Receiver>,
 ) -> Result<()> {
     let mut stopping = std::collections::HashSet::new();
-    active.retain(|id, (old, handle)| {
-        if handle.is_finished() {
-            return false;
+    // Keep entries until joined. Shutdown can interrupt a replacement pass
+    // and must still see every worker that is draining.
+    for (id, worker) in active.iter() {
+        if desired.get(id) != Some(&worker.receiver) && !worker.handle.is_finished() {
+            stopping.insert(worker.handle.id());
+            worker.stop.cancel();
         }
-        if desired.get(id) == Some(old) {
-            return true;
-        }
-        stopping.insert(handle.id());
-        handle.abort();
-        false
-    });
-    // Aborting a task only schedules cancellation. Join it before another
-    // account can acquire its BotID or a replacement receiver can dial.
+    }
+    // One deadline for the whole set, leaving room for joining and idle status.
+    let deadline = Instant::now() + CHANNEL_STOP - Duration::from_millis(500);
+    let mut forced = false;
     while !stopping.is_empty() {
-        let result = workers
-            .join_next_with_id()
-            .await
-            .ok_or(CoreError::Internal)?;
+        let result = tokio::select! {
+            joined = workers.join_next_with_id() => joined.ok_or(CoreError::Internal)?,
+            _ = tokio::time::sleep_until(deadline), if !forced => {
+                forced = true;
+                for worker in active.values() {
+                    if stopping.contains(&worker.handle.id()) {
+                        worker.handle.abort();
+                    }
+                }
+                continue;
+            }
+        };
         let id = match result {
+            Ok((_, Err(CoreError::StaleFence))) => return Err(CoreError::StaleFence),
             Ok((id, _)) => id,
             Err(e) => e.id(),
         };
         stopping.remove(&id);
     }
-    while workers.try_join_next().is_some() {}
+    while let Some(joined) = workers.try_join_next() {
+        if matches!(joined, Ok(Err(CoreError::StaleFence))) {
+            return Err(CoreError::StaleFence);
+        }
+    }
+    active.retain(|_, worker| !worker.handle.is_finished() && !worker.stop.is_cancelled());
     Ok(())
 }
 async fn supervise(run: jobs::Run) -> Result<Option<Instant>> {
@@ -411,7 +456,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
     let api = run.state.service::<Wecom>()?;
     let db = run.state.store()?;
     let recover = matches!(run.phase, jobs::Phase::Recover);
-    let mut active = HashMap::<String, (Receiver, tokio::task::AbortHandle)>::new();
+    let mut active = Active::new();
     let slots = Arc::new(Semaphore::new(4));
     let mut prune = Instant::now();
     let mut audit = Instant::now();
@@ -472,7 +517,13 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
                         slots: slots.clone(),
                         downloads: Arc::new(Semaphore::new(2)),
                     };
-                    (r, workers.spawn(async move { c.run().await }))
+                    let stop = CancellationToken::new();
+                    let token = stop.clone();
+                    Running {
+                        receiver: r,
+                        stop,
+                        handle: workers.spawn(async move { c.run(token).await }),
+                    }
                 });
             }
             if Instant::now() >= audit {
@@ -560,9 +611,11 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             _=sleep(Duration::from_secs(15))=>()
         }
     }
-    workers.shutdown().await;
-    let _ = timeout(Duration::from_secs(4), async {
-        for (r, _) in active.values() {
+    let deadline = Instant::now() + CHANNEL_STOP;
+    let idle: Vec<_> = active.values().map(|w| w.receiver.clone()).collect();
+    stop_obsolete(workers, &mut active, &HashMap::new()).await?;
+    let _ = timeout_at(deadline, async {
+        for r in &idle {
             let mut tx = db.write(&run.context, &run.fence).await?;
             if tx.wecom_status(r, "idle", None).await.is_ok() {
                 tx.commit().await?;
@@ -577,7 +630,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn replacement_waits_for_socket_drop_without_stopping_other_bots() {
         let mut workers = JoinSet::new();
         let mut active = Active::new();
@@ -597,15 +650,24 @@ mod tests {
                 let _socket = tx;
                 std::future::pending::<Result<()>>().await
             });
-            active.insert(id.into(), (r.clone(), handle));
+            active.insert(
+                id.into(),
+                Running {
+                    receiver: r.clone(),
+                    stop: CancellationToken::new(),
+                    handle,
+                },
+            );
             if id == "replace" {
                 r.version += 1;
             }
             desired.insert(id.into(), r);
         }
+        let start = Instant::now();
         stop_obsolete(&mut workers, &mut active, &desired)
             .await
             .unwrap();
+        assert!(start.elapsed() < CHANNEL_STOP);
         assert!(matches!(
             closed[0].try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
