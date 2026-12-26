@@ -772,7 +772,7 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 let stop = CancellationToken::new();
                 let state=AppState::new(CancellationToken::new(),Config{core_id:"fixture".into(),now:SystemTime::now},store.clone(),Arc::new(Owner(db.wid,actor.clone())))
                     .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-                    .with_service(External{port:Box::new(Fake{connected:true}),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+                    .with_service(External{reader:Box::new(Fake{connected:true}),port:Box::new(Fake{connected:true}),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
                 if stage==0 {
                     let ext=state.service::<External>().unwrap();
                     let owner=context(db.wid,Principal::User("local-owner".into())).await;

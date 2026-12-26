@@ -284,6 +284,14 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         let runtime = DeviceRuntime::Receipt(AtomicUsize::new(0));
         let result = serde_json::json!({"ok":true});
         let wire = core_domain::legacy_digest::hash(&result.to_string());
+        let masks = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .device_masks(&VaultKey::from_root(&[7; 32], None).unwrap())
+            .await
+            .unwrap();
+        let prepared = masks.prepare(&result).unwrap();
         let digest = "a".repeat(64);
         let proof = device::ReceiptProof {
             id: "op",
@@ -298,7 +306,7 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         };
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
-            tx.accept_device_result(&link, &bad, result.clone(), &runtime)
+            tx.accept_device_result(&link, &bad, &prepared, &runtime)
                 .await,
             Err(core_domain::CoreError::Forbidden)
         ));
@@ -309,7 +317,7 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         ] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             assert_eq!(
-                tx.accept_device_result(&link, &proof, result.clone(), &runtime)
+                tx.accept_device_result(&link, &proof, &prepared, &runtime)
                     .await
                     .unwrap(),
                 expected
@@ -323,7 +331,7 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         };
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
-            tx.accept_device_result(&link, &changed, result, &runtime)
+            tx.accept_device_result(&link, &changed, &prepared, &runtime)
                 .await,
             Err(core_domain::CoreError::Conflict)
         ));
