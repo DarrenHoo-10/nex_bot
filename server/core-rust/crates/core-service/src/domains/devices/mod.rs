@@ -381,8 +381,12 @@ impl Request<'_> {
         let mut tx = self.write().await?;
         let reason = tx.revoke_device(&self.g.owner, id, input).await?;
         if reason.is_none() {
-            tx.close_removed_device(&self.g.owner, id, self.g.ports.runtime.as_ref())
-                .await?;
+            let runtime = self.g.ports.runtime.as_ref();
+            if is_self_revoke(input) {
+                tx.mark_interrupted(Some(id), None, true, runtime).await?;
+            } else {
+                tx.close_removed_device(&self.g.owner, id, runtime).await?;
+            }
         }
         tx.commit().await?;
         if let Some(reason) = reason {

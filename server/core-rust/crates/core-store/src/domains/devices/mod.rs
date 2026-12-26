@@ -250,7 +250,7 @@ impl PgWrite {
         };
         let cred = v.get("expectedCredentialId");
         let token = v.get("deviceToken");
-        if cred.is_some() || token.is_some() || v["selfRevoke"] == true {
+        if is_self_revoke(v) {
             if d.status == "revoked" {
                 return Ok(Some("already_revoked"));
             }
@@ -260,8 +260,11 @@ impl PgWrite {
             let active=sqlx::query_as::<_,(String,String)>("SELECT id,access_hash FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND status='active' FOR UPDATE")
  .bind(w).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?;
             if !active.is_some_and(|(id, digest)| {
-                cred.is_none_or(|v| v.as_str().map(str::trim) == Some(&id))
-                    && token.is_none_or(|v| equal_token(v.as_str().unwrap_or_default(), &digest))
+                cred.is_none_or(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty() && s == id)
+                }) && token.is_none_or(|v| equal_token(v.as_str().unwrap_or_default(), &digest))
             }) {
                 return Ok(Some("credential_mismatch"));
             }

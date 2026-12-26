@@ -26,6 +26,14 @@ pub struct Login {
     /// Active client session ids and their installation hashes from D02.
     pub sessions: Vec<(String, Option<String>)>,
 }
+/// Match the legacy HTTP handler. Only the boolean true opts in, but
+/// either proof field, even a malformed or null one, requires verification.
+pub fn is_self_revoke(input: &Value) -> bool {
+    input["selfRevoke"].as_bool() == Some(true)
+        || input.get("expectedCredentialId").is_some()
+        || input.get("deviceToken").is_some()
+}
+
 pub struct Link {
     pub device: String,
     pub credential: String,

@@ -1440,6 +1440,70 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
     isolated(run).await
 }
 
+async fn post_revoke(app: &AppState, body: Value) -> Value {
+    use tower::ServiceExt;
+    let request = axum::http::Request::post("/api/devices/revoke")
+        .header("content-type", "application/json")
+        .header("host", "fixture.test")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = http::router(&[ROUTES], app.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn self_revoke_matches_legacy_types_and_interrupts_in_flight_calls() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (_, link) = pending_call(&store, &ctx, &f, &"1".repeat(64), "logout").await;
+        let app = device_app(&store, &ctx, &link.device);
+        for value in [Value::Null, json!(false), json!("true"), json!(1)] {
+            assert!(!is_self_revoke(&json!({"selfRevoke":value})));
+            for key in ["expectedCredentialId", "deviceToken"] {
+                let body = json!({"id":link.device, (key):value, "selfRevoke":false});
+                assert!(is_self_revoke(&body));
+                assert_eq!(
+                    post_revoke(&app, body).await["reason"],
+                    "credential_mismatch"
+                );
+            }
+        }
+        assert_eq!(
+            post_revoke(&app, json!({"id":link.device,"selfRevoke":true})).await["reason"],
+            "proof_required"
+        );
+        let body = json!({"id":link.device, "expectedCredentialId":link.credential});
+        assert_eq!(post_revoke(&app, body.clone()).await["revoked"], true);
+        assert_eq!(post_revoke(&app, body).await["reason"], "already_revoked");
+        let status:(String, bool)=sqlx::query_as("SELECT c.status,r.decision IS NULL AND r.evidence_hash IS NULL
+            FROM app.device_calls c JOIN app.device_receipt_reviews r ON r.wid=c.wid AND r.call_id=c.id WHERE c.id='logout'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(status, ("unknown".into(), true));
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .device_effect(&link.device, "logout")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+    }
+    isolated(run).await
+}
+
 #[tokio::test]
 async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
     async fn run(db: Database) {
@@ -1482,16 +1546,19 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
         assert!(
             matches!(attempt(&other,true,"c").await,Err(CoreError::Legacy{message,..}) if message.contains("重连原设备") && message.contains("设备页移除"))
         );
-        let g = app.service::<Gateway>().unwrap();
-        let r = Request {
-            app: &app,
-            ctx: &ctx,
-            fence: &f,
-            call: &call(),
-            g: &g,
-        };
+        let logout =
+            json!({"id":link.device,"selfRevoke":true,"expectedCredentialId":link.credential});
+        assert_eq!(post_revoke(&app, logout).await["revoked"], true);
+        let open:(String,String,bool,i64)=sqlx::query_as("SELECT d.status,c.status,r.decision IS NULL AND r.evidence_hash IS NULL AND r.reviewer_hash IS NULL,
+            (SELECT count(*) FROM app.device_resource_leases WHERE resource='screen')
+            FROM app.device_calls c JOIN app.device_receipt_reviews r ON r.wid=c.wid AND r.call_id=c.id
+            JOIN app.devices d ON d.wid=c.wid AND d.id=c.device_id WHERE c.id='removed'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(open, ("revoked".into(), "unknown".into(), true, 1));
+        assert!(
+            matches!(attempt(&other,true,"c").await,Err(CoreError::Legacy{message,..}) if message.contains("重连原设备"))
+        );
         assert_eq!(
-            r.revoke(&link.device, &Value::Null).await.unwrap()["revoked"],
+            post_revoke(&app, json!({"id":link.device})).await["revoked"],
             true
         );
         let review:(String,bool,i64)=sqlx::query_as("SELECT decision,evidence_hash IS NOT NULL AND reviewer_hash IS NOT NULL,(SELECT count(*) FROM app.device_resource_leases) FROM app.device_receipt_reviews WHERE call_id='removed'").fetch_one(&db.admin).await.unwrap();
