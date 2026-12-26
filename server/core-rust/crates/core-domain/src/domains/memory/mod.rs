@@ -2,7 +2,9 @@
 //! scoring. Indices always refer to the original, authorized slice.
 use crate::Result;
 mod agent;
+mod decisions;
 pub use agent::{agent_bm25, conclusion, matter_pieces, normalize_topic};
+pub use decisions::scrub_decisions;
 use indexmap::IndexSet;
 use regex::Regex;
 use std::{future::Future, pin::Pin, sync::LazyLock};

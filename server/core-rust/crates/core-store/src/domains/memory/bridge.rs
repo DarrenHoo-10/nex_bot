@@ -10,7 +10,9 @@ use core_domain::{
     },
 };
 use std::{collections::HashMap, sync::Arc};
+mod notes;
 mod pages;
+pub use notes::NoteIndexInput;
 use pages::page_visibility;
 pub use pages::{LibrarySnapshot, PageVector};
 
@@ -76,9 +78,14 @@ impl LibraryBridge {
         };
         let visibility = page_visibility(device);
         let body = if headers { "''::text" } else { "c.content" };
+        let provenance = if headers {
+            "jsonb_strip_nulls(jsonb_build_object('origin',d.source_json::jsonb->>'origin','generatedBy',d.source_json::jsonb->>'generatedBy','actor',d.source_json::jsonb->>'actor'))"
+        } else {
+            "d.source_json::jsonb"
+        };
         let locking = if lock { "FOR UPDATE OF d,c" } else { "" };
         let sql=format!("SELECT jsonb_build_object('id',d.id,'title',d.title,'content',{body},'slug',coalesce(d.page_slug,d.id),'summary',d.summary,
-       'source',d.source_json::jsonb,'writer',writer.name,'version',d.version,'access_level',d.access_level,'page_order',d.page_order,
+       'source',{provenance},'writer',writer.name,'version',d.version,'access_level',d.access_level,'page_order',d.page_order,
        'created_at',d.created_at,'updated_at',d.updated_at,'legacy_seq',d.legacy_seq),d.book_id,d.scope,d.bot_id,b.name
      FROM app.memory_documents d JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
      LEFT JOIN app.bots b ON b.id=d.bot_id AND b.owner_user_id=$1 AND b.status='active'
@@ -148,6 +155,10 @@ impl LibraryBridge {
             }
         }
         result.hidden_books.extend(masked);
+        if !device {
+            result.notes = self.notes(tx, &owner, headers).await?;
+            result.folder_targets = tx.folder_targets().await?;
+        }
         if device || headers {
             return Ok(LibrarySnapshot {
                 owner_user_id: owner,
@@ -187,25 +198,10 @@ impl LibraryBridge {
         .map_err(db_error)?
         .into_iter()
         .collect();
-        let mut page = None::<String>;
-        loop {
-            let rows:Vec<Value>=vals!(tx,"SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n
-        WHERE n.owner_user_id=$1 AND n.workspace_id='personal' AND n.scope<>'bot' AND n.status='active' AND ($2::text IS NULL OR n.id>$2)
-         AND n.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories')
-         AND (n.source_ref NOT LIKE 'doc:%' OR EXISTS(SELECT FROM unnest($3::text[]) d WHERE n.source_ref='doc:'||d OR starts_with(n.source_ref,'doc:'||d||':')))
-        ORDER BY n.id LIMIT 256",&owner,&page,result.documents.iter().map(|d|d.page.id.as_str()).collect::<Vec<_>>());
-            let done = rows.len() < 256;
-            page = rows.last().map(|v| string(v, "id").to_owned());
-            result.notes.extend(rows);
-            if done {
-                break;
-            }
-        }
         result.materials = tx.library_materials(&owner).await?.1;
         tx.add_profile_materials(&owner, &mut result.materials)
             .await?;
         tx.add_quotes(&owner, &mut result.materials).await?;
-        result.folder_targets = tx.folder_targets().await?;
         Ok(LibrarySnapshot {
             owner_user_id: owner,
             source: result,
