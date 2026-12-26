@@ -7,6 +7,7 @@
   "supervisor_sha256": "REPLACE_WITH_CORE_SITE_SHA256",
   "protection": "/Users/Shared/nexbot-local/recovery",
   "public_timeout_ms": 15000,
+  "return_timeout_ms": 10000,
   "inventory": {
     "main": "/Users/Shared/nexbot-local/source/core.db",
     "runtime": "/Users/Shared/nexbot-local/source/runtime.db",

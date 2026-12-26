@@ -6,9 +6,12 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 base=/Users/Shared/nexbot-local
 case "${1:-}" in
-    init|cut|rollback|status|next|backup|restore-check|preserve) action=$1 ;;
-    *) echo 'core-switch {init|cut|rollback|status|next|backup|restore-check|preserve} --scope first-cut' >&2; exit 20 ;;
+    init|cut|rollback|status|next|backup|restore-check|preserve|pending|reconcile|resume-domain) action=$1 ;;
+    *) echo 'core-switch {init|cut|rollback|status|next|backup|restore-check|preserve|pending|reconcile|resume-domain} --scope first-cut [domain [key]]' >&2; exit 20 ;;
 esac
-[ "$#" -eq 3 ] && [ "$2" = --scope ] && [ "$3" = first-cut ] || exit 20
+[ "$#" -ge 3 ] && [ "$2" = --scope ] && [ "$3" = first-cut ] || {
+    echo 'usage: core-switch <command> --scope first-cut [domain [key]]' >&2; exit 20;
+}
+shift 3
 cd "$base/control" || exit 20
-exec "$base/ops/core-admin" "switch-$action" --scope first-cut --root "$base/control"
+exec "$base/ops/core-admin" "switch-$action" --scope first-cut --root "$base/control" "$@"

@@ -17,7 +17,7 @@ case "$1" in
             import_primary|import_public) program=import ;;
             backup|verify|preflight|ready|activate|observe) program=evidence ;;
             drain|fence_primary|snapshot_primary|fence_public|snapshot_public|cancel) program=node-fence ;;
-            route_public|enable_work|route_node) program=traffic ;;
+            route_public|enable_work|route_node|route_legacy) program=traffic ;;
             hold|stop_rust|freeze|restore|prepare_return|preserve) program=offline ;;
             start_safe|check_node|resume_node) program=node-return ;;
             *) exit 20 ;;
@@ -31,6 +31,9 @@ cd "$hooks"
 [ "$(stat -f '%u:%Lp' "$program")" = 0:700 ] || exit 20
 [ "$(stat -f '%u:%Lp' "$program.sha256")" = 0:600 ] || exit 20
 expected=$(cat "$program.sha256")
-actual=$(shasum -a 256 "$program" | cut -d' ' -f1)
+[ "${#expected}" -eq 64 ] || exit 20
+actual=$(shasum -a 256 "$program") || exit 20
+actual=${actual%% *}
+[ "${#actual}" -eq 64 ] || exit 20
 [ "$expected" = "$actual" ] || exit 20
 exec "$hooks/$program" "$@"

@@ -18,11 +18,11 @@
   <key>Umask</key><integer>63</integer>
   <key>SoftResourceLimits</key>
   <dict>
-    <key>NumberOfFiles</key><integer>512</integer>
+    <key>NumberOfFiles</key><integer>4096</integer>
     <key>Core</key><integer>0</integer>
     <key>ResidentSetSize</key><integer>2147483648</integer>
   </dict>
   <key>StandardOutPath</key><string>/dev/null</string>
-  <key>StandardErrorPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>/Users/Shared/nexbot-local/log/pg17/startup.log</string>
 </dict>
 </plist>
