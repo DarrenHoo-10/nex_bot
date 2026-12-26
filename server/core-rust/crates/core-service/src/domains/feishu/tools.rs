@@ -20,14 +20,16 @@ impl Feishu {
         &self,
         c: &ToolCall<'_>,
         app: &transport::Credentials,
+        rejected: Option<&str>,
     ) -> Result<Zeroizing<String>> {
         let permit = self.permit(&app.app)?;
-        if let Some(token) = c
-            .store
-            .read(c.context)
-            .await?
-            .feishu_cached_access(&app.app, c.task, c.other_group, &self.cipher)
-            .await?
+        if rejected.is_none()
+            && let Some(token) = c
+                .store
+                .read(c.context)
+                .await?
+                .feishu_cached_access(&app.app, c.task, c.other_group, &self.cipher)
+                .await?
         {
             return Ok(Zeroizing::new(token));
         }
@@ -35,7 +37,7 @@ impl Feishu {
         c.store.validate(c.context, c.fence).await?;
         let mut tx = c.store.write(c.context, c.fence).await?;
         let access = tx
-            .feishu_user_access(&app.app, c.task, c.other_group, &self.cipher)
+            .feishu_user_access(&app.app, c.task, c.other_group, &self.cipher, rejected)
             .await?;
         if permit.is_cancelled() {
             return Err(CoreError::StaleFence);
@@ -43,6 +45,31 @@ impl Feishu {
         tx.commit().await?;
         match access {
             Access::Ready(s) => Ok(Zeroizing::new(s)),
+            Access::Backoff => Err(CoreError::Busy),
+            Access::Wait(attempt) => {
+                let observe = async {
+                    let mut delay = Duration::from_millis(50);
+                    loop {
+                        tokio::select! {
+                            _=permit.cancelled()=>return Err(CoreError::StaleFence),
+                            _=tokio::time::sleep(delay)=>(),
+                        }
+                        if let Some(token) = c
+                            .store
+                            .read(c.context)
+                            .await?
+                            .feishu_refresh_observation(&app.app, attempt, &self.cipher)
+                            .await?
+                        {
+                            return Ok(Zeroizing::new(token));
+                        }
+                        delay = (delay * 2).min(Duration::from_millis(500));
+                    }
+                };
+                timeout(Duration::from_secs(15), observe)
+                    .await
+                    .map_err(|_| CoreError::Timeout)?
+            }
             Access::Refresh { attempt, token } => {
                 let token = Zeroizing::new(token);
                 let outcome = if permit.is_cancelled() {
@@ -64,12 +91,17 @@ impl Feishu {
                 )
                 .await?;
                 tx.commit().await?;
-                Ok(Zeroizing::new(value(&outcome?["accessToken"]).to_owned()))
+                let grant = outcome.map_err(|e| match e {
+                    CoreError::Unauthorized | CoreError::StaleFence => e,
+                    _ => CoreError::Busy,
+                })?;
+                Ok(Zeroizing::new(value(&grant["accessToken"]).to_owned()))
             }
         }
     }
     /// The enclosing D17 outbox has to enter sending before write calls and
-    /// record UnknownEffect on disconnect or timeout. There is no internal replay.
+    /// record UnknownEffect on disconnect or timeout. Only explicit token
+    /// rejection permits one new attempt with refreshed credentials.
     pub async fn feishu_object(&self, c: ToolCall<'_>) -> Result<Value> {
         let v = c.parameters;
         let path = text(&v["path"], 4096)?;
@@ -107,9 +139,6 @@ impl Feishu {
         let credentials = tx.private_credentials(app, &self.cipher).await?;
         let masks = tx.vault_masks(&self.vault).await?;
         let query = v["params"].as_object().cloned().unwrap_or_default();
-        if masks.contains(path) || masks.contains(&json!(&query).to_string()) {
-            return Err(CoreError::Forbidden);
-        }
         let body = v.get("body").cloned().unwrap_or_else(|| json!({}));
         if !body.is_object() {
             return Err(error("body 必须是对象"));
@@ -117,18 +146,7 @@ impl Feishu {
         if body.to_string().encode_utf16().count() > 64000 {
             return Err(error("body 过大（上限 64KB）"));
         }
-        fn leaks(v: &Value, m: &core_domain::domains::vault::Masks) -> bool {
-            match v {
-                Value::Object(obj) => obj.iter().any(|(k, v)| m.contains(k) || leaks(v, m)),
-                Value::Array(a) => a.iter().any(|v| leaks(v, m)),
-                _ => false,
-            }
-        }
-        if leaks(&body, &masks) {
-            return Err(CoreError::Forbidden);
-        }
-        let body: Value = serde_json::from_str(&masks.redact(&body.to_string()))
-            .map_err(|_| CoreError::Invalid)?;
+        let body = safe_feishu_body(path, &query, &body, &masks)?;
         drop(tx);
         if let Some(m) = origin.as_ref().filter(|m| !m["binding"].is_null()) {
             let scope: Scope =
@@ -145,55 +163,72 @@ impl Feishu {
                 )
             })
             .collect();
-        let token = if as_user {
-            self.access(&c, &credentials).await?
-        } else {
-            credentials.authenticate().await?.into_token()
-        };
-        let mut tx = c.store.read(c.context).await?;
-        self.hooks
-            .check_connector(&mut tx, c.connector, c.version)
-            .await?;
-        if tx
-            .feishu_authorize_tool(c.task, as_user, c.other_group, None)
-            .await?
-            != origin
-        {
-            return Err(CoreError::Forbidden);
-        }
-        drop(tx);
-        if permit.is_cancelled() {
-            return Err(CoreError::StaleFence);
-        }
-        if write_op {
-            c.store.validate(c.context, c.fence).await?;
-        }
-        let client = transport::client()?;
-        let url = format!("{}{path}", credentials.origin()?);
-        let req = if write_op {
-            client.post(url).json(&body)
-        } else {
-            client.get(url)
-        };
-        let response = oauth::json_response(req.query(&query).bearer_auth(token.as_str())).await?;
-        if matches!(
-            number(&response["code"]),
-            Some(99991672 | 99991679 | 99991676)
-        ) {
-            let layer = if response["code"] == 99991672 {
-                "app"
+        let mut rejected: Option<Zeroizing<String>> = None;
+        loop {
+            let token = if as_user {
+                self.access(&c, &credentials, rejected.as_ref().map(|s| s.as_str()))
+                    .await?
             } else {
-                "user"
+                credentials.authenticate().await?.into_token()
             };
-            let scopes: Vec<&str> = response["error"]["permission_violations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|i| i["subject"].as_str())
-                .collect();
-            return Ok(json!({"error":"missing_scope","layer":layer,"scopes":scopes}));
+            let mut tx = c.store.read(c.context).await?;
+            self.hooks
+                .check_connector(&mut tx, c.connector, c.version)
+                .await?;
+            if tx
+                .feishu_authorize_tool(c.task, as_user, c.other_group, None)
+                .await?
+                != origin
+            {
+                return Err(CoreError::Forbidden);
+            }
+            drop(tx);
+            if permit.is_cancelled() {
+                return Err(CoreError::StaleFence);
+            }
+            if write_op {
+                c.store.validate(c.context, c.fence).await?;
+            }
+            let client = transport::client()?;
+            let url = format!("{}{path}", credentials.origin()?);
+            let req = if write_op {
+                client.post(url).json(&body)
+            } else {
+                client.get(url)
+            };
+            let response =
+                oauth::json_response(req.query(&query).bearer_auth(token.as_str())).await?;
+            // Only explicit token refusal proves that the action was not run.
+            // Never replay an ambiguous POST or a permission denial.
+            if as_user
+                && rejected.is_none()
+                && matches!(
+                    number(&response["code"]),
+                    Some(99991661 | 99991663 | 99991668 | 99991671 | 99991676 | 99991677)
+                )
+            {
+                rejected = Some(token);
+                continue;
+            }
+            if matches!(
+                number(&response["code"]),
+                Some(99991672 | 99991679 | 99991676)
+            ) {
+                let layer = if response["code"] == 99991672 {
+                    "app"
+                } else {
+                    "user"
+                };
+                let scopes: Vec<&str> = response["error"]["permission_violations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i["subject"].as_str())
+                    .collect();
+                return Ok(json!({"error":"missing_scope","layer":layer,"scopes":scopes}));
+            }
+            return Ok(response);
         }
-        Ok(response)
     }
 }
 

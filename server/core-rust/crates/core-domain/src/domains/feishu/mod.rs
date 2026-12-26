@@ -459,3 +459,91 @@ fn report_body_only_strips_real_download_labels() {
         assert!(!report_body(&format!("[{label}](/api/attachments/abc)")).contains(label));
     }
 }
+
+/// Paths, query parameters and key names are part of the requested operation.
+/// Do not silently rename them. Only JSON values can be redacted.
+pub fn safe_feishu_body(
+    path: &str,
+    query: &serde_json::Map<String, Value>,
+    body: &Value,
+    masks: &crate::domains::vault::Masks,
+) -> Result<Value> {
+    use crate::domains::vault::Masks;
+    fn check(text: &str, masks: &Masks) -> Result<()> {
+        if masks.contains(text) {
+            return Err(CoreError::Forbidden);
+        }
+        if text.contains('%') {
+            let decoded = percent_encoding::percent_decode_str(text)
+                .decode_utf8()
+                .map_err(|_| CoreError::Forbidden)?;
+            if masks.contains(&decoded) {
+                return Err(CoreError::Forbidden);
+            }
+        }
+        Ok(())
+    }
+    fn validate(v: &Value, masks: &Masks, query: bool) -> Result<()> {
+        match v {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    check(k, masks)?;
+                    validate(v, masks, query)?;
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    validate(v, masks, query)?;
+                }
+            }
+            Value::String(s) if query => check(s, masks)?,
+            Value::Number(_) | Value::Bool(_) if query => check(&v.to_string(), masks)?,
+            _ => (),
+        }
+        Ok(())
+    }
+    check(path, masks)?;
+    for (k, v) in query {
+        check(k, masks)?;
+        validate(v, masks, true)?;
+    }
+    validate(body, masks, false)?;
+    Ok(masks.mask_deep(body).0)
+}
+
+#[test]
+fn outbound_masks_decoded_leaves_and_rejects_encoded_parameters() {
+    use crate::domains::vault::{Masks, merge};
+    let secret = "quote\"line\nslash\\end";
+    let form = json!({"fields":[{"key":"sample","label":"sample","type":"multiline"}]});
+    let mut masks = Masks::default();
+    masks.include(&merge(&form, &json!({"sample":secret}), None).unwrap());
+    let body = json!({"array":[false,{"value":format!("before {secret} after")}]});
+    let path = "/open-apis/docs";
+    assert_eq!(
+        safe_feishu_body(path, &Default::default(), &body, &masks).unwrap(),
+        json!({"array":[false,{"value":"before [已隐藏] after"}]})
+    );
+    let encoded = "%71uote%22line%0aslash%5cend";
+    for key in [encoded, secret] {
+        for q in [json!({(key):"x"}), json!({"x":key}), json!({"x":[key]})] {
+            assert_eq!(
+                safe_feishu_body(path, q.as_object().unwrap(), &body, &masks),
+                Err(CoreError::Forbidden)
+            );
+        }
+        assert_eq!(
+            safe_feishu_body(&format!("{path}/{key}"), &Default::default(), &body, &masks),
+            Err(CoreError::Forbidden)
+        );
+        assert_eq!(
+            safe_feishu_body(
+                path,
+                &Default::default(),
+                &json!({"nested":[{(key):true}]}),
+                &masks
+            ),
+            Err(CoreError::Forbidden)
+        );
+    }
+}

@@ -203,7 +203,15 @@ impl Hooks<PgWrite, PgRead> for Fixture {
         Box::pin(async { Ok("fixture".into()) })
     }
     fn pending<'a>(&'a self, _: &'a mut PgWrite, _: usize) -> Pending<'a, Vec<Approval>> {
-        Box::pin(async { Ok(vec![]) })
+        Box::pin(async {
+            Ok(vec![Approval {
+                id: "approval".into(),
+                digest: "digest".into(),
+                task: "delegated".into(),
+                label: "review synthetic-label".into(),
+                app_only: false,
+            }])
+        })
     }
     fn decide<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> Pending<'a, Value> {
         Box::pin(async { Ok(json!({"ok":true})) })
@@ -211,11 +219,14 @@ impl Hooks<PgWrite, PgRead> for Fixture {
     fn report_topic<'a>(
         &'a self,
         _: &'a mut PgWrite,
-        _: &'a Report,
-        _: &'a str,
+        report: &'a Report,
+        bot: &'a str,
         _: &'a str,
         _: &'a str,
     ) -> Pending<'a, String> {
+        if report.instance_id == "shared-fixture" {
+            assert_eq!(bot, "shared-bot");
+        }
         Box::pin(async { Ok("conv".into()) })
     }
 }
@@ -822,99 +833,151 @@ async fn group_scope_delivery_tools_and_late_gateway_receipt() {
 }
 
 #[tokio::test]
-async fn interrupted_refresh_is_not_replayed() {
+async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
     async fn scenario(db: crate::postgres::fixture::Database) {
         let store = db.store().await;
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
-        let mut tx = store.write(&ctx, &f).await.unwrap();
         let grant = json!({"accessToken":"old","refreshToken":"refresh","expiresAt":now()+2000,"refreshExpiresAt":now()+86400000,"scope":["doc"]});
         let encoded = cipher.encrypt_json(&grant).unwrap();
-        sqlx::query("UPDATE app.personal_feishu_apps SET user_token=$2 WHERE wid=$1")
-            .bind(db.wid)
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        sqlx::query("UPDATE app.personal_feishu_apps SET user_token=$1")
             .bind(&encoded)
             .execute(tx.connection())
             .await
             .unwrap();
-        tx.commit().await.unwrap();
-        let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(
-            tx.feishu_user_access("a", "owner", true, &cipher)
+            tx.feishu_user_access("a", "owner", true, &cipher, None)
                 .await
                 .is_err()
         );
-        let Access::Refresh { attempt, .. } = tx
-            .feishu_user_access("a", "owner", false, &cipher)
+        let Access::Refresh { attempt: first, .. } = tx
+            .feishu_user_access("a", "owner", false, &cipher, None)
             .await
             .unwrap()
         else {
             panic!()
         };
         tx.commit().await.unwrap();
+
+        // Another caller observes the same outstanding exchange.
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        assert!(matches!(
-            tx.feishu_user_access("a", "owner", false, &cipher).await,
+        assert!(
+            matches!(tx.feishu_user_access("a","owner",false,&cipher,None).await,Ok(Access::Wait(id)) if id==first)
+        );
+        assert!(
+            tx.feishu_refresh_observation("a", first, &cipher)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sqlx::query("UPDATE app.personal_feishu_apps SET refresh_at=1")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        tx.feishu_maintenance().await.unwrap();
+        assert_eq!(
+            tx.feishu_refresh_observation("a", first, &cipher).await,
             Err(CoreError::Busy)
-        ));
-        tx.feishu_refresh_result("a", attempt, &cipher, Err(CoreError::StaleFence))
+        );
+        for failure in [
+            CoreError::UnknownEffect,
+            CoreError::Timeout,
+            CoreError::Busy,
+        ] {
+            assert!(matches!(
+                tx.feishu_user_access("a", "owner", false, &cipher, None)
+                    .await,
+                Err(CoreError::Busy)
+            ));
+            sqlx::query("UPDATE app.personal_feishu_apps SET refresh_at=refresh_at-6000")
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            let Access::Refresh { attempt, token } = tx
+                .feishu_user_access("a", "owner", false, &cipher, None)
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert!(token == "refresh");
+            tx.feishu_refresh_result("a", attempt, &cipher, Err(failure))
+                .await
+                .unwrap();
+            let stored: String =
+                sqlx::query_scalar("SELECT user_token FROM app.personal_feishu_apps")
+                    .fetch_one(tx.connection())
+                    .await
+                    .unwrap();
+            assert!(stored == encoded);
+        }
+        sqlx::query("UPDATE app.personal_feishu_apps SET refresh_at=1")
+            .execute(tx.connection())
             .await
             .unwrap();
         let Access::Refresh { attempt, .. } = tx
-            .feishu_user_access("a", "owner", false, &cipher)
+            .feishu_user_access("a", "owner", false, &cipher, None)
             .await
             .unwrap()
         else {
             panic!()
         };
-        tx.feishu_refresh_result("a", attempt, &cipher, Err(CoreError::UnknownEffect))
+        assert_eq!(
+            tx.feishu_refresh_result("a", first, &cipher, Ok(&grant))
+                .await,
+            Err(CoreError::StaleFence)
+        );
+        tx.commit().await.unwrap();
+        let mut follower = store.write(&ctx, &f).await.unwrap();
+        assert!(
+            matches!(follower.feishu_user_access("a","owner",false,&cipher,None).await,Ok(Access::Wait(id)) if id==attempt)
+        );
+        follower.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let fresh = json!({"accessToken":"new","refreshToken":"rotated","expiresAt":now()+600000,"scope":[]});
+        tx.feishu_refresh_result("a", attempt, &cipher, Ok(&fresh))
             .await
             .unwrap();
+        tx.commit().await.unwrap();
+        let observed = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .feishu_refresh_observation("a", attempt, &cipher)
+            .await
+            .unwrap();
+        assert!(observed.as_deref() == Some("new"));
+
+        let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(
-            tx.feishu_user_access("a", "owner", false, &cipher)
-                .await
-                .is_err()
+            matches!(tx.feishu_user_access("a","owner",false,&cipher,Some("old")).await,Ok(Access::Ready(v)) if v=="new")
         );
-        assert!(
-            tx.feishu_refresh_result("a", attempt, &cipher, Ok(&grant))
-                .await
-                .is_err()
+        let Access::Refresh { attempt, .. } = tx
+            .feishu_user_access("a", "owner", false, &cipher, Some("new"))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.feishu_refresh_result("a", attempt, &cipher, Err(CoreError::Unauthorized))
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.feishu_refresh_observation("a", attempt, &cipher).await,
+            Err(CoreError::Unauthorized)
         );
-        tx.feishu_manage(
-            "user-auth/start",
-            &json!({"id":"connector"}),
-            &cipher,
-            None,
-            &Fixture,
-        )
-        .await
-        .unwrap();
-        let flow = tx.claim_feishu_flow(&cipher).await.unwrap().unwrap();
-        tx.settle_feishu_flow(
-            &flow,
-            Ok(Step::Authorized {
-                actor: "alice".into(),
-                grant: json!({"accessToken":"new","expiresAt":now()+600000,"scope":[]}),
-            }),
-            None,
-            &cipher,
-            None,
-            &Fixture,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            tx.feishu_user_access("a", "owner", false, &cipher).await,
-            Ok(Access::Ready(_))
-        ));
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM app.feishu_closed_effects WHERE kind='refresh'",
+        let cleared: bool = sqlx::query_scalar(
+            "SELECT user_token IS NULL AND refresh_state='denied' FROM app.personal_feishu_apps",
         )
         .fetch_one(tx.connection())
         .await
         .unwrap();
-        assert_eq!(count, 1);
+        assert!(cleared);
+        let audited:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.feishu_closed_effects WHERE kind='refresh' AND operation_id=$1)").bind(first.to_string()).fetch_one(tx.connection()).await.unwrap();
+        assert!(audited);
         tx.commit().await.unwrap();
     }
     isolated(scenario).await
@@ -1871,6 +1934,138 @@ async fn deleted_inline_topic_jev_names_and_avatar_digest() {
         let topics:Vec<String>=sqlx::query_scalar("SELECT DISTINCT conversation_id FROM app.personal_feishu_messages WHERE state='routed'").fetch_all(tx.connection()).await.unwrap();
         assert_eq!(topics.len(), 1);
         assert_ne!(topics[0], "gone");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn shared_report_identity_and_disabled_private_destination() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let vault = VaultKey::from_root(&[5; 32], None).unwrap();
+        let scope = Scope {
+            app_id: "shared".into(),
+            tenant_key: "t".into(),
+            actor_open_id: "alice".into(),
+            chat_id: "chat".into(),
+            group: false,
+            binding_version: 1,
+            identity_version: 1,
+        };
+        sqlx::query("INSERT INTO app.feishu_shared_apps VALUES(app.current_wid(),'shared-id','shared','feishu','shared-bot','robot',1)").execute(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id,binding) VALUES(app.current_wid(),'shared','chat','p2p','alice',$1)").bind(json!(scope)).execute(tx.connection()).await.unwrap();
+        for (app, chat) in [("a", "c"), ("shared", "chat")] {
+            tx.feishu_subscribe(
+                &json!({"appId":app,"chatId":chat,"instanceId":"shared-fixture","kinds":["daily"]}),
+            )
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE app.personal_feishu_apps SET connection='disabled'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let r=serde_json::from_value(json!({"instanceId":"shared-fixture","reportId":"r","version":"v","kind":"daily","views":[{"audience":"private","verified":true,"content":"daily"}]})).unwrap();
+        assert_eq!(
+            tx.feishu_report(&r, &vault, &Fixture).await.unwrap()["queued"],
+            1
+        );
+        let send = tx.claim_feishu_part().await.unwrap().unwrap();
+        assert_eq!(send.part.app_id, "shared");
+        tx.settle_feishu(
+            &send,
+            &Outcome {
+                state: "sent".into(),
+                message_id: Some("om_done".into()),
+                evidence: None,
+            },
+        )
+        .await
+        .unwrap();
+        let sender: String = sqlx::query_scalar(
+            "SELECT sender_open_id FROM app.feishu_chat_history WHERE message_id='om_done'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(sender, "robot");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn job_reports_follow_origin_and_masked_delegated_approval_is_app_only() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
+ INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active');
+ INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'background','bot','fixture','open');
+ INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES(app.current_wid(),'job-task','bot','fixture','background','running',1,100);
+ INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at) VALUES(app.current_wid(),'job','bot','background','origin','label','{}','job-key',1);
+ INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,task_id,state,conversation_id) VALUES(app.current_wid(),'a','c','m','p2p','alice',1,'origin','routed','source-topic');
+ INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at)
+ VALUES(app.current_wid(),'delegate','call','job-task','bot','other','child','delegated','job-task',1,'running','{}',1)").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let vault = VaultKey::from_root(&[5; 32], None).unwrap();
+        let values = core_domain::domains::vault::merge(
+            &json!({"fields":[{"key":"sample","label":"sample","type":"text"}]}),
+            &json!({"sample":"synthetic-label"}),
+            None,
+        )
+        .unwrap();
+        sqlx::query("INSERT INTO app.secrets VALUES(app.current_wid(),'vault:item',$1)")
+            .bind(vault.seal("item", &values).unwrap())
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO app.vault_items(wid,id,workspace_id,owner_user_id,scene,form_json,secret_ref,created_by,created_at,updated_at) VALUES(app.current_wid(),'item','personal','local-owner','test','{}','vault:item','fixture',1,1)").execute(tx.connection()).await.unwrap();
+        assert!(
+            tx.feishu_source("delegated", false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            tx.feishu_origin("delegated").await.unwrap().unwrap()["task_id"],
+            "origin"
+        );
+        assert_eq!(tx.scan_feishu_approvals(&Fixture, &vault).await.unwrap(), 1);
+        let card: String = sqlx::query_scalar(
+            "SELECT content FROM app.feishu_delivery_parts WHERE source_key='approval:approval'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(
+            card.contains("应用内处理")
+                && !card.contains("synthetic-label")
+                && !card.contains("actions")
+        );
+        tx.publish_chat(crate::domains::conversations::Publication {
+            bot: "bot",
+            role: "assistant",
+            kind: "message",
+            content: "report",
+            source: "job-report:fixture",
+            task: Some("job-task"),
+            conversation: Some("background"),
+            sender: None,
+        })
+        .await
+        .unwrap();
+        tx.feishu_publish_batch(&vault).await.unwrap();
+        let chat:String=sqlx::query_scalar("SELECT chat_id FROM app.feishu_delivery_parts WHERE source_key='reply:job-report:fixture'").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(chat, "c");
         tx.commit().await.unwrap();
     }
     isolated(scenario).await

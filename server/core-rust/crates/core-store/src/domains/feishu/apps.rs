@@ -12,15 +12,43 @@ impl<M: Send> PgTx<M> {
         self.feishu_authorize_tool(task, true, other_group, None)
             .await?;
         let w = self.context().wid();
-        let stored: Option<(String, Option<String>)> = row!(
+        let stored: Option<(String, Option<String>, Option<i64>)> = row!(
             self,
-            "SELECT user_token,refresh_state FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND owner_open_id IS NOT NULL AND user_token IS NOT NULL AND connection<>'disabled'",
+            "SELECT user_token,refresh_state,refresh_at FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND owner_open_id IS NOT NULL AND user_token IS NOT NULL AND connection<>'disabled'",
             w,
             app
         );
-        let (token, status) = stored.ok_or(error("主人尚未完成飞书授权"))?;
+        let (token, state, at) = stored.ok_or(error("主人尚未完成飞书授权"))?;
         let v: Value = cipher.decrypt_json(&token)?;
-        cached_token(&v, status.as_deref())
+        cached_token(&v, state.as_deref(), at, None)
+    }
+    /// Followers release their transaction before waiting for the leader.
+    pub async fn feishu_refresh_observation(
+        &mut self,
+        app: &str,
+        attempt: Uuid,
+        cipher: &WorkspaceCipher,
+    ) -> Result<Option<String>> {
+        let w = self.context().wid();
+        let row: Option<(Option<String>, Option<String>, Option<Uuid>)> = row!(
+            self,
+            "SELECT user_token,refresh_state,refresh_attempt FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND owner_open_id IS NOT NULL AND connection<>'disabled'",
+            w,
+            app
+        );
+        let (encoded, state, active) = row.ok_or(CoreError::StaleFence)?;
+        if active != Some(attempt) {
+            return Err(CoreError::StaleFence);
+        }
+        match state.as_deref() {
+            Some("sending") => Ok(None),
+            Some("done") => {
+                let v: Value = cipher.decrypt_json(&encoded.ok_or(CoreError::Internal)?)?;
+                Ok(Some(text(&v["accessToken"], 16384)?.to_owned()))
+            }
+            Some("denied") => Err(CoreError::Unauthorized),
+            _ => Err(CoreError::Busy),
+        }
     }
     pub async fn feishu_scan(&mut self, token: &str) -> Result<Option<String>> {
         if !valid_token(token) {
@@ -528,34 +556,53 @@ impl PgWrite {
 
 impl PgWrite {
     /// D17 calls on demand before an owner-only operation. Hold no database
-    /// locks while exchanging a rotating refresh token. A lost reply requires
-    /// reauthorization and never causes an automatic second exchange.
+    /// locks while exchanging a rotating refresh token. Only an explicit
+    /// invalid_grant invalidates the saved credentials.
     pub async fn feishu_user_access(
         &mut self,
         app: &str,
         task: &str,
         other_group: bool,
         cipher: &WorkspaceCipher,
+        rejected: Option<&str>,
     ) -> Result<Access> {
         self.feishu_authorize_tool(task, true, other_group, None)
             .await?;
         let w = self.context().wid();
-        let record: Option<(String, Option<String>)> = row!(
+        type GrantRow = (
+            String,
+            Option<String>,
+            Option<Uuid>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let row: Option<GrantRow> = row!(
             self,
-            "SELECT user_token,refresh_state FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND owner_open_id IS NOT NULL AND user_token IS NOT NULL AND connection<>'disabled' FOR UPDATE",
+            "SELECT user_token,refresh_state,refresh_attempt,refresh_epoch,refresh_at FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND owner_open_id IS NOT NULL AND user_token IS NOT NULL AND connection<>'disabled' FOR UPDATE",
             w,
             app
         );
-        let (stored, status) = record.ok_or(error("主人尚未完成飞书授权"))?;
+        let (stored, status, active, epoch, at) = row.ok_or(error("主人尚未完成飞书授权"))?;
         let v: Value = cipher.decrypt_json(&stored)?;
-        if let Some(token) = cached_token(&v, status.as_deref())? {
-            return Ok(Access::Ready(token));
-        }
-        if number(&v["refreshExpiresAt"]).is_some_and(|x| x <= now()) {
-            return Err(error("飞书刷新凭证已过期，请重新发起授权"));
-        }
         if status.as_deref() == Some("sending") {
-            return Err(CoreError::Busy);
+            let t = now();
+            if let Some(attempt) = active
+                && epoch == Some(self.fence().epoch() as i64)
+                && at.is_some_and(|start| (t - 60000..=t).contains(&start))
+            {
+                return Ok(Access::Wait(attempt));
+            }
+            exec!(
+                self,
+                "UPDATE app.personal_feishu_apps SET refresh_state='unknown',refresh_at=$3 WHERE wid=$1 AND app_id=$2",
+                w,
+                app,
+                t
+            );
+            return Ok(Access::Backoff);
+        }
+        if let Some(token) = cached_token(&v, status.as_deref(), at, rejected)? {
+            return Ok(Access::Ready(token));
         }
         let attempt = Uuid::new_v4();
         exec!(
@@ -587,11 +634,11 @@ impl PgWrite {
             Err(_) => "unknown",
         };
         let v = result.ok();
-        let n=exec!(self,"UPDATE app.personal_feishu_apps SET refresh_state=$5,
+        let n=exec!(self,"UPDATE app.personal_feishu_apps SET refresh_state=$5,refresh_at=$9,
  user_token=CASE WHEN $5 IN ('unknown','not_started') THEN user_token ELSE $6 END,
  user_token_expires_at=CASE WHEN $5 IN ('unknown','not_started') THEN user_token_expires_at ELSE $7 END,
  user_scopes_json=CASE WHEN $5 IN ('unknown','not_started') THEN user_scopes_json ELSE $8 END
- WHERE wid=$1 AND app_id=$2 AND refresh_state='sending' AND refresh_attempt=$3 AND refresh_epoch=$4",w,app,attempt,self.fence().epoch() as i64,state,v.map(|x|cipher.encrypt_json(x)).transpose()?,v.and_then(|x|number(&x["expiresAt"])),v.map_or("[]".into(),|x|x["scope"].to_string()));
+ WHERE wid=$1 AND app_id=$2 AND refresh_state='sending' AND refresh_attempt=$3 AND refresh_epoch=$4",w,app,attempt,self.fence().epoch() as i64,state,v.map(|x|cipher.encrypt_json(x)).transpose()?,v.and_then(|x|number(&x["expiresAt"])),v.map_or("[]".into(),|x|x["scope"].to_string()),now());
         if n != 1 {
             return Err(CoreError::StaleFence);
         }
@@ -607,7 +654,7 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET refresh_state='unknown' WHERE wid=$1 AND refresh_state='sending' AND (refresh_epoch IS DISTINCT FROM $2 OR refresh_at IS NULL OR refresh_at<$3 OR refresh_at>$3+60000)",
+            "UPDATE app.personal_feishu_apps SET refresh_state='unknown',refresh_at=$3::bigint+60000 WHERE wid=$1 AND refresh_state='sending' AND (refresh_epoch IS DISTINCT FROM $2 OR refresh_at IS NULL OR refresh_at<$3 OR refresh_at>$3+60000)",
             w,
             self.fence().epoch() as i64,
             now() - 60000
@@ -619,17 +666,35 @@ impl PgWrite {
 pub enum Access {
     Ready(String),
     Refresh { attempt: Uuid, token: String },
+    Wait(Uuid),
+    Backoff,
 }
 
-fn cached_token(v: &Value, status: Option<&str>) -> Result<Option<String>> {
+fn cached_token(
+    v: &Value,
+    status: Option<&str>,
+    at: Option<i64>,
+    rejected: Option<&str>,
+) -> Result<Option<String>> {
+    let t = now();
     let remaining = number(&v["expiresAt"])
         .unwrap_or_default()
-        .saturating_sub(now());
-    if remaining > 300000 || (remaining > 15000 && matches!(status, Some("sending" | "unknown"))) {
+        .saturating_sub(t);
+    if status == Some("sending") {
+        return Ok(None);
+    }
+    let backoff = matches!(status, Some("unknown" | "not_started"))
+        && at.is_some_and(|start| (t - 4999..=t).contains(&start));
+    let token = value(&v["accessToken"]);
+    if !token.is_empty()
+        && Some(token) != rejected
+        && remaining > 15000
+        && (remaining > 300000 || backoff || rejected.is_some())
+    {
         return Ok(Some(text(&v["accessToken"], 16384)?.to_owned()));
     }
-    if status == Some("unknown") {
-        return Err(error("上次刷新飞书授权的结果不明，请重新发起授权"));
+    if backoff {
+        return Err(CoreError::Busy);
     }
     Ok(None)
 }

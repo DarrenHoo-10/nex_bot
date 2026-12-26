@@ -369,6 +369,7 @@ dependencies = [
  "icu_provider",
  "indexmap",
  "markdown",
+ "percent-encoding",
  "prost",
  "regex",
  "reqwest",

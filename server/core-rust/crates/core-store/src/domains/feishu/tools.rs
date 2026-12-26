@@ -11,14 +11,29 @@ impl<M: Send> PgTx<M> {
     /// Resolve delegated tasks and queued inputs as well as directly accepted
     /// messages. No fallback from an unrecognized public topic to a private grant.
     pub async fn feishu_origin(&mut self, task: &str) -> Result<Option<Value>> {
+        self.feishu_source(task, true).await
+    }
+    /// Replies may follow the background job that produced a report. Only
+    /// authorization and approvals may follow delegation to the parent task.
+    pub(super) async fn feishu_source(
+        &mut self,
+        task: &str,
+        delegated: bool,
+    ) -> Result<Option<Value>> {
         let w = self.context().wid();
         Ok(opt!(self,"WITH RECURSIVE chain(task,depth) AS (SELECT $2::text,0 UNION ALL
- SELECT a.parent_task_id,c.depth+1 FROM app.a2a_messages a JOIN chain c ON a.child_task_id=c.task WHERE a.wid=$1 AND c.depth<4)
+ SELECT coalesce(a.parent_task_id,j.origin_task_id),c.depth+1 FROM chain c
+ LEFT JOIN app.a2a_messages a ON a.wid=$1 AND a.child_task_id=c.task
+ LEFT JOIN app.tasks t ON t.wid=$1 AND t.id=c.task
+ LEFT JOIN app.agent_jobs j ON j.wid=$1 AND j.conversation_id=t.conversation_id
+ WHERE c.depth<8 AND (a.parent_task_id IS NULL OR $3) AND coalesce(a.parent_task_id,j.origin_task_id) IS NOT NULL)
  SELECT to_jsonb(m)-ARRAY['wid','payload'] FROM chain c CROSS JOIN LATERAL(
- SELECT p.* FROM app.personal_feishu_messages p WHERE p.wid=$1 AND p.task_id=c.task AND p.state='routed'
- UNION ALL SELECT f.* FROM app.agent_topic_inputs t JOIN app.personal_feishu_messages f ON t.wid=f.wid AND t.client_id=f.client_id
+ (SELECT p.* FROM app.personal_feishu_messages p WHERE p.wid=$1 AND p.task_id=c.task AND p.state='routed'
+  ORDER BY p.created_at DESC,p.legacy_seq DESC LIMIT 1)
+ UNION ALL (SELECT f.* FROM app.agent_topic_inputs t JOIN app.personal_feishu_messages f ON t.wid=f.wid AND t.client_id=f.client_id
  WHERE t.wid=$1 AND t.task_id=c.task AND t.status='accepted' AND f.state='routed'
- ) m ORDER BY c.depth,m.created_at DESC,m.legacy_seq DESC LIMIT 1",w,task))
+ ORDER BY f.created_at DESC,f.legacy_seq DESC LIMIT 1)
+ ) m ORDER BY c.depth,m.created_at DESC,m.legacy_seq DESC LIMIT 1",w,task,delegated))
     }
     pub async fn feishu_authorize_tool(
         &mut self,

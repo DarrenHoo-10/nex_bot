@@ -182,7 +182,8 @@ pub fn grant(v: &Value, previous: Option<&str>) -> Result<Value> {
         .as_str()
         .filter(|t| !t.is_empty())
         .ok_or_else(|| match value(&v["error"]) {
-            "invalid_grant" | "access_denied" => CoreError::Unauthorized,
+            "invalid_grant" => CoreError::Unauthorized,
+            "access_denied" if previous.is_none() => CoreError::Unauthorized,
             _ => CoreError::UnknownEffect,
         })?;
     let refresh = v["refresh_token"]
@@ -204,6 +205,14 @@ mod tests {
     use super::*;
     #[test]
     fn token_outage_is_not_a_login_rejection() {
+        assert!(matches!(
+            grant(&json!({"error":"access_denied"}), Some("saved")),
+            Err(CoreError::UnknownEffect)
+        ));
+        assert!(matches!(
+            grant(&json!({"error":"invalid_grant"}), Some("saved")),
+            Err(CoreError::Unauthorized)
+        ));
         assert!(matches!(
             grant(&json!({"error":"server_error"}), None),
             Err(CoreError::UnknownEffect)

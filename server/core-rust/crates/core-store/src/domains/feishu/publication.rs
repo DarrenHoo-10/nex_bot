@@ -137,12 +137,17 @@ impl PgWrite {
             return Ok(None);
         }
         let report = key.starts_with("job-report:");
-        let mapped:Option<Value>=opt!(self,"SELECT to_jsonb(m) FROM (
- (SELECT * FROM app.personal_feishu_messages WHERE wid=$1 AND task_id=$2 AND state='routed' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)
- UNION ALL
- (SELECT f.* FROM app.agent_topic_inputs i JOIN app.personal_feishu_messages f ON f.wid=i.wid AND f.client_id=i.client_id WHERE i.wid=$1 AND i.task_id=$2 AND i.status='accepted' AND f.state='routed' ORDER BY f.created_at DESC,f.legacy_seq DESC LIMIT 1)
- ) m WHERE NOT EXISTS(SELECT FROM app.conversations c WHERE c.wid=m.wid AND c.id=m.conversation_id AND c.status='deleted') ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",w,task);
-        let Some(m) = mapped else { return Ok(None) };
+        let Some(m) = self.feishu_source(task, false).await? else {
+            return Ok(None);
+        };
+        if val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.conversations WHERE wid=$1 AND id=$2 AND status='deleted')",
+            w,
+            m["conversation_id"].as_str()
+        ) {
+            return Ok(None);
+        }
         let app = value(&m["app_id"]);
         let mut chat = value(&m["chat_id"]).to_owned();
         let system = row["role"] == "system";
@@ -266,7 +271,12 @@ impl PgWrite {
         );
         let rows = list!(
             self,
-            "SELECT to_jsonb(s)||jsonb_build_object('actor',d.actor_open_id,'bot',a.bot_id) FROM app.feishu_subscriptions s JOIN app.feishu_destinations d USING(wid,app_id,chat_id) LEFT JOIN app.personal_feishu_apps a USING(wid,app_id) WHERE s.wid=$1 AND s.instance_id=$2 AND s.enabled=1 AND d.enabled=1 AND s.kinds_json::jsonb ? $3 AND s.scenarios_json::jsonb ?| ARRAY['all',$4] AND NOT EXISTS(SELECT FROM app.feishu_delivery_parts p WHERE p.wid=s.wid AND p.source_key=$5 AND p.app_id=s.app_id AND p.chat_id=s.chat_id) ORDER BY s.id LIMIT 65",
+            "SELECT to_jsonb(s)||jsonb_build_object('actor',d.actor_open_id,'bot',coalesce(a.bot_id,sh.bot_id)) FROM app.feishu_subscriptions s JOIN app.feishu_destinations d USING(wid,app_id,chat_id) LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
+            LEFT JOIN app.feishu_shared_apps sh USING(wid,app_id)
+            WHERE ((d.binding IS NULL AND a.connection<>'disabled' AND a.owner_open_id=d.actor_open_id)
+                OR (sh.bot_id IS NOT NULL AND d.binding->>'actorOpenId'=d.actor_open_id AND a.app_id IS NULL))
+            AND (d.chat_type<>'group' OR s.audience='public')
+            AND s.wid=$1 AND s.instance_id=$2 AND s.enabled=1 AND d.enabled=1 AND s.kinds_json::jsonb ? $3 AND s.scenarios_json::jsonb ?| ARRAY['all',$4] AND NOT EXISTS(SELECT FROM app.feishu_delivery_parts p WHERE p.wid=s.wid AND p.source_key=$5 AND p.app_id=s.app_id AND p.chat_id=s.chat_id) ORDER BY s.id LIMIT 65",
             w,
             &r.instance_id,
             &r.kind,
@@ -327,28 +337,39 @@ impl PgWrite {
         let w = self.context().wid();
         let mut queued = 0;
         for a in hooks.pending(self, 16).await? {
-            let Some((app, chat, actor, conv)): Option<(String, String, String, String)> = row!(
-                self,
-                "SELECT m.app_id,d.chat_id,d.actor_open_id,m.conversation_id FROM app.personal_feishu_messages m JOIN app.feishu_destinations d USING(wid,app_id) WHERE m.wid=$1 AND (m.task_id=$2 OR m.client_id=(SELECT client_id FROM app.agent_topic_inputs WHERE wid=$1 AND task_id=$2 AND status='accepted' ORDER BY legacy_seq DESC LIMIT 1)) AND d.chat_type='p2p' AND d.enabled=1 AND m.conversation_id IS NOT NULL ORDER BY m.created_at DESC,m.legacy_seq DESC,d.chat_id LIMIT 1",
-                w,
-                &a.task
-            ) else {
+            let Some(origin) = self.feishu_origin(&a.task).await? else {
                 continue;
             };
-            let body = if a.app_only {
+            let app = value(&origin["app_id"]);
+            let Some(conv) = origin["conversation_id"].as_str() else {
+                continue;
+            };
+            let Some((chat,actor)):Option<(String,String)>=row!(self,
+               "SELECT d.chat_id,d.actor_open_id FROM app.feishu_destinations d
+                JOIN app.feishu_destinations src USING(wid,app_id,actor_open_id)
+                LEFT JOIN app.personal_feishu_apps p USING(wid,app_id)
+                WHERE d.wid=$1 AND d.app_id=$2 AND d.chat_type='p2p' AND d.enabled=1
+                AND src.chat_id=$3 AND src.enabled=1 AND src.binding IS NOT DISTINCT FROM $4::jsonb
+                AND (src.chat_type='group' OR src.actor_open_id=$5)
+                AND ((d.binding IS NULL AND src.binding IS NULL AND p.connection<>'disabled' AND p.owner_open_id=d.actor_open_id)
+                  OR (d.binding->>'actorOpenId'=d.actor_open_id AND d.binding->>'tenantKey'=src.binding->>'tenantKey'
+                     AND d.binding->>'identityVersion'=src.binding->>'identityVersion'))
+                ORDER BY d.version DESC,d.chat_id LIMIT 1",w,app,value(&origin["chat_id"]),(!origin["binding"].is_null()).then_some(&origin["binding"]),value(&origin["sender_open_id"])) else{continue};
+            let label = self.vault_redact(vault, &a.label).await?;
+            let body = if a.app_only || label != a.label {
                 card(
                     "有一项涉及密钥的操作需要审批，请在 NexBot 应用内处理。",
                     None,
                 )
             } else {
-                card(&self.vault_redact(vault, &a.label).await?, Some(&a))
+                card(&label, Some(&a))
             };
             if self
                 .enqueue_feishu(&Intent {
                     source: &format!("approval:{}", a.id),
-                    app: &app,
+                    app,
                     chat: &chat,
-                    conversation: &conv,
+                    conversation: conv,
                     actor: &actor,
                     audience: "private",
                     root: None,
