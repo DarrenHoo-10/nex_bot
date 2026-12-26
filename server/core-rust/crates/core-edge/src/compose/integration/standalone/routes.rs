@@ -103,14 +103,78 @@ impl Pair<'_> {
         }
     }
 }
+// Drive the real W listener with the selected template and the synthetic
+// identity from this fixture. G still validates the return call. The wrong
+// sibling must fail before either a handler or a named 503 can run.
+struct WorkspaceProbe {
+    endpoint: SocketAddr,
+    key: Key,
+    wid: Uuid,
+    session: Session,
+}
+impl WorkspaceProbe {
+    async fn check(&self, client: &Client, method: &str, path: &str, template: &str) {
+        use core_domain::domains::identity::envelope;
+        let external = path.starts_with("/api/ext/");
+        for route in [path, template] {
+            let mut env = envelope(
+                RouteTarget {
+                    wid: self.wid,
+                    target: Target::Workspace,
+                },
+                1,
+                Uuid::new_v4(),
+                (!external).then_some(&self.session),
+                format!("{method} {route}"),
+                path,
+            )
+            .unwrap();
+            if external {
+                let (salt, uri) = env.nonce.split_once('.').unwrap();
+                let digest = core_domain::legacy_digest::hash("fixture-ext");
+                env.nonce = format!("{salt}~ext~{digest}~1.{uri}");
+            }
+            let (raw, signature) = self.key.sign(&env).unwrap().encode();
+            let response = client
+                .request(
+                    method.parse().unwrap(),
+                    format!("http://{}{path}", self.endpoint),
+                )
+                .header(ENVELOPE, raw)
+                .header(SIGNATURE, signature)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let value: Value = response.json().await.unwrap();
+            if route == path {
+                assert_eq!(status, 401, "wrong template for {method} {path}");
+            } else {
+                eprintln!("WORKSPACE {method} {path} {status}");
+                if external {
+                    assert_eq!(status, 503);
+                    assert_eq!(value["code"], "domain_unavailable");
+                    assert!(value["error"].as_str().unwrap().contains("D22"));
+                } else {
+                    assert_eq!(status, 400);
+                    assert_eq!(value["error"], "附件不存在或不可访问");
+                }
+            }
+        }
+    }
+}
+
 impl Programs {
     pub(in crate::compose::integration) async fn compare(
         mut self,
         peer: &compare::Peer,
         public: SocketAddr,
         internal: SocketAddr,
-        workspace: SocketAddr,
+        cfg: &Settings,
+        db: &Database,
     ) {
+        let workspace = cfg.workspace;
         let mut worker = self.worker.spawn().unwrap();
         listening(&mut worker, workspace).await;
         let mut edge = self.edge.spawn().unwrap();
@@ -124,6 +188,22 @@ impl Programs {
             .build()
             .unwrap();
         let token = login(&client, &origin).await;
+        let (id, version): (String, i64) = sqlx::query_as(
+            "SELECT id,version FROM control.user_sessions WHERE wid=$1 AND revoked_at IS NULL",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        let probe = WorkspaceProbe {
+            endpoint: workspace,
+            key: Key::load(&cfg.g_to_w).unwrap(),
+            wid: cfg.primary,
+            session: Session {
+                id,
+                version: version.try_into().unwrap(),
+            },
+        };
         let mut pair = Pair {
             client,
             legacy: &peer.origin,
@@ -189,12 +269,37 @@ impl Programs {
         // The separate G proxy still signs the static path on this branch.
         // Record its behavior explicitly. W's method selection is asserted
         // independently with the expected template and a mismatched template.
-        for (method, path, tokens) in [
-            ("GET", "/api/ext/v1/cli/sessions/start", ext),
-            ("PATCH", "/api/ext/v1/memory/recall", ext),
-            ("PATCH", "/api/ext/v1/secrets/request", ext),
-            ("DELETE", "/api/ext/v1/secrets/request", ext),
-            ("GET", "/api/attachments/archive", owner),
+        for (method, path, template, tokens) in [
+            (
+                "GET",
+                "/api/ext/v1/cli/sessions/start",
+                "/api/ext/v1/cli/sessions/{id}",
+                ext,
+            ),
+            (
+                "PATCH",
+                "/api/ext/v1/memory/recall",
+                "/api/ext/v1/memory/{id}",
+                ext,
+            ),
+            (
+                "PATCH",
+                "/api/ext/v1/secrets/request",
+                "/api/ext/v1/secrets/{id}",
+                ext,
+            ),
+            (
+                "DELETE",
+                "/api/ext/v1/secrets/request",
+                "/api/ext/v1/secrets/{id}",
+                ext,
+            ),
+            (
+                "GET",
+                "/api/attachments/archive",
+                "/api/attachments/{id}",
+                owner,
+            ),
         ] {
             let (old_public, new_public, old, new) = tokio::join!(
                 status(&pair.client, pair.legacy, method, path, None),
@@ -207,7 +312,16 @@ impl Programs {
                 old_public.0, new_public.0, old.0, new.0
             );
             assert_eq!(new_public.0, 401);
-            assert_ne!(new.0, 405);
+            assert!(
+                new.0 == 401
+                    || new.0
+                        == if path.starts_with("/api/ext/") {
+                            503
+                        } else {
+                            400
+                        }
+            );
+            probe.check(&pair.client, method, path, template).await;
         }
         edge.kill().await.unwrap();
         worker.kill().await.unwrap();

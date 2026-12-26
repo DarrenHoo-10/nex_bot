@@ -103,30 +103,19 @@ impl Programs {
     ) {
         let addr = public.local_addr().unwrap();
         let callback = internal.local_addr().unwrap();
-        // Detect even rolled-back attempts. Claim must write authority before
-        // jobs get a fence. Capture both recovery and job-owned tables too.
+        // nextval survives rollback. The fence required by every job first
+        // writes control.authority, so a clean probe excludes job callbacks.
         db.admin.execute("CREATE SEQUENCE public.startup_probe;
             CREATE FUNCTION public.trace_startup() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
-            SET search_path=pg_catalog AS $$ BEGIN PERFORM nextval('public.startup_probe'); RETURN NULL; END $$;")
+            SET search_path=pg_catalog AS $$ BEGIN PERFORM nextval('public.startup_probe'); RETURN NULL; END $$;
+            DO $probe$ DECLARE t record;
+            BEGIN
+              FOR t IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN ('app','control') LOOP
+                EXECUTE format('CREATE TRIGGER startup_probe BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
+                    ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION public.trace_startup()', t.schemaname,t.tablename);
+              END LOOP;
+            END $probe$;")
             .await.unwrap();
-        for table in [
-            "control.authority",
-            "control.lease",
-            "control.identity_effect",
-            "app.sync_head",
-            "app.outbox",
-        ] {
-            db.admin
-                .execute(
-                    format!(
-                        "CREATE TRIGGER startup_probe BEFORE INSERT OR UPDATE OR DELETE ON {table}
-                FOR EACH STATEMENT EXECUTE FUNCTION public.trace_startup()"
-                    )
-                    .as_str(),
-                )
-                .await
-                .unwrap();
-        }
         let snapshot = || {
             sqlx::query_scalar::<_,Value>(
             "SELECT jsonb_build_array((SELECT jsonb_agg(a ORDER BY wid) FROM control.authority a),

@@ -381,7 +381,7 @@ async fn scenario(db: Database, end: End) {
     if let End::Processes(peer) = &end {
         let programs = standalone::Programs::new(&db, &dir, &cfg, addr, callback).await;
         drop((public, internal, workspace));
-        programs.compare(peer, addr, callback, w).await;
+        programs.compare(peer, addr, callback, &cfg, &db).await;
         old_server.abort();
         upstream.abort();
         return;
