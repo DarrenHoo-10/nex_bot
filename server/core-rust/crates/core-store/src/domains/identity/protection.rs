@@ -3,7 +3,7 @@
 use super::*;
 use crate::{WriteTx, events::Committed};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
@@ -201,10 +201,25 @@ fn valid_frame(bytes: &[u8]) -> bool {
 struct State {
     file: Option<File>,
     events: HashSet<String>,
+    operations: HashMap<(Uuid, String), Vec<Record>>,
     denied: HashSet<String>,
     repair: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
     fail_next: bool,
+}
+impl State {
+    fn index(&mut self, record: Record) {
+        if !self.events.insert(record.event_id.clone()) {
+            return;
+        }
+        record.deny(&mut self.denied);
+        if let (Some(wid), Some(id)) = (record.wid, record.operation_id.as_ref()) {
+            self.operations
+                .entry((wid, id.clone()))
+                .or_default()
+                .push(record);
+        }
+    }
 }
 #[derive(Clone)]
 pub struct ProtectionLog {
@@ -267,15 +282,20 @@ impl ProtectionLog {
             }
             File::open(dir).and_then(|f| f.sync_all()).map_err(io)?;
         }
-        let mut events = HashSet::new();
-        let mut denied = HashSet::new();
+        let mut state = State {
+            file: None,
+            events: HashSet::new(),
+            operations: HashMap::new(),
+            denied: HashSet::new(),
+            repair: None,
+            #[cfg(any(test, feature = "test-support"))]
+            fail_next: false,
+        };
         if let Tail::Incomplete(offset) = scan(&mut file, cut, |r| {
             if r.action.edge() != workspace.is_none() || workspace.is_some() && r.wid != workspace {
                 return Err(CoreError::Invalid);
             }
-            if events.insert(r.event_id.clone()) {
-                r.deny(&mut denied)
-            }
+            state.index(r);
             Ok(())
         })? {
             file.set_len(offset)
@@ -284,17 +304,11 @@ impl ProtectionLog {
             eprintln!("WARN: truncated incomplete final protection record");
         }
         file.sync_all().map_err(io)?;
+        state.file = Some(file);
         Ok(Self {
             cut,
             workspace,
-            state: Arc::new(Lock::new(State {
-                file: Some(file),
-                events,
-                denied,
-                repair: None,
-                #[cfg(any(test, feature = "test-support"))]
-                fail_next: false,
-            })),
+            state: Arc::new(Lock::new(state)),
         })
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -306,6 +320,7 @@ impl ProtectionLog {
                 file: None,
                 denied: HashSet::new(),
                 events: HashSet::new(),
+                operations: HashMap::new(),
                 repair: None,
                 fail_next: false,
             })),
@@ -317,6 +332,22 @@ impl ProtectionLog {
     }
     pub fn cut_id(&self) -> Uuid {
         self.cut
+    }
+    /// Durable intents, including operations that crashed before PG commit.
+    /// Absence of a receipt while PG is offline is not proof of deletion.
+    pub fn operation(&self, wid: Uuid, operation_id: &str) -> Result<Vec<Record>> {
+        if self.workspace.is_some_and(|scope| scope != wid) {
+            return Err(CoreError::Forbidden);
+        }
+        if wid.is_nil() || !valid_id(operation_id) {
+            return Err(CoreError::Invalid);
+        }
+        let state = self.state.lock().map_err(|_| CoreError::Busy)?;
+        Ok(state
+            .operations
+            .get(&(wid, operation_id.to_owned()))
+            .cloned()
+            .unwrap_or_default())
     }
     pub fn check(&self, object: &str) -> Result<()> {
         if self
@@ -422,13 +453,44 @@ impl ProtectionLog {
                 return Err(CoreError::Busy);
             }
             for r in records {
-                r.deny(&mut state.denied);
-                state.events.insert(r.event_id);
+                state.index(r);
             }
             Ok(())
         })
         .await
         .map_err(|_| CoreError::Busy)?
+    }
+}
+impl crate::postgres::PgRead {
+    /// Only return durable records with a matching committed seal in this
+    /// workspace and cut. A database failure remains an error.
+    pub async fn committed_protections(
+        &mut self,
+        log: &ProtectionLog,
+        operation_id: &str,
+    ) -> Result<Vec<Record>> {
+        let mut records = log.operation(self.context().wid(), operation_id)?;
+        let ids: Vec<_> = records.iter().map(|r| &r.event_id).collect();
+        let table = if log.workspace.is_some() {
+            "app.protection_commit"
+        } else {
+            "control.protection_commit"
+        };
+        let query = format!(
+            "SELECT event_id FROM {table} WHERE wid=app.current_wid() AND cut_id=$1
+            AND operation_id=$2 AND sealed AND event_id=ANY($3)"
+        );
+        let sealed: HashSet<String> = sqlx::query_scalar(&query)
+            .bind(log.cut)
+            .bind(operation_id)
+            .bind(ids)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .collect();
+        records.retain(|record| sealed.contains(&record.event_id));
+        Ok(records)
     }
 }
 impl PgWrite {
@@ -562,6 +624,7 @@ mod commit_tests {
             log.fail_once();
             assert_eq!(tx.protect_changes(&log,"op1",changes.clone()).await,Err(CoreError::Busy));
             assert!(tx.commit().await.is_err());
+            assert!(log.operation(db.wid,"op1").unwrap().is_empty());
             let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.users WHERE id='undo'").fetch_one(&db.admin).await.unwrap();
             assert_eq!(n,0);
             let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -569,12 +632,21 @@ mod commit_tests {
             drop(tx);
             let tx=store.write(&ctx,&fence).await.unwrap();
             tx.commit_protected(&log,"op1",changes).await.unwrap();
+            assert!(log.operation(Uuid::new_v4(),"op1").is_err());
+            assert_eq!(log.operation(db.wid,"before-crash").unwrap().len(),5);
+            let mut read=store.read(&ctx).await.unwrap();
+            assert!(read.committed_protections(&log,"before-crash").await.unwrap().is_empty());
+            assert_eq!(read.committed_protections(&log,"op1").await.unwrap().len(),5);
+            drop(read);
             let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.protection_commit WHERE sealed AND operation_id='op1'").fetch_one(&db.admin).await.unwrap();
             assert_eq!(n,5);
             let aborted:i64=sqlx::query_scalar("SELECT count(*) FROM app.protection_commit WHERE operation_id='before-crash'").fetch_one(&db.admin).await.unwrap();
             assert_eq!(aborted,0);
             let path=ProtectionLog::path(&dir,db.cut,Some(db.wid));
             drop(log);drop(public);
+            let reopened=ProtectionLog::open_existing(&dir,db.cut,Some(db.wid)).unwrap();
+            assert_eq!(reopened.operation(db.wid,"op1").unwrap().len(),5);
+            drop(reopened);
             let mut file=File::open(&path).unwrap();
             let mut objects=Vec::new();
             let tail=scan(&mut file,db.cut,|r|{objects.push(r);Ok(())}).unwrap();
