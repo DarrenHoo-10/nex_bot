@@ -588,6 +588,24 @@ async fn lost_multipart_and_delete_replies_recover_without_reencrypting() {
         let stopped = run();
         stopped.stop.cancel();
         objects::drain(stopped).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let pending = tx.claim_object(&put).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        objects::execute(&app, &ctx, &f, &files, oss, pending, &stop)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&put)
+                .await
+                .unwrap(),
+            Some(EffectState::Ready)
+        );
         assert!(server.puts.lock().unwrap().is_empty());
         objects::drain(run()).await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
@@ -774,6 +792,25 @@ async fn blocked_uploads_do_not_starve_probes_or_deletions() {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(tx.unknown_objects(at + 59999).await.unwrap().is_empty());
         assert_eq!(tx.unknown_objects(at + 60000).await.unwrap().len(), 16);
+        tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.attachment_probe SET checks=8,next_check=0",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(tx.unknown_objects(now_ms()).await.unwrap().is_empty());
+        let key = object_effect(PUT, "12").unwrap();
+        tx.resume_object_probe(&key).await.unwrap();
+        let resumed = tx.unknown_objects(now_ms()).await.unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].payload_ref, "12");
+        assert_eq!(
+            tx.effect_state(&key).await.unwrap(),
+            Some(EffectState::Unknown)
+        );
     }
     isolated(run).await
 }

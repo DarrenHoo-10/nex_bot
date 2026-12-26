@@ -83,19 +83,20 @@ impl PgWrite {
     /// remain unknown, but give all later rows a turn even after restart.
     pub async fn unknown_objects(&mut self, at: i64) -> Result<Vec<Attempt>> {
         let w = self.context().wid();
+        let boot = self.fence().owner_boot();
         let rows=sqlx::query_as::<_,(String,uuid::Uuid,String,String)>("WITH batch AS (
           SELECT o.wid,o.effect_key,o.attempt_id,o.kind,o.payload_ref,
-          CASE WHEN p.attempt_id=o.attempt_id THEN p.checks+1 ELSE 1 END n
+          CASE WHEN p.attempt_id=o.attempt_id AND p.owner_boot=$3 THEN p.checks+1 ELSE 1 END n
           FROM app.outbox o LEFT JOIN app.attachment_probe p USING(wid,effect_key)
           WHERE o.wid=$1 AND o.kind IN ('attachment.put','attachment.delete') AND o.state='unknown'
-          AND (p.attempt_id IS DISTINCT FROM o.attempt_id OR p.next_check<=$2)
+          AND (p.attempt_id IS DISTINCT FROM o.attempt_id OR (p.next_check<=$2 AND (p.checks<8 OR p.owner_boot IS DISTINCT FROM $3)))
           ORDER BY p.next_check NULLS FIRST,o.due_at,o.effect_key LIMIT 16 FOR UPDATE OF o SKIP LOCKED
         ), reserved AS (
-          INSERT INTO app.attachment_probe(wid,effect_key,attempt_id,checks,next_check)
-          SELECT wid,effect_key,attempt_id,n,$2+60000*least(60,1<<least(6,n-1)) FROM batch
-          ON CONFLICT(wid,effect_key) DO UPDATE SET checks=excluded.checks,next_check=excluded.next_check,attempt_id=excluded.attempt_id
+          INSERT INTO app.attachment_probe(wid,effect_key,attempt_id,checks,next_check,owner_boot)
+          SELECT wid,effect_key,attempt_id,n,$2+60000*least(60,1<<least(6,n-1)),$3 FROM batch
+          ON CONFLICT(wid,effect_key) DO UPDATE SET checks=excluded.checks,next_check=excluded.next_check,attempt_id=excluded.attempt_id,owner_boot=$3
         ) SELECT effect_key,attempt_id,kind,payload_ref FROM batch")
-        .bind(w).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
+        .bind(w).bind(at).bind(boot).fetch_all(self.connection()).await.map_err(db_error)?;
         rows.into_iter()
             .map(|(k, attempt_id, kind, payload_ref)| {
                 Ok(Attempt {
@@ -106,6 +107,21 @@ impl PgWrite {
                 })
             })
             .collect()
+    }
+    pub async fn resume_object_probe(&mut self, key: &EffectKey) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("UPDATE app.attachment_probe SET checks=0,next_check=0 WHERE wid=$1 AND effect_key=$2 AND checks>=8")
+            .bind(w).bind(key.as_str()).execute(self.connection()).await.map_err(db_error)?;
+        self.notify_on_commit("attachments.archive");
+        Ok(())
+    }
+    pub async fn release_object_claim(&mut self, a: &Attempt) -> Result<()> {
+        let w = self.context().wid();
+        let epoch = self.fence().epoch() as i64;
+        sqlx::query("UPDATE app.outbox SET state='ready',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL
+         WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND state='claimed' AND kind IN ('attachment.put','attachment.delete')")
+            .bind(w).bind(a.key.as_str()).bind(a.attempt_id).bind(epoch).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
     }
     pub async fn finish_probe(&mut self, a: &Attempt) -> Result<()> {
         let w = self.context().wid();

@@ -67,10 +67,17 @@ pub(super) async fn persist(
                 Err(denied())
             };
         }
-        let Some((effect, due, false)) = read.active_upload(&key).await? else {
+        let Some((effect, due, unknown)) = read.active_upload(&key).await? else {
             return Err(bad("附件上传校验失败"));
         };
         drop(read);
+        if unknown {
+            // Only restart read-only receipt discovery on explicit demand.
+            let mut tx = store.write(ctx, fence).await?;
+            tx.resume_object_probe(&effect).await?;
+            tx.commit().await?;
+            return Err(bad("附件上传结果待核对，请稍后重试"));
+        }
         if due {
             let mut tx = store.write(ctx, fence).await?;
             if let Some(attempt) = tx.claim_object(&effect).await? {
@@ -98,6 +105,7 @@ async fn attempt_io(
     files: &Files,
     oss: &oss::Oss,
     a: &Attempt,
+    issued: &mut bool,
 ) -> Result<Applied> {
     let store = app.store()?;
     let key = &a.payload_ref;
@@ -109,6 +117,7 @@ async fn attempt_io(
         }
         drop(tx);
         store.validate(ctx, fence).await?;
+        *issued = true;
         return Ok(match oss.delete(key).await? {
             200..=299 | 404 => Applied::Deleted,
             400..=499 => Applied::Retry,
@@ -168,6 +177,7 @@ async fn attempt_io(
     };
     let digest = hash(&ciphertext);
     store.validate(ctx, fence).await?;
+    *issued = true;
     match oss.put(key, ciphertext.into_bytes()).await? {
         200..=299 | 409 => {}
         400..=499 => return Ok(Applied::Retry),
@@ -189,14 +199,25 @@ pub(super) async fn execute(
 ) -> Result<()> {
     let store = app.store()?;
     let mut tx = store.write(ctx, fence).await?;
+    if stop.is_cancelled() || app.shutdown.is_cancelled() {
+        tx.release_object_claim(&a).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
     tx.sending_for(&a, Duration::from_secs(300)).await?;
     tx.commit().await?;
+    let mut issued = false;
     let result = tokio::select! {
         biased;
-        ()=stop.cancelled()=>Applied::Unknown,
-        ()=app.shutdown.cancelled()=>Applied::Unknown,
-        r=attempt_io(app,ctx,fence,files,oss,&a)=>r.unwrap_or(Applied::Unknown),
+        ()=stop.cancelled()=>None,
+        ()=app.shutdown.cancelled()=>None,
+        r=attempt_io(app,ctx,fence,files,oss,&a,&mut issued)=>r.ok(),
     };
+    let result = result.unwrap_or(if issued {
+        Applied::Unknown
+    } else {
+        Applied::Retry
+    });
     let mut tx = store.write(ctx, fence).await?;
     let key = &a.payload_ref;
     let outcome = match result {
