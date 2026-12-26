@@ -49,6 +49,7 @@ private data class LoginProjection(
     val sms: Repository.SmsCode?,
     val browserLogin: String?,
     val choiceProvider: String?,
+    val choiceDisplay: String?,
 )
 
 private fun Repository.UiState.toRootProjection(): RootProjection = RootProjection(
@@ -71,6 +72,7 @@ private fun Repository.UiState.toLoginProjection(): LoginProjection = LoginProje
     sms = sms,
     browserLogin = browserLogin,
     choiceProvider = choiceProvider,
+    choiceDisplay = choiceDisplay,
 )
 
 @Composable
@@ -124,11 +126,13 @@ private fun LoginRoute(repository: Repository) {
             sms = login.sms,
             browserLogin = login.browserLogin,
             choiceProvider = login.choiceProvider,
+            choiceDisplay = login.choiceDisplay,
         )
     }
     ConnectScreen(
         loginState,
         onLogin = repository::login,
+        onContinueEmail = repository::continueEmail,
         onRequestRegistrationCode = repository::requestRegistrationCode,
         onRegisterEmail = repository::registerEmail,
         onResetAuthForm = repository::resetAuthForm,

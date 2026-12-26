@@ -13,9 +13,11 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -71,29 +73,76 @@ class CoreClient(
 
     suspend fun identity(): IdentityInfo = get("/api/client/identity", IdentityInfo.serializer())
 
-    suspend fun requestRegistrationCode(email: String, invite: String? = null) {
-        val body = buildJsonObject {
-            put("email", email)
-            if (invite != null) put("invite", invite)
+    /** Asks Core whether [email] should sign in with a password or create a new account (sending a code). */
+    suspend fun continueEmail(email: String): EmailContinueResult {
+        val response = execute("POST", "/api/auth/email/continue", jsonBody("email" to email), bearer = null)
+        val body = decode(response, JsonObject.serializer())
+        return try {
+            withContext(Dispatchers.Default) {
+                require(response.code == 200)
+                val returnedEmail = body["email"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { email.trim() }
+                when (body["status"]?.jsonPrimitive?.contentOrNull) {
+                    "login" -> EmailContinueResult.Login(email = returnedEmail)
+                    "register" -> {
+                        val resend = body["resendAfterSeconds"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: 60
+                        EmailContinueResult.Register(email = returnedEmail, resendAfterSeconds = resend)
+                    }
+                    else -> error("unexpected email continue status")
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw CoreException(response.code, "服务器返回了无法解析的数据")
         }
-        postRegistration("/api/auth/register/code", body, 202, "accepted")
     }
 
-    suspend fun registerEmail(displayName: String, email: String, code: String, password: String, invite: String? = null) {
-        val body = buildJsonObject {
-            put("displayName", displayName)
-            put("email", email)
-            put("code", code)
-            put("password", password)
-            if (invite != null) put("invite", invite)
+    suspend fun requestRegistrationCode(email: String) {
+        val response = execute("POST", "/api/auth/register/code", jsonBody("email" to email), bearer = null)
+        if (response.code != 202 || decode(response, JsonObject.serializer())["status"] != JsonPrimitive("accepted")) {
+            throw CoreException(response.code, "服务器返回了无效的注册结果")
         }
-        postRegistration("/api/auth/register", body, 201, "registered")
     }
 
-    /** A registration acknowledgement never establishes or replaces a session. */
-    private suspend fun postRegistration(path: String, body: JsonObject, expectedCode: Int, expectedStatus: String) {
-        val response = execute("POST", path, body.toString(), bearer = null)
-        if (response.code != expectedCode || decode(response, JsonObject.serializer())["status"] != JsonPrimitive(expectedStatus)) {
+    /** Creates an email account with auto-login enabled; never sends or modifies the current bearer here. */
+    suspend fun registerEmail(
+        email: String,
+        code: String,
+        password: String,
+        passwordConfirm: String,
+        name: String,
+        clientInstanceId: String? = null,
+    ): EmailRegisterResult {
+        val payload = jsonBody(
+            "email" to email,
+            "code" to code,
+            "password" to password,
+            "passwordConfirm" to passwordConfirm,
+            "autoLogin" to true,
+            "name" to name,
+            "clientInstanceId" to clientInstanceId,
+        )
+        val response = execute("POST", "/api/auth/register", payload, bearer = null)
+        val body = decode(response, JsonObject.serializer())
+        return try {
+            withContext(Dispatchers.Default) {
+                require(response.code == 201)
+                require(body["status"]?.jsonPrimitive?.contentOrNull == "registered")
+                val autoLoginFailed = body["autoLoginFailed"]?.jsonPrimitive?.booleanOrNull == true
+                val hasToken = !body["token"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+                if (autoLoginFailed || !hasToken) {
+                    EmailRegisterResult.AutoLoginFailed
+                } else {
+                    val session = CoreJson.decodeFromJsonElement(SessionInfo.serializer(), body).also {
+                        require(it.token.isNotBlank() && it.sessionId.isNotBlank())
+                    }
+                    val needsNickname = body["needsNickname"]?.jsonPrimitive?.booleanOrNull ?: true
+                    EmailRegisterResult.SignedIn(session = session, needsNickname = needsNickname)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             throw CoreException(response.code, "服务器返回了无效的注册结果")
         }
     }

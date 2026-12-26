@@ -3,6 +3,8 @@ package com.nexorai.nexbot.sync
 import com.nexorai.nexbot.core.ApprovalRow
 import com.nexorai.nexbot.core.CoreClient
 import com.nexorai.nexbot.core.CoreException
+import com.nexorai.nexbot.core.EmailContinueResult
+import com.nexorai.nexbot.core.EmailRegisterResult
 import com.nexorai.nexbot.core.LiveFrame
 import com.nexorai.nexbot.core.WorkspaceTransport
 import com.nexorai.nexbot.data.ConnectionStore
@@ -55,6 +57,7 @@ class RepositoryTest {
         private var pendingCleanup: Set<String> = emptySet()
         private val notificationPrefs = mutableMapOf<String, Boolean>()
         @Volatile var failClearCommit = false
+        @Volatile var failSave = false
         val atomicClearCalls = AtomicInteger(0)
 
         override fun loadNotificationPreference(scopeKey: String): Boolean? =
@@ -90,6 +93,7 @@ class RepositoryTest {
         override fun load(): StoredConnection? = saved
 
         override fun save(connection: StoredConnection) {
+            if (failSave) throw java.io.IOException("local credential storage failed")
             saved = connection
         }
 
@@ -322,21 +326,130 @@ class RepositoryTest {
     // ---- tests -----------------------------------------------------------
 
     @Test
-    fun `email registration validates the chosen Core without starting login or saving a connection`() = runBlocking {
+    fun `email continue and registration validate Core and handle auto-login and fallback`() = runBlocking {
         val repo = repository()
         for (bad in listOf("http://public.example.test", origin() + "/workspace", origin() + "?token=bad")) {
-            assertFailsWith<CoreException> { repo.requestRegistrationCode(bad, "new@example.test", null) }
-            assertFailsWith<CoreException> { repo.registerEmail(bad, "林", "new@example.test", "012345", "synthetic", null) }
+            assertFailsWith<CoreException> { repo.continueEmail(bad, "new@example.test") }
+            assertFailsWith<CoreException> { repo.requestRegistrationCode(bad, "new@example.test") }
+            assertFailsWith<CoreException> {
+                repo.registerEmail(bad, "new@example.test", "012345", "synthetic", "synthetic")
+            }
         }
         assertEquals(0, server.requestCount)
-        val initial = repo.state.value
+
+        repo.start()
+        await(repo) { it.phase == Repository.Phase.Login }
+
+        fixture.enqueue(json("""{"status":"login","email":"old@example.test"}"""))
+        assertEquals(
+            EmailContinueResult.Login("old@example.test"),
+            repo.continueEmail(origin(), " old@example.test "),
+        )
+
+        fixture.enqueue(json("""{"status":"register","email":"new@example.test","resendAfterSeconds":60}"""))
+        assertEquals(
+            EmailContinueResult.Register("new@example.test", 60),
+            repo.continueEmail(origin() + "/", "new@example.test"),
+        )
+
         fixture.enqueue(json("""{"status":"accepted"}""").setResponseCode(202))
-        fixture.enqueue(json("""{"status":"registered"}""").setResponseCode(201))
-        repo.requestRegistrationCode(origin() + "/", "new@example.test", null)
-        repo.registerEmail(origin(), "林", "new@example.test", "012345", "synthetic", null)
-        assertEquals(2, server.requestCount)
-        assertEquals(initial, repo.state.value)
+        repo.requestRegistrationCode(origin(), "new@example.test")
+
+        // Fallback when auto-login fails: stays on Login without persisting credentials.
+        fixture.enqueue(json(identityBody()))
+        fixture.enqueue(json("""{"status":"registered","autoLoginFailed":true}""").setResponseCode(201))
+        val fallback = repo.registerEmail(origin(), "new@example.test", "012345", "synthetic", "synthetic")
+        assertEquals(EmailRegisterResult.AutoLoginFailed, fallback)
+        assertEquals(Repository.Phase.Login, repo.state.value.phase)
+        assertFalse(repo.state.value.busy)
         assertNull(store.saved)
+
+        // Normal registration with auto-login: saves connection and enters Ready.
+        fixture.enqueue(json(identityBody()))
+        fixture.enqueue(
+            json("""{"status":"registered","token":"token-reg","sessionId":"s-reg","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"needsNickname":true}""")
+                .setResponseCode(201),
+        )
+        fixture.enqueue(json(stateBody(bots = listOf(bot("bot-1", "Ada")))))
+        val signedIn = repo.registerEmail(origin(), " new@example.test ", "654321", "synthetic", "synthetic")
+        assertTrue(signedIn is EmailRegisterResult.SignedIn)
+        signedIn as EmailRegisterResult.SignedIn
+        assertTrue(signedIn.needsNickname)
+        await(repo) { it.phase == Repository.Phase.Ready && it.bots.any { bot -> bot.id == "bot-1" } }
+        assertEquals("token-reg", store.saved?.token)
+        assertEquals("new@example.test", store.saved?.account)
+        assertEquals("core-1", store.saved?.publicCoreId)
+        repo.close()
+    }
+
+    @Test
+    fun `registerEmail separates post-registration local failures from registration errors and keeps coreId check`() = runBlocking {
+        // 1. Core identity mismatch still fails as a security error.
+        val repo1 = repository()
+        try {
+            repo1.start()
+            await(repo1) { it.phase == Repository.Phase.Login }
+            fixture.enqueue(json(identityBody()))
+            fixture.enqueue(
+                json("""{"status":"registered","token":"token-reg","sessionId":"s-reg","coreId":"wrong-core","expiresAt":${System.currentTimeMillis() + 3_600_000},"needsNickname":true}""")
+                    .setResponseCode(201),
+            )
+            val mismatch = assertFailsWith<CoreException> {
+                repo1.registerEmail(origin(), "new@example.test", "123456", "synthetic", "synthetic")
+            }
+            assertEquals("Core 身份在登录期间发生变化", mismatch.message)
+            assertFalse(repo1.state.value.busy)
+            assertNull(store.saved)
+        } finally {
+            repo1.close()
+        }
+
+        // 2. Local credential save failure after 201 registered returns LocalLoginFailed (not raw exception).
+        store.failSave = true
+        val repo2 = repository()
+        try {
+            repo2.start()
+            await(repo2) { it.phase == Repository.Phase.Login }
+            fixture.enqueue(json(identityBody()))
+            fixture.enqueue(
+                json("""{"status":"registered","token":"token-reg","sessionId":"s-reg","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"needsNickname":true}""")
+                    .setResponseCode(201),
+            )
+            val saveFailed = repo2.registerEmail(origin(), "new@example.test", "123456", "synthetic", "synthetic")
+            assertTrue(saveFailed is EmailRegisterResult.LocalLoginFailed)
+            saveFailed as EmailRegisterResult.LocalLoginFailed
+            assertFalse(saveFailed.needsCleanupRetry)
+            assertEquals(Repository.Phase.Login, repo2.state.value.phase)
+            assertFalse(repo2.state.value.busy)
+            assertNull(store.saved)
+        } finally {
+            store.failSave = false
+            repo2.close()
+        }
+
+        // 3. Pending previous-account cleanup failure after 201 registered returns LocalLoginFailed with cleanup retry.
+        store.savePendingCleanupNamespaces(setOf("stale-prev-ns"))
+        val repo3 = repository(onClearWorkspaceData = { _, _ -> false })
+        try {
+            repo3.start()
+            await(repo3) { it.phase == Repository.Phase.Login }
+            fixture.enqueue(json(identityBody()))
+            fixture.enqueue(
+                json("""{"status":"registered","token":"token-reg","sessionId":"s-reg","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000},"needsNickname":true}""")
+                    .setResponseCode(201),
+            )
+            val cleanupFailed = repo3.registerEmail(origin(), "new@example.test", "123456", "synthetic", "synthetic")
+            assertTrue(cleanupFailed is EmailRegisterResult.LocalLoginFailed)
+            cleanupFailed as EmailRegisterResult.LocalLoginFailed
+            assertTrue(cleanupFailed.needsCleanupRetry)
+            assertTrue(repo3.state.value.hasPendingCleanupRetry)
+            assertEquals(Repository.Phase.Login, repo3.state.value.phase)
+            assertFalse(repo3.state.value.busy)
+            assertNull(store.saved)
+        } finally {
+            store.savePendingCleanupNamespaces(emptySet())
+            repo3.close()
+        }
     }
 
     @Test
@@ -425,6 +538,7 @@ class RepositoryTest {
         await(repo) { it.sms != null }
         repo.verifySmsCode(origin(), "13800000000", "123456")
         val choice = await(repo) { it.choiceProvider == "phone" }
+        assertEquals("+86 138****0000", choice.choiceDisplay)
         assertNull(choice.sms)
         assertNull(store.saved)
 
@@ -432,12 +546,15 @@ class RepositoryTest {
         repo.linkAccount("owner@example.test", "wrong")
         val refused = await(repo) { it.error != null && !it.busy }
         assertEquals("phone", refused.choiceProvider)
+        assertEquals("+86 138****0000", refused.choiceDisplay)
         assertEquals("邮箱或密码错误", refused.error)
         assertNull(store.saved)
         fixture.enqueue(json(sessionBody()))
         fixture.enqueue(json(stateBody()))
         repo.linkAccount(" owner@example.test ", " synthetic password ")
-        assertNull(await(repo) { it.phase == Repository.Phase.Ready }.choiceProvider)
+        val ready = await(repo) { it.phase == Repository.Phase.Ready }
+        assertNull(ready.choiceProvider)
+        assertNull(ready.choiceDisplay)
         assertEquals("owner@example.test", store.saved?.account)
         assertEquals("token-1", store.saved?.token)
         val requests = requestsFor("/api/auth/", wanted = 4)
@@ -450,6 +567,42 @@ class RepositoryTest {
             )
         }
         repo.close()
+    }
+
+    @Test
+    fun `phone choiceDisplay reflects verified phone B instead of expired connection phone A and clears on cancel`() = runBlocking {
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            account = "+86 13800138000",
+            token = "expired-token",
+            sessionId = "s-old",
+            expiresAt = 1L,
+        )
+        val repo = repository()
+        try {
+            repo.start()
+            val expired = await(repo) { it.phase == Repository.Phase.Login }
+            assertEquals("+86 13800138000", expired.connection?.account)
+
+            fixture.enqueue(json(identityBody("""["password","sms"]""")))
+            fixture.enqueue(json("""{"transactionId":"tx-s","bindingToken":"bind-s","stepId":"step-s","challenge":"sms_otp"}"""))
+            fixture.enqueue(json(choiceBody("phone")))
+
+            repo.sendSmsCode(origin(), "13900139999")
+            await(repo) { it.sms != null }
+            repo.verifySmsCode(origin(), "13900139999", "123456")
+
+            val choice = await(repo) { it.choiceProvider == "phone" }
+            assertEquals("+86 13800138000", choice.connection?.account)
+            assertEquals("+86 139****9999", choice.choiceDisplay)
+
+            repo.cancelAccountChoice()
+            val cleared = await(repo) { it.choiceProvider == null }
+            assertNull(cleared.choiceDisplay)
+        } finally {
+            repo.close()
+        }
     }
 
     @Test

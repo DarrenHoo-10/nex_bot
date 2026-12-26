@@ -78,6 +78,37 @@ data class SessionInfo(
     val version: Int = 1,
 ) : LoginResult
 
+/** `POST /api/auth/email/continue`: whether an email enters password login or account creation. */
+sealed interface EmailContinueResult {
+    val email: String
+
+    data class Login(override val email: String) : EmailContinueResult
+
+    data class Register(
+        override val email: String,
+        val resendAfterSeconds: Int = 60,
+    ) : EmailContinueResult
+}
+
+/** `POST /api/auth/register` with `autoLogin: true`: either a live session or a fallback to password login. */
+sealed interface EmailRegisterResult {
+    data class SignedIn(
+        val session: SessionInfo,
+        val needsNickname: Boolean = true,
+    ) : EmailRegisterResult
+
+    data object AutoLoginFailed : EmailRegisterResult
+
+    /**
+     * Core returned `201 registered` (the account now exists), but completing the
+     * local login failed (e.g. previous-account cleanup timeout or local storage error).
+     */
+    data class LocalLoginFailed(
+        val message: String,
+        val needsCleanupRetry: Boolean = false,
+    ) : EmailRegisterResult
+}
+
 @Serializable
 data class ResumedSession(
     val authenticated: Boolean = false,
