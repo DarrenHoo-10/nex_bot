@@ -1,6 +1,6 @@
 use super::*;
 use core_domain::legacy_digest::canonical;
-use organizer::{Answers, Check};
+use organizer::{Ack, Answers, Check, ErrorCode};
 
 impl PgWrite {
     async fn matching_task(&mut self, bot: &str, id: &str) -> Result<Option<Task>> {
@@ -15,7 +15,7 @@ impl PgWrite {
     async fn stir(&mut self, t: &Task, read: bool) -> Result<()> {
         sqlx::query(
             "UPDATE app.organizer_tasks SET first_at=$3,last_at=$4,position=$5,
-             is_read=is_read OR $6,errors=$7 WHERE wid=$1 AND id=$2 AND outcome IS NULL",
+             is_read=is_read OR $6,errors=ARRAY(SELECT jsonb_array_elements_text($7::jsonb)) WHERE wid=$1 AND id=$2 AND outcome IS NULL",
         )
         .bind(self.context().wid())
         .bind(&t.id)
@@ -23,7 +23,7 @@ impl PgWrite {
         .bind(t.last)
         .bind(t.position)
         .bind(read)
-        .bind(&t.errors)
+        .bind(json!(t.errors))
         .execute(self.connection())
         .await
         .map_err(db_error)?;
@@ -58,9 +58,9 @@ impl PgWrite {
 }
 
 impl Task {
-    fn note(&mut self, reason: &'static str) {
-        if self.errors.len() < 5 && !self.errors.iter().any(|s| s == reason) {
-            self.errors.push(prefix(reason, 160));
+    fn note(&mut self, code: ErrorCode) {
+        if self.errors.len() < 5 && !self.errors.contains(&code) {
+            self.errors.push(code);
         }
     }
 }
@@ -74,7 +74,7 @@ impl Item {
             .await
             .map_err(db_error)?;
         let check = owner.apply(tx, &self.bot, &self.source, value).await?;
-        if check != Check::Applied {
+        if !matches!(check, Check::Applied) {
             sqlx::query("ROLLBACK TO SAVEPOINT organizer_apply")
                 .execute(tx.connection())
                 .await
@@ -90,7 +90,7 @@ impl Item {
                     .await?
             }
             Check::Dropped => self.save(tx, "dropped", None).await?,
-            Check::Invalid(_) => {}
+            Check::Invalid(_) | Check::Correction { .. } => {}
         }
         Ok(check)
     }
@@ -128,11 +128,15 @@ impl PgWrite {
             WHERE r.wid=$1 AND r.task_id=$2 AND t.bot_id=$3 AND r.request_hash=$4")
             .bind(wid).bind(id).bind(bot).bind(&identity).fetch_optional(self.connection()).await.map_err(db_error)?;
         if let Some((hash, ack)) = prior {
-            return if hash == digest {
-                Ok(ack)
-            } else {
-                Err(CoreError::Conflict)
-            };
+            if hash != digest {
+                return Err(CoreError::Conflict);
+            }
+            // The original fixed-text wire ACK predates the code-only format.
+            if ack.get("ok").is_some() {
+                return Ok(ack);
+            }
+            let ack: Ack = serde_json::from_value(ack).map_err(|_| CoreError::Internal)?;
+            return Ok(ack.response(&chat, &[]));
         }
         let Some(mut t) = self.matching_task(bot, id).await? else {
             return Ok(closed());
@@ -144,10 +148,12 @@ impl PgWrite {
         }
         t.first.get_or_insert(at);
         t.last = at;
-        let mut errors = vec![];
-        let mut answers = Answers::parse(input).unwrap_or_else(|reason| {
-            t.note("无法解析");
-            errors.push(format!("提交内容无法解析：{reason}"));
+        let mut ack = Ack::default();
+        let mut details = Vec::new();
+        let mut answers = Answers::parse(input).unwrap_or_else(|failure| {
+            t.note(failure.code);
+            ack.issues.push((None, failure.code));
+            details.push(failure.detail());
             Answers::default()
         });
         let mut touched = false;
@@ -161,59 +167,42 @@ impl PgWrite {
                 touched = true;
                 continue;
             }
-            let reason = match answers.take(number) {
+            let (code, detail) = match answers.take(number) {
                 Ok(None) => continue,
-                Err(reason) => {
-                    if reason != "结果不是 JSON 对象" {
-                        t.note("无法解析")
-                    }
-                    reason
-                }
+                Err(failure) => (failure.code, failure.detail()),
                 Ok(Some(value)) => match item.apply(self, port, &value).await? {
                     Check::Applied | Check::Dropped => {
                         touched = true;
                         continue;
                     }
-                    Check::Invalid(reason) => {
-                        t.note(reason);
-                        reason
-                    }
+                    Check::Invalid(reason) => (ErrorCode::InvalidResult, reason.to_owned()),
+                    Check::Correction { code, detail } => (code, detail),
                 },
             };
+            t.note(code);
             touched = true;
             item.tries += 1;
             if i64::from(item.tries) >= organizer::TRIES {
                 item.save(self, "failed", None).await?;
             } else {
                 item.save(self, "open", None).await?;
-                errors.push(format!("第 {number} 件：{reason}"));
+                ack.issues.push((Some(number), code));
+                details.push(detail);
             }
         }
-        let remaining = items
+        ack.remaining = items
             .iter()
             .enumerate()
             .filter_map(|(i, r)| r.open.then_some(i + 1))
             .collect::<Vec<_>>();
-        let ack = if remaining.is_empty() {
+        if ack.remaining.is_empty() {
             self.finish_task(&t, "done", at).await?;
-            json!({"ok":true,"chatId":chat,"done":true,"message":"已收下，任务结束。"})
         } else {
             self.stir(&t, false).await?;
-            let numbers = remaining
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join("、");
-            let mut ack = json!({"ok":errors.is_empty(),"chatId":chat,"done":false,"remaining":remaining,
-                "message":format!("还差第 {numbers} 件，请继续交到本会话。")});
-            if !errors.is_empty() {
-                ack["errors"] = json!(errors)
-            }
-            ack
-        };
+        }
         // Legacy clients have no operation key: an unsuccessful correction is
         // a new try. Successful submissions and explicit keys are replayable.
-        if !key.is_empty() || touched && errors.is_empty() {
+        if !key.is_empty() || touched && ack.issues.is_empty() {
             sqlx::query(
                 "INSERT INTO app.organizer_receipts(wid,task_id,request_hash,input_hash,ack)
                 VALUES($1,$2,$3,$4,$5)",
@@ -222,11 +211,11 @@ impl PgWrite {
             .bind(id)
             .bind(identity)
             .bind(digest)
-            .bind(&ack)
+            .bind(json!(ack))
             .execute(self.connection())
             .await
             .map_err(db_error)?;
         }
-        Ok(ack)
+        Ok(ack.response(&chat, &details))
     }
 }

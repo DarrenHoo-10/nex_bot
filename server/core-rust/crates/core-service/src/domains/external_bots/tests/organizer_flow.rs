@@ -49,7 +49,8 @@ impl work::Organizer<PgWrite> for Fake {
         panic!("D22 must own the queue")
     }
     fn model<'a>(&'a self, _: &'a mut PgWrite, _: work::Request<'a>) -> Pending<'a, Answer> {
-        panic!("no model expected")
+        assert!(!self.connected, "no model expected on an available lane");
+        Box::pin(async { Ok(Answer::Ready(json!({"pages":[]}))) })
     }
     fn receipt<'a>(
         &'a self,
@@ -93,8 +94,8 @@ async fn library_queue_worker_http_read_and_concurrent_duplicate_answers() {
         let state=AppState::new(CancellationToken::new(), Config {core_id:"fixture".into(),now:SystemTime::now},
             store.clone(),Arc::new(Owner(db.wid,Principal::ExternalBot("b".into()))))
             .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-            .with_service(External{port:Box::new(Fake),transport:Box::new(Fake),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
-        let workers=Workers(Box::new(Fake)).with_external(state.service::<External>().unwrap(),|lane|(lane=="matters").then(||"b".into()));
+            .with_service(External{port:Box::new(Fake{connected:true}),transport:Box::new(Fake{connected:true}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+        let workers=Workers(Box::new(Fake{connected:true})).with_external(state.service::<External>().unwrap(),|lane|(lane=="matters").then(||"b".into()));
         let w=&*workers.0;
         assert!(w.organized("matters") && !w.organized("library:other"));
         let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -137,4 +138,72 @@ async fn library_queue_worker_http_read_and_concurrent_duplicate_answers() {
 }
 fn get_chat(inbox: &Value) -> &str {
     inbox["chats"][0]["chatId"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn unbound_organizer_selects_model_before_any_request_is_reserved() {
+    isolated(|db: Database| async move {
+        let store = db.store().await;
+        let ctx = context(db.wid, Principal::Job(organizer::JOB.into())).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let ext = Arc::new(External {
+            port: Box::new(Fake { connected: false }),
+            transport: Box::new(Fake { connected: false }),
+            origin: String::new(),
+            groups: None,
+            signals: Signals::default(),
+        });
+        let workers = Workers(Box::new(Fake { connected: false }))
+            .with_external(ext.clone(), |_| Some("b".into()));
+        let w = &*workers.0;
+        assert!(!w.organized("matters"));
+        assert!(!w.organized("library:b"));
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let data = json!({"turns":["本轮记录"]});
+        let request = work::Request {
+            instruction: "提取事实",
+            purpose: "nexagent-matters",
+            key: "one",
+            version: 7,
+            bot: "owner",
+            data: &data,
+        };
+        let reply = if w.organized("matters") {
+            w.inbox(&mut tx, request).await
+        } else {
+            w.model(&mut tx, request).await
+        };
+        assert!(matches!(reply.unwrap(), Answer::Ready(_)));
+        // A D27 caller that raced a disconnect can still fall back before admission.
+        let source = Source {
+            domain: organizer::Domain::Memory,
+            id: "two".into(),
+            version: 7,
+        };
+        let material = Material {
+            instruction: "提取事实".into(),
+            content: data.to_string(),
+        };
+        assert_eq!(
+            tx.organizer_enqueue(&*ext.port, "b", &source, &material)
+                .await
+                .unwrap(),
+            organizer::Receipt::TaskUndelivered
+        );
+        assert_eq!(tx.organizer_receipt(&source).await.unwrap(), None);
+        tx.commit().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.organizer_state")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    })
+    .await
 }

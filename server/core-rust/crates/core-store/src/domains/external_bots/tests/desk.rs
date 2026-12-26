@@ -79,8 +79,16 @@ impl Sources<PgWrite> for Adapter {
                 organizer::Check::Applied
             } else if answer["gone"] == true {
                 organizer::Check::Dropped
+            } else if let Some(line) = answer["line"].as_u64() {
+                organizer::Check::Correction {
+                    code: organizer::ErrorCode::InvalidReference,
+                    detail: format!("第 {line} 行的来源编号超出范围"),
+                }
             } else {
-                organizer::Check::Invalid("来源不存在")
+                organizer::Check::Correction {
+                    code: organizer::ErrorCode::MissingSource,
+                    detail: "来源不存在".into(),
+                }
             })
         })
     }
@@ -439,7 +447,7 @@ async fn correction_skip_replay_and_metadata_only_receipts() {
         assert_eq!(report["outcome"], "done");
         assert_eq!(report["accepted"], 2);
         assert_eq!(report["skipped"], 1);
-        assert_eq!(report["errors"], json!(["来源不存在"]));
+        assert_eq!(report["errors"], json!(["missing_source"]));
         assert!(report["pickedUpMs"].is_number());
         let mut tx = t.writer(&t.bot).await;
         let mut r = req(Op::SendChat, json!({"opKey":"new","text":{"skip":1}}));
@@ -464,6 +472,7 @@ async fn correction_skip_replay_and_metadata_only_receipts() {
             assert!(!rows.is_empty());
             assert!(rows.iter().all(|row| !row.contains("保密")
                 && !row.contains("提取事实")
+                && !row.contains("来源不存在")
                 && !row.contains("correction")));
         }
     })
@@ -477,8 +486,15 @@ async fn three_rejections_before_fallback_and_parse_errors_are_safe() {
         let t = Desk::setup(&db, &key).await;
         t.enqueue(&["a", "b"]).await;
         let chat = t.tick(true).await.unwrap();
-        let malformed = t.send(&chat, json!({"text":"条目内容"})).await;
+        let input = json!({"opKey":"bad-json","text":"{\n条目内容"});
+        let malformed = t.send(&chat, input.clone()).await;
         assert_eq!(malformed["ok"], false);
+        assert!(malformed["errors"][0].as_str().unwrap().contains("第 2 行"));
+        let replay = t.send(&chat, input).await;
+        assert_eq!(
+            replay["errors"],
+            json!(["提交内容无法解析：请检查 JSON 格式"])
+        );
         assert!(!malformed.to_string().contains("条目内容"));
         for i in 1..=3 {
             let ack = t.send(&chat, json!({"1":{},"2":false})).await;
@@ -490,7 +506,7 @@ async fn three_rejections_before_fallback_and_parse_errors_are_safe() {
         }
         assert_eq!(
             t.report(&chat).await["errors"],
-            json!(["无法解析", "来源不存在"])
+            json!(["invalid_json", "missing_source", "expected_object"])
         );
         assert!(
             !t.store
@@ -553,4 +569,79 @@ async fn revoked_version_cancel_expiry_and_failed_commit_do_not_apply() {
         assert_eq!(t.writes().await, original);
     })
     .await;
+}
+
+#[tokio::test]
+async fn correction_details_never_reach_the_task_report_or_replay_record() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let mut t = Desk::setup(&db, &key).await;
+        t.enqueue(&["one"]).await;
+        let chat = t.tick(true).await.unwrap();
+        let body = json!({"opKey":"check-detail","text":{"1":{"line":579}}});
+        let reply = t.send(&chat, body.clone()).await;
+        assert_eq!(
+            reply["errors"],
+            json!(["第 1 件：第 579 行的来源编号超出范围"])
+        );
+        t.restart(&db).await;
+        let replay = t.send(&chat, body).await;
+        assert_eq!(
+            replay["errors"],
+            json!(["第 1 件：引用无效，请核对来源编号"])
+        );
+        assert_eq!(replay["remaining"], reply["remaining"]);
+        let mut read = t.store.read(&t.job).await.unwrap();
+        let (codes, tries, record): (Vec<String>, i32, Value) = sqlx::query_as(
+            "SELECT t.errors,r.tries,a.ack FROM app.organizer_tasks t
+              JOIN app.organizer_requests r ON (t.wid,t.id)=(r.wid,r.task_id)
+              JOIN app.organizer_receipts a ON (t.wid,t.id)=(a.wid,a.task_id) WHERE t.id=$1",
+        )
+        .bind(&chat[5..])
+        .fetch_one(read.connection())
+        .await
+        .unwrap();
+        assert_eq!(tries, 1);
+        assert_eq!(codes, ["invalid_reference"]);
+        assert_eq!(
+            record,
+            json!({"remaining":[1],"issues":[[1,"invalid_reference"]]})
+        );
+        drop(read);
+        assert_eq!(
+            t.send(&chat, json!({"1":{"good":true}})).await["done"],
+            true
+        );
+        assert_eq!(
+            t.report(&chat).await["errors"],
+            json!(["invalid_reference"])
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn source_withdrawn_during_validation_does_not_start_a_rest_period() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        t.enqueue(&["one"]).await;
+        let chat = t.tick(true).await.unwrap();
+        let before = t.writes().await;
+        let reply = t.send(&chat, json!({"1":{"gone":true}})).await;
+        assert_eq!(reply["done"], true);
+        assert_eq!(t.writes().await, before);
+        assert_eq!(t.status("one").await, RequestDropped);
+        assert_eq!(t.report(&chat).await["outcome"], "dropped");
+        assert!(
+            t.store
+                .read(&t.job)
+                .await
+                .unwrap()
+                .organizer_available("b")
+                .await
+                .unwrap()
+        );
+    })
+    .await
 }

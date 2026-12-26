@@ -23,7 +23,7 @@ struct Task {
     first: Option<i64>,
     last: i64,
     position: i64,
-    errors: Vec<String>,
+    errors: Vec<organizer::ErrorCode>,
 }
 impl Task {
     fn deadline(&self) -> (i64, &'static str) {
@@ -120,7 +120,7 @@ impl PgWrite {
             return receipt(&state);
         }
         if port.organizer(source.domain).is_none() {
-            return Err(CoreError::MissingService);
+            return Ok(Receipt::TaskUndelivered);
         }
         if !self.organizer_available(bot).await? {
             return Ok(Receipt::TaskUndelivered);
@@ -239,7 +239,7 @@ impl PgWrite {
     }
     async fn active_task(&mut self) -> Result<Option<Task>> {
         Ok(sqlx::query_as(
-            "SELECT id,bot_id,created_at,first_at,last_at,position,errors
+            "SELECT id,bot_id,created_at,first_at,last_at,position,to_jsonb(errors)
             FROM app.organizer_tasks WHERE wid=$1 AND outcome IS NULL",
         )
         .bind(self.context().wid())
@@ -253,7 +253,10 @@ impl PgWrite {
             first,
             last,
             position,
-            errors,
+            // A pending task from a previous build may carry legacy strings.
+            // Only allowlisted codes can be written back or audited.
+            errors: serde_json::from_value(errors)
+                .unwrap_or_else(|_| vec![organizer::ErrorCode::InvalidResult]),
         }))
     }
     async fn has_open(&mut self, t: &Task) -> Result<bool> {
@@ -271,28 +274,35 @@ impl PgWrite {
     }
     async fn finish_task(&mut self, t: &Task, outcome: &str, now: i64) -> Result<()> {
         let wid = self.context().wid();
-        let (requests, tokens, accepted, skipped): (i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT count(*),sum(tokens)::bigint,
-            count(*) FILTER(WHERE status='accepted'),count(*) FILTER(WHERE status='skipped')
+        let (requests, tokens, accepted, skipped, dropped): (i64, i64, i64, i64, i64) =
+            sqlx::query_as(
+                "SELECT count(*),sum(tokens)::bigint,
+            count(*) FILTER(WHERE status='accepted'),count(*) FILTER(WHERE status='skipped'),
+            count(*) FILTER(WHERE status='dropped')
             FROM app.organizer_requests WHERE wid=$1 AND task_id=$2",
-        )
-        .bind(wid)
-        .bind(&t.id)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?;
+            )
+            .bind(wid)
+            .bind(&t.id)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+        let outcome = if dropped == requests {
+            "dropped"
+        } else {
+            outcome
+        };
         let report = json!({"taskId":t.id,"outcome":outcome,"requests":requests,"tokens":tokens,
             "accepted":accepted,"skipped":skipped,"errors":t.errors,
             "pickedUpMs":t.first.map(|at|at-t.created),"tookMs":now-t.created});
         sqlx::query(
-            "UPDATE app.organizer_tasks SET outcome=$3,report=$4,errors=$5,first_at=$6,last_at=$7
+            "UPDATE app.organizer_tasks SET outcome=$3,report=$4,errors=ARRAY(SELECT jsonb_array_elements_text($5::jsonb)),first_at=$6,last_at=$7
             WHERE wid=$1 AND id=$2 AND outcome IS NULL",
         )
         .bind(wid)
         .bind(&t.id)
         .bind(outcome)
         .bind(report)
-        .bind(&t.errors)
+        .bind(json!(t.errors))
         .bind(t.first)
         .bind(t.last)
         .execute(self.connection())

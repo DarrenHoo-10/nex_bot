@@ -36,12 +36,83 @@ pub enum Receipt {
     RequestDropped,
 }
 
-/// A rejection may carry only a fixed, non-sensitive validation message.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The only rejection information that may be retained for a task or ACK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidJson,
+    InvalidStructure,
+    ExpectedObject,
+    MissingSource,
+    InvalidReference,
+    InvalidResult,
+}
+
+impl ErrorCode {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InvalidJson => "请检查 JSON 格式",
+            Self::InvalidStructure => "模型未返回有效结构",
+            Self::ExpectedObject => "结果不是 JSON 对象",
+            Self::MissingSource => "来源不存在",
+            Self::InvalidReference => "引用无效，请核对来源编号",
+            Self::InvalidResult => "格式错误",
+        }
+    }
+}
+
+/// No Debug or serialization: a validation detail belongs only in the
+/// current bot response. Never echo source text, credentials or raw JSON.
 pub enum Check {
     Applied,
     Dropped,
     Invalid(&'static str),
+    Correction { code: ErrorCode, detail: String },
+}
+
+/// Only item numbers and fixed codes cross the persistence boundary.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Ack {
+    pub remaining: Vec<usize>,
+    pub issues: Vec<(Option<usize>, ErrorCode)>,
+}
+
+impl Ack {
+    pub fn response(&self, chat: &str, details: &[String]) -> Value {
+        if self.remaining.is_empty() {
+            return json!({"ok":true,"chatId":chat,"done":true,"message":"已收下，任务结束。"});
+        }
+        let numbers = self
+            .remaining
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("、");
+        let mut reply = json!({"ok":self.issues.is_empty(),"chatId":chat,"done":false,"remaining":self.remaining,
+            "message":format!("还差第 {numbers} 件，请继续交到本会话。")});
+        if !self.issues.is_empty() {
+            let errors = self
+                .issues
+                .iter()
+                .enumerate()
+                .map(|(i, (number, code))| {
+                    let reason = details
+                        .get(i)
+                        .map(String::as_str)
+                        .unwrap_or_else(|| code.message());
+                    match number {
+                        Some(n) => format!("第 {n} 件：{reason}"),
+                        None if *code == ErrorCode::ExpectedObject => {
+                            "提交内容无法解析：提交内容不是 JSON 对象".into()
+                        }
+                        None => format!("提交内容无法解析：{reason}"),
+                    }
+                })
+                .collect::<Vec<_>>();
+            reply["errors"] = json!(errors);
+        }
+        reply
+    }
 }
 
 /// Resolve under the current workspace policy, selected organizer, version
@@ -56,7 +127,9 @@ pub trait Sources<T>: Send + Sync {
     ) -> Pending<'a, Option<Material>>;
 
     /// Recheck domain invariants and apply the business changes in tx.
-    /// The answer must not be retained. Rejections roll back to a savepoint.
+    /// For work exceeding the write budget, save a validated business draft
+    /// in the owning domain under its forgetting policy. Never retain the raw
+    /// answer. Rejections roll back to a savepoint.
     /// A database/service error aborts the entire submission, including ACKs.
     fn apply<'a>(
         &'a self,
@@ -203,7 +276,29 @@ pub fn page(chat: &str, created: i64, position: i64, limit: usize, items: &[Slot
     )
 }
 
-fn object(s: &str) -> std::result::Result<Value, &'static str> {
+/// JSON decoding errors can quote the input. Keep only numeric coordinates
+/// until the initial response has been generated.
+#[derive(Debug)]
+pub struct ParseFailure {
+    pub code: ErrorCode,
+    position: Option<(usize, usize)>,
+}
+
+impl ParseFailure {
+    fn new(code: ErrorCode) -> Self {
+        Self {
+            code,
+            position: None,
+        }
+    }
+    pub fn detail(&self) -> String {
+        match self.position {
+            Some((line, column)) => format!("第 {line} 行第 {column} 列附近的 JSON 格式有误"),
+            None => self.code.message().to_owned(),
+        }
+    }
+}
+fn object(s: &str) -> std::result::Result<Value, ParseFailure> {
     let s = s.trim();
     let s = s
         .strip_prefix("```")
@@ -217,10 +312,15 @@ fn object(s: &str) -> std::result::Result<Value, &'static str> {
             }
         })
         .unwrap_or(s);
-    let value = serde_json::from_str::<Value>(s.strip_suffix("```").unwrap_or(s).trim())
-        .map_err(|_| "无法解析")?;
+    let value =
+        serde_json::from_str::<Value>(s.strip_suffix("```").unwrap_or(s).trim()).map_err(|e| {
+            ParseFailure {
+                code: ErrorCode::InvalidJson,
+                position: Some((e.line().max(1), e.column().max(1))),
+            }
+        })?;
     if !value.is_object() {
-        return Err("模型未返回有效结构");
+        return Err(ParseFailure::new(ErrorCode::InvalidStructure));
     }
     Ok(value)
 }
@@ -235,7 +335,7 @@ fn number(v: &Value) -> Option<usize> {
         .or_else(|| v.as_str()?.parse().ok())
 }
 impl Answers {
-    pub fn parse(input: &Value) -> std::result::Result<Self, &'static str> {
+    pub fn parse(input: &Value) -> std::result::Result<Self, ParseFailure> {
         let parsed;
         let v = if let Some(text) = input.as_str() {
             parsed = object(text)?;
@@ -244,7 +344,7 @@ impl Answers {
             input
         };
         if !(v.is_object() || v.is_array()) {
-            return Err("提交内容不是 JSON 对象");
+            return Err(ParseFailure::new(ErrorCode::ExpectedObject));
         }
         let mut out = Self::default();
         let results = v.get("results").filter(|r| !r.is_null()).unwrap_or(v);
@@ -273,11 +373,11 @@ impl Answers {
         }
         Ok(out)
     }
-    pub fn take(&mut self, n: usize) -> std::result::Result<Option<Value>, &'static str> {
+    pub fn take(&mut self, n: usize) -> std::result::Result<Option<Value>, ParseFailure> {
         match self.given.remove(&n) {
             Some(Value::String(s)) => object(&s).map(Some),
             Some(v) if v.is_object() => Ok(Some(v)),
-            Some(_) => Err("结果不是 JSON 对象"),
+            Some(_) => Err(ParseFailure::new(ErrorCode::ExpectedObject)),
             None => Ok(None),
         }
     }
@@ -358,7 +458,7 @@ mod tests {
             assert!(response.take(3).unwrap().is_none());
         }
         let mut bad = Answers::parse(&json!({"1":false})).unwrap();
-        assert_eq!(bad.take(1).unwrap_err(), "结果不是 JSON 对象");
+        assert_eq!(bad.take(1).unwrap_err().code, ErrorCode::ExpectedObject);
         assert!(Answers::parse(&json!("bad")).is_err());
     }
     #[test]
