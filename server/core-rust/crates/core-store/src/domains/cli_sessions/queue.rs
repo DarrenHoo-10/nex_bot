@@ -53,7 +53,11 @@ fn entry(mut row: Value, cipher: &WorkspaceCipher) -> Result<Value> {
     }
     if v["status"] == "failed" {
         v["errorMessage"] = json!("发送失败");
-        v["errorCode"] = row["error_code"].take()
+        if let Ok(code) =
+            serde_json::from_value::<core_wire::public::CliErrorCode>(row["error_code"].clone())
+        {
+            v["errorCode"] = json!(code);
+        }
     }
     Ok(v)
 }
@@ -66,7 +70,7 @@ pub struct Dispatch {
     pub timeout: i64,
 }
 
-pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 500";
+pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 200";
 
 pub(super) const READY_HEADS: &str = "SELECT w.session_key FROM app.cli_agent_workbench w JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id
  LEFT JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
@@ -88,8 +92,19 @@ impl<M> PgTx<M> {
         Ok(json!({"entry":entry(row,c)?}))
     }
     pub async fn cli_queue(&mut self, key: &str, cipher: &WorkspaceCipher) -> Result<Value> {
-        let (wb,k,p,reason):(String,String,i64,Option<String>)=sqlx::query_as("SELECT w.id,coalesce(w.session_key,''),coalesce(q.paused,0),q.pause_reason FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id WHERE w.wid=app.current_wid() AND (w.id=$1 OR w.session_key=$1) AND w.deleted_at IS NULL ORDER BY w.updated_at DESC,w.legacy_seq DESC LIMIT 1")
- .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
+        let board:Option<(String,Option<String>,i64,Option<String>)>=sqlx::query_as("SELECT w.id,w.session_key,coalesce(q.paused,0),q.pause_reason FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id WHERE w.wid=app.current_wid() AND (w.id=$1 OR w.session_key=$1) AND w.deleted_at IS NULL ORDER BY w.updated_at DESC,w.legacy_seq DESC LIMIT 1")
+ .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((wb, k, p, reason)) = board else {
+            if session_key(key).is_none() || !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1)").bind(key).fetch_one(self.connection()).await.map_err(db_error)? {
+                return Err(CoreError::NotFound);
+            }
+            let id = hash(key);
+            return Ok(json!({"workbenchId":id,"sessionKey":key,"paused":false,"entries":[]}));
+        };
+        // The old parser rejects both null and empty session keys.
+        let k = k
+            .filter(|k| session_key(k).is_some())
+            .ok_or(CoreError::NotFound)?;
         let rows: Vec<Value> = sqlx::query_scalar(LIVE_ENTRIES)
             .bind(&wb)
             .fetch_all(self.connection())
@@ -577,4 +592,17 @@ mod tests {
         assert_eq!(public_status("uncertain"), "claimed");
         assert!(text(&json!({"text":"中".repeat(12000)})).is_err())
     }
+}
+
+#[test]
+fn failed_queue_entry_omits_absent_error_code() {
+    let wire: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D25/legacy-wire.json")).unwrap();
+    let c = WorkspaceCipher::from_root(&[1; 32], None).unwrap();
+    let body = c.encrypt_json(&json!({"text":"test"})).unwrap();
+    let row = json!({"id":"first","client_message_id":"a","delivery":"queue","status":"failed","version":1,"seq":1,"created_at":1,"updated_at":1,"error_code":null,"body":body});
+    assert_eq!(
+        entry(row, &c).unwrap(),
+        wire["server"][0]["queue"]["entries"][0]
+    );
 }

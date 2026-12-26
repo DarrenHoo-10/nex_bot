@@ -18,6 +18,7 @@ struct Viewer {
     hub: Hub,
     _permit: OwnedSemaphorePermit,
     sub: HashMap<String, bool>,
+    sync_v2: std::collections::HashSet<String>,
 }
 impl Drop for Viewer {
     fn drop(&mut self) {
@@ -134,6 +135,7 @@ pub(super) async fn connect(
         hub,
         _permit: permit,
         sub: HashMap::new(),
+        sync_v2: Default::default(),
     };
     Ok(websocket(
         upgrade.max_message_size(1024 * 1024),
@@ -171,31 +173,67 @@ impl Hub {
         *n -= 1;
         if *n == 0 {
             streams.watchers.remove(key);
-            if let Ok((d, r)) = split(key)
-                && let Ok(links) = self.links()
-                && let Some(l) = links.get(d)
-            {
-                let _=self.frame(d,l.socket,json!({"type":"cli.op","op":"unwatch","args":{"ref":r},"opId":Uuid::new_v4(),"deadlineMs":5000}));
+            drop(streams);
+            if let Ok((d, r)) = split(key) {
+                let socket = self
+                    .links()
+                    .ok()
+                    .and_then(|links| links.get(d).map(|l| l.socket));
+                if let Some(socket) = socket {
+                    let _=self.frame(d,socket,json!({"type":"cli.op","op":"unwatch","args":{"ref":r},"opId":Uuid::new_v4(),"deadlineMs":5000}));
+                }
             }
         }
     }
     pub(super) fn watch_key(&self, key: &str, epoch: Option<i64>) -> Result<()> {
         let (d, r) = split(key)?;
-        let links = self.links()?;
-        if let Some(l) = links.get(d) {
+        let target = self
+            .links()?
+            .get(d)
+            .map(|l| (l.socket, l.cap.has("conversation")));
+        if let Some((socket, conversation)) = target {
             let mut args = json!({"ref":r});
             if let Some(n) = epoch {
                 args["epochFloor"] = json!(n)
             }
-            if l.cap.has("conversation") {
+            if conversation {
                 args["view"] = json!("both")
             }
-            self.frame(d,l.socket,json!({"type":"cli.op","op":"watch","args":args,"opId":Uuid::new_v4(),"deadlineMs":5000}))?;
+            self.frame(d,socket,json!({"type":"cli.op","op":"watch","args":args,"opId":Uuid::new_v4(),"deadlineMs":5000}))?;
         }
         Ok(())
     }
 }
+fn error_code(e: CoreError) -> CliErrorCode {
+    match e {
+        CoreError::Cli { code, .. } => code,
+        CoreError::Busy | CoreError::RateLimited => CliErrorCode::Busy,
+        CoreError::NotFound => CliErrorCode::NotFound,
+        CoreError::Invalid => CliErrorCode::Invalid,
+        CoreError::TooLarge => CliErrorCode::TooLarge,
+        _ => CliErrorCode::Unknown,
+    }
+}
+
 impl Viewer {
+    async fn cached_reset(
+        &self,
+        ctx: &WorkspaceContext,
+        key: &str,
+        compact: bool,
+    ) -> Result<Vec<Message>> {
+        let mut tx = self.hub.0.store.read(ctx).await?;
+        let c = &self.hub.0.cipher;
+        let page = tx.cli_page(key, None, compact, c).await?;
+        let mut frames = partition(initial(key, page, None)?)?;
+        frames.extend(partition(
+            json!({"type":"requests","key":key,"requests":tx.cli_requests(Some(key),c).await?}),
+        )?);
+        if let Ok(q) = tx.cli_queue(key, c).await {
+            frames.extend(partition(json!({"type":"queue","queue":q}))?);
+        }
+        Ok(frames)
+    }
     async fn run(
         &mut self,
         ws: &mut WebSocket,
@@ -219,25 +257,48 @@ impl Viewer {
             tokio::time::timeout(Duration::from_secs(5),ws.send(packet.0)).await.map_err(|_|CoreError::Timeout)?.map_err(|_|CoreError::Busy)?;
             drop(packet.1);continue}
             event=events.recv()=>{
-            let v=event.map_err(|_|CoreError::Busy)?;
+            match event {
+            Err(broadcast::error::RecvError::Closed)=>return Ok(()),
+            Err(broadcast::error::RecvError::Lagged(_))=>{
+                events=h.0.events.subscribe();
+                let mut frames=vec![];
+                if listing {
+                    frames.extend(self.input(ctx,&send,&mut listing,json!({"type":"sub.list"})).await?);
+                }
+                for (key,compact) in &self.sub {
+                    frames.extend(self.cached_reset(ctx,key,*compact).await?);
+                }
+                frames
+            }
+            Ok(v)=>{
             match v["type"].as_str(){
-            Some("list.delta"|"workbench"|"attention"|"summary"|"cli.team"|"cli.accounts"|"cli.auth") if listing=>{},
+            Some("list.delta"|"requests"|"request.resolved"|"workbench"|"attention"|"summary"|"cli.team"|"cli.accounts"|"cli.auth") if listing=>{},
             Some("items"|"suggestion"|"requests"|"request.resolved") if v["key"].as_str().is_some_and(|k|self.sub.get(k).is_some_and(|compact|v["type"]!="items"||*compact==(v["view"]=="conversation")))=>{},
             Some("queue") if v["queue"]["sessionKey"].as_str().is_some_and(|k|self.sub.contains_key(k))=>{},
             _=>continue
             }
-            partition(v.as_ref().clone())?
+            if v["type"]=="items" && v.get("removeIds").is_some() && v["key"].as_str().is_some_and(|key|!self.sync_v2.contains(key)) {
+                self.cached_reset(ctx,string(&v,"key")?,v["view"]=="conversation").await?
+            } else {partition(v.as_ref().clone())?}
+            }
+            }
             }
             incoming=ws.recv()=>{
             last=Instant::now();
             let result=match incoming{
-            Some(Ok(Message::Binary(b)))=>h.control(self.id,&Value::Null,Some(&b)).map(|_|vec![]),
+            Some(Ok(Message::Binary(b)))=>match h.control(self.id,&Value::Null,Some(&b)){
+                Ok(())=>Ok(vec![]),
+                Err(e)=>{let mut error=json!({"type":"error","code":error_code(e)});
+                    if let Some(bytes)=b.get(1..5).and_then(|v|v.try_into().ok()){error["message"]=json!(format!("sid {}",u32::from_le_bytes(bytes)));}
+                    partition(error)
+                }
+            },
             Some(Ok(Message::Text(t)))=>{
             let Ok(v)=serde_json::from_str::<Value>(&t)else{continue};
             let req=v.get("req").cloned();
             let res=self.input(ctx,&send,&mut listing,v).await;
             if let Err(e)=res{
-            let code=match e{CoreError::Cli{code,..}=>code,CoreError::Busy=>CliErrorCode::Busy,CoreError::NotFound=>CliErrorCode::NotFound,_=>CliErrorCode::Invalid};
+            let code=error_code(e);
             let mut error=json!({"type":"error","code":code});if let Some(id)=req{error["req"]=id}
             Ok(partition(error)?)
             }else{res}
@@ -245,7 +306,7 @@ impl Viewer {
             Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
             _=>return Ok(())
             };
-            result.unwrap_or_else(|_|vec![Message::Text(json!({"type":"error","code":"read_only"}).to_string().into())])
+            result?
             }
             };
             for frame in frames {
@@ -282,6 +343,18 @@ impl Viewer {
                     partition(json!({"type":"list","sessions":sessions,"devices":devices}))?;
                 let mut tx = h.0.store.read(ctx).await?;
                 frames.extend(partition(tx.cli_attention().await?)?);
+                let mut groups = std::collections::BTreeMap::<String, Vec<Value>>::new();
+                for card in tx.cli_requests(None, &h.0.cipher).await? {
+                    groups
+                        .entry(string(&card, "key")?.to_owned())
+                        .or_default()
+                        .push(card);
+                }
+                for (key, requests) in groups {
+                    frames.extend(partition(
+                        json!({"type":"requests","key":key,"requests":requests}),
+                    )?);
+                }
                 let wb = tx.cli_board().await?;
                 frames.extend(partition(json!({"type":"workbench","sessions":wb}))?);
                 frames.extend(partition(json!({"type":"summary","paused":tx.cli_paused().await?,"running":sessions.iter().filter(|s|s["state"]=="running").count(),"waiting":sessions.iter().filter(|s|s["state"]=="waiting").count()}))?);
@@ -289,6 +362,7 @@ impl Viewer {
             }
             "unsub.session" => {
                 let k = string(&v, "key")?;
+                self.sync_v2.remove(k);
                 if self.sub.remove(k).is_some() {
                     h.unwatch(k)
                 }
@@ -301,16 +375,29 @@ impl Viewer {
                     return Err(CoreError::Busy);
                 }
                 let compact = v["view"] == "conversation";
-                let mut tx = h.0.store.read(ctx).await?;
-                let page = tx.cli_page(key, None, compact, &h.0.cipher).await?;
-                if self.sub.insert(key.into(), compact).is_none() {
+                let mut query = json!({"key":key});
+                if compact {
+                    query["view"] = json!("conversation");
+                }
+                let page = h.query(ctx, "items", query, &h.call()).await?;
+                let previous = self.sub.insert(key.to_owned(), compact);
+                if v["sync"] == 2 {
+                    self.sync_v2.insert(key.to_owned());
+                } else {
+                    self.sync_v2.remove(key);
+                }
+                let watch = if previous.is_none() {
                     let mut streams = h.0.streams.lock().map_err(|_| CoreError::Internal)?;
                     let n = streams.watchers.entry(key.into()).or_default();
                     *n += 1;
-                    if *n == 1 {
-                        h.watch_key(key, page["epoch"].as_i64())?
-                    }
+                    *n == 1
+                } else {
+                    previous != Some(compact)
+                };
+                if watch {
+                    h.watch_key(key, page["epoch"].as_i64())?;
                 }
+                let mut tx = h.0.store.read(ctx).await?;
                 let mut frames = partition(initial(key, page, v.get("known"))?)?;
                 frames.extend(partition(json!({"type":"requests","key":key,"requests":tx.cli_requests(Some(key),&h.0.cipher).await?}))?);
                 if let Ok(q) = tx.cli_queue(key, &h.0.cipher).await {
@@ -337,5 +424,25 @@ mod tests {
         .unwrap();
         assert_eq!(p["items"], json!([{"id":"b"}]));
         assert_eq!(p["snapshot"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn terminal_input_preserves_legacy_error_codes() {
+    let wire: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D25/legacy-wire.json")).unwrap();
+    for (i, e) in [
+        CoreError::Invalid,
+        CoreError::Busy,
+        err(CliErrorCode::ReadOnly),
+        err(CliErrorCode::DeviceOffline),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            json!({"type":"error","code":error_code(e)}),
+            wire["server"][5 + i]
+        );
     }
 }

@@ -1,5 +1,7 @@
 use super::*;
-use crate::http::{ApiError, AppState, LegacyJson, LegacyQuery, Required, Route, Timeout, legacy};
+use crate::http::{
+    ApiError, AppState, LegacyJson, LegacyQuery, Required, Route, Timeout, errors, legacy,
+};
 use axum::{
     extract::State,
     http::Uri,
@@ -9,9 +11,15 @@ use axum::{
 use core_wire::public::LegacyResponse;
 pub(super) type Reply = std::result::Result<Response, ApiError>;
 
+fn cli_error(error: CoreError) -> Response {
+    errors::cli(match error {
+        CoreError::MalformedBody => CoreError::Invalid,
+        other => other,
+    })
+}
 macro_rules! read {
     ($p:literal) => {
-        Route::new(concat!("/api/cli-agents", $p), Timeout::Long, || get(query))
+        Route::new(concat!("/api/cli-agents", $p), Timeout::Long, || get(query)).errors(cli_error)
     };
 }
 macro_rules! write {
@@ -19,13 +27,15 @@ macro_rules! write {
         Route::new(concat!("/api/cli-agents/", $p), Timeout::Long, || {
             post(change)
         })
+        .errors(cli_error)
         .write()
     };
 }
 pub const ROUTES: &[Route] = &[
     Route::new("/api/cli-agents/stream", Timeout::Stream, || {
         get(super::stream::connect)
-    }),
+    })
+    .errors(cli_error),
     read!(""),
     read!("/file"),
     write!("file/site"),
@@ -33,21 +43,26 @@ pub const ROUTES: &[Route] = &[
     write!("uploads/complete"),
     Route::new("/api/cli-agents/file/raw", Timeout::Long, || {
         get(files::raw)
-    }),
+    })
+    .errors(cli_error),
     Route::new("/api/cli-agents/site/{*path}", Timeout::Long, || {
         get(files::site)
-    }),
+    })
+    .errors(cli_error),
     Route::new("/api/cli-agents/images/{id}", Timeout::Long, || {
         get(files::image)
-    }),
+    })
+    .errors(errors::cli_image),
     Route::new("/api/cli-agents/attach", Timeout::Upload, || {
         post(files::upload)
     })
+    .errors(errors::cli_attachment)
     .body_limit(8388608)
     .write(),
     Route::new("/api/cli-agents/images", Timeout::Upload, || {
         post(files::upload)
     })
+    .errors(errors::cli_media_upload)
     .body_limit(26214400)
     .write(),
     read!("/items"),
@@ -64,26 +79,32 @@ pub const ROUTES: &[Route] = &[
     write!("notes/delete"),
     Route::new("/api/cli-agents/notes", Timeout::Normal, || {
         get(query).post(change)
-    }),
+    })
+    .errors(cli_error),
     Route::new(
         "/api/cli-agents/translation-settings",
         Timeout::Normal,
         || get(query).post(change),
-    ),
+    )
+    .errors(cli_error),
     Route::new("/api/cli-agents/summary-settings", Timeout::Normal, || {
         get(query).put(change)
-    }),
+    })
+    .errors(cli_error),
     Route::new("/api/cli-agents/supervision", Timeout::Normal, || {
         get(query).put(change)
-    }),
+    })
+    .errors(cli_error),
     Route::new("/api/cli-agents/pause", Timeout::Normal, || {
         get(query).put(change)
-    }),
+    })
+    .errors(cli_error),
     Route::new(
         "/api/cli-agents/next-step/settings",
         Timeout::Normal,
         || get(query).put(change),
-    ),
+    )
+    .errors(cli_error),
     read!("/search"),
     write!("start"),
     write!("continue"),
@@ -261,45 +282,129 @@ impl Hub {
                 {
                     return Err(CoreError::Invalid);
                 }
-                let compact = view == Some("conversation");
-                let before = q["before"].as_str();
-                if before.is_some_and(|s| s.is_empty() || s.len() > 240) {
+                if view == Some("activity")
+                    && (q.get("before").is_some() || q.get("turnId").is_some())
+                {
                     return Err(CoreError::Invalid);
                 }
+                let compact = view == Some("conversation");
+                let before = q["before"].as_str();
+                if before.is_some_and(|s| s.is_empty() || s.encode_utf16().count() > 240)
+                    || q["turnId"]
+                        .as_str()
+                        .is_some_and(|s| s.is_empty() || s.encode_utf16().count() > 240)
+                {
+                    return Err(CoreError::Invalid);
+                }
+                let epoch = q
+                    .get("epoch")
+                    .map(|v| {
+                        v.as_str()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .filter(|n| *n > 0)
+                            .ok_or(CoreError::Invalid)
+                    })
+                    .transpose()?;
                 let page = read().await?.cli_page(key, before, compact, c).await?;
-                if self.links()?.contains_key(device) {
+                if epoch.is_some_and(|v| page["epoch"].is_number() && page["epoch"] != v) {
+                    return Err(CoreError::NotFound);
+                }
+                let capability = self
+                    .links()?
+                    .get(device)
+                    .filter(|l| l.ready)
+                    .map(|l| l.cap.has("conversation"));
+                if let Some(conversation) = capability {
+                    if matches!(view, Some("activity" | "detail")) && !conversation {
+                        return Err(err(CliErrorCode::CliMissing));
+                    }
                     let mut args = select(&q, &["before", "turnId"]);
                     args["ref"] = json!(r);
-                    args["limit"] = json!(match view {
-                        Some("conversation") => 20,
+                    let mut limit = match view {
+                        Some("conversation") if conversation => 20,
                         Some("detail") => 50,
                         _ => 40,
-                    });
+                    };
                     if view == Some("activity") {
-                        args["activity"] = json!(true)
-                    } else if view.is_some() {
-                        args["view"] = q["view"].clone()
+                        args["activity"] = json!(true);
+                    } else if view.is_some() && conversation {
+                        args["view"] = q["view"].clone();
                     }
                     if page["epoch"].is_number() {
-                        args["epochFloor"] = page["epoch"].clone()
+                        args["epochFloor"] = page["epoch"].clone();
                     }
-                    let result = self
-                        .op(
-                            ctx,
-                            &ctx.request_id().to_string(),
-                            device,
-                            "read",
-                            args,
-                            call,
-                        )
-                        .await?;
-                    if view == Some("activity") {
-                        return Ok(json!({"view":"activity","activity":result["activity"]}));
+                    loop {
+                        if view != Some("activity") {
+                            args["limit"] = json!(limit);
+                        }
+                        let result = self
+                            .op(
+                                ctx,
+                                &ctx.request_id().to_string(),
+                                device,
+                                "read",
+                                args.clone(),
+                                call,
+                            )
+                            .await;
+                        match result {
+                            Ok(mut result) => {
+                                if let Some(floor) = page["epoch"].as_i64()
+                                    && result["epoch"].as_i64().is_some_and(|n| n < floor)
+                                {
+                                    break;
+                                }
+                                if epoch.is_some_and(|n| {
+                                    result["epoch"].as_i64().or(page["epoch"].as_i64()) != Some(n)
+                                }) {
+                                    return Err(CoreError::NotFound);
+                                }
+                                if view == Some("activity") {
+                                    let mut activity = result["activity"].take();
+                                    if !activity.is_object() {
+                                        return Err(CoreError::UnknownEffect);
+                                    }
+                                    activity["view"] = json!("activity");
+                                    return Ok(activity);
+                                }
+                                if result["view"] != args["view"] {
+                                    return Err(CoreError::Invalid);
+                                }
+                                if view == Some("detail") {
+                                    result["key"] = json!(key);
+                                    result["turnId"] = q["turnId"].clone();
+                                }
+                                return Ok(result);
+                            }
+                            Err(
+                                CoreError::TooLarge
+                                | CoreError::Cli {
+                                    code: CliErrorCode::TooLarge,
+                                    ..
+                                },
+                            ) if limit > 1 && view != Some("activity") => {
+                                limit /= 2;
+                            }
+                            Err(
+                                CoreError::Timeout
+                                | CoreError::UnknownEffect
+                                | CoreError::Cli {
+                                    code: CliErrorCode::DeviceOffline | CliErrorCode::Unknown,
+                                    ..
+                                },
+                            ) => break,
+                            Err(e) => return Err(e),
+                        }
                     }
-                    return Ok(result);
                 }
-                if matches!(view, Some("activity" | "detail")) {
-                    return Err(err(CliErrorCode::DeviceOffline));
+                if matches!(view, Some("activity" | "detail"))
+                    || before.is_some() && page["items"].as_array().is_none_or(Vec::is_empty)
+                {
+                    return Err(err(if capability.is_none() {
+                        CliErrorCode::DeviceOffline
+                    } else {
+                        CliErrorCode::Unknown
+                    }));
                 }
                 Ok(page)
             }
@@ -384,7 +489,11 @@ impl Hub {
                 {
                     return Err(CoreError::Conflict);
                 }
-                b["key"] = w["session_key"].clone();
+                b["key"] = if w["session_key"].is_null() && versioned {
+                    w["id"].clone()
+                } else {
+                    w["session_key"].clone()
+                };
             } else if by_id {
                 return Err(CoreError::NotFound);
             }
@@ -587,6 +696,12 @@ impl Hub {
                 let mut tx = self.write(ctx, call).await?;
                 let v = tx.cli_mark(path, &b).await?;
                 tx.commit().await?;
+                if path == "seen" {
+                    self.emit(self.0.store.read(ctx).await?.cli_attention().await?);
+                } else if path == "hide" {
+                    let upserts = self.sessions(ctx, Some(&key)).await?;
+                    self.emit(json!({"type":"list.delta","upserts":upserts,"removes":[]}));
+                }
                 if v.get("session").is_some() {
                     self.publish_board().await?
                 }
@@ -622,6 +737,39 @@ mod tests {
         }
         for path in ["", "x:foo", "//", "//host", "..", "a\0b"] {
             assert!(!valid_cwd(path))
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_extractors_and_size_limits_match_legacy_errors() {
+    let wire: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D25/legacy-wire.json")).unwrap();
+    for (response, status, code) in [
+        (cli_error(CoreError::MalformedBody), 400, "invalid"),
+        (cli_error(CoreError::Forbidden), 403, ""),
+        (
+            errors::cli_attachment(CoreError::TooLarge),
+            413,
+            "too_large",
+        ),
+        (
+            errors::cli_media_upload(CoreError::TooLarge),
+            413,
+            "too_large",
+        ),
+        (errors::cli_image(CoreError::NotFound), 404, ""),
+    ] {
+        assert_eq!(response.status().as_u16(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if !code.is_empty() {
+            assert_eq!(body["code"], code);
+        }
+        if code == "invalid" {
+            assert_eq!(body["error"], wire["errors"][code]);
         }
     }
 }

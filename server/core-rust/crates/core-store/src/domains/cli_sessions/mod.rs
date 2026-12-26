@@ -68,13 +68,14 @@ impl<M> PgTx<M> {
  page AS (SELECT * FROM turns WHERE $2::text IS NULL OR (a,b,c)<(SELECT a,b,c FROM turns WHERE turn_id=$2)
  ORDER BY a DESC,b DESC,c DESC LIMIT 21)
  SELECT i.body,i.epoch,i.turn_id FROM page p JOIN app.cli_agent_conversation i ON i.wid=app.current_wid() AND i.session_key=$1 AND i.turn_id=p.turn_id
- ORDER BY p.a DESC,p.b DESC,p.c DESC,i.seq DESC,i.ts DESC,i.legacy_seq DESC LIMIT 4001")
+ ORDER BY p.a DESC,p.b DESC,p.c DESC,i.seq DESC,i.ts DESC,i.legacy_seq DESC LIMIT 20001")
  .bind(key).bind(before).fetch_all(self.connection()).await.map_err(db_error)?;
             let mut items = vec![];
             let mut last = None;
             let mut count = 0;
             let mut more = false;
-            let mut epoch = 1;
+            let mut epoch = None;
+            let mut turn_start = 0;
             for (body, e, id) in rows {
                 if last.as_ref() != Some(&id) {
                     count += 1;
@@ -83,12 +84,27 @@ impl<M> PgTx<M> {
                         break;
                     }
                     last = Some(id);
+                    turn_start = items.len();
                 }
                 items.push(cipher.decrypt_json::<Value>(&body)?);
-                epoch = e;
+                if items.len() > 20000 {
+                    if turn_start == 0 {
+                        return Err(CoreError::TooLarge);
+                    }
+                    items.truncate(turn_start);
+                    last = items
+                        .last()
+                        .and_then(|v| v["turnId"].as_str().map(str::to_owned));
+                    more = true;
+                    break;
+                }
+                epoch = Some(e);
             }
             items.reverse();
-            let mut v = json!({"items":items,"more":more,"view":"conversation","epoch":epoch});
+            let mut v = json!({"items":items,"more":more,"view":"conversation"});
+            if let Some(e) = epoch {
+                v["epoch"] = json!(e);
+            }
             if more {
                 v["nextBefore"] = json!(last)
             }

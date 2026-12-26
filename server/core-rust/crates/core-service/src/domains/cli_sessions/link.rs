@@ -289,13 +289,20 @@ impl Hub {
                     for mut s in v["upserts"].as_array().ok_or(CoreError::Invalid)?.clone() {
                         let k =
                             format!("{d}:{}:{}", string(&s, "engine")?, string(&s, "nativeId")?);
-                        if !accepted.contains(&k) {
+                        let Some(extra) = accepted.get(&k) else {
                             continue;
+                        };
+                        let fields = s.as_object_mut().ok_or(CoreError::Invalid)?;
+                        fields.retain(|_, v| !v.is_null());
+                        for name in ["hidden", "createdAt", "sortOrder", "accountId"] {
+                            fields.remove(name);
+                            if let Some(v) = extra.get(name) {
+                                fields.insert(name.into(), v.clone());
+                            }
                         }
                         s["key"] = json!(k);
                         s["deviceId"] = json!(d);
                         s["online"] = json!(true);
-                        s["hidden"] = json!(false);
                         l.observe(&k, &s);
                         l.sessions.insert(k, s.clone());
                         upserts.push(s)

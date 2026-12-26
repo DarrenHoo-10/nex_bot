@@ -209,7 +209,7 @@ impl<M> PgTx<M> {
         &mut self,
         device: &str,
         frame: &Value,
-    ) -> Result<std::collections::HashSet<String>> {
+    ) -> Result<std::collections::HashMap<String, Value>> {
         let keys = list(frame, "upserts", 1000)?
             .iter()
             .map(|item| {
@@ -220,7 +220,7 @@ impl<M> PgTx<M> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let accepted:Vec<String>=sqlx::query_scalar("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND device_id=$1 AND key=ANY($2)")
+        let accepted:Vec<(String,Value)>=sqlx::query_as("SELECT key,jsonb_strip_nulls(jsonb_build_object('hidden',hidden=1,'sortOrder',sort_order,'createdAt',coalesce(created_at,first_seen_at),'accountId',account_id)) FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND device_id=$1 AND key=ANY($2)")
         .bind(device).bind(keys).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(accepted.into_iter().collect())
     }
