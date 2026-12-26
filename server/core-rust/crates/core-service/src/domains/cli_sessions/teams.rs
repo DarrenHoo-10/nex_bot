@@ -2,12 +2,14 @@
 //! once and only exposes evidence on the independent reconciliation path.
 use super::*;
 use core_domain::access::WriteFence;
+use core_store::postgres::PgRead;
 
 /// Composition root supplies D23 on the same workspace. Every callback runs
 /// inside a workflow transaction and must neither open another tx nor do IO
 /// outside this database. authorize checks the rendered team envelope, the
 /// current run, account and bot/turn ownership against the decrypted intent.
 pub trait TeamHooks: Send + Sync {
+    fn team_device_config<'a>(&'a self, tx: &'a mut PgRead, device: &'a str) -> Pending<'a, Value>;
     fn authorize<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -45,6 +47,65 @@ pub trait TeamHooks: Send + Sync {
 impl Hub {
     pub fn bind_teams(&self, hooks: Arc<dyn TeamHooks>) -> Result<()> {
         self.0.teams.set(hooks).map_err(|_| CoreError::Conflict)
+    }
+    pub(super) async fn send_team_config(&self, device: &str, socket: Uuid) -> Result<()> {
+        let Some(hooks) = self.0.teams.get() else {
+            return Ok(());
+        };
+        let ready = || {
+            self.links().is_ok_and(|links| {
+                links
+                    .get(device)
+                    .is_some_and(|l| l.ready && l.socket == socket && l.cap.has("team"))
+            })
+        };
+        if !ready() {
+            return Ok(());
+        }
+        let config = hooks
+            .team_device_config(&mut self.0.store.read(&self.0.job).await?, device)
+            .await?;
+        if config["type"] != "cli.team.config" || !config["config"].is_object() {
+            return Err(CoreError::Invalid);
+        }
+        if ready() {
+            self.frame(device, socket, config)?;
+        }
+        Ok(())
+    }
+    /// D04 calls this only for a matching persisted wake receipt. Merely
+    /// observing a reconnect is insufficient to confirm an earlier wake.
+    pub async fn team_wake_receipt(
+        &self,
+        tx: &mut PgWrite,
+        device: &str,
+        socket: Uuid,
+        source: &str,
+    ) -> Result<bool> {
+        use core_store::ReadTx;
+        self.check(tx.context())?;
+        if !matches!(tx.context().principal(), Principal::Job(_)) {
+            return Err(CoreError::Forbidden);
+        }
+        let hooks = self.0.teams.get().ok_or(CoreError::MissingService)?;
+        tx.lock_workflow().await?;
+        tx.cli_connected(device, socket).await?;
+        if !self
+            .links()?
+            .get(device)
+            .is_some_and(|l| l.socket == socket && l.ready)
+        {
+            return Err(CoreError::Busy);
+        }
+        let action = json!({"op":"wake","id":source,"deviceId":device});
+        if !tx.cli_team_bound(&action).await? {
+            return Ok(false);
+        }
+        tx.cli_bind_team_effect(&action, None, None, true).await?;
+        let (kind, id) = source
+            .strip_prefix("wake:")
+            .map_or(("wake", source), |id| ("wake-start", id));
+        hooks.team_receipt_ready(tx, kind, id).await
     }
     fn team_context(&self, ctx: &WorkspaceContext) -> Result<()> {
         if ctx.wid() != self.0.job.wid() || ctx.cut_epoch() != self.0.job.cut_epoch() {
@@ -248,9 +309,9 @@ impl Hub {
                     let k = key.ok_or(CoreError::Invalid)?;
                     let mut body = a["body"].clone();
                     body["actor"] = a["actor"].clone();
-                    if body["delivery"] == "steer" {
-                        body["noQueueFallback"] = json!(true);
-                    }
+                    // A later generic pump would bypass the D23 assignment and
+                    // bot turn checks. Re-admission belongs to D23 alone.
+                    body["noQueueFallback"] = json!(true);
                     let (entry, created) = tx.cli_submit_once(k, &body, c).await?;
                     let outbox = string(&entry, "messageId")?;
                     // Existing entries are evidence, never an instruction to resend.

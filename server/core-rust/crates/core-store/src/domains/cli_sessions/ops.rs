@@ -393,7 +393,9 @@ impl PgWrite {
             let body: Value = c.decrypt_json(field(&row, "body")?)?;
             // A team-only steer or replacement is tied to a specific turn.
             // It must never become a normal background send.
-            let targeted = recovery::strict(&row, &body) || body["regenerate"] == true;
+            let targeted = body["noQueueFallback"] == true
+                || recovery::strict(&row, &body)
+                || body["regenerate"] == true;
             sqlx::query("UPDATE app.cli_agent_outbox SET status=$2,op_id=NULL,error_code=NULL,version=version+1,updated_at=$3
                 WHERE wid=app.current_wid() AND op_id=$1")
                 .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;

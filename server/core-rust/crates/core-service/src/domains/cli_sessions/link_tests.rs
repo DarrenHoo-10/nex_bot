@@ -407,9 +407,25 @@ async fn segment_translation_short_ids_are_scoped_to_the_owning_board() {
         let short = h.segment_id("board", "d:pi:old", "s1", &raw).unwrap();
         for (id, expected) in [("s1:item".into(), "item"), (short, &raw[..])] {
             let mut b = json!({"key":"d:pi:test","itemId":id});
+            let mut posted = b.clone();
+            posted["source"] = json!("[[NEX_PROTECTED]]");
+            assert_eq!(
+                h.change(job, "translate", posted, &call()).await.unwrap(),
+                json!({"translation":null})
+            );
             h.resolve_translation(job, &mut b).await.unwrap();
             assert_eq!(b, json!({"key":"d:pi:old","itemId":expected}));
             b["itemId"] = json!("s1:h:0000000000000000");
+            assert_eq!(
+                h.change(
+                    job,
+                    "translate",
+                    json!({"key":"d:pi:test","itemId":b["itemId"],"source":"example"}),
+                    &call()
+                )
+                .await,
+                Err(CoreError::Conflict)
+            );
             assert_eq!(
                 h.resolve_translation(job, &mut b).await,
                 Err(CoreError::Conflict)
@@ -533,6 +549,13 @@ async fn answered_triage_is_reserved_once_and_pushes_resolution_before_reply() {
 #[derive(Default)]
 struct TeamFixture(Mutex<Vec<Value>>);
 impl TeamHooks for TeamFixture {
+    fn team_device_config<'a>(
+        &'a self,
+        _: &'a mut core_store::postgres::PgRead,
+        device: &'a str,
+    ) -> Pending<'a, Value> {
+        Box::pin(async move { Ok(json!({"type":"cli.team.config","config":{"device":device}})) })
+    }
     fn authorize<'a>(
         &'a self,
         _: &'a mut PgWrite,
@@ -594,6 +617,15 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
         let job = &h.0.job;
         let hooks = Arc::new(TeamFixture::default());
         h.bind_teams(hooks.clone()).unwrap();
+        h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["team".to_owned()]);
+        let (frames, mut rx) = mpsc::channel(2);
+        h.0.test_frames.set(frames).unwrap();
+        h.send_team_config("d", Uuid::new_v4()).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        h.send_team_config("d", socket).await.unwrap();
+        let (d, g, v) = rx.try_recv().unwrap();
+        assert_eq!((d, g), ("d".into(), socket));
+        assert_eq!(v["config"]["device"], "d");
         let key = "d:pi:test";
         let now = now_ms();
         let mut events = h.0.events.subscribe();
@@ -624,6 +656,43 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
         assert_eq!(hooks.0.lock().unwrap()[1], json!([key, "card"]));
         let mut tx = h.write(job, &call()).await.unwrap();
         tx.lock_workflow().await.unwrap();
+        let wake = json!({"op":"wake","id":"wake:original","deviceId":"d"});
+        tx.cli_bind_team_effect(&wake, None, None, false)
+            .await
+            .unwrap();
+        assert!(
+            h.team_wake_receipt(&mut tx, "d", socket, "wake:original")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            hooks.0.lock().unwrap().pop().unwrap(),
+            json!(["wake-start", "original"])
+        );
+        let unsent = json!({"op":"start","id":"invalidated","deviceId":"d"});
+        let req = Operation {
+            source: "team:start:invalidated",
+            device: "d",
+            actor: "team",
+            op: "start",
+            socket,
+            args: &json!({"engine":"pi","cwd":"/tmp"}),
+            via: None,
+            timeout: 5000,
+        };
+        let Reservation::New(unsent_id) = tx.cli_reserve(&req, &h.0.cipher).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_bind_team_effect(&unsent, Some(&unsent_id), None, false)
+            .await
+            .unwrap();
+        tx.cli_unsent(&unsent_id, socket, &h.0.cipher)
+            .await
+            .unwrap();
+        let proof = tx.cli_team_evidence(&unsent, &h.0.cipher).await.unwrap();
+        assert!(proof["online"] == true && proof["notExecuted"] == true);
+        assert_eq!(proof["deviceId"], "d");
+        assert_eq!(proof["sourceKey"], "invalidated");
         let req = Operation {
             source: "team:start:test",
             device: "d",

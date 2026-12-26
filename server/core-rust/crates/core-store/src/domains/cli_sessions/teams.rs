@@ -233,6 +233,8 @@ impl<M> PgTx<M> {
     pub async fn cli_team_evidence(&mut self, a: &Value, c: &WorkspaceCipher) -> Result<Value> {
         let (op, id) = source(a)?;
         let row:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('identity',d.identity_json,'done',d.done,
+            'online',EXISTS(SELECT FROM app.devices x JOIN app.cli_links l ON l.wid=x.wid AND l.device_id=x.id AND l.socket=x.connection
+                WHERE x.wid=d.wid AND x.id=o.device_id AND x.status='bound'),
             'op',o.status,'resultKey',o.session_key,'error',o.error_code,'entry',q.status,'outboxId',q.id,'requestId',q.request_id,
             'body',q.body,'sessionKey',q.session_key,'deleted',w.deleted_at IS NOT NULL)
           FROM app.cli_team_deliveries d LEFT JOIN app.cli_agent_ops o ON o.wid=d.wid AND o.id=d.op_id
@@ -298,6 +300,16 @@ impl<M> PgTx<M> {
                 v["key"] = row["resultKey"].clone();
             }
             "succeeded"
+        } else if row["op"] == "failed" && row["error"] == "not_sent" {
+            // This local outcome is only written after confirmed rejection
+            // before D04 admission. A missing row cannot establish it.
+            if row["online"] == true {
+                v["online"] = json!(true);
+                v["notExecuted"] = json!(true);
+                "failed"
+            } else {
+                "unknown"
+            }
         } else if row["op"] == "failed"
             && row["error"].is_string()
             && !matches!(

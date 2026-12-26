@@ -29,7 +29,7 @@ fn hidden_command(body: &Value) -> bool {
 }
 fn settled(row: &Value, b: &Value, success: bool, result: &Value) -> &'static str {
     if !success {
-        return if b["regenerate"] == true || strict(row, b) {
+        return if b["regenerate"] == true || strict(row, b) || b["noQueueFallback"] == true {
             "withdrawn"
         } else {
             "failed"
@@ -180,6 +180,7 @@ impl PgWrite {
         if state == "failed"
             && !late
             && !strict(&row, &b)
+            && b["noQueueFallback"] != true
             && b["regenerate"] != true
             && (matches!(
                 code,

@@ -230,6 +230,7 @@ impl Hub {
                     l.ready = true
                 }
                 frames.synced = true;
+                self.send_team_config(d, socket).await?;
                 continue;
             }
             pi_time::frame(&mut v);
@@ -300,6 +301,7 @@ impl Hub {
                         self.emit(json!({"type":"request.resolved","id":id,"key":key,"by":"gone"}));
                     }
                 }
+                let initial = round.seq.is_none() && round.id.is_none();
                 round.seq = Some(seq);
                 round.directory |= v["full"] == true;
                 let mut upserts = vec![];
@@ -341,6 +343,9 @@ impl Hub {
                 }
                 if self.current(d, socket) {
                     self.emit(json!({"type":"list.delta","upserts":upserts,"removes":removes}));
+                    if initial {
+                        self.send_team_config(d, socket).await?;
+                    }
                 }
             }
             "cli.reconcile.page.done" => {
