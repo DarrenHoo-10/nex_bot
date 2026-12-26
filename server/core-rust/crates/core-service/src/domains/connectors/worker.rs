@@ -63,7 +63,11 @@ impl Checked<'_> {
         // Stay inside dispatch's overall deadline. In a multi-step exchange
         // retry only this read, never a token request that already went out.
         loop {
+            if self.run.stop.is_cancelled() {
+                return Err(CoreError::Busy);
+            }
             match self.check().await {
+                Ok(()) if self.run.stop.is_cancelled() => return Err(CoreError::Busy),
                 Err(CoreError::Busy) => sleep(Duration::from_millis(100)).await,
                 Err(CoreError::Unauthorized) => return Err(CoreError::Forbidden),
                 other => return other,
@@ -120,6 +124,10 @@ impl Transport for Checked<'_> {
     }
 }
 async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
+    if run.stop.is_cancelled() {
+        // Still claimed, so the next boot can safely return it to ready.
+        return Ok(());
+    }
     let store = run.state.store()?;
     let port = run.state.service::<Connectors>()?;
     let key = run.state.service::<VaultKey>()?;
@@ -141,18 +149,21 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         "test" if task.provider == "mcp" => 15,
         _ => 45,
     };
-    let answer = timeout(
-        Duration::from_secs(secs),
-        provider::execute(&guarded, svc.config, &task),
-    )
-    .await
-    .unwrap_or_else(|_| {
+    // The supervisor drops this future at DRAIN_TIMEOUT. Lease renewal also
+    // stops at shutdown. Allow an in-flight reply one third of the window,
+    // leaving the registration budget (5s) and one renewal interval (5s).
+    let draining = async {
+        run.stop.cancelled().await;
         if guarded.sent.load(std::sync::atomic::Ordering::Relaxed) {
-            provider::Completion::Unknown
-        } else {
-            provider::Completion::Busy
+            sleep(crate::http::DRAIN_TIMEOUT / 3).await;
         }
-    });
+    };
+    let answer = tokio::select! {
+        biased;
+        () = draining => provider::Completion::Busy,
+        result = timeout(Duration::from_secs(secs), provider::execute(&guarded, svc.config, &task)) =>
+            result.unwrap_or(provider::Completion::Busy),
+    };
     let answer = if matches!(answer, provider::Completion::Busy)
         && guarded.sent.load(std::sync::atomic::Ordering::Relaxed)
     {
