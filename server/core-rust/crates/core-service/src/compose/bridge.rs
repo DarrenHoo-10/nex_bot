@@ -4,7 +4,7 @@ use super::*;
 use axum::{Json, Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
 use core_domain::{
     access::RequestHash,
-    domains::identity::{Proof, hash, now},
+    domains::identity::{Proof, hex, now, sha},
 };
 use core_store::{Store, WriteTx};
 use core_wire::{
@@ -60,7 +60,6 @@ impl Channel {
             Ok(value)
         };
         let proof = Proof::decode(one(ENVELOPE)?, one(SIGNATURE)?)?;
-        let raw = std::str::from_utf8(bytes).map_err(|_| CoreError::Invalid)?;
         let env: RouteEnvelope =
             serde_json::from_slice(proof.signed().raw).map_err(|_| CoreError::Unauthorized)?;
         if env.version != 1
@@ -79,7 +78,7 @@ impl Channel {
                 target: Target::Workspace,
             },
             self.job.cut_epoch(),
-            &format!("{PATH}#{}", hash(raw)),
+            &format!("{PATH}#{}", hex(&sha(bytes))),
         )?;
         let mut nonces = self.pending.lock().map_err(|_| CoreError::Internal)?;
         let at = now();
@@ -150,9 +149,6 @@ async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json
             if id.is_empty() || reference.is_empty() {
                 return Err(CoreError::Invalid);
             }
-            if !matches!(kind.as_str(), "login" | "profile" | "revoked" | "rotated") {
-                return Err(missing("D02 identity lifecycle"));
-            }
             let call = Call {
                 deadline: tokio::time::Instant::now() + Duration::from_secs(4),
                 cancel: link.app.shutdown.child_token(),
@@ -163,6 +159,11 @@ async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json
                 .accept_delivery("identity.change", &id, RequestHash::of(&body), &id)
                 .await?
                 .is_some();
+            // Check the body against any existing receipt first. Returning
+            // before COMMIT also rolls back a new unsupported delivery.
+            if !matches!(kind.as_str(), "login" | "profile" | "revoked" | "rotated") {
+                return Err(missing("D02 identity lifecycle"));
+            }
             if !duplicate && kind == "revoked" {
                 tx.unregister_push(&reference).await?;
             }
@@ -175,9 +176,8 @@ async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json
                 sync.streams.revoke(ctx.wid(), &reference);
                 service.close_session(&reference);
             }
-            if !duplicate {
-                sync.streams.notify_change(ctx.wid());
-            }
+            // A previous response may have been lost between COMMIT and wake.
+            sync.streams.notify_change(ctx.wid());
             Ok(Json(json!({"receipt":id})))
         }
     }

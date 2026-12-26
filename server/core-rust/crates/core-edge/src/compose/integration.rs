@@ -62,29 +62,42 @@ async fn socket() -> (TcpListener, SocketAddr) {
     let addr = listener.local_addr().unwrap();
     (listener, addr)
 }
-async fn verify_identity_delivery(client: &reqwest::Client, w: SocketAddr, wid: Uuid, key: Key) {
+fn change_request(
+    client: &reqwest::Client,
+    w: SocketAddr,
+    wid: Uuid,
+    key: &Key,
+    body: &str,
+) -> reqwest::RequestBuilder {
     use core_domain::domains::identity::{envelope, hash};
     let path = "/internal/compose/identity";
-    let post = |body: &str| {
-        let proof = envelope(
-            RouteTarget {
-                wid,
-                target: Target::Workspace,
-            },
-            1,
-            Uuid::new_v4(),
-            None,
-            format!("POST {path}"),
-            &format!("{path}#{}", hash(body)),
-        )
-        .unwrap();
-        let (env, sig) = key.sign(&proof).unwrap().encode();
-        client
-            .post(format!("http://{w}{path}"))
-            .header(ENVELOPE, env)
-            .header(SIGNATURE, sig)
-            .body(body.to_owned())
-    };
+
+    let proof = envelope(
+        RouteTarget {
+            wid,
+            target: Target::Workspace,
+        },
+        1,
+        Uuid::new_v4(),
+        None,
+        format!("POST {path}"),
+        &format!("{path}#{}", hash(body)),
+    )
+    .unwrap();
+    let (env, sig) = key.sign(&proof).unwrap().encode();
+    client
+        .post(format!("http://{w}{path}"))
+        .header(ENVELOPE, env)
+        .header(SIGNATURE, sig)
+        .body(body.to_owned())
+}
+async fn verify_identity_delivery(
+    client: &reqwest::Client,
+    w: SocketAddr,
+    wid: Uuid,
+    key: &Key,
+) -> String {
+    let post = |body: &str| change_request(client, w, wid, key, body);
     let id = Uuid::new_v4().to_string();
     let change = |kind: &str, reference: &str| {
         json!({"type":"change","kind":kind,"id":id,"reference":reference}).to_string()
@@ -97,6 +110,10 @@ async fn verify_identity_delivery(client: &reqwest::Client, w: SocketAddr, wid: 
         .unwrap()
         .body(change("revoked", "synthetic"));
     assert_eq!(tampered.send().await.unwrap().status(), 401);
+    let invalid = post(&body).body(vec![0xff]).send().await.unwrap();
+    assert_eq!(invalid.status(), 401);
+    assert!(invalid.headers().contains_key("x-request-id"));
+    assert_eq!(invalid.headers()["x-content-type-options"], "nosniff");
     let unsupported = post(&change("deleted", "synthetic")).send().await.unwrap();
     assert_eq!(unsupported.status(), 503);
     assert!(unsupported.text().await.unwrap().contains("D02"));
@@ -112,6 +129,15 @@ async fn verify_identity_delivery(client: &reqwest::Client, w: SocketAddr, wid: 
     assert_eq!(retry.json::<Value>().await.unwrap()["receipt"], id);
     let mismatch = post(&change("revoked", "synthetic")).send().await.unwrap();
     assert_eq!(mismatch.status(), 400);
+    assert_eq!(
+        post(&change("deleted", "synthetic"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    body
 }
 
 // TCP chunks can split an SSE event or contain multiple events. In-memory
@@ -141,7 +167,15 @@ async fn change_cursor(stream: &mut reqwest::Response, pending: &mut Vec<u8>) ->
     }
 }
 
-async fn scenario(db: Database) {
+#[derive(Clone, Copy)]
+enum End {
+    Logout,
+    Drain,
+    RevokeLease,
+    Rotate,
+}
+
+async fn scenario(db: Database, end: End) {
     let (public, addr) = socket().await;
     let (internal, callback) = socket().await;
     let (workspace, w) = socket().await;
@@ -321,7 +355,9 @@ async fn scenario(db: Database) {
     let worker = workspace::assemble(db.other.clone(), wcfg, shutdown.child_token())
         .await
         .unwrap();
-    let edge = assemble(gstore, cfg, shutdown.child_token()).await.unwrap();
+    let edge = assemble(gstore.clone(), cfg, shutdown.child_token())
+        .await
+        .unwrap();
     let wtask = tokio::spawn(worker.serve(workspace));
     let gtask = tokio::spawn(edge.serve(public, internal));
     let client = reqwest::Client::builder()
@@ -331,7 +367,7 @@ async fn scenario(db: Database) {
         .unwrap();
     let get = |path: &str| client.get(format!("{origin}{path}"));
     assert_eq!(get("/health").send().await.unwrap().status(), 200);
-    verify_identity_delivery(&client, w, primary, control_key).await;
+    let rotation = verify_identity_delivery(&client, w, primary, &control_key).await;
     assert_eq!(get("/api/todos").send().await.unwrap().status(), 401);
     assert_eq!(get("/api/auth/status").send().await.unwrap().status(), 200);
     assert_eq!(
@@ -375,6 +411,59 @@ async fn scenario(db: Database) {
     assert_eq!(login.status(), 200);
     let login = login.json::<Value>().await.unwrap();
     let token = login["token"].as_str().unwrap();
+    for request in [
+        post("/api/client/push/register"),
+        post("/api/connectors/save"),
+        client.patch(format!("{origin}/api/secrets/fixture")),
+    ] {
+        let response = request
+            .bearer_auth(token)
+            .header("sec-fetch-site", "cross-site")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "{}", response.url());
+    }
+    assert_eq!(
+        post("/api/client/push/register")
+            .bearer_auth(token)
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        post("/api/client/push/register")
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    let sid: String = sqlx::query_scalar(
+        "SELECT id FROM control.user_sessions WHERE wid=$1 AND revoked_at IS NULL",
+    )
+    .bind(db.wid)
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    let file = Uuid::new_v4();
+    db.seed(&db.other,&wctx,&wf,&format!("INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active') ON CONFLICT DO NOTHING; INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');
+        INSERT INTO app.chat_attachments(wid,id,name,mime,size,session_id,bot_id,created_at) VALUES(app.current_wid(),'{file}','fixture.txt','text/plain',4,'{sid}','b',1);
+        INSERT INTO app.attachment_objects VALUES(app.current_wid(),'{file}','objects/test',repeat('a',64))")).await;
+    for path in [
+        "/api/preview/raw?botId=b&path=test".to_owned(),
+        format!("/api/attachments/{file}"),
+    ] {
+        let r = get(&path).bearer_auth(token).send().await.unwrap();
+        assert_eq!(r.status(), 503, "{path}: {}", r.text().await.unwrap());
+        assert!(r.text().await.unwrap().contains("D14"));
+    }
     let list = get("/api/todos").bearer_auth(token).send().await.unwrap();
     assert_eq!(list.status(), 200);
     assert_eq!(list.json::<Value>().await.unwrap(), json!({"items":[]}));
@@ -490,22 +579,98 @@ async fn scenario(db: Database) {
     let bound: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(bound["type"], "bound");
     assert_eq!(bound["deviceId"], device.device_id);
-    let logout = post("/api/auth/logout")
-        .bearer_auth(token)
-        .json(&json!({}))
-        .send()
+    socket
+        .send(Message::text(r#"{"type":"collector.bootstrap"}"#))
         .await
         .unwrap();
-    assert_eq!(logout.status(), 200);
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = socket.next().await {
+            if frame.is_text() {
+                let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if value["type"] == "collector.bootstrap.result" {
+                    return value;
+                }
+            }
+        }
+        panic!("missing bootstrap reply");
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["error"], "not_configured");
     assert_eq!(
-        get("/api/todos")
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='device.collector'"
+        )
+        .bind(primary)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap(),
+        0
     );
+    match end {
+        End::Rotate => {
+            // Simulate losing the wake after the receipt was committed. Only
+            // the repeated control message should prompt an immediate recheck.
+            db.seed(
+                &gstore,
+                &ctx,
+                &f,
+                "UPDATE control.user_sessions SET version=version+1 WHERE revoked_at IS NULL",
+            )
+            .await;
+            let receipt = change_request(&client, w, primary, &control_key, &rotation)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(receipt.status(), 200);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while stream.chunk().await.unwrap().is_some() {}
+            })
+            .await
+            .expect("rotated session stayed live until heartbeat");
+        }
+        End::Drain => {
+            shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while stream.chunk().await.unwrap().is_some() {}
+            })
+            .await
+            .expect("active SSE did not drain");
+        }
+        End::RevokeLease => {
+            // Both stores in this fixture share the same controller token.
+            db.other.revoke();
+            for task in [wtask, gtask] {
+                let error = tokio::time::timeout(Duration::from_secs(14), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "workspace lease lost");
+            }
+            old_server.abort();
+            upstream.abort();
+            return;
+        }
+        End::Logout => {
+            let logout = post("/api/auth/logout")
+                .bearer_auth(token)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(logout.status(), 200);
+            assert_eq!(
+                get("/api/todos")
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+        }
+    }
     drop(stream);
     shutdown.cancel();
     for task in [gtask, wtask] {
@@ -521,5 +686,17 @@ async fn scenario(db: Database) {
 
 #[tokio::test]
 async fn real_listeners_and_signed_workspace_round_trip() {
-    isolated(scenario).await
+    isolated(|db| scenario(db, End::Logout)).await
+}
+#[tokio::test]
+async fn active_sse_drains_on_shutdown() {
+    isolated(|db| scenario(db, End::Drain)).await
+}
+#[tokio::test]
+async fn lease_revocation_stops_live_workspace() {
+    isolated(|db| scenario(db, End::RevokeLease)).await
+}
+#[tokio::test]
+async fn repeated_rotation_wakes_live_session() {
+    isolated(|db| scenario(db, End::Rotate)).await
 }

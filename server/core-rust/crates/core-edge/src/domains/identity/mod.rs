@@ -349,6 +349,11 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
         if matches!(result, Ok(Ok(()))) {
             tx.finish_identity_effect(&change.id, "done").await?;
+        } else if matches!(result, Ok(Err(CoreError::InputMismatch))) {
+            // A receipt exists for a different payload. A new signature
+            // cannot repair that conflict, and it must not be marked done.
+            eprintln!("WARN: identity delivery conflicts with its committed receipt");
+            tx.finish_identity_effect(&change.id, "failed").await?;
         } else {
             tx.retry_change(&change.id).await?;
         }

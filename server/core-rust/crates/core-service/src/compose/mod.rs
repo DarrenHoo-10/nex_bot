@@ -52,7 +52,10 @@ impl Application {
         L: axum::serve::Listener,
         L::Addr: std::fmt::Debug,
     {
-        const JOBS: &[&[http::jobs::Job]] = &[domains::sync_push::JOBS, domains::models::JOBS];
+        const JOBS: &[&[http::jobs::Job]] = &[
+            domains::sync_push::JOBS.split_at(1).0,
+            domains::models::JOBS,
+        ];
         http::supervise_with(
             &self.state,
             JOBS,
@@ -141,6 +144,7 @@ fn unavailable() -> HashMap<&'static str, &'static str> {
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
         (external_bots::ROUTES, "D22 external_bots"),
+        (cli_environment::ROUTES, "D24 cli_environment"),
     ] {
         for r in routes {
             map.insert(r.path(), why);
@@ -254,7 +258,11 @@ pub async fn assemble(
     .with_service(links.files(files_key))
     .with_service(domains::identity::Avatars(links))
     .with_unavailable(unavailable);
-    let router = crate::router(state.clone()).merge(bridge::router(state.clone(), job, bridge));
+    let router = crate::router(state.clone()).merge(http::with_request_ids(bridge::router(
+        state.clone(),
+        job,
+        bridge,
+    )));
     Ok(Application { state, router })
 }
 

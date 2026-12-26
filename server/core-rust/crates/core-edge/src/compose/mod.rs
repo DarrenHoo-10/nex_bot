@@ -193,10 +193,8 @@ pub async fn assemble(
     );
     Ok(Application {
         public: public.with_service(assets).with_unavailable(disabled),
-        internal: internal.with_unavailable(HashMap::from([
-            ("/internal/push/bind", "D03 push directory / D02"),
-            ("/internal/push/check", "D03 push directory / D02"),
-        ])),
+        // InternalAuth only accepts the signed identity check at this stage.
+        internal,
     })
 }
 pub async fn start() -> io::Result<()> {

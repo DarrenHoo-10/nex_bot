@@ -72,7 +72,19 @@ impl Bridge {
                 .await
                 .map_err(|_| CoreError::Busy)?;
             if !response.status().is_success() {
-                return Err(CoreError::Busy);
+                let status = response.status().as_u16();
+                eprintln!("WARN: identity bridge rejected request (HTTP {status})");
+                return Err(match status {
+                    400 => CoreError::InputMismatch,
+                    401 => CoreError::Unauthorized,
+                    403 => CoreError::Forbidden,
+                    503 => CoreError::Legacy {
+                        status,
+                        message: "D02 服务不可用".into(),
+                        code: Some("domain_unavailable"),
+                    },
+                    _ => CoreError::Busy,
+                });
             }
             let mut bytes = vec![];
             while let Some(chunk) = response.chunk().await.map_err(|_| CoreError::Busy)? {
