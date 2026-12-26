@@ -229,7 +229,7 @@ impl Dependencies<PgWrite> for Fake {
 const FIXTURE:&str="
 INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
-INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','fixture','active');
+INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','fixture','active');
 INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id) VALUES(app.current_wid(),'b','fixture','personal');
 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id,next_input_seq) VALUES(app.current_wid(),'c','b','fixture','open','personal',2);
 INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
@@ -1085,7 +1085,7 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
     }
     isolated(|db|async move{
         let d=driver(&db).await;
-        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'outside','fixture','active')").await;
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'outside','personal','fixture','active')").await;
         let raw=serde_json::to_vec(&RouteEnvelope{version:ROUTE_VERSION,wid:db.wid,target:Target::Workspace,route:"POST /fixture".into(),session_id:None,
             session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
         let ctx=Fixture(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
