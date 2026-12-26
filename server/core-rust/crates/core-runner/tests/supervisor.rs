@@ -1312,68 +1312,105 @@ fn chained_history(target: &str, episodes: bool) -> RunSpec {
 async fn three_handovers_and_a_summary_cannot_reintroduce_forgotten_text_into_model_payload() {
     let Some(supervisor) = pi() else { return };
     for (target, episodes) in [("source-1", true), ("source-1", false), ("h-2", true)] {
-        let mut run = chained_history(target, episodes);
+        let run = chained_history(target, episodes);
         let mut projected = run.history.clone();
         projected.project().unwrap();
         assert_eq!(
             projected.checkpoint.summary_id.as_deref(),
             if target == "h-2" { Some("h-1") } else { None }
         );
-        let service = model(&mut run, false).await;
-        let mut handle = supervisor.start(run, &call()).await.unwrap();
-        let mut through = 0;
-        while let Some(event) = handle.events.recv().await {
-            let (request_id, message) = match event {
-                RunEvent::Checkpoint {
-                    seq,
-                    request_id,
-                    snapshot,
-                    ..
-                } => {
-                    through = snapshot.checkpoint.through;
-                    (
-                        Some(request_id),
-                        Message::Ack {
-                            seq,
-                            committed_through: through,
-                        },
-                    )
-                }
-                RunEvent::Message(frame) => match frame.message {
-                    Message::ModelPermitRequest { .. } => (
-                        frame.request_id,
-                        Message::ModelPermit {
-                            invoke_id: "test".into(),
-                            credential: "fixture-key".into(),
-                            expires_at: 4102444800000,
-                            system_prompt: "safe".into(),
-                            volatile_prompt: "".into(),
-                        },
-                    ),
-                    Message::Finish { .. } => (
-                        frame.request_id,
-                        Message::Ack {
-                            seq: frame.seq,
-                            committed_through: through,
-                        },
-                    ),
-                    Message::Usage(_) | Message::TextDelta { .. } => continue,
-                    _ => panic!("unexpected message"),
-                },
-            };
-            handle
-                .commands
-                .send(RunCommand {
-                    request_id,
-                    message,
-                })
-                .await
-                .unwrap();
-        }
-        assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Completed);
-        let payload = service.await.unwrap();
+        let payload = lineage::model_payload(&supervisor, run).await;
         assert!(!payload.contains("middle-only"));
         assert_eq!(payload.contains("origin-only"), target == "h-2");
         assert!(payload.contains("newer"));
     }
 }
+
+#[tokio::test]
+async fn terminal_usage_and_failure_survive_exit_and_consumer_backpressure() {
+    for cancel in [false, true] {
+        let mut handle = runner("failure-exit").start(spec(), &call()).await.unwrap();
+        let Some(RunEvent::Message(permit)) = handle.events.recv().await else {
+            panic!()
+        };
+        assert!(matches!(permit.message, Message::ModelPermitRequest { .. }));
+        handle
+            .commands
+            .send(RunCommand {
+                request_id: permit.request_id,
+                message: Message::ModelPermit {
+                    invoke_id: "test".into(),
+                    credential: "fixture".into(),
+                    expires_at: 4102444800000,
+                    system_prompt: String::new(),
+                    volatile_prompt: String::new(),
+                },
+            })
+            .await
+            .unwrap();
+        // The 16-slot queue is full, with Usage in send() and Failure on the pipe.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if cancel {
+            handle.cancel.cancel();
+            assert_eq!(
+                timeout(Duration::from_secs(3), handle.outcome)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                RunOutcome::Cancelled
+            );
+            continue;
+        }
+        for _ in 0..16 {
+            assert!(
+                matches!(handle.events.recv().await,Some(RunEvent::Message(f)) if matches!(f.message,Message::TextDelta{..}))
+            );
+        }
+        assert!(
+            matches!(handle.events.recv().await,Some(RunEvent::Message(f)) if matches!(&f.message,Message::Usage(u) if u.input_tokens == 42))
+        );
+        assert_eq!(
+            handle.outcome.await.unwrap(),
+            RunOutcome::Recoverable(FailureCode::AuthFailed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn inherited_stdout_cannot_hold_an_exited_runner_open() {
+    let supervisor = runner("inherited-output");
+    let mut handle = supervisor.start(spec(), &call()).await.unwrap();
+    assert!(
+        matches!(handle.events.recv().await, Some(RunEvent::Message(f)) if matches!(f.message,Message::TextDelta{..}))
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(8), handle.outcome)
+            .await
+            .unwrap()
+            .unwrap(),
+        RunOutcome::Recoverable(FailureCode::Disconnected)
+    );
+    assert_eq!(supervisor.chat_slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn rejects_each_zero_timeout_before_starting_a_process() {
+    for index in 0..5 {
+        let mut supervisor = runner("exit");
+        let t = &mut supervisor.timeouts;
+        *[
+            &mut t.handshake,
+            &mut t.heartbeat,
+            &mut t.inactivity,
+            &mut t.write,
+            &mut t.consumer,
+        ][index] = Duration::ZERO;
+        assert!(matches!(
+            supervisor.start(spec(), &call()).await,
+            Err(core_domain::CoreError::Invalid)
+        ));
+    }
+}
+
+#[path = "supervisor/lineage.rs"]
+mod lineage;

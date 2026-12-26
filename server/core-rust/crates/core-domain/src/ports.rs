@@ -78,6 +78,8 @@ pub struct RunHandle {
     pub task_id: Option<String>,
     pub run_id: String,
     pub generation: u64,
+    /// Call handle.cancel.cancel() to interrupt a run. A queued Message::Cancel
+    /// cannot preempt a blocked pipe write or event delivery.
     pub cancel: CancellationToken,
     pub commands: mpsc::Sender<RunCommand>,
     pub events: mpsc::Receiver<RunEvent>,

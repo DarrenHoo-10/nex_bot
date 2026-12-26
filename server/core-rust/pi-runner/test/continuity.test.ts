@@ -597,4 +597,18 @@ test("only an adjacent standalone request merges and later references use its su
   assert.deepEqual(entries.filter(e => e.type === "message" && e.message.role === "assistant").map(e => e.id), ["a", "b"]);
   const alias = entries.find(e => e.id === "alias");
   assert(alias?.type === "context_edit" && alias.targetId === "b");
+
+  // An uncut import may retain an older compaction inside the newest
+  // one's tail. Its first retained request now lives in assistant "b".
+  history.events.push(
+    { ...base, seq: 11, event_id: "older", parent_id: "alias", kind: "summary",
+      payload: { from: 5, through: 7, content: [{ type: "text", text: "summary" }] } },
+    { ...base, seq: 12, event_id: "latest", parent_id: "older", kind: "summary",
+      payload: { from: 1, through: 6, content: [{ type: "text", text: "latest" }] } });
+  history.checkpoint.through = start.committedThrough = 12;
+  history.checkpoint.branch_head = history.checkpoint.summary_id = "latest";
+  const imported = new Bridge(new Pipe(), start, history);
+  await imported.load(start);
+  const older = imported.config.entries.find(e => e.id === "older");
+  assert(older?.type === "compaction" && older.firstKeptEntryId === "b");
 });

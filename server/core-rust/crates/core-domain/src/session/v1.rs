@@ -1,6 +1,7 @@
 //! Durable canonical events. Workspace comes from the transaction, never the payload.
 pub use core_wire::content::{Content, Delivery, ToolCall, ToolOutcome, ToolResult};
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 
 pub const VERSION: u16 = 1;
 
@@ -167,6 +168,15 @@ impl SessionEvent {
 }
 
 impl Event {
+    fn summary_range(&self) -> Option<RangeInclusive<u64>> {
+        match self {
+            Self::Summary { from, through, .. } | Self::Handover { from, through, .. } => {
+                Some(*from..=*through)
+            }
+            _ => None,
+        }
+    }
+
     pub fn dependencies(&self) -> impl Iterator<Item = &str> {
         let (linked, blocks) = match self {
             Self::Handover {
@@ -195,6 +205,114 @@ impl Event {
                 Content::ToolRequest(c) => Some(c),
                 _ => None,
             }))
+    }
+}
+
+/// For D08 only. Pass a single conversation in parent-before-child order,
+/// before projection. Old Pi compactions have no list of summaries read.
+/// Inherit the closest compaction on the parent chain, never a sibling's.
+pub fn link_legacy_handovers(events: &mut [SessionEvent]) -> Result<(), SessionError> {
+    use std::collections::HashMap;
+    let mut latest = HashMap::<&String, (usize, Option<usize>)>::new();
+    let mut links = Vec::new();
+    for (index, record) in events.iter().enumerate() {
+        let previous = match record.parent_id.as_ref() {
+            None if matches!(record.event, Event::SessionStart { .. }) => None,
+            Some(id) => {
+                let &(parent, previous) = latest.get(id).ok_or(SessionError::MissingParent)?;
+                if events[parent].conversation_id != record.conversation_id
+                    || events[parent].seq >= record.seq
+                    || matches!(&record.event, Event::Branch { from_event_id, .. } if from_event_id != id)
+                {
+                    return Err(SessionError::MissingParent);
+                }
+                previous
+            }
+            _ => return Err(SessionError::MissingParent),
+        };
+        if let Event::Handover {
+            merged_summary_ids, ..
+        } = &record.event
+            && merged_summary_ids.is_empty()
+            && let Some(i) = previous
+        {
+            links.push((index, events[i].event_id.clone()));
+        }
+        let current = record.event.summary_range().map(|_| index).or(previous);
+        if record.event_id.is_empty() || latest.insert(&record.event_id, (index, current)).is_some()
+        {
+            return Err(SessionError::SequenceGap);
+        }
+    }
+    for (index, previous) in links {
+        if let Event::Handover {
+            merged_summary_ids, ..
+        } = &mut events[index].event
+        {
+            merged_summary_ids.push(previous);
+        }
+    }
+    Ok(())
+}
+
+/// Active branch only. Invalid records still constrain the start of a rebuild
+/// without dependencies. A prepared summary may predate newer compactions.
+#[derive(Clone, Default)]
+pub struct SummaryLineage {
+    // Prefix bounds over previous start positions, indexed by record seq.
+    starts: Vec<(u64, RangeInclusive<u64>)>,
+    valid: std::collections::HashMap<String, u64>,
+}
+
+impl SummaryLineage {
+    fn remember(&mut self, seq: u64, from: u64) {
+        let bounds = if let Some((_, prev)) = self.starts.last() {
+            if prev.contains(&from) {
+                return;
+            }
+            from.min(*prev.start())..=from.max(*prev.end())
+        } else {
+            from..=from
+        };
+        self.starts.push((seq, bounds));
+    }
+
+    fn covers_prefix(&self, range: RangeInclusive<u64>, water: u64) -> bool {
+        let n = self.starts.partition_point(|(seq, _)| *seq <= water);
+        self.starts[..n].last().is_none_or(|(_, bounds)| {
+            range.contains(bounds.start()) && range.contains(bounds.end())
+        })
+    }
+
+    pub fn proves<'a>(
+        &self,
+        range: RangeInclusive<u64>,
+        water: u64,
+        dependencies: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        let mut dependencies = dependencies.peekable();
+        if dependencies.peek().is_none() {
+            return self.covers_prefix(range, water);
+        }
+        dependencies.all(|id| self.valid.get(id).is_some_and(|&seq| seq <= water))
+    }
+
+    /// Validate one proposed summary before exposing it to subsequent records.
+    pub fn extend(&mut self, record: &SessionEvent) -> Result<(), SessionError> {
+        let range = record
+            .event
+            .summary_range()
+            .ok_or(SessionError::InvalidCoverage)?;
+        let water = record
+            .seq
+            .checked_sub(1)
+            .ok_or(SessionError::InvalidCoverage)?;
+        if !self.proves(range.clone(), water, record.event.dependencies()) {
+            return Err(SessionError::InvalidCoverage);
+        }
+        self.remember(record.seq, *range.start());
+        self.valid.insert(record.event_id.clone(), record.seq);
+        Ok(())
     }
 }
 
@@ -246,6 +364,15 @@ impl Snapshot {
         &mut self,
         prepared: &mut Option<core_wire::runner::v1::PreparedHandover>,
     ) -> Result<(), SessionError> {
+        self.project_with_lineage(prepared).map(drop)
+    }
+
+    /// Preserve the proof for validating future checkpoints, even when the
+    /// last compaction or its predecessors no longer appear in the sent tail.
+    pub fn project_with_lineage(
+        &mut self,
+        prepared: &mut Option<core_wire::runner::v1::PreparedHandover>,
+    ) -> Result<SummaryLineage, SessionError> {
         use std::collections::{HashMap, HashSet};
         if self.anchor.is_some() {
             self.validate_anchor()?;
@@ -325,98 +452,121 @@ impl Snapshot {
                 return Err(SessionError::DuplicateCall);
             }
         }
-        let ids: Vec<_> = self.events.iter().map(|e| e.event_id.clone()).collect();
+        // Each missing half carries the withdrawal of its counterpart. An
+        // orphan with no withdrawal was already absent at its own sequence.
         let pending: HashSet<_> = cp.pending_call_ids.iter().cloned().collect();
-        let mut hidden = HashSet::new();
+        let mut hidden = HashMap::new();
         for (call, &i) in &calls {
-            if masked.contains_key(&ids[i])
-                || results
-                    .get(call)
-                    .is_some_and(|&j| masked.contains_key(&ids[j]))
-                || (!results.contains_key(call) && !pending.contains(call))
-            {
-                hidden.insert(call.clone());
+            let request = &self.events[i];
+            let result = results.get(call).map(|&j| &self.events[j]);
+            let cause = withdrawn_at
+                .get(&request.event_id)
+                .copied()
+                .max(result.and_then(|r| withdrawn_at.get(&r.event_id).copied()))
+                .or_else(|| (result.is_none() && !pending.contains(call)).then_some(request.seq));
+            if let Some(at) = cause {
+                hidden.insert(call.clone(), at);
             }
         }
         for (call, &i) in &results {
-            if hidden.contains(call) || !calls.contains_key(call) {
-                masked
-                    .entry(ids[i].clone())
-                    .or_insert(RedactionReason::Deleted);
+            let result = &self.events[i];
+            if let Some(at) = hidden
+                .get(call)
+                .copied()
+                .or_else(|| (!calls.contains_key(call)).then_some(result.seq))
+            {
+                let cause = withdrawn_at.entry(result.event_id.clone()).or_insert(at);
+                *cause = (*cause).max(at);
             }
         }
         self.checkpoint.pending_call_ids.retain(|id| {
-            calls.contains_key(id) && !hidden.contains(id) && !results.contains_key(id)
+            calls.contains_key(id) && !hidden.contains_key(id) && !results.contains_key(id)
         });
-        // A range names episode boundaries. Earlier summaries read by the
-        // writer are separate edges, including when an episode starts later.
-        let mut valid = HashSet::new();
-        let mut invalid = std::collections::BTreeMap::new();
+
+        let mut lineage = SummaryLineage::default();
+        let mut invalid = std::collections::BTreeMap::<u64, u64>::new();
+        let mut invalid_at = HashMap::new();
+        let mut seen = HashSet::new();
         for record in &mut self.events {
-            let is_summary = matches!(record.event, Event::Summary { .. } | Event::Handover { .. });
-            let anchored = self
-                .anchor
-                .as_ref()
-                .is_some_and(|a| a.summary_id == record.event_id);
-            let missing = !anchored && record.event.dependencies().any(|id| !valid.contains(id));
-            let stale = match &mut record.event {
-                Event::Summary { from, through, .. } | Event::Handover { from, through, .. } => {
-                    missing
-                        || invalid
-                            .range(*from..=*through)
-                            .any(|(_, at)| *at >= record.seq)
-                }
-                Event::Excerpt { target_id, .. } => masked.contains_key(target_id),
-                Event::ToolRequest(call) => hidden.contains(&call.call_id),
-                Event::Assistant { content } => {
-                    let before = content.len();
-                    content.retain(|part| !matches!(part,Content::ToolRequest(call) if hidden.contains(&call.call_id)));
-                    if content.len() != before {
-                        invalid.insert(record.seq, u64::MAX);
+            let id = &record.event_id;
+            let seq = record.seq;
+            let direct = withdrawn_at.get(id).copied();
+            let mut partial = None;
+            if let Event::Assistant { content } = &mut record.event {
+                content.retain(|part| {
+                    if let Content::ToolRequest(call) = part
+                        && let Some(&at) = hidden.get(&call.call_id)
+                    {
+                        partial = partial.max(Some(at));
+                        return false;
                     }
-                    content.is_empty() && before != 0
+                    true
+                });
+            }
+            let derived = match &record.event {
+                Event::Summary { from, through, .. } | Event::Handover { from, through, .. } => {
+                    let range_at = invalid
+                        .range(*from..=*through)
+                        .map(|(_, &at)| at)
+                        .filter(|&at| at >= seq)
+                        .max();
+                    // Core already verified the anchor before removing its ancestors.
+                    let dependency_at = if self.anchor.as_ref().is_some_and(|a| &a.summary_id == id)
+                    {
+                        None
+                    } else if record.event.dependencies().next().is_none() {
+                        (!lineage.covers_prefix(*from..=*through, seq)).then_some(seq)
+                    } else {
+                        record
+                            .event
+                            .dependencies()
+                            .filter(|dep| !lineage.valid.contains_key(*dep))
+                            .map(|dep| invalid_at.get(dep).copied().unwrap_or(seq))
+                            .max()
+                    };
+                    lineage.remember(seq, *from);
+                    range_at.max(dependency_at)
                 }
-                _ => false,
+                Event::Excerpt { target_id, .. } => invalid_at
+                    .get(target_id)
+                    .copied()
+                    .or_else(|| (!seen.contains(target_id.as_str())).then_some(seq)),
+                Event::ToolRequest(call) => hidden.get(&call.call_id).copied(),
+                Event::Assistant { content } if content.is_empty() => partial,
+                _ => None,
             };
-            if stale || masked.contains_key(&record.event_id) {
-                invalid.insert(
-                    record.seq,
-                    withdrawn_at
-                        .get(&record.event_id)
-                        .copied()
-                        .unwrap_or(u64::MAX),
-                );
-                let reason = *masked
-                    .entry(record.event_id.clone())
-                    .or_insert(RedactionReason::Deleted);
+            let cause = direct.max(derived);
+            if let Some(at) = cause.max(partial) {
+                invalid.insert(seq, at);
+                invalid_at.insert(id.clone(), at);
+            }
+            if cause.is_some() {
                 record.event = Event::Redaction {
-                    event_ids: vec![record.event_id.clone()],
-                    reason,
+                    event_ids: vec![id.clone()],
+                    reason: masked.get(id).copied().unwrap_or(RedactionReason::Deleted),
                     privacy_epoch: self.checkpoint.privacy_epoch,
                 };
                 record.source_ref = None;
-            } else if is_summary {
-                valid.insert(record.event_id.clone());
+            } else if record.event.summary_range().is_some() {
+                lineage.valid.insert(id.clone(), seq);
             }
+            seen.insert(id.as_str());
         }
         if let Some(p) = prepared {
             let cp = &self.checkpoint;
-            let find = |id: &str| {
-                self.events.iter().find(|r| {
-                    r.event_id == id && r.visible() && !matches!(r.event, Event::Redaction { .. })
-                })
-            };
+            let find = |id: &str| self.events.iter().find(|r| r.event_id == id && r.visible());
             let proof = p.history_through <= cp.through
                 && p.privacy_epoch <= cp.privacy_epoch
                 && epochs.iter().filter(|&&e| e > p.privacy_epoch).count() as u64
                     == cp.privacy_epoch - p.privacy_epoch
-                && p.merged_summary_ids.iter().all(|id| {
-                    valid.contains(id) && find(id).is_some_and(|e| e.seq <= p.history_through)
-                })
                 && find(&p.first_entry)
                     .zip(find(&p.last_entry))
                     .is_some_and(|(first, last)| {
-                        first.seq <= last.seq
+                        lineage.proves(
+                            first.seq..=last.seq,
+                            p.history_through,
+                            p.merged_summary_ids.iter().map(String::as_str),
+                        ) && first.seq <= last.seq
                             && last.seq <= p.history_through
                             && first.created_ms == p.started_at
                             && last.created_ms == p.ended_at
@@ -429,7 +579,8 @@ impl Snapshot {
             }
         }
         self.cut_prefix(&calls)?;
-        self.validate_anchor()
+        self.validate_anchor()?;
+        Ok(lineage)
     }
 
     fn cut_prefix(

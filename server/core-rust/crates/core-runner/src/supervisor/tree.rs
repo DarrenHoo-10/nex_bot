@@ -183,6 +183,20 @@ fn watch(group: nix::unistd::Pid) -> nix::Result<nix::sys::event::Kqueue> {
     Ok(queue)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn registration<T>(result: Result<T, i32>, esrch: i32) -> (Option<T>, bool) {
+    match result {
+        Ok(watch) => (Some(watch), false),
+        // The leader has not been reaped. Its PID cannot have been reused.
+        Err(code) if code == esrch => (None, true),
+        Err(code) => {
+            // Fall back to the bounded wait in reap_with_limit.
+            eprintln!("runner exit watch unavailable errno={code}");
+            (None, false)
+        }
+    }
+}
+
 pub(super) struct Tree {
     process: Option<Process>,
     reaper: Reaper,
@@ -207,7 +221,12 @@ impl Tree {
                 .ok_or(core_domain::CoreError::Internal)?,
         );
         #[cfg(target_os = "macos")]
-        let watch = watch(group).ok();
+        let (watch, exited) = registration(
+            watch(group).map_err(|e| e as i32),
+            nix::errno::Errno::ESRCH as i32,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let exited = false;
         Ok(Self {
             process: Some(Process {
                 child,
@@ -219,7 +238,7 @@ impl Tree {
                 group,
             }),
             reaper,
-            exited: false,
+            exited,
             #[cfg(target_os = "macos")]
             watch,
         })
@@ -324,6 +343,14 @@ mod tests {
     use process_wrap::tokio::{CommandWrap, KillOnDrop};
     use std::path::PathBuf;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn watch_registration_distinguishes_early_exit_from_unavailable_monitor() {
+        let esrch = 3;
+        assert_eq!(registration(Ok(7), esrch), (Some(7), false));
+        assert_eq!(registration::<i32>(Err(esrch), esrch), (None, true));
+        assert_eq!(registration::<i32>(Err(24), esrch), (None, false));
+    }
 
     async fn slow_tree(reaper: Reaper) -> (Tree, Arc<Semaphore>, PathBuf) {
         let home = tempfile::tempdir().unwrap();

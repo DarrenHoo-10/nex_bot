@@ -15,14 +15,20 @@
 
 将 `Timeouts::default()` 和 `Reaper::new()` 注入监督器。握手默认 180 秒，涵盖进程启动后的协商、全部历史传输和 SDK 初始化。首次加载较慢的模块及多页历史时，允许比一次运行期停顿更长的等待时间。运行期每 5 秒发一次 Ping，连续 90 秒收不到合法帧才判失联，给 Node 同步 JSON 解析、垃圾回收和调度停顿预留 18 个周期。运行期单次写入默认 120 秒，父端消费队列等待默认 180 秒，避免把磁盘或 Core 背压当成心跳失败。上述预算均受任务绝对截止时间及取消信号约束。相应错误为 handshake_timeout、heartbeat_timeout、write_timeout、consumer_timeout。异常退出只记录运行标识摘要、阶段、退出码或信号。
 
-Windows 用 Job Object。Linux 用 waitid(WNOWAIT)，macOS 用 kqueue 的 EVFILT_PROC/NOTE_EXIT 监听首进程退出。Unix 只在首进程仍占用 PID 时对组发一次终止信号，后续只探测组是否仍存在。任务被丢弃时立即移交后台线程。超时的组默认每秒复查一次，确认退出后才清目录、退还槽位。`supervisor.reaper.quarantined()` 供上层告警。停机应先停止接单，取消并等待所有在途运行，再调用 `supervisor.reaper.shutdown().await`。停机最后一轮仍未证实退出的组保留目录，名额隔离到该服务销毁。
+五项时限都必须大于零，失联时限必须长于心跳周期。用户停止必须调用 `handle.cancel.cancel()`。只给 `commands` 排入 `Message::Cancel` 无法打断阻塞中的写管道和事件交付。
+
+首进程退出后继续读完 stdout，交付已收到的事件，保留 Usage 和终止 Failure 的分类。只有管道读不到新字节时才计 350 毫秒的空闲上限，避免孙进程继承 stdout 让整组挂住。等待 Core 接收事件仍受消费时限约束，取消和绝对截止时间始终优先。
+
+Windows 用 Job Object。Linux 用 waitid(WNOWAIT)，macOS 用 kqueue 的 EVFILT_PROC/NOTE_EXIT 监听首进程退出。注册时遇到 ESRCH 说明尚未回收的首进程已经退出，其他注册错误只记录错误号，回收时至多等待配置的宽限期。Unix 只在首进程仍占用 PID 时对组发一次终止信号，后续只探测组是否仍存在。任务被丢弃时立即移交后台线程。超时的组默认每秒复查一次，确认退出后才清目录、退还槽位。`supervisor.reaper.quarantined()` 供上层告警。停机应先停止接单，取消并等待所有在途运行，再调用 `supervisor.reaper.shutdown().await`。停机最后一轮仍未证实退出的组保留目录，名额隔离到该服务销毁。
 
 ## 规范历史与导入约定
 
 - D06、D08 和导入器以 `kind` 决定角色。`source_ref` 只是来源标识，值为 `message:...` 的 input 仍按输入 ID、序号和请求哈希幂等还原，assistant 仍为助手。旧 history 需要按引用展示时显式写 `notice`，payload 中的 `role` 选 user、assistant 或 system，`content` 为内容块，`source_ref` 保留原 ref。该类型不参与输入消费。
 - 裁剪和恢复均跳过 session_start、branch、excerpt、删除墓碑及不指向自身的独立 redaction。遗忘、替换的自身墓碑仍还原占位文字。节选仅替换模型视图，原条目中的文字和结构化结果仍供分页使用，已替代的图片不取回。仅在助手文本直接紧邻独立工具请求且该助手尚无调用时才合并，引用合并前的请求 ID 会解析到保留条目。
 - `handover` 的 `from`、`through` 表示本次话题范围。以 `source_first_id`、`source_first_ms`、`source_last_id`、`source_last_ms` 保留原始两端，时间为 Unix 毫秒。无 episode 时保留原始起点，已关闭 episode 时从其覆盖终点后的新内容开始。原始前缀即使裁掉，退避和预备交接复用的边界也不得改成摘要事件自身。
-- 每个 handover 的 `merged_summary_ids` 列出生成时实际读入的直接前序交接和摘要 ID，没有则传空数组。范围 summary 的 content 每个直接前序放一个 `{"type":"summary_ref","eventId":"h1"}` 块。该块只表达依赖，不发送给模型。生成者和导入器都必须完整记录依赖。不能核实依赖的旧摘要应从可验证的规范原文重新生成。父端按事件先后检查范围和依赖，撤回、遗忘和替换沿引用递归失效，最后再选择有效锚点。严禁扩大话题覆盖范围代替引用。
+- 每个 handover 的 `merged_summary_ids` 列出生成时实际读入的直接前序交接和摘要 ID，没有则传空数组。范围 summary 的 content 每个直接前序放一个 `{"type":"summary_ref","eventId":"h1"}` 块。该块只表达依赖，不发送给模型。引用必须指向同一父链上更早且有效的交接或摘要。无引用时，只有从规范原文重做且范围包含此前每个交接和摘要的起点才可信，已失效的前序也计入检查。此规则同时适用于预备交接，以生成水位为准。严禁扩大话题范围代替引用。
+- D08 导入旧 Pi 交接时，先按父在子前的顺序还原单个会话的全部分支、原始边界和事件 ID。未知的 `merged_summary_ids` 填空数组，投影和入库前调用 `core_domain::session::v1::link_legacy_handovers(&mut events)?`。该函数只补旧交接缺失的引用，沿 parent_id 连接最近的交接或范围摘要，保留已有明确引用。不要对新协议事件自动补链。旧版 sourceFirst、sourceLast、episode 只表示话题边界，不能证明读入了哪些摘要。
+- 父端按真实撤回序号传播失效，工具配对、节选和多级摘要也遵守该水位。已失效的前序不得再次引用。较晚从干净历史重建的交接不会受旧撤回影响。预备交接允许用生成时已可见的遗忘、替换占位条目作边界，生成后该范围内新增的撤回会使它失效。
 - D08 在保存 Compact.prepare 时持久化 `historyThrough`、`privacyEpoch`、`mergedSummaryIds`，连同两端 ID、原始时间、正文和创建时间一起填入 StartRun.preparedHandover。用完整规范历史调用 `Snapshot::project_for`，在裁剪之前核对水位、隐私代次、相关撤回和前序有效性。无关撤回不影响复用，缺少证据时丢弃。恢复重发的已应用输入在父端核对身份后去重。一个运行同一时刻只能有一个待答复或在途的模型许可。
 
 ## 旧 IPC 字段对照

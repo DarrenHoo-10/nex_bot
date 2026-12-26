@@ -171,7 +171,7 @@ export class Bridge {
     }
     if (entry.kind === "handover") {
       const { source_first_id, source_last_id, keep_from, summary, checkpoint, episode } = entry.payload;
-      return { ...base, type: "compaction", summary, firstKeptEntryId: keep_from, tokensBefore: 0,
+      return { ...base, type: "compaction", summary, firstKeptEntryId: this.id(keep_from), tokensBefore: 0,
         details: { checkpoint, episode, sourceFirst: source_first_id, sourceLast: source_last_id } };
     }
     if (entry.kind === "excerpt") {
@@ -183,7 +183,7 @@ export class Bridge {
     const firstKeptEntryId = path.find(e => (this.stateAnchor?.summary_id === id || e.seq > through) &&
       e.seq < entry.seq && isKeptEntry(e))?.event_id ?? id;
     return { ...base, type: "compaction", summary: content.map(part => part.type === "text" ? part.text : part.type === "media" ? "[图片]" : "").join(""),
-      firstKeptEntryId, tokensBefore: 0 };
+      firstKeptEntryId: this.id(firstKeptEntryId), tokensBefore: 0 };
   }
 
   async load(start: Start) {
