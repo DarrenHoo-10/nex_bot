@@ -5,11 +5,11 @@ fn calendar(from: i64, to: i64) -> Result<Vec<(String, i64, i64)>> {
     let mut start = REPORTING_ZONE.at(date, "00:00")?;
     let mut days = Vec::new();
     while start < to {
-        let next = date.tomorrow().map_err(|_| CoreError::CLI_INVALID_RANGE)?;
-        let end = REPORTING_ZONE.at(next, "00:00")?;
+        let tomorrow = date.tomorrow().map_err(|_| CoreError::CLI_INVALID_RANGE)?;
+        let end = REPORTING_ZONE.at(tomorrow, "00:00")?;
         days.push((date.to_string(), start, end));
+        date = tomorrow;
         start = end;
-        date = next;
     }
     Ok(days)
 }
@@ -378,9 +378,14 @@ mod tests {
                 ("1970-01-02".to_string(), 57600000, 144000000)
             ]
         );
-        assert_eq!(
-            calendar(646845000000, 646845000001).unwrap()[0].0,
-            "1990-07-02"
-        )
+        assert_eq!(calendar(57600000, 57600001).unwrap()[0].0, "1970-01-02");
+        let days = calendar(646845000000, 646845000001).unwrap();
+        assert_eq!(days[0].0, "1990-07-02");
+        assert_eq!(days[0].1, 646844400000);
+        for (date, hours) in [("1990-04-15", 23), ("1990-09-16", 25)] {
+            let t = REPORTING_ZONE.at(date.parse().unwrap(), "00:00").unwrap();
+            let span = &calendar(t, t + 1).unwrap()[0];
+            assert_eq!(span.2 - span.1, hours * 3600000);
+        }
     }
 }
