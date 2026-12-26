@@ -20,6 +20,7 @@ use uuid::Uuid;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Source,
+    WalPresent,
     Unmapped,
     Mapping,
     Invalid,
@@ -36,6 +37,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::WalPresent => f.write_str("旧服务还没正常关闭，请重新取得无 WAL 的离线快照"),
             Self::AlreadyRunning => f.write_str("已有导入在运行"),
             Self::InvalidSource { table, column } => write!(f, "源数据无效（{table}.{column}）"),
             _ => write!(f, "{self:?}"),
@@ -299,7 +301,9 @@ pub struct Report {
     pub inserted: u64,
     pub sealed: bool,
     pub filtered: u64,
-    /// Sum of mapping counts, accumulated only during verification.
+    pub omitted_rows: u64,
+    pub sources: Vec<SourceAudit>,
+    /// Unique physical rows, including rows discarded by every projection.
     pub absent_ciphertext_rows: u64,
     pub ignored_columns: u64,
     pub mappings: Vec<Audit>,
@@ -307,8 +311,27 @@ pub struct Report {
 }
 
 #[derive(Default, serde::Serialize, Debug)]
+pub struct SourceAudit {
+    pub snapshot: usize,
+    pub source: &'static str,
+    pub owner: &'static str,
+    pub source_rows: u64,
+    pub matched_unique_rows: u64,
+    pub dropped_rows: u64,
+    pub omitted_rows: u64,
+    pub absent_ciphertext_rows: u64,
+    pub destinations: BTreeMap<&'static str, u64>,
+    pub additional_copies: u64,
+}
+
+#[derive(Default, serde::Serialize, Debug)]
 pub struct DomainAudit {
-    /// Count each physical input once per domain, including split mappings.
+    /// Count each physical input once, assigned to its source owner.
+    pub matched_unique_rows: u64,
+    pub omitted_rows: u64,
+    /// Per-destination skips for rows accepted by another projection.
+    pub routed_away_rows: u64,
+    pub routing_reasons: BTreeMap<&'static str, u64>,
     pub source_rows: u64,
     pub written_rows: u64,
     pub inserted_this_run: u64,
@@ -420,6 +443,7 @@ struct Import<'a> {
 
 impl<'a> Import<'a> {
     fn inspect(plan: &'a Plan<'a>, files: &[Snapshot<'a>]) -> Result<Self> {
+        catalog::validate(catalog::DOMAINS)?;
         let mut sources = Vec::new();
         let mut inputs: Vec<Input<'_>> = Vec::new();
         let mut targets = BTreeMap::new();
@@ -496,28 +520,51 @@ impl<'a> Import<'a> {
     }
 
     fn summarize(&mut self) -> Result<()> {
-        let mut seen = BTreeSet::new();
+        let mut dropped = BTreeMap::new();
+        for src in &self.report.sources {
+            let summary = self.report.domains.entry(src.owner).or_default();
+            summary.source_rows += src.source_rows;
+            summary.matched_unique_rows += src.matched_unique_rows;
+            summary.filtered_rows += src.dropped_rows;
+            summary.omitted_rows += src.omitted_rows;
+            summary.absent_ciphertext_rows += src.absent_ciphertext_rows;
+            self.report.filtered += src.dropped_rows;
+            self.report.omitted_rows += src.omitted_rows;
+
+            dropped.insert((src.snapshot, src.source), src.dropped_rows);
+            if src.dropped_rows != 0 {
+                let reason = if src.destinations.len() > 1 {
+                    "no_projection_matched"
+                } else {
+                    self.report
+                        .mappings
+                        .iter()
+                        .find(|m| m.snapshot == src.snapshot && m.source == src.source)
+                        .ok_or(Error::Mapping)?
+                        .filter_reason
+                };
+                *summary.filter_reasons.entry(reason).or_default() += src.dropped_rows;
+            }
+        }
         for (input, audit) in self.inputs.iter().zip(&self.report.mappings) {
-            let summary = self.report.domains.entry(audit.domain).or_default();
-            if seen.insert((audit.domain, audit.snapshot, audit.source)) {
-                summary.source_rows += audit.scanned;
-            }
             let m = input.mapping;
-            let filtered = if m.omitted() {
-                audit.scanned
-            } else {
-                audit.filtered
-            };
-            if filtered > 0 {
-                summary.filtered_rows += filtered;
-                *summary
-                    .filter_reasons
-                    .entry(audit.filter_reason)
-                    .or_default() += filtered;
+            if m.omitted() {
+                continue;
             }
-            summary.written_rows += audit.scanned - filtered;
+            let summary = self.report.domains.entry(audit.domain).or_default();
+            let routed = audit
+                .filtered
+                .checked_sub(dropped[&(audit.snapshot, audit.source)])
+                .ok_or(Error::Integrity)?;
+            if routed > 0 {
+                summary.routed_away_rows += routed;
+                *summary
+                    .routing_reasons
+                    .entry(audit.filter_reason)
+                    .or_default() += routed;
+            }
+            summary.written_rows += audit.scanned - audit.filtered;
             summary.inserted_this_run += audit.inserted_this_run;
-            summary.absent_ciphertext_rows += audit.absent_ciphertext_rows;
             if m.renumbered && !m.omitted() {
                 summary.renumbered_tables.insert(m.target);
             }
@@ -562,7 +609,6 @@ impl<'a> Import<'a> {
                         audit.scanned += page.scanned;
                         let filtered = page.scanned - page.rows.len() as u64;
                         audit.filtered += filtered;
-                        self.report.filtered += filtered;
                         if !page.rows.is_empty() {
                             let inserted = table
                                 .load(&mut tx, dst, input, number as i64, &page)
@@ -610,32 +656,103 @@ impl<'a> Import<'a> {
         // for a large cycle, and never trust a saved checkpoint by itself.
         let mut chunks = 0_i64;
         let mut watermarks = 0_i64;
-        for table in self.targets.values_mut() {
-            let mut verified = 0;
-            for index in table.inputs.clone() {
-                let input = &self.inputs[index];
-                let db = &mut self.sources[input.snapshot].0;
-                for (number, page) in db.pages(input.mapping, self.plan).enumerate() {
-                    let page = page?;
-                    if !page.rows.is_empty() {
+        // Every projection of the same physical table is ordered by its
+        // checked SQLite primary key. Walk their keyset pages in lockstep.
+        // Only two bits per row need to survive across projections.
+        let mut groups = BTreeMap::<_, Vec<usize>>::new();
+        for (i, input) in self.inputs.iter().enumerate() {
+            groups
+                .entry((input.snapshot, input.mapping.source))
+                .or_default()
+                .push(i);
+        }
+        let mut verified = vec![0_i64; self.inputs.len()];
+        for ((snapshot, source), indexes) in groups {
+            let first = &self.inputs[indexes[0]];
+            let owner = indexes
+                .iter()
+                .map(|&i| self.report.mappings[i].domain)
+                .min_by_key(|d| (source == "secrets" && *d != "D16", *d))
+                .ok_or(Error::Mapping)?;
+            let mut audit = SourceAudit {
+                snapshot,
+                source,
+                owner,
+                source_rows: first.count,
+                ..Default::default()
+            };
+            if first.mapping.omitted() {
+                audit.omitted_rows = first.count;
+                self.report.sources.push(audit);
+                continue;
+            }
+            let db = &mut self.sources[snapshot].0;
+            let mut after = Vec::new();
+            let mut number = 0_i64;
+            loop {
+                let mut union = Vec::<source::Route>::new();
+                let mut last = Vec::new();
+                for &index in &indexes {
+                    let input = &self.inputs[index];
+                    let m = input.mapping;
+                    let page =
+                        db.page(m, &after, self.plan.chunk_size.into(), self.plan.secrets)?;
+                    if index == indexes[0] {
+                        union.resize(page.routes.len(), source::Route::default());
+                        last = page.last.clone();
+                    } else if page.last != last || page.routes.len() != union.len() {
+                        return Err(Error::Integrity);
+                    }
+                    for (combined, route) in union.iter_mut().zip(&page.routes) {
+                        combined.accepted |= route.accepted;
+                        combined.absent |= route.absent;
+                    }
+                    let n = page.rows.len() as u64;
+                    *audit.destinations.entry(m.target).or_default() += n;
+                    if n > 0 {
                         let mut tx = dst.transaction(conn).await?;
-                        table
-                            .check(&mut tx, dst, input, number as i64, &page)
-                            .await?;
+                        let table = self.targets.get_mut(&m.table()?).ok_or(Error::Mapping)?;
+                        table.check(&mut tx, dst, input, number, &page).await?;
                         tx.commit().await?;
                         chunks += 1;
-                        verified += page.rows.len() as i64;
-                        self.report.checked += page.rows.len() as u64;
+                        verified[index] += n as i64;
+                        self.report.checked += n;
                     }
-                    // A fully filtered page has no target rows or checkpoint.
                     self.report.mappings[index].absent_ciphertext_rows +=
                         page.absent_ciphertext_rows;
-                    self.report.absent_ciphertext_rows += page.absent_ciphertext_rows;
-                    if !progress(&self.report) {
+                    if page.scanned > 0 && !progress(&self.report) {
                         return Err(Error::Interrupted);
                     }
                 }
+                if union.is_empty() {
+                    break;
+                }
+                for route in union {
+                    audit.matched_unique_rows += u64::from(route.accepted);
+                    audit.dropped_rows += u64::from(!route.accepted);
+                    audit.absent_ciphertext_rows += u64::from(route.absent);
+                    self.report.absent_ciphertext_rows += u64::from(route.absent);
+                }
+                number += 1;
+                after = last;
             }
+            if audit.matched_unique_rows + audit.dropped_rows != first.count
+                || indexes
+                    .iter()
+                    .any(|&i| verified[i] as u64 + self.report.mappings[i].filtered != first.count)
+            {
+                return Err(Error::Integrity);
+            }
+            audit.additional_copies = audit
+                .destinations
+                .values()
+                .sum::<u64>()
+                .checked_sub(audit.matched_unique_rows)
+                .ok_or(Error::Integrity)?;
+            self.report.sources.push(audit);
+        }
+        for table in self.targets.values_mut() {
+            let verified = table.inputs.iter().map(|&i| verified[i]).sum();
             let mut tx = dst.transaction(conn).await?;
             let mapping = self.inputs[table.inputs[0]].mapping;
             table.verify(&mut tx, dst, mapping, verified).await?;

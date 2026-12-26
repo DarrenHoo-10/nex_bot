@@ -4,6 +4,7 @@ use source::Source;
 use std::{fs, io::Read, path::PathBuf};
 
 mod columns;
+pub(super) mod states;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +12,10 @@ mod tests;
 struct Findings {
     counts: BTreeMap<(&'static str, String, String, &'static str), u64>,
     schema_version: Option<i64>,
+    inputs: BTreeMap<&'static str, &'static str>,
+    review: Vec<serde_json::Value>,
+    carry: Vec<serde_json::Value>,
+    stale: Vec<serde_json::Value>,
 }
 
 impl Findings {
@@ -30,11 +35,24 @@ impl Findings {
             .or_default() += 1;
     }
 
+    fn classify(&mut self) {
+        self.counts.retain(|(db,table,column,code),count|{
+            let list=match *code {
+                "non_ascii_json_key"=> &mut self.review,
+                "device_resync"|"resume_team"=> &mut self.carry,
+                "usage_unknown"=> &mut self.stale,
+                _=>return true
+            };
+            list.push(serde_json::json!({"db":db,"table":table,"column":column,"check":code,"count":count}));
+            false
+        });
+    }
     fn output(&self) -> serde_json::Value {
         let checks: Vec<_> = self.counts.iter().map(|((db, table, column, code), count)| {
             serde_json::json!({"db":db, "table":table, "column":column, "check":code, "count":count})
         }).collect();
-        serde_json::json!({"schema_version":self.schema_version, "blockers":checks})
+        serde_json::json!({"schema_version":self.schema_version, "inputs":self.inputs,"blockers":checks,
+        "review":self.review,"carry":self.carry,"stale":self.stale})
     }
 }
 
@@ -57,16 +75,30 @@ impl Options {
             runtime: None,
             journal: None,
         };
-        for arg in tail.chunks(2) {
-            let [flag, value] = arg else { return None };
-            match flag.to_str()? {
-                "--workspace" if opts.workspace.is_none() => {
-                    opts.workspace = Some(value.to_str()?.to_owned())
-                }
-                "--runtime" if opts.runtime.is_none() => opts.runtime = Some(value.into()),
-                "--journal" if opts.journal.is_none() => opts.journal = Some(value.into()),
+        let mut args = tail.iter();
+        let mut supplied = BTreeSet::new();
+        while let Some(arg) = args.next() {
+            let flag = arg.to_str()?;
+            if !supplied.insert(flag.replace("--no-", "--")) {
+                return None;
+            }
+            let mut value = || {
+                args.next()
+                    .filter(|v| !v.to_string_lossy().starts_with("--"))
+            };
+            match flag {
+                "--workspace" => opts.workspace = Some(value()?.to_str()?.to_owned()),
+                "--runtime" => opts.runtime = Some(value()?.into()),
+                "--journal" => opts.journal = Some(value()?.into()),
+                "--no-runtime" | "--no-journal" => (),
                 _ => return None,
             }
+        }
+        if !supplied.contains("--runtime") {
+            opts.runtime = Some(opts.core.with_file_name("runtime.db"));
+        }
+        if !supplied.contains("--journal") {
+            opts.journal = Some(opts.core.with_file_name("forget-journal.json"));
         }
         Some(opts)
     }
@@ -75,13 +107,20 @@ impl Options {
 pub(super) fn command(args: &[OsString]) -> ExitCode {
     let Some(opts) = Options::parse(args) else {
         eprintln!(
-            "core-admin preflight <core.db> <vault-dir> [--workspace <directory-name>] [--runtime <runtime.db>] [--journal <forget-journal.json>]"
+            "core-admin preflight <core.db> <vault-dir> [--workspace <directory-name>] [--runtime <runtime.db> | --no-runtime] [--journal <forget-journal.json> | --no-journal]"
         );
         return ExitCode::FAILURE;
     };
     let keys = Secrets::load(&opts.keys, opts.workspace.as_deref()).ok();
     let findings = inspect(&opts, keys.as_ref());
     println!("{}", findings.output());
+    if findings
+        .counts
+        .keys()
+        .any(|(_, _, _, code)| *code == "wal_present")
+    {
+        eprintln!("{}", Error::WalPresent);
+    }
     if findings.counts.is_empty() {
         ExitCode::SUCCESS
     } else {
@@ -94,19 +133,48 @@ fn inspect(opts: &Options, keys: Option<&Secrets>) -> Findings {
     if keys.is_none() {
         out.add("core", "_", "_", "vault_key_unavailable");
     }
-    if scan("core", &opts.core, opts, keys, &mut out).is_err() {
-        out.add("core", "_", "_", "invalid_snapshot");
+    if catalog::validate(catalog::DOMAINS).is_err() {
+        out.add("core", "_", "_", "ambiguous_mapping");
     }
-    let runtime = opts
-        .runtime
-        .clone()
-        .unwrap_or_else(|| opts.core.with_file_name("runtime.db"));
-    if (opts.runtime.is_some() || runtime.try_exists().unwrap_or(true))
-        && scan("runtime", &runtime, opts, keys, &mut out).is_err()
-    {
-        out.add("runtime", "_", "_", "invalid_snapshot");
+    out.inputs.insert("journal", "unchecked");
+    for (db, path) in [
+        ("core", Some(&opts.core)),
+        ("runtime", opts.runtime.as_ref()),
+    ] {
+        let Some(path) = path else {
+            skip_absent(&mut out, db, &opts.core.with_file_name("runtime.db"));
+            continue;
+        };
+        let status = match scan(db, path, opts, keys, &mut out) {
+            Ok(()) => "checked",
+            Err(e) => {
+                out.add(
+                    db,
+                    "_",
+                    "_",
+                    if e == Error::WalPresent {
+                        "wal_present"
+                    } else {
+                        "invalid_snapshot"
+                    },
+                );
+                "invalid"
+            }
+        };
+        out.inputs.insert(db, status);
     }
+    out.classify();
     out
+}
+
+// --no-* asserts absence. A dangling symlink is not an absent input.
+fn skip_absent(out: &mut Findings, db: &'static str, path: &Path) {
+    if matches!(fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        out.inputs.insert(db, "skipped_absent");
+    } else {
+        out.add(db, "_", "_", "unexpected_input");
+        out.inputs.insert(db, "invalid");
+    }
 }
 
 fn scan(
@@ -144,8 +212,30 @@ fn scan(
     if !found {
         out.add(db, "_", "_", "empty_schema");
     }
-    if db == "core" && journal(&src, opts, keys, out).is_err() {
-        out.add(db, "forget_journal", "_", "invalid_journal");
+    if db == "core" {
+        match source::migration_version(&src.0) {
+            Ok(version) => out.schema_version = Some(version),
+            Err(_) => out.add(
+                db,
+                "schema_migrations",
+                "version",
+                "unsupported_schema_version",
+            ),
+        }
+        if let Some(path) = &opts.journal {
+            if journal(&src, path, keys, out).is_err() {
+                out.add(db, "forget_journal", "_", "invalid_journal");
+                out.inputs.insert("journal", "invalid");
+            } else {
+                out.inputs.insert("journal", "checked");
+            }
+        } else {
+            skip_absent(
+                out,
+                "journal",
+                &opts.core.with_file_name("forget-journal.json"),
+            );
+        }
     }
     if fingerprint != source::fingerprint(path)? {
         out.add(db, "_", "_", "snapshot_changed");
@@ -153,19 +243,9 @@ fn scan(
     Ok(())
 }
 
-fn journal(src: &Source, opts: &Options, keys: Option<&Secrets>, out: &mut Findings) -> Result<()> {
-    let path = opts
-        .journal
-        .clone()
-        .unwrap_or_else(|| opts.core.with_file_name("forget-journal.json"));
-    if opts.journal.is_none()
-        && let Err(e) = fs::symlink_metadata(&path)
-        && e.kind() == std::io::ErrorKind::NotFound
-    {
-        return Ok(());
-    }
+fn journal(src: &Source, path: &Path, keys: Option<&Secrets>, out: &mut Findings) -> Result<()> {
     let mut encrypted = String::new();
-    source::regular_file(&path)?.read_to_string(&mut encrypted)?;
+    source::regular_file(path)?.read_to_string(&mut encrypted)?;
     // memory-privacy.ts keeps completed tombstones permanently. Only unfinished
     // or missing rules require action. Never deserialize or emit the plan body.
     let ids = keys.ok_or(Error::Key)?.journal_ids(&encrypted)?;
@@ -208,11 +288,6 @@ fn scan_table(
         return Ok(());
     }
     if name == "schema_migrations" {
-        match source::migration_version(&src.0) {
-            Ok(version) if db == "core" => out.schema_version = Some(version),
-            Ok(_) => (),
-            Err(_) => out.add(db, name, "version", "unsupported_schema_version"),
-        }
         return Ok(());
     }
     let columns = src
@@ -252,20 +327,15 @@ fn scan_table(
     );
     let mut stmt = src.0.prepare(&sql)?;
     let mut rows = stmt.query([])?;
-    // json_tree examines duplicate object keys too, including escaped characters.
-    let mut unicode=src.0.prepare_cached("SELECT CASE WHEN json_valid(?1) THEN EXISTS(
-        SELECT 1 FROM json_tree(?1) WHERE typeof(key)='text' AND length(CAST(key AS BLOB))>length(key)
-        ) ELSE 0 END")?;
+    let digest_input = !maps.iter().any(|m| m.omitted());
     let mut unknown_kinds = BTreeSet::new();
     while let Some(row) = rows.next()? {
+        if let Some((column, code)) = states::check(name, row)? {
+            out.add(db, name, column, code);
+        }
         for (index, c) in columns.iter().enumerate() {
             let cell = row.get_ref(index)?;
             let text = cell.as_str().ok();
-            if let Some(code) =
-                columns::blocker(name, c, text, cell == rusqlite::types::ValueRef::Null)
-            {
-                out.add(db, name, c, code);
-            }
             if name == "secrets" && c == "id" && !columns::owned(text) {
                 out.add(db, name, c, "unowned_secret");
                 let prefix = text
@@ -289,7 +359,18 @@ fn scan_table(
             } else if let Some(s) = text
                 && s.trim_start().starts_with(['{', '['])
             {
-                if unicode.query_row([s], |r| r.get::<_, bool>(0))? {
+                // runtime.ts:1774/1846 hashes the canonical envelope. Its
+                // arguments are also retained as a separate input. agents.ts
+                // hashes topic options including the retained source context.
+                if digest_input
+                    && matches!(
+                        (name, c.as_str()),
+                        ("tool_calls", "arguments_json" | "canonical_envelope")
+                            | ("agent_topics", "source_context")
+                    )
+                    && let Ok(value) = serde_json::from_str(s)
+                    && core_domain::legacy_digest::has_non_ascii_sort_keys(&value)
+                {
                     out.add(db, name, c, "non_ascii_json_key");
                 }
                 if name == "user_preferences"
@@ -299,7 +380,7 @@ fn scan_table(
                     && let Some(enc) = v.get("encryptedInterests").filter(|v| !v.is_null())
                     && !enc
                         .as_str()
-                        .is_some_and(|v| keys.is_some_and(|k| k.verify(v)))
+                        .is_some_and(|v| v.is_empty() || keys.is_some_and(|k| k.verify(v)))
                 {
                     out.add(db, name, c, "invalid_ciphertext");
                 }

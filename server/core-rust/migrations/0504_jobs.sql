@@ -108,6 +108,7 @@ CREATE INDEX job_reports_by_job ON app.agent_job_reports(wid,job_id,created_at D
 CREATE INDEX job_archive_by_bot ON app.job_archive_batches(wid,bot_id,created_at DESC,legacy_seq DESC);
 CREATE INDEX job_splits_open ON app.job_splits(wid,created_at) WHERE stopped_at IS NULL AND merged_at IS NULL;
 CREATE TRIGGER job_tool_receipt_immutable BEFORE UPDATE OR DELETE ON app.job_tool_receipts FOR EACH ROW EXECUTE FUNCTION app.immutable();
+-- Allow assistant-lifecycle cleanup and ON DELETE CASCADE. Never rewrite a batch.
 CREATE TRIGGER job_archive_receipt_immutable BEFORE UPDATE ON app.job_archive_batches FOR EACH ROW EXECUTE FUNCTION app.immutable();
 -- Pending cross-domain FKs, all scoped by wid:
 -- agent_jobs, job_splits: bot_id -> agent_inboxes.bot_id, conversation_id -> conversations.id, origin_task_id -> tasks.id

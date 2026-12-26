@@ -294,30 +294,59 @@ pub async fn confirm_sent(
 
 ### 切换前只读检查
 
-旧 Core 的 SQLite 迁移记录支持到 **143**。预检与导入都会在跳过 `schema_migrations` 之前核对版本。该表存在时必须非空，且每个 version 都是 1 至 143 的整数，否则预检报告 `unsupported_schema_version` 并阻止导入。预检结果的 `schema_version` 是主库已记录的最高版本。未带迁移记录的局部副本及 runtime.db 仍按表列清单检查。143 只更新旧端协作额度并新增邮件索引，导入器不重放这项迁移，也不改写旧数据。
+主库 `schema_migrations` 最高版本必须等于 **143**，各行版本必须是 1 至 143 的整数。142、143 调整了协作上限，143 也加了邮件索引。先让旧端完成迁移，工具只核对，不代为升级。主库缺记录、旧版本及未来版本均报 `unsupported_schema_version`。局部映射测试副本和 runtime.db 可无版本表，导入遇到该表时即使标为 Skip 也要核对。
 
-先停写并取同一时点的 SQLite Backup API 副本，将对应工作区的 `forget-journal.json` 原样放在副本旁边。密钥在另一个受保护目录保管。对每个工作区分别运行以下命令。
+先停写并正常关闭旧服务，取同一时点的 SQLite Backup API 副本，单独保管密钥。将工作区的 `forget-journal.json` 原样放在副本旁边。每个工作区分别运行以下命令。
 
 ```text
-core-admin preflight <core.db> <vault-dir> [--workspace <directory-name>] [--runtime <runtime.db>] [--journal <forget-journal.json>]
+core-admin preflight <core.db> <vault-dir> [--workspace <directory-name>] [--runtime <runtime.db> | --no-runtime] [--journal <forget-journal.json> | --no-journal]
 ```
 
-主区省略 `--workspace`。子区传旧端的 64 位小写十六进制目录名。密钥加载顺序与 `verify-secrets` 相同。默认查找同目录的 runtime.db 和遗忘日志，显式传入的文件必须存在。只有旧端确实没有对应文件时才可省略副本。命令无法从数据库判断操作员是否漏拷文件。
+主区省略 `--workspace`。子区传旧端的 64 位小写十六进制目录名。密钥加载顺序与 `verify-secrets` 相同。默认检查同目录的 runtime.db 和遗忘日志，两者缺一即失败。确认旧端本来就没有相应文件时，分别传 `--no-runtime` 或 `--no-journal`。此时同目录不能有该文件或悬空链接。输出 `inputs` 区分 checked、skipped_absent、invalid 和 unchecked。工具无法判断是否漏拷，跳过标志需和旧端清单核对。
 
-命令不连 PostgreSQL 或外部服务，不修改快照。输出一份 JSON，`blockers` 各项只有库别、表、列、检查标识和数量，不写记录主键、原始 JSON 键、密文、密钥、文件路径或正文。有阻塞或检查失败时返回非零退出码。结构项数的是表或列，数据项数的是命中行，同一行可能需要处理多个问题。
+SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、`-shm`、`-journal`。遇到 WAL 会提示“旧服务还没正常关闭”，请检查停写和旧服务退出情况并重新取快照，不要手删或手工合并。无附属文件时只读、immutable 打开，兼容 WAL 格式文件头。禁止将此方法用于活库。
 
-- 先核销未完成的消息删除、pending 或 cleaning 遗忘规则、遗忘日志中缺规则或未完成的记录及群投影清理。日志是加密的长期记录，已完成的条目无需清除。
-- 对账发送中、结果未知或待核销的外部调用和投递，再核对任务、CLI 会话及团队工人状态。单纯排队、等待审批或暂停不会自行触发执行。数据库状态不能证明离线设备进程已经退出，切换前还须核对设备回执。
-- 检查对象及数组中非 ASCII 的 JSON 键、密文和转存元数据，按已注册的 secrets 拆分谓词检查编号归属。未知种类仅计数。同一个未知前缀的多个编号属于一类。
-- 在 `crates/core-admin/src/import/catalog.rs` 登记各域的正式映射。缺映射、缺列、额外未声明列、源端外键孤行和不完整快照均阻塞。即使已有预检密文识别规则，也仍需注册正式投影。预检只核对提供的库中实际存在的表，完整性验收另查域清单、对象内容和目标反读报告。
+命令不连 PostgreSQL 或外部服务。JSON 只列库别、表、列、检查标识、数量、版本和检查范围，绝不输出内容、行主键、JSON 键名、密钥或路径。只要 `blockers` 非空就返回失败。结构项数的是表或列，数据项数的是命中行，同一行可涉及多个检查。另列 `carry`、`stale` 和 `review`，它们本身不导致失败。
+
+- 在 `crates/core-admin/src/import/catalog.rs` 登记正式映射。同一源表跨域必须是目标各异的 Split，不允许重复省略。缺映射、缺列、额外未声明列、源端外键孤行、不完整快照均阻塞。预检核对已提供的表，完整性验收还须对照域清单、对象和目标反读报告。
+- 密文需要验证解密和转存元数据。GitHub 监视器密钥、翻译缓存密文、旧金融绑定的 renewal 可为 NULL。提醒设置的 encryptedInterests 缺失、NULL 或空串表示没有设置。非空坏密文仍阻塞。按已注册 secrets 拆分谓词检查编号归属，未知种类仅计数。
+- `review` 只对保留的旧 canonical 摘要输入使用 `legacy_digest::has_non_ascii_sort_keys`。同一对象有多个不同的键且含非 ASCII 键时，由对应域对照旧端摘要。嵌套数组内也检查。普通正文、单键对象、Skip 和 Rebuild 不在此列。命中仅提示复核。
+
+#### 运行状态的切换判据
+
+先停止旧 Core 的消费和自动重试，完成外部对账再取快照。下面的“带入”只允许复制既有状态和标识，导入事务不创建启动指令、不回退到待派发、不发布补发消息。D23、D25 的接管要先用原标识查询设备或回执，未核清前保持原状态且禁用调度。缺恢复标识、域未登记映射、域无法保证只核对不重派时都必须阻塞。排队、等待审批、已完成记录不因这些状态本身阻塞。
+
+| 分类 | 旧表、判定条件 | 依据与接管动作 |
+| --- | --- | --- |
+| 阻塞 | message_deletion_jobs 未完成，memory_forget_rules 为 pending 或 cleaning，遗忘日志条目缺已完成规则，group_projection_cleanup 非空 | D07、D13、D27 核销半删数据。memory-privacy.ts 保留完成的长期日志 |
+| 阻塞 | bot_lifecycle_operations.phase 非 done，bot_lifecycle_objects 有行，memory_privacy_maintenance.active 非零 | assistant-lifecycle.ts 的删除、重置分多批执行。D06、D27 先完成清理 |
+| 阻塞 | maintenance_runs active，assistant_memory_migrations running，memory_transfers、memory_bank_retirements 正在执行或结果不明 | D08、D27 确认维护、迁移、合并和退役已停，防止部分提交后重做。无单独状态列的主题合并要确认旧执行器已退出 |
+| 阻塞 | tasks、a2a_messages、routine_occurrences 及其 attempts 正在运行或取消，task_runs active，bot_cli_dispatches running 或 reviewing，group_deliveries running 或结果不明 | D08、D11、D13 核对 Bot 任务、分派及投递回执，避免重复执行 |
+| 阻塞 | tool_calls executing，device_calls delivered 或 running，模型调用 in_flight，outbox_events processing，相关外部调用、连接器与运行时投递结果不明，任意 sending 或 needs_reconciliation | D04、D08、D15、D17 先按调用号核销。连接器已落库的投递指纹保留，不能用缺回执推断未发送 |
+| 阻塞 | feishu_delivery_parts pending 且有 first_post_at，或 pending 且 post_tracking_version 为 0、attempts 大于 0、operation 为 send，或结果不明 | feishu/delivery.ts 会把已发件退回 pending。D19 查原 UUID 和平台回执，首次尚未发送的 pending 可保留 |
+| 阻塞 | personal_wecom_messages processing，personal_wecom_outbound sending 或 unknown | D20 核实企微消息，租约过期不能证明从未发送 |
+| 阻塞 | cli_agent_supervision_actions 已 sent 且 reason 为 unknown，或动作本身结果不明 | cli-agents/supervisor.ts 保留 sent。D25 向设备核销，不再发一次 |
+| 阻塞 | cli_agent_ops sent 或结果不明，cli_agent_outbox claimed 或 uncertain，cli_team_mail queued 或 hold_reason 为 uncertain，cli_team_call_receipts in_progress 或结果不明，工人或派发 starting 或派发结果不明 | D23、D25 按 start_op_id、操作号、邮箱回执确认。outbox 的 sent 已交付，区别于操作 sent |
+| 阻塞 | device_resource_leases 有行，external_bot_delegations.closed_at 为空 | D04、D22 核销资源占用和开放委派，避免新旧双方同时执行 |
+| 带入 | 外部 Bot 在线 hold 的设备连接 | external-bots.ts 的 current、pending 只存在旧进程内，库中没有可迁移的租约行。D22 等待旧租约释放或超时，再按设备报告的 leaseId、leaseSeq 确认归属，不能主动重发唤醒 |
+| 带入 | cli_agent_sessions running 或 waiting，cli_agent_spans 未关闭的 running 或 waiting | D25 保留 device_id 和会话键，重连按会话键同步实际状态，时间段只作历史记录，不产生新操作 |
+| 带入 | cli_team_runs active 或 paused，工人 active，团队任务和派发 running，cli_team_reviews implementing、reviewing、fixing | D23 按原 lead_key、session_key、worker_id、run_id 和轮次核对设备及既有派发，保留暂停、原任务及审查版本，禁止产生新启动或新轮次 |
+| 已过时 | assistant_usage、auto_approval_usage、cli_next_step_usage 为 running，创建时间为正且距检查时刻至少 24 小时 | 旧端 assistant-memory.ts、auto-approval.ts、cli-agents/next-step.ts 在重启时标 unknown。取 24 小时安全窗口，未达到、未来或异常时间阻塞。D15、D09、D25 按 unknown 导入并反读，不虚构完成时间、消耗量或补发调用 |
 
 ### 分域汇总
 
-成功反读后 `Report.domains` 按域汇总。`source_rows` 在同域按快照和源表去重。`written_rows` 是含续跑前已写入、已反读核对的目标行数，`inserted_this_run` 仅计本次插入。`filtered_rows`、`filter_reasons` 和 `absent_ciphertext_rows` 按映射统计，跳过和重建分别列为 skip 和 rebuild。拆分会将一行投影多次，不能按来源行数减去过滤行数推算写入行数。
+成功反读后，`Report.sources` 按快照和物理来源表列出两条可相加的等式。每个目标名下是实际核对的写入量。
+
+- `source_rows = matched_unique_rows + dropped_rows + omitted_rows`。至少一个去向接收的行只计一次，所有去向均拒绝才算丢弃。Skip 和 Rebuild 全部列为省略。
+- `sum(destinations) = matched_unique_rows + additional_copies`。一行写多张表时，多出的投影单列。
+
+`Report.domains` 的来源量、空密文数、丢弃量、整表省略量各自只计一次。跨域来源归域号最小的一方，secrets 优先归 D16。各域按自己的目标计 `written_rows`，含续跑前已写入且本次已反读的行。`inserted_this_run` 仅计本次插入。`filtered_rows` 之和等于顶层 `filtered`，原因见 `filter_reasons`。按投影统计的其他去向行见 `routed_away_rows` 和 `routing_reasons`，不计作丢弃。各映射明细中的 filtered 仍表示该投影未接收的行。
 
 自定义映射可通过 `domain: Some("D07")` 和 `filter_reason: Some("version_zero")` 指定静态标识，未登记的归入 unassigned。领域在预处理时确实重新编号的目标需声明 `renumbered: true`，报告列入 `renumbered_tables`。原号保留及水位恢复列入 `sequence_tables`，这一步本身不重新编号。
 
 ### 映射与跨域约束
+
+新增跨域外键使用 `cross_` 前缀，同时提供能按子表外键前导列做等值查询的索引。不能依赖按业务状态过滤的部分索引。目录自检覆盖每条跨域外键。
 
 0990 按 wid 建立跨域外键，旧 agent_messages 和 agent_inboxes 分别对应 app.message 和 app.inbox。新增循环边使用 `DEFERRABLE INITIALLY DEFERRED`。各域独立测试需要在同一测试区准备真实父行。公共身份区的 control 表与业务区不能直接按 wid 关联，待补投影和缺失目标键列在迁移末尾。
 
@@ -420,7 +449,7 @@ INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2)
 
 CLI 直传还会在同一列保存 `oss-gcm-v1:` 加密钥密文。只有下面显式声明 `envelope_prefix` 的列允许这种格式。验证时剥去前缀解密，存储和反读时保留全文。此时 ciphertext_hash 为非空 ETag，原样保留双引号。这条规则只用于带前缀的行。常规非空 Base64 密文仍逐条验证。普通可空密文使用 `Kind::Ciphertext` 加 `nullable: true`。
 
-只有长度为零的文本是空串。SQL NULL 仍按 nullable 处理，空白文本必须通过密文校验。核对阶段按映射统计 `absent_ciphertext_rows`，一行中任意数量的 OptionalCiphertext 空串计一次，含被过滤的行。报告总数是各映射的行数之和。SQL NULL、已转存对象和加密后的空明文均不计入。重跑重新统计，切换前请按来源和目标对照各项计数。
+只有长度为零的文本是空串。SQL NULL 仍按 nullable 处理，空白文本必须通过密文校验。核对阶段按映射统计 `absent_ciphertext_rows`，一行中任意数量的 OptionalCiphertext 空串计一次，含被过滤的行。报告总数按快照、物理来源表和源行去重。SQL NULL、已转存对象和加密后的空明文均不计入。重跑重新统计，切换前请按来源和目标对照各项计数。
 
 ```rust
 use core_admin::import::{Column, Kind, ObjectLookup};

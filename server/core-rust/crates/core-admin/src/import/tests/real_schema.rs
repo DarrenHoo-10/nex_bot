@@ -228,6 +228,42 @@ impl Mirror {
 
 fn populate(core: &Path, runtime: &Path, rows: i64) {
     let db = Connection::open(core).expect("generated database");
+    // The bundled TS generator on this branch ends at 141. Exercise the
+    // actual two data-only upgrades from the supported offline snapshot.
+    for (version, sql) in [
+        (
+            142,
+            r#"
+        UPDATE cli_team_settings SET settings_json=json_set(settings_json,'$.maxWorkers',20)
+        WHERE json_valid(settings_json) AND json_extract(settings_json,'$.maxWorkers')=10;
+        UPDATE cli_team_runs SET limits_json=json_set(limits_json,'$.maxWorkers',20)
+        WHERE status IN ('active','paused') AND json_valid(limits_json) AND json_extract(limits_json,'$.maxWorkers')=10;"#,
+        ),
+        (
+            143,
+            r#"
+        CREATE INDEX IF NOT EXISTS cli_team_mail_run_time ON cli_team_mail(run_id, created_at);
+        UPDATE cli_team_runs SET limits_json=json_set(limits_json,'$.mailPerHour',1000),
+          limit_hit=CASE WHEN limit_hit='已达到每小时协作消息上限（60 条）' THEN NULL ELSE limit_hit END
+        WHERE status IN ('active','paused') AND json_valid(limits_json)
+          AND json_extract(limits_json,'$.mailPerHour')=60;"#,
+        ),
+    ] {
+        if !db
+            .prepare("SELECT 1 FROM schema_migrations WHERE version=?")
+            .unwrap()
+            .exists([version])
+            .unwrap()
+        {
+            db.execute_batch(sql).expect("fixture upgrade");
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?,?,1)",
+                rusqlite::params![version, core_domain::legacy_digest::hash(sql)],
+            )
+            .unwrap();
+        }
+    }
+
     db.execute_batch("PRAGMA foreign_keys=ON; BEGIN;
         INSERT INTO bots(id,workspace_id,owner_user_id,name,instructions,status,created_at)
             SELECT 'fixture',workspace_id,user_id,'n','','active',1 FROM memberships LIMIT 1;

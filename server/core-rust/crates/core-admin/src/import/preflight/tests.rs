@@ -24,7 +24,8 @@ fn count(report: &Findings, code: &str) -> u64 {
 fn migration_ledger_is_checked_even_when_the_mapping_skips_it() {
     let keys = Secrets::from_root(&[2; 32], None).expect("key");
     let tables = crate::mapping::public_assets::TABLES;
-    for latest in [141, 142, 143] {
+    {
+        let latest = 143;
         let snapshot = CopyDb::new(&format!(
             "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY CHECK(version>0),
                  checksum TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT;
@@ -38,6 +39,8 @@ fn migration_ledger_is_checked_even_when_the_mapping_skips_it() {
         Source::open(&snapshot.0, tables).expect("supported migration");
     }
     for ddl in [
+        "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES(141);",
+        "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES(142);",
         "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES(143),(144);",
         "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES(0),(143);",
         "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES('143');",
@@ -65,7 +68,7 @@ fn scans_all_blockers_without_returning_data_or_changing_snapshot() {
       INSERT INTO user_preferences VALUES('private','[{{"a":{{"\u96ea":"secret-payload"}}}}]',1,2,NULL);
       CREATE TABLE secrets(id TEXT PRIMARY KEY,ciphertext TEXT);
       INSERT INTO secrets VALUES('private-prefix:1','hidden'),('private-prefix:2','hidden'),('model-key','hidden');
-      CREATE TABLE cli_team_workers(status); INSERT INTO cli_team_workers VALUES('starting'),('active'),('stopped');
+      CREATE TABLE cli_team_workers(status,session_key); INSERT INTO cli_team_workers VALUES('starting',NULL),('active','ok'),('stopped',NULL);
       CREATE TABLE tasks(status); INSERT INTO tasks VALUES('running'),('paused'),('awaiting_approval');
       CREATE TABLE tool_calls(status); INSERT INTO tool_calls VALUES('executing'),('unknown'),('succeeded');
       CREATE TABLE group_projection_cleanup(runtime_id TEXT PRIMARY KEY);
@@ -86,13 +89,14 @@ fn scans_all_blockers_without_returning_data_or_changing_snapshot() {
     let before = source::fingerprint(&copy.0).expect("before");
     let keys = Secrets::from_root(&[4; 32], None).expect("key");
     let report = inspect(&opts, Some(&keys));
-    assert_eq!(count(&report, "non_ascii_json_key"), 1);
+    assert!(report.review.is_empty());
     assert_eq!(count(&report, "unowned_secret_kind"), 1);
     assert_eq!(count(&report, "unowned_secret"), 2);
     assert_eq!(count(&report, "invalid_ciphertext"), 3);
     assert_eq!(count(&report, "unfinished_forget"), 4);
     assert_eq!(count(&report, "running_task"), 1);
-    assert_eq!(count(&report, "running_worker"), 2);
+    assert_eq!(count(&report, "running_worker"), 1);
+    assert_eq!(report.carry.len(), 1);
     assert_eq!(count(&report, "unsettled_operation"), 4);
     assert_eq!(count(&report, "projection_cleanup"), 1);
     assert!(count(&report, "unmapped_column") > 0 && count(&report, "unmapped_table") > 0);
@@ -107,7 +111,7 @@ fn scans_all_blockers_without_returning_data_or_changing_snapshot() {
 
 #[test]
 fn checks_both_snapshot_files_and_rejects_missing_keys_and_live_files() {
-    let copy = CopyDb::new(PREFS);
+    let copy = CopyDb::new(&format!("{PREFS}{LEDGER}"));
     let runtime = CopyDb::new("CREATE TABLE projections(id); CREATE TABLE projection_entries(id);");
     let mut opts = options(&copy);
     opts.runtime = Some(runtime.0.clone());
@@ -116,7 +120,7 @@ fn checks_both_snapshot_files_and_rejects_missing_keys_and_live_files() {
     assert_eq!(count(&inspect(&opts, None), "vault_key_unavailable"), 1);
     let wal = CopyDb(PathBuf::from(format!("{}-wal", runtime.0.display())));
     fs::write(&wal.0, "").expect("wal");
-    assert_eq!(count(&inspect(&opts, Some(&keys)), "invalid_snapshot"), 1);
+    assert_eq!(count(&inspect(&opts, Some(&keys)), "wal_present"), 1);
 }
 
 #[test]
@@ -164,4 +168,205 @@ fn offloaded_and_wrapped_images_keep_separate_metadata_rules() {
     let report = inspect(&options(&copy), Some(&keys));
     assert_eq!(count(&report, "invalid_ciphertext"), 1);
     assert_eq!(count(&report, "unmapped_table"), 1);
+}
+
+const LEDGER: &str = "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY); INSERT INTO schema_migrations VALUES(143);";
+
+#[test]
+fn immutable_wal_header_and_explicit_missing_files() {
+    let dir = std::env::temp_dir().join(format!("offline 雪 %23 # {}", Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("core.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA journal_mode=WAL;{LEDGER}"))
+        .unwrap();
+    let copy = CopyDb(path.clone());
+    assert_eq!(&fs::read(&path).unwrap()[18..20], &[2, 2]);
+    let key = Secrets::from_root(&[7; 32], None).unwrap();
+    let parse = |args: &[&str]| {
+        let mut v = vec![path.clone().into_os_string(), OsString::from("keys")];
+        v.extend(args.iter().map(OsString::from));
+        Options::parse(&v)
+    };
+    let check = |args: &[&str]| inspect(&parse(args).unwrap(), Some(&key));
+    assert_eq!(count(&check(&[]), "invalid_snapshot"), 1);
+    assert_eq!(count(&check(&["--no-runtime"]), "invalid_journal"), 1);
+    assert_eq!(count(&check(&["--no-journal"]), "invalid_snapshot"), 1);
+    assert!(parse(&["--no-runtime", "--runtime", "db"]).is_none());
+    assert!(parse(&["--journal", "log", "--no-journal"]).is_none());
+    let flags = ["--no-runtime", "--no-journal"];
+    let ok = check(&flags);
+    assert!(ok.counts.is_empty(), "{:?}", ok.output());
+    assert_eq!(ok.output()["inputs"]["runtime"], "skipped_absent");
+    assert_eq!(ok.output()["inputs"]["journal"], "skipped_absent");
+    Source::open(&path, crate::mapping::public_assets::TABLES).expect("clean closed WAL");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(Error::WalPresent.to_string().contains("旧服务还没正常关闭"));
+    #[cfg(any(unix, windows))]
+    {
+        let link = CopyDb(dir.join("runtime.db"));
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(dir.join("missing"), &link.0).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("missing"), &link.0).unwrap();
+        assert_eq!(count(&check(&flags), "unexpected_input"), 1);
+        assert_eq!(count(&check(&["--no-journal"]), "invalid_snapshot"), 1);
+    }
+    drop(copy);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn nullable_ciphers_and_reminders_validate_nonempty_values_only() {
+    let db = CopyDb::new(
+        r#"
+        CREATE TABLE personal_connector_monitors(secret_enc);
+        CREATE TABLE cli_agent_translations(ciphertext);
+        CREATE TABLE stock_finance_bindings(renewal,lease);
+        CREATE TABLE user_preferences(key,value_json);
+        INSERT INTO personal_connector_monitors VALUES(NULL),('bad');
+        INSERT INTO cli_agent_translations VALUES(NULL),('bad');
+        INSERT INTO stock_finance_bindings VALUES(NULL,NULL),('bad',NULL);
+        INSERT INTO user_preferences VALUES('memory.reminders','{"encryptedInterests":""}'),
+          ('memory.reminders','{"encryptedInterests":null}'),('memory.reminders','{"encryptedInterests":false}'),
+          ('memory.reminders','{"encryptedInterests":"broken"}');"#,
+    );
+    let keys = Secrets::from_root(&[9; 32], None).unwrap();
+    let result = inspect(&options(&db), Some(&keys));
+    assert_eq!(count(&result, "unsupported_schema_version"), 1);
+    for (column, n) in [
+        ("secret_enc", 1),
+        ("ciphertext", 1),
+        ("renewal", 1),
+        ("lease", 2),
+        ("value_json", 2),
+    ] {
+        assert_eq!(
+            result
+                .counts
+                .iter()
+                .filter(|((_, _, c, k), _)| c == column && *k == "invalid_ciphertext")
+                .map(|(_, n)| n)
+                .sum::<u64>(),
+            n,
+            "{column}"
+        );
+    }
+}
+
+#[test]
+fn only_multi_key_digest_inputs_need_nonblocking_review() {
+    let db = CopyDb::new(
+        r#"CREATE TABLE tool_calls(arguments_json,canonical_envelope);
+        INSERT INTO tool_calls VALUES('{"键":"private"}','{"键":0,"a":1}'),
+          ('{"args":[{"\u952e":1,"a":2}]}','{}'),('{"a":"键","b":1}','{}');
+        CREATE TABLE agent_messages(content);
+        INSERT INTO agent_messages VALUES('{"键":1,"x":2}');
+        CREATE TABLE projection_entries(entry_json);
+        INSERT INTO projection_entries VALUES('{"键":1,"x":2}');"#,
+    );
+    let result = inspect(&options(&db), None);
+    assert_eq!(count(&result, "non_ascii_json_key"), 0);
+    assert_eq!(result.review.len(), 2);
+    for (i, column) in ["arguments_json", "canonical_envelope"].iter().enumerate() {
+        assert_eq!(result.review[i]["column"], *column);
+        assert_eq!(result.review[i]["count"], 1);
+    }
+    assert!(!result.output().to_string().contains("键"));
+}
+
+#[test]
+fn incomplete_cleanup_in_flight_actions_and_device_recovery_are_distinct() {
+    let db=CopyDb::new("
+        CREATE TABLE bot_lifecycle_operations(phase); INSERT INTO bot_lifecycle_operations VALUES('done'),('finish'),('reference_versions');
+        CREATE TABLE bot_lifecycle_objects(operation_id); INSERT INTO bot_lifecycle_objects VALUES('op');
+        CREATE TABLE memory_privacy_maintenance(active); INSERT INTO memory_privacy_maintenance VALUES(0),(1);
+        CREATE TABLE maintenance_runs(status); INSERT INTO maintenance_runs VALUES('active'),('ended');
+        CREATE TABLE assistant_memory_migrations(state); INSERT INTO assistant_memory_migrations VALUES('running');
+        CREATE TABLE memory_transfers(status); INSERT INTO memory_transfers VALUES('running'),('unknown');
+        CREATE TABLE group_deliveries(status); INSERT INTO group_deliveries VALUES('running');
+        CREATE TABLE personal_wecom_messages(state); INSERT INTO personal_wecom_messages VALUES('processing'),('completed');
+        CREATE TABLE cli_agent_supervision_actions(status,reason); INSERT INTO cli_agent_supervision_actions VALUES('sent','unknown'),('recovered','unknown');
+        CREATE TABLE external_bot_delegations(closed_at); INSERT INTO external_bot_delegations VALUES(NULL),(12);
+        CREATE TABLE device_resource_leases(task_id); INSERT INTO device_resource_leases VALUES('x');
+        CREATE TABLE feishu_delivery_parts(state,first_post_at,post_tracking_version,attempts,operation);
+        INSERT INTO feishu_delivery_parts VALUES('pending',1,1,1,'send'),('pending',NULL,0,1,'send'),
+          ('pending',NULL,0,1,'edit'),('pending',NULL,1,1,'send'),('sent',1,1,2,'send');
+        CREATE TABLE cli_agent_sessions(state,key,device_id); INSERT INTO cli_agent_sessions VALUES('running','s','d');
+        CREATE TABLE cli_agent_spans(state,session_key,ended_at); INSERT INTO cli_agent_spans VALUES('running','s',NULL),('running','s',1);
+        CREATE TABLE cli_team_runs(status,lead_key); INSERT INTO cli_team_runs VALUES('active','s'),('paused','s');
+        CREATE TABLE cli_team_reviews(phase,run_id); INSERT INTO cli_team_reviews VALUES('implementing','r'),('reviewing','r'),('fixing','r');
+        CREATE TABLE cli_team_dispatches(status,worker_id); INSERT INTO cli_team_dispatches VALUES('running','w');
+        CREATE TABLE cli_team_workers(status,session_key); INSERT INTO cli_team_workers VALUES('active','s'),('active',NULL);
+        CREATE TABLE cli_team_tasks(status,worker_id); INSERT INTO cli_team_tasks VALUES('running','w');");
+    let result = inspect(&options(&db), None);
+    for (code, n) in [
+        ("unfinished_lifecycle", 3),
+        ("privacy_maintenance", 1),
+        ("running_maintenance", 1),
+        ("running_migration", 1),
+        ("resource_lease", 1),
+        ("missing_recovery_key", 1),
+        ("unsettled_operation", 8),
+    ] {
+        assert_eq!(count(&result, code), n, "{code}");
+    }
+    assert_eq!(
+        result
+            .carry
+            .iter()
+            .map(|v| v["count"].as_u64().unwrap())
+            .sum::<u64>(),
+        10
+    );
+}
+
+#[test]
+fn stale_reservations_project_as_unknown_but_recent_ones_block() {
+    for table in [
+        "assistant_usage",
+        "auto_approval_usage",
+        "cli_next_step_usage",
+    ] {
+        let db=CopyDb::new(&format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY,status,created_at);
+            INSERT INTO {table} VALUES(1,'running',1),(2,'succeeded',2),(3,'running',unixepoch()*1000);"));
+        let result = inspect(&options(&db), None);
+        assert_eq!(result.stale[0]["count"], 1);
+        assert_eq!(count(&result, "running_usage"), 1);
+        const COLUMNS: &[Column] = &[
+            Column::new("id", Kind::Integer),
+            Column::new("status", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+        ];
+        let map = Mapping::copy(table, "usage", &["id"], COLUMNS);
+        let src = Source::open(&db.0, &[map]).unwrap();
+        let page = src.page(&map, &[], 2, None).unwrap();
+        assert_eq!(page.rows[0][1], Value::Text("unknown".into()));
+        assert_eq!(page.rows[1][1], Value::Text("succeeded".into()));
+        assert!(matches!(
+            src.page(&map, &page.last, 1, None),
+            Err(Error::InvalidSource {
+                column: "status",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn ambiguous_omitted_sources_fail_catalog_validation() {
+    let skip = Mapping {
+        disposition: Disposition::Skip,
+        ..Mapping::copy("old", "", &[], &[])
+    };
+    let rebuild = Mapping {
+        disposition: Disposition::Rebuild,
+        ..skip
+    };
+    assert_eq!(
+        catalog::validate(&[("D01", &[skip]), ("D02", &[rebuild])]),
+        Err(Error::Mapping)
+    );
+    catalog::validate(catalog::DOMAINS).expect("unambiguous owners");
 }

@@ -5,6 +5,24 @@
 -- Restore the legacy candidate key required by approvals (schema.sql:418).
 ALTER TABLE app.device_grants ADD UNIQUE(wid,id,workspace_id,owner_user_id);
 
+-- Child-side equality probes on parent delete/update. Keep these usable
+-- for historical rows too. A live-status predicate cannot serve an FK.
+-- device_grants_lookup indexes device_id before owner_user_id.
+CREATE INDEX fk_device_grants_bot_owner ON app.device_grants(wid,bot_id,owner_user_id);
+CREATE INDEX fk_approvals_call ON app.approvals(wid,tool_call_id,workspace_id,owner_user_id,argument_hash);
+CREATE INDEX fk_approvals_grant ON app.approvals(wid,device_grant_id,workspace_id,owner_user_id);
+CREATE INDEX fk_vault_requests_call ON app.vault_requests(wid,tool_call_id);
+CREATE INDEX fk_agent_job_reports_message ON app.agent_job_reports(wid,message_id);
+CREATE INDEX fk_chat_attachments_bot ON app.chat_attachments(wid,bot_id);
+CREATE INDEX fk_routine_origins_task ON app.routine_origins(wid,task_id);
+CREATE INDEX fk_agent_jobs_origin ON app.agent_jobs(wid,origin_task_id);
+CREATE INDEX fk_agent_jobs_kept ON app.agent_jobs(wid,kept_bot_id);
+CREATE INDEX fk_job_splits_bot ON app.job_splits(wid,bot_id);
+CREATE INDEX fk_job_splits_conversation ON app.job_splits(wid,conversation_id);
+CREATE INDEX fk_job_splits_origin ON app.job_splits(wid,origin_task_id);
+CREATE INDEX fk_native_groups_lead ON app.native_groups(wid,lead_bot_id);
+CREATE INDEX fk_group_conversations_bot ON app.group_conversations(wid,bot_id);
+
 -- D07 / D08 · store.ts:126, schema.sql:190,220,287,528.
 ALTER TABLE app.a2a_messages ADD CONSTRAINT cross_a2a_messages_call_id
   FOREIGN KEY(wid,call_id)

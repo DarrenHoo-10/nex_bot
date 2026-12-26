@@ -19,6 +19,27 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D16", vault::TABLES),
 ];
 
+pub(super) fn validate(domains: &[(&str, &[Mapping])]) -> super::Result<()> {
+    let mut destinations = std::collections::BTreeSet::new();
+    let mut sources = std::collections::BTreeMap::new();
+    for &(domain, maps) in domains {
+        for m in maps {
+            if m.domain.is_some_and(|d| d != domain) || !destinations.insert((m.source, m.target)) {
+                return Err(super::Error::Mapping);
+            }
+            let (owners, split) = sources
+                .entry(m.source)
+                .or_insert((std::collections::BTreeSet::new(), true));
+            owners.insert(domain);
+            *split &= m.disposition == Disposition::Split;
+            if owners.len() > 1 && !*split {
+                return Err(super::Error::Mapping);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn domain(m: &Mapping) -> &'static str {
     m.domain
         .or_else(|| {

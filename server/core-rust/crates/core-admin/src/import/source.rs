@@ -53,18 +53,53 @@ pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
+fn closed_snapshot(path: &Path) -> Result<PathBuf> {
     // Input is a closed Backup API copy, never an active source or a raw
     // main file with unapplied frames. Do not open, truncate or remove its WAL.
     let path = normalized(path)?;
-    for suffix in ["-wal", "-journal"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut side = path.as_os_str().to_owned();
         side.push(suffix);
         match fs::symlink_metadata(side) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) if suffix == "-wal" => return Err(Error::WalPresent),
             _ => return Err(Error::Source),
         }
     }
+    Ok(path)
+}
+
+// Do not let URI delimiters in file names change SQLite's open options.
+// A clean WAL-mode main file still has header bytes 2/2. Without immutable
+// even a read-only open can create a fresh -shm and -wal on disk.
+fn immutable_uri(path: &Path) -> Result<String> {
+    let mut uri = String::from("file:");
+    #[cfg(windows)]
+    let path = {
+        let s = path.to_str().ok_or(Error::Source)?;
+        let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+        if s.as_bytes().get(1) != Some(&b':') {
+            return Err(Error::Source);
+        }
+        uri.push('/');
+        s.replace('\\', "/")
+    };
+    #[cfg(not(windows))]
+    let path = path.to_str().ok_or(Error::Source)?;
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/:.-_~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(uri, "%{byte:02X}").map_err(|_| Error::Source)?;
+        }
+    }
+    uri.push_str("?immutable=1");
+    Ok(uri)
+}
+
+pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
+    let path = closed_snapshot(path)?;
     let mut file = regular_file(&path)?;
     let mut hash = Context::new(&SHA256);
     let mut buf = [0; 65536];
@@ -87,7 +122,7 @@ pub(super) const MAX_LEGACY_VERSION: i64 = 143;
 pub(super) fn migration_version(db: &Connection) -> Result<i64> {
     db.query_row(
         "SELECT max(version) FROM main.schema_migrations
-         HAVING count(*)>0 AND count(*) FILTER (
+         HAVING max(version)=?1 AND count(*) FILTER (
              WHERE typeof(version)<>'integer' OR version NOT BETWEEN 1 AND ?1
          )=0",
         [MAX_LEGACY_VERSION],
@@ -98,7 +133,13 @@ pub(super) fn migration_version(db: &Connection) -> Result<i64> {
         column: "version",
     })
 }
+#[derive(Clone, Copy, Default)]
+pub(super) struct Route {
+    pub accepted: bool,
+    pub absent: bool,
+}
 pub(super) struct Page {
+    pub routes: Vec<Route>,
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,
     pub hash: Vec<u8>,
@@ -119,11 +160,12 @@ impl Mapping {
 
 impl Source {
     pub(super) fn reader(path: &Path) -> Result<Self> {
-        let path = normalized(path)?;
+        let path = closed_snapshot(path)?;
         let _file = regular_file(&path)?;
         let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
+            immutable_uri(&path)?,
+            OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
@@ -329,6 +371,7 @@ impl Source {
         let mut hash = Context::new(&SHA256);
         let mut scanned = 0;
         let mut absent_ciphertext_rows = 0;
+        let mut routes = Vec::new();
         while let Some(row) = query.next()? {
             let raw = (0..names.len())
                 .map(|i| {
@@ -369,7 +412,9 @@ impl Source {
                 absent |= self.check_cipher(view, c, secrets)?;
             }
             absent_ciphertext_rows += u64::from(absent);
-            if !(m.filter)(view)? {
+            let accepted = (m.filter)(view)?;
+            routes.push(Route { accepted, absent });
+            if !accepted {
                 continue;
             }
             let converted = m
@@ -379,7 +424,14 @@ impl Source {
                     let value = if let Some(f) = c.derive {
                         f(view)?
                     } else {
-                        view.get(c.source)?.clone()
+                        let source=view.get(c.source)?;
+                        if c.source=="status" && preflight::states::usage(m.source)
+                            && matches!(source,Value::Text(t) if t=="running") {
+                            if !matches!(view.get("created_at")?,Value::Integer(t) if preflight::states::stale(*t)){
+                                return Err(m.invalid_source(c));
+                            }
+                            Value::Text("unknown".into())
+                        }else{source.clone()}
                     };
                     let value = if let Some(f) = c.convert {
                         f(value)?
@@ -402,6 +454,7 @@ impl Source {
             rows.push(converted);
         }
         Ok(Page {
+            routes,
             rows,
             last,
             hash: hash.finish().as_ref().to_vec(),

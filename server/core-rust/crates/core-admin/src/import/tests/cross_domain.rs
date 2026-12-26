@@ -140,3 +140,100 @@ async fn composite_device_reference_checks_the_actual_target() {
     isolated(|db| scenario(db, "dev")).await;
     isolated(|db| scenario(db, "other")).await;
 }
+
+// Match equality probes, accepting an earlier unique key (device_calls)
+// and a simple IS NOT NULL predicate implied by the equality (attachments).
+const UNCOVERED: &str = "
+SELECT c.conname::text
+FROM pg_constraint c
+WHERE c.contype='f' AND c.connamespace='app'::regnamespace
+  AND starts_with(c.conname,'cross_')
+  AND NOT EXISTS(
+    SELECT FROM pg_index i
+    JOIN pg_class idx ON idx.oid=i.indexrelid
+    JOIN pg_am am ON am.oid=idx.relam
+    WHERE i.indrelid=c.conrelid AND i.indisvalid AND i.indisready AND am.amname='btree'
+      AND (i.indpred IS NULL OR EXISTS (
+        SELECT FROM pg_attribute a WHERE a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+          AND pg_get_expr(i.indpred,i.indrelid)=format('(%I IS NOT NULL)',a.attname)))
+      AND (i.indnkeyatts>=cardinality(c.conkey) OR i.indisunique)
+      AND (i.indkey::smallint[])[0:least(i.indnkeyatts,cardinality(c.conkey))-1] <@ c.conkey
+  ) ORDER BY 1";
+
+#[tokio::test]
+async fn cross_domain_foreign_keys_have_child_indexes() {
+    async fn scenario(db: Database) {
+        let mut tx = db.admin.begin().await.unwrap();
+        let missing = sqlx::query_scalar::<_, String>(UNCOVERED)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
+        let probes:Vec<(String,String)>=sqlx::query_as("
+            SELECT c.conname::text,format('EXPLAIN (COSTS OFF) SELECT 1 FROM ONLY %s AS x WHERE %s FOR KEY SHARE OF x',
+                c.conrelid::regclass,string_agg(format('%I = %L',a.attname,
+                CASE WHEN a.atttypid='uuid'::regtype THEN '00000000-0000-0000-0000-000000000001' ELSE '1' END),' AND ' ORDER BY k.pos))
+            FROM pg_constraint c CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(att,pos)
+            JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.att
+            WHERE c.connamespace='app'::regnamespace AND c.contype='f' AND starts_with(c.conname,'cross_')
+            GROUP BY c.oid,c.conname,c.conrelid ORDER BY 1").fetch_all(&mut *tx).await.unwrap();
+        assert!(probes.len() >= 36);
+        for (name, query) in probes {
+            let lines = sqlx::query_scalar::<_, String>(&query)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+            eprintln!("FK probe {name} | {}", lines.join(" "));
+        }
+        tx.execute("DROP INDEX app.fk_approvals_call")
+            .await
+            .unwrap();
+        let missing = sqlx::query_scalar::<_, String>(UNCOVERED)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(missing, ["cross_approvals_tool_call_id"]);
+        tx.rollback().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn assistant_cleanup_can_remove_but_not_rewrite_archives() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ctx = core_store::test_support::workspace(db.wid, 1).0;
+        let fence = ctx
+            .claim(&store, &core_store::postgres::fixture::call())
+            .await
+            .unwrap();
+        db.seed(&store,&ctx,&fence,"
+            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'u','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','u','active');
+            INSERT INTO app.job_archive_batches(wid,id,bot_id,request_key,argument_hash,source,action,result_json,created_at)
+                SELECT app.current_wid(),k,'b',k,'hash','job','archive','{}',1 FROM (VALUES ('direct'),('cascade')) AS t(k);
+            DO $test$ BEGIN
+              UPDATE app.job_archive_batches SET action='rewrite';
+              RAISE EXCEPTION 'batch update was allowed';
+            EXCEPTION WHEN insufficient_privilege THEN
+              IF SQLERRM<>'immutable' THEN RAISE; END IF;
+            END $test$;
+            DELETE FROM app.job_archive_batches WHERE id='direct';").await;
+        let ids = sqlx::query_scalar::<_, String>("SELECT id FROM app.job_archive_batches")
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(ids, ["cascade"]);
+        db.seed(&store, &ctx, &fence, "DELETE FROM app.bots WHERE id='b'")
+            .await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.job_archive_batches")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    isolated(scenario).await;
+}

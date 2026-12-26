@@ -10,7 +10,7 @@ pub(super) fn ciphers(name: &str, maps: &[&Mapping]) -> BTreeMap<&'static str, C
         .map(|c| (c.source, *c))
         .collect();
     let (required, optional): (&[&'static str], &[&'static str]) = match name {
-        "bot_custom_avatars" | "cli_agent_translations" | "image_models" => (&["ciphertext"], &[]),
+        "bot_custom_avatars" | "image_models" => (&["ciphertext"], &[]),
         "cli_agent_conversation" | "cli_agent_items" | "cli_agent_outbox" | "cli_team_mail" => {
             (&["body"], &[])
         }
@@ -26,13 +26,13 @@ pub(super) fn ciphers(name: &str, maps: &[&Mapping]) -> BTreeMap<&'static str, C
         "cli_team_dispatches" => (&[], &["followup_spec", "review_result"]),
         "cli_team_runs" => (&[], &["summary"]),
         "matter_lookups" => (&["query"], &[]),
-        "personal_connector_monitors" => (&["secret_enc"], &[]),
+        "personal_connector_monitors" => (&[], &["secret_enc"]),
         "personal_feishu_apps" => (&["app_secret"], &["user_token"]),
         "personal_wecom_apps" => (&["bot_secret"], &["bind_code"]),
-        "stock_finance_bindings" => (&["lease", "renewal"], &[]),
+        "stock_finance_bindings" => (&["lease"], &["renewal"]),
         "stock_finance_sessions" => (&["lease"], &[]),
         "external_bots" => (&[], &["wake_secret_enc", "pending_secret_enc"]),
-        "library_drafts" => (&[], &["ciphertext"]),
+        "library_drafts" | "cli_agent_translations" => (&[], &["ciphertext"]),
         "personal_connectors" => (&[], &["credential"]),
         _ => (&[], &[]),
     };
@@ -129,65 +129,4 @@ pub(super) fn owned(id: Option<&str>) -> bool {
         .flat_map(|(_, tables)| tables.iter())
         .filter(|m| m.source == "secrets" && m.disposition == Disposition::Split)
         .any(|m| (m.filter)(row) == Ok(true))
-}
-
-pub(super) fn blocker(
-    table: &str,
-    column: &str,
-    text: Option<&str>,
-    null: bool,
-) -> Option<&'static str> {
-    // Keep queued, idle and purely waiting work resumable. Only states with
-    // a possible live executor or an unsettled external effect block cutover.
-    let state = text.unwrap_or_default();
-    match (table, column, state) {
-        ("message_deletion_jobs", "completed_at", _) if null => Some("unfinished_forget"),
-        ("memory_forget_rules", "status", "pending" | "cleaning") => Some("unfinished_forget"),
-        ("group_projection_cleanup", "runtime_id", _) => Some("projection_cleanup"),
-        (
-            "tasks"
-            | "cli_team_tasks"
-            | "a2a_messages"
-            | "routine_occurrences"
-            | "routine_occurrence_attempts",
-            "status",
-            "running" | "cancelling",
-        )
-        | ("bot_cli_dispatches", "status", "running" | "reviewing")
-        | ("task_runs", "status", "active")
-        | ("cli_agent_sessions", "state", "running") => Some("running_task"),
-        ("cli_team_workers", "status", "starting" | "active" | "running")
-        | ("cli_team_dispatches", "status", "starting" | "running") => Some("running_worker"),
-        // team.ts:1027 treats a sent outbox row as delivered. An op in
-        // the sent state still needs a terminal receipt.
-        ("cli_team_mail", "hold_reason", "uncertain")
-        | ("cli_team_mail", "status", "queued")
-        | ("cli_agent_ops", "status", "sent")
-        | ("device_calls", "status", "delivered" | "running")
-        | ("cli_agent_outbox", "status", "claimed")
-        | ("cli_team_call_receipts", "status", "in_progress")
-        | ("outbox_events", "status", "processing")
-        | ("tool_calls", "status", "executing")
-        | ("model_invocations" | "memory_model_invocations", "status", "in_flight")
-        | (_, "state" | "status", "sending" | "needs_reconciliation")
-        | (
-            "feishu_delivery_parts"
-            | "personal_wecom_outbound"
-            | "personal_feishu_outbound"
-            | "outbox_events"
-            | "cli_agent_outbox"
-            | "cli_agent_ops"
-            | "cli_team_dispatches"
-            | "cli_team_call_receipts"
-            | "tool_calls"
-            | "device_calls"
-            | "model_invocations"
-            | "memory_model_invocations"
-            | "memory_transfers"
-            | "runtime_input_deliveries",
-            "state" | "status",
-            "unknown" | "uncertain",
-        ) => Some("unsettled_operation"),
-        _ => None,
-    }
 }

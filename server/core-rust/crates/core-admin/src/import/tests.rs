@@ -371,12 +371,12 @@ async fn composition_types_projection_and_control_scope() {
             {PROVISION}").as_str()).await.expect("targets");
         let maps=[TYPES,OTHERS].concat();
         let report=run(&db,&copy,&maps,&plan(db.wid)).await.expect("composed");
-        assert_eq!((report.inserted,report.filtered,report.ignored_columns),(10,1,7));
+        assert_eq!((report.inserted,report.filtered,report.ignored_columns),(10,0,7));
         assert_eq!(report.mappings[0].scanned,2);
         assert_eq!(report.mappings[7].scanned,1);
         let summary=&report.domains["D07"];
         assert_eq!((summary.source_rows,summary.written_rows,summary.inserted_this_run),(2,3,3));
-        assert_eq!(summary.filter_reasons["version_zero"],1);
+        assert_eq!(summary.routing_reasons["version_zero"],1);
         assert_eq!(run(&db,&copy,&maps,&plan(db.wid)).await.expect("recheck").inserted,0);
         let projected:(String,String,i32)=sqlx::query_as("SELECT status,title,version FROM app.projected").fetch_one(&db.admin).await.expect("projection");
         assert_eq!(projected,("live".into(),"included".into(),1));
@@ -513,12 +513,18 @@ fn unsafe_source_values_and_primary_keys_are_rejected() {
 #[test]
 fn refuses_snapshot_journals_and_final_symlink_but_accepts_linked_parent() {
     let copy = CopyDb::new(PREFS);
-    for suffix in ["-wal", "-journal"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut side = copy.0.as_os_str().to_owned();
         side.push(suffix);
         let side = CopyDb(side.into());
         std::fs::write(&side.0, "fixture").expect("side file");
-        assert!(matches!(source::fingerprint(&copy.0), Err(Error::Source)));
+        let error = if suffix == "-wal" {
+            Error::WalPresent
+        } else {
+            Error::Source
+        };
+        assert_eq!(source::fingerprint(&copy.0).unwrap_err(), error);
+        assert_eq!(source::Source::reader(&copy.0).err(), Some(error));
     }
     #[cfg(any(unix, windows))]
     {
