@@ -10,15 +10,31 @@ import {
   CLI_ACCOUNT_LIMITS,
   defaultCliAccountId,
   isCliAccountEngine,
+  supportsCliApi,
   type CliAccountEngine,
   type CliAccountStatus,
   type CliAccountUpsertInput,
   type CliAccountView,
   type CliAccountWeeklyWindow,
   type CliEngine,
+  type CliShellImport,
 } from "../../../shared/cli-agents.ts";
 import { execCli } from "../../procs.ts";
 import {
+  accountKeyHint,
+  checkAccountApi,
+  claudeApiSettings,
+  codexApiArgs,
+  readApiSecret,
+  removeApiFiles,
+  removeClaudeLaunchFiles,
+  removeCodexApiKey,
+  writeApiSecret,
+  writeCodexApiKey,
+  type AccountApiSecret,
+} from "./account-api.ts";
+import {
+  CLAUDE_STRIP_ENV_VARS,
   HOST_AUTH_STRIP_ENV_VARS,
   assignEnvVars,
   getEnvVar,
@@ -45,26 +61,10 @@ import {
   type CodexHomeLayout,
 } from "./codex-shadow-home.ts";
 import type { CliLocalStore, StoredAccountRow } from "./local-store.ts";
+import { parseShellLaunches, readShellDump, type ShellDump, type ShellLaunch } from "./shell-accounts.ts";
 import { systemProxyEnvironment } from "./system-proxy.ts";
 
-export { HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars, sameAgyDirIdentity, type AgyVerifiedDirIdentity };
-
-/** Host Claude Code session env vars that must not leak into spawned Claude accounts. */
-export const CLAUDE_STRIP_ENV_VARS = [
-  "CLAUDECODE",
-  "CLAUDE_CODE_SESSION_ID",
-  "CLAUDE_CODE_HOST_SESSION_ID",
-  "CLAUDE_CODE_CHILD_SESSION",
-  "CLAUDE_CODE_SESSION_ATTENDED",
-  "CLAUDE_CODE_MESSAGING_SOCKET",
-  "CLAUDE_CODE_MESSAGING_TOKEN",
-  "CLAUDE_CODE_EXECPATH",
-  "CLAUDE_CODE_DESKTOP_APP_VERSION",
-  "CLAUDE_EFFORT",
-  "CLAUDE_PID",
-  "CLAUDE_AGENT_SDK_VERSION",
-  "ELECTRON_RUN_AS_NODE",
-] as const;
+export { CLAUDE_STRIP_ENV_VARS, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars, sameAgyDirIdentity, type AgyVerifiedDirIdentity };
 
 const PRIVATE_CREDENTIAL_FILES = [
   "auth.json",
@@ -248,6 +248,9 @@ export interface AccountManagerOptions {
     deadlineAt?: number,
   ) => Promise<CliAccountWeeklyWindow[] | undefined>;
   systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
+  /** Test seams for reading the user's shell and asking an API account's endpoint. */
+  readShell?: () => Promise<ShellDump>;
+  checkApi?: typeof checkAccountApi;
   /** Test seam for Antigravity `usage --json` probing. */
   probeAgyUsage?: (opts: ProbeAgyUsageOptions) => Promise<AgyUsageProbeResult>;
 }
@@ -259,6 +262,8 @@ interface CachedRuntime {
   probedAt?: number;
   lastVerifiedOkAt?: number;
   tokenKey?: string;
+  /** Model IDs an API account's endpoint listed. */
+  models?: string[];
 }
 
 interface AgyCheckResult {
@@ -313,8 +318,40 @@ export class CliAccountManager {
     };
   }
 
+  /** NexBot's own folder for an account; the CLI's folder is inside it. */
+  private accountDir(engine: CliAccountEngine, id: string): string {
+    return this.pathApi.join(this.options.dataDir, "cli-accounts", engine, id);
+  }
+
   private managedRoot(engine: CliAccountEngine, id: string, leaf: "shadow" | "home"): string {
-    return this.pathApi.join(this.options.dataDir, "cli-accounts", engine, id, leaf);
+    return this.pathApi.join(this.accountDir(engine, id), leaf);
+  }
+
+  private apiSecret(resolved: ResolvedAccount): AccountApiSecret | null {
+    return resolved.row.api ? readApiSecret(this.accountDir(resolved.row.engine as CliAccountEngine, resolved.row.id)) : null;
+  }
+
+  /** A Claude Code API account only changes the endpoint and key. It works in a folder that belongs to a sign-in
+   * (the usual one unless the alias named another), so its chats, settings and skills are the user's. */
+  private borrowsDir(row: StoredAccountRow): boolean {
+    return row.engine === "claude" && row.api !== null;
+  }
+
+  /** What a Claude Code launch under this account must read as command-line settings, and where to keep them. */
+  claudeLaunchSettings(resolved: ResolvedAccount): { env: Record<string, string>; dir: string } | null {
+    if (resolved.row.engine !== "claude" || !resolved.row.api) return null;
+    const secret = this.apiSecret(resolved);
+    if (!secret) throw new AccountConfigError("conflict", `「${resolved.row.name}」的密钥不在这台电脑上，请重新填写`);
+    return { env: claudeApiSettings(resolved.row.api, secret), dir: this.accountDir("claude", resolved.row.id) };
+  }
+
+  usesApi(id: string): boolean {
+    return Boolean(this.options.store.getAccount(id)?.api);
+  }
+
+  /** Models the endpoint listed when it was last checked. */
+  apiModels(resolved: ResolvedAccount): string[] {
+    return resolved.row.api ? this.runtime.get(resolved.row.id)?.models ?? [] : [];
   }
 
   resolveRow(row: StoredAccountRow): ResolvedAccount {
@@ -366,8 +403,9 @@ export class CliAccountManager {
     }
 
     if (engine === "claude") {
-      const managed = !row.builtIn && !row.configDir.trim();
-      const effectiveDir = row.builtIn
+      const usesDefaultDir = row.builtIn || (this.borrowsDir(row) && !row.configDir.trim());
+      const managed = !usesDefaultDir && !row.configDir.trim();
+      const effectiveDir = usesDefaultDir
         ? defaultEngineDir("claude", this.homedir, this.env, this.platform)
         : managed
           ? this.managedRoot("claude", row.id, "home")
@@ -379,7 +417,7 @@ export class CliAccountManager {
         row,
         effectiveDir,
         continuationKey: `claude:home:${normalizeFsKey(canonical, this.platform)}`,
-        dirLabel: managed ? "" : compactDirLabel(effectiveDir, this.homedir, this.platform),
+        dirLabel: managed || row.api ? "" : compactDirLabel(effectiveDir, this.homedir, this.platform),
         managed,
       };
     }
@@ -477,9 +515,11 @@ export class CliAccountManager {
     const list = this.allResolved(engine);
     const matched = new Map<string, ResolvedAccount>();
     for (const acc of list) {
+      // Chats in a shared folder belong to the sign-in there unless this computer recorded otherwise.
+      if (this.borrowsDir(acc.row)) continue;
       if (normalizeFsKey(acc.effectiveDir, this.platform) === target) {
         matched.set(acc.row.id, acc);
-      } else if (engine === "codex" && acc.codexLayout && normalizeFsKey(acc.codexLayout.sharedHomePath, this.platform) === target) {
+      } else if (engine === "codex" && !acc.row.api && acc.codexLayout && normalizeFsKey(acc.codexLayout.sharedHomePath, this.platform) === target) {
         matched.set(acc.row.id, acc);
       }
     }
@@ -553,9 +593,12 @@ export class CliAccountManager {
   }
 
   /** Extra CLI argv required for launching this account (e.g. Codex shadow marketplace override). */
-  extraLaunchArgs(resolved: ResolvedAccount): string[] {
+  extraLaunchArgs(resolved: ResolvedAccount, options?: { omitModel?: boolean }): string[] {
     if (resolved.row.engine === "codex" && resolved.codexLayout) {
-      return codexShadowLaunchArgs(resolved.codexLayout, this.platform);
+      return [
+        ...codexShadowLaunchArgs(resolved.codexLayout, this.platform),
+        ...(resolved.row.api ? codexApiArgs(resolved.row.api, options) : []),
+      ];
     }
     if (resolved.row.engine === "agy" && resolved.agyGeminiDir) {
       return ["--gemini-dir", resolved.agyGeminiDir, "--app-data-dir", "antigravity-cli"];
@@ -600,6 +643,7 @@ export class CliAccountManager {
 
   private async assertUniqueCanonicalDir(resolved: ResolvedAccount, excludeId?: string): Promise<void> {
     if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
+    if (this.borrowsDir(resolved.row)) return;
     const targetId = await canonicalDirIdentity(resolved.effectiveDir, this.platform);
     const targetGeminiId = resolved.agyGeminiDir ? await canonicalDirIdentity(resolved.agyGeminiDir, this.platform) : null;
     const targetDirs = resolved.agyGeminiDir ? [resolved.effectiveDir, resolved.agyGeminiDir] : [resolved.effectiveDir];
@@ -636,7 +680,7 @@ export class CliAccountManager {
       }
     }
     if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
-    const allPeers = this.options.store.listAccounts().filter((r) => r.id !== excludeId && isCliAccountEngine(r.engine));
+    const allPeers = this.options.store.listAccounts().filter((r) => r.id !== excludeId && isCliAccountEngine(r.engine) && !this.borrowsDir(r));
     for (const peer of allPeers) {
       const peerResolved = this.resolveRow(peer);
       const peerId = await canonicalDirIdentity(peerResolved.effectiveDir, this.platform);
@@ -804,6 +848,11 @@ export class CliAccountManager {
     if (resolved.row.engine === "codex" && resolved.codexLayout) {
       await materializeCodexShadowHome(resolved.codexLayout, this.platform);
       await mkdir(resolved.effectiveDir, { recursive: true });
+      if (resolved.row.api) {
+        const secret = this.apiSecret(resolved);
+        if (!secret) throw new AccountConfigError("conflict", `「${resolved.row.name}」的密钥不在这台电脑上，请重新填写`);
+        writeCodexApiKey(resolved.effectiveDir, secret.key);
+      }
       return;
     }
     if (resolved.row.engine === "agy" && resolved.agyGeminiDir) {
@@ -830,6 +879,8 @@ export class CliAccountManager {
       status: rt?.status ?? "unknown",
       ...(rt?.statusDetail ? { statusDetail: rt.statusDetail } : {}),
       ...(rt?.weekly && rt.weekly.length > 0 ? { weekly: rt.weekly } : {}),
+      ...(resolved.row.api ? { api: resolved.row.api } : {}),
+      ...(resolved.row.team ? { team: true } : {}),
     };
   }
 
@@ -843,7 +894,13 @@ export class CliAccountManager {
     opts?: {
       onIdentityChange?: (accountId: string) => Promise<void> | void;
       assertIdleBeforeCommit?: (accountId: string) => void;
+      /** Claude launch settings files currently referenced by active sessions on this account. */
+      activeLaunchFiles?: (accountId: string) => ReadonlySet<string>;
       deadlineAt?: number;
+      /** Settings an imported alias carries beside its key. */
+      secret?: Omit<AccountApiSecret, "key">;
+      /** False leaves the endpoint check to the caller. */
+      probe?: boolean;
     },
   ): Promise<CliAccountView> {
     return this.withConfigLock(async () => {
@@ -862,8 +919,15 @@ export class CliAccountManager {
         throw new AccountConfigError("conflict", "已有同名账号");
       }
 
+      if (input.api && !supportsCliApi(input.engine)) throw new AccountConfigError("invalid", "这个运行工具不支持 API 配置");
+      if (existing && input.api && !existing.api) {
+        throw new AccountConfigError("invalid", "登录账号不能改成 API 配置，请新建一个");
+      }
+      const isApi = Boolean(input.api ?? existing?.api);
       const nextSharedHome = existing?.builtIn
         ? existing.sharedHome
+        : isApi
+        ? input.engine === "codex"
         : input.engine === "codex"
           ? (input.sharedHome !== undefined ? input.sharedHome : (existing ? existing.sharedHome : true))
           : false;
@@ -883,6 +947,14 @@ export class CliAccountManager {
       }
 
       const id = existing?.id ?? `acc_${randomBytes(6).toString("hex")}`;
+      const secretDir = this.accountDir(input.engine, id);
+      const savedSecret = existing?.api ? readApiSecret(secretDir) : null;
+      const key = input.api?.key ?? savedSecret?.key;
+      if (input.api && !key) throw new AccountConfigError("invalid", "请填写 API Key");
+      const model = input.api?.model !== undefined ? input.api.model : existing?.api?.model;
+      const api = input.api && key
+        ? { baseUrl: input.api.baseUrl, keyHint: accountKeyHint(key), ...(model ? { model } : {}) }
+        : existing?.api ?? null;
       const candidate: StoredAccountRow = {
         id,
         engine: input.engine,
@@ -892,6 +964,8 @@ export class CliAccountManager {
         sharedHome: nextSharedHome,
         mainDir: nextMainDir,
         configDir: nextConfigDir,
+        api,
+        team: input.team ?? existing?.team ?? false,
         createdAt: existing?.createdAt ?? Date.now(),
         updatedAt: Date.now(),
       };
@@ -928,32 +1002,77 @@ export class CliAccountManager {
       if (identityChanged && opts?.onIdentityChange) {
         await opts.onIdentityChange(candidate.id);
       }
-      if (!candidate.builtIn) {
-        try {
-          await this.prepareForUse(resolved);
-        } catch (error) {
-          if (error instanceof CodexShadowHomeError || error instanceof AccountConfigError) {
-            throw new AccountConfigError("conflict", error.message);
+      const wroteApiSecret = Boolean(input.api && key);
+      const rollbackApiDisk = async () => {
+        if (!wroteApiSecret) return;
+        if (savedSecret) {
+          await writeApiSecret(secretDir, savedSecret).catch(() => {});
+          if (existing?.engine === "codex" && existing.api) {
+            try {
+              const prevResolved = this.resolveRow(existing);
+              if (normalizeFsKey(prevResolved.effectiveDir, this.platform) === normalizeFsKey(resolved.effectiveDir, this.platform)) {
+                writeCodexApiKey(prevResolved.effectiveDir, savedSecret.key);
+              }
+            } catch { /* best-effort rollback */ }
           }
-          throw new AccountConfigError("invalid", "无法准备账号目录");
+        } else {
+          await removeApiFiles(secretDir).catch(() => {});
+          if (input.engine === "codex" && resolved.managed) {
+            try { removeCodexApiKey(resolved.effectiveDir); } catch { /* ignore */ }
+          }
         }
+      };
+      if (wroteApiSecret) {
+        await writeApiSecret(secretDir, {
+          ...(opts?.secret ?? (savedSecret ? { header: savedSecret.header, env: savedSecret.env } : { header: true })),
+          key: key!,
+        });
       }
-      if (identityChanged) {
-        opts?.assertIdleBeforeCommit?.(candidate.id);
-      }
+      let saved: StoredAccountRow;
+      try {
+        if (!candidate.builtIn) {
+          try {
+            await this.prepareForUse(resolved);
+          } catch (error) {
+            if (error instanceof CodexShadowHomeError || error instanceof AccountConfigError) {
+              throw new AccountConfigError("conflict", error.message);
+            }
+            throw new AccountConfigError("invalid", "无法准备账号目录");
+          }
+        }
+        if (identityChanged) {
+          opts?.assertIdleBeforeCommit?.(candidate.id);
+        }
 
-      const saved = this.options.store.upsertAccount({
-        id: candidate.id,
-        engine: candidate.engine,
-        name: candidate.name,
-        builtIn: candidate.builtIn,
-        sharedHome: candidate.sharedHome,
-        mainDir: candidate.mainDir,
-        configDir: candidate.configDir,
-      });
-      if (identityChanged) this.runtime.delete(saved.id);
+        saved = this.options.store.upsertAccount({
+          id: candidate.id,
+          engine: candidate.engine,
+          name: candidate.name,
+          builtIn: candidate.builtIn,
+          sharedHome: candidate.sharedHome,
+          mainDir: candidate.mainDir,
+          configDir: candidate.configDir,
+          api: candidate.api,
+          team: candidate.team,
+        });
+      } catch (error) {
+        await rollbackApiDisk();
+        throw error;
+      }
+      const apiCredentialChanged = Boolean(
+        existing?.api && input.api && (
+          (input.api.key !== undefined && input.api.key !== savedSecret?.key)
+          || input.api.baseUrl !== existing.api.baseUrl
+        ),
+      );
+      if (apiCredentialChanged && input.engine === "claude") {
+        await removeClaudeLaunchFiles(secretDir, opts?.activeLaunchFiles?.(saved.id)).catch(() => {});
+      }
+      if (identityChanged || input.api) this.runtime.delete(saved.id);
       this.invalidateCache(saved.id);
-      const view = await this.probeOne(this.resolveRow(saved), false, true, opts?.deadlineAt);
+      const view = opts?.probe === false
+        ? this.toView(this.resolveRow(saved))
+        : await this.probeOne(this.resolveRow(saved), false, true, opts?.deadlineAt);
       this.emit();
       return view;
     });
@@ -975,11 +1094,106 @@ export class CliAccountManager {
       opts?.assertIdleBeforeCommit?.(id);
       const removed = this.options.store.removeAccount(id);
       if (!removed) throw new AccountConfigError("not_found", "无法移除默认或不存在的账号");
+      if (existing.api) {
+        await removeApiFiles(this.accountDir(existing.engine as CliAccountEngine, id));
+        if (existing.engine === "codex") removeCodexApiKey(this.resolveRow(existing).effectiveDir);
+      }
       this.runtime.delete(id);
       this.invalidateCache(id);
       this.emit();
       return true;
     });
+  }
+
+  private async shellLaunches(): Promise<ShellLaunch[]> {
+    const dump = await (this.options.readShell ?? (() => readShellDump(this.env)))().catch(() => {
+      throw new AccountConfigError("conflict", "读取终端配置失败，请重试或手动填写");
+    });
+    return parseShellLaunches(dump, this.homedir);
+  }
+
+  private hasLaunch(launch: ShellLaunch): boolean {
+    return this.allResolved(launch.engine).some((account) => (
+      account.row.api?.baseUrl === launch.baseUrl && this.apiSecret(account)?.key === launch.key
+    ));
+  }
+
+  /** The endpoint and key pairs in the user's shell aliases, without the keys. */
+  async scanShell(): Promise<CliShellImport[]> {
+    return (await this.shellLaunches()).map((launch) => ({
+      id: launch.id,
+      name: launch.name,
+      engine: launch.engine,
+      baseUrl: launch.baseUrl,
+      keyHint: accountKeyHint(launch.key),
+      ...(launch.model ? { model: launch.model } : {}),
+      added: this.hasLaunch(launch),
+    }));
+  }
+
+  /** Saves the chosen aliases. They are read again here, so a key never has to leave this computer. */
+  async importShell(ids: readonly string[]): Promise<CliAccountView[]> {
+    const selected = (await this.shellLaunches()).filter((launch) => ids.includes(launch.id) && !this.hasLaunch(launch));
+    const seen = new Set<string>();
+    const chosen: ShellLaunch[] = [];
+    for (const launch of selected) {
+      const dedupKey = `${launch.engine}\0${launch.baseUrl}\0${launch.key}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      chosen.push(launch);
+    }
+    if (!chosen.length) return this.listViews();
+    const remaining = CLI_ACCOUNT_LIMITS.perDevice - this.options.store.listAccounts().length;
+    if (chosen.length > remaining) {
+      throw new AccountConfigError(
+        "conflict",
+        remaining > 0
+          ? `单台设备最多配置 ${CLI_ACCOUNT_LIMITS.perDevice} 个账号，当前最多还可导入 ${remaining} 个`
+          : `单台设备最多配置 ${CLI_ACCOUNT_LIMITS.perDevice} 个账号，请先移除不需要的账号`,
+      );
+    }
+    const imported: CliAccountView[] = [];
+    const failures: Array<{ name: string; code: AccountConfigError["code"]; reason: string }> = [];
+    for (const launch of chosen) {
+      if (this.hasLaunch(launch)) continue;
+      const taken = new Set(this.options.store.listAccounts().filter((row) => row.engine === launch.engine).map((row) => row.name.toLowerCase()));
+      let name = launch.name;
+      for (let n = 2; taken.has(name.toLowerCase()); n++) {
+        const suffix = ` ${n}`;
+        name = `${launch.name.slice(0, CLI_ACCOUNT_LIMITS.name - suffix.length)}${suffix}`;
+      }
+      try {
+        const saved = await this.upsert(
+          {
+            engine: launch.engine,
+            name,
+            api: { baseUrl: launch.baseUrl, key: launch.key, model: launch.model ?? "" },
+            ...(launch.configDir ? (launch.engine === "codex" ? { mainDir: launch.configDir } : { configDir: launch.configDir }) : {}),
+          },
+          { secret: { header: launch.header, env: launch.env }, probe: false },
+        );
+        imported.push(saved);
+        void this.probeAll({ id: saved.id }).catch(() => {});
+      } catch (error) {
+        failures.push({
+          name: launch.name,
+          code: error instanceof AccountConfigError ? error.code : "invalid",
+          reason: error instanceof Error && error.message ? error.message : "导入失败",
+        });
+      }
+    }
+    if (failures.length > 0) {
+      if (imported.length > 0) this.emit();
+      const summary = failures.slice(0, 3).map((item) => `「${item.name}」（${item.reason}）`).join("、");
+      const more = failures.length > 3 ? ` 等 ${failures.length} 个` : "";
+      const message = imported.length > 0
+        ? `已导入 ${imported.length} 个，${failures.length} 个失败：${summary}${more}`
+        : failures.length === 1
+          ? `「${failures[0]!.name}」导入失败：${failures[0]!.reason}`
+          : `${failures.length} 个导入失败：${summary}${more}`;
+      throw new AccountConfigError(failures[0]!.code, message);
+    }
+    return this.listViews();
   }
 
   async setDefault(id: string): Promise<boolean> {
@@ -1148,6 +1362,17 @@ export class CliAccountManager {
     const engine = resolved.row.engine as CliAccountEngine;
     const checkDir = resolved.agyGeminiDir ?? resolved.effectiveDir;
     const probedAt = Date.now();
+    if (resolved.row.api) {
+      const secret = this.apiSecret(resolved);
+      if (!secret) return commitRuntime({ status: "conflict", statusDetail: "密钥不在这台电脑上，请重新填写", probedAt });
+      const timeoutMs = remainingTimeoutMs(deadlineAt, 6_000);
+      if (timeoutMs === null) return this.toView(resolved);
+      const check = await (this.options.checkApi ?? checkAccountApi)(engine, resolved.row.api, secret, { proxyEnv: await this.resolveProxyEnv(), timeoutMs });
+      // Neither answer blocks a start: some endpoints only refuse this listing.
+      if (check.ok === undefined) return commitRuntime({ status: "unknown", statusDetail: "接口连不上", models: prev?.models, probedAt });
+      if (!check.ok) return commitRuntime({ status: "unknown", statusDetail: "密钥被拒绝", probedAt });
+      return commitRuntime({ status: "ok", models: check.models, probedAt, lastVerifiedOkAt: probedAt });
+    }
     if (!resolved.row.builtIn && !resolved.managed && engine !== "agy" && !existsSync(checkDir)) {
       return commitRuntime({ status: "missing", statusDetail: "目录不存在", probedAt });
     }

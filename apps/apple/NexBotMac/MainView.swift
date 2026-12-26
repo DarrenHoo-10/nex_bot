@@ -1,6 +1,14 @@
 import SwiftUI
+import Observation
 import AppKit
 import NexClientKit
+
+/// The contacts sheet and the detail column belong to the same window.
+@MainActor @Observable
+final class MacGroupPresentation {
+    var target: NativeGroupTarget?
+    var isPresented = false
+}
 
 struct MainView: View {
     let workspace: WorkspaceStore
@@ -9,6 +17,9 @@ struct MainView: View {
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var groupPresentation = MacGroupPresentation()
+    @State private var groupSearch = GroupSearch()
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
@@ -20,7 +31,7 @@ struct MainView: View {
     @State private var pinnedSessions: AgentPinnedSessionsStore
     @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let inspectorWidth: CGFloat = 296
+    @State private var collaboration = CollaborationPresentation()
     private let collapsedRailWidth: CGFloat = 64
 
     init(workspace: WorkspaceStore) {
@@ -29,8 +40,10 @@ struct MainView: View {
         _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
-    private var panelOpen: Bool {
-        ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
+    private var railPeekAnimation: Animation {
+        reduceMotion
+            ? .linear(duration: 0.10)
+            : .timingCurve(0.20, 0.92, 0.25, 1.0, duration: 0.24)
     }
 
     private var totalBotUnread: Int {
@@ -97,6 +110,13 @@ struct MainView: View {
         }
     }
 
+    private func setRailPeeking(_ peeking: Bool) {
+        guard railPeeking != peeking else { return }
+        withAnimation(railPeekAnimation) {
+            railPeeking = peeking
+        }
+    }
+
     private func handleRailHover(_ inside: Bool) {
         railHoverInside = inside
         railHoverTask?.cancel()
@@ -106,7 +126,7 @@ struct MainView: View {
             railHoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(110))
                 guard !Task.isCancelled, railHoverInside, !ui.railOpen, !railSuppressHoverUntilLeave else { return }
-                railPeeking = true
+                setRailPeeking(true)
             }
         } else {
             railSuppressHoverUntilLeave = false
@@ -114,7 +134,7 @@ struct MainView: View {
             railHoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, !railHoverInside, !ui.railOpen, !ui.accountMenuOpen else { return }
-                railPeeking = false
+                setRailPeeking(false)
             }
         }
     }
@@ -140,6 +160,8 @@ struct MainView: View {
                     isPeeking: peeking,
                     onToggleRail: toggleRailFromSidebar
                 )
+                    .environment(groupPresentation)
+                    .environment(groupSearch)
                     .frame(width: visualWidth)
                     .padding(.top, topInset)
                     .background {
@@ -223,14 +245,18 @@ struct MainView: View {
                   ui.page == .conversation, workspace.state != nil else { return nil }
             return AgentUI.shared.pastedTextCards[pastedPreview.botID]?.first { $0.id == pastedPreview.cardID }
         }()
-        let hasRightDrawer = reading || previewingCard != nil
+        let member = ui.page == .conversation && collaboration.target?.item.botId == workspace.selectedBotID
+            ? collaboration.target : nil
         let showPinnedPane = !visiblePinnedSessions.isEmpty
         let contentWidth = max(320, windowWidth)
         let readerWidth = min(560, max(248, contentWidth * 0.32))
         let pinnedWidth = min(540, max(320, contentWidth * 0.38))
-        let allowsInspector = !hasRightDrawer || contentWidth >= 1380
+        let wantsDrawer = reading || previewingCard != nil
+        let allowsInspector = !wantsDrawer || contentWidth >= 1380
+        // A narrow window gives the member priority without clearing the reader or changing the inspector preference.
+        let hasRightDrawer = wantsDrawer && (member == nil || allowsInspector)
         // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
-        let reserved = ui.inspectorVisible ? inspectorWidth : 0
+        let reserved = ui.inspectorVisible || member != nil ? InspectorView.columnWidth : 0
         let required = showPinnedPane
             ? max(340 + reserved, 260 + pinnedWidth)
             : hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
@@ -279,7 +305,10 @@ struct MainView: View {
                                     } else {
                                         FinanceTopicsView(workspace: workspace, botID: id).id(id)
                                     }
-                                } else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
+                                } else {
+                                    ConversationView(workspace: workspace, botID: id, collaboration: collaboration,
+                                                     showsInspectorToggle: allowsInspector && member == nil).id(id)
+                                }
                             } else if workspace.bots.isEmpty && workspace.state != nil {
                                 NoAgentsWelcome()
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -301,6 +330,8 @@ struct MainView: View {
                             }
                         }
                     }
+                    // Pause the mounted private chat and topic read markers under the group sheet.
+                    .environment(\.scenePhase, groupPresentation.isPresented ? .inactive : scenePhase)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .clipped()
@@ -312,13 +343,13 @@ struct MainView: View {
             .environment(\.macRailExpand, railExpandAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background((ui.page == .conversation || ui.page == .agents ? Theme.canvas : Theme.card).ignoresSafeArea())
-            if reading, let reader {
+            if hasRightDrawer, reading, let reader {
                 ChatFileReader(workspace: workspace, botID: reader.botID, target: reader.target) { AgentUI.shared.reader = nil }
                     .id(reader.target)
                     .frame(width: readerWidth)
                     .padding(.top, topInset)
                     .overlay(alignment: .leading) { Divider() }
-            } else if let previewingCard, let botID = pastedPreview?.botID {
+            } else if hasRightDrawer, let previewingCard, let botID = pastedPreview?.botID {
                 PastedTextPreviewPane(
                     card: previewingCard,
                     surface: .chat,
@@ -329,6 +360,10 @@ struct MainView: View {
                         AgentUI.shared.pastedTextPreview = nil
                         ui.composerFocusTick += 1
                     },
+                    onRemove: {
+                        AgentUI.shared.pastedTextCards[botID]?.removeAll { $0.id == previewingCard.id }
+                        AgentUI.shared.pastedTextPreview = nil
+                    },
                     onClose: { AgentUI.shared.pastedTextPreview = nil }
                 )
                 .id(previewingCard.id)
@@ -336,15 +371,21 @@ struct MainView: View {
                 .padding(.top, topInset)
                 .overlay(alignment: .leading) { Divider() }
             }
-            if panelOpen, allowsInspector, let id = workspace.selectedBotID {
-                InspectorView(workspace: workspace, botID: id)
-                    .frame(width: inspectorWidth)
-                    .padding(.top, topInset)
-                    .background(Theme.card.ignoresSafeArea())
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(Theme.border).frame(width: 1)
+            if ui.page == .conversation, let id = workspace.selectedBotID, workspace.bot(id) != nil,
+               member != nil || (ui.inspectorVisible && allowsInspector) {
+                Group {
+                    if let member {
+                        CollaborationPanel(workspace: workspace, presentation: collaboration, target: member) {
+                            AgentNotifier.shared.onOpenCliSession?($0)
+                        }
+                        .id(member.id)
+                        .environment(\.scenePhase, groupPresentation.isPresented ? .inactive : scenePhase)
+                    } else {
+                        InspectorView(workspace: workspace, botID: id)
                     }
-                    .transition(trailingDrawerTransition)
+                }
+                .macInspectorColumn(topInset: topInset)
+                .transition(trailingDrawerTransition)
             }
             if showPinnedPane {
                 AgentPinnedSessionsPane(
@@ -377,7 +418,7 @@ struct MainView: View {
                     .onTapGesture {
                         railHoverTask?.cancel()
                         railHoverTask = nil
-                        railPeeking = false
+                        setRailPeeking(false)
                     }
                     .zIndex(15)
             }
@@ -390,19 +431,24 @@ struct MainView: View {
         }
     }
 
-    var body: some View {
+    // Apart from `body`: Xcode 16 gives up type-checking the two as one expression.
+    private var stage: some View {
         let motion = ToneAnimation.sheet(reduceMotion: reduceMotion)
-        GeometryReader { proxy in
+        return GeometryReader { proxy in
             // A hidden title bar can still report a safe area. Only add the missing clearance.
             columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
         }
         // A tab click should not animate the transcript, rail and inspector as they swap.
         .transaction(value: ui.agentsVisible) { $0.animation = nil }
         .background { WorkspaceSurface(kind: .stage) }
+        .background { CollaborationFollower(workspace: workspace) }
         .animation(motion, value: ui.railOpen)
-        .animation(motion, value: railPeeking)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
+    }
+
+    var body: some View {
+        stage
         .onChange(of: ui.railOpen) { _, open in
             if open {
                 railHoverTask?.cancel()
@@ -413,7 +459,7 @@ struct MainView: View {
         }
         .onChange(of: ui.accountMenuOpen) { _, open in
             if !open && !ui.railOpen && railPeeking && !railHoverInside {
-                railPeeking = false
+                setRailPeeking(false)
             }
         }
         .onChange(of: pinnedScope, initial: true) { _, scope in
@@ -458,12 +504,18 @@ struct MainView: View {
             if !visible { ui.libraryItemID = nil }
         }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
-            FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
-            await device.stop(revoke: true)
+            let stopResult = await device.stop(revoke: true)
+            guard stopResult.verified else {
+                return stopResult.error ?? "部分后台任务未能确认停止，请重试退出登录"
+            }
+            guard stopResult.revoked != false else {
+                return stopResult.error ?? "本机后台已停止，但远端设备撤销尚未确认，请联网后重试或手动撤销"
+            }
+            FloatingPanelController.shared.close()
             ui.openTopics.removeAll()
             await model.logout()
-            return model.workspace == nil
+            return model.workspace == nil ? nil : "退出未完成，请重试"
         }
         #if DEBUG
         .task { await runDebugCommands(workspace: workspace, ui: ui) }
@@ -491,29 +543,35 @@ struct MainView: View {
             }
             agents.onUnauthorized = {
                 Task {
-                    await workspace.refresh()
-                    if workspace.connection == .connected { agents.reconnect(force: true) }
+                    let ok = await model.verifyOrRefreshAuth()
+                    if ok && workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
-            AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
+            AgentNotifier.shared.activeBotID = {
+                ui.page == .conversation && !groupPresentation.isPresented ? workspace.selectedBotID : nil
+            }
             AgentNotifier.shared.onOpenBot = { botID in
+                groupPresentation.target = nil
                 ui.closeTopic(botID: botID)
                 ui.page = .conversation
-                workspace.showLatest(botID: botID)
-                workspace.select(botID)
+                workspace.openLatestChat(botID: botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
+                groupPresentation.target = nil
                 ui.page = .agents
                 ui.agentTimeline = false
                 ui.agentBoard = false
                 ui.agentComposing = nil
                 agents.start()
                 agents.select(key)
+                agents.refreshForNotification(key)
             }
             workspace.onNotify = { title, body, botID, kind in
                 AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
             }
-            AppUpdater.shared.start { workspace.client }
+            if AppUpdater.shared.handoffRecoveryCompleted && AppUpdater.shared.handoffBlockMessage == nil {
+                AppUpdater.shared.start { workspace.client }
+            }
         }
         .onDisappear {
             if model.workspace !== workspace {
@@ -535,6 +593,8 @@ struct MainView: View {
                 AgentUI.shared.reader = nil
                 AgentUI.shared.pastedTextPreview = nil
             }
+        }
+        .onChange(of: ui.page == .conversation && !groupPresentation.isPresented, initial: true) { _, visible in
             workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
@@ -543,6 +603,7 @@ struct MainView: View {
             if let next { preferences.selectedAgentID = next }
         }
         .onChange(of: workspace.agentWorkspaceScope) { old, new in
+            collaboration.close()
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
             if old != new { ui.openTopics.removeAll() }
@@ -574,8 +635,8 @@ private struct EmptyChat: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28)).foregroundStyle(Theme.muted)
-            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(Theme.font(15, weight: .semibold))
-            Text(noAgents ? "请先在 Core 中创建 Agent。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
+            Text(noAgents ? "还没有助手" : "选择一个助手").font(Theme.font(15, weight: .semibold))
+            Text(noAgents ? "先创建一个助手。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -605,7 +666,7 @@ func message(of error: Error) -> String {
 
 #if DEBUG
 /// DEBUG-only automation: when NEXBOT_DEBUG_COMMAND_FILE is set, the file is polled and consumed line by line.
-/// Commands: `rail [open|close]` (the left sidebar; no argument toggles it), `snapshot <path>` (the main window as PNG), `window <width> <height>`, `select <agent name>`, `send <text>`, `approve`, `deny`, `stop`, `inspector [work|settings]` (no argument toggles the column), `logout` (opens the confirmation), `attach <path>[|<path>...]`, `unattach`, `addmenu`, `permmenu`, `modelmenu`, `closemenu`, `setmodel <id|->`, `mode full|standard`, `export <path>`, `download <id>|<path>`, `state` (results in `$NEXBOT_DEBUG_COMMAND_FILE.b.log`; the model pane takes `md limits|setlimits ctx|out|lookup|open|list`, the model list `mp search <q>|down|up|home|end|return|pick <id>|state`, the visibility editor `mv ...` and the memory pane `mm on|off|toggle|open|pick <id>|state` on `.b`), `search <text>` (sidebar field), `searchopen <text>|<n>`, `latest`, `accountmenu`, `settings [account|model|memory|connectors|devices]`, `dark`, `light`, `system`.
+/// Commands: `rail [open|close]` (the left sidebar; no argument toggles it), `snapshot <path>` (the main window as PNG), `window <width> <height>`, `select <agent name>`, `send <text>`, `approve`, `deny`, `stop`, `inspector [work|settings]` (no argument toggles the column), `logout` (opens the confirmation), `attach <path>[|<path>...]`, `unattach`, `addmenu`, `permmenu`, `modelmenu`, `closemenu`, `setmodel <id|->`, `mode full|standard`, `export <path>`, `download <id>|<path>`, `state` (results in `$NEXBOT_DEBUG_COMMAND_FILE.b.log`; the model pane takes `md limits|setlimits ctx|out|lookup|open|list`, the model list `mp search <q>|down|up|home|end|return|pick <id>|state`, the visibility editor `mv ...` and the memory pane `mm on|off|toggle|open|pick <id>|state` on `.b`), `search <text>` (sidebar field), `searchopen <text>|<n>`, `latest`, `accountmenu`, `settings [account|model|library|connectors|devices]`, `dark`, `light`, `system`.
 @MainActor func runDebugCommands(workspace: WorkspaceStore, ui: UIState) async {
     guard let path = ProcessInfo.processInfo.environment["NEXBOT_DEBUG_COMMAND_FILE"] else { return }
     while !Task.isCancelled {
@@ -648,7 +709,7 @@ func message(of error: Error) -> String {
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["general": .general, "account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["general": .general, "account": .account, "model": .model, "library": .library, "memory": .library, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }

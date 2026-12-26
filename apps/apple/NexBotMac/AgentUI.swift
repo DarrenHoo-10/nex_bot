@@ -30,6 +30,8 @@ final class AgentUI {
     var quotes: [String: QuoteDraft] = [:]
     /// Long plain-text pastes (> 200 chars) held as cards above each agent's composer.
     var pastedTextCards: [String: [PastedTextCard]] = [:]
+    /// Inline message annotations queued in each agent's composer.
+    var notes: [String: [CliNote]] = [:]
     /// The background job whose details are open.
     var job: JobSheetItem?
     /// Keeps the hover actions (引用 / 复制) of every message visible; set by a DEBUG command for screenshots.
@@ -96,7 +98,7 @@ struct DialogButton: View {
     var body: some View {
         Button(action: action) {
             Text(title).font(Theme.font(12, weight: kind == .secondary ? .regular : .semibold))
-                .foregroundStyle(kind == .secondary ? Theme.foreground : kind == .primary ? Theme.primaryForeground : .white)
+                .foregroundStyle(kind == .secondary ? Theme.foreground : kind == .primary ? Theme.primaryForeground : Theme.onDanger)
                 .padding(.horizontal, 16).frame(height: 32)
                 .background(background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay { if kind == .secondary { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border) } }
@@ -164,17 +166,18 @@ struct DialogTextEditor: View {
     var height: CGFloat = 110
 
     var body: some View {
-        TextEditor(text: $text)
-            .font(Theme.font(13)).scrollContentBackground(.hidden)
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .frame(height: height)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(alignment: .topLeading) {
-                if text.isEmpty {
-                    Text(placeholder).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.horizontal, 13).padding(.vertical, 14).allowsHitTesting(false)
-                }
-            }
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+        MultilinePlaceholderEditor(
+            placeholder: placeholder,
+            text: $text,
+            fontSize: 13,
+            placeholderColor: Theme.muted,
+            horizontalInset: 13,
+            verticalInset: 12,
+            accessibilityLabelText: placeholder
+        )
+        .frame(height: height)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
     }
 }
 

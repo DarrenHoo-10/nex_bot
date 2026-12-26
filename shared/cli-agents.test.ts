@@ -51,9 +51,11 @@ import {
   parseCliSessionWire,
   parseCoreCliMessage,
   parseDeviceCliMessage,
+  parseLeadingMemoryContext,
   parseSentAnnotations,
   splitCliPastes,
   parseServerMessage,
+  stripLeadingMemoryContext,
   summarizeUserMessage,
   SUMMARY_MAX,
   TURN_PREVIEW_MAX,
@@ -304,7 +306,7 @@ describe("constants and tables", () => {
     expect([...CLI_OP_MUTATING].sort()).toEqual([
       "account_remove", "account_set_default", "account_upsert", "answer", "archive",
       "auth_cancel", "auth_start", "auth_submit", "compact", "continue", "delete",
-      "harness_upgrade", "interrupt", "send", "start", "steer", "stop_session",
+      "harness_install", "harness_upgrade", "interrupt", "send", "start", "steer", "stop_session",
     ]);
   });
 });
@@ -736,6 +738,74 @@ describe("parseDeviceCliMessage", () => {
     for (const message of messages) expect(parseDeviceCliMessage(message), message.type).toEqual(message);
   });
 
+  it("preserves valid requestId and filters invalid requestId on all 5 device call types", () => {
+    const maxId = "r".repeat(CLI_LIMITS.requestId);
+    const validCalls = [
+      { type: "cli.team.call", callId: "c1", requestId: "req-team-1", ref, command: "start", args: { title: "t" } },
+      { type: "cli.team.call", callId: "c1n", requestId: "req-team-1n", ref, command: "devices", args: {}, native: true },
+      { type: "cli.team.call", callId: "c2", requestId: maxId, ref: null, command: "open", args: {} },
+      { type: "cli.secret.call", callId: "c3", requestId: "req-sec-1", ref, command: "request", args: { scene: "api" } },
+      { type: "cli.todo.call", callId: "c4", requestId: "req-todo-1", ref, command: "list", args: {} },
+      { type: "cli.memory.call", callId: "c5", requestId: "req-mem-1", ref, command: "search", args: { query: "q" } },
+      { type: "cli.kb.call", callId: "c6", requestId: "req-kb-1", ref, command: "search", args: { query: "q" } },
+    ] as const;
+    for (const msg of validCalls) {
+      expect(parseDeviceCliMessage(msg), msg.type).toEqual(msg);
+      expect(parseDeviceCliMessage({ ...msg, requestId: `  ${msg.requestId}  ` }), `${msg.type}:trim`).toEqual(msg);
+      for (const badReqId of ["", "   ", "x".repeat(CLI_LIMITS.requestId + 1), 123, null, { id: "x" }]) {
+        const parsed = parseDeviceCliMessage({ ...msg, requestId: badReqId });
+        expect(parsed, `${msg.type}:${JSON.stringify(badReqId)}`).not.toBeNull();
+        expect(parsed).not.toHaveProperty("requestId");
+      }
+    }
+  });
+
+  it("validates top-level native flag on cli.team.call, limits ref:null to legacy open refusal, and never promotes args.native", () => {
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "n-1", ref, command: "pull", args: {}, native: true,
+    })).toEqual({
+      type: "cli.team.call", callId: "n-1", ref, command: "pull", args: {}, native: true,
+    });
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "n-2", ref, command: "pull", args: { native: true }, native: false,
+    })).toEqual({
+      type: "cli.team.call", callId: "n-2", ref, command: "pull", args: { native: true },
+    });
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "n-3", ref, command: "pull", args: { native: true },
+    })).toEqual({
+      type: "cli.team.call", callId: "n-3", ref, command: "pull", args: { native: true },
+    });
+    expect(parseDeviceCliMessage({
+      type: "cli.team.call", callId: "o-legacy", ref: null, command: "open", args: { agent: "codex", sourceCwd: "C:/repo" },
+    })).toEqual({
+      type: "cli.team.call", callId: "o-legacy", ref: null, command: "open", args: { agent: "codex", sourceCwd: "C:/repo" },
+    });
+
+    for (const bad of [
+      { type: "cli.team.call", callId: "b-1", ref, command: "pull", args: {}, native: "true" },
+      { type: "cli.team.call", callId: "b-2", ref, command: "pull", args: {}, native: 1 },
+      { type: "cli.team.call", callId: "b-3", ref, command: "pull", args: {}, native: null },
+      { type: "cli.team.call", callId: "b-4", ref: null, command: "devices", args: {} },
+      { type: "cli.team.call", callId: "b-5", ref: null, command: "start", args: {} },
+      { type: "cli.team.call", callId: "b-6", ref: null, command: "pull", args: {} },
+      { type: "cli.team.call", callId: "b-7", ref: null, command: "open", args: {}, native: true },
+      { type: "cli.secret.call", callId: "s-1", ref: null, command: "list", args: {} },
+      { type: "cli.memory.call", callId: "m-1", ref: null, command: "list", args: {} },
+      { type: "cli.todo.call", callId: "t-1", ref: null, command: "list", args: {} },
+      { type: "cli.kb.call", callId: "k-1", ref: null, command: "list", args: {} },
+    ]) {
+      expect(parseDeviceCliMessage(bad), JSON.stringify(bad)).toBeNull();
+    }
+
+    // Non-team calls drop any unknown top-level `native` key and remain strictly managed-only.
+    for (const type of ["cli.secret.call", "cli.todo.call", "cli.memory.call", "cli.kb.call"] as const) {
+      const parsed = parseDeviceCliMessage({ type, callId: "x-1", ref, command: "list", args: {}, native: true });
+      expect(parsed).toEqual({ type, callId: "x-1", ref, command: "list", args: {} });
+      expect(parsed).not.toHaveProperty("native");
+    }
+  });
+
   it("rejects invalid input", () => {
     for (const bad of [
       null,
@@ -852,6 +922,7 @@ describe("parseCoreCliMessage", () => {
       auth_cancel: { flowId: "flow-1" },
       stop_session: { ref, force: true },
       harness_status: { refresh: true },
+      harness_install: { engine: "claude" },
       harness_upgrade: { engine: "codex" },
     };
     for (const op of CLI_OPS) {
@@ -904,6 +975,40 @@ describe("parseCoreCliMessage", () => {
       },
     ];
     for (const message of messages) expect(parseCoreCliMessage(message), message.type).toEqual(message);
+  });
+
+  it("preserves valid status and requestId on cli.team.result and filters invalid values", () => {
+    const unknownResult = {
+      type: "cli.team.result",
+      callId: "c-unk",
+      ok: false,
+      status: "unknown",
+      uncertain: true,
+      requestId: "req-team-unk-1",
+      error: "状态未确认",
+    } as const;
+    expect(parseCoreCliMessage(unknownResult)).toEqual(unknownResult);
+    expect(parseCoreCliMessage({ ...unknownResult, requestId: "  req-team-unk-1  " })).toEqual(unknownResult);
+
+    const okWithReqId = {
+      type: "cli.team.result",
+      callId: "c-ok",
+      ok: true,
+      requestId: "r".repeat(CLI_LIMITS.requestId),
+      text: "done",
+    } as const;
+    expect(parseCoreCliMessage(okWithReqId)).toEqual(okWithReqId);
+
+    for (const badStatus of ["ok", "error", "pending", "", 123, null]) {
+      const parsed = parseCoreCliMessage({ type: "cli.team.result", callId: "c-s", ok: true, status: badStatus, text: "ok" });
+      expect(parsed).toEqual({ type: "cli.team.result", callId: "c-s", ok: true, text: "ok" });
+      expect(parsed).not.toHaveProperty("status");
+    }
+    for (const badReqId of ["", "   ", "x".repeat(CLI_LIMITS.requestId + 1), 42, null, ["r"]]) {
+      const parsed = parseCoreCliMessage({ type: "cli.team.result", callId: "c-r", ok: true, requestId: badReqId, text: "ok" });
+      expect(parsed).toEqual({ type: "cli.team.result", callId: "c-r", ok: true, text: "ok" });
+      expect(parsed).not.toHaveProperty("requestId");
+    }
   });
 
   it("rejects invalid input", () => {
@@ -1389,6 +1494,53 @@ describe("parseSentAnnotations", () => {
       annotations: [{ quote: "第一行\n第二行", body: "改成简洁文案" }],
     });
     expect(summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar")).toBe("请按注释修改 · 1 条注释");
+  });
+});
+
+describe("parseLeadingMemoryContext", () => {
+  it("extracts leading recalled memory context, deduplicates identical title/snippet, and cleans summarizeUserMessage", () => {
+    const raw = `<nexbot-memory-context>
+## NexBot 自动召回记忆（nex_bot）
+- [decision] 「进行中」状态应使用亮绿色。：「进行中」状态应使用亮绿色。
+- [rule] 提交只做静态检查：严禁在此阶段构建或打包。
+- [知识库:cli-render] 渲染管线：先剥离记忆再渲染气泡
+</nexbot-memory-context>
+
+1、设备在线标识应该是亮绿色；2、bot输入框支持直接粘贴图片或者其他文件`;
+    const parsed = parseLeadingMemoryContext(raw);
+    expect(parsed.text).toBe("1、设备在线标识应该是亮绿色；2、bot输入框支持直接粘贴图片或者其他文件");
+    expect(parsed.memory).toMatchObject({
+      mode: "recall",
+      heading: "自动召回记忆",
+      project: "nex_bot",
+      items: [
+        { kind: "decision", kindLabel: "决策", title: "「进行中」状态应使用亮绿色。", snippet: "" },
+        { kind: "rule", kindLabel: "规范", title: "提交只做静态检查", snippet: "严禁在此阶段构建或打包。" },
+        { kind: "kb", kindLabel: "知识库", kbSlug: "cli-render", title: "渲染管线", snippet: "先剥离记忆再渲染气泡" },
+      ],
+    });
+    expect(summarizeUserMessage(raw)).toBe("1、设备在线标识应该是亮绿色；2、bot输入框支持直接粘贴图片或者其他文件");
+  });
+
+  it("supports index summary mode, escaped closing tags, pasted_content wrapper, and leaves mid-text mentions untouched", () => {
+    const wrapped = `<pasted_content id="1"><nexbot-memory-context>
+## NexBot 项目记忆摘要（nex_bot）
+- [observation] 含转义标签：内部含 <\\/nexbot-memory-context> 文本
+</nexbot-memory-context>
+
+真正的问题</pasted_content>`;
+    const parsed = parseLeadingMemoryContext(wrapped);
+    expect(parsed.text).toBe("真正的问题");
+    expect(parsed.memory).toMatchObject({
+      mode: "index",
+      heading: "项目记忆摘要",
+      project: "nex_bot",
+      items: [
+        { kind: "observation", kindLabel: "观察", title: "含转义标签", snippet: "内部含 </nexbot-memory-context> 文本" },
+      ],
+    });
+    expect(stripLeadingMemoryContext("这里提到了 <nexbot-memory-context> 标签")).toBe("这里提到了 <nexbot-memory-context> 标签");
+    expect(parseLeadingMemoryContext("这里提到了 <nexbot-memory-context> 标签").memory).toBeNull();
   });
 });
 

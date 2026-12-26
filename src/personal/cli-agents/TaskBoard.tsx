@@ -1,6 +1,6 @@
 import { publicTaskFailure } from "../../../shared/public-errors";
 // Task overview ("任务") pane: summarizes Bot dispatches and collaboration runs.
-import { FeltTaskMark } from "./FeltTaskMark";
+import { FeltTaskMark } from "../components/FeltTaskMark";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -18,7 +18,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import type { CliAnswerDecision, CliSessionKey, CliSessionView, ServerMessage } from "../../../shared/cli-agents";
+import { parseCliKey, type CliAnswerDecision, type CliRequestView, type CliSessionKey, type CliSessionView, type ServerMessage } from "../../../shared/cli-agents";
 import type {
   CliBoard,
   CliBoardDispatch,
@@ -50,8 +50,11 @@ import {
   type WaitingSnoozeMap,
 } from "./board";
 import { sessionTitle } from "./session-model";
-import type { CliStream } from "./stream";
+import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import { usePhoneWidth } from "./use-phone-width";
+import { formatAgentWaitingLine, parsePermissionDetail, permissionRequestResult } from "./waiting-queue";
+import { PermissionDetailBody } from "./RequestCard";
+import { WAITING_CLI_SYNC_EVENT, WAITING_SNOOZE_EVENT } from "./use-waiting-queue";
 import "./task-board.css";
 
 const STREAM_DEBOUNCE_MS = 500;
@@ -120,6 +123,10 @@ export interface TaskBoardProps {
   storageScope?: string;
   /** Shared request-answer callback (syncs workspace request store when provided). */
   onAnswerRequest?(key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>): Promise<unknown>;
+  /** Full live CliRequestView lookup for concise mobile waiting copy. */
+  requestFor?(key: CliSessionKey, id: string): CliRequestView | undefined;
+  /** Opens the shared mobile action sheet for a waiting item. */
+  onOpenWaitingItem?(item: CliBoardWaitingItem, opener: HTMLElement): void;
 }
 
 type BoardTab = "active" | "ended";
@@ -205,10 +212,45 @@ function waitingPrompt(item: CliBoardWaitingItem, narrow: boolean) {
   return narrow && item.requestKind === "question" && item.question ? item.question : item.text;
 }
 
+function MobileWaitingRow({
+  item,
+  sessionName,
+  relativeTime,
+  summaryLine,
+  onTap,
+}: {
+  item: CliBoardWaitingItem;
+  sessionName: string;
+  relativeTime: string;
+  summaryLine: string;
+  onTap(opener: HTMLElement): void;
+}) {
+  const dotStatus = item.kind === "error" ? "error" : "needs_user";
+  return (
+    <div className="tb-waiting-compact-item" data-kind={item.kind}>
+      <button
+        type="button"
+        className="tb-waiting-compact-row"
+        onClick={(event) => onTap(event.currentTarget)}
+      >
+        <span className="tb-waiting-compact-dot" data-status={dotStatus} aria-hidden="true" />
+        <span className="tb-waiting-compact-body">
+          <span className="tb-waiting-compact-top">
+            <span className="tb-waiting-compact-name">{sessionName}</span>
+            {relativeTime ? <time className="tb-waiting-compact-time">{relativeTime}</time> : null}
+          </span>
+          <span className="tb-waiting-compact-line">{summaryLine}</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
 function WaitingRow({
   item,
   narrow,
   detail,
+  request,
   sessionName,
   relativeTime,
   expanded,
@@ -224,6 +266,7 @@ function WaitingRow({
   item: CliBoardWaitingItem;
   narrow: boolean;
   detail?: string;
+  request?: CliRequestView;
   sessionName: string;
   relativeTime: string;
   expanded: boolean;
@@ -239,6 +282,10 @@ function WaitingRow({
   const kindLabel = waitingKindLabel(item);
   const busy = Boolean(busyAction);
   const isPermission = item.kind === "request" && item.requestKind === "permission" && Boolean(item.requestId);
+  const parsedPerm = isPermission && request
+    ? parsePermissionDetail(request.tool, request.summary, request.detail, parseCliKey(request.key)?.engine)
+    : null;
+  const canApprovePerm = isPermission && Boolean(request) && parsedPerm?.result === "full";
   const isSingleChoice = item.kind === "request"
     && item.requestKind === "question"
     && Boolean(item.requestId)
@@ -247,7 +294,7 @@ function WaitingRow({
     && Boolean(item.options?.length);
   const isSecret = item.kind === "request" && (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal");
   const dotStatus = item.kind === "error" ? "error" : "needs_user";
-  const inline = (isPermission && !!detail) || isSingleChoice;
+  const inline = (isPermission && canApprovePerm) || isSingleChoice;
   const prompt = waitingPrompt(item, narrow);
 
   return (
@@ -292,11 +339,17 @@ function WaitingRow({
           </button>
         </div>}
       </div>
-      {expanded && isPermission && detail && <pre className="tb-approval-detail">{detail}</pre>}
+      {expanded && isPermission && parsedPerm ? (
+        <div className="tb-approval-body">
+          <PermissionDetailBody parsed={parsedPerm} resetKey={request!.id} />
+        </div>
+      ) : expanded && isPermission && detail ? (
+        <pre className="tb-approval-detail">{detail}</pre>
+      ) : null}
       {(!narrow || expanded) && <div className="tb-waiting-actions" data-inline={narrow && inline ? "1" : undefined}>
-        {isPermission && detail && !expanded ? (
+        {isPermission && canApprovePerm && !expanded ? (
           <button type="button" className="tb-waiting-btn" onClick={() => onToggleExpand(item.id)}>查看详情</button>
-        ) : isPermission && detail ? (
+        ) : isPermission && canApprovePerm ? (
           <>
             <button
               type="button"
@@ -315,6 +368,28 @@ function WaitingRow({
               onClick={() => onAnswer(item, "deny", undefined, "deny")}
             >
               {busyAction === "deny" ? "拒绝中…" : "拒绝"}
+            </button>
+          </>
+        ) : isPermission ? (
+          <>
+            {parsedPerm && !expanded ? (
+              <button type="button" className="tb-waiting-btn" onClick={() => onToggleExpand(item.id)}>查看详情</button>
+            ) : null}
+            <button
+              type="button"
+              className="tb-waiting-btn"
+              data-tone="danger"
+              disabled={busy}
+              onClick={() => onAnswer(item, "deny", undefined, "deny")}
+            >
+              {busyAction === "deny" ? "拒绝中…" : "拒绝"}
+            </button>
+            <button
+              type="button"
+              className="tb-waiting-btn"
+              onClick={() => onSelect(item.sessionKey)}
+            >
+              打开会话
             </button>
           </>
         ) : isSingleChoice ? (
@@ -739,6 +814,8 @@ export function TaskBoard({
   storageScope,
   onAnswerRequest,
   permissionDetail,
+  requestFor,
+  onOpenWaitingItem,
 }: TaskBoardProps) {
   // A suspended phone board must keep its scroll container and row state
   // even if the foreground session temporarily switches to a wide layout.
@@ -769,6 +846,19 @@ export function TaskBoard({
     setWaitingErrors({});
     setCancelling(null);
     setSnoozes(readWaitingSnoozes(snoozeKey, Date.now()));
+  }, [snoozeKey]);
+
+  useEffect(() => {
+    const sync = () => setSnoozes(readWaitingSnoozes(snoozeKey, Date.now()));
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === snoozeKey) sync();
+    };
+    window.addEventListener(WAITING_SNOOZE_EVENT, sync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(WAITING_SNOOZE_EVENT, sync);
+      window.removeEventListener("storage", onStorage);
+    };
   }, [snoozeKey]);
 
   const load = useCallback(async () => {
@@ -833,7 +923,36 @@ export function TaskBoard({
       }, waitMs);
     };
 
+    let needsReconnectRefresh = false;
     const off = stream.on((event) => {
+      if (event.type === "status") {
+        if (event.status !== "open") {
+          needsReconnectRefresh = true;
+          lastAttentionSig.current = null;
+          lastRequestsSig.current.clear();
+          if (debounceTimer !== undefined) {
+            clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+          }
+          if (event.status === "closed" && event.code === CLOSE_UNAUTHORIZED) {
+            stopPoll();
+          }
+          // Discard pre-disconnect / pre-4401 board reads without clearing the visible board.
+          inFlight.current?.abort();
+          inFlight.current = null;
+          return;
+        }
+        if (needsReconnectRefresh) {
+          needsReconnectRefresh = false;
+          if (debounceTimer !== undefined) {
+            clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+          }
+          void load();
+          startPoll();
+        }
+        return;
+      }
       if (event.type !== "message") return;
       const message = event.message;
       const msgType: string = message.type;
@@ -862,6 +981,10 @@ export function TaskBoard({
 
     void load();
     startPoll();
+    const onWaitingSync = () => { scheduleLoad(); };
+    if (typeof window !== "undefined") {
+      window.addEventListener(WAITING_CLI_SYNC_EVENT, onWaitingSync);
+    }
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibilityChange);
     }
@@ -870,6 +993,9 @@ export function TaskBoard({
       off();
       if (debounceTimer !== undefined) clearTimeout(debounceTimer);
       stopPoll();
+      if (typeof window !== "undefined") {
+        window.removeEventListener(WAITING_CLI_SYNC_EVENT, onWaitingSync);
+      }
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
@@ -920,6 +1046,10 @@ export function TaskBoard({
   }, []);
 
   const resolveWaitingTitle = useCallback((item: CliBoardWaitingItem): string => {
+    if (item.kind === "decide" && item.dispatchId) {
+      const dispatch = board?.dispatches.find((entry) => entry.id === item.dispatchId);
+      if (dispatch?.botName?.trim()) return dispatch.botName.trim();
+    }
     const found = sessionsByKey.get(item.sessionKey);
     if (found) {
       const provided = titleOf(item.sessionKey).trim();
@@ -927,7 +1057,7 @@ export function TaskBoard({
       return sessionTitle(found);
     }
     return item.sessionTitle.trim() || resolveTitle(item.sessionKey);
-  }, [sessionsByKey, titleOf, resolveTitle]);
+  }, [board?.dispatches, sessionsByKey, titleOf, resolveTitle]);
 
   const handleSnooze = useCallback((item: CliBoardWaitingItem) => {
     const at = Date.now();
@@ -947,6 +1077,7 @@ export function TaskBoard({
     setSnoozes((current) => {
       const next = snoozeWaitingItem(current, item, at);
       writeWaitingSnoozes(snoozeKey, next, at);
+      window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT));
       return next;
     });
   }, [snoozeKey]);
@@ -958,6 +1089,13 @@ export function TaskBoard({
     busyKey?: string,
   ) => {
     if (!item.requestId || busyWaitingRef.current.has(item.id)) return;
+    if (item.requestKind === "permission" && decision === "allow") {
+      const latestReq = requestFor?.(item.sessionKey, item.requestId);
+      if (!latestReq || permissionRequestResult(latestReq) !== "full") {
+        setWaitingErrors((current) => ({ ...current, [item.id]: "未收到完整操作内容，请打开会话确认" }));
+        return;
+      }
+    }
     busyWaitingRef.current.add(item.id);
     setBusyWaiting((current) => ({ ...current, [item.id]: busyKey ?? decision }));
     setWaitingErrors((current) => {
@@ -988,7 +1126,7 @@ export function TaskBoard({
         return next;
       });
     }
-  }, [onAnswerRequest, load]);
+  }, [onAnswerRequest, load, requestFor]);
 
   const current = tab === "active" ? split.active : split.ended;
   const visibleWaiting = visibleWaitingItems(board?.waiting, snoozes, Date.now());
@@ -997,17 +1135,9 @@ export function TaskBoard({
   const hasContent = showWaiting || later.length > 0 || current.dispatches.length > 0 || current.runs.length > 0;
   const now = board && board.at > 0 ? board.at : Date.now();
 
-  // Only a live decision for this exact dispatch and session can take its actions
-  // into the waiting section. Restore snoozed decisions from the same list.
+  // Keep 「派活」 untouched on mobile so 「等你处理」 renders uniform compact rows.
   const decisions = new Map<string, CliBoardDispatch>();
-  const dispatches = narrow && tab === "active" ? current.dispatches.filter(dispatch => {
-    if (dispatch.status !== "needs_user") return true;
-    const item = board?.waiting?.find(entry => entry.kind === "decide" && entry.dispatchId === dispatch.id
-      && entry.sessionKey === dispatch.sessionKey);
-    if (!item) return true;
-    decisions.set(item.id, dispatch);
-    return false;
-  }) : current.dispatches;
+  const dispatches = current.dispatches;
 
   // Older snapshots guessed teamRunId from overlapping time ranges. Only fold
   // runs with an explicit owner, matching session and the same status tab.
@@ -1024,6 +1154,7 @@ export function TaskBoard({
     delete next[id];
     writeWaitingSnoozes(snoozeKey, next);
     setSnoozes(next);
+    window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT));
   }
 
   function renderDispatch(dispatch: CliBoardDispatch, decision?: CliBoardWaitingItem) {
@@ -1066,7 +1197,7 @@ export function TaskBoard({
           </button>
         ) : null}
         <div className="tb-title">
-          {narrow && <FeltTaskMark />}
+          <FeltTaskMark />
           <h2>任务</h2>
         </div>
         <div className="tb-tools">
@@ -1129,27 +1260,62 @@ export function TaskBoard({
             ) : "正在读取…"}
           </div>
         ) : !hasContent ? (
-          <div className="tb-state" role="status">
+          <div className="tb-state is-empty" role="status">
+            <FeltTaskMark size={64} />
             {tab === "active" ? "没有进行中的任务" : "24 小时内没有结束的任务"}
           </div>
         ) : (
           <div className="tb-body">
             {showWaiting ? (
-              <section className="tb-section" aria-label="等你处理">
+              <section className={`tb-section${narrow ? " is-waiting-compact" : ""}`} aria-label="等你处理">
                 <h3 className="tb-section-head">
                   <span>等你处理</span>
                   <small>{visibleWaiting.length}</small>
                 </h3>
                 <div className="tb-dispatch-list">
                   {visibleWaiting.map((item) => {
+                    if (narrow) {
+                      const req = item.requestId ? requestFor?.(item.sessionKey, item.requestId) : undefined;
+                      const summaryLine = formatAgentWaitingLine(item, req);
+                      const canOpenSheet = Boolean(
+                        onOpenWaitingItem
+                        && (
+                          (item.kind === "decide" && Boolean(item.dispatchId))
+                          || (
+                            item.kind === "request"
+                            && item.requestId
+                            && (
+                              item.requestKind === "permission"
+                              || item.requestKind === "question"
+                              || ((item.requestKind === "secret-fill" || item.requestKind === "secret-reveal") && Boolean(req?.secret))
+                            )
+                          )
+                        ),
+                      );
+                      return (
+                        <MobileWaitingRow
+                          key={item.id}
+                          item={item}
+                          sessionName={resolveWaitingTitle(item)}
+                          relativeTime={formatRelativeTime(item.since, now)}
+                          summaryLine={summaryLine}
+                          onTap={(opener) => {
+                            if (canOpenSheet) onOpenWaitingItem?.(item, opener);
+                            else onSelect(item.sessionKey);
+                          }}
+                        />
+                      );
+                    }
                     const dispatch = decisions.get(item.id);
+                    const req = item.requestId ? requestFor?.(item.sessionKey, item.requestId) : undefined;
                     return dispatch ? renderDispatch(dispatch, item) : <WaitingRow
                       key={item.id}
                       item={item}
                       narrow={narrow}
                       sessionName={resolveWaitingTitle(item)}
                       relativeTime={formatRelativeTime(item.since, now)}
-                      detail={item.requestKind === "permission" && item.requestId ? permissionDetail?.(item.sessionKey, item.requestId)?.trim() : undefined}
+                      detail={item.requestKind === "permission" && item.requestId ? (req?.detail?.trim() || permissionDetail?.(item.sessionKey, item.requestId)?.trim()) : undefined}
+                      request={req}
                       expanded={expandedWaiting.has(item.id)}
                       busyAction={busyWaiting[item.id]}
                       errorText={waitingErrors[item.id]}

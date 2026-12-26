@@ -8,7 +8,10 @@ struct ApprovalCard: View {
     var botName = ""
     var jobTitle: String? = nil
     var embeddedInSheet = false
-    let decide: (ToolApprovalDecision) async -> Void
+    var phone: WaitingActions?
+    var plan: NexBotPlan?
+    let decide: (ToolApprovalDecision) async throws -> Void
+    @State private var failure = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pendingAction: Action?
     @State private var showArguments = false
@@ -22,16 +25,55 @@ struct ApprovalCard: View {
     }
 
     var body: some View {
-        if approval.isPlanProposal, let plan = NexBotPlan.fromApproval(approval) {
+        if let phone {
+            phoneContent(phone)
+        } else if approval.isPlanProposal, let plan = NexBotPlan.fromApproval(approval) {
             NexBotPlanCard(
                 plan: plan,
                 onDecide: { allow in
-                    await decide(allow ? .allowOnce : .deny)
+                    try await decide(allow ? .allowOnce : .deny)
                 }
             )
         } else {
             standardCard
         }
+    }
+
+    private func phoneContent(_ actions: WaitingActions) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if approval.isPlanProposal, let plan = plan ?? NexBotPlan.fromApproval(approval) {
+                NexBotPlanCard(plan: plan, onDecide: { allow in
+                    actions.busy(true)
+                    defer { actions.busy(false) }
+                    try await decide(allow ? .allowOnce : .deny)
+                })
+                WaitingLinks {
+                    Button("稍后", action: actions.later)
+                    if !actions.inConversation { Button("打开对话", action: actions.open) }
+                }
+            } else {
+                WaitingHeading(title: WaitingItem(approval).line)
+                if let reason = approval.reviewReason {
+                    Text(reason).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.bottom, 8)
+                }
+                if !details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !approval.argumentHash.isEmpty {
+                    WaitingDetail(text: details, limit: actions.limit)
+                    WaitingDecisionButtons(deny: { run(.deny) }, allow: { run(.allowOnce) })
+                    WaitingLinks {
+                        Button("稍后", action: actions.later)
+                        if !actions.inConversation { Button("打开对话", action: actions.open) }
+                        Button("先聊两句") { run(.discuss) }
+                        if approval.canRemember { Button("始终允许") { run(.allowAlways) } }
+                    }
+                } else {
+                    WaitingLinks {
+                        if actions.inConversation { Button("稍后", action: actions.later) }
+                        else { Button("打开对话", action: actions.open) }
+                    }
+                }
+            }
+            if !failure.isEmpty { Text(failure).font(Theme.font(13)).foregroundStyle(Theme.danger) }
+        }.disabled(busy)
     }
 
     private var standardCard: some View {
@@ -107,12 +149,12 @@ struct ApprovalCard: View {
         let fg: Color = switch style {
         case .quiet: Theme.muted
         case .secondary: Theme.foreground
-        case .primary: Theme.onInk
+        case .primary: Theme.primaryForeground
         }
         let bg: Color = switch style {
         case .quiet: Color.clear
         case .secondary: Theme.secondary
-        case .primary: Theme.ink
+        case .primary: Theme.primary
         }
         return Button { run(action) } label: {
             ZStack {
@@ -151,9 +193,14 @@ struct ApprovalCard: View {
     }
 
     private func run(_ action: Action) {
+        guard !busy else { return }
         pendingAction = action
+        failure = ""
+        phone?.busy(true)
         Task {
-            await decide(action)
+            do { try await decide(action) }
+            catch { failure = (error as? CoreError)?.message ?? error.localizedDescription }
+            phone?.busy(false)
             pendingAction = nil
         }
     }

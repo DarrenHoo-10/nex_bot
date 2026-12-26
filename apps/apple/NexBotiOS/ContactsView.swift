@@ -9,14 +9,16 @@ struct ContactsView: View {
     @Bindable var nav: Navigation
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.defaultMinListRowHeight) private var minimumRowHeight
+    @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
+    @State private var groupSearch = GroupSearch()
     @State private var searchOpen = false
     @FocusState private var searchFocused: Bool
     @State private var showCreate = false
     @State private var showCreateHub = false
     @State private var pendingCreatedBotID: String?
     @State private var pendingCreatedGroupID: String?
-    @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
     @State private var agentComposing: AgentNewTarget?
     @State private var agentTimeline = false
@@ -30,6 +32,8 @@ struct ContactsView: View {
     private var isWide: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone }
     // The library supplies its own shelf navigation / outline, including on iPad.
     private var isSplit: Bool { isWide && !nav.path.contains(.library) }
+    // The sheet keeps the detail mounted. Its chat and topics must stop advancing read positions.
+    private var detailPhase: ScenePhase { nav.groupTarget == nil ? scenePhase : .inactive }
     private var totalBotUnread: Int { workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) } }
 
     var body: some View {
@@ -41,7 +45,7 @@ struct ContactsView: View {
                             .background(Theme.sidebar.ignoresSafeArea())
                             .toolbar(.hidden, for: .navigationBar)
                             .safeAreaInset(edge: .top, spacing: 0) {
-                                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+                                if hasDirectory, let notice = workspace.notice { NoticeBanner(text: notice) }
                             }
                     } detail: {
                         NavigationStack(path: $nav.path) {
@@ -50,6 +54,7 @@ struct ContactsView: View {
                                     nav.destination(for: route, model: model, workspace: workspace, agents: agents)
                                 }
                         }
+                        .environment(\.scenePhase, detailPhase)
                     }
                 } else {
                     NavigationStack(path: $nav.path) {
@@ -78,6 +83,11 @@ struct ContactsView: View {
                     }
                 }
                 .tabViewStyle(.automatic)
+                .overlay {
+                    if UIDevice.current.userInterfaceIdiom == .phone {
+                        PhoneWaitingHost(nav: nav, agents: agents, workspace: workspace)
+                    }
+                }
             }
         }
         .onChange(of: nav.missingConversation) { _, missing in
@@ -119,11 +129,11 @@ struct ContactsView: View {
                 MeView(model: model, workspace: workspace, agents: agents, asSheet: true)
             }
         }
-        .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(item: $nav.groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
-                groupTarget = NativeGroupTarget(id: id)
+                nav.groupTarget = NativeGroupTarget(id: id)
             } else {
                 openCreatedBot()
             }
@@ -203,7 +213,8 @@ struct ContactsView: View {
                         agentBoard = true
                     },
                     boardSelected: agentBoard && agentComposing == nil,
-                    shortcutsEnabled: agentComposing == nil && nav.path.isEmpty
+                    shortcutsEnabled: agentComposing == nil && nav.path.isEmpty,
+                    directoryCache: nav.agentDirectory
                 )
             } else {
                 botDirectoryBody
@@ -244,7 +255,7 @@ struct ContactsView: View {
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle()).hitSlop()
             }
             .iosTonePress(.icon)
             .accessibilityLabel("设置")
@@ -259,7 +270,8 @@ struct ContactsView: View {
         VStack(spacing: 0) {
             Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                 HStack {
-                    Label("待办", systemImage: "checklist")
+                    FeltTaskMark(size: 21, tone: .bot)
+                    Text("待办")
                     Spacer(minLength: 8)
                     if let summary = workspace.state?.todoSummary {
                         TodoCountBadge(count: summary.total, attention: summary.attention)
@@ -271,14 +283,16 @@ struct ContactsView: View {
             }
             Divider().overlay(Theme.hairline).padding(.horizontal, 12)
             Button { nav.push(.library) } label: {
-                Label("知识库", systemImage: "books.vertical")
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
-                    .contentShape(Rectangle())
+                HStack(spacing: 8) {
+                    FeltLibraryMark(size: 23)
+                    Text("知识库")
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                .contentShape(Rectangle())
             }
         }
-        .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
-        .cardStyle(radius: IOSToneRadius.lg)
+        .iosTonePress(.row).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
         .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
         .disabled(workspace.state == nil)
         content
@@ -304,29 +318,37 @@ struct ContactsView: View {
                 phoneHeader(tab)
                 sidebarColumn(for: tab)
             }
-            .background(Theme.canvas.ignoresSafeArea())
+            .background(Theme.sidebar.ignoresSafeArea())
             // Both sides of an interactive pop must agree about the system bar.
             // Workspace switching already lives in phoneHeader.
             .toolbar(.hidden, for: .navigationBar, .tabBar)
             .navigationDestination(for: Navigation.Route.self) { route in
                 nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+                    .environment(\.scenePhase, detailPhase)
                     .toolbar(.hidden, for: .tabBar)
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
+                if hasDirectory, let notice = workspace.notice { NoticeBanner(text: notice) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if tab != .me && !nav.showMenu && !searchOpen {
-                    PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
-                        if $0 != tab { nav.selectTab($0) }
+                    VStack(spacing: 0) {
+                        if AgentSessionLayout.isPhone {
+                            WaitingBarHost(agents: agents, workspace: workspace, nav: nav, tab: tab,
+                                           unread: totalBotUnread, covered: searching || showCreate || showCreateHub || errorText != nil)
+                        } else {
+                            PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+                                if $0 != tab { nav.selectTab($0) }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                        }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
                     .padding(.bottom, 10)
                     .frame(maxWidth: .infinity)
                     .background(
                         LinearGradient(
-                            colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
+                            colors: [Theme.sidebar.opacity(0), Theme.sidebar.opacity(0.85), Theme.sidebar],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -346,7 +368,7 @@ struct ContactsView: View {
             MeView(model: model, workspace: workspace, agents: agents)
         case .agent:
             VStack(spacing: 0) {
-                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
+                AgentSessionsView(model: agents, workspace: workspace, directoryCache: nav.agentDirectory, openModelSettings: { nav.openSettings(.model) }) { id in
                     workspace.select(id)
                     preferences.selectedAgentID = id
                     nav.openChat(id)
@@ -362,14 +384,19 @@ struct ContactsView: View {
         }
     }
 
+    private var effectiveSelectedBotID: String? {
+        preferences.selectedAgentID.flatMap { workspace.bot($0)?.id }
+            ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
+            ?? workspace.bots.first?.id
+    }
+
     @ViewBuilder private var splitDetailRoot: some View {
         if nav.rootTab == .agent {
             splitAgentDetail
         } else {
-            let targetID = preferences.selectedAgentID.flatMap { id in workspace.bots.contains(where: { $0.id == id }) ? id : nil }
-                ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
-                ?? workspace.bots.first?.id
-            if let id = targetID {
+            if !hasDirectory || (workspace.bots.isEmpty && workspace.connection != .connected) {
+                connectionStatus
+            } else if let id = effectiveSelectedBotID {
                 if id == workspace.financeBotID {
                     if let topicID = nav.openTopics[id] {
                         FinanceTopicsView(
@@ -437,7 +464,7 @@ struct ContactsView: View {
                 ) { next in
                     agents.select(next)
                 }
-                .id(agents.launchedFrom[key] ?? key)
+                .id(agents.logicalSessionIdentity(for: key))
             } else {
                 VStack(spacing: 12) {
                     BrandMark(size: 40, agent: true)
@@ -451,7 +478,7 @@ struct ContactsView: View {
                             .font(Theme.font(13, weight: .semibold))
                             .padding(.horizontal, 16).padding(.vertical, 8)
                             .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.primaryForeground)
                     }
                     .buttonStyle(.plain)
                     .disabled(!agents.devices.contains(where: \.online))
@@ -463,35 +490,48 @@ struct ContactsView: View {
         .toolbar(.visible, for: .navigationBar)
     }
 
+    /// The live snapshot, or the list saved by the last visit while the first snapshot is on its way.
+    private var hasDirectory: Bool { workspace.state != nil || !workspace.bots.isEmpty }
+
+    private var connectionStatus: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text(workspace.notice ?? "正在连接…").font(.footnote).foregroundStyle(Theme.muted)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     @ViewBuilder private var content: some View {
-        if workspace.state == nil {
-            VStack(spacing: 12) {
-                ProgressView()
-                Text(workspace.notice ?? "正在连接…").font(.footnote).foregroundStyle(Theme.muted)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
+        if hasDirectory || isSplit {
             list
+        } else {
+            connectionStatus
         }
     }
 
     private var list: some View {
-        let groups = groups
+        let groups = searching ? (pinned: [], rest: []) : groups
         let labelInset = WorkspaceDirectory.inset + WorkspaceDirectory.labelInset
         return List {
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("Bot").font(.footnote).foregroundStyle(Theme.muted)
-                    Spacer()
-                    Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
+                if !AgentSessionLayout.isPhone {
+                    HStack {
+                        Text("助手").font(.footnote).foregroundStyle(Theme.muted)
+                        Spacer()
+                        if hasDirectory {
+                            Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .frame(minHeight: WorkspaceDirectory.labelHeight)
                 }
-                .frame(minHeight: WorkspaceDirectory.labelHeight)
-                if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
-                NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.padding(.top, 2)
+                if hasDirectory {
+                    if UIDevice.current.userInterfaceIdiom != .phone && workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
+                    NativeGroupRows(workspace: workspace, query: trimmedQuery) { nav.groupTarget = $0 }.padding(.top, 2)
+                }
             }
             .listRowInsets(EdgeInsets(top: 0, leading: labelInset, bottom: 4, trailing: labelInset)).plainRow()
-            if searching {
+            if searching && hasDirectory {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
                     nav.closeTopic(botID: match.botID)
@@ -500,50 +540,79 @@ struct ContactsView: View {
                 }
                 .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
             } else {
-                if groups.pinned.isEmpty && groups.rest.isEmpty {
+                if !isSplit && groups.pinned.isEmpty && groups.rest.isEmpty {
                     welcome.plainRow()
                 }
                 if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true) }
-                if !groups.rest.isEmpty { section("我的 Agent", groups.rest, showHeader: false) }
+                if !groups.rest.isEmpty { section("我的助手", groups.rest, showHeader: false) }
             }
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, AgentSessionLayout.isPhone ? 0 : minimumRowHeight)
+        .environment(groupSearch)
         .scrollContentBackground(.hidden)
         .refreshable { await workspace.refresh() }
     }
 
     @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool) -> some View {
+        let selectedID = effectiveSelectedBotID
         if showHeader {
             Text(title).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
                 .listRowInsets(EdgeInsets(top: 8, leading: 22, bottom: 2, trailing: 22)).plainRow()
         }
         ForEach(bots) { bot in
-            Button {
+            let select = {
                 preferences.selectedAgentID = bot.id
                 nav.closeTopic(botID: bot.id)
-                workspace.showLatest(botID: bot.id)
-                workspace.select(bot.id)
+                if bot.topicCount > 0 || bot.startsNewTopic {
+                    workspace.showLatest(botID: bot.id)
+                    workspace.select(bot.id)
+                } else {
+                    workspace.openLatestChat(botID: bot.id)
+                }
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
-            } label: {
+            }
+            Button(action: select) {
                 ContactRow(bot: bot, workspace: workspace)
+                    .background {
+                        if UIDevice.current.userInterfaceIdiom != .phone && selectedID == bot.id {
+                            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
+                        }
+                    }
             }
             .iosTonePress(.row)
+            .overlay(alignment: .leading) {
+                if bot.isExternalBot {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { nav.openDevices() }) {
+                        Color.clear.frame(width: 56, height: 56).contentShape(Rectangle())
+                    }
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if bot.row.int("memory_epoch") != nil { AssistantActionsMenu(workspace: workspace, bot: bot).padding(.trailing, 6) }
             }
             .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12)).plainRow()
             .swipeActions(edge: .leading) {
-                pinButton(bot).tint(Theme.brand)
+                pinButton(bot).tint(Theme.primary).foregroundStyle(Theme.primaryForeground)
             }
             .contextMenu {
                 pinButton(bot)
-                if workspace.state != nil {
-                    let on = RemoteNotifications.shared.replyBotIDs.contains(bot.id)
-                    Button { RemoteNotifications.shared.toggleReply(bot.id) } label: {
-                        Label(on ? "关闭回复提醒" : "开启回复提醒", systemImage: on ? "bell.slash" : "bell")
+                if workspace.state != nil && RemoteNotifications.shared.masterEnabled {
+                    let on = RemoteNotifications.shared.isBotReplyEnabled(bot.id)
+                    let isAllMode = RemoteNotifications.shared.preference.replyScope == .all
+                    Button { RemoteNotifications.shared.toggleBotReply(bot.id) } label: {
+                        Label(
+                            on ? "静音回复提醒" : (isAllMode ? "恢复回复提醒" : "开启回复提醒"),
+                            systemImage: on ? "bell.slash" : "bell"
+                        )
                     }
                 }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
+            }
+            if !workspace.collaborations.open(.bot(bot.id)).isEmpty {
+                CollaborationJobs(workspace: workspace, scope: .bot(bot.id), select: select)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 2, trailing: 12)).plainRow()
             }
         }
     }
@@ -555,13 +624,13 @@ struct ContactsView: View {
         }
     }
 
-    /// 创建你的第一个 Agent.
+    /// 创建你的第一个助手.
     private var welcome: some View {
         VStack(spacing: 14) {
             Spacer()
             BrandMark(size: 56)
-            Text("创建你的第一个 Agent").font(.title3.weight(.semibold))
-            Button("创建 Agent") { showCreate = true }
+            Text("创建你的第一个助手").font(.title3.weight(.semibold))
+            Button("创建助手") { showCreate = true }
                 .buttonStyle(PillButtonStyle(primary: true)).padding(.top, 6)
             Spacer()
             Spacer()
@@ -571,7 +640,7 @@ struct ContactsView: View {
     }
 
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             Button { nav.showMenu = true } label: {
                 UserAvatar(workspace: workspace, size: 36, connected: workspace.connection == .connected)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -582,12 +651,18 @@ struct ContactsView: View {
                 Text("我的")
                     .font(.system(size: 19, weight: .bold))
                     .padding(.leading, 2)
+            } else {
+                EditableNicknameView(
+                    workspace: workspace,
+                    font: .system(size: 16, weight: .semibold),
+                    compact: true
+                )
             }
             Spacer(minLength: 0)
             Group {
                 if tab == .bot {
                     Button { showCreateHub = true } label: {
-                        Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+                        Image(systemName: AgentSessionLayout.isPhone ? "plus" : "square.and.pencil").frame(width: 44, height: 44)
                     }.accessibilityLabel("新建")
                 } else if tab == .agent && agents.devices.contains(where: \.online) {
                     Button { nav.newSessionRequest += 1 } label: {
@@ -613,7 +688,7 @@ struct ContactsView: View {
             Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
                 .frame(width: 34, height: 34)
                 .iosToneRaised(shape)
-                .contentShape(shape)
+                .contentShape(shape).hitSlop()
         }
         .iosTonePress(.icon)
         .accessibilityLabel("新建")
@@ -622,7 +697,7 @@ struct ContactsView: View {
     private var agentWaitingCount: Int {
         // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
         let summary = workspace.state?.cliAgents
-        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+        return agents.attentionNeedsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
     private var phoneBotToolbar: some View {
@@ -661,7 +736,7 @@ struct ContactsView: View {
                 HStack(spacing: 6) {
                     Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "checklist").accessibilityHidden(true)
+                            FeltTaskMark(size: 21, tone: .bot)
                             Text("待办").fixedSize(horizontal: true, vertical: false)
                             if let summary = workspace.state?.todoSummary, summary.total > 0 {
                                 TodoCountBadge(count: summary.total, attention: summary.attention)
@@ -669,23 +744,21 @@ struct ContactsView: View {
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(Theme.secondary, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .iosTonePress(.row)
 
                     Button { nav.push(.library) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "books.vertical").accessibilityHidden(true)
+                            FeltLibraryMark(size: 23)
                             Text("知识库").fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.right").font(.caption2.bold())
                                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
                         }
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(Theme.secondary, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .iosTonePress(.row)
@@ -741,12 +814,12 @@ struct ContactsView: View {
     }
 }
 
-/// A new search starts when the text changes or the account's history generation does (Core restarted, privacy reset).
+/// A new search starts when the text changes or the account's Core does (another Core or a restart).
 private struct SearchIdentity: Hashable {
     let query: String
-    let coreID: String?, bootID: String?, privacyEpoch: Int?
+    let coreID: String?, bootID: String?
     init(query: String, sync: SyncIdentity?) {
-        self.query = query; coreID = sync?.coreId; bootID = sync?.bootId; privacyEpoch = sync?.privacyEpoch
+        self.query = query; coreID = sync?.coreId; bootID = sync?.bootId
     }
 }
 
@@ -756,46 +829,80 @@ extension View {
 }
 
 struct ContactRow: View {
+    @Environment(Navigation.self) private var nav: Navigation?
+    @Environment(\.dynamicTypeSize) private var typeSize
     let bot: Bot
     let workspace: WorkspaceStore
 
-    private var phrase: String { workspace.state?.workingPhrase(botID: bot.id) ?? "" }
-
     var body: some View {
+        let work = workspace.collaborationLine(.bot(bot.id))
+        let pending = pendingApproval
+        let phrase = pending ?? work ?? (workspace.collaborations.open(.bot(bot.id)).isEmpty ? workspace.state?.workingPhrase(botID: bot.id) ?? "" : "")
         HStack(spacing: 12) {
-            workspace.avatar(of: bot, size: 46)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text(bot.name).font(Theme.font(16, weight: .semibold)).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
-                }
-                HStack(alignment: .center) {
-                    Text(preview).font(.footnote).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let date = bot.lastMessageAt {
-                        Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
+            workspace.avatar(of: bot, size: AgentSessionLayout.isPhone ? 40 : 46)
+            if AgentSessionLayout.isPhone {
+                PhoneSessionSummary(title: bot.name, time: bot.lastMessageAt.map { TimeFormat.formatShortTime($0) } ?? "",
+                                    line: phrase.isEmpty ? Self.preview(bot) : phrase,
+                                    waiting: pending != nil || work != nil, history: false, children: bot.unreadCount > 0, menu: bot.row.int("memory_epoch") != nil)
+                    .overlay(alignment: .bottomTrailing) {
+                        if bot.unreadCount > 0 {
+                            Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
+                                .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.primaryForeground)
+                                .padding(.horizontal, 4).frame(minWidth: 18, minHeight: 18)
+                                .background(Theme.primary, in: Capsule())
+                                .accessibilityLabel("\(bot.unreadCount) 条未读")
+                        }
                     }
-                    if bot.unreadCount > 0 {
-                        Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.onInk)
-                            .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
-                            .background(Theme.brand, in: Capsule())
-                            .accessibilityLabel("\(bot.unreadCount) 条未读")
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(bot.name).font(typeSize >= .xxLarge ? .callout.weight(.medium) : Theme.font(14, weight: .medium)).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
+                    }
+                    HStack(alignment: .center) {
+                        Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(pending != nil || work != nil ? Theme.approval : phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let date = bot.lastMessageAt {
+                            Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
+                        }
+                        if bot.unreadCount > 0 {
+                            Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.primaryForeground)
+                                .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
+                                .background(Theme.primary, in: Capsule())
+                                .accessibilityLabel("\(bot.unreadCount) 条未读")
+                        }
                     }
                 }
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 10)
-        .overlay(alignment: .bottom) { Divider().padding(.leading, 66) }
+        .overlay(alignment: .bottom) { if !AgentSessionLayout.isPhone { Divider().padding(.leading, 66) } }
         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
-    /// Task phrase, else the last message, else the instructions, else 开始一段对话.
-    private var preview: String {
-        if !phrase.isEmpty { return phrase }
+    private var pendingApproval: String? {
+        guard AgentSessionLayout.isPhone else { return nil }
+        return nav?.inbox.line(for: "bot:" + bot.id)
+    }
+
+    // A snapshot re-evaluates every row; the last message rarely changed and stripping its Markdown takes nine regexes.
+    private static let previews = BoundedValueCache<UTF8StringKey, String>(
+        countLimit: 128, maxEntryCost: 16_384, maxTotalCost: 256_000
+    )
+
+    /// The last message, else the instructions, else 开始一段对话. A task phrase takes precedence.
+    private static func preview(_ bot: Bot) -> String {
         if let last = bot.lastMessage, !last.isEmpty {
-            let flat = AttachmentLink.preview(last)
+            let key = UTF8StringKey(last)
+            let flat: String
+            if let hit = previews.get(key) {
+                flat = hit
+            } else {
+                flat = AttachmentLink.preview(last)
+                previews.set(flat, for: key, cost: last.utf8.count)
+            }
             if !flat.isEmpty { return flat }
         }
         let instructions = bot.instructions.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)

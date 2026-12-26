@@ -54,6 +54,7 @@ public struct CliStatsDeviceOption: Decodable, Sendable, Identifiable {
     public let installationStatus: String?
     public let online: Bool?
     public let collectorOwner: String?
+    public let collectorError: String?
     public let lastSeenAt: String?
 
     public init(
@@ -67,6 +68,7 @@ public struct CliStatsDeviceOption: Decodable, Sendable, Identifiable {
         installationStatus: String? = nil,
         online: Bool? = nil,
         collectorOwner: String? = nil,
+        collectorError: String? = nil,
         lastSeenAt: String? = nil
     ) {
         self.installationId = installationId
@@ -79,6 +81,7 @@ public struct CliStatsDeviceOption: Decodable, Sendable, Identifiable {
         self.installationStatus = installationStatus
         self.online = online
         self.collectorOwner = collectorOwner
+        self.collectorError = collectorError
         self.lastSeenAt = lastSeenAt
     }
 }

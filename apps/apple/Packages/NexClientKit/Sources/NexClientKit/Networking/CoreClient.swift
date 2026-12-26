@@ -318,6 +318,98 @@ extension CoreClient {
         return result.removed
     }
 
+    public struct DeviceNexBotUpgradeResponse: Decodable, Sendable, Equatable {
+        public let ok: Bool
+        public let alreadyCurrent: Bool?
+        public let nexbot: DeviceNexBotInfo?
+    }
+
+    public func deviceNexBotStatus(deviceID: String, refresh: Bool = false) async throws -> DeviceNexBotInfo {
+        struct Body: Encodable { let deviceId: String; let refresh: Bool }
+        struct Response: Decodable { let nexbot: DeviceNexBotInfo }
+        let res: Response = try await post("/api/devices/nexbot/status", body: Body(deviceId: deviceID, refresh: refresh), timeout: 25)
+        return res.nexbot
+    }
+
+    public func upgradeDeviceNexBot(deviceID: String, confirmDefaultProfileFor: String? = nil) async throws -> DeviceNexBotUpgradeResponse {
+        struct Body: Encodable { let deviceId: String; let confirmDefaultProfileFor: String? }
+        return try await post("/api/devices/nexbot/upgrade", body: Body(deviceId: deviceID, confirmDefaultProfileFor: confirmDefaultProfileFor), timeout: 30)
+    }
+
+    // MARK: External Bots
+
+    public struct ExternalBotPairingStart: Codable, Sendable, Equatable {
+        public var platform: String
+        public var code: String
+        public var connectUrl: String
+        public var instruction: String
+        public var expiresAt: Double
+    }
+
+    public struct ExternalBotPairingStatus: Codable, Sendable, Equatable {
+        public var code: String
+        public var platform: String
+        public var status: String
+        public var botId: String?
+        public var botName: String?
+        public var linkedDeviceId: String?
+        public var wakeStatus: String?
+        public var wakeError: String?
+        public var signalLastSeenAt: Double?
+        public var checkinEveryMinutes: Int?
+        public var expiresAt: Double
+    }
+
+    public struct ExternalBotWakeResult: Codable, Sendable, Equatable {
+        public var ok: Bool
+        public var detail: String?
+        public var online: Bool?
+    }
+
+    public struct ExternalBotSleepResult: Codable, Sendable, Equatable {
+        public var ok: Bool?
+        /// `releasing` or `asleep`.
+        public var state: String?
+    }
+
+    private struct StartExternalBotPairingBody: Encodable {
+        let platform: String
+        let name: String?
+        let botId: String?
+    }
+
+    private struct WakeExternalDeviceBody: Encodable {
+        let deviceId: String
+        let waitOnlineMs: Int
+    }
+
+    private struct SleepExternalDeviceBody: Encodable {
+        let deviceId: String
+    }
+
+    public func startExternalBotPairing(platform: String, name: String? = nil, botID: String? = nil) async throws -> ExternalBotPairingStart {
+        try await post("/api/external-bots/pair/start", body: StartExternalBotPairingBody(platform: platform, name: name, botId: botID))
+    }
+
+    public func externalBotPairingStatus(code: String) async throws -> ExternalBotPairingStatus {
+        try await get("/api/external-bots/pair/status", query: [("code", code)])
+    }
+
+    /// Core holds the request until the device is online or `waitOnlineMs` passes, so the timeout covers that wait.
+    public func wakeExternalDevice(deviceID: String, waitOnlineMs: Int = 60_000) async throws -> ExternalBotWakeResult {
+        try await post(
+            "/api/external-bots/wake",
+            body: WakeExternalDeviceBody(deviceId: deviceID, waitOnlineMs: waitOnlineMs),
+            timeout: TimeInterval(waitOnlineMs) / 1000.0 + 15.0
+        )
+    }
+
+    /// Core answers 409 while the device still has active sessions or calls.
+    @discardableResult
+    public func sleepExternalDevice(deviceID: String) async throws -> ExternalBotSleepResult {
+        try await post("/api/external-bots/sleep", body: SleepExternalDeviceBody(deviceId: deviceID))
+    }
+
     // MARK: Secrets
 
     private static func encodedPathSegment(_ raw: String) -> String {

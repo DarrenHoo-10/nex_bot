@@ -9,7 +9,7 @@ vi.mock("./api", () => ({ api: fixture.api, get desktop() { return fixture.deskt
 vi.mock("./local-content-cache", () => ({ clearLocalCache: vi.fn(), purgeLocalCache: vi.fn(async () => {}) }));
 import { AccountDeletion, LoginGate } from "./auth";
 import { AccountMethods } from "./AccountMethods";
-import { LoginMethods, shownLoginMethods, type LoginSession } from "./LoginMethods";
+import { LoginMethods, RegistrationPage, shownLoginMethods, type LoginSession } from "./LoginMethods";
 import { DEFAULT_PRIVACY_URL, privacyPolicyUrl } from "./privacy-url";
 
 const session: LoginSession = { token: "t".repeat(43), coreId: "core-1", sessionId: "session-1", expiresAt: Date.now() + 3_600_000 };
@@ -49,8 +49,8 @@ const type = (input: HTMLInputElement, value: string) => act(async () => {
 const submit = () => act(async () => host.querySelector<HTMLFormElement>(".login-form")!.requestSubmit());
 const routesCalled = () => fixture.api.mock.calls.map(([route]) => route);
 
-it("shows only the methods this client supports, phone first, and keeps email when Core offers nothing known", () => {
-  expect(shownLoginMethods(["password", "sms", "browser:google", "browser:apple", "apple"])).toEqual(["sms", "password", "browser:google", "browser:apple"]);
+it("shows only the methods this client supports, email first, and keeps email when Core offers nothing known", () => {
+  expect(shownLoginMethods(["password", "sms", "browser:google", "browser:apple", "apple"])).toEqual(["password", "sms", "browser:google", "browser:apple"]);
   expect(shownLoginMethods(["password"])).toEqual(["password"]);
   expect(shownLoginMethods(["one-time-code"])).toEqual(["password"]);
   expect(shownLoginMethods(undefined)).toEqual(["password"]);
@@ -78,8 +78,9 @@ it("logs in by phone: one code, a wrong attempt retried on the same transaction,
     "auth/respond": (body) => respond(body),
   });
   await mount();
-  expect([...host.querySelectorAll(".login-tabs button")].map((item) => [item.textContent, item.getAttribute("aria-pressed")])).toEqual([["手机号", "true"], ["邮箱", "false"]]);
-  expect([...host.querySelectorAll(".login-provider")].map((item) => item.textContent)).toEqual(["使用 Google 账号登录", "通过 Apple 登录"]);
+  expect([...host.querySelectorAll(".login-tabs button")].map((item) => [item.textContent, item.getAttribute("aria-pressed")])).toEqual([["邮箱", "true"], ["手机号", "false"]]);
+  expect([...host.querySelectorAll(".login-provider")].map((item) => item.textContent)).toEqual(["使用 Google 继续", "使用 Apple 继续"]);
+  await click(button("手机号"));
   await type(host.querySelector<HTMLInputElement>('input[name="phone"]')!, "13800000000");
   await click(button("获取验证码"));
   expect(fixture.api).toHaveBeenCalledWith("auth/start", expect.objectContaining({ method: "sms", account: "13800000000", name: "网页浏览器" }));
@@ -109,7 +110,7 @@ it("opens the browser tab inside the click, polls until Core returns the login, 
   });
   await mount();
   expect(host.querySelector(".login-tabs")).toBeNull();
-  await click(button("使用 Google 账号登录"));
+  await click(button("使用 Google 继续"));
   expect(open).toHaveBeenCalledWith("", "_blank");
   expect(tab.opener).toBeNull();
   expect(fixture.api).toHaveBeenCalledWith("auth/start", expect.objectContaining({ method: "browser", provider: "google" }));
@@ -134,13 +135,13 @@ it("stops on a refused browser sign-in and on cancel", async () => {
     "auth/poll": (body) => poll(body),
   });
   await mount();
-  await click(button("通过 Apple 登录"));
+  await click(button("使用 Apple 继续"));
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
   expect(host.querySelector(".login-waiting")).toBeNull();
   expect(host.querySelector(".login-error")?.textContent).toBe("登录已取消");
   expect(tab.close).toHaveBeenCalledTimes(1);
 
-  await click(button("通过 Apple 登录"));
+  await click(button("使用 Apple 继续"));
   await click(button("取消"));
   expect(host.querySelector(".login-waiting")).toBeNull();
   expect(tab.close).toHaveBeenCalledTimes(2);
@@ -159,13 +160,56 @@ it("hands the browser sign-in to the desktop bridge instead of opening a tab", a
     "auth/poll": () => ({ status: "pending" }),
   });
   await mount();
-  await click(button("使用 Google 账号登录"));
+  await click(button("使用 Google 继续"));
   expect(open).not.toHaveBeenCalled();
   expect(openExternal).toHaveBeenCalledWith("https://user.example.test/nexbot/authorize");
   expect(fixture.api).toHaveBeenCalledWith("auth/start", expect.objectContaining({ method: "browser", provider: "google", name: "NexBot Client" }));
 });
 
 const input = (name: string) => host.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+
+it("defaults registration to email and keeps form data and the resend timer across method switches", async () => {
+  core({
+    "client/identity": () => ({ loginMethods: ["sms", "password", "browser:google", "browser:apple"] }),
+    "auth/register/code": () => ({ status: "accepted" }),
+    "auth/register": () => ({ status: "registered" }),
+  });
+  await act(async () => root.render(createElement(RegistrationPage, { available: true, privacyLink: null, finish })));
+  expect(host.querySelector(".login-tabs button")?.textContent).toBe("邮箱");
+  expect(button("邮箱")?.getAttribute("aria-pressed")).toBe("true");
+  await type(input("displayName"), "  林舟  ");
+  await type(input("email"), "lin@example.test");
+  await click(button("获取验证码"));
+  expect(fixture.api).toHaveBeenCalledWith("auth/register/code", { email: "lin@example.test" });
+  await click(button("手机号"));
+  expect(button("继续")).toBeDefined();
+  expect(host.querySelectorAll(".login-provider")).toHaveLength(2);
+  await click(button("邮箱"));
+  expect(input("email").value).toBe("lin@example.test");
+  expect(host.querySelector<HTMLButtonElement>(".login-code button")?.disabled).toBe(true);
+  await type(input("code"), "123456");
+  await type(input("password"), "synthetic-password");
+  await submit();
+  expect(fixture.api).toHaveBeenCalledWith("auth/register", {
+    email: "lin@example.test", displayName: "林舟", code: "123456", password: "synthetic-password",
+  });
+  expect(host.querySelector("h1")?.textContent).toBe("注册成功");
+  expect(host.querySelector("a.primary")?.getAttribute("href")).toBe("#login");
+  expect(finish).not.toHaveBeenCalled();
+});
+
+it("offers the user center when a legacy registration service still requires an invitation", async () => {
+  core({
+    "client/identity": () => ({ loginMethods: ["password"] }),
+    "auth/register/code": () => { throw Object.assign(failure("请前往用户中心使用邀请码注册", 409), { code: "invite_required" }); },
+  });
+  await act(async () => root.render(createElement(RegistrationPage, { available: true, privacyLink: null, finish })));
+  expect(host.querySelector(".login-tabs")).toBeNull();
+  await type(input("email"), "lin@example.test");
+  await click(button("获取验证码"));
+  expect(host.querySelector(".login-error a")?.getAttribute("href")).toBe("https://user.nexorai.com.cn/register/nexbot");
+});
+
 const choiceIds = { transactionId: "choice-t", bindingToken: "choice-b", stepId: "choice-s" };
 const choice = (provider: string) => ({ ...choiceIds, status: "choose_account", provider, expiresAt: Date.now() + 600_000 });
 
@@ -177,6 +221,7 @@ it("keeps a verified phone on the choice transaction when the original password 
     "auth/respond": body => respond(body),
   });
   await mount();
+  await click(button("手机号"));
   await type(input("phone"), "13800000000"); await click(button("获取验证码"));
   await type(input("code"), "123456"); await submit();
   expect(finish).not.toHaveBeenCalled();
@@ -205,6 +250,7 @@ it("exits choose_account and shows Core's wording on 409, 410 and 401 instead of
       "auth/respond": body => respond(body),
     });
     await act(async () => root.render(createElement(Harness, { key: `choice-${status}` })));
+    await click(button("手机号"));
     await type(input("phone"), "13800000000"); await click(button("获取验证码"));
     await type(input("code"), "123456"); await submit();
     await click(button("用原邮箱登录并绑定"));
@@ -229,6 +275,7 @@ it("exits choose_account immediately when a failed submit finishes after expires
     "auth/respond": body => respond(body),
   });
   await mount();
+  await click(button("手机号"));
   await type(input("phone"), "13800000000"); await click(button("获取验证码"));
   await type(input("code"), "123456"); await submit();
   await click(button("用原邮箱登录并绑定"));
@@ -260,7 +307,7 @@ it("stops Apple polling at the choice, allows cancellation and requires a second
   });
   await mount();
   for (let attempt = 0; attempt < 2; attempt++) {
-    await click(button("通过 Apple 登录"));
+    await click(button("使用 Apple 继续"));
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     await click(button("注册新账号"));
     expect(host.textContent).toContain("空白工作区");

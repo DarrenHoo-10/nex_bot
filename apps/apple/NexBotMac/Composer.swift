@@ -22,17 +22,24 @@ struct Composer: View {
 
     private var agentUI: AgentUI { AgentUI.shared }
     private var botID: String { conversation.botID }
-    private var botName: String { bot?.name ?? "Agent" }
+    private var botName: String { bot?.name ?? "助手" }
     private var quote: QuoteDraft? { agentUI.quotes[botID] }
     private var pastedCards: [PastedTextCard] { agentUI.pastedTextCards[botID] ?? [] }
+    private var notes: [CliNote] { agentUI.notes[botID] ?? [] }
+    private var notesBinding: Binding<[CliNote]> {
+        Binding(
+            get: { agentUI.notes[botID] ?? [] },
+            set: { agentUI.notes[botID] = $0.isEmpty ? nil : $0 }
+        )
+    }
     private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
-        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !pastedCards.isEmpty)
+        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && (!pastedCards.isEmpty || !notes.isEmpty))
         return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil
     }
     private var tasks: [AgentTask] { (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !$0.isExternalGroup } }
     private var showStop: Bool {
-        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && pastedCards.isEmpty
+        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && pastedCards.isEmpty && notes.isEmpty
     }
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
@@ -79,6 +86,7 @@ struct Composer: View {
                 PastedTextCardStrip(
                     cards: pastedCards,
                     surface: .chat,
+                    style: .compact,
                     selectedID: agentUI.pastedTextPreview?.botID == botID ? agentUI.pastedTextPreview?.cardID : nil,
                     disabled: conversation.isSending,
                     onPreview: { card in agentUI.previewPastedText(card.id, botID: botID) },
@@ -99,16 +107,48 @@ struct Composer: View {
                 AttachmentChips(conversation: conversation, onOpenImage: onOpenImage, onOpenVideo: onOpenVideo)
                     .padding(.horizontal, 4).padding(.top, 2)
             }
+            if !notes.isEmpty {
+                HStack(spacing: 6) {
+                    ChatComposerNotesChip(notes: notesBinding, disabled: conversation.isSending) { focused = true }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10).padding(.top, 4)
+            }
             DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                 VStack(spacing: 0) {
                     textInput.padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
                     HStack(spacing: 6) {
                         plusButton
-                        Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
-                            .buttonStyle(TonePressStyle(.button)).disabled(controlsDisabled)
-                            .popover(isPresented: modelMenuOpen, arrowEdge: .top) { modelMenu }
+                        if bot?.isExternalBot != true {
+                            Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
+                                .buttonStyle(TonePressStyle(.button)).disabled(controlsDisabled)
+                                .popover(isPresented: modelMenuOpen, arrowEdge: .bottom) { modelMenu }
+                        }
                         Spacer(minLength: 8)
-                        ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                        Button {
+                            if conversation.replyJob != nil {
+                                menuError = "回复后台任务时不能附带文件"
+                                return
+                            }
+                            menuError = nil
+                            FilePanels.pickImages { urls in
+                                guard !urls.isEmpty else { return }
+                                Task { await conversation.addFiles(urls) }
+                            }
+                        } label: {
+                            Image(systemName: "photo")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 32, height: 32)
+                                .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        }
+                        .buttonStyle(TonePressStyle(.icon))
+                        .disabled(controlsDisabled || conversation.isUploadingAttachments)
+                        .help("选择图片")
+                        .accessibilityLabel("选择图片")
+                        if bot?.isExternalBot != true {
+                            ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
+                        }
                         DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                         disabled: workspace.connection != .connected || conversation.isSending,
                                         onSend: send) { menuError = $0 }
@@ -129,6 +169,8 @@ struct Composer: View {
     private var textInput: some View {
         ComposerTextEditor(text: $conversation.draft, focused: $focused, font: AppFonts.platformFont(14), onPasteImage: { data, name in
             Task { await conversation.addAttachment(name: name, data: data) }
+        }, onPasteFiles: { urls in
+            Task { await conversation.addFiles(urls) }
         }, onPasteLongText: { longText in
             var list = agentUI.pastedTextCards[botID] ?? []
             list.append(PastedTextCard(text: longText))
@@ -158,7 +200,7 @@ struct Composer: View {
                         .padding(.leading, 5).allowsHitTesting(false)
                 }
             }
-            .accessibilityLabel("发送给 Agent 的消息")
+            .accessibilityLabel("发送给助手的消息")
     }
 
     /// ＋ opens 添加 / 指令.
@@ -170,7 +212,7 @@ struct Composer: View {
         }
         .buttonStyle(TonePressStyle(.icon)).disabled(controlsDisabled)
         .help("添加文件或指令").accessibilityLabel("添加文件或指令")
-        .popover(isPresented: addMenuOpen, arrowEdge: .top) { menuContent }
+        .popover(isPresented: addMenuOpen, arrowEdge: .bottom) { menuContent }
     }
 
     /// Three-state morphing send button: disabled (grey), ready (ink), stop (square).
@@ -217,7 +259,7 @@ struct Composer: View {
     private func close() { ui.composerMenu = nil; focused = true }
 
     private var addMenu: some View {
-        ComposerMenu(label: "添加与指令", entries: [
+        let entries: [ComposerMenuEntry] = [
             .heading("添加"),
             .row(.init(id: "file", icon: "paperclip", title: "文件", key: "file", enabled: !conversation.isUploadingAttachments, action: { close(); chooseFiles() })),
             .row(.init(id: "skills", icon: "book", title: "技能", key: "skill", action: { close(); showSkills = true })),
@@ -229,7 +271,9 @@ struct Composer: View {
                        enabled: !conversation.messages.isEmpty, action: { close(); startNewTopic() })),
             .row(.init(id: "export", icon: "arrow.down.to.line", title: "导出对话", key: "export", value: "Markdown",
                        enabled: !conversation.messages.isEmpty, action: { close(); exportConversation() })),
-        ], initialID: "file", width: 340, close: close)
+        ]
+        return ComposerMenu(label: "添加与指令", entries: bot?.isExternalBot == true ? entries.filter { $0.id == "file" || $0.id == "export" } : entries,
+                            initialID: "file", width: 340, close: close)
     }
 
     private var permissionMenu: some View {
@@ -243,7 +287,7 @@ struct Composer: View {
             if !rules.isEmpty {
                 Divider()
                 Text("始终允许").font(Theme.font(11)).foregroundStyle(Theme.muted).padding(12)
-                ScrollView {
+                PopoverAdaptiveScroll(maxHeight: 180) {
                     VStack(spacing: 10) {
                         ForEach(rules) { rule in
                             HStack(spacing: 8) {
@@ -254,7 +298,7 @@ struct Composer: View {
                             }
                         }
                     }.padding(.horizontal, 12).padding(.bottom, 12)
-                }.frame(maxHeight: 180)
+                }
             }
         }.frame(width: 300)
     }
@@ -354,7 +398,7 @@ struct Composer: View {
                         AgentAvatar(appearance: workspace.appearance(peer), size: 28)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("@\(peer.name)").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.foreground)
-                            Text(peer.instructions.isEmpty ? "同伴 Agent" : peer.instructions).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text(peer.instructions.isEmpty ? "同伴助手" : peer.instructions).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                         Spacer(minLength: 0)
                     }
@@ -370,7 +414,7 @@ struct Composer: View {
         .toneGlideContainer(fill: Theme.wash, cornerRadius: 8, clearsOnExit: false)
         .padding(6)
         .glass(RoundedRectangle(cornerRadius: 16, style: .continuous), strong: true)
-        .accessibilityLabel("提及同伴 Agent")
+        .accessibilityLabel("提及同伴助手")
     }
 
     /// The text after a trailing `@` that starts the draft or follows whitespace (`/(?:^|\s)@([^\s@]*)$/`).
@@ -405,13 +449,15 @@ struct Composer: View {
         guard canSend else { return }
         let quoted = conversation.replyJob == nil ? quote : nil
         let submittedCards = pastedCards
+        let submittedNotes = notes
         let submittedDraft = conversation.draft
         submitting = true
         Task {
             defer { submitting = false }
-            if quoted != nil || !submittedCards.isEmpty {
+            if quoted != nil || !submittedCards.isEmpty || !submittedNotes.isEmpty {
                 let body = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
-                let text = (quoted?.prefix ?? "") + body
+                let withNotes = CliNote.formatForSend(submittedNotes, body: body)
+                let text = (quoted?.prefix ?? "") + withNotes
                 let preserveWS = !submittedCards.isEmpty
                 if await conversation.send(text: text, preserveWhitespace: preserveWS) {
                     if conversation.draft == submittedDraft { conversation.draft = "" }
@@ -421,6 +467,12 @@ struct Composer: View {
                         if let previewId = agentUI.pastedTextPreview?.cardID, sentIds.contains(previewId) {
                             agentUI.pastedTextPreview = nil
                         }
+                    }
+                    if !submittedNotes.isEmpty {
+                        let sentNoteIds = Set(submittedNotes.map(\.id))
+                        agentUI.notes[botID]?.removeAll { sentNoteIds.contains($0.id) }
+                        if agentUI.notes[botID]?.isEmpty == true { agentUI.notes[botID] = nil }
+                        for id in sentNoteIds { AgentNoteAnchorCache.shared.remove(id) }
                     }
                     if quoted != nil { agentUI.quotes[botID] = nil }
                 }

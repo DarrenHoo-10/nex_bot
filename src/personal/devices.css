@@ -16,7 +16,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 16px;
+  margin-bottom: 6px;
 }
 
 .nb-devices-heading-text {
@@ -52,6 +52,17 @@
   color: var(--muted-foreground);
 }
 
+.nb-dev-phone-access small.nb-dev-notify-error {
+  color: var(--destructive);
+}
+
+.nb-dev-phone-access > .nb-dev-phone-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
 .nb-devices-summary {
   display: flex;
   flex-wrap: wrap;
@@ -78,8 +89,8 @@
 }
 
 .nb-dev-dot[data-state="online"] {
-  background: var(--success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 18%, transparent);
+  background: var(--device-online, #22c55e);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--device-online, #22c55e) 22%, transparent);
 }
 
 .nb-devices-error {
@@ -195,7 +206,7 @@
   flex-shrink: 0;
   padding: 2px 6px;
   border-radius: 6px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
@@ -225,13 +236,13 @@
   gap: 6px;
   padding: 4px 9px;
   border-radius: 999px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
 }
 
 .nb-dev-status[data-state="online"] {
-  background: color-mix(in srgb, var(--success) 12%, transparent);
+  background: color-mix(in srgb, var(--device-online, #22c55e) 14%, transparent);
   color: var(--success-ink);
 }
 
@@ -327,7 +338,7 @@
   gap: 8px;
   min-width: 0;
   max-width: 100%;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.3;
 }
 
@@ -357,7 +368,7 @@
 .nb-dev-mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--foreground);
   white-space: nowrap;
   flex-shrink: 0;
@@ -465,7 +476,7 @@
   min-width: 0;
   max-width: 100%;
   padding-top: 2px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -533,7 +544,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -600,7 +611,7 @@
   .nb-dev-status {
     gap: 5px;
     padding: 3px 8px;
-    font-size: 11px;
+    font-size: 12px;
   }
 }
 
@@ -687,9 +698,13 @@
 }
 
 .nb-devices-page .nb-dev-rename-act.is-primary {
-  border-color: var(--brand);
-  background: var(--brand);
-  color: var(--brand-foreground, #fff);
+  border-color: transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.nb-devices-page .nb-dev-rename-act.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary) 88%, var(--background));
 }
 
 .nb-devices-page .nb-dev-rename-act:disabled {
@@ -721,6 +736,19 @@
   border-color: color-mix(in srgb, var(--foreground) 22%, var(--border-strong));
 }
 
+.nb-devices-page .nb-dev-manage-btn.is-update {
+  border-color: color-mix(in srgb, var(--brand) 38%, var(--border-strong));
+  color: var(--brand-ink, var(--brand));
+}
+
+.nb-dev-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--brand);
+  flex-shrink: 0;
+}
+
 .nb-dev-acc-badge {
   display: inline-flex;
   align-items: center;
@@ -729,9 +757,9 @@
   height: 16px;
   padding: 0 4px;
   border-radius: 999px;
-  background: color-mix(in srgb, #d97706 16%, transparent);
-  color: #b45309;
-  font-size: 10.5px;
+  background: color-mix(in srgb, var(--warning, #d97706) 16%, transparent);
+  color: var(--warning-ink, #b45309);
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }

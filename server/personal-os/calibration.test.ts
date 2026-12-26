@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it } from 'vitest';
-import { CALIBRATION, ModelCalibration, nextRatio } from './calibration.ts';
+import { CALIBRATION, ModelCalibration, isCalibrationTrusted, nextRatio } from './calibration.ts';
 
 const scope = { provider: 'openai', endpoint: 'https://api.example.com/v1', model: 'm1' };
 const dirs: string[] = [];
@@ -61,4 +61,22 @@ it('ignores small estimates and unusable counts', () => {
   expect(calibration.record(scope, 5000, Number.POSITIVE_INFINITY)).toBeUndefined();
   expect(db.prepare('SELECT COUNT(*) n FROM model_calibration').get()!.n).toBe(0);
   expect(calibration.record(scope, 1000, CALIBRATION.minEstimate)).toBeCloseTo(0.5);
+});
+
+it('trusts calibration only once at least 20 receipts exist and the ratio is at least 0.4', () => {
+  expect(isCalibrationTrusted(0.687, 19)).toBe(false);
+  expect(isCalibrationTrusted(0.687, 20)).toBe(true);
+  expect(isCalibrationTrusted(0.4, 20)).toBe(true);
+  expect(isCalibrationTrusted(0.39, 100)).toBe(false);
+  const { calibration } = table();
+  expect(calibration.state(scope)).toEqual({ ratio: 1, samples: 0, trusted: false });
+  for (let i = 0; i < 19; i++) calibration.record(scope, 6870, 10000);
+  expect(calibration.state(scope)).toMatchObject({ samples: 19, trusted: false });
+  expect(calibration.state(scope).ratio).toBeCloseTo(0.687);
+  calibration.record(scope, 6870, 10000);
+  expect(calibration.state(scope)).toMatchObject({ samples: 20, trusted: true });
+  const low = { ...scope, model: 'm-low' };
+  for (let i = 0; i < 25; i++) calibration.record(low, 3500, 10000);
+  expect(calibration.state(low)).toMatchObject({ samples: 25, trusted: false });
+  expect(calibration.state(low).ratio).toBeCloseTo(0.35);
 });

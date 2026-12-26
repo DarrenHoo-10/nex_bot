@@ -3,10 +3,11 @@ import { Select } from "../ui";
 import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
-import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, Image as ImageIcon, ImagePlus, Film, Play, Trash2, Shield, ChevronRight } from "lucide-react";
+import { CLI_ERROR_TEXT, MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliErrorCode, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliPasteRange, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
-import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendResult, type SendRetry } from "./api";
+import { cliErrorText, fetchSkills, reportDraft, UncertainSendError, uploadAttachment, type SendOutcome, type SendRetry } from "./api";
+import { userErrorText } from "../../lib/http-errors";
 import { agentWorkspaceScope } from "../local-content-cache";
 import { isLaunchKey } from "./launch-key";
 import type { CliStream } from "./stream";
@@ -34,6 +35,7 @@ import {
   type PastedTextCard,
 } from "../paste-cards";
 import { PastedTextCards } from "../components/PastedTextCards";
+import { isAndroidPhotoTraySupported, PhotoTray } from "../components/PhotoTray";
 import { useComposerAutosize } from "./composer-autosize";
 
 const drafts = new Map<string, { text: string; editedAt: number }>();
@@ -151,6 +153,11 @@ function mergeById<T extends { id: string }>(older: readonly T[], newer: readonl
   return out;
 }
 
+export function hasComposerDraft(id:string){
+  const extra=getExtras(id);
+  return !!drafts.get(id)?.text.trim() || extra.files.length>0 || extra.restored.length>0 || extra.pastes.length>0;
+}
+
 export function discardComposerDraft(id:string){ drafts.delete(id);restoredRetries.delete(id);floatFailures.delete(id);floatPending.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]);notifyListeners(id); }
 
 /** What was typed while a session was being started follows it to the session it became. */
@@ -173,16 +180,23 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
 }
 
 export const OUTSIDE_NOTE = "发送到电脑上的会话";
-export const UNCONFIRMED_NOTE = "已发送，未确认";
+export const NATIVE_QUEUED_NOTE = "已排队";
 /** An idle Claude session on the computer did not take the message in: Claude holds it for approval there. */
 export const HELD_NOTE = "Claude 尚未收下，可能需在电脑上批准";
 export const WAITING_NOTE = "将在电脑上回答问题后读取";
 
 /** What a send to a session outside nex_bot's terminals adds to the status line; a confirmed one says nothing more. */
 export function deliveryNote(result: unknown): string {
-  const sent = (result && typeof result === "object" ? result : {}) as Partial<SendResult>;
+  const sent = (result && typeof result === "object" ? result : {}) as Partial<SendOutcome>;
   if (sent.held) return HELD_NOTE;
-  return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
+  if (sent.status === "failed") {
+    const standardError = isCliErrorCode(sent.errorCode) ? CLI_ERROR_TEXT[sent.errorCode] : undefined;
+    const detail = sent.errorMessage
+      ? userErrorText(sent.errorMessage, standardError ?? "消息未能投递，请查看队列")
+      : standardError;
+    return detail ? `发送失败：${detail}` : "消息未能投递，请查看队列";
+  }
+  return [sent.nativeQueued ? NATIVE_QUEUED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
 import { readNotes, storeNotes, useReview, type Note } from "./WorkbenchReview";
@@ -239,6 +253,8 @@ export interface ComposerProps {
   compactOutstanding?: boolean;
   /** True while a prior send is awaiting reply, tail turn is projected running, or the outbox already holds entries. */
   queueBusy?: boolean;
+  /** Core is still delivering a message. It refuses Stop until the session has taken it. */
+  handingOver?: boolean;
   onUploadPreview?(preview: AttachmentPreview | null): void;
   onInterrupt(): Promise<unknown>;
   steerQuestionId?: string;
@@ -261,7 +277,6 @@ export interface ComposerProps {
   activeAccountId?: string;
   onSwitchAccount?(accountId: string): void;
   onManageAccounts?(): void;
-  modelMenuSignal?: number;
   /** Optional integrated top cap rendered inside the top of the composer card (used by desktop New Session). */
   header?: ReactNode;
   /** Auto-suggested next-step prompt shown as ghost text when the draft is empty. */
@@ -270,7 +285,7 @@ export interface ComposerProps {
   onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal, header, suggestion, onDismissSuggestion }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, handingOver, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, header, suggestion, onDismissSuggestion }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -281,9 +296,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const modelName = launch?.model || model || "";
   const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
-  useEffect(() => {
-    if (modelMenuSignal) setPanel("model");
-  }, [modelMenuSignal]);
   const compact = useCompactComposer();
   const modelTrigger = compact ? "na-model-button na-model-chip" : "na-model-button";
   const [slashSearch, setSlashSearch] = useState(false);
@@ -348,7 +360,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const [quotaChoice, setQuotaChoice] = useState<{ key: string; id: string }>();
   const selectedQuotaId = quotaChoice?.key === key ? quotaChoice.id : undefined;
   const [extra,setExtra]=useState(()=>getExtras(key));
-  const picker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
+  const [photoTrayOpen, setPhotoTrayOpen] = useState(false);
+  const picker=useRef<HTMLInputElement>(null),imagePicker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
   const editVersion = useRef(0);
   const changeExtra = useCallback((next: ComposerExtras) => {
     editVersion.current++;
@@ -356,17 +369,19 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     setExtra(next);
     setError((current) => (current ? "" : current));
   }, []);
-  function addFiles(files:File[]){
-    if(!files.length)return;
-    if(files.some(file=>!file.size)){setError("空文件无法上传");return}
-    if(files.some(file=>isPickedVideo(file) && file.size>CLI_VIDEO_MAX_BYTES)){setError("视频不能超过 25 MB");return}
-    if(files.some(file=>isPickedImage(file) && file.size>5*1024*1024)){setError("图片不能超过 5 MB");return}
-    if(files.some(file=>!isPickedMedia(file) && file.size>ATTACH_MAX)){setError("单个附件不能超过 8 MB");return}
+  function addFiles(files:File[]): boolean {
+    if(!files.length)return false;
+    if(files.some(file=>!file.size)){setError("空文件无法上传");return false}
+    if(files.some(file=>isPickedVideo(file) && file.size>CLI_VIDEO_MAX_BYTES)){setError("视频不能超过 25 MB");return false}
+    if(files.some(file=>isPickedImage(file) && file.size>5*1024*1024)){setError("图片不能超过 5 MB");return false}
+    if(files.some(file=>!isPickedMedia(file) && file.size>ATTACH_MAX)){setError("单个附件不能超过 8 MB");return false}
     const current=getExtras(key);
     const combined=[...current.files.map(entry=>entry.file), ...files];
     const media=combined.filter(isPickedMedia);
-    if(media.length>5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return}
+    const restoredMedia = current.restored.filter((entry) => entry.kind === "image" || entry.kind === "video").length;
+    if(media.length + restoredMedia > 5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return false}
     changeExtra({...current,files:[...current.files,...files.map(file=>({id:crypto.randomUUID(),file}))]});
+    return true;
   }
   const [text, setText] = useState(() => drafts.get(key)?.text ?? draft?.message ?? "");
   // On a key promotion the textarea state may still belong to the old key
@@ -475,7 +490,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     const saved = drafts.get(key);
     syncedKeyRef.current = key;
     skillRef.current = "";
-    setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
+    setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setPhotoTrayOpen(false);setSlashSearch(false);setExtra(getExtras(key));
     setFailedDraft(undefined);
     setError("");
     setNote("");
@@ -686,7 +701,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   }, [showSuggestion, normalizedSuggestion, change, dismissSuggestion, draftRef]);
   // a new session may start without a message: it only opens the CLI in that folder
   const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : (hasBody || hasAttachments)) && (extra.goal===null || !!goal);
-  const stopOnly = mode.kind==="send" && mode.running && !sending && !(hasBody || hasAttachments || compactCommand);
+  const stopOnly = mode.kind==="send" && mode.running && !handingOver && !sending && !(hasBody || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
   const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || Boolean(queueBusy));
@@ -803,7 +818,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (!mounted.current || keyRef.current !== sendKey) return;
     if(!active)setSentAt(Date.now());
     const delivery = deliveryNote(result);
-    if (session.engine !== "codex" || onFloatSent) setNote(delivery);
+    const failedDelivery = (result as Partial<SendOutcome> | undefined)?.status === "failed";
+    if (session.engine !== "codex" || onFloatSent || failedDelivery) setNote(delivery);
     if (onFloatSent && !delivery && editVersion.current === version && !drafts.has(sendKey)) {
       const current = getExtras(sendKey);
       if (!current.files.length && !current.restored.length && !current.pastes.length && current.goal === kept.goal) onFloatSent();
@@ -825,12 +841,25 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (pending.scrollEnd) el.scrollTop = el.scrollHeight;
   }, [text, draftRef]);
 
-  const toggleAdd = useCallback(() => setPanel((current) => (current === "add" ? null : "add")), []);
-  const toggleModel = useCallback(() => setPanel((current) => (current === "model" ? null : "model")), []);
+  const handleTogglePhoto = useCallback(() => {
+    setPanel(null);
+    if (isAndroidPhotoTraySupported()) {
+      setPhotoTrayOpen((prev) => {
+        if (!prev) draftRef.current?.blur();
+        return !prev;
+      });
+      return;
+    }
+    imagePicker.current?.click();
+  }, [draftRef]);
+
+  const toggleAdd = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "add" ? null : "add")); }, []);
+  const toggleModel = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "model" ? null : "model")); }, []);
   const handleModelOpenChange = useCallback((open: boolean) => {
+    if (open) setPhotoTrayOpen(false);
     setPanel((current) => (open ? "model" : current === "model" ? null : current));
   }, []);
-  const toggleContext = useCallback(() => setPanel((current) => (current === "context" ? null : "context")), []);
+  const toggleContext = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "context" ? null : "context")); }, []);
   const interruptActionRef = useRef(() => { void run(onInterrupt); });
   interruptActionRef.current = () => { void run(onInterrupt); };
   const handleInterrupt = useCallback(() => interruptActionRef.current(), []);
@@ -859,12 +888,16 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const draftGalleryIndex = draftGalleryKey ? draftImageItems.findIndex((item) => item.key === draftGalleryKey) : -1;
 
   return (
+    <>
     <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} data-has-header={header ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && !hideCompanions ? (
         <MemoPixelCompanions running={running} celebrateNonce={celebrateNonce ?? 0} active={companionsActive} />
       ) : null}
       {header}
       <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
+        const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
+      }}/>
+      <input type="file" accept="image/*" hidden multiple ref={imagePicker} aria-label="选择图片" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
       <PastedTextCards
@@ -915,6 +948,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           placeholder={showSuggestion ? "" : onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
           rows={1}
           value={text}
+          onFocus={() => setPhotoTrayOpen(false)}
           onChange={(event) => {
             const nextValue = event.target.value;
             change(nextValue);
@@ -1145,6 +1179,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         addOpen={panel === "add"}
         modelOpen={panel === "model"}
         contextOpen={panel === "context"}
+        photoActive={photoTrayOpen}
         draftRef={draftRef}
         busy={busy}
         draftBusy={Boolean(draft?.busy)}
@@ -1161,6 +1196,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         onToggleModel={toggleModel}
         onModelOpenChange={handleModelOpenChange}
         onToggleContext={toggleContext}
+        onTogglePhoto={handleTogglePhoto}
         onChoose={choose}
         onChangeText={change}
         onError={setError}
@@ -1175,6 +1211,21 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       {tooLarge ? <small role="alert" className="cli-composer-error">内容太长</small> : error ? <small role="alert" className="cli-composer-error">{error}</small> : null}
       {(onFloatSent || (mode.kind==="send" && mode.outside)) && note ? <small className="cli-composer-note" role="status" data-testid="cli-composer-note">{note}</small> : null}
     </form>
+    {photoTrayOpen && isAndroidPhotoTraySupported() && !floating ? (
+      <PhotoTray
+        maxCount={Math.max(
+          0,
+          5
+            - extra.files.filter((entry) => isPickedMedia(entry.file)).length
+            - extra.restored.filter((entry) => entry.kind === "image" || entry.kind === "video").length,
+        )}
+        disabled={busy || Boolean(draft?.busy) || sending}
+        onConfirm={(files) => { addFiles(files); }}
+        onError={setError}
+        onClose={() => setPhotoTrayOpen(false)}
+      />
+    ) : null}
+    </>
   );
 }
 
@@ -1204,6 +1255,7 @@ interface ComposerToolbarProps {
   addOpen: boolean;
   modelOpen: boolean;
   contextOpen: boolean;
+  photoActive: boolean;
   draftRef: React.RefObject<HTMLTextAreaElement | null>;
   busy: boolean;
   draftBusy: boolean;
@@ -1220,6 +1272,7 @@ interface ComposerToolbarProps {
   onToggleModel(): void;
   onModelOpenChange(open: boolean): void;
   onToggleContext(): void;
+  onTogglePhoto(): void;
   onChoose(next: LaunchChoice): void;
   onChangeText(value: string): void;
   onError(message: string): void;
@@ -1230,9 +1283,9 @@ interface ComposerToolbarProps {
 const ComposerToolbar = memo(function ComposerToolbar({
   sessionKey, deviceId, engine, floating, review, model, effort, modelTrigger, liveModels, canOpenModelMenu,
   choice, runningModel, pickerOff, pickerNote, accountId, accounts, onSwitchAccount, onManageAccounts,
-  showSessionMeta, telemetry, selectedQuotaId, context, addOpen, modelOpen, contextOpen, draftRef,
+  showSessionMeta, telemetry, selectedQuotaId, context, addOpen, modelOpen, contextOpen, photoActive, draftRef,
   busy, draftBusy, sending, dictating, hasFailedDraft, canDictationSend, stopOnly, canSubmit, tooLarge,
-  queuesWhileBusy, hasUploadPreview, onToggleAdd, onToggleModel, onModelOpenChange, onToggleContext,
+  queuesWhileBusy, hasUploadPreview, onToggleAdd, onToggleModel, onModelOpenChange, onToggleContext, onTogglePhoto,
   onChoose, onChangeText, onError, onDictatingChange, onInterrupt,
 }: ComposerToolbarProps) {
   return (
@@ -1257,6 +1310,17 @@ const ComposerToolbar = memo(function ComposerToolbar({
             onTogglePanel={onToggleContext}
           />
         ) : null}
+        <button
+          type="button"
+          className="na-photo-trigger"
+          aria-label="选择图片"
+          title="选择图片"
+          aria-pressed={photoActive || undefined}
+          disabled={busy || draftBusy || sending}
+          onClick={onTogglePhoto}
+        >
+          <ImageIcon size={18} aria-hidden="true"/>
+        </button>
         {showSessionMeta ? <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={contextOpen} onClick={onToggleContext}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button> : null}
         </>}
       </>

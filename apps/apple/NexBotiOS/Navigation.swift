@@ -4,9 +4,9 @@ import NexClientKit
 
 /// Categories of the Settings screen (index list pushing into each category detail screen).
 enum SettingsCategory: String, CaseIterable, Hashable {
-    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", library = "知识库", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     var icon: String {
-        switch self { case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
+        switch self { case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .library: "books.vertical"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
     }
 }
 
@@ -17,12 +17,17 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 /// Root is the contacts list; chats, the approvals list, settings and the other pages are pushed on top.
 @MainActor @Observable
 final class Navigation {
+    let inbox = PhoneWaitingInbox()
     enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
     enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
+    var groupTarget: NativeGroupTarget?
     var selectedTodo: String?
     var composerFocusBotID: String?
     /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
     var libraryItemID: String?
+    /// Optional secret item deep-link when opening Settings -> 密钥 from a saved card.
+    var secretFocusItemID: String?
+    var secretFocusNonce = 0
     /// Active in-place topic / external group conversation per Bot, shared between `ChatView` and `AgentDetailView`.
     var openTopics: [String: String] = [:]
     var path: [Route] = []
@@ -65,8 +70,10 @@ final class Navigation {
         }
     }
     private let workspace: WorkspaceStore
-    private let agents: CliAgentsModel
+    let agents: CliAgentsModel
     private var history = ConversationTabHistory()
+    /// The Agent list is unmounted while another tab is in front. Its grouped directory waits here for the return.
+    @ObservationIgnored private(set) var agentDirectory = AgentSessionList.DirectoryCache()
     /// An Agent detail uses an item destination local to the list, outside `path`.
     private(set) var stackID = UUID()
 
@@ -141,9 +148,10 @@ final class Navigation {
             }) {
                 if target != nil {
                     closeTopic(botID: id)
-                    workspace.showLatest(botID: id)
+                    workspace.openLatestChat(botID: id)
+                } else {
+                    workspace.select(id)
                 }
-                workspace.select(id)
                 openChat(id, clearTopic: target != nil)
             }
         case .agent:
@@ -166,7 +174,9 @@ final class Navigation {
 
     func resetConversations() {
         history = ConversationTabHistory()
+        agentDirectory = AgentSessionList.DirectoryCache()
         parkedChat = nil
+        groupTarget = nil
         openTopics.removeAll()
         path = []
         stackID = UUID()
@@ -194,6 +204,29 @@ final class Navigation {
         }
     }
 
+    /// A decision belongs to the originating chat, even when opened from the Agent board.
+    func openWaitingDispatch(_ item: WaitingItem) -> Bool {
+        guard let source = item.dispatchSource(workspace) else { return false }
+        let botID = source.bot.id
+        let feed = workspace.collaborations
+        selectTab(.bot, target: botID)
+        if let work = feed.byID[source.id] {
+            feed.jump = work
+            if let group = work.group { groupTarget = NativeGroupTarget(id: group.id) }
+        } else {
+            // Attention can arrive before the first collaboration snapshot.
+            let scope = workspace.agentWorkspaceScope
+            Task {
+                await feed.load(.bot(botID), client: workspace.client)
+                guard workspace.agentWorkspaceScope == scope, rootTab == .bot, currentBotID == botID,
+                      groupTarget == nil, let work = feed.byID[source.id], work.botId == botID else { return }
+                feed.jump = work
+                if let group = work.group { groupTarget = NativeGroupTarget(id: group.id) }
+            }
+        }
+        return true
+    }
+
     func closeTopic(botID: String) {
         openTopics.removeValue(forKey: botID)
     }
@@ -216,8 +249,15 @@ final class Navigation {
     func openDevices() { openSettings(.devices) }
     /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
     func openLibrary(itemID: String? = nil) {
+        showMenu = false
         libraryItemID = itemID
-        push(.library)
+        if let index = path.firstIndex(of: .library) {
+            if index + 1 < path.count {
+                path.removeSubrange((index + 1)...)
+            }
+        } else {
+            path.append(.library)
+        }
     }
     func openSettings(for destination: TaskAskConnectDestination) {
         switch destination {
@@ -226,6 +266,11 @@ final class Navigation {
         case .devices: openSettings(.devices)
         case .connectors: openSettings(.connectors)
         }
+    }
+    func openSecretsVault(_ itemID: String? = nil) {
+        secretFocusItemID = itemID
+        secretFocusNonce += 1
+        openSettings(.secrets, direct: true)
     }
     /// Pushes the agent detail screen at the requested tab.
     func openAgentDetail(_ botID: String, tab: AgentDetailTab = .work) { detailTab = tab; push(.agentDetail(botID)) }

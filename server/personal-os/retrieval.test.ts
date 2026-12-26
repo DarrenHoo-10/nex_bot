@@ -10,7 +10,7 @@ import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { queryTerms } from './retrieval-index.ts';
 import { retrievalDefaultsFromEnvironment, type RetrievalDefaults } from './retrieval-config.ts';
 import { RERANK_DOC_TOKENS, RERANK_THRESHOLD, VECTOR_ONLY_MIN_SIMILARITY } from './retrieval.ts';
-import { EMBED_BUDGET_EXHAUSTED, EMBED_DAILY_TOKENS } from './assistant-memory.ts';
+import { EMBED_DAILY_TOKENS } from './assistant-memory.ts';
 import { assistantCompletion } from './assistant-model.ts';
 import { tokens } from './token-estimate.ts';
 
@@ -145,7 +145,7 @@ describe('hybrid retrieval', () => {
     const result = await retrieval.retrieve(bot, '部署流程');
     expect(titles(result)).toEqual(['发布步骤', '混合记录']);
     expect(result.candidates.map((item) => item.sources)).toEqual([['vector'], ['vector']]);
-    expect(result).toMatchObject({ vector: true, reranked: false, budget: 1000, degraded: [] });
+    expect(result).toMatchObject({ vector: true, reranked: false, degraded: [] });
     // The weaker match has similarity just above the floor; unrelated text has none.
     expect(VECTOR_ONLY_MIN_SIMILARITY).toBeLessThan(0.71);
   });
@@ -193,7 +193,7 @@ describe('hybrid retrieval', () => {
     expect(titles(result)).toEqual(['乙', '甲', '丙']);
     expect(result.candidates.map((item) => item.score)).toEqual([0.95, 0.6, RERANK_THRESHOLD]);
     expect(result.candidates.every((item) => item.sources.includes('rerank'))).toBe(true);
-    expect(result).toMatchObject({ reranked: true, budget: 2000, degraded: [] });
+    expect(result).toMatchObject({ reranked: true, degraded: [] });
   });
   it('speaks the TEI wire format when configured', async () => {
     const { app, bot, fake, retrieval, config } = await fixture();
@@ -234,20 +234,20 @@ describe('degradation', () => {
     remember(app, bot, '部署约定', '部署前先通知运维');
     const result = await retrieval.retrieve(bot, '通知运维');
     expect(titles(result)).toEqual(['部署约定']);
-    expect(result).toMatchObject({ vector: false, reranked: false, budget: 1000, degraded: [] });
+    expect(result).toMatchObject({ vector: false, reranked: false, degraded: [] });
     expect(app.store.get("SELECT COUNT(*) n FROM assistant_usage WHERE purpose IN ('embed','rerank')")!.n).toBe(0);
   });
   it('works with vectors and rerank when both answer', async () => {
     const { bot, retrieval } = await ready();
     const result = await retrieval.retrieve(bot, '部署前通知运维 up');
-    expect(result).toMatchObject({ vector: true, reranked: true, budget: 2000, degraded: [] });
+    expect(result).toMatchObject({ vector: true, reranked: true, degraded: [] });
     expect(result.candidates.length).toBeGreaterThan(0);
   });
   it.each([
-    ['the embedding service fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; }, { vector: false, reranked: true, budget: 2000, degraded: ['embedding'] }],
-    ['the reranker fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.rerankStatus = 503; }, { vector: true, reranked: false, budget: 1000, degraded: ['rerank'] }],
-    ['both fail', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; fake.state.rerankStatus = 500; }, { vector: false, reranked: false, budget: 1000, degraded: ['embedding', 'rerank'] }],
-    ['both answer garbage', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.garbage = true; }, { vector: false, reranked: false, budget: 1000, degraded: ['embedding', 'rerank'] }],
+    ['the embedding service fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; }, { vector: false, reranked: true, degraded: ['embedding'] }],
+    ['the reranker fails', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.rerankStatus = 503; }, { vector: true, reranked: false, degraded: ['rerank'] }],
+    ['both fail', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.embedStatus = 500; fake.state.rerankStatus = 500; }, { vector: false, reranked: false, degraded: ['embedding', 'rerank'] }],
+    ['both answer garbage', (fake: Awaited<ReturnType<typeof startFakeRetrieval>>) => { fake.state.garbage = true; }, { vector: false, reranked: false, degraded: ['embedding', 'rerank'] }],
   ])('returns BM25 or rank-fusion results without throwing when %s', async (_name, break_, expected) => {
     const { bot, fake, retrieval, app } = await ready();
     break_(fake);
@@ -272,7 +272,7 @@ describe('degradation', () => {
     const started = Date.now();
     const result = await retrieval.retrieve(bot, '部署约定 重排超时', { timeoutMs: 800 });
     expect(Date.now() - started).toBeLessThan(2500);
-    expect(result).toMatchObject({ vector: true, reranked: false, budget: 1000, degraded: ['rerank'] });
+    expect(result).toMatchObject({ vector: true, reranked: false, degraded: ['rerank'] });
     expect(titles(result)).toContain('部署约定');
   });
   it('records embedding and rerank usage with the provider’s count, or the estimate when it reports none', async () => {
@@ -285,14 +285,14 @@ describe('degradation', () => {
     expect(rows.every((row) => row.output_tokens === 0 || row.status !== 'succeeded')).toBe(true);
     expect(app.runtime.memory.personal.summary().incomplete).toBe(false);
   });
-  it('does not count embedding or rerank usage against the memory model’s daily budget', async () => {
+  it('keeps memory model calls uncapped while MEMORY_DAILY_BUDGET_UNLIMITED is enabled and still records usage', async () => {
     const { app, bot } = await fixture();
     const chat = await startFakePersonalMemory(); extra.push(chat);
     app.store.saveConfig({ provider: 'openai', endpoint: chat.origin + '/v1', model: 'fixture-chat', apiKey: 'synthetic-only', contextWindow: 64000, maxOutputTokens: 4096 });
     for (const purpose of ['embed', 'rerank']) app.store.run("INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", id(), bot, purpose, 'x', 'succeeded', 9_000_000, 9_000_000, 0, now());
     await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', dailyBudget: 100_000, instruction: 'x', content: 'y' })).resolves.toBeTypeOf('string');
     app.store.run("INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", id(), bot, 'retain', 'x', 'succeeded', 600_000, 600_000, 0, now());
-    await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', dailyBudget: 100_000, instruction: 'x', content: 'y' })).rejects.toThrow('预算');
+    await expect(assistantCompletion(app.store, { botId: bot, purpose: 'retain', dailyBudget: 100_000, instruction: 'x', content: 'y' })).resolves.toBeTypeOf('string');
   });
 });
 
@@ -571,13 +571,13 @@ describe('vectors and their consistency', () => {
     expect(app.store.get("SELECT COUNT(*) n FROM assistant_memory_steps WHERE step='embed'")!.n).toBe(0);
     await pump(app);
     expect(app.store.get('SELECT COUNT(*) n FROM memory_vectors')!.n).toBe(1);
-    // The cap.
+    // With MEMORY_DAILY_BUDGET_UNLIMITED, heavy prior embedding usage does not block new embeddings.
     remember(app, bot, '乙', '另一条记录');
     app.store.run("INSERT INTO assistant_usage(id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", id(), bot, 'embed', 'x', 'succeeded', 10, EMBED_DAILY_TOKENS, 0, now());
     const before = fake.count('/embeddings');
     await pump(app);
-    expect(fake.count('/embeddings')).toBe(before);
-    expect(app.store.get("SELECT error,failures FROM assistant_memory_steps WHERE bot_id=? AND step='embed'", bot)).toMatchObject({ error: 'embed: ' + EMBED_BUDGET_EXHAUSTED, failures: 0 });
+    expect(fake.count('/embeddings')).toBe(before + 1);
+    expect(app.store.get('SELECT COUNT(*) n FROM memory_vectors')!.n).toBe(2);
     void personal;
   });
 });
@@ -625,16 +625,27 @@ describe('the memory.search tool and the prompt-time recall', () => {
       if (Date.now() > until) throw new Error('Fixture timeout: ' + JSON.stringify(app.store.all('SELECT status,result_summary FROM tasks')));
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
-    const [text, exact] = app.store.all("SELECT result_json FROM tool_calls WHERE task_id=? AND tool_name='memory.search' ORDER BY created_at,rowid", task).map((row) => JSON.parse(String(row.result_json)) as { documents: Array<{ title: string }>; messages: unknown[]; episodes: Array<{ title: string }>; semantic: { status: string; facts: Array<{ text: string }> } });
-    expect(text.documents.map((item) => item.title)).toEqual(['上线手册']);
-    expect(text.episodes.map((item) => item.title)).toEqual(['上线复盘']);
-    expect(text.semantic.status).toBe('available');
-    expect(text.semantic.facts.map((fact) => fact.text)).toEqual(['周五晚上上线东京服务器，之后通知运维']);
+    const [text, exact] = app.store.all("SELECT result_json FROM tool_calls WHERE task_id=? AND tool_name='memory.search' ORDER BY created_at,rowid", task).map((row) => JSON.parse(String(row.result_json)) as {
+      hits?: Array<{ ref: string; title: string; date: string; source: string; conclusion: string }>;
+      hint?: string;
+      documents?: Array<{ title: string }>;
+      messages: unknown[];
+      episodes?: Array<{ title: string }>;
+      semantic?: { status: string; facts: Array<{ text: string }> };
+    });
+    expect(text.hits).toBeDefined();
+    expect(text.hits!.length).toBeLessThanOrEqual(5);
+    expect(text.hits!.map((item) => item.title)).toEqual(expect.arrayContaining(['上线手册', '上线复盘', '发布步骤']));
+    expect(text.hits!.slice(0, 2).map((item) => item.title).sort()).toEqual(['上线复盘', '发布步骤']);
+    expect(text.documents).toBeUndefined();
+    expect(text.episodes).toBeUndefined();
+    expect(text.semantic).toBeUndefined();
+    expect(text.hint).toBeTruthy();
     // Raw history search is unchanged (substring): it finds the user's own request.
     expect(text.messages).toMatchObject([{ content: '请查一下部署流程' }]);
     // An exact identifier is expanded as before, and ranks nothing.
     expect(exact.episodes).toEqual([]);
-    expect(exact.semantic.facts).toEqual([]);
+    expect(exact.semantic?.facts).toEqual([]);
     expect(exact.messages).toHaveLength(1);
     // The prompt-time recall of every model request went through the same pipeline, accounted to the task.
     expect(Number(app.store.get("SELECT COUNT(*) n FROM assistant_usage WHERE task_id=? AND purpose='embed'", task)!.n)).toBeGreaterThanOrEqual(2);

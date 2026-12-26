@@ -1,3 +1,4 @@
+import { BOT_TEAM_ROLES_MAX, type BotTeamRole } from "./bot-collaboration.ts";
 import { CLI_LIMITS, isCliEffort, isCliEngine, isCliModel, type CliEngine } from "./cli-agents.ts";
 
 // Shared by the broker validator, the device protocol and the task board.
@@ -45,6 +46,8 @@ export interface CliDispatchTarget {
 export interface CliDispatchConfig {
   primary: CliDispatchTarget;
   fallback: CliDispatchTarget | null;
+  /** Who does what when work takes several Agents. Empty or absent: the lead decides. */
+  team?: BotTeamRole[];
 }
 
 /** Workspace-scoped global fallback plus per-Bot overrides (`bots[botId]`). */
@@ -74,7 +77,30 @@ export function isDispatchTargetEmpty(target: CliDispatchTarget | null | undefin
 
 export function isDispatchConfigEmpty(config: CliDispatchConfig | null | undefined): boolean {
   if (!config) return true;
-  return isDispatchTargetEmpty(config.primary) && isDispatchTargetEmpty(config.fallback);
+  return !config.team?.length && isDispatchTargetEmpty(config.primary) && isDispatchTargetEmpty(config.fallback);
+}
+
+export const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy", "pi"];
+
+/** Strict on writes and tool calls. Never turn a malformed roster into a partial dispatch. */
+export function validateDispatchTeam(value: unknown): BotTeamRole[] {
+  if (!Array.isArray(value) || value.length > BOT_TEAM_ROLES_MAX) throw new Error(`team 须为数组，最多 ${BOT_TEAM_ROLES_MAX} 个角色`);
+  const names = new Set<string>();
+  return Array.from(value, (member: unknown) => {
+    if (!member || typeof member !== "object" || Array.isArray(member)) throw new Error("team 角色格式无效");
+    const row = member as Record<string, unknown>;
+    const role = typeof row.role === "string" ? row.role.trim() : "";
+    if (!role || Array.from(role).length > 12 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(role)) throw new Error("角色名须为 1–12 字的单行文字");
+    if (names.has(role)) throw new Error(`角色「${role}」重复`);
+    names.add(role);
+    const engine = row.engine;
+    if (!isCliEngine(engine) || !SUPPORTED_TEAM_ENGINES.includes(engine)) throw new Error(`角色「${role}」不支持该协作引擎`);
+    const model = typeof row.model === "string" ? row.model.trim() : row.model ?? "";
+    const effort = typeof row.effort === "string" ? row.effort.trim() : row.effort ?? "";
+    if (model !== "" && !isCliModel(model)) throw new Error(`角色「${role}」模型名称格式无效`);
+    if (effort !== "" && !isCliEffort(engine, effort)) throw new Error(`角色「${role}」的 ${engine} 不支持该思考强度`);
+    return { role, engine, model, effort };
+  });
 }
 
 export function parseDispatchTarget(value: unknown): CliDispatchTarget {
@@ -93,13 +119,15 @@ export function parseDispatchConfig(value: unknown): CliDispatchConfig {
   if (!value || typeof value !== "object") return emptyDispatchConfig();
   const raw = value as Record<string, unknown>;
   // Tolerate legacy flat `{ engine, model, effort }` objects.
-  if (!("primary" in raw) && !("fallback" in raw)) {
-    return { primary: parseDispatchTarget(raw), fallback: null };
-  }
-  const primary = parseDispatchTarget(raw.primary);
+  const primary = parseDispatchTarget("primary" in raw || "fallback" in raw ? raw.primary : raw);
   const parsedFallback = raw.fallback ? parseDispatchTarget(raw.fallback) : null;
   const fallback = parsedFallback && parsedFallback.engine ? parsedFallback : null;
-  return { primary, fallback };
+  const config: CliDispatchConfig = { primary, fallback };
+  if (raw.team !== undefined) {
+    try { config.team = validateDispatchTeam(raw.team); }
+    catch { /* Preserve usable legacy targets when the stored roster is corrupt. */ }
+  }
+  return config;
 }
 
 export function parseDispatchDefaults(value: unknown): CliDispatchDefaults {
@@ -121,6 +149,15 @@ export interface ResolvedDispatchCandidate extends CliDispatchTarget {
   isFallback: boolean;
 }
 
+/** Device and roster overrides are independent. */
+export function resolveDispatchConfig(defaults: CliDispatchDefaults, botId: string): CliDispatchConfig {
+  const override = defaults.bots[botId];
+  const target = override && (!isDispatchTargetEmpty(override.primary) || !isDispatchTargetEmpty(override.fallback))
+    ? override : defaults.global;
+  const team = override?.team?.length ? override.team : defaults.global.team;
+  return { primary: target.primary, fallback: target.fallback, ...(team?.length ? { team } : {}) };
+}
+
 /** Returns ordered `cli.start` candidates: `[primary]` or `[primary, fallback]`.
  * Precedence: explicit > Bot override > global fallback.
  * Never carries `model` or `effort` across a different `engine`, and skips
@@ -130,8 +167,7 @@ export function resolveDispatchCandidates(
   botId: string,
   explicit?: { deviceId?: string; engine?: CliEngine; model?: string; effort?: string },
 ): ResolvedDispatchCandidate[] {
-  const override = defaults.bots[botId];
-  const winner = override && !isDispatchConfigEmpty(override) ? override : defaults.global;
+  const winner = resolveDispatchConfig(defaults, botId);
   const primaryDevice = explicit?.deviceId ?? winner.primary.deviceId;
   const primaryEngine = explicit?.engine ?? winner.primary.engine;
   const sameEngine = primaryEngine !== null && winner.primary.engine === primaryEngine;

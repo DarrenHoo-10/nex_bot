@@ -231,17 +231,19 @@ public struct CliDevice: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var name: String
     public var online: Bool
+    public var wakeable: Bool
     public var cliAgents: CliCapability?
     public var accounts: [CliAccountView]?
-    public init(id: String, name: String, online: Bool, cliAgents: CliCapability? = nil, accounts: [CliAccountView]? = nil) {
-        self.id = id; self.name = name; self.online = online; self.cliAgents = cliAgents; self.accounts = accounts
+    public init(id: String, name: String, online: Bool, wakeable: Bool = false, cliAgents: CliCapability? = nil, accounts: [CliAccountView]? = nil) {
+        self.id = id; self.name = name; self.online = online; self.wakeable = wakeable; self.cliAgents = cliAgents; self.accounts = accounts
     }
-    enum CodingKeys: String, CodingKey { case id, name, online, cliAgents, accounts }
+    enum CodingKeys: String, CodingKey { case id, name, online, wakeable, cliAgents, accounts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         online = try c.decode(Bool.self, forKey: .online)
+        wakeable = (try? c.decodeIfPresent(Bool.self, forKey: .wakeable)) ?? false
         cliAgents = try? c.decodeIfPresent(CliCapability.self, forKey: .cliAgents)
         accounts = (try? c.decodeIfPresent(LossyList<CliAccountView>.self, forKey: .accounts))?.values
     }
@@ -299,6 +301,8 @@ public struct CliPasteRange: Codable, Hashable, Sendable {
         for range in ranges {
             guard range.start >= 0, range.length > 0, range.start <= size - range.length,
                   let span = Range(NSRange(location: range.start, length: range.length), in: text),
+                  // Foundation can return a UTF-16 offset inside an emoji. Keep the original message intact.
+                  String.Index(span.lowerBound, within: text) != nil, String.Index(span.upperBound, within: text) != nil,
                   span.lowerBound >= end else { return (text, []) }
             parts.append(String(text[end..<span.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
             pastes.append(String(text[span]))
@@ -546,6 +550,7 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var summary: String
     public var reviewReason: String?
     public var mobileTitle: String?
+    public var mobileSubtitle: String?
     public var mobilePreview: String?
     /// The tool's arguments in full, when the computer sent them.
     public var detail: String?
@@ -892,13 +897,23 @@ public struct CliSendResult: Decodable, Sendable {
     public let messageId: String?
     let turn: Int?
     let started: Bool?
-    let status: String?
+    public let status: String?
     let delivery: String?
     public let nativeQueued: Bool?
     /// An idle Claude session on the computer did not take the message in: Claude holds it for approval there.
     public let held: Bool?
+    public let errorCode: String?
+    public let errorMessage: String?
     public var dispatched: Bool { status == nil || status == "sent" || status == "confirmed" }
     public var enqueued: Bool { status == "pending" || status == "claimed" }
+    public var failureMessage: String? {
+        let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let code = errorCode, let standard = CliErrorText.byCode[code] {
+            return FailureText.message(detail, fallback: standard)
+        }
+        guard !detail.isEmpty else { return nil }
+        return FailureText.message(detail, fallback: "发送失败")
+    }
     /// What the composer says after a send that Claude is holding.
     public static let heldNote = "Claude 尚未收下，可能需在电脑上批准"
 }
@@ -926,14 +941,24 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public var errorCode: String? = nil
     public var errorMessage: String? = nil
 
+    public func failureBadgeText(codex: Bool) -> String {
+        let fallback = (codex && errorCode == "read_only")
+            ? "Codex 未就绪"
+            : (errorCode.flatMap { $0 == "unknown" ? nil : CliErrorText.byCode[$0] } ?? "发送失败")
+        let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !detail.isEmpty else { return fallback }
+        return FailureText.message(detail, fallback: fallback)
+    }
+
     /// A harness may wrap pasted text or record the signed URL used to deliver a private image.
     public static func echoText(_ text: String) -> String {
-        var body = CliTranscript.unwrapPastedContent(text)
+        var body = CliTranscript.stripLeadingMemoryContext(CliTranscript.unwrapPastedContent(text))
         if body.contains("?ticket=") {
             body = body.replacingOccurrences(of: #"https?://[^/\s()\"'<>]+(/api/cli-agents/images/[0-9a-fA-F-]{36})\?ticket=[0-9]+\.[0-9a-f]{64}"#,
                                              with: "$1", options: .regularExpression)
         }
-        return body.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        // For comparison only: a terminal can wrap the message or drop a line break.
+        return body.split(whereSeparator: \.isWhitespace).joined()
     }
 }
 public struct CliSessionQueue: Decodable, Equatable, Sendable {
@@ -996,7 +1021,7 @@ public enum CliServerMessage: Sendable {
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
     case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
     case suggestion(key: CliSessionKey, suggestion: CliSuggestion)
-    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int)
+    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int, mobileCompletions: [CliAttentionView] = [])
     case pong
 
     private struct Envelope: Decodable { let type: String }
@@ -1012,7 +1037,7 @@ public enum CliServerMessage: Sendable {
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
     private struct SuggestionBody: Decodable { let key: String; let text: String; let id: String?; let turnId: String?; let source: String? }
-    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
+    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int; let mobileCompletions: LossyList<CliAttentionView>? }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
     private struct AccountsBody: Decodable { let deviceId: String; let accounts: LossyList<CliAccountView> }
     private struct AuthBody: Decodable { let flow: CliAuthFlowView }
@@ -1068,7 +1093,12 @@ public enum CliServerMessage: Sendable {
         }
         case "attention":
             guard let b = body(AttentionBody.self), b.needsYou >= 0, b.unread >= 0 else { return nil }
-            return .attention(sessions: b.sessions.values, needsYou: b.needsYou, unread: b.unread)
+            return .attention(
+                sessions: b.sessions.values,
+                needsYou: b.needsYou,
+                unread: b.unread,
+                mobileCompletions: b.mobileCompletions?.values ?? []
+            )
         case "pong": return .pong
         default: return nil
         }

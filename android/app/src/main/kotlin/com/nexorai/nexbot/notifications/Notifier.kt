@@ -1,5 +1,7 @@
 package com.nexorai.nexbot.notifications
 
+import com.nexorai.nexbot.ui.CompanionLook
+
 /** Local notifications a connected phone can announce while the process is alive. */
 interface Notifier {
     fun approval(botId: String, botName: String)
@@ -12,6 +14,7 @@ interface Notifier {
         accountDigest: String?,
         eventId: String? = null,
         preview: String? = null,
+        look: CompanionLook? = CompanionLook.Blue,
     ) = approval(botId, botName)
 
     fun reply(
@@ -21,6 +24,8 @@ interface Notifier {
         eventId: String? = null,
         preview: String? = null,
         urgent: Boolean = false,
+        look: CompanionLook? = CompanionLook.Blue,
+        report: Boolean = false,
     ) = reply(botId, botName)
 
     fun cliSession(

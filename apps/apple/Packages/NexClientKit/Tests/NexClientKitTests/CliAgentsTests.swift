@@ -25,6 +25,16 @@ func cliRequest(_ id: String = "r1", key: String = "d1:claude:s1", kind: CliRequ
 }
 
 final class CliAgentsTests: XCTestCase {
+    func testHarnessInstallRequiresExplicitDeviceSupport() throws {
+        var row: [String: Any] = ["engine": "codex", "installed": false, "canUpgrade": true, "running": 0]
+        XCTAssertNil(try decode(CliHarnessStatus.self, row).canInstall)
+        XCTAssertNil(try decode(CliHarnessStatus.self, row).updateAvailable)
+        row["updateAvailable"] = false
+        XCTAssertEqual(try decode(CliHarnessStatus.self, row).updateAvailable, false)
+        row["canInstall"] = true
+        XCTAssertEqual(try decode(CliHarnessStatus.self, row).canInstall, true)
+    }
+
     func testAutoApprovalUsesWorkspaceRulesAndProviderSelection() throws {
         let defaults = try decode(AutoApprovalSettings.self, ["enabled": false, "selection": NSNull(), "available": true,
                                                                "script": "", "defaultScript": "default", "version": 0] as [String: Any])
@@ -45,6 +55,7 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(result.pastes, ["  粘贴"])
         XCTAssertEqual(CliTranscript.parseSentAnnotations(result.text).text, "🙂")
         XCTAssertEqual(CliPasteRange.split(text, ranges: [.init(start: 1, length: 3)]).text, text)
+        XCTAssertEqual(CliPasteRange.split(text, ranges: [.init(start: 0, length: 1)]).text, text)
     }
 
     func testCommandCatalogKeepsCommandAndSkillInvocationSeparate() throws {
@@ -97,6 +108,52 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(blocks[2], .notice(id: "e2", level: .error, text: "电脑离线"))
         XCTAssertFalse(CliTranscript.isCommandRecord("what does <command-name> mean?"))
         XCTAssertEqual(CliTranscript.modelFailureReason("API Error: 529 {\"type\":\"overloaded_error\"}"), "模型服务暂时不可用")
+        XCTAssertEqual(CliTranscript.modelFailureReason("Connection error."), "连接不上模型服务")
+        XCTAssertEqual(CliTranscript.modelFailureReason("API Error: 403 Request not allowed"), "模型服务拒绝了当前网络，请检查代理")
+        XCTAssertEqual(CliTranscript.modelFailureReason("HTTP 500: boom"), "模型服务暂时不可用")
+        XCTAssertEqual(CliTranscript.modelFailureReason("Request timed out"), "模型服务响应超时")
+    }
+
+    func testTranscriptFoldsRepeatedErrorsAndHidesRecoveredErrorsIntoDetails() {
+        let grouped = CliTranscript.group([
+            CliItem(id: "u1", ts: 1, kind: .user, text: "查一下"),
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "Connection error.", level: .error),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "ECONNRESET: Connection error.", level: .error),
+            CliItem(id: "e3", ts: 4, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+            CliItem(id: "e4", ts: 5, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+        ])
+        XCTAssertEqual(grouped.map(\.id), ["u1", "e1", "e3"])
+        XCTAssertEqual(grouped[1], .notice(id: "e1", level: .error, text: "模型调用失败：连接不上模型服务（×2）"))
+        XCTAssertEqual(grouped[2], .notice(id: "e3", level: .error, text: "任务未能完成，请稍后再试。（×2）"))
+
+        let legacy = CliTranscript.conversation([
+            CliItem(id: "u1", ts: 1, kind: .user, text: "优化性能"),
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error),
+            CliItem(id: "t1", ts: 4, kind: .tool, name: "Bash", input: "ls", status: .ok),
+            CliItem(id: "a1", ts: 5, kind: .assistant, text: "已完成优化"),
+        ], active: false)
+        XCTAssertEqual(legacy.first?.items.map(\.id), ["u1", "a1"])
+        XCTAssertEqual(legacy.first?.localDetails?.map(\.id), ["e1", "e2", "t1"])
+
+        var head = CliItem(id: "u1", ts: 1, kind: .user, text: "优化性能", turnId: "t1")
+        head.turnInfo = CliTurnInfo(state: .ended, startedAt: 1, endedAt: 1000, hasDetails: true, revision: "r1")
+        let projectedEnded = CliTranscript.conversation([
+            head,
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t1"),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t1"),
+        ], active: false)
+        XCTAssertEqual(projectedEnded.first?.items.map(\.id), ["u1"])
+
+        var failedHead = CliItem(id: "u2", ts: 1, kind: .user, text: "进度如何了", turnId: "t2")
+        failedHead.turnInfo = CliTurnInfo(state: .failed, startedAt: 1, endedAt: 10, hasDetails: false, revision: "r2")
+        let projectedFailed = CliTranscript.conversation([
+            failedHead,
+            CliItem(id: "e1", ts: 2, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t2"),
+            CliItem(id: "e2", ts: 3, kind: .notice, text: "任务未能完成，请稍后再试。", level: .error, turnId: "t2"),
+        ], active: false)
+        XCTAssertEqual(projectedFailed.first?.items.map(\.id), ["u2", "e1"])
+        XCTAssertEqual(projectedFailed.first?.items.last?.text, "任务未能完成，请稍后再试。（×2）")
     }
 
     func testTranscriptUnwrapsPastedTextAndMarksReplyConclusions() {
@@ -958,6 +1015,29 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(store.shown(key, now: 0).map(\.id), ["approval", "async"])
     }
 
+    func testAsyncQuestionReceiptCanFollowResolutionWithoutReopeningOnReconnect() {
+        let key = "d1:codex:s1"
+        var question = cliRequest("codex-ask:s1:q", key: key)
+        question.kind = .question
+        question.tool = "request_user_input_async"
+        for (outcome, expected) in [("queued", CliCardState.queued), ("unknown", .unconfirmed), ("ok", .delivered)] {
+            var store = CliRequestStore()
+            store.setPending(key, [question])
+            store.resolve(key, question.id, by: .nexbot)
+            store.markAnswered(key, question.id, .allow, outcome: outcome)
+            store.setPending(key, [question])
+            XCTAssertTrue(store.pending(key, now: 0).isEmpty)
+            XCTAssertEqual(CliRequestStore.state(of: store.records[key]!.first!, now: 0), expected)
+            var retry = question
+            retry.createdAt += 1
+            var merged = store
+            merged.mergePending([retry])
+            store.setPending(key, [retry])
+            XCTAssertEqual(store.pending(key, now: 0).count, outcome == "unknown" ? 1 : 0)
+            XCTAssertEqual(merged.pending(key, now: 0), store.pending(key, now: 0))
+        }
+    }
+
     func testRequestStoreLifecycle() {
         var store = CliRequestStore()
         let a = cliRequest("a"), b = cliRequest("b")
@@ -1329,6 +1409,44 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliTranscript.summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar"), "请按注释修改 · 1 条注释")
     }
 
+    func testParseLeadingMemoryContext() {
+        let raw = """
+        <nexbot-memory-context>
+        ## NexBot 自动召回记忆（nex_bot）
+        - [decision] 「进行中」状态应使用亮绿色。：「进行中」状态应使用亮绿色。
+        - [rule] 提交只做静态检查：严禁在此阶段构建。
+        - [知识库:cli-render] 渲染管线：先剥离记忆再渲染气泡
+        </nexbot-memory-context>
+
+        1、设备在线标识应该是亮绿色
+        """
+        let parsed = CliTranscript.parseLeadingMemoryContext(raw)
+        XCTAssertEqual(parsed.text, "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(parsed.memory?.mode, .recall)
+        XCTAssertEqual(parsed.memory?.heading, "自动召回记忆")
+        XCTAssertEqual(parsed.memory?.project, "nex_bot")
+        XCTAssertEqual(parsed.memory?.items, [
+            CliRecalledMemoryItem(kind: .decision, kindLabel: "决策", title: "「进行中」状态应使用亮绿色。", snippet: ""),
+            CliRecalledMemoryItem(kind: .rule, kindLabel: "规范", title: "提交只做静态检查", snippet: "严禁在此阶段构建。"),
+            CliRecalledMemoryItem(kind: .kb, kindLabel: "知识库", kbSlug: "cli-render", title: "渲染管线", snippet: "先剥离记忆再渲染气泡"),
+        ])
+        XCTAssertEqual(CliTranscript.summarizeUserMessage(raw), "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(CliTurnText.request(raw), "1、设备在线标识应该是亮绿色")
+        XCTAssertEqual(CliQueuedEntry.echoText(raw), "1、设备在线标识应该是亮绿色")
+        // The terminal lost a line break: still the same message.
+        XCTAssertEqual(CliQueuedEntry.echoText("第一行\n第二行"), CliQueuedEntry.echoText("第一行第二行"))
+
+        let wrapped = "<pasted_content id=\"1\"><nexbot-memory-context>\n## NexBot 项目记忆摘要（nex_bot）\n- [observation] 转义标签：内部含 <\\/nexbot-memory-context> 文本\n</nexbot-memory-context>\n\n真正的问题</pasted_content>"
+        let parsedWrapped = CliTranscript.parseLeadingMemoryContext(wrapped)
+        XCTAssertEqual(parsedWrapped.text, "真正的问题")
+        XCTAssertEqual(parsedWrapped.memory?.mode, .index)
+        XCTAssertEqual(parsedWrapped.memory?.items.first?.snippet, "内部含 </nexbot-memory-context> 文本")
+
+        let mid = "这里提到了 <nexbot-memory-context> 标签"
+        XCTAssertNil(CliTranscript.parseLeadingMemoryContext(mid).memory)
+        XCTAssertEqual(CliTranscript.stripLeadingMemoryContext(mid), mid)
+    }
+
     func testAutomationPauseRoutesAndProtocolDecoding() async throws {
         final class PauseBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -1410,6 +1528,38 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertNotEqual(run1.strippingLiveStats(), runAlertChanged.strippingLiveStats())
     }
 
+    #if os(macOS)
+    @MainActor
+    func testMacDirectoryIgnoresLiveMetricsButTracksDisplayChanges() {
+        let core = StubCore()
+        let model = CliAgentsModel(client: { core.client(token: "tok") })
+        var session = cliSession(state: .running, title: "A")
+        model.handle(.message(.list(devices: [], sessions: [session])))
+        nonisolated(unsafe) var changed = false
+        withObservationTracking {
+            _ = model.macDirectoryDisplaySessions
+        } onChange: {
+            changed = true
+        }
+
+        session.context = CliContextUsage(used: 256, window: 1024)
+        session.telemetry = CliSessionTelemetry(liveTps: 37, streaming: true)
+        model.handle(.message(.listDelta(upserts: [session], removes: [], devices: nil, summarySettingsChanged: false)))
+        XCTAssertFalse(changed)
+        XCTAssertEqual(model.displaySession(for: session.key)?.telemetry?.liveTps, 37)
+        XCTAssertEqual(model.displaySession(for: session.key)?.context?.used, 256)
+
+        session.title = "B"
+        session.state = .waiting
+        model.handle(.message(.listDelta(upserts: [session], removes: [], devices: nil, summarySettingsChanged: false)))
+        XCTAssertTrue(changed)
+        XCTAssertEqual(model.macDirectoryDisplaySessions.first?.title, "B")
+        XCTAssertEqual(model.macDirectoryDisplaySessions.first?.state, .waiting)
+        model.handle(.message(.listDelta(upserts: [], removes: [session.key], devices: nil, summarySettingsChanged: false)))
+        XCTAssertTrue(model.macDirectoryDisplaySessions.isEmpty)
+    }
+    #endif
+
     @MainActor
     func testModelPerKeyObservationIsolatesUnrelatedSessionAndTeamStats() {
         let core = StubCore()
@@ -1476,5 +1626,65 @@ final class CliAgentsTests: XCTestCase {
         let run3 = CliTeamRunView(id: "r1", leadKey: keyA, status: .active, workers: [wDone], createdAt: 100, updatedAt: 4000)
         model.handle(.message(.team(runs: nil, run: run3)))
         XCTAssertTrue(invalidatedA)
+    }
+
+    func testReconnectSnapshotGuardsEmptyAndStaleProjectedSnapshots() {
+        let older = CliItem(id: "u0", ts: 1, kind: .user, text: "更早的提问", seq: 100, turnId: "t0")
+        let anchor = CliItem(id: "u1", ts: 2, kind: .user, text: "当前提问", seq: 200, turnId: "t1")
+        let reply = CliItem(id: "a1", ts: 3, kind: .assistant, text: "当前回复", seq: 250, turnId: "t1")
+        let newer = CliItem(id: "u2", ts: 4, kind: .user, text: "更新的实时提问", seq: 300, turnId: "t2")
+        let state = CliTranscript.SyncState(epoch: 2, items: [older, anchor, reply, newer], more: false)
+
+        // Incomplete empty snapshot at the same or unknown epoch must not clear visible items.
+        XCTAssertEqual(CliTranscript.applySnapshot(state, items: [], more: false, epoch: 2), state)
+        XCTAssertEqual(CliTranscript.applySnapshot(state, items: [], more: false, epoch: nil), state)
+
+        // Delayed strictly-older projected snapshot must not drop newer live turns.
+        let delayedOlder = CliItem(id: "u-old", ts: 0, kind: .user, text: "延迟旧快照", seq: 50, turnId: "t-old")
+        XCTAssertEqual(CliTranscript.applySnapshot(state, items: [delayedOlder], more: true, epoch: 2), state)
+
+        // Overlapping same-epoch snapshot preserves earlier loaded pages (even when more == false) and newer live turns.
+        let updatedAnchor = CliItem(id: "u1-fresh", ts: 2, kind: .user, text: "当前提问", seq: 200, turnId: "t1")
+        let merged = CliTranscript.applySnapshot(state, items: [updatedAnchor], more: false, epoch: 2)
+        XCTAssertEqual(merged.items.map(\.id), ["u0", "u1-fresh", "u2"])
+        XCTAssertFalse(merged.more)
+
+        // Strictly higher epoch is an authoritative rewind/reset and replaces cleanly even when empty.
+        let rewound = CliTranscript.applySnapshot(state, items: [], more: false, epoch: 3)
+        XCTAssertEqual(rewound.epoch, 3)
+        XCTAssertTrue(rewound.items.isEmpty)
+    }
+
+    func testReconcilePendingReplacesOpenCardsAndPreservesClosedReceipts() {
+        let key1 = "d1:claude:s1"
+        let key2 = "d1:codex:s2"
+        let gone = cliRequest("gone", key: key1)
+        let still = cliRequest("still", key: key1)
+        let answered = cliRequest("answered", key: key1)
+        let fresh = cliRequest("fresh", key: key1)
+        var asyncCard = cliRequest("codex-ask:1", key: key2, kind: .question)
+        asyncCard.tool = "request_user_input_async"
+
+        var store = CliRequestStore()
+        store.setPending(key1, [gone, still, answered])
+        store.markAnswered(key1, answered.id, .allow)
+        store.setPending(key2, [asyncCard])
+        store.resolve(key2, asyncCard.id, by: .nexbot)
+        store.markAnswered(key2, asyncCard.id, .allow, outcome: "unknown")
+
+        var reissued = asyncCard
+        reissued.createdAt += 10
+        store.reconcilePending([still, fresh, reissued])
+
+        XCTAssertEqual(store.pending(key1, now: 0).map(\.id), ["still", "fresh"])
+        XCTAssertEqual(store.records[key1]?.first?.id, "answered")
+        XCTAssertEqual(store.records[key1]?.first?.closed, true)
+        XCTAssertEqual(store.pending(key2, now: 0).map(\.id), [asyncCard.id])
+
+        // Authoritative empty list drops open cards across sessions while preserving local closed receipts.
+        store.reconcilePending([])
+        XCTAssertTrue(store.pending(key1, now: 0).isEmpty)
+        XCTAssertEqual(store.records[key1]?.map(\.id), ["answered"])
+        XCTAssertNil(store.records[key2])
     }
 }

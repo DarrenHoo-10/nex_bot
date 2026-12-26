@@ -10,6 +10,19 @@ function commands(queued: () => string, version = "codex-cli 0.172.0", usage = h
 }
 
 describe("Codex native queue for an owned terminal", () => {
+  it("observes a rejected version probe even when spawning queue help throws synchronously", async () => {
+    const guard = vi.fn(async () => 3000), onFallback = vi.fn();
+    const run = vi.fn((_file: string, args: string[]) => {
+      const denied = Object.assign(new Error("spawn EPERM"), { code: "EPERM" });
+      if (args[0] === "--version") return Promise.reject(denied);
+      throw denied;
+    });
+    expect(await tryManagedCodexQueue({ ...target, onFallback }, guard, run)).toBe(false);
+    expect(onFallback).toHaveBeenCalledWith("probe");
+    expect(guard).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it("enqueues once for the exact owner without opening a turn, invoking a shell or touching its composer", async () => {
     const run = commands(() => ack), guard = vi.fn(async () => 5500);
     expect(await tryManagedCodexQueue(target, guard, run)).toBe(true);
@@ -35,8 +48,10 @@ describe("Codex native queue for an owned terminal", () => {
   });
 
   it.each(["old consumer", "prerelease 0.172", "different version", "no queue", "cmd shim", "not a native id"])('does not write with %s', async (condition) => {
-    const run = commands(() => { throw Error("unexpected write"); }, condition === "different version" ? "codex-cli 0.162.1" : undefined, condition === "no queue" ? "Unknown subcommand" : undefined);
     const input = { ...target, ...(condition === "old consumer" && { version: "0.162.1" }), ...(condition === "prerelease 0.172" && { version: "0.172.0-alpha.1" }), ...(condition === "cmd shim" && { file: "C:\\bin\\codex.cmd" }), ...(condition === "not a native id" && { threadId: "a session name" }) };
+    // Probe the actual old consumer. A stale session version with a new executable is supported below.
+    const installed = condition === "different version" ? "0.162.1" : input.version;
+    const run = commands(() => { throw Error("unexpected write"); }, "codex-cli " + installed, condition === "no queue" ? "Unknown subcommand" : undefined);
     const guard = vi.fn(async () => 1000);
     expect(await tryManagedCodexQueue(input, guard, run)).toBe(false);
     expect(guard).not.toHaveBeenCalled();

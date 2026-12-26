@@ -31,6 +31,8 @@ import { ZcodeScanner, type ZcodeScannerOptions } from "./zcode.ts";
 export interface SessionsDiff {
   /** true for the first report and after resync(): `upserts` is every session and `removes` is empty */
   full: boolean;
+  /** false when the scan producing this diff encountered errors (never authoritative for deletions, S1.06). */
+  ok: boolean;
   upserts: CliSessionWire[];
   removes: CliSessionRef[];
 }
@@ -59,6 +61,12 @@ export interface SessionDiscoveryOptions {
   /** sessions that run in a nex_bot terminal: ref to herdr-core terminal address */
   nexbotTerminals?: () => ReadonlyMap<string, string>;
   terminalEffort?: (address: string) => string | undefined;
+  /** NexBot is changing this session's model or effort, so Claude's own dialog is open with nothing for the user to do. */
+  changingSettings?: (ref: string) => boolean;
+  /** Active or paused collaboration lead refs prioritized inside `MAX_SESSIONS` without displacing other live rows. */
+  activeLeadRefs?: () => ReadonlySet<CliSessionRef>;
+  /** Maximum rows retained per snapshot (defaults to MAX_SESSIONS; tests may pass a smaller cap). */
+  maxSessions?: number;
   /** Codex threads loaded in a shared app-server daemon, per CODEX_HOME: `threads` is the last known
    * set (undefined: no daemon), `refresh` asks the daemon again. Never starts one. */
   codexDaemon?: {
@@ -120,6 +128,7 @@ export class SessionDiscovery {
     const allCodexHomes = [...new Set([...this.baseCodexHomes, ...(options.extraCodexHomes ?? [])])];
     const codexOpts: CodexScannerOptions = {
       ...options.codex,
+      includeIds: () => this.activeLeadIdsFor("codex"),
       onError: (error) => { options.codex?.onError?.(error); this.fail(error); },
     };
     this.scanners = allCodexHomes.map((home) => new CodexScanner(home, codexOpts));
@@ -134,6 +143,15 @@ export class SessionDiscovery {
   /** Claude Desktop roots configured for this discovery instance (empty in hermetic tests). */
   claudeDesktopRoots(): readonly string[] {
     return this.desktopRoots;
+  }
+
+  private activeLeadIdsFor(engine: "claude" | "codex"): Set<string> {
+    const out = new Set<string>();
+    const prefix = `${engine}:`;
+    for (const ref of this.options.activeLeadRefs?.() ?? []) {
+      if (ref.startsWith(prefix)) out.add(ref.slice(prefix.length));
+    }
+    return out;
   }
 
   /** Dynamically merge scanned Claude/Codex directories when accounts are added or removed. */
@@ -152,6 +170,7 @@ export class SessionDiscovery {
       for (const home of this.codex.keys()) if (!keep.has(home)) this.codex.delete(home);
       const codexOpts: CodexScannerOptions = {
         ...this.options.codex,
+        includeIds: () => this.activeLeadIdsFor("codex"),
         onError: (error) => { this.options.codex?.onError?.(error); this.fail(error); },
       };
       this.scanners = merged.map((home) => byHome.get(home) ?? new CodexScanner(home, codexOpts));
@@ -169,7 +188,12 @@ export class SessionDiscovery {
   async start(): Promise<void> {
     if (!this.stopped) return;
     this.stopped = false;
-    await this.refresh({ flush: true });
+    try {
+      await this.refresh({ flush: true });
+    } catch (error) {
+      this.stopped = true;
+      throw error;
+    }
     if (this.stopped) return;
     this.liveTimer = setInterval(() => void this.scanLiveRound(), this.options.liveMs ?? SCAN_LIVE_MS);
     this.historyTimer = setInterval(() => void this.scanHistoryRound(), this.options.historyMs ?? SCAN_HISTORY_MS);
@@ -196,6 +220,16 @@ export class SessionDiscovery {
     return row ? toWire(row, this.options.resolveAccountId) : null;
   }
 
+  /** Device-only session rows (includes local process metadata that never goes to Core). */
+  localRows(): LocalSession[] {
+    return [...this.rows.values()];
+  }
+
+  /** One device-only session row, or null when absent from the list. */
+  localRow(ref: string): LocalSession | null {
+    return this.rows.get(ref) ?? null;
+  }
+
   /** Recomputes the list from the scans already done (the nex_bot terminal map
    * changed) and reports the difference, at once with `flush`. */
   reapply(options: { flush?: boolean } = {}): void {
@@ -203,6 +237,27 @@ export class SessionDiscovery {
     if (this.stopped || !this.scanned) return;
     this.recompute();
     this.schedule(options.flush === true);
+  }
+
+  /** Claude's own status of a session as last read, before anything NexBot adds to it. */
+  claudeLive(nativeId: string): LiveClaudeSession | undefined {
+    for (const sessions of this.live.values()) {
+      const found = sessions.find((session) => session.sessionId === nativeId);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  /** Reads that status again. A scan already under way may still store the previous one, so it goes first. */
+  async readClaudeLive(nativeId: string): Promise<LiveClaudeSession | undefined> {
+    await this.liveBusy;
+    const dir = this.claudeDirs.find((d) => this.live.get(d)?.some((session) => session.sessionId === nativeId));
+    if (dir === undefined) return undefined;
+    const sessions = await scanLive(dir, this.options.claudeLive);
+    const found = sessions.find((session) => session.sessionId === nativeId);
+    // Missing can also mean the file was read while Claude was writing it: leave that to the regular scan.
+    if (found) this.live.set(dir, sessions);
+    return found;
   }
 
   /** The session file on this computer, or null when there is none. */
@@ -246,6 +301,8 @@ export class SessionDiscovery {
   /** The next report is a full one (after the link to Core was re-established). */
   resync(): void {
     this.forceFull = true;
+    // Never emit an empty/incomplete snapshot before the initial scan completes or when the last scan had errors (S1.06).
+    if (!this.scanned || !this.lastRefreshOk) return;
     this.schedule(true);
   }
 
@@ -256,7 +313,7 @@ export class SessionDiscovery {
   private lastMergedCount = 0;
 
   get lastRefreshOk(): boolean {
-    return !this.lastRefreshHadError;
+    return !this.lastRefreshHadError && !this.liveRoundHadError && !this.historyRoundHadError;
   }
 
   /** Runs the live and history scans now and returns whether this refresh
@@ -269,12 +326,13 @@ export class SessionDiscovery {
     await this.scanHistoryRound(false);
     const historyErr = this.historyRoundHadError;
     await this.warmRoots();
+    this.recompute();
     const hadError = this.totalScanErrors !== errorsBefore || liveErr || historyErr;
     this.lastRefreshHadError = hadError;
     this.scanned = true;
-    this.recompute();
     this.schedule(options.flush === true);
-    return { ok: !hadError, truncated: this.lastMergedCount > MAX_SESSIONS || this.rows.size >= MAX_SESSIONS };
+    const maxSessions = this.options.maxSessions ?? MAX_SESSIONS;
+    return { ok: !hadError, truncated: this.lastMergedCount > maxSessions || this.rows.size >= maxSessions };
   }
 
   /** Runs the live and history scans now. With `flush` the diff is reported
@@ -303,7 +361,7 @@ export class SessionDiscovery {
     const errorsBefore = this.totalScanErrors;
     const run = (async () => {
       await Promise.all([
-        this.options.codexDesktopQueue?.refresh(),
+        this.options.codexDesktopQueue?.refresh().catch((error) => this.fail(error)),
         ...this.pluggableSources().map((source) => source.scan().catch((error) => this.fail(error))),
         ...this.claudeDirs.map(async (dir) => {
           try {
@@ -375,10 +433,11 @@ export class SessionDiscovery {
         this.fail(error);
       }
       const sidebar = desktopAlwaysListed(this.desktopIndex);
+      const activeClaudeLeads = [...this.activeLeadIdsFor("claude")];
       await Promise.all(
         this.claudeDirs.map(async (dir) => {
           try {
-            const include = [...(this.live.get(dir) ?? []).map((l) => l.sessionId), ...sidebar];
+            const include = [...(this.live.get(dir) ?? []).map((l) => l.sessionId), ...sidebar, ...activeClaudeLeads];
             this.history.set(dir, await scanHistory(dir, { now: this.now(), include, onError: (error) => this.fail(error) }));
           } catch (error) {
             this.fail(error);
@@ -484,18 +543,40 @@ export class SessionDiscovery {
         if (next.route?.via !== "inbox") delete next.route;
         // a session in a live nex_bot terminal is not stopped, whatever its files say
         if (next.state === "stopped") next.state = "idle";
+        if (this.options.changingSettings?.(ref)) {
+          next.state = "running";
+          delete next.waitingFor;
+        }
         delete next.writerUnknown;
         merged.set(ref, next);
       }
     }
 
+    const maxSessions = this.options.maxSessions ?? MAX_SESSIONS;
     this.lastMergedCount = merged.size;
-    // newest first; live non-archived sessions are never dropped, then non-archived stopped, then archived
+    const activeLeads = this.options.activeLeadRefs?.() ?? new Set<CliSessionRef>();
+    // newest first; live non-archived sessions are never displaced, then active collaboration leads, then non-archived stopped, then archived
     const sorted = [...merged.entries()].sort((a, b) => b[1].lastActivityAt - a[1].lastActivityAt);
-    const live = sorted.filter(([, row]) => !row.archived && row.state !== "stopped");
-    const stopped = sorted.filter(([, row]) => !row.archived && row.state === "stopped").slice(0, Math.max(0, MAX_SESSIONS - live.length));
-    const archived = sorted.filter(([, row]) => row.archived === true).slice(0, Math.max(0, MAX_SESSIONS - live.length - stopped.length));
-    const kept = new Map([...live, ...stopped, ...archived].sort((a, b) => b[1].lastActivityAt - a[1].lastActivityAt).slice(0, MAX_SESSIONS));
+    const allLive = sorted.filter(([, row]) => !row.archived && row.state !== "stopped");
+    const live = allLive.length <= maxSessions
+      ? allLive
+      : [
+          ...allLive.filter(([ref]) => activeLeads.has(ref as CliSessionRef)),
+          ...allLive.filter(([ref]) => !activeLeads.has(ref as CliSessionRef)),
+        ].slice(0, maxSessions);
+    const liveRefs = new Set(live.map(([ref]) => ref));
+    const afterLiveBudget = Math.max(0, maxSessions - live.length);
+    const pinnedLeads = sorted
+      .filter(([ref]) => !liveRefs.has(ref) && activeLeads.has(ref as CliSessionRef))
+      .slice(0, afterLiveBudget);
+    const pinnedRefs = new Set(pinnedLeads.map(([ref]) => ref));
+    const stopped = sorted
+      .filter(([ref, row]) => !row.archived && row.state === "stopped" && !pinnedRefs.has(ref))
+      .slice(0, Math.max(0, afterLiveBudget - pinnedLeads.length));
+    const archived = sorted
+      .filter(([ref, row]) => row.archived === true && !pinnedRefs.has(ref))
+      .slice(0, Math.max(0, afterLiveBudget - pinnedLeads.length - stopped.length));
+    const kept = new Map([...live, ...pinnedLeads, ...stopped, ...archived].sort((a, b) => b[1].lastActivityAt - a[1].lastActivityAt));
     // a fork parent is only reported when it is in the list the report carries, so the
     // reference always resolves (the cap, an archive or a window edge may have dropped it)
     for (const [ref, row] of kept) {
@@ -533,23 +614,35 @@ export class SessionDiscovery {
 
   private emit(): void {
     const full = !this.emittedOnce || this.forceFull;
+    const ok = this.lastRefreshOk;
     const current = new Map<string, string>();
     const upserts: CliSessionWire[] = [];
     for (const [ref, row] of this.rows) {
       const wire = toWire(row, this.options.resolveAccountId);
-      const json = JSON.stringify(wire);
+      // A newer live timestamp can hide an entire sub-second Claude turn. Include
+      // transcript growth in local change detection without putting it on the wire.
+      const history = row.engine === "claude" && row.terminal && row.state === "idle"
+        ? this.history.get(row.configDir)?.find(entry => entry.sessionId === row.nativeId) : undefined;
+      const json = JSON.stringify(wire) + (history?.size ?? "");
       current.set(ref, json);
       if (full || this.reported.get(ref) !== json) upserts.push(wire);
     }
     const removes: CliSessionRef[] = [];
-    if (!full) for (const ref of this.reported.keys()) if (!current.has(ref)) removes.push(ref as CliSessionRef);
+    if (!full && ok) for (const ref of this.reported.keys()) if (!current.has(ref)) removes.push(ref as CliSessionRef);
     if (!full && upserts.length === 0 && removes.length === 0) return;
-    this.reported = current;
-    this.emittedOnce = true;
-    this.forceFull = false;
+    if (ok) {
+      this.reported = current;
+      this.emittedOnce = true;
+      this.forceFull = false;
+    } else {
+      // Incomplete scan: keep previously reported entries and keep `forceFull` armed so the next
+      // clean scan emits an authoritative full snapshot instead of silently deleting absent rows (S1.06).
+      for (const [ref, json] of current) this.reported.set(ref, json);
+      if (full) this.forceFull = true;
+    }
     this.lastEmitAt = Date.now();
     try {
-      this.options.onChange?.({ full, upserts, removes });
+      this.options.onChange?.({ full, ok, upserts, removes });
     } catch (error) {
       this.fail(error);
     }

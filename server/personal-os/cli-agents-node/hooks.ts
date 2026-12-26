@@ -20,9 +20,7 @@ import { fileURLToPath } from "node:url";
 import {
   CLI_LIMITS,
   cliRef,
-  isCliOpenCommand,
   parseCliRef,
-  type CliOpenCommand,
   type CliOpArgs,
   type CliRequestQuestion,
   type CliRequestResolvedBy,
@@ -30,8 +28,31 @@ import {
   type CliTurnReason,
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
-import { isSafeAutoApproveNexCommand } from "./team-cli.ts";
+import { detectDirectAgentCliBypass, directAgentCliBypassError } from "../../../shared/cli-team.ts";
+import { isAllowedNativeCommand, NATIVE_HOOK_TEAM_COMMANDS, NATIVE_MUTATING_TEAM_COMMANDS, parseNativeCallerEvidence, type NativeCallerEvidence } from "./native-identity.ts";
+import { CLAUDE_NEX_MCP_SERVER, isPathWithinWorkspace, isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES } from "./team-cli.ts";
 import { clipUnits, summarizeInput } from "./items.ts";
+import { quietPortCandidates, systemPortRanges, type SystemPortRanges } from "./quiet-port.ts";
+
+/** Persisted quiet HTTP fallback port state keyed by scopeKey for surviving terminals (R09 / S2.33). */
+interface HookHttpScopeEntry {
+  port: number;
+  updatedAt: number;
+  /** Temporary fallback ports handed out during a primary port conflict, preserved for restart recovery (S2.33). */
+  fallbackPorts?: number[];
+}
+interface HookHttpStateV2 {
+  version: 2;
+  scopes: Record<string, HookHttpScopeEntry>;
+}
+export interface HookHttpPortConflict {
+  scopeKey: string;
+  expectedPort: number;
+  activePort: number;
+}
+const HOOK_HTTP_DEFAULT_SCOPE = "__default__";
+const HOOK_HTTP_REBIND_DELAYS_MS = [0, 250, 500, 1000, 2000];
+const HOOK_HTTP_QUIET_TRIES = 12;
 
 /** A request stays open this long. Claude Code ends the hook at 1800 s (hooks.json), so ours ends first. */
 export const REQUEST_TTL_MS = 1_790_000;
@@ -63,7 +84,7 @@ export function locateHookPlugin(options: { env?: NodeJS.ProcessEnv; moduleUrl?:
 /** The hook events of the plugin and how each runs (as in plugin/hooks/hooks.json). */
 const HOOK_EVENTS = [
   { event: "PreToolUse", mode: "question", matcher: "AskUserQuestion", timeout: 1800, async: false },
-  { event: "PreToolUse", mode: "nex_pre", matcher: "Bash|PowerShell", timeout: 10, async: false },
+  { event: "PreToolUse", mode: "nex_pre", matcher: `Bash|PowerShell|mcp__${CLAUDE_NEX_MCP_SERVER}__.*`, timeout: 10, async: false },
   { event: "PermissionRequest", mode: "permission", matcher: "*", timeout: 1800, async: false },
   { event: "PostToolUse", mode: "post", matcher: "*", timeout: 10, async: true },
   { event: "Stop", mode: "stop", matcher: undefined, timeout: 10, async: true },
@@ -129,7 +150,7 @@ export function platformPlugin(source: string, dataDir: string, platform: NodeJS
 // ---------------------------------------------------------------------------
 // Turn ends
 
-export type TurnSource = "stop" | "status" | "codex";
+export type TurnSource = "claude-error" | "stop" | "status" | "codex";
 
 /** Numbers the turns of each session and reports `cli.turn` once per turn end,
  * whichever of the hook, the status fallback and the Codex rollout saw it. */
@@ -153,7 +174,7 @@ export class TurnTracker {
       // The status fallback guesses; any report close before it is the real one. A Stop hook that
       // comes right after the fallback is the same turn.
       if (source === "status" && at - previous.at < this.dedupeMs) return false;
-      if (source === "stop" && previous.source === "status" && at - previous.at < 5000) return false;
+      if (source === "stop" && (previous.source === "status" || previous.source === "claude-error") && at - previous.at < 5000) return false;
     }
     const turn = (this.counts.get(ref) ?? 0) + 1;
     const sent = this.emit({
@@ -185,6 +206,22 @@ export interface HookTeamResult {
   data?: Record<string, unknown>;
   error?: string;
   uncertain?: boolean;
+  status?: "unknown";
+  requestId?: string;
+}
+
+export interface HookServerEndpointStatus {
+  listening: boolean;
+  expectedPipe: string;
+  actualPipe: string | null;
+  pipeReclaimed: boolean;
+  httpEnabled: boolean;
+  expectedHttpPort: number | null;
+  actualHttpPort: number | null;
+  expectedHttpUrl: string | null;
+  actualHttpUrl: string | null;
+  httpReclaimed: boolean;
+  reclaimed: boolean;
 }
 
 export interface HookServerOptions {
@@ -196,26 +233,49 @@ export interface HookServerOptions {
   active: () => boolean;
   /** Core is reachable. While it is not, prompts wait and are announced by `relink()`. Default: `active`. */
   linked?: () => boolean;
+  /** Core socket is open for native token authentication (may be true during v2 handshake before `markSynced`). Default: `linked`. */
+  nativeLinked?: () => boolean;
   /** The session runs in a live nex_bot terminal. A token of any other session is refused. */
   isLive: (ref: CliSessionRef) => boolean;
   /** Live sessions allowed to call `nex` (includes ACP / Codex terminals). Defaults to `isLive`. */
   isTeamLive?: (ref: CliSessionRef) => boolean;
   /** Authoritative working directory of a live session (for ask-mode `--file` scope checks). */
   sessionCwd?: (ref: CliSessionRef) => string | undefined;
-  /** Whether ask-mode auto-allows standalone `nex` commands in Claude Bash|PowerShell PreToolUse. */
+  /** Whether ask-mode auto-allows standalone `nex` commands and NexBot MCP tools in Claude PreToolUse. */
   allowNexInAsk?: () => boolean;
+  /** Whether to deny direct shell/PowerShell invocations of claude/codex/agy (active when dispatchMode !== "off"). */
+  teamGuard?: () => boolean;
+  /** Whether the calling session is a collaboration worker (customizes bypass error message). */
+  isWorker?: (ref: CliSessionRef) => boolean;
   /** Forwarded `nex` collaboration command from a managed session to Core. */
-  teamCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
-  /** A separate, login-scoped capability, never a session token. */
-  nativeOpen?: (command: CliOpenCommand, args: Record<string, unknown>) => Promise<HookTeamResult>;
+  teamCall?: (
+    ref: CliSessionRef,
+    command: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+    options?: { signal?: AbortSignal },
+  ) => Promise<HookTeamResult>;
+  /** Forwarded native-session collaboration command (team / hook pull only; resolved against local discovery). */
+  nativeCall?: (
+    command: string,
+    args: Record<string, unknown>,
+    caller: NativeCallerEvidence,
+    context: { requestId?: string; isTokenValid: () => boolean },
+  ) => Promise<HookTeamResult>;
   /** Forwarded `nex secret` command from a managed session to Core (never logged). */
-  secretCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
+  secretCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
   /** Forwarded read-only `nex todo` command from a managed session to Core. */
-  todoCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
-  memoryCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
-  kbCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>) => Promise<HookTeamResult>;
-  /** Bind a loopback HTTP fallback on 127.0.0.1:0 (used when Windows restricted sandbox blocks named pipes). */
+  todoCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
+  memoryCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
+  kbCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
+  /** Bind a loopback HTTP fallback on a persisted quiet port (used when Windows restricted sandbox blocks named pipes, R09). */
   enableHttpFallback?: boolean;
+  /** Authenticated scopeKey binding the persisted HTTP fallback port file (`hook-http.json`). */
+  scopeKey?: string;
+  /** Delays before retrying a previously persisted HTTP fallback port on restart (tests shorten them). */
+  rebindDelaysMs?: readonly number[];
+  /** System dynamic/excluded port ranges provider (tests pass deterministic ranges). */
+  portRanges?: () => Promise<SystemPortRanges>;
   platform?: NodeJS.Platform;
   /** Directory of the unix socket. Default: the temp directory. */
   socketDir?: string;
@@ -240,6 +300,8 @@ interface Pending {
   sockets: net.Socket[];
   timer: NodeJS.Timeout;
   done: boolean;
+  /** True once `cli.request` was successfully emitted to Core on an active link. */
+  announced: boolean;
 }
 
 /** `always`: hook.mjs applies the prompt's own permission_suggestions for the rest of the session. */
@@ -314,38 +376,112 @@ export class HookServer {
   private readonly secret: Buffer;
   private readonly pipePath: string;
   private readonly pending = new Map<string, Pending>();
-  /** closes Core did not hear because the link was down; sent by relink() */
-  private readonly unsent: Array<{ id: string; by: CliRequestResolvedBy }> = [];
+  /** closes Core did not hear because the link was down; deduped by id and flushed on relink() */
+  private readonly unsent = new Map<string, CliRequestResolvedBy>();
   private readonly sockets = new Set<net.Socket>();
   private readonly refAliases = new Map<string, CliSessionRef>();
   private server: net.Server | null = null;
   private httpServer: http.Server | null = null;
+  private httpExtraServers: Array<{ server: http.Server; port: number }> = [];
   private httpAddress: string | null = null;
+  private httpBoundPort: number | null = null;
+  private initialSavedHttpPort: number | null = null;
+  private httpConflict: HookHttpPortConflict | null = null;
   private starting: Promise<void> | null = null;
   private closed = false;
   private refused = 0;
-  private openToken: string | null = null;
+  private nativeToken: string | null = null;
+  private nativeTokenEpoch = 0;
 
-  issueOpenToken(): string {
-    this.openToken = randomBytes(32).toString("hex");
-    return this.openToken;
+  /** Issues a fresh link-scoped native token, structurally isolated from managed session tokens. */
+  issueNativeToken(): string {
+    this.nativeTokenEpoch += 1;
+    this.nativeToken = `native.${randomBytes(32).toString("hex")}`;
+    return this.nativeToken;
   }
 
-  private acceptsOpenToken(token: unknown): boolean {
-    if (!this.openToken || typeof token !== "string" || token.length !== this.openToken.length || !this.linked() || !this.options.active() || this.closed) return false;
+  /** Immediately revokes the active native token (on link loss, relink rotation, scope switch, or close). */
+  revokeNativeToken(): void {
+    this.nativeToken = null;
+    this.nativeTokenEpoch += 1;
+  }
+
+  private acceptsNativeToken(token: unknown): boolean {
+    if (
+      !this.nativeToken ||
+      typeof token !== "string" ||
+      token.length !== this.nativeToken.length ||
+      !this.isNativeLinked() ||
+      !this.options.active() ||
+      this.closed
+    ) {
+      return false;
+    }
     const given = Buffer.from(token);
-    return given.length === this.openToken.length && timingSafeEqual(given, Buffer.from(this.openToken));
+    const expected = Buffer.from(this.nativeToken);
+    return given.length === expected.length && timingSafeEqual(given, expected);
   }
 
-  private async invokeNativeOpen(token: unknown, command: unknown, args: unknown): Promise<HookTeamResult> {
-    if (!this.acceptsOpenToken(token) || !isCliOpenCommand(command) || !isRec(args) || !this.options.nativeOpen) {
-      this.refused++;
-      return { ok: false, error: "原生会话仅支持在线使用 nex devices 和 nex open，请检查本机 NexBot 登录状态" };
+  private async invokeNativeCall(
+    tokenEpoch: number,
+    command: unknown,
+    args: unknown,
+    rawCaller: unknown,
+    requestId?: string,
+  ): Promise<HookTeamResult> {
+    const isTokenValid = () =>
+      !this.closed &&
+      this.options.active() &&
+      this.isNativeLinked() &&
+      this.nativeToken !== null &&
+      this.nativeTokenEpoch === tokenEpoch;
+    if (!isTokenValid()) {
+      this.refused += 1;
+      return { ok: false, error: "原生会话凭据已失效，请检查本机 NexBot 连接状态" };
+    }
+    if (typeof command !== "string" || !isRec(args)) {
+      return { ok: false, error: "协作命令参数无效" };
+    }
+    if (args.ref !== undefined || args.native !== undefined) {
+      this.refused += 1;
+      return { ok: false, error: "不允许在命令参数中指定会话身份或原生标志" };
+    }
+    const caller = parseNativeCallerEvidence(rawCaller);
+    if (!caller) {
+      this.refused += 1;
+      return { ok: false, error: "缺少有效的原生会话身份证据，已拒绝调用" };
+    }
+    if (!isAllowedNativeCommand(caller.source, command)) {
+      this.refused += 1;
+      return { ok: false, error: `原生会话不支持命令: ${command}` };
+    }
+    if (!this.options.nativeCall) {
+      return { ok: false, error: "原生协作功能未就绪" };
     }
     try {
-      return await this.options.nativeOpen(command, args);
-    } catch {
-      return { ok: false, error: "无法开启 NexAgent 会话" };
+      const result = await this.options.nativeCall(command, args, caller, { requestId, isTokenValid });
+      if (!isTokenValid()) {
+        const effectiveId = result.requestId ?? requestId;
+        const alreadyUncertain = result.uncertain === true || result.status === "unknown";
+        if (alreadyUncertain || (NATIVE_MUTATING_TEAM_COMMANDS.has(command) && result.ok === true)) {
+          const base = "操作已发出但连接或登录状态已变更，结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态";
+          return {
+            ok: false,
+            status: "unknown",
+            uncertain: true,
+            ...(effectiveId ? { requestId: effectiveId } : {}),
+            error: effectiveId ? `${base}（requestId: ${effectiveId}）` : base,
+          };
+        }
+        return {
+          ok: false,
+          ...(effectiveId ? { requestId: effectiveId } : {}),
+          error: "NexBot 连接或登录状态已变更，请求未发出",
+        };
+      }
+      return result;
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "原生协作命令执行失败" };
     }
   }
 
@@ -366,6 +502,58 @@ export class HookServer {
     return this.httpAddress;
   }
 
+  /** Bound loopback HTTP fallback port when active, else null. */
+  get httpPort(): number | null {
+    return this.httpBoundPort;
+  }
+
+  /** All bound loopback HTTP fallback ports (primary + recovered conflict-era fallback ports) (S2.33). */
+  get httpPorts(): number[] {
+    const out: number[] = [];
+    if (this.httpBoundPort !== null) out.push(this.httpBoundPort);
+    for (const extra of this.httpExtraServers) {
+      if (!out.includes(extra.port)) out.push(extra.port);
+    }
+    return out;
+  }
+
+  /** Scope key this HookServer instance belongs to (S2.33). */
+  get scopeKey(): string {
+    return this.options.scopeKey ?? HOOK_HTTP_DEFAULT_SCOPE;
+  }
+
+  /** Set when a previously persisted port could not be reclaimed and a fallback port was chosen without overwriting the saved mapping (S2.33). */
+  get httpPortConflict(): HookHttpPortConflict | null {
+    return this.httpConflict;
+  }
+
+  /** Reports whether pipe and persisted HTTP fallback endpoints were successfully reclaimed for surviving terminals (R09). */
+  endpointStatus(): HookServerEndpointStatus {
+    const listening = this.server !== null && !this.closed;
+    const httpEnabled = this.options.enableHttpFallback ?? this.platform === "win32";
+    const expectedHttpPort = this.initialSavedHttpPort;
+    const actualHttpPort = !this.closed ? this.httpBoundPort : null;
+    const pipeReclaimed = listening;
+    const httpReclaimed = !httpEnabled
+      ? true
+      : expectedHttpPort !== null
+        ? actualHttpPort === expectedHttpPort && this.httpConflict === null
+        : actualHttpPort !== null;
+    return {
+      listening,
+      expectedPipe: this.pipePath,
+      actualPipe: listening ? this.pipePath : null,
+      pipeReclaimed,
+      httpEnabled,
+      expectedHttpPort,
+      actualHttpPort,
+      expectedHttpUrl: expectedHttpPort !== null ? `http://127.0.0.1:${expectedHttpPort}` : null,
+      actualHttpUrl: !this.closed ? this.httpAddress : null,
+      httpReclaimed,
+      reclaimed: pipeReclaimed && httpReclaimed,
+    };
+  }
+
   /** How many connections were turned away for a bad token. */
   get refusals(): number {
     return this.refused;
@@ -384,6 +572,10 @@ export class HookServer {
 
   private linked(): boolean {
     return (this.options.linked ?? this.options.active)();
+  }
+
+  private isNativeLinked(): boolean {
+    return (this.options.nativeLinked ?? this.options.linked ?? this.options.active)();
   }
 
   private log(level: "debug" | "info" | "warn" | "error", message: string): void {
@@ -496,25 +688,229 @@ export class HookServer {
     }
   }
 
-  private async listenHttpFallback(): Promise<void> {
-    if (this.closed) return;
-    const server = http.createServer((req, res) => {
-      void this.onHttpRequest(req, res);
-    });
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
+  private httpStateFile(): string {
+    return path.join(this.options.dir, "hook-http.json");
+  }
+
+  private readHttpStateMap(): Record<string, HookHttpScopeEntry> {
+    try {
+      const parsed = JSON.parse(readFileSync(this.httpStateFile(), "utf8")) as unknown;
+      if (!isRec(parsed)) return {};
+      if (parsed.version === 2 && isRec(parsed.scopes)) {
+        const out: Record<string, HookHttpScopeEntry> = {};
+        for (const [k, v] of Object.entries(parsed.scopes)) {
+          if (isRec(v) && typeof v.port === "number" && Number.isInteger(v.port) && v.port > 0 && v.port < 65536) {
+            const rawFallbacks = Array.isArray(v.fallbackPorts) ? v.fallbackPorts : [];
+            const fallbackPorts = Array.from(
+              new Set(
+                rawFallbacks.filter(
+                  (p): p is number => typeof p === "number" && Number.isInteger(p) && p > 0 && p < 65536 && p !== v.port,
+                ),
+              ),
+            );
+            out[k] = {
+              port: v.port,
+              updatedAt: typeof v.updatedAt === "number" ? v.updatedAt : 0,
+              ...(fallbackPorts.length > 0 ? { fallbackPorts } : {}),
+            };
+          }
+        }
+        return out;
+      }
+      if (parsed.version === 1 && typeof parsed.port === "number" && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port < 65536) {
+        const key = typeof parsed.scopeKey === "string" && parsed.scopeKey ? parsed.scopeKey : HOOK_HTTP_DEFAULT_SCOPE;
+        return { [key]: { port: parsed.port, updatedAt: 0 } };
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  }
+
+  private loadSavedHttpEntry(): HookHttpScopeEntry | null {
+    const scopes = this.readHttpStateMap();
+    return scopes[this.scopeKey] ?? null;
+  }
+
+  private writeHttpStateMap(scopes: Record<string, HookHttpScopeEntry>): void {
+    const file = this.httpStateFile();
+    const state: HookHttpStateV2 = { version: 2, scopes };
+    const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(temp, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+      renameSync(temp, file);
+    } catch (error) {
+      this.log("warn", `failed to persist hook http port: ${String(error)}`);
+      try { unlinkSync(temp); } catch { /* ignore */ }
+      // Never publish an unpersisted fallback port that cannot be recovered across restarts (S2.33).
+      throw error;
+    }
+  }
+
+  private saveHttpPort(port: number): void {
+    const scopes = this.readHttpStateMap();
+    const existingFallbacks = (scopes[this.scopeKey]?.fallbackPorts ?? []).filter((p) => p !== port);
+    scopes[this.scopeKey] = {
+      port,
+      updatedAt: (this.options.now ?? Date.now)(),
+      ...(existingFallbacks.length > 0 ? { fallbackPorts: existingFallbacks } : {}),
+    };
+    this.writeHttpStateMap(scopes);
+  }
+
+  private recordFallbackHttpPort(primaryPort: number, fallbackPort: number): void {
+    if (fallbackPort === primaryPort) return;
+    const scopes = this.readHttpStateMap();
+    const existing = scopes[this.scopeKey];
+    const basePort = existing?.port ?? primaryPort;
+    const prevFallbacks = (existing?.fallbackPorts ?? []).filter((p) => p !== basePort && p !== fallbackPort);
+    // Keep ALL registered fallback ports without blind truncation so long-running terminals never lose recovery (S2.33).
+    const nextFallbacks = [...prevFallbacks, fallbackPort];
+    scopes[this.scopeKey] = {
+      port: basePort,
+      updatedAt: (this.options.now ?? Date.now)(),
+      fallbackPorts: nextFallbacks,
+    };
+    this.writeHttpStateMap(scopes);
+  }
+
+  private listenHttpOn(port: number): Promise<{ server: http.Server; port: number } | { code: string }> {
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        void this.onHttpRequest(req, res);
+      });
+      const onError = (error: NodeJS.ErrnoException) => resolve({ code: error.code ?? String(error) });
+      server.once("error", onError);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", onError);
+        server.on("error", (error) => this.log("warn", `http fallback error: ${String(error)}`));
+        const addr = server.address();
+        if (!addr || typeof addr === "string") {
+          server.close();
+          resolve({ code: "EADDRNOTAVAIL" });
+          return;
+        }
+        resolve({ server, port: addr.port });
       });
     });
-    const addr = server.address();
-    if (!addr || typeof addr === "string" || this.closed) {
+  }
+
+  private adoptHttpServer(server: http.Server, port: number, options: { persist: boolean; conflictedSavedPort?: number }): void {
+    if (this.closed) {
       server.close();
       return;
     }
+    try {
+      if (options.conflictedSavedPort !== undefined) {
+        // Persist BEFORE exposing `this.httpAddress` so unpersisted ports are never handed to new terminals (S2.33).
+        this.recordFallbackHttpPort(options.conflictedSavedPort, port);
+      } else if (options.persist) {
+        this.saveHttpPort(port);
+      }
+    } catch (error) {
+      server.close();
+      throw error;
+    }
+    server.unref?.();
     this.httpServer = server;
-    this.httpAddress = `http://127.0.0.1:${addr.port}`;
+    this.httpBoundPort = port;
+    this.httpAddress = `http://127.0.0.1:${port}`;
+    if (options.conflictedSavedPort !== undefined) {
+      this.httpConflict = {
+        scopeKey: this.scopeKey,
+        expectedPort: options.conflictedSavedPort,
+        activePort: port,
+      };
+    } else {
+      this.httpConflict = null;
+    }
+  }
+
+  private async bindExtraFallbackPorts(ports: number[], excludePort: number): Promise<void> {
+    for (const extraPort of ports) {
+      if (this.closed) return;
+      if (extraPort === excludePort) continue;
+      if (this.httpExtraServers.some((e) => e.port === extraPort)) continue;
+      const attempt = await this.listenHttpOn(extraPort);
+      if (!("server" in attempt)) {
+        this.log("debug", `hook http extra fallback port ${extraPort} could not be rebound: ${attempt.code}`);
+        continue;
+      }
+      if (this.closed) {
+        attempt.server.close();
+        return;
+      }
+      attempt.server.unref?.();
+      this.httpExtraServers.push({ server: attempt.server, port: attempt.port });
+    }
+  }
+
+  private async listenHttpFallback(): Promise<void> {
+    if (this.closed) return;
+    const savedEntry = this.loadSavedHttpEntry();
+    const saved = savedEntry?.port ?? null;
+    this.initialSavedHttpPort = saved;
+    const savedFallbacks = savedEntry?.fallbackPorts ?? [];
+    const delays = this.options.rebindDelaysMs ?? HOOK_HTTP_REBIND_DELAYS_MS;
+    if (saved !== null) {
+      for (const delay of delays) {
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay).unref?.());
+        if (this.closed) return;
+        const attempt = await this.listenHttpOn(saved);
+        if ("server" in attempt) {
+          this.adoptHttpServer(attempt.server, attempt.port, { persist: true });
+          if (savedFallbacks.length > 0) {
+            await this.bindExtraFallbackPorts(savedFallbacks, attempt.port);
+          }
+          return;
+        }
+        if (attempt.code !== "EADDRINUSE") break;
+      }
+      this.log("warn", `hook http fallback could not reclaim saved port ${saved} for scope ${this.scopeKey}; reusing persisted fallback if available`);
+      // Reuse an already-registered fallback port FIRST before allocating a brand-new port (S2.33).
+      for (const existingFb of [...savedFallbacks].reverse()) {
+        if (this.closed) return;
+        const reuse = await this.listenHttpOn(existingFb);
+        if ("server" in reuse) {
+          this.adoptHttpServer(reuse.server, reuse.port, { persist: false, conflictedSavedPort: saved });
+          if (savedFallbacks.length > 1) {
+            await this.bindExtraFallbackPorts(savedFallbacks, reuse.port);
+          }
+          return;
+        }
+      }
+    }
+    // Avoid picking a port already reserved (primary or fallback) by another scope in hook-http.json (S2.33).
+    const otherScopePorts = new Set<number>();
+    for (const [k, v] of Object.entries(this.readHttpStateMap())) {
+      if (k === this.scopeKey) continue;
+      otherScopePorts.add(v.port);
+      for (const fb of v.fallbackPorts ?? []) otherScopePorts.add(fb);
+    }
+    const ranges = await (this.options.portRanges ? this.options.portRanges() : systemPortRanges(this.platform)).catch(() => null);
+    for (const candidate of ranges ? quietPortCandidates(ranges, HOOK_HTTP_QUIET_TRIES) : []) {
+      if (this.closed) return;
+      if (otherScopePorts.has(candidate) || candidate === saved) continue;
+      const attempt = await this.listenHttpOn(candidate);
+      if ("server" in attempt) {
+        this.adoptHttpServer(attempt.server, attempt.port, saved !== null ? { persist: false, conflictedSavedPort: saved } : { persist: true });
+        if (savedFallbacks.length > 0) {
+          await this.bindExtraFallbackPorts(savedFallbacks, attempt.port);
+        }
+        return;
+      }
+    }
+    if (this.closed) return;
+    const fallback = await this.listenHttpOn(0);
+    if ("server" in fallback) {
+      this.adoptHttpServer(fallback.server, fallback.port, saved !== null ? { persist: false, conflictedSavedPort: saved } : { persist: true });
+      if (savedFallbacks.length > 0) {
+        await this.bindExtraFallbackPorts(savedFallbacks, fallback.port);
+      }
+      return;
+    }
+    throw new Error(`hook http fallback failed to bind: ${fallback.code}`);
   }
 
   private async onHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -530,10 +926,23 @@ export class HookServer {
     const auth = req.headers.authorization;
     const token = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     const ref = this.refForSession(token);
-    const native = route === "/team" && this.acceptsOpenToken(token);
-    if (!native && (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref))) {
+    let nativeEpoch: number | null = null;
+    if (ref) {
+      if (!(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+        this.refused += 1;
+        send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用此命令" });
+        return;
+      }
+    } else if (route === "/team" && this.acceptsNativeToken(token)) {
+      nativeEpoch = this.nativeTokenEpoch;
+    } else {
       this.refused += 1;
-      send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用此命令，原生会话请使用 nex devices 或 nex open" });
+      send(401, {
+        ok: false,
+        error: route === "/team"
+          ? "只能在 NexBot 托管会话或已验证的活跃原生会话里使用此命令"
+          : "此命令仅支持在 NexBot 托管会话中使用",
+      });
       return;
     }
     const chunks: Buffer[] = [];
@@ -558,20 +967,35 @@ export class HookServer {
       send(400, { ok: false, error: "缺少 command 或 args" });
       return;
     }
+    const requestId =
+      typeof parsed.requestId === "string" && parsed.requestId.trim()
+        ? parsed.requestId.trim().slice(0, 128)
+        : undefined;
     if (!ref) {
-      send(200, { v: 1, ...await this.invokeNativeOpen(token, parsed.command, parsed.args) });
+      const nativeResult = await this.invokeNativeCall(nativeEpoch!, parsed.command, parsed.args, parsed.caller, requestId);
+      const nativeStatus =
+        nativeResult.ok === false && !nativeResult.uncertain && nativeResult.status !== "unknown" && nativeResult.data?.retryable === true
+          ? 503
+          : 200;
+      send(nativeStatus, { v: 1, ...nativeResult, ...(requestId && !nativeResult.requestId ? { requestId } : {}) });
       return;
     }
+    const ac = new AbortController();
+    res.once("close", () => {
+      if (!res.writableEnded) ac.abort();
+    });
     const result = route === "/secret"
-      ? await this.invokeSecret(ref, parsed.command, parsed.args)
+      ? await this.invokeSecret(ref, parsed.command, parsed.args, requestId)
       : route === "/todo"
-        ? await this.invokeTodo(ref, parsed.command, parsed.args)
+        ? await this.invokeTodo(ref, parsed.command, parsed.args, requestId)
         : route === "/memory"
-          ? await this.invokeMemory(ref, parsed.command, parsed.args)
+          ? await this.invokeMemory(ref, parsed.command, parsed.args, requestId)
           : route === "/kb"
-            ? await this.invokeKb(ref, parsed.command, parsed.args)
-            : await this.invokeTeam(ref, parsed.command, parsed.args);
-    send(200, { v: 1, ...result });
+            ? await this.invokeKb(ref, parsed.command, parsed.args, requestId)
+            : await this.invokeTeam(ref, parsed.command, parsed.args, requestId, ac.signal);
+    if (res.destroyed || res.writableEnded) return;
+    const status = result.ok === false && result.data?.retryable === true ? 503 : 200;
+    send(status, { v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) });
   }
 
   /** A socket file left by a crashed client blocks `listen`; a live one must stay. */
@@ -592,7 +1016,9 @@ export class HookServer {
   /** Stops listening and tells every waiting hook to pass. */
   async close(): Promise<void> {
     this.closed = true;
+    this.revokeNativeToken();
     this.passAll();
+    this.unsent.clear();
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
     const server = this.server;
@@ -601,7 +1027,12 @@ export class HookServer {
     const httpServer = this.httpServer;
     this.httpServer = null;
     this.httpAddress = null;
+    this.httpBoundPort = null;
     if (httpServer) await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    const extras = this.httpExtraServers.splice(0);
+    for (const extra of extras) {
+      await new Promise<void>((resolve) => extra.server.close(() => resolve()));
+    }
     if (this.platform !== "win32") {
       try {
         unlinkSync(this.pipePath);
@@ -614,19 +1045,51 @@ export class HookServer {
   /** The link to Core dropped. Core closes its copies itself; ours stay open (the terminal shows the
    * prompt meanwhile) until `relink()` announces them again. */
   linkLost(): void {
-    this.openToken = null;
+    this.revokeNativeToken();
   }
 
-  /** Core is reachable again: announce every open request. */
+  private recordUnsent(id: string, by: CliRequestResolvedBy): void {
+    if (this.unsent.has(id) || this.unsent.size < 200) this.unsent.set(id, by);
+  }
+
+  /** Core is reachable again: flush buffered closures, expire stale cards, and announce every live open request. */
   relink(): void {
     if (this.closed || !this.linked()) return;
-    for (const closed of this.unsent.splice(0)) this.options.emit({ type: "cli.request.resolved", ...closed });
-    for (const pending of this.pending.values()) this.options.emit(pending.message);
+    for (const [id, by] of Array.from(this.unsent.entries())) {
+      if (this.options.emit({ type: "cli.request.resolved", id, by })) {
+        this.unsent.delete(id);
+      }
+    }
+    const now = (this.options.now ?? Date.now)();
+    for (const pending of Array.from(this.pending.values())) {
+      if (pending.done) continue;
+      if (pending.message.expiresAt <= now) {
+        this.finish(pending, "timeout", { decision: "pass" });
+        continue;
+      }
+      if (this.options.emit(pending.message)) {
+        pending.announced = true;
+      }
+    }
   }
 
   private passAll(): void {
     // deleting the current entry while iterating a Map is safe
     for (const pending of this.pending.values()) this.finish(pending, null, { decision: "pass" });
+  }
+
+  /** Closes all open hook approval cards as `gone` and returns the closed request IDs (S2.35). */
+  resolveAllAsGoneIds(): string[] {
+    const ids: string[] = [];
+    for (const pending of Array.from(this.pending.values())) {
+      if (this.finish(pending, "gone", { decision: "pass" })) ids.push(pending.id);
+    }
+    return ids;
+  }
+
+  /** Closes all open hook approval cards as `gone` (e.g. device revoked or full stop, R06/F01). */
+  resolveAllAsGone(): number {
+    return this.resolveAllAsGoneIds().length;
   }
 
   // -- connections ----------------------------------------------------------------
@@ -707,15 +1170,61 @@ export class HookServer {
     switch (message.event) {
       case "nex_pre": {
         if (this.options.active()) {
+          const toolName = typeof input.tool_name === "string" ? input.tool_name : "";
           const toolInput = isRec(input.tool_input) ? input.tool_input : null;
+          const cwd = this.options.sessionCwd
+            ? this.options.sessionCwd(ref)
+            : typeof input.cwd === "string" ? input.cwd : undefined;
+          const mcpPrefix = `mcp__${CLAUDE_NEX_MCP_SERVER}__`;
+          if (toolName.startsWith(mcpPrefix)) {
+            const mcpTool = toolName.slice(mcpPrefix.length);
+            if (
+              (this.options.allowNexInAsk?.() ?? true) &&
+              (NEX_MCP_TOOL_NAMES as readonly string[]).includes(mcpTool)
+            ) {
+              // Never silently auto-approve spawning a full-access worker on another device, reusing another
+              // worker's device/cwd via `in`, or targeting outside `sessionCwd` in ask mode.
+              if (mcpTool === "nex_start") {
+                if (!toolInput || toolInput.__oversized === true || toolInput.__oversizedTarget === true) {
+                  this.reply(socket, { decision: "pass" });
+                  return;
+                }
+                if (toolInput.device !== undefined) {
+                  this.reply(socket, { decision: "pass" });
+                  return;
+                }
+                if (toolInput.in !== undefined && toolInput.in !== "here" && toolInput.in !== "worktree") {
+                  this.reply(socket, { decision: "pass" });
+                  return;
+                }
+                if (toolInput.cwd !== undefined) {
+                  const rawCwd = typeof toolInput.cwd === "string" ? toolInput.cwd : "";
+                  if (!rawCwd || rawCwd !== rawCwd.trim() || !isPathWithinWorkspace(cwd, rawCwd, this.platform)) {
+                    this.reply(socket, { decision: "pass" });
+                    return;
+                  }
+                }
+              }
+              this.reply(socket, { decision: "allow" });
+              return;
+            }
+            this.reply(socket, { decision: "pass" });
+            return;
+          }
           const oversized = toolInput?.__oversized === true;
           const hasCmd = toolInput && typeof toolInput.command === "string";
           const hasCmdLine = toolInput && typeof toolInput.CommandLine === "string";
           const consistent = !hasCmd || !hasCmdLine || toolInput.command === toolInput.CommandLine;
           const cmd = consistent ? (hasCmd ? String(toolInput.command) : hasCmdLine ? String(toolInput.CommandLine) : "") : "";
-          const cwd = this.options.sessionCwd
-            ? this.options.sessionCwd(ref)
-            : typeof input.cwd === "string" ? input.cwd : undefined;
+          // Hard-block direct claude/codex/agy CLI invocations even when oversized (>2000 chars, e.g. inline diffs).
+          if ((this.options.teamGuard?.() ?? false) && cmd) {
+            const bypass = detectDirectAgentCliBypass(cmd);
+            if (bypass) {
+              const isWorker = this.options.isWorker?.(ref) ?? false;
+              this.reply(socket, { decision: "deny", message: directAgentCliBypassError(bypass.engine, isWorker) });
+              return;
+            }
+          }
           if (!oversized && (this.options.allowNexInAsk?.() ?? true) && cmd && isSafeAutoApproveNexCommand(cmd, cwd, this.platform)) {
             this.reply(socket, { decision: "allow" });
             return;
@@ -750,41 +1259,73 @@ export class HookServer {
   }
 
   private onTeamPipe(socket: net.Socket, message: Record<string, unknown>): void {
+    const requestId =
+      typeof message.requestId === "string" && message.requestId.trim()
+        ? message.requestId.trim().slice(0, 128)
+        : undefined;
+    const ac = new AbortController();
+    let replied = false;
+    socket.once("close", () => {
+      if (!replied) ac.abort();
+    });
     const replyTeam = (result: HookTeamResult) => {
+      replied = true;
       if (socket.destroyed || !socket.writable) return;
-      socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
+      socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
-    if (this.acceptsOpenToken(message.token)) {
-      void this.invokeNativeOpen(message.token, message.command, message.args).then(replyTeam);
-      return;
-    }
     const ref = this.refForSession(message.token);
-    if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
-      this.refused += 1;
-      replyTeam({ ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+    if (ref) {
+      if (!(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+        this.refused += 1;
+        replyTeam({ ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
+        return;
+      }
+      if (typeof message.command !== "string" || !isRec(message.args)) {
+        replyTeam({ ok: false, error: "协作命令参数无效" });
+        return;
+      }
+      void this.invokeTeam(ref, message.command, message.args, requestId, ac.signal).then(replyTeam);
       return;
     }
-    if (typeof message.command !== "string" || !isRec(message.args)) {
-      replyTeam({ ok: false, error: "协作命令参数无效" });
+    if (this.acceptsNativeToken(message.token)) {
+      const nativeEpoch = this.nativeTokenEpoch;
+      void this.invokeNativeCall(nativeEpoch, message.command, message.args, message.caller, requestId).then(replyTeam);
       return;
     }
-    void this.invokeTeam(ref, message.command, message.args).then(replyTeam);
+    this.refused += 1;
+    replyTeam({ ok: false, error: "只能在 NexBot 托管会话或已验证的活跃原生会话里使用 nex 命令" });
   }
 
-  private async invokeTeam(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
-    if (this.closed || !this.options.active()) return { ok: false, error: "本机控制已暂停" };
+  private async invokeTeam(
+    ref: CliSessionRef,
+    command: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+    signal?: AbortSignal,
+  ): Promise<HookTeamResult> {
+    if (this.closed || !this.options.active()) {
+      return { ok: false, error: "本机控制已暂停", data: { retryable: true } };
+    }
+    if (NATIVE_HOOK_TEAM_COMMANDS.has(command)) {
+      this.refused += 1;
+      return { ok: false, error: `不支持的协作命令: ${command}` };
+    }
     if (!this.options.teamCall) return { ok: false, error: "协作功能未就绪" };
     try {
-      return await this.options.teamCall(ref, command, args);
+      return await this.options.teamCall(ref, command, args, requestId, signal ? { signal } : undefined);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" };
     }
   }
 
   private onSecretPipe(socket: net.Socket, message: Record<string, unknown>): void {
+    const requestId =
+      typeof message.requestId === "string" && message.requestId.trim()
+        ? message.requestId.trim().slice(0, 128)
+        : undefined;
     const replySecret = (result: HookTeamResult) => {
       if (socket.destroyed || !socket.writable) return;
-      socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
+      socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
     const ref = this.refForSession(message.token);
     if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
@@ -796,23 +1337,34 @@ export class HookServer {
       replySecret({ ok: false, error: "密钥命令参数无效" });
       return;
     }
-    void this.invokeSecret(ref, message.command, message.args).then(replySecret);
+    void this.invokeSecret(ref, message.command, message.args, requestId).then(replySecret);
   }
 
-  private async invokeSecret(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
-    if (this.closed || !this.options.active()) return { ok: false, error: "本机控制已暂停" };
+  private async invokeSecret(
+    ref: CliSessionRef,
+    command: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<HookTeamResult> {
+    if (this.closed || !this.options.active()) {
+      return { ok: false, error: "本机控制已暂停", data: { retryable: true } };
+    }
     if (!this.options.secretCall) return { ok: false, error: "密钥功能未就绪" };
     try {
-      return await this.options.secretCall(ref, command, args);
+      return await this.options.secretCall(ref, command, args, requestId);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "密钥命令执行失败" };
     }
   }
 
   private onTodoPipe(socket: net.Socket, message: Record<string, unknown>): void {
+    const requestId =
+      typeof message.requestId === "string" && message.requestId.trim()
+        ? message.requestId.trim().slice(0, 128)
+        : undefined;
     const replyTodo = (result: HookTeamResult) => {
       if (socket.destroyed || !socket.writable) return;
-      socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
+      socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
     const ref = this.refForSession(message.token);
     if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
@@ -824,23 +1376,34 @@ export class HookServer {
       replyTodo({ ok: false, error: "待办命令参数无效" });
       return;
     }
-    void this.invokeTodo(ref, message.command, message.args).then(replyTodo);
+    void this.invokeTodo(ref, message.command, message.args, requestId).then(replyTodo);
   }
 
-  private async invokeTodo(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
-    if (this.closed || !this.options.active()) return { ok: false, error: "本机控制已暂停" };
+  private async invokeTodo(
+    ref: CliSessionRef,
+    command: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<HookTeamResult> {
+    if (this.closed || !this.options.active()) {
+      return { ok: false, error: "本机控制已暂停", data: { retryable: true } };
+    }
     if (!this.options.todoCall) return { ok: false, error: "待办功能未就绪" };
     try {
-      return await this.options.todoCall(ref, command, args);
+      return await this.options.todoCall(ref, command, args, requestId);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "待办命令执行失败" };
     }
   }
 
   private onMemoryPipe(socket: net.Socket, message: Record<string, unknown>): void {
+    const requestId =
+      typeof message.requestId === "string" && message.requestId.trim()
+        ? message.requestId.trim().slice(0, 128)
+        : undefined;
     const replyMem = (result: HookTeamResult) => {
       if (socket.destroyed || !socket.writable) return;
-      socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
+      socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
     const ref = this.refForSession(message.token);
     if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
@@ -852,23 +1415,34 @@ export class HookServer {
       replyMem({ ok: false, error: "记忆命令参数无效" });
       return;
     }
-    void this.invokeMemory(ref, message.command, message.args).then(replyMem);
+    void this.invokeMemory(ref, message.command, message.args, requestId).then(replyMem);
   }
 
-  private async invokeMemory(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
-    if (this.closed || !this.options.active()) return { ok: false, error: "本机控制已暂停" };
+  private async invokeMemory(
+    ref: CliSessionRef,
+    command: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<HookTeamResult> {
+    if (this.closed || !this.options.active()) {
+      return { ok: false, error: "本机控制已暂停", data: { retryable: true } };
+    }
     if (!this.options.memoryCall) return { ok: false, error: "记忆功能未就绪" };
     try {
-      return await this.options.memoryCall(ref, command, args);
+      return await this.options.memoryCall(ref, command, args, requestId);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "记忆命令执行失败" };
     }
   }
 
   private onKbPipe(socket: net.Socket, message: Record<string, unknown>): void {
+    const requestId =
+      typeof message.requestId === "string" && message.requestId.trim()
+        ? message.requestId.trim().slice(0, 128)
+        : undefined;
     const replyKb = (result: HookTeamResult) => {
       if (socket.destroyed || !socket.writable) return;
-      socket.end(JSON.stringify({ v: 1, ...result }) + "\n");
+      socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
     const ref = this.refForSession(message.token);
     if (!ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
@@ -880,14 +1454,21 @@ export class HookServer {
       replyKb({ ok: false, error: "知识库命令参数无效" });
       return;
     }
-    void this.invokeKb(ref, message.command, message.args).then(replyKb);
+    void this.invokeKb(ref, message.command, message.args, requestId).then(replyKb);
   }
 
-  private async invokeKb(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
-    if (this.closed || !this.options.active()) return { ok: false, error: "本机控制已暂停" };
+  private async invokeKb(
+    ref: CliSessionRef,
+    command: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<HookTeamResult> {
+    if (this.closed || !this.options.active()) {
+      return { ok: false, error: "本机控制已暂停", data: { retryable: true } };
+    }
     if (!this.options.kbCall) return { ok: false, error: "知识库功能未就绪" };
     try {
-      return await this.options.kbCall(ref, command, args);
+      return await this.options.kbCall(ref, command, args, requestId);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "知识库命令执行失败" };
     }
@@ -917,7 +1498,7 @@ export class HookServer {
       if (!isQuestion && always && !open.always) {
         open.always = true;
         open.message = { ...open.message, always: true };
-        if (this.linked()) this.options.emit(open.message);
+        if (this.linked() && this.options.emit(open.message)) open.announced = true;
       }
       this.attach(open, socket);
       return;
@@ -957,12 +1538,13 @@ export class HookServer {
       sockets: [],
       timer: setTimeout(() => this.finish(pending, "timeout", { decision: "pass" }), this.options.ttlMs ?? REQUEST_TTL_MS),
       done: false,
+      announced: false,
     };
     pending.timer.unref?.();
     this.pending.set(id, pending);
     this.attach(pending, socket);
     // Without a link the request waits for relink(); the terminal shows the prompt meanwhile.
-    if (this.linked()) this.options.emit(message);
+    if (this.linked() && this.options.emit(message)) pending.announced = true;
   }
 
   /** The open card for the same tool prompt: matching tool_use_id, or matching canonical tool input when either hook omitted tool_use_id. */
@@ -1012,7 +1594,10 @@ export class HookServer {
     pending.done = true;
     clearTimeout(pending.timer);
     this.pending.delete(pending.id);
-    if (by && !this.options.emit({ type: "cli.request.resolved", id: pending.id, by }) && this.unsent.length < 200) this.unsent.push({ id: pending.id, by });
+    if (by && (pending.announced || by === "gone")) {
+      const sent = (this.linked() || by === "gone") && this.options.emit({ type: "cli.request.resolved", id: pending.id, by });
+      if (!sent) this.recordUnsent(pending.id, by);
+    }
     const sockets = pending.sockets.splice(0);
     for (const socket of sockets) {
       if (reply) this.reply(socket, reply);

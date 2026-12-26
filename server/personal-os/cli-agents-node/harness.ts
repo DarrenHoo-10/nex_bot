@@ -155,9 +155,9 @@ export interface HarnessDriver {
     interrupt(): Promise<void>;
   }): Promise<CliOpResult["send"] | null>;
   /** Send to a session running outside nex_bot's managed terminals. */
-  sendOutside?(args: CliOpArgs["send"], row: CliSessionWire, steer?: boolean): Promise<CliOpResult["send"] | null>;
+  sendOutside?(args: CliOpArgs["send"], row: CliSessionWire, steer?: boolean, checkQuestion?: () => void): Promise<CliOpResult["send"] | null>;
   /** Engine-specific steering (before falling back to managed terminal send). */
-  steer?(args: CliOpArgs["steer"], row: CliSessionWire, managedAddress: string | null, deadline: number): Promise<CliOpResult["steer"] | null>;
+  steer?(args: CliOpArgs["steer"], row: CliSessionWire, managedAddress: string | null, deadline: number, checkQuestion?: (running?: string) => void): Promise<CliOpResult["steer"] | null>;
   /** Interrupt a session running outside nex_bot's managed terminals. */
   interruptOutside?(args: CliOpArgs["interrupt"], row: CliSessionWire): Promise<{ outcome: string } | null>;
   compact?(args: CliOpArgs["compact"], row: CliSessionWire, deadline: number): Promise<CliOpResult["compact"] | null>;

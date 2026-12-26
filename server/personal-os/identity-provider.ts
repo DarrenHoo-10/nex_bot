@@ -1,34 +1,39 @@
 // A first-party bridge for the existing nex_user service. It is deliberately
 // separate from Core's identity mapping and from the future native-v1 adapter.
 import { createHmac } from "node:crypto";
+import { looksLikeEmail } from "../../shared/user-profile.ts";
 import { canonicalIp } from "./net-guard.ts";
 
 export const NEX_USER_ORIGIN = "https://user.nexorai.com.cn";
 const NEXBOT_COOKIE_NAME = "nexbot_session";
 const isNexBotCookie = (value: string) => /^nexbot_[a-f0-9]{64}$/.test(value);
 const SMS_CODE_ROUTE = "/v1/nexbot/sms/code", SMS_LOGIN_ROUTE = "/v1/nexbot/login/sms";
+const REGISTER_CODE_ROUTE = "/v1/nexbot/register/code", REGISTER_ROUTE = "/v1/nexbot/register";
 const TOKEN_ROUTE = "/v1/nexbot/token", APPLE_LOGIN_ROUTE = "/v1/nexbot/login/apple", DELETE_ROUTE = "/v1/nexbot/account/delete", PROVIDERS_ROUTE = "/v1/nexbot/providers";
 /** Sign-in methods the user center offers besides email and password. */
 export interface ProviderCapabilities { phone: boolean; google: boolean; apple: boolean; appleNative: boolean }
 export type BrowserProvider = "google" | "apple";
 export type AccountAction = "methods" | "link/start" | "link/poll" | "link/confirm";
 export interface AccountChoice { provider: BrowserProvider | "phone"; ticket: string; expiresAt: number }
+export interface RegisterInput { email: string; displayName: string; code: string; password: string }
 const CHOICE_ROUTE = "/v1/nexbot/login/choice", ACCOUNT_PREFIX = "/v1/nexbot/account/";
 export interface AppleCredential { identityToken: string; nonce: string; authorizationCode?: string; givenName?: string; familyName?: string }
 export class IdentityError extends Error {
   /** True when upstream or local preflight definitely refused without mutating state. */
   readonly definiteRefusal: boolean;
-  constructor(readonly status: number, message: string, options?: { definiteRefusal?: boolean }) {
+  readonly code?: string;
+  constructor(readonly status: number, message: string, options?: { definiteRefusal?: boolean; code?: string }) {
     super(message);
     this.definiteRefusal = options?.definiteRefusal ?? (status >= 400 && status < 500);
+    this.code = options?.code;
   }
 }
-export interface UpstreamSession { cookie: string; csrf: string; subject: string; displayName: string; expiresAt: number; isInternal?: boolean }
+export interface UpstreamSession { cookie: string; csrf: string; subject: string; displayName: string; email?: string; expiresAt: number; isInternal?: boolean }
 /** The client a login request came from, as Core saw it. `bucket` carries the rate-limit key (including "unknown") when `ip` is missing. */
 export interface ClientContext { ip?: string; bucket?: string }
 export interface IdentityProvider {
   login(account: string, password: string, client?: ClientContext): Promise<UpstreamSession>;
-  status(session: UpstreamSession): Promise<{ subject: string; displayName: string; isInternal?: boolean }>;
+  status(session: UpstreamSession): Promise<{ subject: string; displayName: string; email?: string; isInternal?: boolean }>;
   revoke(session: UpstreamSession): Promise<void>;
 }
 export function identityBase(value: unknown, allowFixtureHttp = false) {
@@ -69,6 +74,28 @@ async function errorCode(response: Response) {
   } catch { return ""; }
 }
 function failure(route: string, status: number, code: string) {
+  if (route === REGISTER_CODE_ROUTE || route === REGISTER_ROUTE) {
+    if (code === "invalid_invite" || code === "registration_unavailable") {
+      return new IdentityError(409, "请前往用户中心使用邀请码注册", { code: "invite_required" });
+    }
+    if (status === 409) return new IdentityError(409, "该邮箱已注册，请直接登录");
+    if (status === 400) {
+      return new IdentityError(
+        400,
+        route === REGISTER_CODE_ROUTE ? "请输入有效的邮箱地址" : "请检查填写的注册信息，密码至少 8 个字符",
+      );
+    }
+    if (status === 401 && route === REGISTER_ROUTE) return new IdentityError(401, "邮箱验证码错误或已过期");
+    if (status === 429) {
+      return new IdentityError(
+        429,
+        route === REGISTER_CODE_ROUTE ? "验证码发送太频繁，请稍后再试" : "注册尝试过多，请稍后重试",
+      );
+    }
+    if (status === 503 && code === "email_unavailable") return new IdentityError(503, "邮件暂时无法发送，请稍后重试");
+    if (status === 404 || status === 403) return new IdentityError(503, "邮箱注册暂未开放");
+    return new IdentityError(503, "用户中心暂时不可用，请稍后重试");
+  }
   if (route === SMS_CODE_ROUTE || route === SMS_LOGIN_ROUTE) {
     if (status === 400) return new IdentityError(400, code === "unsupported_phone_region" ? "目前仅支持中国大陆手机号" : "请输入有效的手机号");
     if (status === 401) return new IdentityError(401, "验证码错误或已过期");
@@ -146,7 +173,10 @@ export class NexUserProvider implements IdentityProvider {
   }
   private user(data: Record<string, unknown>) {
     const user = data.user as Record<string, unknown> | undefined;
-    return { subject: bounded(user?.userId), displayName: bounded(user?.displayName, 160), isInternal: user?.isInternal === true };
+    const email = typeof user?.email === "string" && looksLikeEmail(user.email)
+      ? user.email.trim()
+      : undefined;
+    return { subject: bounded(user?.userId), displayName: bounded(user?.displayName, 160), ...(email ? { email } : {}), isInternal: user?.isInternal === true };
   }
   /** The upstream session a login response set, checked once against the session endpoint. */
   private async session(response: Response, data: Record<string, unknown>, scoped: boolean) {
@@ -162,7 +192,12 @@ export class NexUserProvider implements IdentityProvider {
       (scoped ? isNexBotCookie(cookie.value) : /^[A-Za-z0-9_-]{20,256}$/.test(cookie.value) && !isNexBotCookie(cookie.value)));
     if (usable.length !== 1 || !Number.isSafeInteger(usable[0].expiresAt)) throw new IdentityError(502, "用户中心没有返回有效的登录会话");
     const session: UpstreamSession = { ...user, csrf, cookie: usable[0].value, expiresAt: usable[0].expiresAt };
-    try { const verified = await this.status(session); if (verified.subject !== session.subject) throw new IdentityError(502, "用户中心身份不一致"); return { ...session, displayName: verified.displayName, isInternal: verified.isInternal === true }; }
+    try {
+      const verified = await this.status(session);
+      if (verified.subject !== session.subject) throw new IdentityError(502, "用户中心身份不一致");
+      const email = verified.email ?? session.email;
+      return { ...session, displayName: verified.displayName, ...(email ? { email } : {}), isInternal: verified.isInternal === true };
+    }
     catch (error) { await this.revoke(session).catch(() => {}); throw error; }
   }
   async login(account: string, password: string, client?: ClientContext) {
@@ -175,6 +210,23 @@ export class NexUserProvider implements IdentityProvider {
       return this.request("/v1/login", input, undefined, client);
     });
     return this.session(response, data, scoped);
+  }
+  /** Asks the user center to email a registration code without forwarding any credentials. */
+  async requestRegisterCode(email: string, client?: ClientContext): Promise<{ status: "accepted" }> {
+    const { data } = await this.request(REGISTER_CODE_ROUTE, { email }, undefined, client);
+    if (data.status !== "accepted") throw new IdentityError(502, "用户中心返回了无效的注册结果");
+    return { status: "accepted" };
+  }
+  /** Registers an email account upstream and discards any upstream session cookie or CSRF token. */
+  async register(input: RegisterInput, client?: ClientContext): Promise<{ status: "registered" }> {
+    const { data } = await this.request(
+      REGISTER_ROUTE,
+      { email: input.email, displayName: input.displayName, code: input.code, password: input.password },
+      undefined,
+      client,
+    );
+    if (data.status !== "registered") throw new IdentityError(502, "用户中心返回了无效的注册结果");
+    return { status: "registered" };
   }
   /** Asks the user center to text a login code. The number is validated there (mainland China only). */
   async requestSmsCode(phone: string, client: ClientContext) {

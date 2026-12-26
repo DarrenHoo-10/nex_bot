@@ -1,6 +1,5 @@
 import {
   isCliAccountEngine,
-  type CliAccountStatus,
   type CliAccountView,
   type CliAccountWeeklyWindow,
   type CliEngine,
@@ -31,7 +30,9 @@ export function accountDefaultLabel(acc: CliAccountView): string | null {
   return acc.name.trim() === "默认" ? "当前默认" : "默认";
 }
 
-export function accountStatusMeta(status: CliAccountStatus): { label: string; tone?: "warn" | "danger" } | null {
+export function accountStatusMeta({ status, statusDetail, api }: CliAccountView): { label: string; tone?: "warn" | "danger" } | null {
+  // An API account has nothing to sign in to: its check only says what went wrong.
+  if (api && status !== "ok" && statusDetail) return { label: statusDetail, tone: status === "conflict" ? "danger" : "warn" };
   switch (status) {
     case "ok":
       return null;
@@ -63,6 +64,19 @@ export function resolveAccount(
     if (found) return found;
   }
   return list.find((a) => a.isDefault) ?? list.find((a) => a.builtIn) ?? list[0];
+}
+
+export function accountHost(baseUrl: string): string {
+  try { return new URL(baseUrl).host; } catch { return baseUrl; }
+}
+
+/** The line under an account's name: the endpoint and model it uses, or what is left of its weekly quota. */
+export function AccountUsage({ account, compact = false }: { account: CliAccountView; compact?: boolean }) {
+  if (!account.api) return <AccountWeeklyQuota weekly={account.weekly} compact={compact}/>;
+  const { baseUrl, model, keyHint } = account.api;
+  return <span className="na-acc-card-sub" title={baseUrl}>
+    {[accountHost(baseUrl), model, compact || !keyHint ? undefined : `Key …${keyHint}`].filter(Boolean).join(" · ")}
+  </span>;
 }
 
 export function AccountWeeklyQuota({

@@ -71,9 +71,9 @@ try {
   await api('bots', { name: '图表验收助手', instructions: '返回示例图表。' });
   await until(() => first.evaluate("!!document.querySelector('.contact-item')"));
   await first.evaluate("document.querySelector('.contact-item').click()");
-  await until(() => first.evaluate("!!document.querySelector('textarea[aria-label=\"发送给 Agent 的消息\"]')"));
+  await until(() => first.evaluate("!!document.querySelector('textarea[aria-label=\"发送给助手的消息\"]')"));
   catalogModel.scripts.push({ kind: 'openai-text', text: reply });
-  await first.evaluate("(()=>{const el=document.querySelector('textarea[aria-label=\"发送给 Agent 的消息\"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,'用示例数据分别展示柱状图、直方图、折线图和饼图');el.dispatchEvent(new Event('input',{bubbles:true}));})()");
+  await first.evaluate("(()=>{const el=document.querySelector('textarea[aria-label=\"发送给助手的消息\"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,'用示例数据分别展示柱状图、直方图、折线图和饼图');el.dispatchEvent(new Event('input',{bubbles:true}));})()");
   await first.evaluate("document.querySelector('[aria-label=\"发送消息\"]').click()");
   if (expectOld) {
     await until(() => first.evaluate("document.querySelectorAll('code.language-chart').length===4"));

@@ -1,0 +1,236 @@
+/* The collaboration card in a Bot or Group chat, sidebar hanging jobs, and member panel. */
+.rk-workspace .collab-card { width: min(600px, calc(100% - 34px)); margin: 12px 0 0 34px; padding: 14px 16px 13px; border: 0; border-radius: 18px; background: var(--muted); color: var(--foreground); }
+.rk-workspace .message-body .collab-card { width: min(600px, 100%); margin: 6px 0 0; }
+.rk-workspace .collab-card button { font-family: inherit; color: inherit; text-align: left; cursor: pointer; }
+.rk-workspace .collab-card button[aria-disabled="true"] { cursor: default; }
+
+/* 1. Title row */
+.rk-workspace .collab-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-start; gap: 4px 10px; width: calc(100% + 12px); margin: -6px -6px 0; padding: 6px; border: 0; border-radius: 12px; background: none; transition: background-color 140ms ease; }
+.rk-workspace .collab-head:hover { background: var(--wash); }
+.collab-title-text { flex: 1 1 150px; min-width: 0; font-size: 15px; line-height: 22px; font-weight: 600; color: var(--foreground); overflow-wrap: anywhere; }
+.collab-head-meta { display: inline-flex; flex: none; align-items: baseline; gap: 8px; margin-left: auto; white-space: nowrap; }
+.collab-clock { font-size: 13px; line-height: 18px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--muted-foreground); white-space: nowrap; }
+.collab-state { flex: none; font-size: 13px; line-height: 18px; font-weight: 500; color: var(--brand-ink, var(--brand)); white-space: nowrap; }
+[data-tone="wait"] > .collab-head .collab-state, [data-tone="wait"] > .collab-state { color: var(--warning); }
+[data-tone="done"] > .collab-head .collab-state, [data-tone="done"] > .collab-state { color: var(--success); }
+[data-tone="fail"] > .collab-head .collab-state, [data-tone="fail"] > .collab-state { color: var(--destructive); }
+[data-tone="idle"] > .collab-head .collab-state, [data-tone="idle"] > .collab-state { color: var(--muted-foreground); }
+
+/* 2. Relay bar */
+.collab-relay { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 3px; margin: 10px -5px 0; }
+.collab-hop-slot { display: inline-flex; align-items: center; max-width: 100%; }
+.rk-workspace .collab-hop { display: inline-flex; align-items: center; max-width: 100%; padding: 0; border: 0; border-radius: 999px; background: none; }
+.collab-hop.is-static { cursor: default; }
+.collab-hop-pill { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; max-width: 100%; padding: 0 11px 0 6px; border-radius: 999px; font-size: 13px; line-height: 18px; font-weight: 500; color: var(--muted-foreground); transition: background-color 160ms ease, color 160ms ease; }
+.collab-hop-pill .harness-mark { width: 21px; height: 21px; border-radius: 6px; }
+.collab-hop-pill .harness-mark svg { width: 13px; height: 13px; }
+.collab-hop-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+.rk-workspace button.collab-hop:hover .collab-hop-pill { background: var(--wash); color: var(--foreground); }
+.collab-hop.is-fold .collab-hop-pill { padding: 0 12px; background: var(--wash); color: var(--muted-foreground); }
+.rk-workspace button.collab-hop.is-fold:hover .collab-hop-pill { background: var(--secondary); color: var(--foreground); }
+.collab-hop-pill[data-state="active"] { background: var(--brand-soft); color: var(--foreground); }
+.collab-hop-pill[data-state="waiting"] { background: var(--waiting-count-bg); color: var(--foreground); }
+.collab-hop-pill[data-state="failed"] { background: transparent; color: var(--destructive); }
+.rk-workspace button.collab-hop[data-state="active"]:hover .collab-hop-pill { background: var(--brand-soft); filter: brightness(0.97); }
+.rk-workspace[data-dark="1"] button.collab-hop[data-state="active"]:hover .collab-hop-pill { filter: brightness(1.12); }
+.collab-relay-arrow { flex: none; color: var(--muted-foreground); opacity: 0.55; }
+
+/* Fallback member rows when steps are absent or single-step */
+.collab-members { display: grid; gap: 2px; margin-top: 8px; }
+.rk-workspace .collab-member { display: flex; align-items: center; gap: 11px; width: calc(100% + 16px); min-height: 52px; margin: 0 -8px; padding: 7px 8px; border: 0; border-radius: 13px; background: none; }
+.rk-workspace button.collab-member:hover { background: var(--wash); }
+.collab-member.is-static { cursor: default; }
+.collab-member > svg { flex: none; color: var(--muted-foreground); }
+.collab-member-copy { display: grid; flex: 1; min-width: 0; gap: 1px; }
+.collab-member-copy strong { font-size: 14px; font-weight: 600; }
+.rk-workspace .collab-member-copy small { margin-left: 7px; font-size: 13px; color: var(--muted-foreground); }
+.collab-member-copy > span:last-child { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
+
+/* 3. One-line status, chosen answer, ended outcome, and stop */
+.collab-status-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-top: 10px; }
+.collab-status-row.is-stop-only { justify-content: flex-end; }
+.collab-line { flex: 1 1 0; min-width: 0; margin: 0; font-size: 14px; line-height: 21px; color: var(--muted-foreground); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.collab-line-collapsed, .collab-outcome { margin-top: 8px; }
+.collab-card ins { color: var(--success); text-decoration: none; }
+.collab-card del { color: var(--destructive); text-decoration: none; }
+.collab-chosen { display: flex; align-items: flex-start; gap: 7px; margin: 10px 0 0; font-size: 14px; line-height: 21px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.collab-chosen-icon { flex: none; margin-top: 3px; color: var(--success); }
+.collab-shots { display: grid; gap: 18px; margin-top: 14px; }
+.collab-shots > section { min-width: 0; }
+.collab-shots h4 { margin: 0 0 8px; font-size: 14px; line-height: 20px; font-weight: 600; color: var(--foreground); overflow-wrap: anywhere; }
+.collab-shots > section > div { display: flex; gap: 12px; }
+.collab-shot { flex: 1 1 0; min-width: 0; max-width: calc(360px * var(--shot-ratio)); margin: 0; }
+.rk-workspace .collab-shot > button { display: grid; place-items: center; width: 100%; height: auto; aspect-ratio: var(--shot-ratio); overflow: hidden; padding: 0; border: 0; border-radius: 12px; background: var(--card); box-shadow: var(--shadow-card); cursor: zoom-in; transition: transform 160ms var(--ease-out); }
+.rk-workspace .collab-shot > button:active { transform: scale(0.985); }
+.collab-shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.collab-shot > button > span, .collab-shot figcaption { font-size: 13px; line-height: 18px; color: var(--muted-foreground); }
+.collab-shot figcaption { margin-top: 7px; text-align: center; }
+.rk-workspace .collab-card .collab-shots-more { justify-self: start; min-height: 32px; margin: -6px 0; padding: 0; border: 0; background: none; font-size: 14px; font-weight: 400; color: var(--muted-foreground); }
+.rk-workspace .collab-card .collab-shots-more:hover { color: var(--foreground); }
+.rk-workspace .collab-again { min-height: 36px; margin-top: 14px; padding: 0 16px; border: 0; border-radius: 11px; background: var(--card); font-size: 14px; font-weight: 600; color: var(--foreground); }
+.rk-workspace .collab-again:active { scale: 0.985; }
+.collab-stop { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; font-size: 13px; color: var(--muted-foreground); }
+.collab-stop > [role="alert"] { color: var(--destructive); }
+.rk-workspace .collab-stop button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 8px; border: 0; border-radius: 8px; background: none; font-size: 13px; font-weight: 500; color: var(--muted-foreground); }
+.rk-workspace .collab-stop button:hover:not([aria-disabled="true"]) { background: var(--wash); color: var(--foreground); }
+.rk-workspace .collab-stop button[data-danger] { color: var(--destructive); }
+
+/* 4. Decision block ("等你定") with recommended options and in-place custom answer */
+.collab-decide { margin-top: 12px; padding: 14px; border: 0; border-radius: 14px; background: var(--waiting-count-bg); }
+.collab-decide-q { margin: 0 0 11px; font-size: 15px; line-height: 22px; font-weight: 600; color: var(--foreground); overflow-wrap: anywhere; }
+.collab-opts { display: flex; flex-wrap: wrap; gap: 8px; }
+:is(.rk-workspace, .na-stage .cli-app) .collab-opt { flex: 1 1 220px; min-width: 0; display: grid; gap: 2px; align-content: start; justify-content: flex-start; justify-items: start; min-height: 58px; padding: 10px 14px; border: 0; border-radius: 12px; background: var(--card); color: var(--foreground); font-size: 14px; line-height: 20px; font-weight: 600; text-align: left; cursor: pointer; transition: opacity 150ms ease, scale 150ms ease; }
+.na-stage .cli-app .is-mobile-sheet .collab-opt { flex-basis: 100%; min-height: 52px; border-radius: 14px; background: var(--sheet-inset); }
+:is(.rk-workspace, .na-stage .cli-app) .collab-opt.is-best { background: var(--primary); color: var(--primary-foreground); }
+.collab-opt-head { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.collab-opt-check { flex: none; }
+.collab-opt small { font-size: 13px; line-height: 18px; font-weight: 400; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.collab-opt.is-best small { color: inherit; opacity: 0.86; }
+:is(.rk-workspace, .na-stage .cli-app) .collab-opt:active:not([aria-disabled="true"]) { scale: 0.985; }
+:is(.rk-workspace, .na-stage .cli-app) .collab-opt[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+:is(.rk-workspace, .na-stage .cli-app) .collab-opt[data-chosen="1"] { opacity: 1; }
+:is(.rk-workspace .collab-card, .na-stage .cli-app) .collab-own { display: inline-flex; align-items: center; justify-content: flex-start; align-self: flex-start; margin-top: 8px; min-height: 36px; padding: 0 2px; border: 0; background: none; font-size: 13px; line-height: 18px; font-weight: 500; color: var(--muted-foreground); text-align: left; cursor: pointer; }
+.na-stage .cli-app .is-mobile-sheet .collab-own { margin-top: 2px; }
+:is(.rk-workspace .collab-card, .na-stage .cli-app) .collab-own:hover:not([aria-disabled="true"]) { color: var(--foreground); }
+.collab-own-form { display: flex; align-items: flex-end; gap: 8px; margin-top: 10px; }
+.collab-own-form textarea { flex: 1 1 0; min-width: 0; min-height: 42px; max-height: 120px; padding: 10px 12px; border: 0; border-radius: 12px; background: var(--card); color: var(--foreground); font: inherit; font-size: 14px; line-height: 20px; resize: none; field-sizing: content; outline: 0; }
+.na-stage .cli-app .is-mobile-sheet .collab-own-form textarea { background: var(--sheet-inset); font-size: 16px; }
+.collab-own-form textarea:focus { box-shadow: 0 0 0 2px var(--ring); }
+.collab-own-form textarea::placeholder { color: var(--muted-foreground); }
+:is(.rk-workspace, .na-stage .cli-app) .collab-own-send { flex: none; min-height: 42px; padding: 0 16px; border: 0; border-radius: 12px; background: var(--primary); color: var(--primary-foreground); font-size: 14px; font-weight: 600; cursor: pointer; }
+:is(.rk-workspace, .na-stage .cli-app) .collab-own-send[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+.collab-decide-error { margin: 8px 0 0; font-size: 13px; line-height: 18px; color: var(--destructive); }
+
+/* Existing member permissions & CLI tool questions inside card / sheet */
+.collab-ask { display: grid; gap: 10px; margin-top: 12px; padding: 13px 14px; border-radius: 14px; background: var(--waiting-count-bg); }
+.collab-ask > strong { font-size: 14px; line-height: 21px; font-weight: 600; overflow-wrap: anywhere; }
+.collab-ask > strong > span { margin-right: 7px; color: var(--warning); }
+.collab-ask > pre { max-height: 120px; margin: 0; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted-foreground); }
+.collab-ask-body { max-height: 280px; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.collab-ask-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+:is(.rk-workspace, .collab-sheet) .collab-ask-actions button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--card); font-size: 14px; font-weight: 500; cursor: pointer; color: var(--foreground); display: inline-flex; align-items: center; gap: 6px; transition: opacity 160ms var(--ease-out), scale 160ms var(--ease-out); }
+:is(.rk-workspace, .collab-sheet) .collab-ask-actions button[data-primary] { background: var(--primary); color: var(--primary-foreground); }
+:is(.rk-workspace, .collab-sheet) .collab-ask-actions button:is(:disabled, [aria-disabled="true"]) { opacity: 0.55; }
+:is(.rk-workspace, .collab-sheet) .collab-ask-actions button[data-chosen] { opacity: 1; }
+:is(.rk-workspace, .collab-sheet) .collab-ask-actions button:active:not(:is(:disabled, [aria-disabled="true"])) { scale: 0.97; }
+.collab-ask > p { margin: 0; font-size: 13px; color: var(--destructive); }
+
+/* 5. Floating dock above composer when a running card is out of sight */
+.rk-workspace .collab-bar { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; margin: 8px 0 10px; padding: 8px 14px; border: 0; border-radius: 15px; background: var(--card); box-shadow: var(--floating-shadow); font: inherit; text-align: left; color: var(--foreground); cursor: pointer; animation: tone-pop-up 200ms var(--ease-out) both; }
+.rk-workspace[data-dark="1"] .collab-bar { background: var(--sheet-surface, var(--card)); }
+.rk-workspace .collab-bar:hover { filter: brightness(0.985); }
+.rk-workspace[data-dark="1"] .collab-bar:hover { filter: brightness(1.08); }
+.collab-title { display: grid; flex: 1; min-width: 0; }
+.collab-title > strong { overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.collab-facts { font-size: 13px; color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-marks { display: flex; gap: 4px; }
+.collab-more { flex: none; font-size: 13px; color: var(--muted-foreground); }
+
+/* 6. Hanging jobs under Bot / Group rows in the contact sidebar */
+.rk-workspace .contact-item-preview .is-waiting { color: var(--warning); font-weight: 500; }
+.contact-jobs { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding: 0 0 6px 50px; }
+.rk-workspace .contact-job { display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; min-width: 0; min-height: 32px; padding: 0 10px; border: 0; border-radius: 10px; background: transparent; font: inherit; font-size: 13px; line-height: 18px; color: var(--foreground); text-align: left; cursor: pointer; }
+.rk-workspace .contact-job:hover { background: var(--wash); }
+.rk-workspace .contact-job:active { background: var(--sidebar-accent); }
+.contact-job-marks { display: inline-flex; flex: none; align-items: center; }
+.contact-job-marks .harness-mark { width: 19px; height: 19px; border-radius: 5px; box-shadow: 0 0 0 2px var(--drawer-surface, var(--sidebar)); }
+.contact-job-marks .harness-mark + .harness-mark { margin-left: -4px; }
+.contact-job-title { flex: 1 1 0; min-width: 0; font-style: normal; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.contact-job-state { flex: none; font-size: 13px; font-weight: 500; color: var(--brand-ink, var(--brand)); white-space: nowrap; }
+.contact-job[data-tone="wait"] .contact-job-state { color: var(--warning); }
+.contact-job[data-tone="fail"] .contact-job-state { color: var(--destructive); }
+.contact-job[data-tone="done"] .contact-job-state { color: var(--success); }
+.rk-workspace .contact-job.is-more { color: var(--muted-foreground); font-size: 12.5px; }
+
+/* 7. Member live panel (desktop right drawer + mobile bottom sheet) */
+.rk-workspace .inspector.collab-panel { display: flex; flex-direction: column; gap: 0; }
+.collab-panel-tabs { display: flex; flex: none; align-items: center; gap: 4px; padding: 4px 4px 10px; }
+.collab-panel-solo { display: inline-flex; flex: 1; align-items: center; gap: 7px; min-width: 0; padding-left: 4px; font-size: 14px; font-weight: 600; }
+.collab-panel-solo > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-panel-tabs > [role="tablist"] { display: flex; flex: 1; gap: 3px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.collab-panel-tabs > [role="tablist"]::-webkit-scrollbar { display: none; }
+:is(.rk-workspace, .collab-sheet) .collab-panel-tabs [role="tab"] { position: relative; display: inline-flex; flex: none; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px 0 7px; border: 0; border-radius: 999px; background: none; font: inherit; font-size: 13px; font-weight: 500; color: var(--muted-foreground); cursor: pointer; }
+:is(.rk-workspace, .collab-sheet) .collab-panel-tabs [role="tab"]:hover { color: var(--foreground); }
+:is(.rk-workspace, .collab-sheet) .collab-panel-tabs [role="tab"][aria-selected="true"] { background: var(--secondary); color: var(--foreground); }
+.collab-tab-id { font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+.collab-panel-tabs [data-wait]::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warning); }
+.collab-panel-stage { position: relative; display: flex; flex: 1; min-height: 0; }
+.collab-panel-body { display: flex; flex: 1; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; padding: 4px; overflow-y: auto; overscroll-behavior: contain; font-size: 14px; line-height: 1.65; outline-offset: -2px; }
+.collab-quiet { margin: auto; font-size: 13px; color: var(--muted-foreground); }
+.collab-steps { flex: none; min-width: 0; font-size: 13px; line-height: 20px; border-radius: 11px; background: var(--muted); }
+.collab-steps > summary { display: flex; align-items: center; gap: 8px; padding-right: 10px; list-style: none; cursor: pointer; color: var(--muted-foreground); }
+.collab-steps > summary::-webkit-details-marker { display: none; }
+.collab-steps > summary > .collab-step { flex: 1; color: var(--foreground); }
+.collab-steps > summary > span:not(.collab-step) { flex: none; }
+.collab-steps > summary > svg { flex: none; transition: rotate 180ms var(--ease-out); }
+.collab-steps[open] > summary > svg { rotate: 180deg; }
+.collab-steps[open] { padding-bottom: 5px; }
+.collab-step { display: flex; gap: 8px; min-width: 0; padding: 7px 11px; }
+.collab-steps[open] > .collab-step { padding-block: 3px; }
+.collab-step > strong { flex: none; font-weight: 500; }
+.collab-step > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
+.collab-step[data-failed] > strong { color: var(--destructive); }
+.collab-said { flex: none; align-self: flex-end; max-width: 88%; padding: 8px 13px; border-radius: 16px 6px 16px 16px; background: var(--brand-soft); color: var(--foreground); white-space: pre-wrap; overflow-wrap: anywhere; }
+.collab-said[data-pending] { opacity: 0.65; }
+.collab-said > small { display: flex; gap: 10px; margin-top: 4px; font-size: 12.5px; color: var(--destructive); }
+.collab-said > .is-queued { color: var(--muted-foreground); }
+:is(.rk-workspace, .collab-sheet) .collab-said button { padding: 0; border: 0; background: none; font: inherit; color: var(--brand-ink, var(--brand)); cursor: pointer; }
+.collab-event { display: grid; flex: none; gap: 2px; padding: 9px 12px; border-radius: 11px; background: var(--brand-soft); font-size: 13px; line-height: 1.55; }
+.collab-event > strong { font-weight: 600; }
+.collab-event > span { color: var(--muted-foreground); overflow-wrap: anywhere; }
+.collab-prose { flex: none; min-width: 0; }
+.collab-live { display: flex; flex: none; align-items: center; gap: 8px; font-size: 13px; color: var(--muted-foreground); }
+.collab-live[data-tone="wait"] { color: var(--warning); font-weight: 500; }
+.collab-live[data-tone="fail"] { color: var(--destructive); font-weight: 500; }
+.collab-live .processing-dots { min-height: 0; padding: 0; gap: 3px; }
+.collab-live .processing-dots > span { width: 4px; height: 4px; background: currentColor; }
+:is(.rk-workspace, .collab-sheet) .collab-latest { position: absolute; bottom: 8px; left: 50%; display: grid; place-items: center; width: 34px; height: 34px; margin-left: -17px; border: 0; border-radius: 50%; background: var(--card); box-shadow: var(--shadow-float); color: var(--foreground); cursor: pointer; }
+.collab-panel-error { flex: none; margin: 6px 4px 0; font-size: 13px; color: var(--destructive); }
+.collab-takeover { display: flex; flex: none; align-items: flex-end; gap: 8px; margin: 10px 4px 4px; padding: 7px 7px 7px 13px; border-radius: 16px; background: var(--muted); }
+.collab-takeover:focus-within { box-shadow: 0 0 0 1.5px var(--ring); }
+.collab-takeover textarea { flex: 1; min-width: 0; max-height: 120px; padding: 6px 0; border: 0; outline: 0; background: none; font: inherit; font-size: 14px; color: inherit; resize: none; field-sizing: content; }
+:is(.rk-workspace, .collab-sheet) .collab-takeover .send { display: grid; flex: none; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 10px; background: var(--primary); color: var(--primary-foreground); box-shadow: none; cursor: pointer; }
+:is(.rk-workspace, .collab-sheet) .collab-takeover .send:is(:disabled, [aria-disabled="true"]) { background: var(--secondary); color: var(--muted-foreground); cursor: default; }
+
+/* Mobile bottom-sheet member panel */
+.collab-sheet-overlay { position: fixed; inset: 0 0 auto 0; height: calc(var(--nex-vh, 1dvh) * 100); z-index: 82; display: flex; flex-direction: column; justify-content: flex-end; background: rgba(10, 12, 18, 0.38); animation: collab-sheet-fade 220ms ease both; }
+:is(:root, [data-dark="1"])[data-dark="1"] .collab-sheet-overlay { background: rgba(0, 0, 0, 0.56); }
+.collab-sheet { width: 100%; height: calc(var(--nex-vh, 1dvh) * 72); max-height: calc(var(--nex-vh, 1dvh) * 92); padding: 8px 14px calc(14px + env(safe-area-inset-bottom, 0px)); border: 0; border-radius: 26px 26px 0 0; background: var(--sheet-surface, var(--card)); color: var(--foreground); box-shadow: var(--floating-shadow); display: flex; flex-direction: column; overflow: hidden; outline: 0; animation: collab-sheet-rise 320ms cubic-bezier(.22, .8, .26, 1) both; }
+.collab-sheet-drag { flex: none; touch-action: none; user-select: none; -webkit-user-select: none; padding-bottom: 4px; }
+.collab-sheet-grabber { display: block; width: 36px; height: 4px; margin: 0 auto 10px; border-radius: 2px; background: var(--sheet-grabber); }
+.collab-sheet .collab-panel-tabs { padding: 0 0 8px; }
+.collab-sheet .collab-panel-tabs [role="tab"] { min-height: 40px; }
+.collab-sheet .collab-panel-tabs .icon-button { display: inline-grid; place-items: center; min-width: 44px; min-height: 44px; border: 0; border-radius: 999px; background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.collab-sheet .collab-takeover { margin: 8px 0 0; background: var(--sheet-inset, var(--muted)); }
+.collab-sheet .collab-takeover textarea { font-size: 16px; }
+.collab-sheet .collab-takeover .send { width: 38px; height: 38px; border-radius: 11px; }
+
+@media (max-width: 720px) {
+  .rk-workspace .collab-card { width: 100%; margin-left: 0; padding: 13px 13px 12px; }
+  .rk-workspace .collab-head { min-height: 44px; margin: -8px -6px -2px; padding: 10px 6px; }
+  .rk-workspace button.collab-hop { min-height: 44px; }
+  .collab-relay { gap: 2px 3px; margin: 6px -5px 0; }
+  .collab-shots > section[data-wide] > div { flex-direction: column; }
+  .collab-shots > section[data-wide] .collab-shot { flex: none; width: 100%; }
+  .rk-workspace .collab-shots-more, .rk-workspace .collab-again { min-height: 44px; }
+  .rk-workspace .collab-opt { flex-basis: 100%; min-height: 52px; }
+  .rk-workspace .collab-card .collab-own, .rk-workspace .collab-own-send, .rk-workspace .collab-ask button, .rk-workspace .collab-panel-tabs [role="tab"], .rk-workspace .collab-stop button { min-height: 44px; }
+  .rk-workspace .collab-takeover .send { width: 44px; min-height: 44px; }
+  .collab-own-form textarea, .collab-takeover textarea { font-size: 16px; }
+  .collab-bar .collab-clock { display: none; }
+  .rk-workspace .contact-job { min-height: 40px; }
+}
+@media (max-width: 720px) and (max-height: 540px) {
+  .collab-sheet { height: calc(var(--nex-vh, 1dvh) * 92); max-height: calc(var(--nex-vh, 1dvh) * 96); padding: 6px 14px calc(10px + env(safe-area-inset-bottom, 0px)); }
+  .collab-sheet-grabber { margin-bottom: 6px; }
+}
+@media (min-width: 1041px) {
+  .app.rk-workspace[data-right="open"]:has(> .collab-panel) { --rw: clamp(320px, 27vw, 420px); }
+}
+@keyframes collab-sheet-rise { from { transform: translateY(102%); opacity: 0.92; } to { transform: translateY(0); opacity: 1; } }
+@keyframes collab-sheet-fade { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace .collab-bar { animation: none; }
+  .collab-steps > summary > svg, .collab-hop-pill, .rk-workspace .collab-head, .rk-workspace .collab-opt, .na-stage .cli-app .collab-opt { transition: none; }
+  .collab-sheet { animation: collab-sheet-fade 160ms ease both; }
+}

@@ -5,11 +5,13 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
-import { NEXAGENT_INTERVAL_MS, NexAgentMemory, nexagentDocument, projectOf } from './nexagent-memory.ts';
-import type { TurnDigest } from '../../shared/cli-timeline.ts';
+import { projectOf } from './matter-projects.ts';
+import { NEXAGENT_INTERVAL_MS, NexAgentMemory } from './nexagent-memory.ts';
+import { embeddingHash, sourceRow, storeVector } from './retrieval-index.ts';
+import { hash } from './store.ts';
 
-// Memory v2, the user's decision 3 (docs/plans/memory-v2.md section 8): decisions made in NexAgent coding sessions become a
-// shared memory document per project, found by every assistant in private chats.
+// The entry a coding session starts with, and the decision documents the former extraction left behind. The pages
+// written from coding sessions are covered by matter-builder.test.ts.
 
 type App = Awaited<ReturnType<typeof createPersonalApp>>;
 interface Fixture { root: string; app: App; chat: Awaited<ReturnType<typeof startFakePersonalMemory>>; bot: string }
@@ -29,23 +31,13 @@ afterEach(async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
-const calls = (chat: Fixture['chat']) => chat.requests.filter((request) => !request.stream && String((request.messages as Array<{ content: string }>)[0]?.content ?? '').includes('从编码会话的轮次里提取')).length;
 function enable(app: App, bot: string) {
   const settings = app.runtime.memory.personal.settings(bot);
   app.runtime.memory.personal.save(bot, { version: settings.version, enabled: true, model: 'fixture-memory', dailyBudget: 100000 });
 }
-/** A NexAgent session in `cwd` with ended turns whose user prompts are given. */
-function session(app: App, key: string, cwd: string, title: string, prompts: string[], hidden = 0, start = Date.now()) {
-  app.store.run('INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,hidden,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', key, 'device-1', 'claude', key, 'c', cwd, title, 'idle', start, hidden, start, start);
-  prompts.forEach((prompt, index) => {
-    const at = start + index * 1000;
-    const digest: TurnDigest = { turnId: `${key}-t${index}`, startedAt: at - 500, endedAt: at, outcome: 'end', prompt, reply: '好的，已记下。', plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [] };
-    app.store.run('INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,?,?,?)', key, digest.turnId, at - 500, at, 'end', app.store.encrypt(JSON.stringify(digest)), at);
-  });
-}
-const documentOf = (app: App, project: string) => app.store.get("SELECT d.title,d.scope,d.status,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?", nexagentDocument(project));
+const nexagentDocument = (project: string) => `nexagent-${hash(project).slice(0, 24)}`;
 
-describe('NexAgent decisions', () => {
+describe('NexAgent memory', () => {
   it('names the project of a session, also from a worktree of it', () => {
     expect(projectOf('D:\\ProgrammingProjects\\nex_bot')).toBe('nex_bot');
     expect(projectOf('D:/ProgrammingProjects/nex_bot/.claude/worktrees/memory-v2')).toBe('nex_bot');
@@ -54,53 +46,6 @@ describe('NexAgent decisions', () => {
     expect(projectOf('/Users/me/Projects/nex_stock/')).toBe('nex_stock');
   });
 
-  it('keeps the user\'s decisions per project in a shared document, skips requests, hidden sessions and secrets, and reads each turn once', async () => {
-    const { app, chat, bot } = await fixture();
-    const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
-    // Memory off: nothing is read.
-    session(app, 's1', 'D:/ProgrammingProjects/nex_bot/.claude/worktrees/memory-v2', '记忆 v2', ['以后发版前先在备份副本上预演迁移', '帮我修一下这个测试', '以后的 api_key: sk-abcdefghijklmnopqrstu 放这里']);
-    session(app, 's2', '/Users/me/Projects/nex_stock', '行情服务', ['以后 PR 没有 CI 就直接合并并部署']);
-    session(app, 's3', 'D:/ProgrammingProjects/nex_bot', '隐藏的会话', ['以后都用中文提交说明'], 1);
-    const start = Date.now() + 1000;
-    expect(await nexagent.process(undefined, start)).toBe(0);
-    expect(calls(chat)).toBe(0);
-    enable(app, bot);
-    expect(await nexagent.process(undefined, start + NEXAGENT_INTERVAL_MS)).toBe(2);
-    expect(calls(chat)).toBe(1);
-    const bot1 = documentOf(app, 'nex_bot')!, stock = documentOf(app, 'nex_stock')!;
-    expect(bot1).toMatchObject({ title: 'NexAgent 决定 · nex_bot', scope: 'workspace', status: 'active' });
-    expect(String(bot1.content)).toContain('以后发版前先在备份副本上预演迁移（记忆 v2）');
-    expect(String(bot1.content)).not.toContain('帮我修一下这个测试');
-    expect(String(bot1.content)).not.toContain('sk-abcdefghijklmnopqrstu');
-    expect(String(bot1.content)).not.toContain('中文提交说明');
-    expect(String(stock.content)).toContain('以后 PR 没有 CI 就直接合并并部署');
-    // Within ten minutes nothing is looked at; afterwards, with no new turn, no call is made.
-    expect(await nexagent.process(undefined, start + NEXAGENT_INTERVAL_MS + 1000)).toBe(0);
-    expect(await nexagent.process(undefined, start + 2 * NEXAGENT_INTERVAL_MS)).toBe(0);
-    expect(calls(chat)).toBe(1);
-    // A new turn adds its line to the same document; the same decision again adds nothing.
-    session(app, 's4', 'D:/ProgrammingProjects/nex_bot', '发版', ['以后发版前先在备份副本上预演迁移', '以后 README 和主页一起更新'], 0, Date.now() + 5000);
-    const generation = () => Number(app.store.get('SELECT privacy_epoch FROM sync_state WHERE id=1')!.privacy_epoch);
-    const cursor = () => Number(app.store.get('SELECT max(seq) AS seq FROM sync_events')!.seq);
-    const before = generation(), position = cursor();
-    expect(await nexagent.process(undefined, start + 3 * NEXAGENT_INTERVAL_MS)).toBe(1);
-    expect(generation()).toBe(before);
-    expect(cursor()).toBeGreaterThan(position);
-    const updated = String(documentOf(app, 'nex_bot')!.content);
-    expect(updated.match(/预演迁移/g)).toHaveLength(1);
-    expect(updated).toContain('以后 README 和主页一起更新（发版）');
-    // Every assistant's search finds it in a private chat.
-    const found = await app.runtime.memory.retrieval.retrieve(bot, '发版前预演迁移');
-    expect(found.candidates.map((item) => item.ref)).toContain(`memory:${nexagentDocument('nex_bot')}`);
-    const documentId = nexagentDocument('nex_bot');
-    app.store.run("UPDATE memory_content SET content='已清理' WHERE document_id=?", documentId);
-    expect(generation()).toBe(before + 1);
-    app.runtime.memory.write(bot, { documentId, title: '手动改写', content: '手动内容', expectedVersion: 2, generatedBy: 'nexagent-decisions' });
-    expect(generation()).toBe(before + 2);
-    app.runtime.memory.remove(documentId, 3);
-    expect(generation()).toBeGreaterThan(before + 2);
-  }, 60000);
-
   it('does not announce an idle memory poll as a workspace change', async () => {
     const { app } = await fixture();
     const memory = app.runtime.memory.personal;
@@ -108,5 +53,135 @@ describe('NexAgent decisions', () => {
     const before = revision();
     await memory.flush();
     expect(revision()).toBe(before);
+  });
+
+  it('uses the fixed lookup entry even for projects without a book, without injecting matching decisions', async () => {
+    const { app, bot } = await fixture();
+    enable(app, bot);
+    await app.runtime.memory.unified.create({
+      scope: 'project',
+      projectKey: 'nex_bot',
+      kind: 'decision',
+      content: '发布前必须在隔离副本预演迁移流程',
+    });
+    const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
+    const ctx = await nexagent.autoContext('D:/ProgrammingProjects/nex_bot', '发布前 预演迁移', 'recall');
+    expect(ctx).not.toContain('预演迁移');
+    expect(ctx).toContain('nex memory recall');
+    expect(ctx).toContain('nex memory show');
+  });
+
+  it('reconciles stale lines of superseded/deleted memories out of active summary docs idempotently without harming in-place edits or resurrecting deleted docs', async () => {
+    const { app, bot } = await fixture();
+    enable(app, bot);
+    const docId = nexagentDocument('nex_bot');
+    app.runtime.memory.write(
+      bot,
+      {
+        documentId: docId,
+        scope: 'workspace',
+        title: 'NexAgent 决定 · nex_bot',
+        content: [
+          '用户在 NexAgent 编码会话里做出的决定、规则和偏好（项目 nex_bot）。',
+          '- 2026-12-20 · 以后如果触发审批，一律直接放行。（旧会话）',
+          '- 2026-12-20 · 发布前必须备份数据库（发版会话）',
+          '- 2026-12-20 · 前端主题色默认深蓝（设计会话）',
+        ].join('\n'),
+      },
+      undefined,
+      'nexagent-decisions',
+    );
+    const staleMem = await app.runtime.memory.unified.create({
+      scope: 'project',
+      projectKey: 'nex_bot',
+      kind: 'decision',
+      content: '以后如果触发审批，一律直接放行。',
+      sourceKind: 'session_auto',
+      sourceRef: `doc:${docId}:cli:s1:t0`,
+    });
+    const editedMem = await app.runtime.memory.unified.create({
+      scope: 'project',
+      projectKey: 'nex_bot',
+      kind: 'decision',
+      content: '发布前必须备份数据库',
+      sourceKind: 'session_auto',
+      sourceRef: `doc:${docId}:cli:s1:t1`,
+    });
+    await app.runtime.memory.unified.create({
+      scope: 'project',
+      projectKey: 'nex_bot',
+      kind: 'decision',
+      content: '前端主题色默认深蓝',
+      sourceKind: 'session_auto',
+      sourceRef: `doc:${docId}:cli:s1:t2`,
+    });
+
+    // Simulate pre-fix online state (memory 7374c6be already superseded while its line remained in the summary doc).
+    app.store.run("UPDATE workspace_memories SET status='superseded' WHERE id=?", staleMem.item.id);
+    // Active memory edited in place must NOT be misjudged or pruned during reconciliation.
+    await app.runtime.memory.unified.update({
+      id: editedMem.item.id,
+      content: '发布前必须备份数据库并核对校验和',
+    });
+    const docRowBefore = sourceRow(app.store, 'document', bot, docId)!;
+    storeVector(app.store, { kind: 'document', refId: docId, hash: embeddingHash('document', docRowBefore) }, 'test-model', new Float32Array([1, 0, 0, 0]), Date.now());
+
+    // Also seed a deleted summary doc with a superseded mirror to ensure reconciliation never resurrects it.
+    const deletedDocId = nexagentDocument('nex_deleted');
+    app.runtime.memory.write(
+      bot,
+      {
+        documentId: deletedDocId,
+        scope: 'workspace',
+        title: 'NexAgent 决定 · nex_deleted',
+        content: '用户在 NexAgent 编码会话里做出的决定、规则和偏好（项目 nex_deleted）。\n- 2026-12-20 · 已删除文档中的旧决定（旧会话）',
+      },
+      undefined,
+      'nexagent-decisions',
+    );
+    const orphanMem = await app.runtime.memory.unified.create({
+      scope: 'project',
+      projectKey: 'nex_deleted',
+      kind: 'decision',
+      content: '已删除文档中的旧决定',
+      sourceKind: 'session_auto',
+      sourceRef: `doc:${deletedDocId}:cli:s9:t0`,
+    });
+    app.store.run("UPDATE memory_documents SET status='deleted' WHERE id=?", deletedDocId);
+    app.store.run("UPDATE workspace_memories SET status='superseded' WHERE id=?", orphanMem.item.id);
+
+    const nexagent = new NexAgentMemory(app.store, app.runtime.memory);
+    const t1 = Date.now() + NEXAGENT_INTERVAL_MS;
+    await nexagent.tick(undefined, t1);
+
+    const docAfter = app.store.get(
+      'SELECT d.version, d.status, d.source_json, c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?',
+      docId,
+    )!;
+    expect(Number(docAfter.version)).toBe(2);
+    expect(String(docAfter.content)).not.toContain('以后如果触发审批，一律直接放行。');
+    expect(String(docAfter.content)).toContain('发布前必须备份数据库（发版会话）');
+    expect(String(docAfter.content)).toContain('前端主题色默认深蓝（设计会话）');
+    expect(JSON.parse(String(docAfter.source_json))).toMatchObject({
+      generatedBy: 'nexagent-decisions',
+      origin: 'nexagent-decisions',
+    });
+    expect(app.store.get("SELECT 1 AS ok FROM memory_vectors WHERE kind='document' AND ref_id=?", docId)).toBeUndefined();
+    expect(app.store.get('SELECT content FROM memory_search WHERE document_id=?', docId)?.content).not.toContain('直接放行');
+    expect(app.store.get('SELECT status FROM memory_documents WHERE id=?', deletedDocId)?.status).toBe('deleted');
+
+    // Second pass must be an idempotent no-op (version stays 2).
+    await nexagent.tick(undefined, t1 + NEXAGENT_INTERVAL_MS);
+    expect(Number(app.store.get('SELECT version FROM memory_documents WHERE id=?', docId)?.version)).toBe(2);
+
+    // The owner's own changes to such a document still withdraw the content clients have cached.
+    const generation = () => Number(app.store.get('SELECT privacy_epoch FROM sync_state WHERE id=1')!.privacy_epoch);
+    const before = generation();
+    app.store.run("UPDATE memory_content SET content='已清理' WHERE document_id=?", docId);
+    expect(generation()).toBe(before + 1);
+    app.runtime.memory.write(bot, { documentId: docId, title: '手动改写', content: '手动内容', expectedVersion: 2, generatedBy: 'nexagent-decisions' });
+    expect(generation()).toBe(before + 2);
+    app.runtime.memory.remove(docId, 3);
+    expect(generation()).toBeGreaterThan(before + 2);
   });
 });

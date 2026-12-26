@@ -1,9 +1,11 @@
 // Argument rules for the cli.* broker tools. Kept free of the hub so the policy
 // module can validate a call without pulling the session machinery in.
 import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isCliEffort, isCliModel, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
-import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX } from "../../../shared/cli-dispatch.ts";
+import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX, validateDispatchTeam } from "../../../shared/cli-dispatch.ts";
 
-export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve"] as const;
+import { askOptions } from "../task-asks.ts";
+
+export const CLI_TOOL_ACTIONS = ["cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
 export const isCliToolAction = (action: string): action is CliToolAction => (CLI_TOOL_ACTIONS as readonly string[]).includes(action);
 
@@ -56,18 +58,26 @@ export function cliToolDevice(args: Record<string, unknown>): string {
 
 /** Throws a plain Error (shown to the model) when the arguments cannot be a valid call. */
 export function validateCliToolArgs(action: CliToolAction, args: Record<string, unknown>) {
+  if (args.options !== undefined) {
+    if (action !== "cli.review" || args.verdict !== "needs_user") throw new Error("options 仅适用于 cli.review 的 needs_user");
+    askOptions(args.options);
+  }
+  if (args.team !== undefined && action !== "cli.start" && action !== "cli.send") throw new Error("team 仅适用于 cli.start 和 cli.send");
   const key = () => { if (!parseCliKey(args.key)) throw new Error("会话 key 无效，请用 cli.list 返回的 key"); };
   const device = () => { if (typeof args.deviceId !== "string" || !args.deviceId.trim() || args.deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效"); };
-  if ((action === "cli.send" || action === "cli.review" || action === "cli.approve") && args.dispatchId !== undefined) {
+  if ((action === "cli.status" || action === "cli.send" || action === "cli.review" || action === "cli.approve") && args.dispatchId !== undefined) {
     if (typeof args.dispatchId !== "string" || !args.dispatchId.trim() || args.dispatchId.length > 128) throw new Error("dispatchId 无效");
     if (action === "cli.send" && args.title !== undefined) throw new Error("新派活不能指定 dispatchId");
   }
   if (action === "cli.list") {
     if (args.deviceId !== undefined) device();
+  } else if (action === "cli.status") {
+    if (args.key !== undefined) key();
   } else if (action === "cli.read") {
     key();
     if (args.before !== undefined && (typeof args.before !== "string" || !args.before || args.before.length > CLI_LIMITS.itemId)) throw new Error("before 无效");
   } else if (action === "cli.start") {
+    if (args.team !== undefined && typeof args.team !== "boolean") throw new Error("team 须为布尔值");
     if (args.deviceId !== undefined) device();
     if (args.engine !== undefined && !CLI_ENGINES.includes(args.engine as CliEngine)) throw new Error(`engine 须为 ${CLI_ENGINES.join(" / ")}`);
     if (!isAbsoluteCwd(args.cwd)) throw new Error("cwd 须为绝对路径");
@@ -112,6 +122,10 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
       if (typeof args.text !== "string" || !args.text.trim()) throw new Error("text 不能为空");
       if (args.text.length > MAX_SEND_TEXT) throw new Error("text 太长");
       if (args.title !== undefined && (typeof args.title !== "string" || !args.title.trim() || chars(args.title.trim()) > DISPATCH_TITLE_MAX)) throw new Error(`title 须为不超过 ${DISPATCH_TITLE_MAX} 字的文字`);
+      if (args.team !== undefined) {
+        if (args.title === undefined) throw new Error("team 须和 title 一起传，用来开一单派活");
+        if (args.team !== true) validateDispatchTeam(args.team);
+      }
       if (args.doneWhen !== undefined) {
         if (args.title === undefined) throw new Error("doneWhen 须和 title 一起传，用来开一单派活");
         if (!Array.isArray(args.doneWhen) || args.doneWhen.length > DISPATCH_DONE_WHEN_MAX
@@ -119,6 +133,7 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
           throw new Error(`doneWhen 最多 ${DISPATCH_DONE_WHEN_MAX} 条，每条是不超过 ${DISPATCH_DONE_WHEN_ITEM_MAX} 字的非空文字`);
         }
       }
+      if (args.screens !== undefined && (typeof args.screens !== "boolean" || args.title === undefined)) throw new Error("screens 为 true 或 false，须和 title 一起传");
       if (args.attachmentIds !== undefined) normalizeCliAttachmentIds(args.attachmentIds);
     }
   }

@@ -19,6 +19,7 @@ import { ClientIdentity } from "../clients.ts";
 import { createPersonalApp } from "../index.ts";
 import { CoreStore, hash } from "../store.ts";
 import { readBoard, type BoardWaitingSources } from "./board.ts";
+import { readBotCollaborations } from "./bot-collaborations.ts";
 import type { CliAgentHub } from "./hub.ts";
 import { CliAgentRoutes } from "./routes.ts";
 
@@ -1194,6 +1195,94 @@ describe("readBoard", () => {
   });
 });
 
+describe("Bot collaborations", () => {
+  it("keeps every open dispatch, merges only explicit runs and hides stale or held cards", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-collaboration-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const app = await createPersonalApp({
+      dir, key: randomBytes(32), token: randomUUID(), identity: false, memoryRuntime: false,
+      hostDevice: false, listen: false, serviceOrigin: "http://127.0.0.1:8080",
+    });
+    cleanups.push(() => app.close());
+    const { store, cliHub: hub, cliTeams: teams } = app;
+    const botId = store.createBot("派活");
+    const leadKey = "dev-1:claude:lead", writer = "dev-1:claude:new", review = "dev-1:claude:review";
+    const read = () => readBotCollaborations(store, hub, teams, botId, NOW).collaborations;
+    const stamp = { createdAt: NOW, updatedAt: NOW };
+    insertDispatch(store, { ...stamp, id: "old", botId, title: "无显式关联", sessionKey: leadKey, status: "accepted" });
+    insertRun(store, { ...stamp, id: "overlap", leadKey, title: "旧协作", status: "finished" });
+    insertWorker(store, { runId: "overlap", id: "stranger", name: "stranger" });
+    // Other Bots' open work is included for the contact list; their finished work never pushes out this Bot's.
+    const other = store.createBot("别的助手");
+    for (let i = 0; i < 25; i++) insertDispatch(store, { createdAt: NOW, updatedAt: NOW + 1, id: `other-${i}`, botId: other, title: "其他", sessionKey: leadKey, status: "accepted" });
+    insertDispatch(store, { ...stamp, id: "other-open", botId: other, title: "其他", sessionKey: "dev-1:claude:other", status: "running" });
+    expect(read().map(item => item.id)).toEqual(["other-open", "old"]);
+    store.run("DELETE FROM bot_cli_dispatches WHERE bot_id=?", other);
+    insertDispatch(store, { ...stamp, id: "open", botId, title: "修复导航", sessionKey: leadKey, status: "running" });
+    insertRun(store, { ...stamp, id: "run1", leadKey, title: "第一轮", status: "finished" });
+    insertWorker(store, { runId: "run1", id: "z", name: "writer", role: "实现" });
+    insertWorker(store, { runId: "run1", id: "a", name: "test", role: "验证", status: "failed" });
+    insertWorker(store, { runId: "run1", id: "unused", name: "unused", status: "stopped" });
+    store.run("UPDATE bot_cli_dispatches SET rework_count=1 WHERE id='open'");
+    insertRun(store, { ...stamp, id: "run2", leadKey, title: "返工", status: "active" });
+    insertWorker(store, { runId: "run2", id: "new", name: "writer", role: "实现", sessionKey: writer });
+    insertWorker(store, { runId: "run2", id: "review", name: "review", role: "审查", sessionKey: review });
+    insertTask(store, {
+      ...stamp, runId: "run2", id: "review-task", workerId: "review", status: "succeeded", rounds: 3, title: "复审",
+      result: store.encrypt(JSON.stringify({ brief: "**已复审** /repo/ui.ts\n`git diff`\n" + "好".repeat(100), findings: [{}, {}] })),
+    });
+    const stats = JSON.stringify({ files: 3, added: 11, removed: 2 });
+    store.run("UPDATE cli_team_workers SET git_changes_json=?", stats);
+    const git = vi.spyOn(hub, "git");
+    const items = vi.spyOn(hub, "items");
+    const [open, old] = read();
+    expect(old.members).toHaveLength(1);
+    expect(open.members.map(m => m.name)).toEqual(["lead", "writer", "test", "review"]);
+    expect(open.members[1].sessionKey).toBe(writer);
+    expect(open.members[2].status).toBe("failed");
+    expect(open.members[3]).toMatchObject({ round: 3, findings: 2, status: "reported" });
+    expect(open.members[3].activity).toBe("已复审");
+    const summary = (brief: string) => {
+      store.run("UPDATE cli_team_tasks SET result=? WHERE id='review-task'", store.encrypt(JSON.stringify({ brief })));
+      return read()[0].members[3].activity;
+    };
+    expect(summary("`code`。 ，无新增依赖。导出 `fn`，满足条件！已通过复审。另有建议")).toBe("已通过复审");
+    expect(summary("只剩 `fn`。检查，，遇到问题？/repo/ui.ts")).toBe("review");
+    expect(open.changes).toEqual({ files: 3, additions: 11, deletions: 2 });
+    for (const [id, worker, start] of [["first", "z", 1], ["parallel", "a", 2]] as const) {
+      insertTask(store, { ...stamp, runId: "run1", id, workerId: worker, status: "succeeded", title: "跟进", rounds: 1 });
+      store.insert("cli_team_dispatches", { id, worker_id: worker, task_id: id, status: "reported", created_at: NOW + start,
+        updated_at: NOW + 3, settled_at: NOW + 3 });
+    }
+    expect(read()[0].steps).toMatchObject([{ id: "first", label: "写好了" }, { id: "parallel", parallel: true, label: "做完了" }]);
+    expect(git).not.toHaveBeenCalled();
+    expect(items).not.toHaveBeenCalled();
+    expect(() => teams.assertBotTeam("dev-1", "claude", [], writer)).toThrow("工人");
+    vi.spyOn(hub, "sessionsByKey").mockReturnValue([leadKey, writer, review].map(key => ({
+      key, state: key === review ? "running" : "waiting", online: true,
+    } as CliSessionView)));
+    const req = (id: string, key: CliSessionKey, order: number): CliRequestView => ({
+      id, key, createdAt: NOW + order, expiresAt: NOW + 100, kind: "permission", tool: "shell", summary: "请确认",
+    });
+    const visible = [req("lead", leadKey, -1), req("review", review, -2), { ...req("expired", writer, -5), expiresAt: NOW }];
+    vi.spyOn(hub, "requests").mockImplementation((_, options) => options?.includeHidden ? [...visible, req("held", writer, -3)] : visible);
+    const [next, history] = read();
+    expect(next.requests.map(r => r.id)).toEqual(["review", "lead"]);
+    expect(next.members[1].status).not.toBe("waiting");
+    expect(history.requests).toEqual([]);
+    for (let i = 0; i < 22; i++) {
+      insertDispatch(store, { ...stamp, id: "done" + i, sessionKey: leadKey, botId, title: "已结束", status: "cancelled", updatedAt: NOW + i + 1 });
+      insertDispatch(store, { ...stamp, id: "solo" + i, sessionKey: "dev-1:claude:s" + i, botId, title: "单人", status: "running" });
+    }
+    insertDispatch(store, { ...stamp, id: "other", sessionKey: "dev-1:agy:a", botId: store.createBot("其他"), title: "其他", status: "running" });
+    const list = read();
+    // 22 solo + "open" + another Bot's open dispatch, then this Bot's 20 newest ended ones.
+    expect(list).toHaveLength(44);
+    expect(list.slice(0, 24).every(d => d.endedAt === null)).toBe(true);
+    expect(list.at(-1)?.id).toBe("done2");
+  });
+});
+
 describe("GET /api/cli-agents/board route", () => {
   it("handles owner 200, non-owner 403, and ignores POST in CliAgentRoutes", async () => {
     const store = createStore();
@@ -1292,6 +1381,7 @@ describe("GET /api/cli-agents/board route", () => {
     // Unauthenticated -> 401
     const unauthRes = await fetch(`${app.origin}/api/cli-agents/board`);
     expect(unauthRes.status).toBe(401);
+    expect((await fetch(`${app.origin}/api/bots/collaborations`)).status).toBe(401);
 
     // Non-owner member -> 403
     const other = randomUUID();
@@ -1319,6 +1409,10 @@ describe("GET /api/cli-agents/board route", () => {
         headers: { Authorization: `Bearer ${memberToken}` },
       });
       expect(memberRes.status).toBe(403);
+      const collaborations = await fetch(`${app.origin}/api/bots/collaborations`, {
+        headers: { Authorization: `Bearer ${memberToken}` },
+      });
+      expect(collaborations.status).toBe(403);
       const accept = await fetch(`${app.origin}/api/bots/dispatches/accept`, {
         method: "POST", headers: { Authorization: `Bearer ${memberToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ id: "d-http" }),

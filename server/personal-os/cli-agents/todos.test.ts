@@ -25,6 +25,7 @@ import {
   sessionInstruction,
 } from "../cli-agents-node/team-cli.ts";
 import { createPersonalApp } from "../index.ts";
+import { rememberNativeChannelContext } from "../channel-tasks.ts";
 import { ChatFiles } from "../chat-files.ts";
 import { todayForTodos } from "../todos.ts";
 
@@ -189,6 +190,22 @@ describe("NexAgent nex todo", () => {
     const shotMsgId = app.agents.publish(botId, "user", "message", `![ui-bug.png](/api/attachments/${todoShot.id})`, `todo-shot:${todoShot.id}`)!;
     app.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", shotMsgId, todoShot.id);
 
+    const feishuAt = Date.UTC(2026, 11, 19, 2, 10, 0); // 2026-12-19 10:10 CST
+    rememberNativeChannelContext(
+      app.store,
+      { attachmentIds: [todoShot.id] },
+      {
+        channel: "feishu",
+        chatType: "group",
+        chatId: "oc_cli_show_grp",
+        chatName: "运维报警群",
+        senderName: "王五",
+        senderId: "ou_wangwu",
+        messageId: "om_cli_show_1",
+        timestampMs: feishuAt,
+      },
+    );
+
     app.todos.save({
       id: "todo_overdue",
       version: 0,
@@ -203,24 +220,6 @@ describe("NexAgent nex todo", () => {
       ],
       attachmentIds: [todoShot.id],
     });
-    const feishuConv = app.store.createConversation(botId, "飞书测试群");
-    const feishuAt = Date.UTC(2026, 11, 19, 2, 10, 0); // 2026-12-19 10:10 CST
-    app.store.run(
-      "INSERT INTO personal_feishu_messages(message_id,app_id,chat_id,chat_type,sender_open_id,task_id,conversation_id,state,created_at) VALUES(?,?,?,?,?,NULL,?,'routed',?)",
-      "om_cli_show_1", "cli_show_app", "oc_cli_show_grp", "group", "ou_wangwu", feishuConv, feishuAt,
-    );
-    app.store.run(
-      "INSERT OR REPLACE INTO feishu_group_settings(app_id,chat_id,name,updated_at) VALUES(?,?,?,?)",
-      "cli_show_app", "oc_cli_show_grp", "运维报警群", feishuAt,
-    );
-    app.store.run(
-      "INSERT OR REPLACE INTO feishu_users(app_id,open_id,name,updated_at) VALUES(?,?,?,?)",
-      "cli_show_app", "ou_wangwu", "王五", feishuAt,
-    );
-    const feishuMsgId = app.agents.publish(
-      botId, "user", "message", `![ui-bug.png](/api/attachments/${todoShot.id})`, "todo-cli-feishu-msg-1", null, null, feishuAt, feishuConv,
-    )!;
-    app.store.run("UPDATE chat_attachments SET message_id=? WHERE id=?", feishuMsgId, todoShot.id);
     app.todos.save({
       id: "todo_today",
       version: 0,

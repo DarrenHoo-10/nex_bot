@@ -2,9 +2,10 @@ import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import type { CoreStore } from './store.ts';
 import { contextEntries, targetStart } from './context-tools.ts';
 
-// Compaction targets whose summary failed. A target is `entry:<id>` (one tool result) or `range:<first>..<last>`
-// (a history batch: the first source entry of the fold up to the last of the batch). The original always stays;
-// the record only keeps Core from asking the summarizer for the same thing again and again.
+// Compaction targets whose summary failed. A target is `range:<first>..<last>` (a history batch:
+// the first source entry of the fold up to the last of the batch). Legacy `entry:<id>` rows in
+// existing databases are ignored by candidate selection and still pruned when their entries leave context.
+// The original always stays; the record only keeps Core from asking the summarizer for the same thing again and again.
 /** Wait after the 1st failure and after the 2nd; from the 3rd on the target is given up. */
 export const BACKOFF_MS = [30 * 60_000, 6 * 3_600_000] as const;
 /** `next_at` of a target that is not retried any more. */

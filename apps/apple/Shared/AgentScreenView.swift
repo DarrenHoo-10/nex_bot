@@ -104,10 +104,10 @@ struct AgentScreenView: View {
                             Text("放大")
                                 .font(Theme.font(12.5, weight: .medium))
                         }
-                        .foregroundStyle(Self.onInk)
+                        .foregroundStyle(Theme.onInk)
                         .padding(.horizontal, 11)
                         .frame(height: 28)
-                        .background(Self.ink, in: Capsule())
+                        .background(Theme.ink, in: Capsule())
                     }
                     #endif
                 }
@@ -171,9 +171,6 @@ struct AgentScreenView: View {
         }
     }
 
-    private static let ink = Theme.dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
-    private static let onInk = Theme.dynamic(light: 0xFDFDFC, dark: 0x111110)
-
     private static func decodeImage(_ data: Data) -> Image? {
         #if os(macOS)
         guard let nsImage = NSImage(data: data) else { return nil }
@@ -187,16 +184,15 @@ struct AgentScreenView: View {
 
 private struct LiveScreenDot: View {
     let reduceMotion: Bool
-    private static let dotColor = Theme.dynamic(light: 0x1A1A17, dark: 0x3DD68C)
 
     var body: some View {
         if reduceMotion {
-            Circle().fill(Self.dotColor).frame(width: 7, height: 7)
+            Circle().fill(Theme.success).frame(width: 7, height: 7)
         } else {
             TimelineView(.animation(minimumInterval: 0.15)) { context in
                 let phase = sin(context.date.timeIntervalSinceReferenceDate * (.pi / 0.7))
                 Circle()
-                    .fill(Self.dotColor)
+                    .fill(Theme.success)
                     .frame(width: 7, height: 7)
                     .opacity(0.68 + 0.32 * phase)
             }

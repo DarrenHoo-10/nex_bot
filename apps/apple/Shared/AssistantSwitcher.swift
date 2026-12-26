@@ -10,35 +10,82 @@ import UIKit
 struct AssistantSwitcher: View {
     let workspace: WorkspaceStore
     let selectedID: String
+    #if os(iOS)
+    var compact = false
+    #endif
     let choose: (String) -> Void
+    @State private var deviceActionBusy = false
+
+    @ViewBuilder private var linkedDeviceRow: some View {
+        if let bot = workspace.bot(selectedID), let deviceID = bot.externalLinkedDeviceID {
+            let online = workspace.isDeviceOnline(deviceID)
+            let failed = bot.externalWakeStatus == "failed"
+            let statusLabel = online ? "在线" : (failed ? "唤醒失效" : "休眠")
+            let actionLabel = deviceActionBusy ? (online ? "正在休眠…" : "唤醒中…") : (online ? "休眠设备" : "唤醒设备")
+            Button {
+                guard !deviceActionBusy else { return }
+                deviceActionBusy = true
+                Task {
+                    defer { deviceActionBusy = false }
+                    if online {
+                        try? await workspace.sleepExternalDevice(deviceID: deviceID)
+                    } else {
+                        try? await workspace.wakeExternalDevice(deviceID: deviceID)
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "power").font(.system(size: 13, weight: .semibold))
+                    Text(actionLabel).font(Theme.font(13, weight: .semibold)).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(statusLabel)
+                        .font(Theme.font(11.5, weight: .medium))
+                        .foregroundStyle(online ? Theme.success : Theme.muted)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 38)
+                .background(Theme.secondary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(deviceActionBusy || workspace.connection != .connected)
+        }
+    }
+
     #if os(iOS)
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("切换助手").font(Theme.font(18, weight: .semibold))
-                .padding(.horizontal, 12).padding(.top, 20)
+            if !compact {
+                Text("切换助手").font(Theme.font(18, weight: .semibold))
+                    .padding(.horizontal, 12).padding(.top, 20)
+            }
+            linkedDeviceRow
+                .padding(.horizontal, compact ? 4 : 0)
             PhoneSwitcherList(items: workspace.bots, selected: selectedID, prompt: "搜索助手",
                               matches: { bot, term in bot.name.localizedStandardContains(term) }) { bot in
                 let selected = bot.id == selectedID
                 Button { choose(bot.id) } label: {
-                    HStack(spacing: 12) {
-                        workspace.avatar(of: bot, size: 34, animated: false)
-                        Text(bot.name).lineLimit(1).font(Theme.font(16, weight: .medium))
-                        Spacer()
+                    HStack(spacing: compact ? 8 : 12) {
+                        workspace.avatar(of: bot, size: compact ? 28 : 34, animated: false)
+                        Text(bot.name).lineLimit(1).font(Theme.font(compact ? 15 : 16, weight: .medium))
+                        Spacer(minLength: 0)
                         if selected {
                             Image(systemName: "checkmark").font(.system(size: 15, weight: .semibold))
                         } else if bot.unreadCount > 0 {
                             Text("\(bot.unreadCount)").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
                         }
                     }
-                    .padding(.horizontal, 12).frame(minHeight: 56)
-                    .background(selected ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, compact ? 9 : 12).frame(minHeight: compact ? 44 : 56)
+                    .background(selected ? Theme.secondary : Color.clear, in: RoundedRectangle(cornerRadius: compact ? 11 : 16))
                     .contentShape(Rectangle())
                 }
                 .chatPress(.row)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .foregroundStyle(Theme.ink).padding(.horizontal, 14).background(Theme.canvas)
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, compact ? 6 : 14).padding(.vertical, compact ? 6 : 0)
+        .background(Theme.canvas)
     }
     #else
     @State private var centered: Int?
@@ -62,7 +109,10 @@ struct AssistantSwitcher: View {
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 4) {
+            linkedDeviceRow
+                .padding(.horizontal, 2)
+            Group {
             if count == 1, let assistant = assistants.first {
                 option(assistant, highlighted: true)
             } else if count > 1 {
@@ -98,6 +148,7 @@ struct AssistantSwitcher: View {
                     }
                 }
             }
+        }
         }
         .frame(width: fittingWidth)
         .padding(4)

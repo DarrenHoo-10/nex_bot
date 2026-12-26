@@ -32,11 +32,14 @@ import {
   parseCliAuthFlowView,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
+  parseCliShellImportIds,
+  parseCliShellImports,
   type CliAccountUpsertInput,
   type CliAccountView,
   type CliAuthFlowView,
   type CliAuthStartInput,
   type CliAuthSubmitInput,
+  type CliShellImport,
 } from "./cli-accounts.ts";
 
 export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamWorkerView, CliTeamStartMeta, CliDispatchLink, SecretCardView };
@@ -290,21 +293,11 @@ export interface CliSessionWire {
   accountId?: string;
 }
 
-export type CliOpenCommand = "devices" | "open";
-export function isCliOpenCommand(value: unknown): value is CliOpenCommand {
-  return value === "devices" || value === "open";
-}
-
 /** A running external writer must be released before stop or an account handoff. */
 export function isExternalCliSession(session: Pick<CliSessionWire, "state" | "sendVia" | "liveIn">): boolean {
   return session.state !== "stopped" && session.liveIn !== "nexbot" && session.sendVia !== "acp" && session.sendVia !== "rpc";
 }
 
-/** ZCode's shared app-server cannot inject a different environment for each managed session. */
-export function isNativeOpenSource(row: CliSessionWire): boolean {
-  return row.state !== "stopped" && !row.archived && !row.terminal && row.liveIn !== "nexbot" &&
-    (row.liveIn !== "background" || row.engine === "zcode") && isAbsoluteCwd(row.cwd);
-}
 
 /** What Core sends to browsers. */
 export interface CliSessionView extends CliSessionWire {
@@ -721,6 +714,7 @@ export interface CliRequestWire {
 export interface CliRequestView {
   reviewReason?: string;
   mobileTitle?: string;
+  mobileSubtitle?: string;
   mobilePreview?: string;
   id: string;
   key: CliSessionKey;
@@ -772,12 +766,24 @@ export interface CliAttentionDispatch {
   status: CliAttentionDispatchStatus;
   reworkCount: number;
   question?: string;
+  questionId?: string;
+  options?: import("./task-asks.ts").AskOption[];
   doneWhen: string[];
 }
+export type CliSeenSource = "explicit" | "desktop-auto" | "mobile";
+export const CLI_SEEN_SOURCES: readonly CliSeenSource[] = ["explicit", "desktop-auto", "mobile"];
+
 export interface CliAttentionView {
   /** Pre-redacted by Core for lock screens. Never use raw error or tool details here. */
   mobileTitle?: string;
+  mobileSubtitle?: string;
   mobilePreview?: string;
+  /** Collaboration progress of a lead whose workers are still going. Counts only. */
+  mobileTeam?: { total: number; done: number };
+  /** A restored result may still appear in the list, but must not alert again. */
+  mobileSilent?: boolean;
+  /** User-visible worker cards, routed and redacted by Core. */
+  workerCards?: { id: string; preview: string }[];
   key: CliSessionKey;
   phase: CliAttentionPhase;
   /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
@@ -788,6 +794,8 @@ export interface CliAttentionView {
   since: number;
   /** Silent read receipt opportunity for a focused pane before a result surfaces. */
   pendingResult?: boolean;
+  /** Mobile-only read receipt opportunity during the 20s grace after desktop auto-seen cleared desktop unread. */
+  mobilePendingResult?: boolean;
   dispatch?: CliAttentionDispatch;
   /** the last turn's error text, only with phase "error" */
   error?: string;
@@ -879,11 +887,13 @@ export interface CliError {
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
- * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings";
+ * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up.
+ * `accountApi`: an account can be a custom endpoint and key, kept on that computer (`account_upsert.api`).
+ * `accountShell`: the executor reads such configurations from the user's shell aliases (`account_shell_scan`). */
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1179,6 +1189,7 @@ export interface CliDeviceView {
   id: string;
   name: string;
   online: boolean;
+  wakeable?: boolean;
   cliAgents: CliAgentsCapability | null;
   accounts?: CliAccountView[];
 }
@@ -1214,11 +1225,14 @@ export const CLI_OPS = [
   "account_remove",
   "account_set_default",
   "account_probe",
+  "account_shell_scan",
+  "account_shell_import",
   "auth_start",
   "auth_submit",
   "auth_cancel",
   "stop_session",
   "harness_status",
+  "harness_install",
   "harness_upgrade",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
@@ -1233,6 +1247,9 @@ export interface ClaudeSessionSettings {
 }
 
 export const CLAUDE_SETTING_HINT = "未确认 Claude 设置已生效，请检查终端后重试";
+export const CLAUDE_SETTING_DRAFT_HINT = "Claude 终端输入框里有未发送的内容，请处理后重试";
+export const isClaudeSettingHint = (message: unknown): message is string =>
+  message === CLAUDE_SETTING_HINT || message === CLAUDE_SETTING_DRAFT_HINT;
 
 export function parseClaudeSettings(value: unknown): ClaudeSessionSettings | null {
   return guard(() => {
@@ -1301,7 +1318,7 @@ export interface CliOpArgs {
   /** Fixed read-only predicates evaluated in the session's own working directory. */
   dispatch_checks: { ref: CliSessionRef; items: string[] };
   /** a Git query or worktree creation for the session's repository on the device */
-  git: { ref: CliSessionRef; action: "info"; base?: string } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
+  git: { ref: CliSessionRef; action: "info"; base?: string; fingerprint?: boolean } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
   /** every listed session's user and assistant text, newest sessions first */
   search: { query: string; limit?: number };
   /** writes a file next to the session's other attachments; `data` is base64 */
@@ -1327,11 +1344,14 @@ export interface CliOpArgs {
   account_remove: { id: string };
   account_set_default: { id: string };
   account_probe: { id?: string; includeQuota?: boolean };
+  account_shell_scan: Record<string, never>;
+  account_shell_import: { ids: string[] };
   auth_start: CliAuthStartInput;
   auth_submit: CliAuthSubmitInput;
   auth_cancel: { flowId: string };
   stop_session: { ref: CliSessionRef; force?: boolean };
   harness_status: { refresh?: boolean };
+  harness_install: { engine: CliEngine };
   harness_upgrade: { engine: CliEngine };
 }
 
@@ -1339,7 +1359,10 @@ export interface CliHarnessStatus {
   engine: CliEngine;
   installed: boolean;
   version?: string;
+  canInstall?: boolean;
   canUpgrade: boolean;
+  /** Absent when the device could not compare its version with the vendor channel. */
+  updateAvailable?: boolean;
   running: number;
 }
 
@@ -1347,6 +1370,8 @@ export interface CliHarnessUpgradeResult {
   engine: CliEngine;
   ok: boolean;
   upgraded: boolean;
+  /** Only true when the installed version was checked against the release channel. */
+  current?: boolean;
   previousVersion?: string;
   version?: string;
   error?: string;
@@ -1366,6 +1391,8 @@ export function isGitObjectId(value: unknown): value is string {
 }
 
 export interface CliGitInfo {
+  /** Optional device-side marker for review snapshots. */
+  fingerprint?: string;
   /** Totals before the file-name preview is capped. Line counts exclude untracked files. */
   fileCount?: number;
   untracked?: number;
@@ -1516,11 +1543,14 @@ export interface CliOpResult {
   account_remove: { ok: true };
   account_set_default: { ok: true };
   account_probe: { accounts: CliAccountView[] };
+  account_shell_scan: { imports: CliShellImport[] };
+  account_shell_import: { accounts: CliAccountView[] };
   auth_start: { flow: CliAuthFlowView };
   auth_submit: { flow: CliAuthFlowView };
   auth_cancel: { ok: true };
   stop_session: { stopped: boolean };
-  harness_status: { harnesses: CliHarnessStatus[] };
+  harness_status: { harnesses: CliHarnessStatus[]; capability?: CliAgentsCapability };
+  harness_install: { harness: CliHarnessStatus; capability: CliAgentsCapability };
   harness_upgrade: CliHarnessUpgradeResult;
 }
 
@@ -1565,11 +1595,14 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   account_remove: 10_000,
   account_set_default: 10_000,
   account_probe: 30_000,
+  account_shell_scan: 20_000,
+  account_shell_import: 30_000,
   auth_start: 20_000,
   auth_submit: 20_000,
   auth_cancel: 10_000,
   stop_session: 15_000,
   harness_status: 20_000,
+  harness_install: 300_000,
   harness_upgrade: 300_000,
 };
 
@@ -1590,10 +1623,12 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "account_upsert",
   "account_remove",
   "account_set_default",
+  "account_shell_import",
   "auth_start",
   "auth_submit",
   "auth_cancel",
   "stop_session",
+  "harness_install",
   "harness_upgrade",
 ]);
 
@@ -1670,6 +1705,15 @@ export interface CliQueueView {
 // ---------------------------------------------------------------------------
 // Device -> Core (DCP)
 
+export const CLI_RECONCILE_UNKNOWN_REASONS = ["missing_local_record", "interrupted_local_record", "in_flight"] as const;
+export type CliReconcileUnknownReason = (typeof CLI_RECONCILE_UNKNOWN_REASONS)[number];
+
+export interface CliReconcileUnknown {
+  opId: string;
+  status: "unknown";
+  reason: CliReconcileUnknownReason;
+}
+
 export type DeviceCliMessage =
   | { type: "cli.turns"; ref: CliSessionRef; turns: TurnDigest[]; deviceNow: number }
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
@@ -1679,17 +1723,19 @@ export type DeviceCliMessage =
   | ({ type: "cli.request" } & CliRequestWire)
   | { type: "cli.request.resolved"; id: string; by: CliRequestResolvedBy }
   | { type: "cli.reply"; opId: string; ok: boolean; result?: Record<string, unknown>; error?: CliError }
+  | { type: "cli.reconcile.page.done"; syncRoundId: string; batchId: string; missingOps?: CliReconcileUnknown[] }
+  | { type: "cli.sync.done"; syncRoundId: string; missingOps?: CliReconcileUnknown[] }
   | { type: "cli.term.opened"; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "cli.term.size"; sid: number; cols: number; rows: number }
   | { type: "cli.term.closed"; sid: number; reason: string; exitCode?: number }
   | { type: "cli.term.error"; sid: number; code: CliErrorCode }
-  | { type: "cli.team.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  /** A native harness can list targets and open sessions, never impersonate an existing session. */
-  | { type: "cli.team.call"; callId: string; ref: null; command: CliOpenCommand; args: Record<string, unknown> }
-  | { type: "cli.secret.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.memory.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.kb.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.team.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown>; native?: true }
+  /** Only accepted to return an explicit removal error to pre-collaboration native launchers. */
+  | { type: "cli.team.call"; callId: string; requestId?: string; ref: null; command: "open"; args: Record<string, unknown> }
+  | { type: "cli.secret.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.todo.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.memory.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.kb.call"; callId: string; requestId?: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.accounts"; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView };
 
@@ -1700,8 +1746,8 @@ export type CoreCliMessage =
   | { type: "cli.term.resize"; sid: number; cols: number; rows: number }
   | { type: "cli.term.credit"; sid: number; bytes: number }
   | { type: "cli.term.close"; sid: number }
-  | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[] }
-  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; uncertain?: boolean }
+  | { type: "cli.resync"; turnLedger?: 1; reconcileOps?: string[]; syncRoundId?: string; batchId?: string; hasMore?: boolean }
+  | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string; status?: "unknown"; uncertain?: boolean; requestId?: string }
   | { type: "cli.team.config"; config: CliTeamDeviceConfig }
   | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
   | { type: "cli.todo.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
@@ -1743,7 +1789,7 @@ export type ServerMessage =
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
   /** session-scoped next-step prompt suggestion (empty text clears it) */
   | { type: "suggestion"; key: CliSessionKey; text: string; id?: string; turnId?: string; source?: CliSuggestionSource }
-  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
+  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number; mobileCompletions?: CliAttentionView[] }
   | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
   | { type: "cli.auth"; flow: CliAuthFlowView }
   | { type: "pong" };
@@ -1867,6 +1913,13 @@ function present(o: Rec, key: string): boolean {
 
 function optStr(o: Rec, key: string, max: number, min = 0): string | undefined {
   return present(o, key) ? str(o[key], max, min) : undefined;
+}
+
+/** Validates an optional idempotency `requestId` on CLI call/result frames; drops invalid or oversized values. */
+function optRequestId(o: Rec): string | undefined {
+  if (!present(o, "requestId") || typeof o.requestId !== "string") return undefined;
+  const trimmed = o.requestId.trim();
+  return trimmed.length >= 1 && trimmed.length <= CLI_LIMITS.requestId ? trimmed : undefined;
 }
 
 function optInt(o: Rec, key: string, min: number, max: number): number | undefined {
@@ -2162,6 +2215,7 @@ function deviceView(value: unknown): CliDeviceView {
     id: deviceIdOf(o.id),
     name: str(o.name, CLI_LIMITS.deviceName),
     online: bool(o.online),
+    ...(present(o, "wakeable") ? { wakeable: bool(o.wakeable) } : {}),
     cliAgents: o.cliAgents === null ? null : capability(o.cliAgents),
     accounts,
   });
@@ -2334,6 +2388,7 @@ function requestView(value: unknown): CliRequestView {
     summary: fields.summary,
     reviewReason: optStr(o, "reviewReason", 500),
     mobileTitle: optStr(o, "mobileTitle", 120),
+    mobileSubtitle: optStr(o, "mobileSubtitle", 64),
     mobilePreview: optStr(o, "mobilePreview", 280),
     detail: fields.detail,
     options: fields.options,
@@ -2358,6 +2413,11 @@ function attentionDispatch(value: unknown): CliAttentionDispatch {
     status: oneOf(o.status, CLI_ATTENTION_DISPATCH_STATUSES),
     reworkCount: int(o.reworkCount, 0, 100),
     question: optStr(o, "question", CLI_LIMITS.requestQuestion),
+    questionId: optStr(o, "questionId", 128),
+    options: o.options === undefined ? undefined : arr(o.options, 4).map(entry => {
+      const option = rec(entry);
+      return pick({ label: str(option.label, 40, 1), detail: optStr(option, "detail", 160) });
+    }),
     doneWhen: arr(o.doneWhen, 20).map((entry) => str(entry, 500)),
   });
 }
@@ -2374,8 +2434,16 @@ function attentionView(value: unknown): CliAttentionView {
     counted: bool(o.counted),
     since: int(o.since, 0, COUNTER_MAX),
     pendingResult: optBool(o, "pendingResult"),
+    mobilePendingResult: optBool(o, "mobilePendingResult"),
     mobileTitle: optStr(o, "mobileTitle", 120),
+    mobileSubtitle: optStr(o, "mobileSubtitle", 64),
     mobilePreview: optStr(o, "mobilePreview", 280),
+    mobileTeam: present(o, "mobileTeam") ? { total: int(rec(o.mobileTeam).total, 1, 1000), done: int(rec(o.mobileTeam).done, 0, 1000) } : undefined,
+    mobileSilent: optBool(o, "mobileSilent"),
+    workerCards: present(o, "workerCards") ? arr(o.workerCards, MAX_SESSIONS).map(value => {
+      const card = rec(value);
+      return { id: str(card.id, CLI_LIMITS.requestId, 1), preview: str(card.preview, 280, 1) };
+    }) : undefined,
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,
   });
@@ -2534,9 +2602,12 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   }),
   auth_start: (o) => parseCliAuthStartInput(o) ?? fail(),
   auth_submit: (o) => parseCliAuthSubmitInput(o) ?? fail(),
+  account_shell_scan: () => ({}),
+  account_shell_import: (o) => ({ ids: parseCliShellImportIds(o.ids) ?? fail() }),
   auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
   stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
   harness_status: (o) => pick({ refresh: optBool(o, "refresh") }),
+  harness_install: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   harness_upgrade: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
   history_image: (o) => {
     const locator = str(o.locator, 90);
@@ -2589,7 +2660,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (action === "info") {
       const base = optStr(o, "base", 64, 7);
       if (base !== undefined && !isGitObjectId(base)) fail();
-      return pick({ ref: ref(o.ref), action, base });
+      return pick({ ref: ref(o.ref), action, base, fingerprint: optBool(o, "fingerprint") });
     }
     const branch = str(o.branch, 120, 1);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch)) fail();
@@ -2665,6 +2736,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
       head: optStr(o, "head", 64, 1),
       files,
+      fingerprint: optStr(o, "fingerprint", 64, 64),
       fileCount: optInt(o, "fileCount", 0, 4_194_304),
       untracked: optInt(o, "untracked", 0, 4_194_304),
       incomplete: optBool(o, "incomplete"),
@@ -2712,11 +2784,14 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   account_remove: () => ({ ok: true as const }),
   account_set_default: () => ({ ok: true as const }),
   account_probe: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
+  account_shell_scan: (o) => ({ imports: parseCliShellImports(o.imports) ?? fail() }),
+  account_shell_import: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
   auth_start: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_cancel: () => ({ ok: true as const }),
   stop_session: (o) => ({ stopped: bool(o.stopped) }),
-  harness_status: (o) => ({ harnesses: harnessStatusList(o.harnesses) }),
+  harness_status: (o) => pick({ harnesses: harnessStatusList(o.harnesses), capability: present(o, "capability") ? capability(o.capability) : undefined }),
+  harness_install: (o) => ({ harness: harnessStatusRow(o.harness), capability: capability(o.capability) }),
   harness_upgrade: (o) => harnessUpgradeResult(o),
 };
 
@@ -2726,7 +2801,9 @@ function harnessStatusRow(value: unknown): CliHarnessStatus {
     engine: oneOf(row.engine, CLI_ENGINES),
     installed: bool(row.installed),
     version: optStr(row, "version", 128),
+    canInstall: optBool(row, "canInstall"),
     canUpgrade: bool(row.canUpgrade),
+    updateAvailable: optBool(row, "updateAvailable"),
     running: int(row.running, 0, MAX_SESSIONS),
   });
 }
@@ -2740,11 +2817,16 @@ function harnessUpgradeResult(o: Rec): CliHarnessUpgradeResult {
     engine: oneOf(o.engine, CLI_ENGINES),
     ok: bool(o.ok),
     upgraded: bool(o.upgraded),
+    current: optBool(o, "current"),
     previousVersion: optStr(o, "previousVersion", 128),
     version: optStr(o, "version", 128),
     error: optStr(o, "error", 512),
     output: optStr(o, "output", 8192),
   });
+}
+
+export function parseCliHarnessStatus(value: unknown): CliHarnessStatus | null {
+  return guard(() => harnessStatusRow(value));
 }
 
 export function parseCliHarnessStatuses(value: unknown): CliHarnessStatus[] | null {
@@ -3057,48 +3139,100 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         return { type: "cli.term.error", sid: sid(o.sid), code: oneOf(o.code, CLI_ERROR_CODES) };
       case "cli.team.call": {
         const callId = str(o.callId, CLI_LIMITS.opId, 1);
+        const requestId = optRequestId(o);
         const args = plainJson(rec(o.args), 0) as Record<string, unknown>;
-        if (o.ref === null && isCliOpenCommand(o.command) && isAbsoluteCwd(args.sourceCwd)) {
-          return { type: "cli.team.call", callId, ref: null, command: o.command, args };
+        if (o.ref === null) {
+          if (o.command !== "open" || present(o, "native")) fail();
+          return pick({ type: "cli.team.call" as const, callId, requestId, ref: null, command: "open" as const, args });
         }
-        return { type: "cli.team.call", callId, ref: ref(o.ref), command: str(o.command, 64, 1), args };
+        const native = present(o, "native") ? (bool(o.native) ? (true as const) : undefined) : undefined;
+        return pick({
+          type: "cli.team.call" as const,
+          callId,
+          requestId,
+          ref: ref(o.ref),
+          command: str(o.command, 64, 1),
+          args,
+          native,
+        });
       }
       case "cli.secret.call":
-        return {
-          type: "cli.secret.call",
+        return pick({
+          type: "cli.secret.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.todo.call":
-        return {
-          type: "cli.todo.call",
+        return pick({
+          type: "cli.todo.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.memory.call":
-        return {
-          type: "cli.memory.call",
+        return pick({
+          type: "cli.memory.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.kb.call":
-        return {
-          type: "cli.kb.call",
+        return pick({
+          type: "cli.kb.call" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
+          requestId: optRequestId(o),
           ref: ref(o.ref),
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
-        };
+        });
       case "cli.accounts":
         return { type: "cli.accounts", accounts: parseCliAccountViews(o.accounts) ?? fail() };
       case "cli.auth":
         return { type: "cli.auth", flow: parseCliAuthFlowView(o.flow) ?? fail() };
+      case "cli.reconcile.page.done": {
+        const missingOps = present(o, "missingOps")
+          ? arr(o.missingOps, 50).map((entry): CliReconcileUnknown => {
+              const item = rec(entry);
+              if (item.status !== "unknown") fail();
+              return {
+                opId: str(item.opId, CLI_LIMITS.opId, 1),
+                status: "unknown",
+                reason: oneOf(item.reason, CLI_RECONCILE_UNKNOWN_REASONS),
+              };
+            })
+          : undefined;
+        return pick({
+          type: "cli.reconcile.page.done" as const,
+          syncRoundId: str(o.syncRoundId, CLI_LIMITS.opId, 1),
+          batchId: str(o.batchId, CLI_LIMITS.opId, 1),
+          missingOps,
+        });
+      }
+      case "cli.sync.done": {
+        const missingOps = present(o, "missingOps")
+          ? arr(o.missingOps, 50).map((entry): CliReconcileUnknown => {
+              const item = rec(entry);
+              if (item.status !== "unknown") fail();
+              return {
+                opId: str(item.opId, CLI_LIMITS.opId, 1),
+                status: "unknown",
+                reason: oneOf(item.reason, CLI_RECONCILE_UNKNOWN_REASONS),
+              };
+            })
+          : undefined;
+        return pick({
+          type: "cli.sync.done" as const,
+          syncRoundId: str(o.syncRoundId, CLI_LIMITS.opId, 1),
+          missingOps,
+        });
+      }
       default:
         return fail();
     }
@@ -3142,18 +3276,25 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
           reconcileOps: present(o, "reconcileOps")
             ? arr(o.reconcileOps, 50).map((entry) => str(entry, CLI_LIMITS.opId, 1))
             : undefined,
+          syncRoundId: optStr(o, "syncRoundId", CLI_LIMITS.opId, 1),
+          batchId: optStr(o, "batchId", CLI_LIMITS.opId, 1),
+          hasMore: optBool(o, "hasMore"),
         });
       case "cli.team.result": {
         const ok = bool(o.ok);
         const text = optStr(o, "text", ITEM_TEXT_MAX);
         const data = present(o, "data") ? (plainJson(rec(o.data), 0) as Record<string, unknown>) : undefined;
         const error = optStr(o, "error", CLI_LIMITS.message);
+        const status = o.status === "unknown" ? ("unknown" as const) : undefined;
+        const requestId = optRequestId(o);
         if (!ok && !error) fail();
         return pick({
           type: "cli.team.result" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
           ok,
+          status,
           uncertain: optBool(o, "uncertain"),
+          requestId,
           text,
           data,
           error,
@@ -3380,6 +3521,9 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           sessions: arr(o.sessions, CLI_LIMITS.listSessions).map(attentionView),
           needsYou: int(o.needsYou, 0, 1_000_000),
           unread: int(o.unread, 0, 1_000_000),
+          ...(present(o, "mobileCompletions")
+            ? { mobileCompletions: arr(o.mobileCompletions, CLI_LIMITS.listSessions).map(attentionView) }
+            : {}),
         };
       case "cli.accounts":
         return { type: "cli.accounts", deviceId: deviceIdOf(o.deviceId), accounts: parseCliAccountViews(o.accounts) ?? fail() };
@@ -3672,10 +3816,130 @@ export function parseSentAnnotations(raw: string): { text: string; annotations: 
   return { text: textChunks.join("\n\n"), annotations };
 }
 
+export type CliRecalledMemoryKind = "decision" | "rule" | "lesson" | "fact" | "observation" | "kb";
+
+export interface CliRecalledMemoryItem {
+  kind: CliRecalledMemoryKind;
+  kindLabel: string;
+  kbSlug?: string;
+  title: string;
+  snippet: string;
+}
+
+export interface CliRecalledMemoryContext {
+  mode: "recall" | "index";
+  heading: string;
+  project?: string;
+  items: CliRecalledMemoryItem[];
+  raw: string;
+}
+
+const LEADING_MEMORY_CONTEXT_CAPTURE = /^\s*<nexbot-memory-context\b[^>]*>([\s\S]*?)(?:<\/nexbot-memory-context>\s*|$)/;
+const MEMORY_CONTEXT_HEADING = /^#{1,3}\s*NexBot\s+(自动召回记忆|项目记忆摘要)(?:[（(]([^）)]+)[）)])?\s*$/;
+const MEMORY_CONTEXT_BULLET = /^-\s*\[([^\]]+)\]\s*(.+)$/;
+const MEMORY_KIND_LABELS: Record<Exclude<CliRecalledMemoryKind, "kb">, string> = {
+  decision: "决策",
+  rule: "规范",
+  lesson: "经验",
+  fact: "事实",
+  observation: "观察",
+};
+
+function comparableMemoryText(text: string): string {
+  return text.replace(/\s+/g, " ").replace(/[。！!.?？]+$/, "").trim();
+}
+
+/** Extracts an automatically prepended `<nexbot-memory-context>` envelope from a user prompt so UI
+ * bubbles, copy/edit actions, titles, and timelines show only the user's own words while the recalled
+ * memories can be displayed in their dedicated disclosure row. */
+export function parseLeadingMemoryContext(raw: string): { text: string; memory: CliRecalledMemoryContext | null } {
+  if (!raw || !raw.includes("<nexbot-memory-context")) return { text: raw, memory: null };
+  const base = unwrapPastedContent(raw);
+  const normalized = base.includes("\r") ? base.replace(/\r\n?/g, "\n") : base;
+  const match = LEADING_MEMORY_CONTEXT_CAPTURE.exec(normalized);
+  if (!match) return { text: raw, memory: null };
+
+  const rawBlock = match[0].trim();
+  const inner = match[1].replace(/<\\\/nexbot-memory-context/gi, "</nexbot-memory-context").trim();
+  const text = normalized.slice(match[0].length).replace(/^\n+/, "");
+  if (!inner) return { text, memory: null };
+
+  let mode: "recall" | "index" = "recall";
+  let heading = "自动召回记忆";
+  let project = "";
+  const items: CliRecalledMemoryItem[] = [];
+
+  for (const rawLine of inner.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const headMatch = MEMORY_CONTEXT_HEADING.exec(line);
+    if (headMatch) {
+      heading = headMatch[1];
+      mode = heading.includes("摘要") ? "index" : "recall";
+      project = (headMatch[2] ?? "").trim();
+      continue;
+    }
+    const bullet = MEMORY_CONTEXT_BULLET.exec(line);
+    if (bullet) {
+      const rawTag = bullet[1].trim();
+      const body = bullet[2].trim();
+      let kind: CliRecalledMemoryKind = "fact";
+      let kindLabel = rawTag;
+      let kbSlug: string | undefined;
+      if (rawTag.startsWith("知识库:")) {
+        kind = "kb";
+        kindLabel = "知识库";
+        kbSlug = rawTag.slice("知识库:".length).trim() || undefined;
+      } else {
+        const lower = rawTag.toLowerCase();
+        if (lower in MEMORY_KIND_LABELS) {
+          kind = lower as Exclude<CliRecalledMemoryKind, "kb">;
+          kindLabel = MEMORY_KIND_LABELS[kind];
+        }
+      }
+      let title = body;
+      let snippet = "";
+      const mid = Math.floor(body.length / 2);
+      if (body.length >= 3 && body[mid] === "：" && body.slice(0, mid).trim() === body.slice(mid + 1).trim()) {
+        title = body.slice(0, mid).trim();
+      } else {
+        const sep = body.indexOf("：");
+        if (sep > 0) {
+          title = body.slice(0, sep).trim();
+          snippet = body.slice(sep + 1).trim();
+        }
+      }
+      if (snippet && comparableMemoryText(snippet) === comparableMemoryText(title)) {
+        snippet = "";
+      }
+      items.push({ kind, kindLabel, ...(kbSlug ? { kbSlug } : {}), title, snippet });
+    } else if (!/^#{1,3}\s*/.test(line)) {
+      items.push({ kind: "fact", kindLabel: "记忆", title: line, snippet: "" });
+    }
+  }
+
+  if (!items.length) return { text, memory: null };
+  return {
+    text,
+    memory: {
+      mode,
+      heading,
+      ...(project ? { project } : {}),
+      items,
+      raw: rawBlock,
+    },
+  };
+}
+
+/** Removes any leading `<nexbot-memory-context>` block from a user message. */
+export function stripLeadingMemoryContext(raw: string): string {
+  return parseLeadingMemoryContext(raw).text;
+}
+
 /** Clean preview of a user message for session titles and timelines:
- * unwraps `<pasted_content>` and prefers the user's own reply over reply/quote markup. */
+ * unwraps `<pasted_content>`, strips `<nexbot-memory-context>`, and prefers the user's own reply over reply/quote markup. */
 export function summarizeUserMessage(text: string): string {
-  const unwrapped = unwrapPastedContent(text);
+  const unwrapped = stripLeadingMemoryContext(unwrapPastedContent(text));
   const parsedAnn = parseSentAnnotations(unwrapped);
   const source = parsedAnn.annotations.length ? parsedAnn.text : unwrapped;
   if (!source) return parsedAnn.annotations.length ? `${parsedAnn.annotations.length} 条注释` : "";
@@ -3711,15 +3975,21 @@ export function summarizeUserMessage(text: string): string {
  * Null for any other notice. The provider's raw wording is never shown. */
 export function modelFailureReason(text: string): string | null {
   const raw = text.trim();
-  if (!/^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b/i.test(raw)) return null;
+  if (!raw) return null;
+  const apiPrefixed = /^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b/i.test(raw);
+  const bareTransportOrServer = !raw.startsWith("{") && /\b(?:connection (?:error|reset|closed|lost|refused|timed out)|fetch failed|premature close|stream disconnected|socket hang up|terminated|internal server error|bad gateway|service unavailable|gateway timeout|too many requests|rate[\s_-]?limit(?:ed| exceeded)?|request timed out|timed out|overloaded|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b/i.test(raw);
+  if (!apiPrefixed && !bareTransportOrServer) return null;
   const status = Number(/\((\d{3})\)|HTTP (\d{3})|\b(\d{3})\b/.exec(raw)?.slice(1).find(Boolean) ?? 0);
   if (/credit|quota|usage limit|billing|balance|insufficient|余额|额度/i.test(raw)) return "模型服务的额度已用完";
   if (status === 429 || /rate.?limit|too many requests/i.test(raw)) return "模型服务请求太频繁，被限流了";
+  // Anthropic's answer to an address it does not serve, before it looks at any key.
+  if (status === 403 && /request not allowed/i.test(raw)) return "模型服务拒绝了当前网络，请检查代理";
   if (status === 401 || status === 403 || /authentication|api key|unauthori[sz]ed|forbidden|permission/i.test(raw)) return "模型服务的密钥无效或没有权限";
   if (/context|too long|maximum.*tokens|prompt is too long/i.test(raw)) return "对话内容超出了模型的上下文长度";
   if (status === 404 || /model.*not.*(found|exist|available)/i.test(raw)) return "找不到这个模型，请换一个模型";
-  if (status === 529 || status >= 500 || /overloaded|unavailable|internal server/i.test(raw)) return "模型服务暂时不可用";
-  if (/timeout|timed out|ECONN|ENOTFOUND|network|fetch failed|socket/i.test(raw)) return "连接不上模型服务";
+  if (status === 408 || status === 504 || /gateway timeout|request timed out|timed out|ETIMEDOUT/i.test(raw)) return "模型服务响应超时";
+  if (status === 529 || status >= 500 || /overloaded|unavailable|internal server|bad gateway/i.test(raw)) return "模型服务暂时不可用";
+  if (/timeout|ECONN|ENOTFOUND|EAI_AGAIN|EPIPE|network|fetch failed|socket|connection (?:error|reset|closed|lost|refused)|premature close|stream disconnected|\bterminated\b/i.test(raw)) return "连接不上模型服务";
   return "模型服务返回了错误";
 }
 

@@ -9,7 +9,7 @@ import { baseName, joinPath, parentPath, pathSep, readQuery, validFolderName, ty
 /** The folder a session starts in; `create` asks the computer to make it first. */
 export interface DirectoryChoice { path: string; create: boolean }
 
-export interface PickerDevice { id: string; name: string; online: boolean }
+export interface PickerDevice { id: string; name: string; online: boolean; wakeable?: boolean }
 
 type Row =
   | { kind: "folder"; key: string; path: string; name: string; git?: boolean; hint?: string; recent?: boolean; root?: boolean }
@@ -175,8 +175,9 @@ export function DirectoryPicker({ devices, deviceId, onDevice, value, onChange, 
       </header> : null}
 
       {devices.length > 1 ? <div className="na-dir-devices" role="radiogroup" aria-label="电脑">
-        {devices.map((entry) => <button key={entry.id} type="button" role="radio" aria-checked={entry.id === deviceId} disabled={!entry.online}
-          onClick={() => { onDevice(entry.id); go(""); }}><Monitor size={13}/><span>{entry.name}</span>{entry.online ? null : <small>离线</small>}</button>)}
+        {devices.map((entry) => <button key={entry.id} type="button" role="radio" aria-checked={entry.id === deviceId}
+          data-offline={!entry.online ? "true" : undefined}
+          onClick={() => { onDevice(entry.id); go(""); }}><Monitor size={13}/><span>{entry.name}</span>{entry.online ? null : <small>{entry.wakeable ? "休眠" : "离线"}</small>}</button>)}
       </div> : !compact && device ? <div className="na-dir-device"><Monitor size={13}/><span>{device.name}</span></div> : null}
 
       <div className="model-menu-search na-dir-search">

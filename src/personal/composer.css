@@ -6,8 +6,12 @@
 /* The composer's own edge shows focus; a ring around the field inside it doubles it. */
 :is(.rk-workspace .composer, .na-stage .cli-app .na-message-box, .na-stage .cli-app .na-message-box > .na-input-wrap) > textarea:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
 
+@supports (field-sizing: content) {
+  .rk-workspace form.composer.message-composer > textarea { field-sizing: content; height: auto; }
+}
+
 /* ---------- Controls: 32px squares; ink send ---------- */
-:is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger) {
+:is(.rk-workspace .composer .composer-add, .rk-workspace .composer .composer-photo-trigger, .na-stage .cli-app .na-message-box .na-add-trigger, .na-stage .cli-app .na-message-box .na-photo-trigger) {
   width: 32px;
   height: 32px;
   min-width: 32px;
@@ -18,10 +22,14 @@
   color: var(--muted-foreground);
   transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), scale 150ms var(--ease-out);
 }
-:is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger) svg { width: 18px; height: 18px; stroke-width: 2; }
-:is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger):is(:hover:not(:disabled), [aria-expanded="true"]) {
+:is(.rk-workspace .composer .composer-add, .rk-workspace .composer .composer-photo-trigger, .na-stage .cli-app .na-message-box .na-add-trigger, .na-stage .cli-app .na-message-box .na-photo-trigger) svg { width: 18px; height: 18px; stroke-width: 2; }
+:is(.rk-workspace .composer .composer-add, .rk-workspace .composer .composer-photo-trigger, .na-stage .cli-app .na-message-box .na-add-trigger, .na-stage .cli-app .na-message-box .na-photo-trigger):is(:hover:not(:disabled), [aria-expanded="true"]) {
   background: var(--wash);
   color: var(--foreground);
+}
+:is(.rk-workspace .composer .composer-photo-trigger, .na-stage .cli-app .na-message-box .na-photo-trigger)[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--brand) 12%, transparent);
+  color: var(--brand);
 }
 :is(.rk-workspace .composer .composer-model-trigger, .na-stage .cli-app .na-message-box .na-model-button) {
   height: 32px;
@@ -53,7 +61,7 @@
   height: 17px;
   stroke-width: 2.4;
 }
-:is(.rk-workspace .composer :is(.send, .composer-add), .na-stage .cli-app .na-message-box :is(button.primary, .na-stop, .na-add-trigger)):active:not(:disabled) {
+:is(.rk-workspace .composer :is(.send, .composer-add, .composer-photo-trigger), .na-stage .cli-app .na-message-box :is(button.primary, .na-stop, .na-add-trigger, .na-photo-trigger)):active:not(:disabled) {
   scale: 0.94;
   transition-duration: 90ms;
 }
@@ -65,7 +73,7 @@
 }
 
 /* ---------- Menus rise from the composer ---------- */
-.rk-workspace :is(.composer-popover, .at-menu),
+.rk-workspace :is(.composer-popover, .at-menu, .composer .na-compose-pop),
 .na-stage .cli-app .na-compose-pop {
   transform-origin: bottom left;
   animation: tone-pop-up 200ms var(--ease-spring) both;
@@ -111,7 +119,7 @@
 
 /* ---------- Phones: touch-sized controls ---------- */
 @media (max-width: 720px) {
-  :is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger),
+  :is(.rk-workspace .composer .composer-add, .rk-workspace .composer .composer-photo-trigger, .na-stage .cli-app .na-message-box .na-add-trigger, .na-stage .cli-app .na-message-box .na-photo-trigger),
   :is(.rk-workspace .composer .send, .na-stage .cli-app .na-message-box :is(button.primary, .na-stop)) {
     width: 34px;
     height: 34px;

@@ -30,27 +30,38 @@ function marked(source:string, query:string) {
   return parts.map((part, index) => typeof part === 'string' ? <Fragment key={index}>{part}</Fragment> : <mark key={index}>{part.hit}</mark>);
 }
 
-export function ConversationSearch({query,sync,onSelect,keys,onActive}:{query:string;sync:State['sync'];onSelect:(match:ConversationMatch)=>void;keys?:RefObject<SearchKeys|null>;onActive?:(id:string|undefined)=>void}) {
+export function ConversationSearch({query,sync,onSelect,keys,onActive}:{query:string;sync:Pick<State['sync'],'coreId'|'bootId'|'privacyEpoch'>;onSelect:(match:ConversationMatch)=>void;keys?:RefObject<SearchKeys|null>;onActive?:(id:string|undefined)=>void}) {
   const [result,setResult]=useState<Results>(),[busy,setBusy]=useState(true),[error,setError]=useState('');
   // `keyed`: moved by ↑↓, so the row is scrolled into view; a hovered row is already in view.
   const [{index:active,keyed},setActive]=useState({index:-1,keyed:false});
   const alive=useRef(true),pending=useRef(false),list=useRef<HTMLDivElement>(null);
-  async function load(before?:number){
-    if(pending.current)return;pending.current=true;setBusy(true);setError('');
+  const latest=useRef(sync),searched=useRef(false);latest.current=sync;
+  async function load(before?:number,quiet=false):Promise<void>{
+    if(pending.current)return;pending.current=true;if(!quiet)setBusy(true);setError('');
+    let again=false;
     try{
       const next=await api<Results>(`agents/search?q=${encodeURIComponent(query)}${before?`&before=${before}`:''}`);
       if(!alive.current)return;
-      if(next.sync.coreId!==sync.coreId||next.sync.bootId!==sync.bootId||next.sync.privacyEpoch!==sync.privacyEpoch){setResult(undefined);setActive({index:-1,keyed:false});setError('会话记录已变化，请重新搜索');return;}
+      if(next.sync.coreId!==sync.coreId){setResult(undefined);setActive({index:-1,keyed:false});setError('会话记录已变化，请重新搜索');return;}
+      // Withdrawn messages leave the list on a quiet reload; pages from different states are never joined.
+      const known=before?result?.sync??latest.current:latest.current;
+      again=next.sync.privacyEpoch<latest.current.privacyEpoch||!!before&&(next.sync.privacyEpoch!==known.privacyEpoch||next.sync.bootId!==known.bootId);
+      if(again)return;
+      searched.current=true;
       setResult(previous=>({...next,results:before&&previous?[...previous.results,...next.results]:next.results}));
     }catch(failure){if(alive.current)setError(userErrorText(failure, '搜索失败'));}
-    finally{pending.current=false;if(alive.current)setBusy(false);}
+    finally{pending.current=false;if(alive.current){setBusy(false);if(again)void load(undefined,quiet);}}
   }
   useEffect(()=>{
     alive.current=true;const timer=setTimeout(()=>void load(),250);
     return()=>{alive.current=false;clearTimeout(timer);};
-  // The parent remounts on query/account/privacy changes.
+  // The parent remounts on query/account changes.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[]);
+  useEffect(()=>{
+    if(searched.current)void load(undefined,true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[sync.privacyEpoch,sync.bootId]);
   const items=result?.results??NONE;
   // The field keeps focus: ↑↓ move through the results and Enter opens the active one (the first if none).
   useEffect(()=>{

@@ -472,14 +472,20 @@ final class TranscriptFollow: NSObject {
 fileprivate struct LegacyGeometry: Equatable {
     var viewport = CGRect.zero
     var contentHeight: CGFloat = 0
+    var valid: Bool { viewport.height > 0 && contentHeight > 0 }
     var distance: CGFloat { contentHeight - viewport.maxY }
     var band: ScrollBand { ScrollBand(distance: distance) }
-    var atBottom: Bool { distance <= 1 }
+    var overshotBottom: Bool {
+        valid && viewport.minY > max(0, contentHeight - viewport.height) + 2
+    }
+    var atBottom: Bool { valid && !overshotBottom && distance <= 1 }
 }
 
 private struct TranscriptGeometry: Equatable {
+    let valid: Bool
     let band: ScrollBand
     let atBottom: Bool
+    let overshotBottom: Bool
     let height: CGFloat
     let contentHeight: CGFloat
 
@@ -487,29 +493,13 @@ private struct TranscriptGeometry: Equatable {
     init(_ geometry: ScrollGeometry, trackContent: Bool = false) {
         height = geometry.containerSize.height - geometry.contentInsets.bottom
         let fullContentHeight = geometry.contentSize.height
+        valid = height > 0 && fullContentHeight > 0
         contentHeight = trackContent ? fullContentHeight : 0
+        let maxOffsetY = max(-geometry.contentInsets.top, fullContentHeight - height)
+        overshotBottom = valid && geometry.contentOffset.y > maxOffsetY + 2
         let distance = fullContentHeight - geometry.contentOffset.y - height
         band = ScrollBand(distance: distance)
-        atBottom = distance <= 1
-    }
-}
-
-@available(iOS 18, macOS 15, *)
-private struct SizeChangeAnchorModifier: ViewModifier {
-    let follow: TranscriptFollow
-    let paused: Bool
-    let enabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.defaultScrollAnchor(
-                !follow.reading && !follow.interacting && !paused ? .bottom : nil,
-                for: .sizeChanges
-            )
-        } else {
-            content
-        }
+        atBottom = valid && !overshotBottom && distance <= 1
     }
 }
 
@@ -537,38 +527,48 @@ extension View {
     func transcriptScroll(_ follow: TranscriptFollow, proxy: ScrollViewProxy, paused: Bool, anchorSizeChanges: Bool = false) -> some View {
         Group {
             if #available(iOS 18, macOS 15, *) {
-                let useSystemAnchor = anchorSizeChanges
+                let trackContent = anchorSizeChanges
+                // Only TranscriptFollow adjusts the offset after initial layout.
+                // A competing size-change anchor can scroll beyond the realized
+                // LazyVStack rows while their estimated heights are being replaced.
                 self
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor(.bottom, for: .alignment)
-                    .modifier(SizeChangeAnchorModifier(follow: follow, paused: paused, enabled: useSystemAnchor))
-                    .onScrollGeometryChange(for: TranscriptGeometry.self, of: { TranscriptGeometry($0, trackContent: useSystemAnchor) }) { old, new in
+                    .onScrollGeometryChange(for: TranscriptGeometry.self, of: { TranscriptGeometry($0, trackContent: trackContent) }) { old, new in
+                        guard new.valid else { return }
                         follow.measured(new.band, atBottom: new.atBottom)
-                        if useSystemAnchor {
-                            let resized = new.height > 0 && abs(old.height - new.height) > 0.5
-                            let contentGrew = new.height > 0 && old.contentHeight > 0 && new.contentHeight > old.contentHeight + 0.5
-                            if (resized || contentGrew), !new.atBottom {
-                                follow.refreshIfNeeded(proxy, recordIfBusy: resized)
+                        let becameReady = !old.valid
+                        if trackContent {
+                            let resized = old.height > 0 && abs(old.height - new.height) > 0.5
+                            #if os(macOS)
+                            let contentChanged = abs(new.contentHeight - old.contentHeight) > 0.5
+                            #else
+                            let contentChanged = old.contentHeight > 0 && new.contentHeight > old.contentHeight + 0.5
+                            #endif
+                            if (becameReady || resized || contentChanged || new.overshotBottom), !new.atBottom {
+                                follow.refreshIfNeeded(proxy, recordIfBusy: resized || becameReady)
                             }
                         } else if old.height != new.height {
                             follow.refresh(proxy)
+                        } else if (becameReady || new.overshotBottom), !new.atBottom {
+                            follow.refreshIfNeeded(proxy, recordIfBusy: false)
                         }
                     }
                     .onScrollPhaseChange { old, phase, context in
                         #if os(macOS)
                         let isUserScroll = phase == .tracking || phase == .interacting || phase == .decelerating
-                        let isActiveMotion = phase == .interacting || phase == .decelerating
                         #else
                         let isUserScroll = phase == .tracking || phase == .interacting
-                        let isActiveMotion = phase == .interacting
                         #endif
                         if isUserScroll {
-                            follow.touch(interacting: useSystemAnchor && isActiveMotion)
+                            follow.touch()
                         } else if phase == .animating {
                             follow.animationBegan()
                         } else if phase == .idle {
                             let geometry = TranscriptGeometry(context.geometry)
-                            follow.measured(geometry.band, atBottom: geometry.atBottom)
+                            if geometry.valid {
+                                follow.measured(geometry.band, atBottom: geometry.atBottom)
+                            }
                             follow.release(proxy, tapped: old == .tracking)
                         }
                     }
@@ -599,21 +599,26 @@ extension View {
         if #available(iOS 18, macOS 15, *) {
             self
         } else {
-            let useSystemAnchor = anchorSizeChanges
+            let trackContent = anchorSizeChanges
             self.onGeometryChange(for: LegacyGeometry.self) { geometry in
                 LegacyGeometry(viewport: geometry.bounds(of: .scrollView) ?? .zero, contentHeight: geometry.size.height)
             } action: { new in
                 let old = follow.legacyGeometry
                 follow.legacyGeometry = new
-                follow.measured(new.band, atBottom: new.atBottom)
-                if useSystemAnchor {
-                    let resized = new.viewport.height > 0 && abs(old.viewport.height - new.viewport.height) > 0.5
-                    let contentGrew = new.viewport.height > 0 && old.contentHeight > 0 && new.contentHeight > old.contentHeight + 0.5
-                    if (resized || contentGrew), !new.atBottom {
-                        follow.refreshIfNeeded(proxy, recordIfBusy: resized)
+                if new.valid {
+                    follow.measured(new.band, atBottom: new.atBottom)
+                    let becameReady = !old.valid
+                    if trackContent {
+                        let resized = old.viewport.height > 0 && abs(old.viewport.height - new.viewport.height) > 0.5
+                        let contentGrew = old.contentHeight > 0 && new.contentHeight > old.contentHeight + 0.5
+                        if (becameReady || resized || contentGrew || new.overshotBottom), !new.atBottom {
+                            follow.refreshIfNeeded(proxy, recordIfBusy: resized || becameReady)
+                        }
+                    } else if old.viewport.height != new.viewport.height {
+                        follow.refresh(proxy)
+                    } else if (becameReady || new.overshotBottom), !new.atBottom {
+                        follow.refreshIfNeeded(proxy, recordIfBusy: false)
                     }
-                } else if old.viewport.height != new.viewport.height {
-                    follow.refresh(proxy)
                 }
                 #if os(macOS)
                 guard old.viewport.height > 0, abs(old.viewport.minY - new.viewport.minY) > 0.5 else { return }
@@ -631,8 +636,8 @@ extension View {
 }
 
 #if os(macOS)
-/// Mirrors `SizeChangeAnchorModifier` on macOS 14 without changing view identity, so manual
-/// expansion or reading lifts `.defaultScrollAnchor(.bottom)` instead of snapping to the end.
+/// macOS 14 has a single anchor for all roles. Lift it during manual expansion
+/// or reading so the viewport doesn't snap to the end.
 private struct LegacyMacScrollAnchorModifier: ViewModifier {
     let follow: TranscriptFollow
     let paused: Bool

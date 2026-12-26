@@ -1,4 +1,5 @@
-import type { CliAttentionView, CliRequestView } from "../../shared/cli-agents.ts";
+import { parseCliKey, type CliAttentionView, type CliRequestView } from "../../shared/cli-agents.ts";
+import { defaultAppearance, parseAppearance } from "../../shared/personal-appearance.ts";
 import { looksSecret } from "../../shared/secrets.ts";
 import type { ApnsProvider } from "./apns.ts";
 import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
@@ -6,18 +7,33 @@ import type { CliAttention } from "./cli-agents/attention.ts";
 import type { CliAgentHub } from "./cli-agents/hub.ts";
 import { hash, isExternalGroupConversationSql, now, type CoreStore, type Row } from "./store.ts";
 import { markMobileRoots } from "./cli-agents/mobile-notify.ts";
-import { formatApprovalLine, formatErrorLine, notificationText, requestPreview } from "./notification-preview.ts";
+import { formatApprovalLine, formatErrorLine, mobileDeviceSubtitle, notificationText, requestPreview } from "./notification-preview.ts";
 import { LiveActivities, type LiveActivityItem } from "./live-activity.ts";
 import type { Vault } from "./vault.ts";
 
-type Alert = { title: string; body: string; event: string } & (
+type Alert = { title: string; subtitle?: string; body: string; event: string } & (
   | { cliSessionKey: string; completedAt?: number }
-  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; reportMessageId?: string }
+  | { botID: string; kind: "approval" | "reply"; urgent?: boolean; report?: boolean; reminderMessageId?: string }
 );
 
+function parseIdList(raw: unknown): string[] {
+  try {
+    const parsed = JSON.parse(String(raw ?? "[]"));
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch { return []; }
+}
+
 function subscribed(device: Row, alert: Alert) {
-  return "cliSessionKey" in alert ? Boolean(device.cli_enabled)
-    : alert.kind === "approval" || JSON.parse(String(device.reply_bot_ids)).includes(alert.botID);
+  if (!device.alerts_enabled) return false;
+  if ("cliSessionKey" in alert) return Boolean(device.cli_enabled);
+  if (alert.kind === "approval") return true;
+  if (device.reply_all_bots) return !parseIdList(device.muted_bot_ids).includes(alert.botID);
+  return parseIdList(device.reply_bot_ids).includes(alert.botID);
+}
+
+function validIdList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 1000
+    && value.every(id => typeof id === "string" && id.length > 0 && id.length <= 128);
 }
 
 export function pushLine(value: string, fallback: string) {
@@ -28,11 +44,13 @@ export function pushLine(value: string, fallback: string) {
 }
 
 export class WorkspacePush {
+  allowReminder?: (botId: string, source: string) => boolean;
   otherWorkspaces?: () => CoreStore[];
   private closed = false;
   private readonly live: LiveActivities;
   private readonly lastSound = new Map<string, number>();
   private recent = new Set<string>();
+  private pending = new Set<string>();
 
   constructor(
     private readonly store: CoreStore,
@@ -53,25 +71,42 @@ export class WorkspacePush {
   }
 
   register(sessionId: string, data: Record<string, unknown>) {
-    const { token, environment, bundleId, cliEnabled, replyBotIds, activityToken, activityBotEnabled } = data;
+    const {
+      token, environment, bundleId, cliEnabled, replyBotIds,
+      activityToken, activityBotEnabled, activityCliEnabled,
+      notificationsEnabled, replyMode, mutedBotIds, appearance = "system",
+    } = data;
     if (activityToken != null && (typeof activityToken !== "string" || !/^(?:[0-9a-f]{2}){16,256}$/i.test(activityToken))) {
       throw new Error("实时活动令牌无效");
     }
-    if (activityBotEnabled != null && typeof activityBotEnabled !== "boolean") {
+    if ((activityBotEnabled != null && typeof activityBotEnabled !== "boolean")
+      || (activityCliEnabled != null && typeof activityCliEnabled !== "boolean")) {
       throw new Error("实时活动配置无效");
     }
-    if (data.platform !== "ios" || bundleId !== this.provider.topic || (environment !== "sandbox" && environment !== "production")
+    if ((notificationsEnabled != null && typeof notificationsEnabled !== "boolean")
+      || (replyMode != null && replyMode !== "all" && replyMode !== "selected")
+      || (mutedBotIds != null && !validIdList(mutedBotIds))) {
+      throw new Error("推送设备参数无效");
+    }
+    if ((appearance !== "system" && appearance !== "light" && appearance !== "dark")
+      || data.platform !== "ios" || bundleId !== this.provider.topic || (environment !== "sandbox" && environment !== "production")
       || typeof token !== "string" || !/^(?:[0-9a-f]{2}){16,256}$/i.test(token)
-      || typeof cliEnabled !== "boolean" || !Array.isArray(replyBotIds) || replyBotIds.length > 1000
-      || replyBotIds.some(id => typeof id !== "string" || !id || id.length > 128)) throw new Error("推送设备参数无效");
+      || typeof cliEnabled !== "boolean" || !validIdList(replyBotIds)) throw new Error("推送设备参数无效");
     const client = this.store.get("SELECT client_instance_hash FROM client_sessions WHERE session_id=?", sessionId);
     if (!client) throw new Error("客户端登录已失效");
     // Use the installation bound at login. A caller cannot choose another device to replace.
     const deviceId = String(client.client_instance_hash ?? sessionId);
     const tokenHash = hash(token.toLowerCase()), at = now();
+    // Legacy clients omit `notificationsEnabled`, `replyMode`, `mutedBotIds`, and `activityCliEnabled`.
+    // Keep their exact prior semantics so older devices are never silently widened.
+    const alertsEnabled = notificationsEnabled !== false;
+    const effectiveCli = alertsEnabled && cliEnabled;
+    const replyAllBots = alertsEnabled && replyMode === "all";
+    const storedReplyBots = alertsEnabled && !replyAllBots ? [...new Set(replyBotIds)] : [];
+    const storedMutedBots = replyAllBots && Array.isArray(mutedBotIds) ? [...new Set(mutedBotIds)] : [];
     const botLive = activityBotEnabled === true;
-    // Older iOS clients omit `activityBotEnabled` and bind Live Activity to `cliEnabled`.
-    const liveToken = (cliEnabled || botLive) && typeof activityToken === "string" ? activityToken.toLowerCase() : null;
+    const cliLive = typeof activityCliEnabled === "boolean" ? activityCliEnabled : cliEnabled;
+    const liveToken = (cliLive || botLive) && typeof activityToken === "string" ? activityToken.toLowerCase() : null;
     const liveHash = liveToken ? hash(liveToken) : null;
     this.store.transaction(() => {
       this.store.run(`DELETE FROM apns_devices WHERE workspace_id=? AND owner_user_id=? AND device_id=?
@@ -81,12 +116,21 @@ export class WorkspacePush {
         VALUES(?,?,?,?,?,?,'ios',?,?,?,?,?,?)
         ON CONFLICT(token_hash) DO UPDATE SET token_ciphertext=excluded.token_ciphertext,session_id=excluded.session_id,
         device_id=excluded.device_id,environment=excluded.environment,bundle_id=excluded.bundle_id,
-        cli_enabled=excluded.cli_enabled,reply_bot_ids=excluded.reply_bot_ids,updated_at=MAX(updated_at+1,excluded.updated_at)`,
+        cli_enabled=excluded.cli_enabled,reply_bot_ids=excluded.reply_bot_ids,
+        last_error=CASE WHEN apns_devices.session_id<>excluded.session_id OR apns_devices.environment<>excluded.environment THEN NULL ELSE apns_devices.last_error END,
+        retry_after=CASE WHEN apns_devices.session_id<>excluded.session_id OR apns_devices.environment<>excluded.environment THEN 0 ELSE apns_devices.retry_after END,
+        updated_at=MAX(updated_at+1,excluded.updated_at)`,
         tokenHash, this.store.encrypt(token.toLowerCase()), this.store.workspace, this.store.owner, sessionId, deviceId,
-        environment, bundleId, Number(cliEnabled), JSON.stringify([...new Set(replyBotIds)]), at, at);
+        environment, bundleId, Number(effectiveCli), JSON.stringify(storedReplyBots), at, at);
       if (liveHash) this.store.run("UPDATE apns_devices SET activity_token=NULL,activity_hash=NULL WHERE activity_hash=? AND token_hash<>?", liveHash, tokenHash);
-      this.store.run("UPDATE apns_devices SET activity_token=?,activity_hash=?,activity_bot_enabled=? WHERE token_hash=?",
-        liveToken ? this.store.encrypt(liveToken) : null, liveHash, Number(botLive), tokenHash);
+      this.store.run(
+        `UPDATE apns_devices
+         SET activity_token=?,activity_hash=?,activity_bot_enabled=?,activity_cli_enabled=?,
+             alerts_enabled=?,reply_all_bots=?,muted_bot_ids=?,appearance=?
+         WHERE token_hash=?`,
+        liveToken ? this.store.encrypt(liveToken) : null, liveHash, Number(botLive), Number(cliLive),
+        Number(alertsEnabled), Number(replyAllBots), JSON.stringify(storedMutedBots), appearance, tokenHash,
+      );
       // An APNs address can outlive a login or installation id. Revoke other
       // owners synchronously before committing the replacement registration.
       for (const other of this.otherWorkspaces?.() ?? []) {
@@ -119,13 +163,35 @@ export class WorkspacePush {
     // Seed both snapshots so a Core restart never replays the pending queue.
     const phase = (view: CliAttentionView) => view.phase === "decide" ? "decide:" + view.dispatch?.id
       : ["done", "asked", "error"].includes(view.phase) ? view.phase + ":" + view.since : view.phase;
+    const allViews = (snapshot: { sessions: CliAttentionView[]; mobileCompletions?: CliAttentionView[] }) => {
+      if (!snapshot.mobileCompletions?.length) return snapshot.sessions;
+      const seen = new Set(snapshot.sessions.map(s => s.key));
+      return [...snapshot.sessions, ...snapshot.mobileCompletions.filter(v => !seen.has(v.key))];
+    };
     const phases = (sessions: CliAttentionView[]) => new Map(sessions.map(s => [s.key, phase(s)]));
-    let previous = phases(attention.snapshot().sessions);
+    const initial = allViews(attention.snapshot());
+    let previous = phases(initial);
+    for (const view of initial) {
+      this.remember([view.key, phase(view), view.since].join(":"));
+      for (const card of view.workerCards ?? []) this.remember("card:" + card.id);
+    }
     for (const card of hub.requests()) this.remember("card:" + card.id);
+    const cardIds = (views: CliAttentionView[]) => new Set(views.flatMap(v => v.workerCards?.map(c => c.id) ?? []));
+    let previousCards = cardIds(initial);
+    const deviceSubtitle = (deviceId: string | undefined) => {
+      if (!deviceId) return undefined;
+      const row = this.store.get(
+        "SELECT name FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='revoked'",
+        deviceId, this.store.workspace, this.store.owner,
+      );
+      return mobileDeviceSubtitle(row?.name, text => notificationText(this.vault, text), deviceId);
+    };
     const newCards = (cards: CliRequestView[]) => {
       for (const card of cards) {
         if (card.expiresAt <= now()) continue;
+        const subtitle = card.mobileSubtitle ?? deviceSubtitle(parseCliKey(card.key)?.deviceId);
         this.enqueue({ event: "card:" + card.id, cliSessionKey: card.key, title: card.mobileTitle || "Agent 会话",
+          ...(subtitle ? { subtitle } : {}),
           body: requestPreview(card, text => notificationText(this.vault, text)) });
       }
     };
@@ -134,14 +200,26 @@ export class WorkspacePush {
       const session = root(message.key);
       if (session?.online && !session.hidden && !session.archived) newCards(message.requests.filter(c => c.key === message.key));
     });
-    attention.onChange(({ sessions }) => {
+    attention.onChange((snapshot) => {
       this.live.changed();
+      const views = allViews(snapshot);
       const before = previous;
-      previous = phases(sessions);
-      for (const view of sessions) {
-        if (view.dispatch || (!view.counted && view.phase !== "asked" && view.phase !== "done") || before.get(view.key) === phase(view)) continue;
+      previous = phases(views);
+      const priorCards = previousCards;
+      previousCards = cardIds(views);
+      for (const view of views) {
+        if (view.dispatch || (!view.counted && view.phase !== "asked" && view.phase !== "done")) continue;
+        const freshCards = view.workerCards?.filter(card => !this.recent.has("card:" + card.id)
+          && !priorCards.has(card.id)) ?? [];
+        const changed = before.get(view.key) !== phase(view);
+        if (!changed && !freshCards.length) continue;
         const session = root(view.key);
         if (!session || session.hidden || session.archived) continue;
+        for (const card of freshCards) {
+          this.enqueue({ event: "card:" + card.id, cliSessionKey: view.key,
+            title: view.mobileTitle || "Agent 会话", subtitle: view.mobileSubtitle, body: card.preview });
+        }
+        if (!changed || view.mobileSilent || (view.phase === "needs_you" && view.workerCards?.length)) continue;
         if (view.phase === "needs_you") {
           // A card may precede the first list delta. Only show user-visible requests, never a held review.
           if (!session.online) continue;
@@ -154,8 +232,10 @@ export class WorkspacePush {
         const body = view.phase === "error"
           ? formatErrorLine(view.mobilePreview, fallback)
           : view.mobilePreview || fallback;
+        const subtitle = view.mobileSubtitle ?? deviceSubtitle(session.deviceId);
         this.enqueue({ event: [view.key, phase(view), view.since].join(":"), cliSessionKey: view.key,
-          title: view.mobileTitle || "Agent 会话", body, completedAt: view.phase === "done" ? view.since : undefined });
+          title: view.mobileTitle || "Agent 会话", ...(subtitle ? { subtitle } : {}),
+          body, completedAt: view.phase === "done" ? view.since : undefined });
       }
     });
   }
@@ -172,10 +252,11 @@ export class WorkspacePush {
   published(messageId: string) {
     const row = unreadBotMessage(this.store, { messageId });
     if (!row) return;
-    const { report, urgent, body } = botMessagePreview(this.vault, row);
+    const { report, urgent, title, body } = botMessagePreview(this.vault, row);
     if (report) this.live.changed();
-    this.enqueue({ event: "reply:" + messageId, title: String(row.name), body, botID: String(row.bot_id),
-      kind: "reply", urgent, reportMessageId: report && !urgent ? messageId : undefined });
+    this.enqueue({ event: "reply:" + messageId, title, body, botID: String(row.bot_id),
+      reminderMessageId: String(row.source_key).startsWith("knowledge-reminder:") ? messageId : undefined,
+      kind: "reply", urgent, report });
   }
 
   private remember(event: string) {
@@ -190,60 +271,79 @@ export class WorkspacePush {
   }
 
   async deliver(alert: Alert) {
-    if (this.closed || !this.remember(alert.event)) return;
+    if (this.closed || this.recent.has(alert.event)) return;
     const devices = this.store.all(`SELECT * FROM apns_devices WHERE workspace_id=? AND owner_user_id=? AND bundle_id=? AND retry_after<=?`,
       this.store.workspace, this.store.owner, this.provider.topic, now()).filter(device => subscribed(device, alert));
     if (!devices.length) return;
     const thread = hash("cliSessionKey" in alert ? "cli:" + alert.cliSessionKey : "bot:" + alert.botID);
     await Promise.allSettled(devices.map(device => {
-      if (device.activity_token) {
-        const send = () => this.send(device, alert, thread, true);
-        if ("cliSessionKey" in alert && alert.completedAt !== undefined) {
-          this.live.onFailure(device, { key: alert.cliSessionKey, since: alert.completedAt, send });
-          return;
-        }
-        if ("botID" in alert && alert.reportMessageId && device.activity_bot_enabled) {
-          this.live.onFailure(device, { key: `bot:${alert.botID}:report:${alert.reportMessageId}`, send });
-          return;
-        }
-      }
-      return this.send(device, alert, thread, false);
+      const key = JSON.stringify([alert.event, device.token_hash, device.session_id, device.device_id]);
+      if (this.recent.has(key) || this.pending.has(key)) return Promise.resolve();
+      this.pending.add(key);
+      return this.send(device, alert, thread).then(delivered => {
+        if (delivered) this.remember(key);
+      }).finally(() => this.pending.delete(key));
     }));
   }
 
-  private stillUnread(alert: Alert): boolean {
-    if ("cliSessionKey" in alert) {
-      return this.live.snapshot?.().some(view => view.key === alert.cliSessionKey && view.phase === "done" && view.since === alert.completedAt) ?? false;
-    }
-    return alert.reportMessageId !== undefined && unreadBotMessage(this.store, { messageId: alert.reportMessageId })?.bot_id === alert.botID;
+  /** The companion shown beside the alert. An uploaded picture never leaves Core, so it has no look. */
+  private botLook(botID: string): string | undefined {
+    const row = this.store.get("SELECT appearance_json FROM bot_appearance WHERE bot_id=?", botID);
+    try {
+      const look = row?.appearance_json ? parseAppearance(JSON.parse(String(row.appearance_json)))
+        : defaultAppearance(botID, String(this.store.get("SELECT id FROM bots ORDER BY created_at,id LIMIT 1")?.id ?? ""));
+      return look.kind === "plush" ? look.id : look.kind === "external" ? "external-" + look.id : undefined;
+    } catch { return undefined; }
   }
 
-  private async send(original: Row, alert: Alert, thread: string, deferred: boolean) {
-    if (this.closed || !await this.authorize(String(original.session_id)) || this.closed) return;
-    // Only a deferred completion can follow a token rotation, never a change of login or installation.
+  private async send(original: Row, alert: Alert, thread: string, retryPreflight = true): Promise<boolean> {
+    if (this.closed) return false;
+    let authorized = false;
+    try { authorized = await this.authorize(String(original.session_id)); } catch { /* retry once below */ }
+    if (this.closed) return false;
+    if (!authorized) return retryPreflight ? this.send(original, alert, thread, false) : false;
     const device = this.store.get(`SELECT * FROM apns_devices WHERE workspace_id=? AND owner_user_id=? AND device_id=?
       AND session_id=? AND bundle_id=? AND environment=? AND retry_after<=?`, this.store.workspace, this.store.owner,
       original.device_id, original.session_id, this.provider.topic, original.environment, now());
-    if (!device || !subscribed(device, alert)) return;
-    if (deferred) {
-      if (!this.stillUnread(alert)) return;
-    } else if (device.token_hash !== original.token_hash || device.updated_at !== original.updated_at) return;
+    if (!device || !subscribed(device, alert)) return false;
+    if (device.token_hash !== original.token_hash || device.updated_at !== original.updated_at) {
+      // The registration may have rotated while authorization was in flight. Rebind once to
+      // the current row so a one-shot publication does not lose the alert at this race window.
+      return retryPreflight ? this.send(device, alert, thread, false) : false;
+    }
+    if ("botID" in alert && alert.reminderMessageId) {
+      const row = unreadBotMessage(this.store, { messageId: alert.reminderMessageId });
+      if (row?.bot_id !== alert.botID || !this.allowReminder?.(alert.botID, String(row.source_key))) return false;
+    }
     const binding = [device.token_hash, device.session_id, device.updated_at];
     const where = "token_hash=? AND session_id=? AND updated_at=?";
     const at = now();
     const soundKey = JSON.stringify([device.session_id, device.device_id, device.environment, thread]);
-    const passive = "cliSessionKey" in alert ? alert.completedAt !== undefined : alert.kind === "reply" && !alert.urgent;
-    const quiet = passive || at - (this.lastSound.get(soundKey) ?? -Infinity) < 30_000;
-    if (!quiet) {
+    const completion = "cliSessionKey" in alert
+      ? alert.completedAt !== undefined
+      : alert.kind === "reply" && !alert.reminderMessageId && !alert.urgent;
+    let delivery: { "interruption-level": "active" | "passive"; sound?: "default" };
+    if (completion) {
+      // Show completion results directly on the lock screen without sound or consuming urgent cooldown.
+      delivery = { "interruption-level": "active" };
+    } else if ("botID" in alert && alert.reminderMessageId) {
+      delivery = { "interruption-level": "passive" };
+    } else if (at - (this.lastSound.get(soundKey) ?? -Infinity) < 30_000) {
+      delivery = { "interruption-level": "active" };
+    } else {
       this.lastSound.set(soundKey, at);
       for (const [key, time] of this.lastSound) if (at - time >= 30_000) this.lastSound.delete(key);
+      delivery = { "interruption-level": "active", sound: "default" };
     }
+    const subtitle = mobileDeviceSubtitle(alert.subtitle, text => notificationText(this.vault, text));
     const aps = { alert: { title: pushLine(notificationText(this.vault, alert.title), "NexBot"),
+      ...(subtitle ? { subtitle } : {}),
       body: pushLine(notificationText(this.vault, alert.body), "有新消息") },
-      "thread-id": thread, ...(quiet ? { "interruption-level": "passive" } : { sound: "default" }) };
+      "thread-id": thread, "mutable-content": 1, category: "nexbot.message", ...delivery };
+    const look = "cliSessionKey" in alert ? "green" : this.botLook(alert.botID);
     const link = "cliSessionKey" in alert ? { cliSessionKey: alert.cliSessionKey } : { botID: alert.botID, kind: alert.kind };
-    const collapseId = "cliSessionKey" in alert || alert.kind === "reply" ? thread : hash(alert.event);
-    const payload = JSON.stringify({ aps, ...link, pushSession: device.session_id });
+    const collapseId = "cliSessionKey" in alert || (alert.kind === "reply" && !alert.report) ? thread : hash(alert.event);
+    const payload = JSON.stringify({ aps, ...link, ...(look ? { look } : {}), pushSession: device.session_id });
     let status = 0, reason: string | undefined;
     try {
       ({ status, reason } = await this.provider.send({
@@ -252,14 +352,15 @@ export class WorkspacePush {
       }));
     } catch { reason = "TransportError"; }
     // An old APNs response cannot remove a replacement registration.
-    if (this.closed) return;
+    if (this.closed) return false;
     if (status === 410 || reason === "BadDeviceToken" || reason === "Unregistered") {
       this.store.run("DELETE FROM apns_devices WHERE " + where, ...binding);
       this.live.refreshHasActiveDevices();
-      return;
+      return true;
     }
     const error = status === 200 ? null : reason && /^[A-Za-z]{1,64}$/.test(reason) ? reason : "HTTP " + status;
     const retry = error ? now() + (status >= 500 ? 900_000 : 60_000) : 0;
     this.store.run("UPDATE apns_devices SET last_error=?,retry_after=? WHERE " + where, error, retry, ...binding);
+    return status === 200;
   }
 }

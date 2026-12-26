@@ -19,8 +19,14 @@ struct ApprovalsView: View {
             Group {
                 if isPhone {
                     Button {
-                        sheetError = nil
-                        selectedApproval = approval
+                        if AgentSessionLayout.isPhone {
+                            let item = WaitingItem(approval)
+                            if nav.inbox.later.contains(item) { nav.inbox.restore(item.id) }
+                            nav.inbox.current = item
+                        } else {
+                            sheetError = nil
+                            selectedApproval = approval
+                        }
                     } label: {
                         summaryRow(approval, botName: botName, jobTitle: jobTitle)
                     }
@@ -34,12 +40,16 @@ struct ApprovalsView: View {
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .swipeActions(edge: .trailing) {
-                Button("拒绝", role: .destructive) { Task { await decide(approval, .deny, inSheet: false) } }
+                if !AgentSessionLayout.isPhone {
+                    Button("拒绝", role: .destructive) { Task { await decide(approval, .deny, inSheet: false) } }
+                }
             }
             .swipeActions(edge: .leading) {
-                Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, .allowOnce, inSheet: false) } }.tint(Theme.done)
-                if approval.canRemember && !approval.isPlanProposal {
-                    Button("始终允许") { Task { await decide(approval, .allowAlways, inSheet: false) } }.tint(Theme.brand)
+                if !AgentSessionLayout.isPhone {
+                    Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, .allowOnce, inSheet: false) } }.tint(Theme.primary).foregroundStyle(Theme.primaryForeground)
+                    if approval.canRemember && !approval.isPlanProposal {
+                        Button("始终允许") { Task { await decide(approval, .allowAlways, inSheet: false) } }.tint(Theme.primary).foregroundStyle(Theme.primaryForeground)
+                    }
                 }
             }
         }

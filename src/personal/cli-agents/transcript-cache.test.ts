@@ -9,7 +9,7 @@ const key = session().key;
 const sync = { coreId: "core", bootId: "boot", privacyEpoch: 1, cursor: 1 };
 afterEach(() => clearLocalCache());
 
-it("keeps delivery identity across retention only, never across a missed privacy change or another login", () => {
+it("keeps delivery identity while the same Core moves on, never across another login or Core", () => {
   authorizeLocalCache(sync, "login");
   const original = agentWorkspaceScope();
   const sweep = { ...sync, privacyEpoch: 3, callRetention: { since: 1, tasks: ["old"] } };
@@ -17,10 +17,12 @@ it("keeps delivery identity across retention only, never across a missed privacy
   expect(localCacheScope()).not.toBe(original);
   expect(agentWorkspaceScope()).toBe(original);
   authorizeLocalCache({ ...sweep, privacyEpoch: 5, callRetention: { since: 4, tasks: ["old"] } }, "login");
-  const afterDeletion = agentWorkspaceScope();
-  expect(afterDeletion).not.toBe(original);
+  expect(agentWorkspaceScope()).toBe(original);
   authorizeLocalCache({ ...sweep, privacyEpoch: 6 }, "second");
-  expect(agentWorkspaceScope()).not.toBe(afterDeletion);
+  const second = agentWorkspaceScope();
+  expect(second).not.toBe(original);
+  authorizeLocalCache({ ...sweep, coreId: "other", privacyEpoch: 7 }, "second");
+  expect(agentWorkspaceScope()).not.toBe(second);
 });
 
 it("never advertises the old mark for a changed item or persists tool or thinking bodies", async () => {

@@ -122,6 +122,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
   const enabled = useCompanionsEnabled();
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuOpener = useRef<HTMLElement | null>(null);
   const timersRef = useRef<Partial<Record<PlushId, ReturnType<typeof setTimeout>>>>({});
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [bursts, setBursts] = useState<BurstMap>(initialBursts);
@@ -154,15 +155,29 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
   }, []);
 
   useEffect(() => {
+    if (menuPos) menuRef.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus({ preventScroll: true });
+  }, [menuPos]);
+
+  useEffect(() => {
     if (!menuPos) return;
+    const dismiss = () => {
+      const opener = menuOpener.current;
+      setMenuPos(null);
+      // Wait for the pointer's default action so a click on another field keeps its focus.
+      requestAnimationFrame(() => {
+        if (!menuRef.current && document.activeElement === document.body && opener?.isConnected) {
+          opener.focus({ preventScroll: true });
+        }
+      });
+    };
     const onPointerDown = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) setMenuPos(null);
+      if (!menuRef.current?.contains(event.target as Node)) dismiss();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        setMenuPos(null);
+        dismiss();
       }
     };
     const close = () => setMenuPos(null);
@@ -181,6 +196,8 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
   const handleContextMenu = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
     event.preventDefault();
     event.stopPropagation();
+    const focused = document.activeElement;
+    if (!menuRef.current?.contains(focused)) menuOpener.current = focused instanceof HTMLElement ? focused : null;
     const host = (rootRef.current?.closest(".workspace-stage") as HTMLElement | null) ?? document.body;
     setPortalHost(host);
     const left = Math.max(12, Math.min(event.clientX, window.innerWidth - CTX_MENU_WIDTH - 12));
@@ -390,7 +407,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
 
   const undoToast = !enabled && undoVisible && host ? createPortal(
     <div className="na-pet-undo-toast" role="status" aria-live="polite">
-      <span>已隐藏桌宠 · 可在「设置 → 通用」重新开启</span>
+      <span>已隐藏桌宠</span>
       <button type="button" className="na-pet-toast-undo" onClick={undoHide}>撤销</button>
       <button type="button" className="na-pet-toast-link" onClick={openSettingsFromPet}>通用设置</button>
     </div>,
@@ -432,7 +449,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
         onContextMenu={handleContextMenu}
         aria-hidden="true"
       >
-        {PLUSH_ROSTER.map(({ id, slot }) => {
+        {wideEnough && PLUSH_ROSTER.map(({ id, slot }) => {
           const art = plushArt[id];
           const burst = bursts[id];
           const eyeWidth = PET_SIZE <= 36 ? art.width * 1.11 : art.width;
@@ -458,7 +475,6 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
               data-jump={jumpParity}
               style={petStyle}
               onClick={() => triggerPet(id, 0)}
-              title={`逗逗${art.name}（右键可隐藏）`}
             >
               {burst.active && canAnimate ? (
                 <span key={`${id}-${burst.nonce}`} className="na-pet-plus">

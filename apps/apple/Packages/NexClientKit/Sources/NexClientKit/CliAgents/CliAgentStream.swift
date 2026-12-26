@@ -258,10 +258,15 @@ public actor CliAgentStream {
 
     public func unsubscribeList() { listCount = max(0, listCount - 1) }
 
+    public static let maxKnownMarks = 200
+
     public func subscribeSession(_ key: CliSessionKey, known: [String]? = nil) {
         let count = (sessionCounts[key] ?? 0) + 1
         sessionCounts[key] = count
-        if count == 1 { sessionKnown[key] = known; sendSessionSubscription(key) }
+        if count == 1 {
+            sessionKnown[key] = known.map { Array($0.suffix(Self.maxKnownMarks)) }
+            sendSessionSubscription(key)
+        }
     }
 
     public func unsubscribeSession(_ key: CliSessionKey) {
@@ -341,7 +346,7 @@ public actor CliAgentStream {
     }
 
     public func updateSessionKnown(_ key: CliSessionKey, known: [String]) {
-        if sessionCounts[key] != nil { sessionKnown[key] = known }
+        if sessionCounts[key] != nil { sessionKnown[key] = Array(known.suffix(Self.maxKnownMarks)) }
     }
 
     private func sendSessionSubscription(_ key: CliSessionKey) {

@@ -12,6 +12,7 @@ struct DevicesView: View {
     @State private var renameDraft = ""
     @State private var displayedDevices: [ManagedDevice] = []
     @State private var pendingDeleteID: String?
+    @State private var pendingWakeID: String?
     @State private var reconcileError: String?
     @State private var actionError: String?
     @State private var loaded = false
@@ -19,7 +20,8 @@ struct DevicesView: View {
 
     private var node: NodeState? { workspace.state?.node }
     private var devices: [ManagedDevice] { displayedDevices }
-    private var onlineCount: Int { devices.count }
+    private var onlineCount: Int { devices.filter(\.online).count }
+    private var sleepingCount: Int { devices.filter { !$0.online && $0.wakeable }.count }
     private var activeAgentCount: Int {
         devices.filter(\.isComputer).reduce(0) { $0 + $1.activeSessions }
     }
@@ -30,6 +32,7 @@ struct DevicesView: View {
             if loaded && !listFailed && !devices.isEmpty {
                 DeviceSummaryBar(
                     onlineCount: onlineCount,
+                    sleepingCount: sleepingCount,
                     activeAgentCount: activeAgentCount
                 )
             }
@@ -40,13 +43,17 @@ struct DevicesView: View {
                     localDeviceID: nil,
                     hostDeviceID: workspace.state?.hostDeviceID,
                     pendingDeleteID: pendingDeleteID,
+                    pendingWakeID: pendingWakeID,
                     onDelete: { deleteTarget = $0 },
+                    onManageNexBot: { manageTarget = DeviceManageTarget(device: $0, tab: .nexbot) },
                     onManageHarnesses: { manageTarget = DeviceManageTarget(device: $0, tab: .harnesses) },
                     onManageAccounts: { manageTarget = DeviceManageTarget(device: $0, tab: .accounts) },
                     onRename: { target in
                         renameDraft = target.name
                         renameTarget = target
-                    }
+                    },
+                    onWake: { target in Task { await performWake(target) } },
+                    onSleep: { target in Task { await performSleep(target) } }
                 )
             }
 
@@ -63,7 +70,11 @@ struct DevicesView: View {
                     client: workspace.client,
                     deviceId: did,
                     deviceName: target.device.name,
+                    platform: target.device.platform,
+                    osLabel: target.device.osLabel,
+                    online: target.device.online,
                     isCurrentDevice: target.device.isCurrent,
+                    initialNexBot: target.device.nexbot,
                     initialTab: target.tab
                 )
             }
@@ -151,6 +162,31 @@ struct DevicesView: View {
         actionError = nil
         do {
             try await workspace.renameDevice(target, name: trimmed)
+            syncDevices()
+        } catch {
+            actionError = coreMessage(error)
+        }
+    }
+
+    private func performWake(_ target: ManagedDevice) async {
+        pendingWakeID = target.id
+        actionError = nil
+        defer { pendingWakeID = nil }
+        do {
+            try await workspace.wakeDevice(target)
+            syncDevices()
+        } catch {
+            syncDevices()
+            actionError = coreMessage(error)
+        }
+    }
+
+    private func performSleep(_ target: ManagedDevice) async {
+        pendingWakeID = target.id
+        actionError = nil
+        defer { pendingWakeID = nil }
+        do {
+            try await workspace.sleepDevice(target)
             syncDevices()
         } catch {
             actionError = coreMessage(error)

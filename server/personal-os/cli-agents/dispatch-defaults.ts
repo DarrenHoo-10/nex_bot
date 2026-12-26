@@ -4,7 +4,9 @@ import {
   emptyDispatchConfig,
   emptyDispatchDefaults,
   isDispatchConfigEmpty,
+  isDispatchTargetEmpty,
   parseDispatchDefaults,
+  validateDispatchTeam,
   type CliDispatchConfig,
   type CliDispatchDefaults,
   type CliDispatchTarget,
@@ -45,17 +47,26 @@ function validateTarget(input: unknown, requireEngine: boolean): CliDispatchTarg
   return { deviceId, engine, model, effort };
 }
 
-function validateConfig(input: unknown, requirePrimaryEngine: boolean): CliDispatchConfig {
-  if (input === null) return emptyDispatchConfig();
+function validateConfig(input: unknown, previous: CliDispatchConfig = emptyDispatchConfig(), perBot = false): CliDispatchConfig {
+  // A legacy client also sends null to remove a target override. Only team: [] removes a roster.
+  if (input === null) return { ...emptyDispatchConfig(), ...(previous.team?.length ? { team: previous.team } : {}) };
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("配置格式无效");
   }
   const raw = input as Record<string, unknown>;
-  const primary = validateTarget("primary" in raw ? raw.primary : raw, requirePrimaryEngine);
+  const team = "team" in raw ? validateDispatchTeam(raw.team) : previous.team;
+  if ("team" in raw && !["primary", "fallback", "deviceId", "engine", "model", "effort"].some(key => key in raw)) {
+    return { ...previous, team };
+  }
+  const primary = validateTarget("primary" in raw ? raw.primary : raw, false);
   const fallback = raw.fallback === undefined || raw.fallback === null
     ? null
     : validateTarget(raw.fallback, true);
-  return { primary, fallback };
+  const rosterOnly = ("team" in raw || team?.length) && isDispatchTargetEmpty(primary) && !fallback;
+  if (perBot && !primary.engine && !rosterOnly) {
+    throw new Error("请选择 Harness");
+  }
+  return { primary, fallback, ...(team && { team }) };
 }
 
 export class CliDispatchDefaultsStore {
@@ -82,28 +93,24 @@ export class CliDispatchDefaultsStore {
   }
 
   saveGlobal(input: unknown): CliDispatchDefaults {
-    const global = validateConfig(input, false);
     const current = this.get();
+    const global = validateConfig(input, current.global);
     return this.write({ global, bots: current.bots });
   }
 
   saveBot(botId: string, input: unknown): CliDispatchDefaults {
     const cleanId = botId.trim();
-    if (!cleanId || cleanId.length > 128) throw new Error("Bot ID 无效");
+    if (!cleanId || cleanId.length > 128) throw new Error("助手 ID 无效");
     const current = this.get();
     const bots = { ...current.bots };
-    if (input === null) {
-      delete bots[cleanId];
-      return this.write({ global: current.global, bots });
-    }
-    const exists = this.store.get(
+    const exists = input === null || this.store.get(
       "SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='deleted'",
       cleanId,
       this.store.workspace,
       this.store.owner,
     );
-    if (!exists) throw new Error("目标 Bot 不存在");
-    const config = validateConfig(input, true);
+    if (!exists) throw new Error("目标助手不存在");
+    const config = validateConfig(input, bots[cleanId], true);
     if (isDispatchConfigEmpty(config)) delete bots[cleanId];
     else bots[cleanId] = config;
     return this.write({ global: current.global, bots });

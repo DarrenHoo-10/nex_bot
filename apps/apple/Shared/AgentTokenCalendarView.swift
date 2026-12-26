@@ -139,8 +139,8 @@ struct AgentTokenCalendarView: View {
             case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.15)), text: Color(hex: 0x93C5FD), border: Color(hex: 0x60A5FA).opacity(0.16))
             case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.29)), text: Color(hex: 0xCDE2FE), border: Color(hex: 0x60A5FA).opacity(0.24))
             case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.48)), text: Color(hex: 0xF0F6FF), border: Color(hex: 0x93C5FD).opacity(0.30))
-            case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x5586FF)), text: .white, border: Color(hex: 0xBFDBFE).opacity(0.36))
-            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF0F0EC).opacity(0.05)), text: Theme.nexAgentMuted, border: Color(hex: 0xF0F0EC).opacity(0.05))
+            case 4...: HeatmapTone(fill: AnyShapeStyle(Theme.primary), text: .white, border: Color(hex: 0xBFDBFE).opacity(0.36))
+            default: HeatmapTone(fill: AnyShapeStyle(Theme.wash), text: Theme.nexAgentMuted, border: Theme.wash)
             }
         }
         return switch level {
@@ -148,7 +148,7 @@ struct AgentTokenCalendarView: View {
         case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC7DDFE)), text: Color(hex: 0x19419E), border: Color(hex: 0x2563EB).opacity(0.14))
         case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x8CB7FD)), text: Color(hex: 0x0F2D75), border: Color(hex: 0x2563EB).opacity(0.18))
         case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3569E8)), text: .white, border: Color(hex: 0x1D4ED8).opacity(0.25))
-        default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECE8DE)), text: Theme.nexAgentMuted, border: Color(hex: 0x1A1A17).opacity(0.04))
+        default: HeatmapTone(fill: AnyShapeStyle(Theme.inset), text: Theme.nexAgentMuted, border: Theme.wash)
         }
     }
 
@@ -173,7 +173,7 @@ struct AgentTokenCalendarView: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(dark ? Color(hex: 0x1E1E1C).opacity(0.96) : Color(hex: 0x1A1A17).opacity(0.94))
+                .fill(dark ? Theme.popover : Theme.ink)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -337,7 +337,7 @@ struct AgentTokenCalendarView: View {
                 HStack(spacing: 4) {
                     Button { chosenMonth = shiftMonth(month, by: -1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 24, height: 24).hitSlop()
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain).foregroundStyle(canPrev ? Theme.nexAgentInk : Theme.nexAgentMuted.opacity(0.4))
@@ -345,7 +345,7 @@ struct AgentTokenCalendarView: View {
 
                     Button { chosenMonth = shiftMonth(month, by: 1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 24, height: 24).hitSlop()
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain).foregroundStyle(canNext ? Theme.nexAgentInk : Theme.nexAgentMuted.opacity(0.4))

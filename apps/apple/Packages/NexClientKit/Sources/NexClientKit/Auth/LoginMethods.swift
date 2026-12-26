@@ -41,6 +41,41 @@ public struct LoginMethods: Sendable, Equatable {
 
     /// What older Cores offer, and the form shown before the Core answered.
     public static let passwordOnly = LoginMethods(["password"])
+
+    /// True when either email/password or SMS phone login is offered.
+    public var hasPrimaryForm: Bool { password || sms }
+
+    /// True when either Google or Apple sign-in is offered for this platform.
+    public var hasExternalSignIn: Bool { google || apple }
+
+    /// Offered primary login modes in display order (`邮箱` left, `手机号` right).
+    public var formModes: [LoginMode] { LoginMode.offered(self) }
+}
+
+/// The primary form of the login card: 邮箱 + 密码 (default when offered) or 手机号验证码.
+public enum LoginMode: String, Hashable, Sendable, CaseIterable {
+    case password, phone
+
+    /// Offered form tabs in display order (`邮箱` left, `手机号` right).
+    public static func offered(_ methods: LoginMethods) -> [LoginMode] {
+        var forms: [LoginMode] = []
+        if methods.password { forms.append(.password) }
+        if methods.sms { forms.append(.phone) }
+        return forms
+    }
+
+    /// The chosen mode while the Core offers it, else email first, falling back to phone,
+    /// or `nil` when Core offers only external sign-in methods.
+    public static func current(_ chosen: LoginMode?, _ methods: LoginMethods) -> LoginMode? {
+        switch chosen {
+        case .password? where methods.password: return .password
+        case .phone? where methods.sms: return .phone
+        default:
+            if methods.password { return .password }
+            if methods.sms { return .phone }
+            return nil
+        }
+    }
 }
 
 /// A login Core has opened and that waits for the user's next step.

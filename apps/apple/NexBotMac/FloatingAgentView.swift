@@ -6,25 +6,44 @@ import NexClientKit
 /// hover/pinned status bar, session list, or compact `AgentSessionDetail` chat.
 struct FloatingAgentView: View {
     let controller: FloatingPanelController
+    private static let maxRecent = 10
+
+    var body: some View {
+        let agents = controller.agents
+        let countedKeys = agents?.attentionCountedKeys ?? []
+        let unreadKeys = agents?.attentionUnreadKeys ?? []
+        var waiting: [CliSession] = [], running: [CliSession] = []
+        var unread: [CliSession] = [], recent: [CliSession] = []
+        // Partition once in recency order so the orb, bar and list use the same counts.
+        for session in controller.visibleSessions() {
+            let shown = CliSessions.asked(session, pending: agents?.pendingCount(for: session.key) ?? 0)
+            let tone = CliSessions.tone(shown)
+            if countedKeys.contains(session.key) || tone == .waiting {
+                waiting.append(shown)
+            } else if tone == .running {
+                running.append(shown)
+            } else if unreadKeys.contains(session.key) {
+                unread.append(shown)
+            } else if recent.count < Self.maxRecent {
+                recent.append(shown)
+            }
+        }
+        return FloatingAgentContent(
+            controller: controller,
+            waiting: waiting.sorted(by: CliSessions.fixedOrderPrecedes),
+            running: running.sorted(by: CliSessions.fixedOrderPrecedes),
+            unread: unread, recent: recent
+        )
+    }
+}
+
+private struct FloatingAgentContent: View {
+    let controller: FloatingPanelController
+    let waiting, running, unread, recent: [CliSession]
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
 
     private var colorScheme: ColorScheme? {
         (AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme
-    }
-
-    private static let maxVisibleList = 10
-
-    private var sessions: [CliSession] { controller.visibleSessions() }
-    private var waiting: [CliSession] { sessions.filter { CliSessions.tone($0) == .waiting } }
-    private var running: [CliSession] { sessions.filter { CliSessions.tone($0) == .running } }
-    private var recent: [CliSession] {
-        sessions.filter {
-            let tone = CliSessions.tone($0)
-            return tone != .waiting && tone != .running
-        }
-    }
-    private var cappedList: [CliSession] {
-        Array((waiting + running + recent).prefix(Self.maxVisibleList))
     }
 
     private var disconnected: Bool {
@@ -37,21 +56,23 @@ struct FloatingAgentView: View {
     }
 
     private var loaded: Bool { controller.agents?.loaded ?? false }
-    private var badgeCount: Int { waiting.count }
+    private var badgeCount: Int { waiting.count + unread.count }
     private var shortcutHint: String { controller.hasToggleHotKey ? " (⌥Q)" : "" }
 
     private var summaryText: String {
+        if controller.agents?.loadError != nil { return "读取失败" }
         if disconnected { return "正在重连" }
         if !loaded { return "连接中…" }
         var parts: [String] = []
         if !waiting.isEmpty { parts.append("\(waiting.count) 等你处理") }
+        if !unread.isEmpty { parts.append("\(unread.count) 未读") }
         parts.append("\(running.count) 进行中")
         return parts.joined(separator: "，")
     }
 
     private var computedBarWidth: CGFloat {
         if disconnected || !loaded { return 172 }
-        return 152 + (waiting.isEmpty ? 0 : 88)
+        return 152 + (waiting.isEmpty ? 0 : 88) + (unread.isEmpty ? 0 : 68)
     }
 
     private var outerInsets: EdgeInsets {
@@ -128,8 +149,8 @@ struct FloatingAgentView: View {
 
             if badgeCount > 0 {
                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                    .font(Theme.font(10.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white)
+                    .font(Theme.font(12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Theme.onInk)
                     .padding(.horizontal, badgeCount > 9 ? 5 : 0)
                     .frame(minWidth: 19, minHeight: 19)
                     .background(Theme.approval, in: Capsule())
@@ -154,7 +175,7 @@ struct FloatingAgentView: View {
             if controller.consumeRevealClick() {
                 controller.revealFromEdge()
             } else {
-                controller.openChat()
+                controller.openChat(waiting.first?.key ?? unread.first?.key)
             }
         })
         .contextMenu { dockContextMenu }
@@ -188,7 +209,7 @@ struct FloatingAgentView: View {
 
     private var barChevron: some View {
         Image(systemName: controller.dockOnRight ? "chevron.left" : "chevron.right")
-            .font(.system(size: 11.5, weight: .semibold))
+            .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(Theme.nexAgentMuted)
     }
 
@@ -204,6 +225,15 @@ struct FloatingAgentView: View {
                     Text("\(waiting.count) 等你处理")
                         .font(Theme.font(12.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(Theme.approval)
+                        .lineLimit(1)
+                    Rectangle()
+                        .fill(Theme.nexAgentBorder)
+                        .frame(width: 1, height: 13)
+                }
+                if !unread.isEmpty {
+                    Text("\(unread.count) 未读")
+                        .font(Theme.font(12.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.nexAgentAccent)
                         .lineLimit(1)
                     Rectangle()
                         .fill(Theme.nexAgentBorder)
@@ -236,7 +266,7 @@ struct FloatingAgentView: View {
                         openAssistant: { botID in controller.openAssistantInMain(botID) },
                         onKeyChange: { next in controller.selectedKey = next }
                     )
-                    .id(agents.launchedFrom[active.key] ?? active.key)
+                    .id(agents.logicalSessionIdentity(for: active.key))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     sessionListBody
@@ -262,7 +292,7 @@ struct FloatingAgentView: View {
         let isListOpen = controller.panelKind == .list
         let tone = active.map { CliSessions.tone($0) }
         let subtitle: String = if disconnected {
-            "正在重连"
+            summaryText
         } else if let active {
             CliSessions.statusLabel(active)
         } else {
@@ -304,7 +334,7 @@ struct FloatingAgentView: View {
                                 .help(active != nil ? title : (hasSelected ? "返回会话" : "选择会话"))
                             if active != nil || hasSelected {
                                 Image(systemName: "chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentMuted)
                                     .rotationEffect(.degrees(isListOpen ? 180 : 0))
                                     .animation(.easeOut(duration: 0.16), value: isListOpen)
@@ -312,7 +342,7 @@ struct FloatingAgentView: View {
                             }
                         }
                         Text(subtitle)
-                            .font(Theme.font(11.5, weight: tone == .running || tone == .waiting ? .medium : .regular))
+                            .font(Theme.font(12, weight: tone == .running || tone == .waiting ? .medium : .regular))
                             .foregroundStyle(subtitleColor)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -383,9 +413,18 @@ struct FloatingAgentView: View {
     private var sessionListBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
-                if !loaded {
+                if let agents = controller.agents, let error = agents.loadError {
+                    VStack(spacing: 10) {
+                        FailureNotice(text: error)
+                        Button("重试") { Task { await agents.refresh() } }
+                            .buttonStyle(.plain)
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 280)
+                } else if !loaded {
                     emptyLabel("正在读取会话…")
-                } else if sessions.isEmpty {
+                } else if badgeCount == 0 && running.isEmpty && recent.isEmpty {
                     VStack(spacing: 10) {
                         Text("暂无会话")
                             .font(Theme.font(13))
@@ -397,16 +436,10 @@ struct FloatingAgentView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 280)
                 } else {
-                    let list = cappedList
-                    let listWaiting = list.filter { CliSessions.tone($0) == .waiting }
-                    let listRunning = list.filter { CliSessions.tone($0) == .running }
-                    let listRecent = list.filter {
-                        let tone = CliSessions.tone($0)
-                        return tone != .waiting && tone != .running
-                    }
-                    sessionGroup("等你处理", rows: listWaiting)
-                    sessionGroup("进行中", rows: listRunning)
-                    sessionGroup("最近会话", rows: listRecent)
+                    sessionGroup("等你处理", rows: waiting, dot: Theme.approval)
+                    sessionGroup("进行中", rows: running, dot: Theme.success)
+                    sessionGroup("未读", rows: unread, dot: Theme.nexAgentAccent)
+                    sessionGroup("最近会话", rows: recent, dot: Theme.nexAgentBorder)
                 }
             }
             .padding(.horizontal, 10)
@@ -416,7 +449,7 @@ struct FloatingAgentView: View {
     }
 
     @ViewBuilder
-    private func sessionGroup(_ title: String, rows: [CliSession]) -> some View {
+    private func sessionGroup(_ title: String, rows: [CliSession], dot: Color) -> some View {
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -424,7 +457,7 @@ struct FloatingAgentView: View {
                         .font(Theme.font(12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
                     Text("\(rows.count)")
-                        .font(Theme.font(11.5).monospacedDigit())
+                        .font(Theme.font(12).monospacedDigit())
                         .foregroundStyle(Theme.nexAgentMuted.opacity(0.75))
                 }
                 .padding(.horizontal, 8)
@@ -432,16 +465,14 @@ struct FloatingAgentView: View {
                 .padding(.bottom, 2)
 
                 ForEach(rows) { session in
-                    let tone = CliSessions.tone(session)
-                    let dotColor: Color = switch tone {
-                    case .running: Theme.success
-                    case .waiting: Theme.approval
-                    default: Theme.nexAgentBorder
-                    }
+                    let attention = controller.agents?.attention(for: session.key)
+                    let badge = attention.flatMap { CliAttention.badge(for: $0) }
+                    let isWaiting = attention?.counted == true || CliSessions.tone(session) == .waiting
+                    let status = if case .tag(let label, _) = badge { label } else { CliSessions.statusLabel(session) }
                     Button { controller.openChat(session.key) } label: {
                         HStack(spacing: 10) {
                             Circle()
-                                .fill(dotColor)
+                                .fill(dot)
                                 .frame(width: 7, height: 7)
                             VStack(alignment: .leading, spacing: 2) {
                                 let rowTitle = controller.agents?.displayTitle(for: session) ?? session.key
@@ -451,15 +482,15 @@ struct FloatingAgentView: View {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                     .help(rowTitle)
-                                Text("\(agentName(session.engine)) · \(CliSessions.statusLabel(session))")
-                                    .font(Theme.font(11.5))
-                                    .foregroundStyle(tone == .waiting ? Theme.approval : Theme.nexAgentMuted)
+                                Text("\(agentName(session.engine)) · \(status)")
+                                    .font(Theme.font(12))
+                                    .foregroundStyle(isWaiting ? Theme.approval : Theme.nexAgentMuted)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(Theme.nexAgentMuted)
                         }
                         .padding(.horizontal, 9)

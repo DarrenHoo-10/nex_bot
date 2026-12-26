@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, createElement, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "./api";
 import type { TodoItem } from "../../shared/personal-todos";
 
@@ -16,6 +16,7 @@ import { htmlPreviewParts } from "../../shared/html-preview";
 import { AgentDesktop } from "./AgentDesktop";
 import { device as cliDevice, session as cliSession } from "./cli-agents/fixtures";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
+import { PRIVACY_CHANGE } from "./workspace-sync";
 
 let root: Root, container: HTMLDivElement;
 const sync = { cursor: 1, privacyEpoch: 1, coreId: "fixture", bootId: "boot" };
@@ -39,6 +40,9 @@ class FakeResizeObserver {
   unobserve() {}
   disconnect() {}
 }
+beforeAll(async () => {
+  await Promise.all([import("./panels"), import("./MemoryLibrary"), import("./groups"), import("./computer-preview/ComputerPreviewViewer")]);
+});
 beforeEach(async () => {
   sources.length = 0;
   observers.length = 0;
@@ -58,6 +62,7 @@ beforeEach(async () => {
   fixture.api.mockReset().mockImplementation(async (route: string) => {
     if (route.startsWith("state?view=workspace")) return state;
     if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+    if (route.startsWith("groups/list")) return { groups: [] };
     return {};
   });
   container = document.createElement("div");
@@ -86,7 +91,7 @@ async function enter(options: KeyboardEventInit = {}) {
   return event;
 }
 
-it("keeps the chat mounted across a Core restart and call expiry, but drops it on a privacy change", async () => {
+it("keeps the chat mounted across a Core restart, call expiry and withdrawn messages, but not across another Core", async () => {
   vi.useFakeTimers();
   try {
     const field = composer();
@@ -119,8 +124,22 @@ it("keeps the chat mounted across a Core restart and call expiry, but drops it o
     expect(document.activeElement).toBe(field);
     expect(container.querySelector(".transcript")).toBe(transcript);
     expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    // A memory edit names no message: the reply stays while the window is read again.
     await change({ ...sync, bootId: "second", privacyEpoch: 3 });
-    expect(container.textContent).not.toContain("已保存的回答");
+    expect(container.textContent).toContain("已保存的回答");
+    rows = [{ ...rows[0], content: "更新后的回答" }];
+    await settle();
+    expect(container.textContent).toContain("更新后的回答");
+    expect(fixture.api.mock.calls.filter(([url]) => url.startsWith("agents/messages")).at(-1)?.[0]).toContain("after=0");
+    // A withdrawn message leaves before the reload answers.
+    rows = [];
+    await change({ ...sync, bootId: "second", privacyEpoch: 4, removed: [{ epoch: 3, ids: ["other"] }, { epoch: 4, ids: ["reply"] }] });
+    expect(container.textContent).not.toContain("更新后的回答");
+    await settle();
+    expect(container.querySelector(".boot")).toBeNull();
+    expect(composer()).toBe(field);
+    expect(composer().value).toBe("未发送草稿");
+    await change({ ...sync, coreId: "another", bootId: "third", privacyEpoch: 5 });
     expect(composer()).not.toBe(field);
   } finally { vi.useRealTimers(); }
 });
@@ -128,8 +147,8 @@ it("keeps the chat mounted across a Core restart and call expiry, but drops it o
 it("opens the shelf, document and verified sources on demand and keeps reading and book revisions separate", async () => {
   const fallback = fixture.api.getMockImplementation()!;
   const chapter = { id: "first", revision: "edition", title: "工程约定", saved: false, unread: false, contributors: ["伙伴"], updatedAt: 10 };
-  const book = { id: "A/B", revision: "book", title: "新项目", cover: "tech", scope: "workspace", chapters: [chapter], updatedAt: 10 };
-  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true };
+  const book = { id: "A/B", kind: "document", revision: "book", title: "新项目", cover: "tech", scope: "workspace", chapters: [chapter, { ...chapter, id: "second", title: "说明" }], updatedAt: 10 };
+  const shelf = { enabled: true, composeEnabled: false, revision: "shelf", books: [book], pendingCount: 0, needsBaseline: true, remindersAvailable: true };
   const blocks = [
     { id: "heading", kind: "heading", text: "任务范围", sourceIds: [] },
     { id: "text", kind: "paragraph", text: "先看**预览**再`打包`。", sourceIds: ["one"] },
@@ -137,6 +156,7 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   ];
   fixture.api.mockImplementation(async (route: string) => {
     if (route === "memory/library/shelf") return shelf;
+    if (route === "memory/library/memories") return { enabled: true, revision: "first", projects: [], items: [] };
     if (route === "memory/library/book?bookId=A%2FB") return { ...book, chapters: [{ ...chapter, blocks, changedBlockIds: [] }],
       sourceIds: ["one"], memoryCount: 1, documentCount: 0, related: [] };
     if (route === "memory/library/sources") return { sources: [{ id: "one", chapterId: "first", title: "约定", origin: "user", updatedAt: 4, content: "发布前先预览" }] };
@@ -147,11 +167,15 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   expect(requests()).toEqual([]);
   await press('button[aria-label="知识库"]');
   expect(container.querySelector(".contact-sidebar")).toBeNull();
-  expect(requests()).toEqual([["memory/library/shelf", undefined], ["memory/library/reading-state", { initialize: "shelf" }]]);
+  expect(requests()).toEqual([["memory/library/shelf", undefined], ["memory/library/memories", undefined], ["memory/library/reading-state", { initialize: "shelf" }]]);
+  await press('.lib-rail [aria-label="资料"]');
+  expect(container.querySelector(".lib-volume strong")?.textContent).toBe("新项目");
+  expect(container.querySelector('.lib-volume .felt-reader[aria-hidden="true"] .plush-body > img')?.getAttribute("src")).toBe("/companions/plush/iris.webp");
+  expect(container.querySelector('.lib-reminders [data-avatar="apricot"]')).not.toBeNull();
   await press(".lib-volume");
   expect(container.querySelector(".lib-manuscript h3")?.textContent).toBe("任务范围");
   expect(container.querySelector(".lib-manuscript table")?.textContent).toContain("静态检查");
-  expect(requests()).toHaveLength(3);
+  expect(requests()).toHaveLength(4);
   await press('.lib-toolbar [aria-label="在文档中查找"]');
   const input = container.querySelector<HTMLInputElement>(".lib-find input")!;
   await act(async () => {
@@ -168,28 +192,112 @@ it("opens the shelf, document and verified sources on demand and keeps reading a
   await press(".lib-manuscript .lib-star");
   expect(requests().at(-1)).toEqual(["memory/library/reading-state", { bookId: "A/B", chapterId: "first", revision: "edition", saved: true }]);
   await press(".lib-path button");
-  await press('[aria-label="我的收藏"]');
+  await press('.lib-rail [aria-label="收藏"]');
   expect(container.querySelector(".lib-result")?.textContent).toContain("工程约定");
+  expect(container.querySelector(".lib-meta")?.textContent).toContain("新项目");
   expect(requests().filter(([route]) => route === "memory/library/options" || route === "memory/library")).toHaveLength(0);
 });
 
-it("opens the pending items only on request and keeps all memories accessible without a book", async () => {
+const memoryProject = { key: "demo", kind: "project", name: "示例", count: 1, cover: "tech" };
+const memory = { id: "memory:0", project: "demo", title: "偏好", conclusion: "早上", open: "", updatedAt: 4,
+  scope: "restricted", assistants: [], saved: false, can: ["fix", "move", "delete"] };
+
+it("filters the feed without opening the old browser and restores it after a detail visit", async () => {
   const fallback = fixture.api.getMockImplementation()!;
   fixture.api.mockImplementation(async (route: string) => {
-    if (route === "memory/library/shelf") return { enabled: true, composeEnabled: false, revision: "empty", books: [], pendingCount: 1 };
-    if (route === "memory/library") return { enabled: true, items: [{ id: "loose", kind: "fact", title: "偏好", content: "早上", origin: "user",
-      scope: "workspace", assistants: [], evidence: [], pending: true, updatedAt: 4 }] };
+    if (route === "memory/library/shelf") return { enabled: true, revision: "empty", books: [] };
+    if (route === "memory/library/memories") return { enabled: false, projects: [memoryProject], revision: "feed", items: [memory] };
+    if (route === "memory/library/memory?id=memory%3A0") return { ...memory, sections: [], blocks: [], origins: [{ title: "你好", at: 4 }] };
     return fallback(route);
   });
-  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
-  expect(container.querySelector(".lib-volume")).toBeNull();
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  await press('button[aria-label="知识库"]');
+  expect(container.querySelector(".lib-disabled")?.textContent).toContain("自动收集已关闭");
+  expect(container.querySelector(".lib-reminders")).toBeNull();
+  expect(container.querySelector(".lib-result [aria-label=受限]")).not.toBeNull();
+  expect(container.querySelector(".lib-content h2")?.textContent).toBe("更早");
+  await press(".lib-projects button:last-child");
+  expect(container.querySelector(".lib-project-title")?.textContent).toBe("示例");
+  expect(container.querySelector(".lib-meta")?.textContent).not.toContain("示例");
+  // The owner's own correction raises the privacy generation: the list is read again without losing its place.
+  await act(async () => { window.dispatchEvent(new Event(PRIVACY_CHANGE)); });
+  expect(container.querySelector(".lib-project-title")?.textContent).toBe("示例");
+  await press(".lib-result-open");
+  expect(container.querySelector(".lib-memory-page h1")?.textContent).toBe("偏好");
+  expect(container.querySelector(".lib-origin")?.textContent).toContain("你好");
+  await press(".lib-memory-page header button");
+  expect(container.querySelector(".lib-projects [aria-pressed=true]")?.textContent).toContain("示例");
+  await press(".lib-projects button:last-child");
+  expect(container.querySelector(".lib-meta")?.textContent).toContain("示例");
   expect(fixture.api.mock.calls.some(([route]) => route === "memory/library")).toBe(false);
-  await act(async () => { container.querySelector<HTMLButtonElement>(".lib-memory-links button:last-child")!.click(); });
-  expect(container.querySelector('.library-filters button[aria-pressed="true"]')?.textContent).toBe("待整理");
-  expect(container.querySelector(".library-item")?.textContent).toContain("偏好");
-  await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="返回书架"]')!.click(); });
-  expect(container.querySelector(".library-layout")).toBeNull();
-  expect(container.querySelector(".lib-memory-links")?.textContent).toContain("全部记忆");
+});
+
+it("groups search hits across projects and documents, deduplicates memories and restores the filter", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const hit = { memoryId: memory.id, title: "旧标题", snippet: "早上开会" };
+  const book = { kind: "document", title: "周报", id: "doc", updatedAt: 4, chapters: [{ id: "one" }] };
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") return { enabled: true, revision: "doc", books: [book] };
+    if (route === "memory/library/memories") return { enabled: true, projects: [memoryProject], revision: "memory", items: [memory] };
+    if (route === "memory/library/search") return { hits: [hit, hit, { bookId: "doc", chapterId: "one", title: "周报", snippet: "早上提交" }] };
+    return fallback(route);
+  });
+  await press('button[aria-label="知识库"]');
+  await press(".lib-projects button:last-child");
+  vi.useFakeTimers();
+  try {
+    const search = container.querySelector<HTMLInputElement>(".lib-search input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "早上");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(Array.from(container.querySelectorAll(".lib-content h2"), el => el.textContent)).toEqual(["记忆", "资料"]);
+    expect(Array.from(container.querySelectorAll(".lib-row-title"), el => el.textContent)).toEqual(["偏好", "周报"]);
+    expect(container.querySelectorAll(".lib-excerpt mark")).toHaveLength(2);
+    await press('[aria-label="清空搜索"]');
+    expect(container.querySelector(".lib-project-title")?.textContent).toBe("示例");
+  } finally { vi.useRealTimers(); }
+});
+
+it("opens library settings from reminders and undoes a deletion before it is sent and flushes it on pagehide", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  let items = ["周报", "偏好", "日程"].map((title, i) => ({ ...memory, id: `memory:${i}`, title, updatedAt: 4 - i }));
+  fixture.api.mockImplementation(async (route: string, body?: { id: string }) => {
+    if (route === "memory/library/shelf") return { enabled: true, remindersAvailable: true, revision: "one", books: [], pendingCount: 0 };
+    if (route === "memory/library/reminders") return { enabled: false, bots: [], items: [] };
+    if (route === "memory/summary") return { enabled: 1, version: 1, totalTokens: 12, incomplete: true };
+    if (route === "memory/library/collected") return { total: items.length, items: items.map(item => ({ ...item, source: "Fixture" })) };
+    if (route === "memory/library/memories") return { enabled: true, revision: String(items.length), projects: [memoryProject], items };
+    if (route === "memory/library/memory?id=memory%3A1") return { ...items[1], sections: [], blocks: [], origins: [] };
+    if (route === "memory/library/memory-delete") {
+      items = items.filter(item => item.id !== body?.id);
+      return { ok: true };
+    }
+    return fallback(route);
+  });
+  await press('button[aria-label="知识库"]');
+  await press(".lib-reminders");
+  expect(container.querySelector(".reminder-dialog")?.textContent).toContain("主动提醒已关闭");
+  await press(".reminder-dialog .kr-btn-link");
+  expect(container.querySelector(".preferences-nav [aria-current=page]")?.textContent).toBe("知识库");
+  expect(container.querySelector(".settings-exit-button")?.textContent).toBe("返回知识库");
+  expect(container.querySelector("[data-memory-total]")?.textContent).toBe("≥ 12");
+  await press(".library-recent button:nth-of-type(2)");
+  expect(container.querySelector(".lib-memory-page h1")?.textContent).toBe("偏好");
+  await press(".lib-memory-page .lib-action-trigger");
+  await press('.lib-action-menu [data-danger="true"]');
+  expect(items).toHaveLength(3);
+  expect(container.querySelectorAll(".lib-result")).toHaveLength(2);
+  await press(".lib-notice button");
+  expect(container.querySelectorAll(".lib-result")).toHaveLength(3);
+  await press(".lib-result .lib-action-trigger");
+  await press('.lib-action-menu [data-danger="true"]');
+  await act(async () => { window.dispatchEvent(new Event("pagehide")); });
+  expect(items).toHaveLength(2);
+  expect(items.map(item => item.title)).toEqual(["偏好", "日程"]);
 });
 
 it("does not fall back to the item browser after a permission failure", async () => {
@@ -203,31 +311,16 @@ it("does not fall back to the item browser after a permission failure", async ()
   expect(fixture.api.mock.calls.some(([path]) => path === "memory/library")).toBe(false);
 });
 
-it("falls back on a shelf 404 and searches topic evidence locally", async () => {
-  const reads = () => fixture.api.mock.calls.filter(([path]) => path === "memory/library");
-  expect(reads()).toHaveLength(0);
+it("offers retry on older Core versions without exposing the legacy snapshot", async () => {
   const fallback = fixture.api.getMockImplementation()!;
-  fixture.api.mockImplementation(async (route: string) => route === "memory/library/shelf" ? Promise.reject(Object.assign(new Error(), { status: 404 })) : route === "memory/library" ? {
-    enabled: false, items: [
-      { id: "one", kind: "core", title: "关于我", content: "使用中文", origin: "core", scope: "workspace", assistants: [], evidence: [], updatedAt: 2 },
-      { id: "two", kind: "topic", title: "周报", content: "本周进展", origin: "summary", scope: "restricted", assistants: ["研究助手"], updatedAt: 1,
-        evidence: [{ content: "每周五交付", origin: "user", assistant: "研究助手", updatedAt: 1 }] },
-    ],
-  } : fallback(route));
-  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
-  const library = container.querySelector<HTMLElement>(".memory-library")!;
-  expect(library.textContent).toContain("长期记忆已关闭");
-  expect(library.querySelectorAll(".library-item")).toHaveLength(2);
-  const search = library.querySelector<HTMLInputElement>('input[aria-label="搜索记忆"]')!;
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "周五");
-    search.dispatchEvent(new Event("input", { bubbles: true }));
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route === "memory/library/shelf") return { enabled: true, books: [], revision: "one" };
+    if (route === "memory/library/memories") throw Object.assign(new Error("服务版本过旧"), { status: 404 });
+    return fallback(route);
   });
-  expect(library.querySelectorAll(".library-item")).toHaveLength(1);
-  await act(async () => { library.querySelector<HTMLButtonElement>(".library-item")!.click(); });
-  expect(library.querySelector("article h2")?.textContent).toBe("周报");
-  expect(library.querySelector("details[open]")?.textContent).toContain("每周五交付");
-  expect(reads()).toHaveLength(1);
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="知识库"]')!.click(); });
+  expect(container.querySelector(".library-empty button")?.textContent).toBe("重试");
+  expect(fixture.api.mock.calls.some(([path]) => path === "memory/library")).toBe(false);
 });
 
 it("opens the authenticated Feishu settings from a Stock management link", async () => {
@@ -257,7 +350,7 @@ it("previews user portraits without changing the account until saved", async () 
   state.userAvatar = { appearance: { kind: "preset", id: "cap" }, animated: false, version: 4 };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "user-avatar" })); });
   const open = async () => {
-    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-avatar")!.click());
     const change = document.querySelector<HTMLButtonElement>('.acct-menu .acct-avatar-btn[aria-label="更换头像"]')!;
     await act(async () => change.click());
     const portraits = [...container.querySelectorAll(".user-avatar-picker [data-user-preset]")];
@@ -302,6 +395,123 @@ function mockPhoneWidth() {
   return originalMatchMedia;
 }
 
+it("publishes the phone directory before loading the selected bot's topics and unread history", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  try {
+    state = { ...state, bots: [{ ...state.bots[0], topic_count: 1, unread_count: 1, read_seq: 0 }] };
+    fixture.api.mockClear().mockImplementation(async (route: string) => {
+      if (route.startsWith("state?")) return state;
+      if (route.startsWith("agents/topics")) return { topics: [] };
+      if (route.startsWith("agents/messages")) return { sync, messages: [{ id: "reply", seq: 1, role: "assistant", content: "未读回复" }], streaming: [] };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-cold" })); });
+    const contact = container.querySelector<HTMLButtonElement>('.contact-item[data-agent="agent"]')!;
+    expect(contact.textContent).toContain("Fixture");
+    const reads = () => fixture.api.mock.calls.map(([path]) => path.split("?")[0]).filter(path => /^agents\/(topics|messages|read)$/.test(path));
+    expect(reads()).toEqual([]);
+    await act(async () => { contact.click(); });
+    expect(reads()).toEqual(["agents/topics", "agents/messages", "agents/read"]);
+    expect(container.querySelector(".transcript")?.textContent).toContain("未读回复");
+  } finally {
+    focus.mockRestore();
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("restores the phone directory and its dock after opening a Bot or a search hit", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fallback = fixture.api.getMockImplementation()!;
+  const hit = { id: "m1", botId: "agent", botName: "Fixture", createdAt: 123, snippet: "导航" };
+  fixture.api.mockImplementation(async (route: string, ...args: unknown[]) => {
+    if (route.startsWith("agents/search?")) return { sync, results: [hit], nextBefore: null };
+    return fallback(route, ...args);
+  });
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  try {
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-search" })); });
+    const tabs = container.querySelector<HTMLElement>(".workspace-tabs-top")!;
+    for (const withQuery of [false, true]) {
+      await press(".contact-sidebar .phone-dir-search-btn");
+      const input = container.querySelector<HTMLInputElement>(".contact-sidebar .phone-inline-search input")!;
+      if (withQuery) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "导航");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+        await press('.conversation-search-results [role="option"]');
+      } else {
+        await press('.contact-item[data-agent="agent"]');
+      }
+      expect(tabs.hidden).toBe(true);
+      await press('button[aria-label="返回助手列表"]');
+      expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+      expect(container.querySelector(".phone-inline-search")).toBeNull();
+      expect(tabs.hidden).toBe(false);
+      expect(tabs.querySelector('.workspace-bottom-dock [data-tab="agent"]')).toBeTruthy();
+    }
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("keeps the phone assistant picker non-modal and closes it before Android leaves the chat", async () => {
+  HTMLElement.prototype.showPopover ??= function () {};
+  HTMLElement.prototype.hidePopover ??= function () {};
+  const originalMatchMedia = mockPhoneWidth();
+  const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const trigger = ".assistant-switch-trigger";
+  const menu = () => container.querySelector<HTMLElement>("main > header [popover]");
+  const title = () => container.querySelector(`${trigger} strong`)?.textContent;
+  try {
+    fixture.desktop = { platform: "android", minimize: vi.fn() };
+    state = { ...state, bots: [...state.bots, ...Array.from({ length: 6 }, (_, i) => ({ id: `bot${i}`, name: `助手${i}` }))] };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "phone-assistants" })); });
+    await press('.contact-item[data-agent="agent"]');
+    await press(trigger);
+    expect(container.querySelector("dialog[open]")).toBeNull();
+    expect(container.querySelector(trigger)?.getAttribute("aria-expanded")).toBe("true");
+    expect(menu()?.querySelector('[aria-current="true"]')?.textContent).toBe("Fixture");
+    expect(menu()?.textContent).not.toContain("切换到 Agent");
+    const input = menu()!.querySelector("input")!;
+    await act(async () => {
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(menu()!.querySelector('[role="menuitemradio"]'));
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })); });
+    expect(menu()).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "助手5");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(menu()?.textContent).toContain("助手5");
+    expect(menu()?.textContent).not.toContain("助手4");
+    expect(title()).toBe("Fixture");
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeNull();
+    await press(trigger);
+    expect(menu()?.textContent).toContain("助手4");
+    const other = [...menu()!.querySelectorAll("button")].find(row => row.textContent === "助手5")!;
+    await act(async () => { other.click(); });
+    expect(title()).toBe("助手5");
+    expect(menu()).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
+    await press(trigger);
+    await press(trigger);
+    expect(menu()).toBeNull();
+    await press(trigger);
+    await press('button[aria-label="返回助手列表"]');
+    expect(menu()).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
 it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
   const originalMatchMedia = mockPhoneWidth();
   try {
@@ -314,10 +524,13 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
     expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
     await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".me-sheet")).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".me-page")).toBeNull();
     expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-sheet .me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
+    expect(container.querySelector(".me-sheet")).toBeNull();
     expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
@@ -335,8 +548,30 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
 
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".contact-sidebar.is-open")).toBeTruthy();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(false);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+it("opens only the bottom sheet when tapping the mobile avatar and closes it on Android back", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const minimize = vi.fn();
+  try {
+    fixture.desktop = { platform: "android", minimize };
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-me-sheet" })); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
+    expect(container.querySelector(".me-sheet")).toBeTruthy();
+    expect(container.querySelector('[data-page="me"]')).toBeNull();
+    expect(container.querySelector(".me-page")).toBeNull();
+
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(container.querySelector(".me-sheet")).toBeNull();
+    expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
+    expect(minimize).not.toHaveBeenCalled();
   } finally {
     window.matchMedia = originalMatchMedia;
   }
@@ -381,8 +616,8 @@ it("opens assistant details from its own button and switches assistants only aft
 it("guides an empty workspace to create its first Agent", async () => {
   state = { ...state, bots: [] };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "no-agents" })); });
-  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的第一个 Agent");
-  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建第一个 Agent");
+  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的第一个助手");
+  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建第一个助手");
   await act(async () => { container.querySelector<HTMLButtonElement>(".welcome button.primary")!.click(); });
   const dialog = container.querySelector("dialog.create-hub-dialog")!;
   expect(dialog.getAttribute("aria-label")).toBe("创建助手");
@@ -449,6 +684,42 @@ it("keeps the new assistant visible through a stale directory read and a delayed
 });
 
 describe("Personal composer (Web, Electron and Android WebView)", () => {
+  it("confirms photos into the current draft and only sends them with the final caption", async () => {
+    const photos = {
+      platform: "android",
+      recentPhotos: vi.fn(async () => ({ permission: "granted", items: [{ id: "1", name: "photo.png", thumbUrl: "/thumb" }] })),
+      readPhotos: vi.fn(async () => [{ name: "photo.png", mime: "image/png", base64: "iVBORw==" }]),
+    };
+    fixture.desktop = photos;
+    state.modelStatusDefault = { ready: true };
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+      if (route === "attachments") return { id: "photo-1", name: "photo.png", mime: "image/png", size: 4 };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "photo-confirm" })); });
+    const click = (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    const sent = () => fixture.api.mock.calls.filter(([route]) => route === "agents/input");
+    await type("这张图");
+    await click(".composer-photo-trigger");
+    await click(".photo-tray-tile");
+    expect(container.querySelector(".photo-tray-confirm")?.textContent).toBe("确认 (1)");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".photo-tray-confirm")!.click();
+      await vi.waitFor(() => expect(fixture.api.mock.calls.some(([route]) => route === "attachments")).toBe(true));
+    });
+    expect(photos.readPhotos).toHaveBeenCalledWith(["1"], false);
+    expect(container.querySelector(".photo-tray")).toBeNull();
+    expect(container.querySelector(".attachment-image-preview")).not.toBeNull();
+    expect(composer().value).toBe("这张图");
+    expect(sent()).toHaveLength(0);
+    await type("这张图里有什么？");
+    await click('button[aria-label="发送消息"]');
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0][1]).toMatchObject({ text: "这张图里有什么？", attachments: ["photo-1"] });
+  });
+
   it("updates the selected model before Core confirms it, then rolls back a rejected choice", async () => {
     HTMLElement.prototype.showPopover ??= function () {};
     HTMLElement.prototype.hidePopover ??= function () {};
@@ -640,7 +911,7 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     // no_provider
     state = { ...state, config: undefined, modelStatus: { agent: { ready: false, reason: "no_provider" } }, modelStatusDefault: { ready: false, reason: "no_provider" } };
     await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
-    expect(noticeDiv()?.textContent).toContain("连接模型后，Agent 就能开始工作。");
+    expect(noticeDiv()?.textContent).toContain("连接模型后，助手就能开始工作。");
     expect(noticeButton()?.textContent).toBe("选择模型");
     expect(sendButton().disabled).toBe(true);
 
@@ -930,6 +1201,26 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(container.querySelector(".attachment-image-draft.is-uploading")).toBeNull();
     expect(container.querySelector<HTMLImageElement>(".attachment-image-draft img.attachment-thumb-tile")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
   });
+
+  it("attaches pasted non-image files", async () => {
+    fixture.api.mockImplementation(async (route: string, body?: { name?: string }) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+      if (route === "attachments") return { id: "file-pdf", botId: "agent", name: body?.name, size: 4, mime: "application/pdf" };
+      return {};
+    });
+    const pdf = new File([Uint8Array.from([0x25, 0x50, 0x44, 0x46])], "report.pdf", { type: "application/pdf" });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: { items: [{ kind: "file", type: "application/pdf", getAsFile: () => pdf }], files: [pdf] },
+    });
+    await act(async () => { composer().dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(fixture.api).toHaveBeenCalledWith("attachments", expect.objectContaining({ botId: "agent", name: "report.pdf" }), expect.any(AbortSignal));
+    expect(container.querySelector(".attachment-file-draft")?.textContent).toContain("report.pdf");
+    expect(container.querySelector(".attachment-image-draft")).toBeNull();
+  });
 });
 
 describe("Background jobs in the chat (Web, Electron and Android WebView)", () => {
@@ -1052,7 +1343,7 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(composer().value).toBe("再补充");
     expect(container.querySelector(".reply-job-bar")).not.toBeNull();
     expect(cardButtons()).toEqual(["回复"]);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("已停止");
+    expect(container.querySelector('main .error-banner[role="alert"]')?.textContent).toContain("已停止");
     // Cancelling the reply returns to the main chat.
     await act(async () => container.querySelector<HTMLButtonElement>('.reply-job-bar button[aria-label="取消回复"]')!.click());
     await type("主对话的问题"); await enter();
@@ -1100,10 +1391,10 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(container.querySelector(".job-chat-bar")).not.toBeNull();
     expect(inspector.querySelector('.job-row[aria-current="true"]')?.textContent).toBe("整理下载文件夹执行中");
     expect(container.querySelector('textarea[aria-label="发送给子代理的消息"]')).not.toBeNull();
-    expect(container.querySelector('textarea[aria-label="发送给 Agent 的消息"]')).toBeNull();
+    expect(container.querySelector('textarea[aria-label="发送给助手的消息"]')).toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>(".job-chat-back")!.click());
     expect([...inspector.querySelectorAll(".job-list .job-row")].map(row => row.textContent)).toEqual(["整理下载文件夹执行中", "导出报告等待你回答"]);
-    expect(container.querySelector('textarea[aria-label="发送给 Agent 的消息"]')).not.toBeNull();
+    expect(container.querySelector('textarea[aria-label="发送给助手的消息"]')).not.toBeNull();
     expect(container.querySelector('.contact-item[data-working="true"]')).not.toBeNull();
   });
 });
@@ -1273,7 +1564,7 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 12, conversationId: topic.conversationId });
 });
 
-it("keeps the loaded workspace on foreground and refetches only when the sync revision advances", async () => {
+it("keeps a connected workspace on foreground and refetches on revision advance or SSE reconnect", async () => {
   const version = { ...sync, revision: 1 };
   state = { ...state, sync: version };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "warm-workspace" })); });
@@ -1283,7 +1574,6 @@ it("keeps the loaded workspace on foreground and refetches only when the sync re
   fixture.api.mockClear();
   await act(async () => {
     document.dispatchEvent(new Event("visibilitychange"));
-    events.onopen?.(new Event("open"));
     events.emit("change", version);
     await new Promise((resolve) => setTimeout(resolve, 220));
   });
@@ -1292,6 +1582,15 @@ it("keeps the loaded workspace on foreground and refetches only when the sync re
 
   state = { ...state, sync: { ...version, revision: 2 } };
   await act(async () => {
+    events.emit("change", state.sync);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace"))).toHaveLength(1);
+
+  // A second open is a reconnect, even when the next event repeats the last revision.
+  fixture.api.mockClear();
+  await act(async () => {
+    events.onopen?.(new Event("open"));
     events.emit("change", state.sync);
     await new Promise((resolve) => setTimeout(resolve, 220));
   });
@@ -1313,6 +1612,65 @@ it("marks loaded messages read as soon as the window regains focus", async () =>
   focused = true;
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 9, conversationId: undefined });
+});
+
+it("opens a notification on the current bot at the latest reply without waiting for state before starting the feed", async () => {
+  fixture.desktop = { platform: "android" };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "android-notification" })); });
+  await type("未发送的文字");
+  const scroller = container.querySelector<HTMLDivElement>(".transcript")!;
+  let top = 60;
+  Object.defineProperties(scroller, {
+    clientHeight: { configurable: true, value: 400 },
+    scrollHeight: { configurable: true, value: 1600 },
+    scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = value; } },
+  });
+  const nextSync = { ...sync, cursor: 41 };
+  const next = { ...state, sync: nextSync, historySeq: 41, bots: [{ ...state.bots[0], unread_count: 41, read_seq: 0 }] };
+  let resolveState!: (snapshot: State) => void;
+  const waiting = new Promise<State>(resolve => { resolveState = resolve; });
+  const reads: string[] = [];
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return waiting;
+    if (route.startsWith("agents/messages?")) {
+      reads.push(route);
+      return { sync: nextSync, messages: [40, 41].map(seq => ({
+        id: "r" + seq, role: "assistant", kind: "message", content: "新回复 " + seq, seq, created_at: seq,
+      })), hasOlder: true, hasMore: false, streaming: [] };
+    }
+    return {};
+  });
+  await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+  expect(reads).toHaveLength(1);
+  expect(reads[0]).toContain("before=" + Number.MAX_SAFE_INTEGER);
+  expect(container.textContent).not.toContain("新回复 41");
+  await act(async () => { resolveState(next); });
+  expect(reads).toHaveLength(1);
+  expect(container.textContent).toContain("新回复 41");
+  expect(container.querySelector("[data-unread-target=true]")).toBeNull();
+  expect(top).toBe(1200);
+  expect(composer().value).toBe("未发送的文字");
+});
+
+it("rechecks the notification tail when the state read covers a newer privacy generation", async () => {
+  fixture.desktop = { platform: "android" };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "android-privacy-notification" })); });
+  const newer = { ...sync, cursor: 42, privacyEpoch: sync.privacyEpoch + 1 };
+  let reads = 0;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return { ...state, sync: newer, historySeq: 42 };
+    if (route.startsWith("agents/messages?")) {
+      const first = ++reads === 1;
+      return { sync: first ? sync : newer, messages: [{
+        id: "r42", seq: 42, role: "assistant", kind: "message", content: first ? "已撤回的内容" : "有效回复", created_at: 42,
+      }], hasMore: false, streaming: [] };
+    }
+    return {};
+  });
+  await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+  expect(reads).toBe(2);
+  expect(container.textContent).toContain("有效回复");
+  expect(container.textContent).not.toContain("已撤回的内容");
 });
 
 it("jumps to the earliest unread message or unread topic card on open, and offers back-to-bottom when scrolled far up", async () => {
@@ -1547,7 +1905,7 @@ it("keeps external group chats out of the main transcript and opens them silentl
   expect(container.querySelectorAll(".group-chat-row")).toHaveLength(0);
 });
 
-it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts and sibling topic sends", async () => {
+it("does not show an edit button for pending queued topic messages and keeps retry clientId scoped per topic", async () => {
   const topics = [
     {
       conversationId: "group-t1",
@@ -1576,8 +1934,8 @@ it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts
     modelStatus: { agent: { ready: true, provider: "OpenAI" } },
     bots: [{ id: "agent", name: "开发专家", instructions: "", read_seq: 1, topic_count: 2, topic_unread_count: 0, unread_count: 0 }],
   };
-  let editAttempt = 0;
-  const editBodies: Array<{ messageId?: string; clientId?: string; text?: string }> = [];
+  let inputAttempt = 0;
+  const inputBodies: Array<{ conversationId?: string; clientId?: string; text?: string }> = [];
   fixture.api.mockImplementation(async (route: string, body?: Record<string, unknown>) => {
     if (route.startsWith("state?view=workspace")) return editState;
     if (route.startsWith("agents/topics?")) return { topics };
@@ -1598,14 +1956,15 @@ it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts
       }
       return { messages: [], sync, streaming: [], hasMore: false };
     }
-    if (route === "agents/edit") {
-      editAttempt++;
-      editBodies.push(body as { messageId?: string; clientId?: string; text?: string });
-      if (editAttempt === 1) throw Object.assign(new Error("服务响应超时"), { status: 408 });
-      if (editAttempt === 3) throw Object.assign(new Error("原消息已开始执行"), { status: 409 });
-      return { conversationId: "group-t1" };
+    if (route === "agents/input") {
+      const payload = body as { conversationId?: string; clientId?: string; text?: string };
+      inputBodies.push(payload);
+      if (payload.conversationId === "group-t1") {
+        inputAttempt++;
+        if (inputAttempt === 1) throw Object.assign(new Error("服务响应超时"), { status: 408 });
+      }
+      return { conversationId: payload.conversationId };
     }
-    if (route === "agents/input") return { conversationId: "group-t2" };
     return {};
   });
 
@@ -1617,40 +1976,26 @@ it("preserves topic edit target and idempotent clientId across HTTP 408 timeouts
   await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
   await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-chat-subtopic")[0].click(); });
 
-  // Start editing queued message q-1 and hit HTTP 408 timeout: edit mode & clientId must stay intact.
-  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
-  await act(async () => { editBtn.click(); });
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  await type("修订后内容");
-  await enter();
-  expect(editBodies).toHaveLength(1);
-  expect(editBodies[0].messageId).toBe("q-1");
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  expect(composer().value).toBe("修订后内容");
-
-  // Send a message in sibling topic B: must not clobber topic A's saved edit or retry clientId.
-  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[1].click(); });
+  // Pending queued messages must not render an edit button.
+  expect([...container.querySelectorAll<HTMLButtonElement>("button")].some((btn) => btn.textContent === "编辑排队消息")).toBe(false);
   expect(container.querySelector(".quote-bar")).toBeNull();
+
+  // Hit HTTP 408 timeout in topic A, send in sibling topic B, then retry topic A with the same clientId.
+  await type("补充内容");
+  await enter();
+  expect(inputBodies).toHaveLength(1);
+  expect(composer().value).toBe("补充内容");
+
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[1].click(); });
   await type("话题B消息");
   await enter();
 
-  // Return to topic A and retry: must still call agents/edit with the SAME messageId and clientId.
   await act(async () => { container.querySelectorAll<HTMLButtonElement>(".group-topic-pill")[0].click(); });
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  expect(composer().value).toBe("修订后内容");
+  expect(composer().value).toBe("补充内容");
   await enter();
-  expect(editBodies).toHaveLength(2);
-  expect(editBodies[1].messageId).toBe("q-1");
-  expect(editBodies[1].clientId).toBe(editBodies[0].clientId);
-
-  // Definite HTTP 409 rejection must exit edit mode while keeping draft text editable.
-  const editBtnAgain = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
-  await act(async () => { editBtnAgain.click(); });
-  await type("第二次修订");
-  await enter();
-  expect(editBodies).toHaveLength(3);
-  expect(container.querySelector(".quote-bar")).toBeNull();
-  expect(composer().value).toBe("第二次修订");
+  expect(inputBodies).toHaveLength(3);
+  expect(inputBodies[2].conversationId).toBe("group-t1");
+  expect(inputBodies[2].clientId).toBe(inputBodies[0].clientId);
 });
 
 it("keeps group job reply failures scoped to the group conversation without leaking into the main chat draft", async () => {
@@ -1812,12 +2157,12 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
     if (route === "jobs/input") {
       jobInputAttempt++;
       calls.push({ route, body: body ?? {} });
-      if (jobInputAttempt <= 3) {
+      if (jobInputAttempt <= 2) {
         return await new Promise<never>((_resolve, reject) => { rejectJobInput = reject; });
       }
       return { ok: true };
     }
-    if (route === "agents/input" || route === "agents/edit") {
+    if (route === "agents/input") {
       calls.push({ route, body: body ?? {} });
       return { conversationId: "group-job-rev" };
     }
@@ -1849,28 +2194,10 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
   expect(calls[1].route).toBe("agents/input");
   expect(calls[1].body).toEqual(expect.objectContaining({ text: "新普通消息 B", conversationId: "group-job-rev" }));
 
-  // Case 2: Submit job reply A2, then start editing a queued message before jobs/input rejects.
-  // Rejection must NOT overwrite edit mode; submitting must go to agents/edit.
-  await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
-  await type("旧任务回答 A2");
-  await enter();
-  expect(calls).toHaveLength(3);
-  expect(calls[2].route).toBe("jobs/input");
-  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "编辑排队消息")!;
-  await act(async () => { editBtn.click(); });
-  expect(container.querySelector(".reply-job-bar")).toBeNull();
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
-  await act(async () => { rejectJobInput?.(new Error("超时")); });
-  await act(async () => { container.querySelector<HTMLButtonElement>(".group-chat-row")!.click(); });
-  expect(container.querySelector(".reply-job-bar")).toBeNull();
-  expect(container.querySelector(".quote-bar strong")?.textContent).toBe("正在编辑排队消息");
-  await enter();
-  expect(calls).toHaveLength(4);
-  expect(calls[3].route).toBe("agents/edit");
-  expect(calls[3].body).toEqual(expect.objectContaining({ messageId: "q-pending-1", text: "原排队消息" }));
+  // Pending queued topic messages must not expose an edit button.
+  expect([...container.querySelectorAll<HTMLButtonElement>("button")].some((btn) => btn.textContent === "编辑排队消息")).toBe(false);
 
-  // Case 3: Card-only (>200 chars) job reply fails after returning to main chat; re-opening group restores the paste card & replyJob,
+  // Case 2: Card-only (>200 chars) job reply fails after returning to main chat; re-opening group restores the paste card & replyJob,
   // and retrying sends the exact full pasted text with the SAME clientId.
   const longText = "群聊长文本排查日志".repeat(30);
   await act(async () => { container.querySelector<HTMLButtonElement>(".job-response-actions button")!.click(); });
@@ -1883,9 +2210,9 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
   expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
   expect(composer().value).toBe("");
   await enter();
-  expect(calls).toHaveLength(5);
-  expect(calls[4].route).toBe("jobs/input");
-  expect(calls[4].body.text).toBe(longText);
+  expect(calls).toHaveLength(3);
+  expect(calls[2].route).toBe("jobs/input");
+  expect(calls[2].body.text).toBe(longText);
   expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(0);
   await act(async () => { container.querySelector<HTMLButtonElement>(".topic-context button")!.click(); });
   await act(async () => { rejectJobInput?.(new Error("连接中断")); });
@@ -1894,10 +2221,10 @@ it("does not reattach a failed job reply target to a newer draft or edit, and re
   expect(container.querySelectorAll('[data-testid="paste-text-card"]')).toHaveLength(1);
   expect(container.querySelector(".reply-job-bar")?.textContent).toContain("群聊排查任务");
   await enter();
-  expect(calls).toHaveLength(6);
-  expect(calls[5].route).toBe("jobs/input");
-  expect(calls[5].body.text).toBe(longText);
-  expect(calls[5].body.clientId).toBe(calls[4].body.clientId);
+  expect(calls).toHaveLength(4);
+  expect(calls[3].route).toBe("jobs/input");
+  expect(calls[3].body.text).toBe(longText);
+  expect(calls[3].body.clientId).toBe(calls[2].body.clientId);
 });
 
 it("does not restore a failed job reply target after attaching a screenshot or quoting a message in the same group", async () => {
@@ -2612,4 +2939,68 @@ it("hides composer companions via right-click menu with undo and syncs with Gene
   const accountNav = [...container.querySelectorAll<HTMLButtonElement>(".preferences-nav button")].find((el) => el.textContent === "账号与登录设备")!;
   await act(async () => { accountNav.click(); });
   expect(container.querySelector(".preferences-section-heading .preferences-status")?.textContent).toBe("2 / 10");
+});
+
+it("annotates selected bot message text, queues a composer notes chip, sends serialized notes, and renders sent notes pill", async () => {
+  const rows: Array<Record<string, unknown>> = [
+    { id: "m-reply", seq: 1, role: "assistant", kind: "message", content: "这是一段包含重点内容的回复", created_at: 1000 },
+  ];
+  const sentInputs: Array<Record<string, unknown>> = [];
+  fixture.api.mockImplementation(async (route: string, body?: unknown) => {
+    if (route.startsWith("state?view=workspace")) return state;
+    if (route.startsWith("agents/messages")) return { sync, messages: rows, streaming: [], hasMore: false };
+    if (route === "agents/input" && body && typeof body === "object") {
+      const payload = body as Record<string, unknown>;
+      sentInputs.push(payload);
+      rows.push({ id: "m-user", seq: 2, role: "user", kind: "message", content: String(payload.text ?? ""), created_at: 2000 });
+      return {};
+    }
+    return {};
+  });
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "bot-inline-annotations" })); });
+
+  const paragraph = container.querySelector('[data-message-id="m-reply"] .markdown p')!;
+  expect(paragraph).not.toBeNull();
+  const selection = window.getSelection()!;
+  try {
+    await act(async () => {
+      const range = document.createRange();
+      range.setStart(paragraph.firstChild!, 6);
+      range.setEnd(paragraph.firstChild!, 10);
+      range.getBoundingClientRect = () => new DOMRect(40, 80, 60, 18);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      paragraph.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    const menu = container.querySelector<HTMLElement>(".na-note-editor")!;
+    expect(menu).not.toBeNull();
+    expect(menu.textContent).toContain("添加注释");
+    expect(menu.textContent).not.toContain("引用");
+
+    const addBtn = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("添加注释"))!;
+    await act(async () => { addBtn.click(); });
+    const noteInput = container.querySelector<HTMLInputElement>(".na-note-input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(noteInput, "展开解释一下");
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { container.querySelector<HTMLButtonElement>(".na-save-note")!.click(); });
+
+    expect(container.querySelector(".na-notes-chip")?.textContent).toContain("1 条注释");
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".composer")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(sentInputs).toHaveLength(1);
+    expect(sentInputs[0]?.text).toBe("引用「重点内容」\n注释：展开解释一下");
+    expect(container.querySelector(".na-notes-chip")).toBeNull();
+
+    const sentPill = container.querySelector<HTMLButtonElement>('[data-message-id="m-user"] .na-sent-notes-pill')!;
+    expect(sentPill).not.toBeNull();
+    expect(sentPill.textContent).toContain("1 条注释");
+    await act(async () => { sentPill.click(); });
+    expect(container.querySelector(".na-sent-notes-popover")?.textContent).toContain("重点内容");
+    expect(container.querySelector(".na-sent-notes-popover")?.textContent).toContain("展开解释一下");
+  } finally {
+    selection.removeAllRanges();
+  }
 });

@@ -67,7 +67,7 @@
   border-radius: 999px;
   background: var(--trough, var(--card));
   color: var(--secondary-foreground);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dd-entry-action {
   display: inline-flex;
@@ -121,7 +121,7 @@
   white-space: nowrap;
 }
 .dd-inherit-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .dd-jump {
@@ -207,7 +207,7 @@
   color: var(--foreground);
 }
 .dd-sec-hint {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .dd-sec-sub {
@@ -226,7 +226,7 @@
   gap: 5px;
 }
 .dd-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted-foreground);
 }
@@ -258,7 +258,7 @@
   font-weight: 600;
 }
 .dd-missing-tag {
-  font-size: 10px;
+  font-size: 12px;
   color: #b45309;
 }
 .dd-model-row {
@@ -298,7 +298,7 @@
   border-radius: 7px;
   background: transparent;
   color: var(--muted-foreground);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -338,3 +338,15 @@
     border-radius: 20px 20px 0 0;
   }
 }
+
+/* Roles a Bot fills when work takes several Agents. */
+.dd-team { display: grid; gap: 4px; }
+.dd-team-row { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; }
+.dd-team-row > .harness-mark { margin-top: 3px; }
+.dd-team-row > div { display: grid; flex: 1; gap: 3px; min-width: 0; }
+.dd-team-row strong { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-team-row > div > span { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rk-workspace .dd-team-row .nb-select-trigger { width: auto; min-height: 30px; padding: 3px 8px; font-size: 13px; }
+.rk-workspace .dd-team-row .model-picker-trigger { width: 100%; min-width: 0; min-height: 30px; padding: 3px 8px; font-size: 13px; }
+.rk-workspace .dd-team > .text-button { display: inline-flex; align-items: center; gap: 5px; justify-self: start; }
+.rk-workspace .dd-team > input { padding: 8px 11px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--card); font: inherit; font-size: 14px; color: inherit; }

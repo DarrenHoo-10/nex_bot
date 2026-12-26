@@ -91,7 +91,7 @@ private struct DispatchTargetEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("默认设备").font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted)
+                Text("默认设备").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                 let deviceOptions: [ToneSelectOption] = {
                     var list = [ToneSelectOption(value: "", title: deviceAutoLabel)]
                     for device in devices {
@@ -118,7 +118,7 @@ private struct DispatchTargetEditor: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Harness").font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted)
+                Text("Harness").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                 let engineOptions: [ToneSelectOption] = {
                     var list: [ToneSelectOption] = allowAutoEngine ? [ToneSelectOption(value: "", title: "自动")] : []
                     for engine in CliEngine.allCases {
@@ -147,7 +147,7 @@ private struct DispatchTargetEditor: View {
 
             if let engine = target.engine {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("模型").font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted)
+                    Text("模型").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                     HStack(spacing: 6) {
                         ModelPickerField(
                             label: "选择默认模型",
@@ -170,9 +170,9 @@ private struct DispatchTargetEditor: View {
                                 onChange(CliDispatchTarget(deviceId: target.deviceId, engine: engine, model: "", effort: target.effort))
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(Theme.muted)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 34, height: 34).hitSlop()
                                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 1))
                             }
@@ -184,7 +184,7 @@ private struct DispatchTargetEditor: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("思考强度").font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted)
+                    Text("思考强度").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                     let effortOptions = ToneSelectOption.deduplicated(
                         [ToneSelectOption(value: "", title: "默认")]
                         + efforts.filter { !$0.isEmpty }.map { ToneSelectOption(value: $0, title: CliLaunches.effortLabel($0)) }
@@ -241,7 +241,7 @@ private struct DispatchDefaultsSheet: View {
                             target: config.primary,
                             devices: devices,
                             allowAutoEngine: isGlobal,
-                            deviceAutoLabel: "自动（由 Bot 选择）",
+                            deviceAutoLabel: "自动（由助手选择）",
                             disabled: busy
                         ) { primary in
                             onSave(CliDispatchConfig(primary: primary, fallback: config.fallback))
@@ -262,7 +262,7 @@ private struct DispatchDefaultsSheet: View {
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("备选方案").font(.subheadline.weight(.semibold))
-                                Text("设备离线、未安装或启动失败时回退").font(.caption).foregroundStyle(Theme.muted)
+                                Text("设备离线、未安装或启动失败时回退").font(Theme.font(12)).foregroundStyle(Theme.muted)
                             }
                         }
                         .disabled(busy)
@@ -285,7 +285,7 @@ private struct DispatchDefaultsSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
 
                     if !error.isEmpty {
-                        Text(error).font(.caption).foregroundStyle(Theme.danger)
+                        Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
                     }
                 }
                 .padding(18)
@@ -303,9 +303,9 @@ private struct DispatchDefaultsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     HStack(spacing: 8) {
                         if saveState == .saving {
-                            Text("保存中…").font(.caption).foregroundStyle(Theme.muted)
+                            Text("保存中…").font(Theme.font(12)).foregroundStyle(Theme.muted)
                         } else if saveState == .saved {
-                            Text("已保存").font(.caption).foregroundStyle(Theme.nexAgentAccent)
+                            Text("已保存").font(Theme.font(12)).foregroundStyle(Theme.nexAgentAccent)
                         }
                         Button("完成", action: onClose).fontWeight(.semibold)
                     }
@@ -322,13 +322,74 @@ private struct DispatchDefaultsSheet: View {
             HStack {
                 Text(title).font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(subtitle).font(.caption).foregroundStyle(Theme.muted)
+                Text(subtitle).font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
             content()
         }
         .padding(14)
         .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+    }
+}
+
+/// Both editors replace the complete target pair. Only expose them after a successful read.
+private struct DispatchDefaultsLoader<Content: View>: View {
+    let workspace: WorkspaceStore
+    @Binding var defaults: CliDispatchDefaults
+    @Binding var devices: [CliDevice]
+    var active = true
+    var title: String? = nil
+    @ViewBuilder let content: () -> Content
+
+    private enum Phase { case loading, failed, ready }
+    @State private var phase: Phase = .loading
+    @State private var retry = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if phase == .ready {
+                content()
+            } else {
+                HStack(spacing: 8) {
+                    if let title {
+                        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        Spacer(minLength: 4)
+                    }
+                    if phase == .failed {
+                        Text("读取失败").foregroundStyle(Theme.danger)
+                        Button { retry += 1 } label: {
+                            Text("重试").foregroundStyle(Theme.brand).chatHitTarget()
+                        }.buttonStyle(.plain)
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text("读取中…").foregroundStyle(Theme.muted)
+                    }
+                }.font(Theme.font(12))
+            }
+        }
+        .task(id: retry) {
+            guard active else { return }
+            phase = .loading
+            async let snapshot = try? workspace.client.cliSnapshot()
+            do {
+                let next = try await workspace.client.cliDispatchDefaults()
+                guard !Task.isCancelled else { return }
+                // A save broadcast during the read already supplied a newer configuration.
+                if phase == .loading {
+                    defaults = next
+                    phase = .ready
+                }
+                if let snapshot = await snapshot, !Task.isCancelled { devices = snapshot.devices }
+            } catch {
+                if !Task.isCancelled, phase == .loading { phase = .failed }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nexDispatchDefaultsChanged)) { note in
+            if let next = note.object as? CliDispatchDefaults {
+                defaults = next
+                phase = .ready
+            }
+        }
     }
 }
 
@@ -339,7 +400,6 @@ struct GlobalDispatchDefaultsSection: View {
 
     @State private var defaults: CliDispatchDefaults = .empty
     @State private var devices: [CliDevice] = []
-    @State private var loaded = false
     @State private var showingSheet = false
     @State private var saveState: DispatchSaveState = .idle
     @State private var error = ""
@@ -348,24 +408,31 @@ struct GlobalDispatchDefaultsSection: View {
     private var current: CliDispatchConfig { defaults.global }
 
     var body: some View {
+        DispatchDefaultsLoader(workspace: workspace, defaults: $defaults, devices: $devices,
+                               active: active, title: "助手派发 NexAgent") { entry }
+            .id(active)
+            .onDisappear { clearTask?.cancel() }
+    }
+
+    private var entry: some View {
         Button { showingSheet = true } label: {
             HStack(spacing: 12) {
                 Image(systemName: "terminal")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentAccent)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
                     .background(Theme.nexAgentAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Bot 派发 NexAgent").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                    Text("助手派发 NexAgent").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
                     HStack(spacing: 6) {
                         if let engine = current.primary.engine {
                             AgentEngineIcon(engine: engine, size: 13, showStatusDot: false)
                         }
-                        Text(loaded ? dispatchTargetSummary(current.primary, devices: devices) : "读取中…")
-                            .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                        Text(dispatchTargetSummary(current.primary, devices: devices))
+                            .font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
                         if let fbEngine = current.fallback?.engine {
                             Text("备选 \(dispatchEngineLabel(fbEngine))")
-                                .font(.caption2)
+                                .font(Theme.font(12))
                                 .foregroundStyle(Theme.foreground.opacity(0.8))
                                 .padding(.horizontal, 6).padding(.vertical, 1)
                                 .background(Theme.secondary, in: Capsule())
@@ -374,8 +441,8 @@ struct GlobalDispatchDefaultsSection: View {
                 }
                 Spacer(minLength: 6)
                 HStack(spacing: 3) {
-                    Text("配置").font(.caption.weight(.medium))
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                    Text("配置").font(Theme.font(12, weight: .medium))
+                    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
                 }
                 .foregroundStyle(Theme.muted)
             }
@@ -385,7 +452,7 @@ struct GlobalDispatchDefaultsSection: View {
         .sheet(isPresented: $showingSheet) {
             DispatchDefaultsSheet(
                 workspace: workspace,
-                title: "Bot 派发 NexAgent · 全局默认",
+                title: "助手派发 NexAgent · 全局默认",
                 isGlobal: true,
                 config: current,
                 devices: devices,
@@ -396,24 +463,6 @@ struct GlobalDispatchDefaultsSection: View {
                 onClose: { showingSheet = false }
             )
         }
-        .task(id: active) {
-            guard active else { return }
-            async let loadedDefaults = try? workspace.client.cliDispatchDefaults()
-            async let loadedSnapshot = try? workspace.client.cliSnapshot()
-            let (d, s) = await (loadedDefaults, loadedSnapshot)
-            if !Task.isCancelled {
-                if let d { defaults = d }
-                if let s { devices = s.devices }
-                loaded = true
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .nexDispatchDefaultsChanged)) { note in
-            if let next = note.object as? CliDispatchDefaults {
-                defaults = next
-                loaded = true
-            }
-        }
-        .onDisappear { clearTask?.cancel() }
     }
 
     private func commit(_ next: CliDispatchConfig) async {
@@ -460,6 +509,12 @@ struct BotDispatchDefaultsSection: View {
     private var displayed: CliDispatchConfig { overrideConfig ?? defaults.global }
 
     var body: some View {
+        DispatchDefaultsLoader(workspace: workspace, defaults: $defaults, devices: $devices) { entry }
+            .id(botID)
+            .onDisappear { clearTask?.cancel() }
+    }
+
+    private var entry: some View {
         VStack(alignment: .leading, spacing: 10) {
             Picker("NexAgent 派发方式", selection: Binding<DispatchMode>(
                 get: { mode },
@@ -504,17 +559,19 @@ struct BotDispatchDefaultsSection: View {
                     }
                     if let fb = displayed.fallback, fb.engine != nil {
                         Text("备选：\(dispatchTargetSummary(fb, devices: devices))")
-                            .font(Theme.font(10.5))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 4)
-                Button(mode == .custom ? "配置 ▸" : "去全局设置") {
+                Button {
                     sheetScope = mode == .custom ? .bot : .global
+                } label: {
+                    Text(mode == .custom ? "配置 ▸" : "去全局设置").chatHitTarget()
                 }
                 .buttonStyle(.plain)
-                .font(Theme.font(11.5, weight: .medium))
+                .font(Theme.font(12, weight: .medium))
                 .foregroundStyle(Theme.nexAgentAccent)
             }
         }
@@ -523,7 +580,7 @@ struct BotDispatchDefaultsSection: View {
             case .global:
                 DispatchDefaultsSheet(
                     workspace: workspace,
-                    title: "Bot 派发 NexAgent · 全局默认",
+                    title: "助手派发 NexAgent · 全局默认",
                     isGlobal: true,
                     config: defaults.global,
                     devices: devices,
@@ -551,19 +608,6 @@ struct BotDispatchDefaultsSection: View {
                 )
             }
         }
-        .task(id: botID) {
-            async let loadedDefaults = try? workspace.client.cliDispatchDefaults()
-            async let loadedSnapshot = try? workspace.client.cliSnapshot()
-            let (d, s) = await (loadedDefaults, loadedSnapshot)
-            if !Task.isCancelled {
-                if let d { defaults = d }
-                if let s { devices = s.devices }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .nexDispatchDefaultsChanged)) { note in
-            if let next = note.object as? CliDispatchDefaults { defaults = next }
-        }
-        .onDisappear { clearTask?.cancel() }
     }
 
     private func commitBot(_ next: CliDispatchConfig?) async {
@@ -608,6 +652,155 @@ struct BotDispatchDefaultsSection: View {
             defaults = prev
             self.error = error.localizedDescription
             saveState = .idle
+        }
+    }
+}
+
+/// Who this Bot puts on work that takes several Agents: one row per role, saved as it changes.
+struct BotTeamSection: View {
+    let workspace: WorkspaceStore
+    let botID: String
+
+    @State private var defaults: CliDispatchDefaults = .empty
+    @State private var devices: [CliDevice] = []
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var naming = false
+    @State private var newRole = ""
+    @State private var error = ""
+
+    private var team: [CliTeamRole] {
+        let own = defaults.bots[botID]?.team ?? []
+        return own.isEmpty ? defaults.global.team : own
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if loaded {
+                ForEach(team) { member in
+                    BotTeamRow(workspace: workspace, member: member, devices: devices,
+                               change: { next in save(team.map { $0.role == member.role ? next : $0 }) },
+                               remove: { save(team.filter { $0.role != member.role }) })
+                }
+                if team.isEmpty {
+                    Button("设置分工") { save(CliTeamRole.usual) }
+                } else if team.count < CliTeamRole.limit {
+                    Button("加一个角色") { newRole = ""; naming = true }
+                }
+                if !error.isEmpty { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger) }
+            }
+        }
+        .buttonStyle(.plain).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentAccent)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .disabled(busy)
+        .alert("加一个角色", isPresented: $naming) {
+            TextField("如 测试", text: $newRole)
+            Button("取消", role: .cancel) {}
+            Button("添加", action: add)
+        }
+        .task(id: botID) {
+            async let loadedDefaults = try? workspace.client.cliDispatchDefaults()
+            async let loadedSnapshot = try? workspace.client.cliSnapshot()
+            let (d, s) = await (loadedDefaults, loadedSnapshot)
+            guard !Task.isCancelled else { return }
+            if let d { defaults = d; loaded = true }
+            if let s { devices = s.devices }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nexDispatchDefaultsChanged)) { note in
+            if let next = note.object as? CliDispatchDefaults { defaults = next; loaded = true }
+        }
+    }
+
+    private func add() {
+        let role = newRole.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !role.isEmpty else { return }
+        guard role.count <= 12 else { error = "角色名称最多 12 个字"; return }
+        guard !team.contains(where: { $0.role == role }) else { error = "已经有「\(role)」了"; return }
+        save(team + [CliTeamRole(role: role, engine: CliTeamRole.usual.first { $0.role == role }?.engine ?? .claude)])
+    }
+
+    private func save(_ next: [CliTeamRole]) {
+        let previous = defaults
+        defaults.bots[botID, default: .empty].team = next
+        error = ""
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let saved = try await workspace.client.saveBotTeam(botID: botID, team: next)
+                defaults = saved
+                broadcastDispatchDefaults(saved)
+            } catch {
+                defaults = previous
+                self.error = CoreError.wrap(error).message
+            }
+        }
+    }
+}
+
+private struct BotTeamRow: View {
+    let workspace: WorkspaceStore
+    let member: CliTeamRole
+    let devices: [CliDevice]
+    let change: (CliTeamRole) -> Void
+    let remove: () -> Void
+    @State private var catalog: [CliModelOption] = []
+
+    private var device: CliDevice? { pickCatalogDevice(in: devices, deviceID: nil, engine: member.engine) }
+    private var efforts: [String] { CliLaunches.efforts(engine: member.engine, models: catalog, model: member.model).filter { !$0.isEmpty } }
+    private func label(_ engine: CliEngine) -> String { engine == .agy ? "AGY" : dispatchEngineLabel(engine) }
+    private var detail: String {
+        let model = member.model.isEmpty ? "默认模型" : catalog.first { $0.id == member.model }.map { $0.label.isEmpty ? $0.id : $0.label } ?? member.model
+        return ([label(member.engine), model] + (member.effort.isEmpty ? [] : [CliLaunches.effortLabel(member.effort)])).joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 11) {
+            AgentEngineIcon(engine: member.engine, size: 26, showStatusDot: false)
+            Menu {
+                Picker("Agent", selection: Binding(get: { member.engine }, set: { engine in
+                    if engine != member.engine { change(CliTeamRole(role: member.role, engine: engine)) }
+                })) {
+                    ForEach(CliTeamRole.engines, id: \.self) { Text(label($0)).tag($0) }
+                }
+                Picker("模型", selection: Binding(get: { member.model }, set: { model in
+                    let allowed = CliLaunches.efforts(engine: member.engine, models: catalog, model: model)
+                    change(CliTeamRole(role: member.role, engine: member.engine, model: model, effort: allowed.contains(member.effort) ? member.effort : ""))
+                })) {
+                    Text("默认模型").tag("")
+                    ForEach(catalog.filter { !$0.id.isEmpty }, id: \.id) { Text($0.label.isEmpty ? $0.id : $0.label).tag($0.id) }
+                    if !member.model.isEmpty, !catalog.contains(where: { $0.id == member.model }) { Text(member.model).tag(member.model) }
+                }.pickerStyle(.menu)
+                if !efforts.isEmpty {
+                    Picker("思考强度", selection: Binding(get: { member.effort }, set: { effort in
+                        change(CliTeamRole(role: member.role, engine: member.engine, model: member.model, effort: effort))
+                    })) {
+                        Text("默认").tag("")
+                        ForEach(efforts, id: \.self) { Text(CliLaunches.effortLabel($0)).tag($0) }
+                    }.pickerStyle(.menu)
+                }
+                Divider()
+                Button("移除\(member.role)", role: .destructive, action: remove)
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(member.role).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                        Text(detail).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.muted)
+                }
+                .frame(minHeight: 40).contentShape(Rectangle())
+            }
+            .menuIndicator(.hidden).buttonStyle(.plain)
+            .accessibilityLabel("\(member.role)，\(detail)")
+        }
+        .task(id: "\(member.engine.rawValue)|\(device?.id ?? "")") {
+            catalog = CliLaunches.fallbackModels[member.engine] ?? []
+            guard let device, device.cliAgents?.features.contains("models") ?? false,
+                  let fetched = try? await workspace.client.cliModels(deviceId: device.id, engine: member.engine), !fetched.models.isEmpty,
+                  !Task.isCancelled else { return }
+            catalog = fetched.models
         }
     }
 }

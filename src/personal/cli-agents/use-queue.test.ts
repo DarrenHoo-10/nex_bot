@@ -6,7 +6,12 @@ import { RegenerationEditor } from "./SentMessageActions";
 import { extractRestoredAttachments } from "./composer-additions";
 import { CliApiError, type CliQueueEntry } from "./api";
 import { QueueTray, type QueueTrayProps } from "./QueuedMessage";
-import { isVisibleQueueEntry } from "./use-queue";
+import { isOutgoingQueueEntry, isVisibleQueueEntry } from "./use-queue";
+import { useQueueTranscript } from "./queue-transcript";
+import { useCliRequests } from "./use-requests";
+import { CliStream } from "./stream";
+import { questionRequest } from "./fixtures";
+import * as api from "./api";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -37,6 +42,46 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+});
+
+it("keeps a reissued question open when a late HTTP error and the socket update share a render", async () => {
+  const key = "d1:codex:s1", id = "codex-ask:s1:original";
+  const stream = new CliStream();
+  const subscription = vi.spyOn(stream, "on");
+  const card = questionRequest({ key, id, tool: "request_user_input_async", createdAt: 1, expiresAt: Date.now() + 60_000 });
+  let requests: ReturnType<typeof useCliRequests>;
+  function Cards() {
+    requests = useCliRequests(stream);
+    return createElement("output", null, requests.store.get(key)?.[0]?.closed ? "closed" : "open");
+  }
+  const apiCall = vi.spyOn(api, "answerRequest").mockRejectedValueOnce(new CliApiError("待确认", "unknown"));
+  try {
+    await act(async () => root.render(createElement(Cards)));
+    const emit = subscription.mock.calls[0][0];
+    await act(async () => emit({ type: "message", message: { type: "requests", key, requests: [card] } }));
+    await act(async () => {
+      const response = requests.answer(key, id, "allow", { color: "blue" });
+      emit({ type: "message", message: { type: "request.resolved", key, id, by: "nexbot" } });
+      emit({ type: "message", message: { type: "requests", key, requests: [{ ...card, createdAt: 2 }] } });
+      await expect(response).rejects.toMatchObject({ code: "unknown" });
+    });
+    expect(container.textContent).toBe("open");
+    expect(apiCall).toHaveBeenCalledTimes(1);
+  } finally {
+    apiCall.mockRestore();
+  }
+});
+
+it("does not fabricate a delivered Codex guide from a disappearing claim or a stale reconnect", async () => {
+  function Timeline({ entries }: { entries: CliQueueEntry[] }) {
+    const { timeline } = useQueueTranscript("d1:codex:s1", entries, [], new Set());
+    return createElement("output", null, timeline.length);
+  }
+  const claimed = entry({ delivery: "steer", status: "claimed" });
+  for (const entries of [[claimed], [], [claimed], [entry({ status: "uncertain" })], [], [entry()], [entry({ status: "sent" })]]) {
+    await act(async () => root.render(createElement(Timeline, { entries })));
+    expect(container.textContent).toBe("0");
+  }
 });
 
 describe("a queued message in the docked tray", () => {
@@ -104,16 +149,16 @@ describe("a queued message in the docked tray", () => {
     expect(queueBox()).toBeNull();
   });
 
-  it("marks claimed entries without offering mutations", async () => {
+  it("offers no mutations and no delivery status once an entry is claimed", async () => {
     await showQueued({ ...actions(), entry: entry({ status: "claimed" }) });
-    expect(container.textContent).toContain("投递中");
+    expect(container.querySelector("output")).toBeNull();
     expect(container.querySelector("button")).toBeNull();
   });
 
-  it("marks uncertain entries concisely while still offering fallback withdraw", async () => {
+  it("shows uncertain entries as failed while still offering fallback withdraw", async () => {
     const props = actions();
     await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
-    expect(container.querySelector("output")?.textContent).toBe("待确认");
+    expect(container.querySelector("output")?.textContent).toBe("发送失败");
     expect(buttons("更多操作")).toHaveLength(0);
     expect(buttons(props.steerLabel)).toHaveLength(0);
     expect(buttons("撤销排队")).toHaveLength(1);
@@ -127,7 +172,7 @@ describe("a queued message in the docked tray", () => {
     expect(container.querySelector("output")?.textContent).toBe("Codex 输入框可能有草稿");
     expect(buttons("更多操作")).toHaveLength(1);
     await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
-    expect(container.querySelector("output")?.textContent).toBe("待确认");
+    expect(container.querySelector("output")?.textContent).toBe("发送失败");
     expect(buttons("更多操作")).toHaveLength(0);
     expect(buttons("撤销排队")).toHaveLength(1);
     await clickAction("撤销排队");
@@ -206,6 +251,12 @@ describe("a queued message in the docked tray", () => {
     expect(isVisibleQueueEntry(entry({ text: "  /effort high  " }))).toBe(false);
     expect(isVisibleQueueEntry(entry({ text: "/effort xhigh\n额外说明" }))).toBe(true);
     expect(isVisibleQueueEntry(entry({ text: "这里如果没有就不要渲染" }))).toBe(true);
+    for (const delivery of ["send", "queue"] as const) {
+      expect(isVisibleQueueEntry(entry({ status: "claimed", delivery }))).toBe(false);
+      expect(isOutgoingQueueEntry(entry({ status: "claimed", delivery }))).toBe(true);
+    }
+    expect(isOutgoingQueueEntry(entry({ status: "claimed", text: "/effort high" }))).toBe(false);
+    expect(isOutgoingQueueEntry(entry({ status: "claimed", delivery: "send", text: "<!-- nexagent-team:{} -->\n完成" }))).toBe(false);
   });
 });
 

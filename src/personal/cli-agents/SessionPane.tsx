@@ -6,6 +6,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
+import { useModalFocus } from "../ui/modal-layer";
 import { TerminalView } from "./TerminalView";
 import { terminalLabels } from "./terminal-i18n";
 import { useSessionView, type SessionView } from "./session-view";
@@ -22,13 +23,16 @@ import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState }
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
 import { RequestCard } from "./RequestCard";
+import { formatAgentSessionMeta } from "./waiting-queue";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone, terminalBlocker } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
 import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type GuideMessage, type PendingSend } from "./transcript";
 import { TranscriptView } from "./TranscriptView";
 import { QueueTray } from "./QueuedMessage";
-import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
+import { isOutgoingQueueEntry, isVisibleQueueEntry, useCliQueue } from "./use-queue";
+import { addBackStep } from "../android-back";
+import { submitSheetAnswer, uncertainText, useSheetLock, useSheetMachine } from "./use-waiting-queue";
 import { usePhoneWidth } from "./use-phone-width";
 import { TeamPanel, type TeamPanelProps } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
@@ -53,6 +57,8 @@ export interface SessionPaneProps extends DispatchActions {
   /** this session's request cards */
   requests?: readonly RequestRecord[];
   now?: number;
+  waitingSynced?: boolean;
+  retryWaiting?: () => void;
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
   /** persists dismissal of lapsed cards in the workspace store across session switches */
   onDismissRequests?(ids: readonly string[]): void;
@@ -62,6 +68,7 @@ export interface SessionPaneProps extends DispatchActions {
   terminal?: { connected: boolean; dark: boolean; visible: boolean };
   /** False while the pane is kept mounted behind the mobile directory or an inactive workspace. */
   paneVisible?: boolean;
+  notificationNonce?: number;
   onTerminalOpen?(launch?: CliLaunchOptions): void | Promise<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean } | void>;
   onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
@@ -94,6 +101,8 @@ export interface SessionPaneProps extends DispatchActions {
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
   onTeamRetryWorker?: TeamPanelProps["onRetryWorker"];
   permissionDetail?: TeamPanelProps["permissionDetail"];
+  requestFor?: TeamPanelProps["requestFor"];
+  onOpenWaitingRequest?: TeamPanelProps["onOpenWaitingRequest"];
   onTeamAnswer?: TeamPanelProps["onAnswer"];
   workspaceTelemetry?: WorkspaceTelemetryState;
   hideCompanions?: boolean;
@@ -129,19 +138,21 @@ function isTailTurnRunning(items: readonly CliItem[]): boolean {
 
 /** Live team runs (with volatile elapsedMs/tokens/context stats) consumed only while TeamPanel is open. */
 export const TeamLiveRunsContext = createContext<ReadonlyMap<CliSessionKey, readonly CliTeamRunView[]> | null>(null);
+/** All connected/known devices consumed only while TeamPanel is open so remote workers resolve their own target device. */
+export const TeamDevicesContext = createContext<readonly CliDeviceView[] | null>(null);
 
 function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessionKey; fallbackRuns: readonly CliTeamRunView[] } & Omit<TeamPanelProps, "runs">) {
   const liveMap = useContext(TeamLiveRunsContext);
+  const liveDevices = useContext(TeamDevicesContext);
   const runs = liveMap?.get(leadKey) ?? fallbackRuns;
-  return <TeamPanel runs={runs} {...props} />;
+  return <TeamPanel runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, notificationNonce, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
-  const [modelMenuSignal,setModelMenuSignal]=useState(0);
   const [teamOpen,setTeamOpen]=useState(false);
   const labels = terminalLabels();
   const terminalAvailable = !!terminal && !terminalBlocker(session, hasPendingHandoff);
@@ -176,6 +187,19 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     document.addEventListener("click",closeOutside,true);
     return ()=>document.removeEventListener("click",closeOutside,true);
   },[teamOpen]);
+  useEffect(()=>{
+    if(!teamOpen&&!workspaceOpen)return;
+    const onKeyDown=(event:KeyboardEvent)=>{
+      // A menu or dialog above the panel takes Escape first.
+      if(event.key!=="Escape"||event.defaultPrevented||event.isComposing)return;
+      event.preventDefault();
+      const toggle=teamOpen?teamToggle.current:workspaceToggle.current;
+      setTeamOpen(false);setWorkspaceOpen(false);
+      toggle?.focus({preventScroll:true});
+    };
+    document.addEventListener("keydown",onKeyDown);
+    return ()=>document.removeEventListener("keydown",onKeyDown);
+  },[teamOpen,workspaceOpen]);
   // Pending annotations stay local to this client until sent.
   const {notes,update:updateNotes}=useNotes(session.key);
   const composerInput = useRef<HTMLTextAreaElement>(null);
@@ -314,13 +338,43 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     : cards;
   const isModalRequest = (record: RequestRecord) =>
     cardState(record, now) === "pending" && record.view.kind !== "secret-fill" && record.view.kind !== "secret-reveal";
-  const activeModalCard = visibleCards.find(isModalRequest);
-  const inlineCards = visibleCards.filter((record) => record !== activeModalCard);
+  const phone = usePhoneWidth();
+  const sessionItems = (waitingSynced ? pendingCards : []).map(record => ({
+    id: record.view.id, createdAt: record.view.createdAt, record,
+    inline: isModalRequest(record), needsContent: false,
+  }));
+  const modal = useSheetMachine(session.key, sessionItems, () => waitingSynced,
+    requests.filter(record => record.closed && !record.inferredGone).map(record => record.view.id), true);
+  const { state: sheet, send: sendSheet } = modal;
+  const sheetStatus = sheet.open ? sheet.status : null;
+  const liveModalCard = modal.item
+    ? pendingCards.find((record) => record.view.id === modal.item!.id && record.view.createdAt === modal.item!.createdAt)
+    : undefined;
+  const activeModalCard = sheetStatus === "submitting"
+    ? modal.item?.record
+    : sheetStatus === "ready"
+      ? liveModalCard ?? modal.item?.record
+      : undefined;
+  const inlineCards = visibleCards.filter(record => !isModalRequest(record));
+  const modalKey = String(sheet.token);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
+  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === modalKey));
+  const locked = useSheetLock(sheet, paneVisible && !modalMinimized && waitingSynced && !!liveModalCard);
+  // A hidden pane or the terminal view must not take the focus, Esc or the Android back press.
+  const uncertainVisible = sheetStatus === "uncertain" && paneVisible && !inTerminal;
+  const dismissUncertain = useCallback(() => {
+    sendSheet({ type: "dismiss" });
+    window.requestAnimationFrame(() => {
+      composerInput.current?.focus({ preventScroll: true });
+    });
+  }, [sendSheet]);
+  useEffect(() => {
+    if (!uncertainVisible) return;
+    return addBackStep(() => { dismissUncertain(); return true; });
+  }, [uncertainVisible, dismissUncertain]);
   const [scrollPillVisible, setScrollPillVisible] = useState(false);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
-  const phone = usePhoneWidth();
   const seenRequests = useRef(new Set<string>());
   const pendingRequestIdsKey = pendingRequests.map((record) => record.view.id).join("\n");
   useEffect(() => {
@@ -362,7 +416,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const pendingExtras: CliQueueEntry[] = optimisticQueue
       .filter(local => {
         if (realIds.has(local.tempId) || (local.messageId && realIds.has(local.messageId))) return false;
-        const index = !local.messageId ? legacy.findIndex(entry => !local.previousIds.has(entry.id) && entry.text === local.text) : -1;
+        const index = session.engine !== "codex" && !local.messageId ? legacy.findIndex(entry => !local.previousIds.has(entry.id) && entry.text === local.text) : -1;
         if (index < 0) return true;
         legacy.splice(index, 1);
         return false;
@@ -383,7 +437,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     return queue
       ? { ...queue, entries: [...realEntries, ...pendingExtras] }
       : { workbenchId: "", sessionKey: session.key, paused: false, entries: pendingExtras };
-  }, [queue, optimisticQueue, session.key]);
+  }, [queue, optimisticQueue, session.key, session.engine]);
   useEffect(() => {
     if (!optimisticQueue.length || !queue?.entries.length) return;
     const realIds = new Set(queue.entries.flatMap(entry => [entry.id, entry.clientMessageId]));
@@ -447,9 +501,15 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const currentItems = itemsRef.current;
     const guide = { id, text: entry.text, pasteRanges: entry.pasteRanges, at, known: new Set(currentItems.map(item => item.id)),
       tail: guideTail(currentItems, id, at, guides) };
-    setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
+    // A Codex answer and a guide can have identical text. Keep the keyed
+    // queue row until Core settles it and let the actual rollout supply the bubble.
+    if (session.engine !== "codex") setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
       const result = await steerQueued(id, version, waitingSteer);
+      if (session.engine === "codex") {
+        await refreshQueue();
+        return;
+      }
       // not taken into the turn (or delivery remained unconfirmed): keep/return it in the tray where the user can inspect or delete it
       if (result.entry.status === "pending" || result.entry.status === "failed" || result.entry.status === "uncertain") {
         setGuides(list => list.filter(row => row.id !== id));
@@ -562,7 +622,12 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   useEffect(() => {
     if (visibleEchoes.length < echoes.length) setEchoes(list => list.filter(entry => !belongsToOutbox(entry)));
   }, [belongsToOutbox, visibleEchoes.length, echoes.length]);
-  const dropPending = (id: string) => setEchoes((list) => list.filter((entry) => entry.id !== id));
+  // Messages this page sent directly keep their own bubble, even after the record has replaced it.
+  const directSends = useRef(new Set<string>());
+  const dropPending = (id: string) => {
+    directSends.current.delete(id);
+    setEchoes((list) => list.filter((entry) => entry.id !== id));
+  };
   const showUploadPreview = useCallback((preview: AttachmentPreview | null) => {
     if (!preview) {
       uploadId.current = undefined;
@@ -575,10 +640,30 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     setScrollPinNonce(n => n + 1);
   }, []);
   const projectedRunning = shown.state === "idle" && tailTurnRunning;
-  const progress = startFailure ? "" : shown.online && (shown.state === "running" || projectedRunning) ? "执行中" : !uploadPreview && awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
-  const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
+  // Core starts queued and retried messages on its own. Until it reports a result, that is output as well.
+  const outgoing = queue?.entries.find(entry => isOutgoingQueueEntry(entry) && entry.delivery !== "steer");
+  const outgoingId = outgoing?.id;
+  const outgoingWait = useRef<{ id: string; known: ReadonlySet<string>; command: boolean } | null>(null);
+  useEffect(() => {
+    const held = outgoingWait.current;
+    if (held && held.id !== outgoingId) {
+      outgoingWait.current = null;
+      const status = queue?.entries.find(entry => entry.id === held.id)?.status;
+      // A slash command may never answer, and only a managed session reports that its turn began.
+      if ((!status || status === "sent" || status === "confirmed") && !held.command && (managedTerminal || managedProtocol)) {
+        setAwaiting(current => current ?? { known: held.known, resuming: false });
+      }
+    }
+    if (outgoing && !outgoingWait.current) {
+      outgoingWait.current = { id: outgoing.id, known: new Set(itemsRef.current.map(item => item.id)), command: outgoing.text.trimStart().startsWith("/") };
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [outgoingId]);
+  // Resuming, applying settings and waiting for the first word are all output to the person who sent it.
+  const handingOver = !!outgoingId && shown.online && shown.state !== "waiting";
+  const outputting = !startFailure && (handingOver || (shown.online && (shown.state === "running" || projectedRunning)) || (!uploadPreview && awaitingActive));
   const waitingSince = awaitingActive ? awaiting?.known : undefined;
-  const working = useMemo(() => progressLabel ? { label: progressLabel, waitingSince } : undefined, [progressLabel, waitingSince]);
+  const working = useMemo(() => outputting ? { label: "输出中", waitingSince, handingOver } : undefined, [outputting, waitingSince, handingOver]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
@@ -596,7 +681,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     const echoId = retry?.options.clientMessageId ?? localId ?? crypto.randomUUID();
     if (localId) showUploadPreview(null);
     const canQueue = !review && composerMode(shown).kind === "send" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox"));
-    const hasPendingQueue = Boolean(effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
+    const hasPendingQueue = Boolean(handingOver || effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
     const shouldQueue = delivery === "queue" || (!delivery && canQueue && Boolean(shown.state === "running" || shown.state === "waiting" || projectedRunning || awaitingActive || compactBlocksMessages || hasPendingQueue));
     if (shouldQueue) {
       // The stream and HTTP receipt may arrive in either order; place directly in the tray without flashing in the transcript.
@@ -612,6 +697,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     if (!localId) setScrollPinNonce(n => n + 1);
     noteTurnSend();
     // the message and the dots show before any request leaves
+    directSends.current.add(echoId);
     setEchoes((list) => [...list, { id: echoId, text, pasteRanges, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
     try { return await deliver(text, known, delivery, echoId, retry, pasteRanges); }
@@ -638,9 +724,18 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     }
     if (!retry && ((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (launchChanged || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
-      if (Object.keys(next).length) await continueSession(key, next);
-      setApplied(launch);
-      if (pendingMode) tookPermission(key, pendingMode);
+      let continued: Awaited<ReturnType<typeof continueSession>> | undefined;
+      if (Object.keys(next).length) {
+        continued = await continueSession(key, next);
+        if (continued?.key) {
+          key = continued.key;
+          if (key !== session.key) replacementKey.current = key;
+        }
+      }
+      if (!continued?.pendingHandoff) {
+        markApplied(key, launch);
+        if (pendingMode) tookPermission(key, pendingMode);
+      }
     }
     let claudeSettings = retry?.options.claudeSettings;
     // When a handoff is still pending, update via /continue instead so config commands never consume the first handoff message.
@@ -692,7 +787,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           if (outcome.messageId) setPendingSettings({ id: outcome.messageId, key, choice });
         }
       }
-      if (outcome.queued) {
+      if (outcome.status === "withdrawn") {
+        // A late receipt for a withdrawn entry must not recreate a local echo.
+        dropPending(echoId);
+        setOptimisticQueue(list => list.filter(entry => entry.tempId !== optimisticQueueId));
+        setAwaiting(current => current?.known === known ? null : current);
+        void refreshQueue();
+      } else if (outcome.queued) {
         const messageId = (result as { messageId?: string }).messageId;
         if (optimisticQueueId) {
           if (messageId) setOptimisticQueue((list) => list.map((entry) => entry.tempId === optimisticQueueId ? { ...entry, messageId } : entry));
@@ -710,6 +811,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           void refreshed.finally(() => {
             setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
           });
+        } else if (outcome.status === "failed") {
+          await refreshed;
         }
         if (!optimisticQueueId) setAwaiting(current => current?.known === known ? null : current);
       } else if (optimisticQueueId) {
@@ -742,15 +845,15 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   async function regenerate(messageId: string, text: string, requestId: string) {
     setStreamSuggestion(null);
     if (effectiveQueue?.entries.some(entry => entry.revisesMessageId === messageId &&
-      ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("发送结果待确认");
+      ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("请等本轮结束后再试");
     const known = new Set(itemsRef.current.map(item => item.id));
     const result = await sendMessage(session.key, text, {
       delivery: "send", clientMessageId: requestId, requestId, revisesMessageId: messageId,
     });
-    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || result.delivery === "unconfirmed") {
+    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || (result.delivery === "unconfirmed" && !result.nativeQueued)) {
       void refreshQueue();
       if (result.status === "withdrawn") throw new CliApiError("本轮已结束", "turn_changed");
-      throw new CliApiError(deliveryNote(result) || "发送结果待确认");
+      throw new CliApiError(deliveryNote(result) || "发送失败");
     }
     noteTurnSend();
     setScrollPinNonce(n => n + 1);
@@ -797,6 +900,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     ...row, seq: index + 1, status: "pending", version: 1, createdAt: 0, updatedAt: 0,
   })), [details?.queue]);
   const allQueueEntries = review ? fixtureEntries : chatEntries;
+  const transcriptEntries = useMemo(() => allQueueEntries?.filter(entry =>
+    entry.status !== "claimed" || !directSends.current.has(entry.clientMessageId ?? entry.id)), [allQueueEntries]);
   const trayEntries = useMemo(
     () => (allQueueEntries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guidedSet.has(entry.id)),
     [allQueueEntries, guidedSet],
@@ -819,10 +924,51 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     }
     await onSideOpen("", entry.text);
   }
+  async function retryQueued(id: string, version: number, text: string, errorCode?: string) {
+    setQueueError("");
+    let targetKey = replacementKey.current ?? session.key;
+    try {
+      if (shown.state === "stopped" || errorCode === "stopped") {
+        const continued = await continueSession(targetKey);
+        targetKey = continued.key;
+        if (targetKey !== session.key) {
+          replacementKey.current = targetKey;
+          transferGoal(session.key, targetKey);
+          onKeyChange(targetKey);
+        }
+      }
+      await editQueued(id, version, text);
+      await resumeQueue(targetKey);
+    } finally {
+      await refreshQueue();
+    }
+  }
   async function resume() {
     setQueueError("");
-    try { await resumeQueue(session.key); await refreshQueue(); }
-    catch (cause) { setQueueError(cliErrorText(cause)); }
+    const failedOnly = effectiveQueue?.pauseReason === "failed"
+      && !trayEntries.some((entry) => entry.status === "pending");
+    const headFailed = failedOnly ? trayEntries.find((entry) => entry.status === "failed" && entry.version > 0) : undefined;
+    if (headFailed) {
+      try { await retryQueued(headFailed.id, headFailed.version, headFailed.text, headFailed.errorCode); }
+      catch (cause) { setQueueError(cliErrorText(cause)); }
+      return;
+    }
+    let targetKey = replacementKey.current ?? session.key;
+    try {
+      if (shown.state === "stopped") {
+        const continued = await continueSession(targetKey);
+        targetKey = continued.key;
+        if (targetKey !== session.key) {
+          replacementKey.current = targetKey;
+          transferGoal(session.key, targetKey);
+          onKeyChange(targetKey);
+        }
+      }
+      await resumeQueue(targetKey);
+      await refreshQueue();
+    } catch (cause) {
+      setQueueError(cliErrorText(cause));
+    }
   }
   const activeTeamRun = teamRuns?.find((run) => isRunLive(run.status));
   const visibleActiveWorkers = activeTeamRun ? visibleTeamWorkers(activeTeamRun.workers) : [];
@@ -868,14 +1014,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     [],
   );
 
-  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === activeModalCard.view.id));
   const companionsActive = paneVisible && !inTerminal && !scrollPillVisible && !modalMinimized;
 
   const chat = (
     <>
       <div className="cli-pane-main">
         <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-          <TranscriptView hidden={inTerminal} paneVisible={paneVisible} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries} teamRuns={!compact ? teamRuns : undefined}
+          <TranscriptView hidden={inTerminal} paneVisible={paneVisible} notificationNonce={notificationNonce} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={transcriptEntries} teamRuns={!compact ? teamRuns : undefined}
             pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={handleSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? handleRegenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
             onStop={session.state === "running" ? handleStop : undefined} onScrollPillChange={setScrollPillVisible} />
         </div>
@@ -907,40 +1052,47 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
             ))}
           </div>
         ) : null}
-        {activeModalCard && onAnswer ? (
+        {uncertainVisible ? (
+          <SessionUncertainDialog message={uncertainText(sheet)} phone={phone} onDismiss={dismissUncertain} />
+        ) : activeModalCard && onAnswer ? (
           <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
             <RequestCard
-              key={activeModalCard.view.id}
+              key={modalKey}
               record={activeModalCard}
               now={now}
               onAnswer={async (id, decision, answers, always) => {
                 const input = composerInput.current;
-                try {
-                  await onAnswer(id, decision, answers, always);
-                } catch (cause) {
-                  // An acknowledged denial can close the card before the follow-up fails.
-                  if ((decision === "discuss" || decision === "skip") && cause instanceof CliApiError && cause.code === "unknown" && input === composerInput.current) {
-                    setQueueError(cliErrorText(cause));
-                  }
-                  throw cause;
-                }
-                if (decision === "discuss" && input === composerInput.current) {
-                  const next = pendingCards[1];
-                  if (next) setMinimizedRequestId(next.view.id);
+                const discuss = decision === "discuss";
+                if (!sheet.open || locked || id !== activeModalCard.view.id || !modal.begin(sheet.token, discuss || decision === "skip")) return;
+                const success = await submitSheetAnswer(
+                  () => onAnswer(id, decision, answers, always),
+                  result => modal.finish(sheet.token, result),
+                );
+                if (success && discuss && input === composerInput.current) {
+                  const next = modal.current();
+                  setMinimizedRequestId(next.open ? String(next.token) : null);
                   input?.focus({ preventScroll: true });
                 }
               }}
               queueCount={pendingCards.length}
-              minimized={inTerminal || minimizedRequestId === activeModalCard.view.id}
-              onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
+              minimized={modalMinimized}
+              onMinimize={() => setMinimizedRequestId(modalKey)}
               onExpand={() => setMinimizedRequestId(null)}
+              sheetContext={{
+                locked,
+                retryWaiting,
+                paneVisible,
+                who: heading,
+                meta: formatAgentSessionMeta(session, device),
+                remainingLabel: pendingCards.length > 1 ? `还有 ${pendingCards.length - 1} 件` : undefined,
+              }}
             />
           </div>
         ) : null}
       </div>
       {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
         <span title={compactEntry.errorMessage ? userErrorText(compactEntry.errorMessage, "压缩失败") : undefined}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
-          : compactEntry.status === "failed" ? userErrorText(compactEntry.errorMessage, "压缩失败") : "压缩结果待确认"}</span>
+          : compactEntry.status === "failed" ? userErrorText(compactEntry.errorMessage, "压缩失败") : "压缩失败"}</span>
         {compactEntry.status === "failed" && <button type="button" disabled={compactBusy || !canCompact} onClick={() => void changeCompact("retry")}>重试</button>}
         {!compactClaimed && <button type="button" disabled={compactBusy} onClick={() => void changeCompact("withdraw")}>
           {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}
@@ -958,6 +1110,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           onDismissError={() => setQueueError("")}
           onResume={resume}
           onSteer={review ? undefined : guideEntry}
+          onRetry={review ? undefined : (id, version, text) => retryQueued(id, version, text, trayEntries.find((entry) => entry.id === id)?.errorCode)}
           onEdit={review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } }}
           onWithdraw={review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } }}
           onOpenInSide={!compact && onSideOpen ? openQueuedInSide : undefined}
@@ -967,7 +1120,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           draftStream={reportDraft ? stream : undefined}
           onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
           compactOutstanding={compactOutstanding}
-          queueBusy={compactBlocksMessages}
+          queueBusy={compactBlocksMessages || awaitingActive || projectedRunning} handingOver={handingOver}
           features={features} launch={launch} appliedEffort={applied.effort} onLaunch={chooseLaunch}
           permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
           onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
@@ -983,7 +1136,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           activeAccountId={activeAccountId}
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}
-          modelMenuSignal={modelMenuSignal}
           suggestion={composerSuggestion}
           onDismissSuggestion={dismissSuggestion}
         />
@@ -1095,6 +1247,8 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                 onRetryWorker={onTeamRetryWorker}
                 onAnswer={onTeamAnswer}
                 permissionDetail={permissionDetail}
+                requestFor={requestFor}
+                onOpenWaitingRequest={onOpenWaitingRequest ? (req, opener) => { setTeamOpen(false); onOpenWaitingRequest(req, opener); } : undefined}
                 device={device}
               />
             ) : null}
@@ -1103,12 +1257,81 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
           onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
           <SessionInfoCard key={session.key} stream={stream} session={session} device={device} items={workspaceOpen ? itemsRef.current : NO_ITEMS} open={workspaceOpen && paneVisible && terminal?.visible !== false}
-            onTerminalOpen={terminalAvailable ? () => changeView("terminal") : undefined}
-            accounts={device?.accounts} activeAccountId={activeAccountId}
-            onOpenAccountSwitch={onSwitchAccount ? () => { changeView("chat"); setModelMenuSignal((n) => n + 1); } : undefined}/>
+            onTerminalOpen={terminalAvailable ? () => changeView("terminal") : undefined}/>
         </div>
       </div>}
     </section>
+  );
+}
+
+function SessionUncertainDialog({
+  message,
+  phone,
+  onDismiss,
+}: {
+  message: string;
+  phone: boolean;
+  onDismiss(): void;
+}) {
+  const cardRef = useRef<HTMLElement>(null);
+  useModalFocus(true, cardRef);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      onDismiss();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onDismiss]);
+
+  return (
+    <div
+      className="na-request-modal-overlay"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onDismiss();
+      }}
+    >
+      {phone ? (
+        <article
+          ref={cardRef}
+          tabIndex={-1}
+          className="cli-request na-island is-modal na-ask is-mobile-sheet"
+          data-state="pending"
+          role="dialog"
+          aria-modal="true"
+          aria-label="等你处理"
+        >
+          <div className="na-sheet-body">
+            <div className="na-sheet-status-box is-error" role="alert">{message}</div>
+          </div>
+          <div className="na-sheet-single">
+            <button type="button" className="na-sheet-act is-yes" onClick={onDismiss}>知道了</button>
+          </div>
+        </article>
+      ) : (
+        <article
+          ref={cardRef}
+          tabIndex={-1}
+          className="cli-request na-island is-modal na-ask"
+          data-state="pending"
+          role="dialog"
+          aria-modal="true"
+          aria-label="等你处理"
+        >
+          <div className="na-request-modal-body">
+            <p className="na-request-modal-message" role="alert">{message}</p>
+          </div>
+          <div className="na-request-modal-foot">
+            <span />
+            <div className="cli-request-actions na-island-pill">
+              <ConversationActionButton onClick={onDismiss}>知道了</ConversationActionButton>
+            </div>
+          </div>
+        </article>
+      )}
+    </div>
   );
 }
 

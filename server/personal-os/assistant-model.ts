@@ -4,25 +4,30 @@ import { toAnthropic, fromAnthropic } from './anthropic-messages.ts';
 import { dayStart, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { tokens } from './token-estimate.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
-import { assertPublicUrlSync, createPublicFetch } from './net-guard.ts';
+import { assertPublicUrlSync, createPublicFetch, patientFetch } from './net-guard.ts';
 export { tokens } from './token-estimate.ts';
 export function jsonObject(value: string): Record<string, unknown> {
   const result = JSON.parse(value.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
   if (!result || Array.isArray(result) || typeof result !== 'object') throw new Error('模型未返回有效结构');
   return result;
 }
-/** Hard cap on the tokens one assistant's background memory work may use per day, whatever its setting says. */
+/**
+ * Daily token limits for memory work are suspended (user decision, 2026-12-22: run uncapped for a while
+ * to observe real token spend before tuning limits). Flip this single constant to `false` to re-enable
+ * per-assistant daily memory budgets, library compose room checks, topic-tree budget checks, and daily embedding caps.
+ */
+export const MEMORY_DAILY_BUDGET_UNLIMITED = true;
+/** Hard cap on the tokens one assistant's background memory work may use per day when daily memory budgets are enforced. */
 export const MEMORY_DAILY_TOKENS = 500_000;
 export const MEMORY_BUDGET_EXHAUSTED = '今日记忆维护预算已用完';
-/** The budget enforced for a saved setting: "0 = unlimited" and anything above the hard cap both mean the cap. */
-export const effectiveDailyBudget = (setting: number) => setting > 0 ? Math.min(setting, MEMORY_DAILY_TOKENS) : MEMORY_DAILY_TOKENS;
-/** Tokens (actual when known, else reserved) a day of background context maintenance may use per conversation. */
-export const MAINTAIN_DAILY_TOKENS = 500_000;
+/** The budget enforced for a saved setting: returns `null` when MEMORY_DAILY_BUDGET_UNLIMITED is true; otherwise caps "0 = unlimited" and larger settings at MEMORY_DAILY_TOKENS. */
+export const effectiveDailyBudget = (setting: number): number | null =>
+  MEMORY_DAILY_BUDGET_UNLIMITED ? null : (setting > 0 ? Math.min(setting, MEMORY_DAILY_TOKENS) : MEMORY_DAILY_TOKENS);
 const spent = "COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN input_tokens+output_tokens ELSE reserved_tokens END),0)";
 /** Usage purposes excluded from both per-assistant memory budgets and workspace memory panel totals. */
 export const SHARED_NON_MEMORY_PURPOSES = ['maintain', 'cli-session-summary', 'cli-next-step'] as const;
-/** Daily per-assistant memory budget also excludes retrieval calls (which have their own separate cap). */
-const MEMORY_BUDGET_EXCLUDED_SQL = [...SHARED_NON_MEMORY_PURPOSES, 'embed', 'rerank'].map((purpose) => `'${purpose}'`).join(',');
+/** Daily per-assistant memory budget also excludes retrieval calls and NexAgent decisions (each has its own separate cap). */
+const MEMORY_BUDGET_EXCLUDED_SQL = [...SHARED_NON_MEMORY_PURPOSES, 'embed', 'rerank', 'nexagent-decisions'].map((purpose) => `'${purpose}'`).join(',');
 /** Workspace memory settings panel preserves existing embed/rerank accounting while excluding compact & shared non-memory purposes. */
 export const MEMORY_SUMMARY_EXCLUDED_PURPOSES = ['compact', ...SHARED_NON_MEMORY_PURPOSES] as const;
 export const MEMORY_SUMMARY_EXCLUDED_SQL = MEMORY_SUMMARY_EXCLUDED_PURPOSES.map((purpose) => `'${purpose}'`).join(',');
@@ -46,32 +51,32 @@ export function checkNextStepBudget(store: CoreStore, reserve: number) {
   const used = Number(workspaceUsage.n) + Number(legacyUsage.n);
   if (calls >= NEXT_STEP_DAILY_CALLS || used + reserve > NEXT_STEP_DAILY_TOKENS) throw new BudgetSpent('今日下一步指令提示预算已用完');
 }
-/** Maintenance tokens one conversation has used since local midnight. */
-export function maintainUsage(store: CoreStore, conversationId: string): number {
-  const start = new Date(); start.setHours(0, 0, 0, 0);
-  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE conversation_id=? AND purpose='maintain' AND created_at>=?`, conversationId, start.getTime())!.n);
-}
 /** The model stopped at its output cap (`finish_reason=length`); `partial` is what it wrote. Callers that can use a partial text ask for it with `allowTruncated`. */
 export class TruncatedOutput extends Error {
-  constructor(readonly partial: string) { super('模型整理未完整结束，原文已保留'); }
+  constructor(readonly partial: string, message = '模型整理未完整结束，原文已保留', options?: ErrorOptions) {
+    super(message, options);
+  }
 }
 /** The daily allowance of background work is spent: no fault of the target being summarized. */
 export class BudgetSpent extends Error {}
 /** The backup memory model: where a memory or tidy-up call goes once more when its own model fails. */
 export interface FallbackModel { connectionId?: string; model: string }
+/** A model needs minutes for a long answer. This only ends a background request that hangs, since the next one waits for it. */
+export const BACKGROUND_TIMEOUT_MS = 600_000;
+/** Output of a call that names no limit, and what one that may use all of its model's is booked with until its usage is known. */
+const DEFAULT_OUTPUT = 4096;
 type CompletionArgs = {
   taskId?: string;
   conversationId?: string;
   connectionId?: string;
   model?: string;
   fallback?: FallbackModel;
-  chatFallback?: FallbackModel;
   instruction: string;
   content: string;
-  maxOutput?: number;
+  /** 'model': as much as the settings of the model that answers allow (「最大输出」). Its thinking counts too. */
+  maxOutput?: number | 'model';
   signal?: AbortSignal;
   dailyBudget?: number;
-  maintainBudget?: number;
   lowReasoningEffort?: boolean;
   timeoutMs?: number;
 } & (
@@ -253,24 +258,31 @@ function isMaxCompletionTokensRejected(err: ParsedProviderError): boolean {
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated: true }): Promise<{ text: string; truncated: boolean }>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: false }): Promise<string>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }): Promise<string | { text: string; truncated: boolean }> {
-  // Only context compression may use the conversation model as a last resort.
-  // Keep the configured backup first and account for each distinct attempt.
   const choices = [{ connectionId: args.connectionId, model: args.model, label: '' }];
-  const compact = args.purpose === 'compact' || args.purpose === 'maintain';
-  for (const [label, option] of [['备用模型', args.fallback], ['对话模型', compact ? args.chatFallback : undefined]] as const) {
-    const model = option?.model.trim();
-    if (model) choices.push({ connectionId: option?.connectionId ?? args.connectionId, model, label });
-  }
+  const backup = args.fallback?.model.trim();
+  if (backup) choices.push({ connectionId: args.fallback?.connectionId ?? args.connectionId, model: backup, label: '备用模型' });
   let failure: unknown;
+  let sawTruncated = false;
   for (const [index, choice] of choices.entries()) {
     if (choices.slice(0, index).some(previous => sameModel(store, args.botId, previous, choice))) continue;
     args.signal?.throwIfAborted();
     try {
       return await completeWith(store, args, choice);
     } catch (error) {
-      // A paid partial answer is handled by the caller's split/retry policy.
-      if (error instanceof BudgetSpent || error instanceof TruncatedOutput || args.signal?.aborted) throw error;
-      failure = index === 0 ? error : new Error(`${errorText(failure)}；${choice.label} ${choice.model}：${errorText(error)}`, { cause: error });
+      // A paid partial answer with content is handled by the caller's split/retry policy.
+      // An empty length cutoff still tries any configured backup model so callers keep their fallback path,
+      // while preserving TruncatedOutput when all attempts fail.
+      if (error instanceof BudgetSpent || args.signal?.aborted) throw error;
+      if (error instanceof TruncatedOutput && error.partial.trim()) throw error;
+      if (error instanceof TruncatedOutput) sawTruncated = true;
+      const message = failure === undefined
+        ? errorText(error)
+        : `${errorText(failure)}；${choice.label} ${choice.model}：${errorText(error)}`;
+      failure = failure === undefined
+        ? error
+        : sawTruncated
+          ? new TruncatedOutput('', message, { cause: error })
+          : new Error(message, { cause: error });
     }
   }
   throw failure;
@@ -291,20 +303,21 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     assertPublicUrlSync(model.endpoint, { allowHttp: false });
   }
   const limits = store.modelLimitSettings(model);
-  const maximum = Math.min(args.maxOutput ?? 4096, limits.maxOutputTokens, Math.floor(limits.contextWindow / 4));
-  const reserved = tokens(args.instruction + args.content) + 128 + maximum;
-  if (reserved > limits.contextWindow - 256) throw new Error('待整理内容超出模型窗口，请选择更大窗口的模型');
+  const { maxOutput = DEFAULT_OUTPUT } = args, whole = maxOutput === 'model';
+  const maximum = Math.min(whole ? Infinity : maxOutput, limits.maxOutputTokens, Math.floor(limits.contextWindow / 4));
+  const input = tokens(args.instruction + args.content) + 128, reserved = input + (whole ? Math.min(maximum, DEFAULT_OUTPUT) : maximum);
+  if (input + maximum > limits.contextWindow - 256) throw new Error('待整理内容超出模型窗口，请选择更大窗口的模型');
   const start = new Date(); start.setHours(0, 0, 0, 0);
   const invoice = id();
   store.transaction(() => {
     // Memory work (task_id IS NULL) is budgeted per assistant per day; background context maintenance has no task
     // either but has its own per-conversation cap, so it neither consumes nor is blocked by the memory budget.
     // Embedding and rerank calls (retrieval.ts) are tracked in the same table but have their own, separate cap.
-    if (args.botId) {
+    if (!MEMORY_DAILY_BUDGET_UNLIMITED && args.botId && args.dailyBudget !== undefined) {
+      const cap = effectiveDailyBudget(args.dailyBudget);
       const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${MEMORY_BUDGET_EXCLUDED_SQL}) AND created_at>=?`, args.botId, start.getTime())!.n);
-      if (args.dailyBudget !== undefined && used + reserved > effectiveDailyBudget(args.dailyBudget)) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
+      if (cap !== null && used + reserved > cap) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
     }
-    if (args.maintainBudget !== undefined && maintainUsage(store, args.conversationId ?? '') + reserved > args.maintainBudget) throw new BudgetSpent('今日后台整理预算已用完');
     if (args.purpose === 'cli-session-summary') checkSummaryBudget(store, reserved);
     if (args.purpose === 'cli-next-step') checkNextStepBudget(store, reserved);
     if (!args.botId) {
@@ -314,7 +327,7 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     }
   });
   try {
-    const requestSignal = AbortSignal.any([AbortSignal.timeout(args.timeoutMs ?? 90000), ...(args.signal ? [args.signal] : [])]);
+    const requestSignal = AbortSignal.any([AbortSignal.timeout(args.timeoutMs ?? 90_000), ...(args.signal ? [args.signal] : [])]);
     const url = (model.provider === 'anthropic' ? model.endpoint.replace(/\/$/, '') : openAiBase(model.endpoint)) +
       (model.provider === 'anthropic'
         ? (new URL(model.endpoint).pathname.replace(/\/$/, '').endsWith('/v1') ? '/messages' : '/v1/messages')
@@ -343,10 +356,10 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     let changedCompletionTokens: boolean | undefined;
     const requestFetch = store.restrictPrivateNetwork
       ? createPublicFetch({
-          allowHttp: false,
+          allowHttp: false, patient: true,
           ...(store.allowedPrivateModelHosts.length ? { allowPrivateHosts: store.allowedPrivateModelHosts } : {}),
         })
-      : fetch;
+      : patientFetch;
     let payload = buildPayload(withLowEffort, useCompletionTokens);
     let response = await requestFetch(url, { method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error', signal: requestSignal });
     const tried = new Set<string>([`${withLowEffort ? 1 : 0}:${useCompletionTokens ? 1 : 0}`]);
@@ -393,10 +406,11 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
     store.run(`UPDATE ${usageTable} SET status='succeeded',input_tokens=?,output_tokens=?,cache_read=?,cache_write=?,finished_at=? WHERE id=?`, totalInput, number(model.provider === 'anthropic' ? usage?.output_tokens : usage?.completion_tokens), cacheRead, cacheWrite, now(), invoice);
     const choice = (value.choices as Array<{ finish_reason: string; message: { content: string } }> | undefined)?.[0];
     const written = choice?.message?.content;
-    // A cut-off answer is still a paid, valid receipt; only callers that asked for it get the partial text.
-    if (choice?.finish_reason === 'length' && written?.trim()) {
-      if (args.allowTruncated) return { text: written, truncated: true };
-      throw new TruncatedOutput(written);
+    // A cut-off answer is still a paid receipt; callers with allowTruncated receive non-empty partial text,
+    // while empty length cutoffs (e.g. reasoning models spending the cap on thinking) throw TruncatedOutput('').
+    if (choice?.finish_reason === 'length') {
+      if (args.allowTruncated && written?.trim()) return { text: written, truncated: true };
+      throw new TruncatedOutput(written?.trim() ? written : '');
     }
     if (choice?.finish_reason !== 'stop' || !written?.trim()) throw new Error('模型整理未完整结束，原文已保留');
     return args.allowTruncated ? { text: written, truncated: false } : written;

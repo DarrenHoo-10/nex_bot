@@ -211,6 +211,20 @@ public enum CliLaunches {
         return reasoningChoice(level)
     }
 
+    /// Effective effort displayed for a dynamic-catalog session (`agy` / `zcode`): pending local edit wins,
+    /// then Core's persisted session effort, then local choice, then the CLI catalog default — never fabricating `"high"`.
+    public static func dynamicSessionEffort(engine: CliEngine, offered: [String], reported: String?, chosen: String?, applied: String?, catalogDefault: String?) -> String {
+        let local = (chosen?.isEmpty == false) ? chosen : nil
+        let appliedLevel = (applied?.isEmpty == false) ? applied : nil
+        let reportedLevel = (reported?.isEmpty == false) ? reported : nil
+        let defaultLevel = (catalogDefault?.isEmpty == false) ? catalogDefault : nil
+        let pending = local != nil && local != appliedLevel
+        guard let preferred = (pending ? local : (reportedLevel ?? local)) ?? defaultLevel else {
+            return ""
+        }
+        return resolveEffort(engine: engine, offered: offered, preferred: preferred) ?? ""
+    }
+
     public static func reasoningChoice(_ value: String?) -> String {
         if value == "minimal" { return "low" }
         if value == "ultra" { return "max" }
@@ -332,6 +346,7 @@ public enum CliLaunches {
         return CliSession(key: launch.key, deviceId: launch.request.deviceId, engine: launch.request.engine, nativeId: String(launch.key.split(separator: ":").last ?? ""),
                           cwd: launch.request.cwd, title: first.isEmpty ? "新会话" : String(first.prefix(80)), gitBranch: launch.request.branch ?? launch.request.switchBranch,
                           state: failed ? .stopped : .running, model: launch.request.model.isEmpty ? nil : launch.request.model,
+                          effort: launch.request.effort.isEmpty ? nil : launch.request.effort,
                           lastActivityAt: launch.createdAt, createdAt: launch.createdAt, repoRoot: launch.request.repoRoot,
                           permissions: launch.request.permissions, accountId: launch.request.accountId)
     }

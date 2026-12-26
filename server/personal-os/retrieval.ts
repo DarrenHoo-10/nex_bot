@@ -6,7 +6,8 @@ import { rerankDocuments } from './rerank.ts';
 import { createPublicFetch } from './net-guard.ts';
 import { POOL_KINDS, describe, embeddingHash, lexicalHits, pendingEmbeddings, sourceRow, storeVector, type Hit, type PendingEmbedding, type PoolKind } from './retrieval-index.ts';
 import { vectorCache } from './vector-cache.ts';
-import { publicItem, publicSource, taskAudience, type Audience } from './memory-scope.ts';
+import { publicItem, publicSource, taskAudience, taskGroup, type Audience, type ChatGroup } from './memory-scope.ts';
+import { publicMemoryAllowed, publicRestrictedBlocked } from './topic-access.ts';
 
 // Hybrid retrieval over one pool: assistant memories, episode archives and memory documents.
 //   BM25 (FTS5 trigram, top 50)  +  vectors (cosine, top 50)  ->  RRF (k=60, top 20)  ->  rerank (>= 0.3)
@@ -26,9 +27,6 @@ export const RETRIEVAL_TIMEOUT_MS = 4000;
  * tell "closest of an unrelated pool" from "relevant". (Qwen3-Embedding: paraphrases ~0.7, unrelated text ~0.45.)
  */
 export const VECTOR_ONLY_MIN_SIMILARITY = 0.6;
-/** Token budget a caller should use for the result: the full one when a reranker vouched for the order, else less. */
-export const RECALL_BUDGET = 2000;
-export const RECALL_BUDGET_UNRANKED = 1000;
 const QUERY_CHARS = 2000;
 /** Query embeddings and rerank scores are remembered briefly: both are pure functions of their inputs. */
 const CACHE_ENTRIES = 64, CACHE_MS = 5 * 60_000;
@@ -51,12 +49,10 @@ export interface Candidate {
 }
 export interface RetrievalResult {
   candidates: Candidate[];
-  /** A reranker scored the candidates; otherwise the order is rank fusion only and callers should use the smaller budget. */
+  /** A reranker scored the candidates; otherwise the order is rank fusion only. */
   reranked: boolean;
   /** Vectors took part. */
   vector: boolean;
-  /** The token budget this result deserves (2000, or 1000 without rerank). */
-  budget: number;
   /** Stages ('embedding', 'rerank') that were configured but failed or timed out. */
   degraded: string[];
   /** The containers (topic ids) the query was routed to; absent when it was routed nowhere. */
@@ -73,7 +69,7 @@ export interface RetrieveOptions {
   timeoutMs?: number;
   /** At most this many candidates (default 20). */
   limit?: number;
-  /** Who will see the result; by default the audience of `taskId` (memory-scope.ts). A public task only gets what was said in public. */
+  /** Who will see the result; by default the audience of `taskId` (memory-scope.ts). A public task only gets what was said in public, and the documents opened to its group. */
   audience?: Audience;
 }
 
@@ -101,12 +97,15 @@ export class Retrieval {
     const item = describe(kind, row);
     return { kind, refId: String(row.id), ref: item.ref, title: item.title, text: item.text, tokens: tokens(item.text), score, sources, updatedAt: item.updatedAt, row };
   }
-  private accept(botId: string, audience: Audience) {
-    return (kind: PoolKind, row: Row) => (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience))) && (audience === 'private' || publicItem(this.store, kind, row));
+  private accept(botId: string, audience: Audience, group?: ChatGroup) {
+    const publicBlocked = audience === 'public' ? publicRestrictedBlocked(this.store, botId) : undefined;
+    return (kind: PoolKind, row: Row) =>
+      (kind !== 'memory' || (this.valid(botId, row) && !this.covered(botId, row, audience) && (!publicBlocked || publicMemoryAllowed(this.store, botId, row, publicBlocked)))) &&
+      (audience === 'private' || publicItem(this.store, kind, row, group));
   }
 
-  /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. A public audience opens only what was said in public. */
-  private exact(botId: string, query: string, audience: Audience): Candidate[] | undefined {
+  /** `entry:` / `message:` / `episode:` / `memory:` name one record: no ranking, no models. A public audience opens only what was said in public or what the owner opened to its group. */
+  private exact(botId: string, query: string, audience: Audience, group?: ChatGroup): Candidate[] | undefined {
     const match = /^(entry|message|episode|memory):(\S+)$/.exec(query);
     if (!match) return;
     const [, prefix, ident] = match, found: Candidate[] = [];
@@ -122,15 +121,17 @@ export class Retrieval {
       if (row && (audience === 'private' || publicItem(this.store, 'episode', row))) found.push(this.candidate('episode', row, 1, ['exact']));
     } else {
       const memory = sourceRow(this.store, 'memory', botId, ident);
-      if (memory && this.valid(botId, memory) && (audience === 'private' || publicItem(this.store, 'memory', memory))) found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
+      if (memory && this.valid(botId, memory) && (audience === 'private' || (publicItem(this.store, 'memory', memory) && publicMemoryAllowed(this.store, botId, memory)))) {
+        found.push(this.candidate('memory', this.expand?.(botId, memory) ?? memory, 1, ['exact']));
+      }
       const document = sourceRow(this.store, 'document', botId, ident);
-      if (document && (audience === 'private' || publicItem(this.store, 'document', document))) found.push(this.candidate('document', document, 1, ['exact']));
+      if (document && (audience === 'private' || publicItem(this.store, 'document', document, group))) found.push(this.candidate('document', document, 1, ['exact']));
     }
     return found;
   }
 
   /** Runs a model call and records it in assistant_usage (purpose embed / rerank; budgeted separately from memory maintenance). */
-  private async recorded<T extends { tokens: number | null }>(args: { botId: string; taskId?: string; purpose: 'embed' | 'rerank'; model: string; reserved: number }, run: () => Promise<T>): Promise<T> {
+  async recorded<T extends { tokens: number | null }>(args: { botId: string; taskId?: string; purpose: 'embed' | 'rerank'; model: string; reserved: number }, run: () => Promise<T>): Promise<T> {
     const usage = id();
     this.store.insert('assistant_usage', { id: usage, bot_id: args.botId, task_id: args.taskId ?? null, purpose: args.purpose, model: args.model || '(default)', status: 'running', reserved_tokens: args.reserved, created_at: now() });
     try {
@@ -155,11 +156,32 @@ export class Retrieval {
   }
   private trim(cache: Map<string, unknown>) { while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!); }
 
+  /** Runs the configured reranker with short-lived caching and assistant_usage billing; returns null when disabled or aborted. */
+  async scoreRerank(
+    query: string,
+    documents: string[],
+    options: { botId?: string; taskId?: string; signal?: AbortSignal } = {},
+  ): Promise<{ scores: Array<number | undefined> } | null> {
+    const reranker = this.config.rerank();
+    if (!reranker || !documents.length || options.signal?.aborted) return null;
+    const clipped = query.slice(-QUERY_CHARS);
+    // Scores are a pure function of the model, query and texts, so a repeat (e.g. the next model request of a task) needs no call.
+    const key = hash(JSON.stringify([reranker.baseUrl, reranker.model, reranker.format, clipped, documents])), cached = this.reranks.get(key);
+    if (cached && now() - cached.at < CACHE_MS) return { scores: cached.scores };
+    const fetcher = reranker.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    const run = () => rerankDocuments(reranker, clipped, documents, options.signal, fetcher);
+    const { scores } = options.botId
+      ? await this.recorded({ botId: options.botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, run)
+      : await run();
+    this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
+    return { scores };
+  }
+
   /** The closest vectors, cosine similarity in memory; vectors of changed text and invalid memories are skipped. */
-  private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string, audience: Audience): Hit[] {
+  private vectorHits(botId: string, kinds: readonly PoolKind[], query: Float32Array, model: string, audience: Audience, group?: ChatGroup): Hit[] {
     // Above 2000 vectors the assistant's rows are kept in memory (vector-cache.ts); the scores are the same.
     const scored = vectorCache(this.store).scan(this.store, kinds, botId, model, query);
-    const accept = this.accept(botId, audience), hits: Hit[] = [];
+    const accept = this.accept(botId, audience, group), hits: Hit[] = [];
     for (const item of scored) {
       if (hits.length >= VECTOR_TOP) break;
       const row = sourceRow(this.store, item.kind, botId, item.refId);
@@ -172,12 +194,13 @@ export class Retrieval {
   async retrieve(botId: string, query: string, options: RetrieveOptions = {}): Promise<RetrievalResult> {
     const text = query.trim(), kinds = options.kinds ?? POOL_KINDS, degraded: string[] = [];
     const audience = options.audience ?? taskAudience(this.store, options.taskId);
-    if (!text) return { candidates: [], reranked: false, vector: false, budget: RECALL_BUDGET_UNRANKED, degraded };
-    const direct = this.exact(botId, text, audience);
-    if (direct) return { candidates: direct, reranked: false, vector: false, budget: RECALL_BUDGET, degraded };
+    if (!text) return { candidates: [], reranked: false, vector: false, degraded };
+    const group = audience === 'public' ? taskGroup(this.store, options.taskId) : undefined;
+    const direct = this.exact(botId, text, audience, group);
+    if (direct) return { candidates: direct, reranked: false, vector: false, degraded };
     const timeout = options.timeoutMs ?? RETRIEVAL_TIMEOUT_MS;
     const overall = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
-    const lexical = lexicalHits(this.store, botId, text, kinds, { accept: this.accept(botId, audience) });
+    const lexical = lexicalHits(this.store, botId, text, kinds, { accept: this.accept(botId, audience, group) });
 
     let vector: Hit[] = [], vectorUsed = false, queryVec: Float32Array | undefined;
     const embedding = this.config.embedding();
@@ -185,7 +208,7 @@ export class Retrieval {
       try {
         // Half of the time at most: the reranker needs the rest.
         const queryVector = queryVec = await this.queryVector(botId, embedding, text.slice(-QUERY_CHARS), AbortSignal.any([overall, AbortSignal.timeout(Math.max(1, Math.floor(timeout / 2)))]), options.taskId);
-        vector = this.vectorHits(botId, kinds, queryVector, embedding.model, audience); vectorUsed = true;
+        vector = this.vectorHits(botId, kinds, queryVector, embedding.model, audience, group); vectorUsed = true;
       } catch { degraded.push('embedding'); }
     }
     // Routing (topic-tree.ts) reuses the query vector: a container the query names, or is close to, lifts what is already found.
@@ -205,7 +228,7 @@ export class Retrieval {
     let ranked =[...fused.values()].sort((a, b) => b.rrf - a.rrf || describe(b.kind, b.row).updatedAt - describe(a.kind, a.row).updatedAt).slice(0, FUSED_TOP)
       .map((entry) => ({ ...this.candidate(entry.kind, entry.row, entry.rrf, entry.sources), similarity: entry.similarity }));
 
-    const checkAccept = this.accept(botId, audience);
+    const checkAccept = this.accept(botId, audience, group);
     const revalidate = (list: typeof ranked) =>
       list.filter((item) => {
         if (item.kind !== 'memory' && item.kind !== 'document' && item.kind !== 'episode') return true;
@@ -217,23 +240,16 @@ export class Retrieval {
 
     ranked = revalidate(ranked);
     let reranked = false;
-    const reranker = this.config.rerank();
-    if (reranker && ranked.length && !overall.aborted) {
+    if (this.config.rerank() && ranked.length && !overall.aborted) {
       try {
-        const documents = ranked.map((item) => clipTokens(`${item.title}\n${item.text}`, RERANK_DOC_TOKENS)), clipped = text.slice(-QUERY_CHARS);
-        // Scores are a pure function of the model, query and texts, so a repeat (e.g. the next model request of a task) needs no call.
-        const key = hash(JSON.stringify([reranker.baseUrl, reranker.model, reranker.format, clipped, documents])), cached = this.reranks.get(key);
-        let scores: Array<number | undefined>;
-        if (cached && now() - cached.at < CACHE_MS) scores = cached.scores;
-        else {
-          const fetcher = reranker.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
-          scores = (await this.recorded({ botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, () => rerankDocuments(reranker, clipped, documents, overall, fetcher))).scores;
-          this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
+        const documents = ranked.map((item) => clipTokens(`${item.title}\n${item.text}`, RERANK_DOC_TOKENS));
+        const scored = await this.scoreRerank(text, documents, { botId, taskId: options.taskId, signal: overall });
+        if (scored) {
+          ranked = revalidate(
+            ranked.flatMap((item, index) => scored.scores[index] !== undefined && scored.scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scored.scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score),
+          );
+          reranked = true;
         }
-        ranked = revalidate(
-          ranked.flatMap((item, index) => scores[index] !== undefined && scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score),
-        );
-        reranked = true;
       } catch {
         degraded.push('rerank');
         ranked = revalidate(ranked);
@@ -241,7 +257,7 @@ export class Retrieval {
     }
     if (!reranked) ranked = ranked.filter((item) => item.sources.includes('bm25') || (item.similarity ?? 0) >= VECTOR_ONLY_MIN_SIMILARITY);
     ranked = revalidate(ranked);
-    return { candidates: ranked.slice(0, options.limit ?? FUSED_TOP).map(({ similarity: _similarity, ...item }) => item), reranked, vector: vectorUsed, budget: reranked ? RECALL_BUDGET : RECALL_BUDGET_UNRANKED, degraded, ...(routing?.topics.length ? { routed: routing.topics } : {}), ...(routing?.blocked?.length ? { blocked: routing.blocked } : {}) };
+    return { candidates: ranked.slice(0, options.limit ?? FUSED_TOP).map(({ similarity: _similarity, ...item }) => item), reranked, vector: vectorUsed, degraded, ...(routing?.topics.length ? { routed: routing.topics } : {}), ...(routing?.blocked?.length ? { blocked: routing.blocked } : {}) };
   }
 
   /** Items of an assistant that still need an embedding under the configured model (at most `limit`). */

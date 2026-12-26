@@ -29,7 +29,7 @@ private struct AgentChip: View {
     var body: some View {
         Button(action: action) {
             Text(text).font(Theme.font(12)).lineLimit(1)
-                .foregroundStyle(on ? Theme.onInk : Theme.foreground)
+                .foregroundStyle(on ? Theme.primaryForeground : Theme.foreground)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(on ? Theme.nexAgentSolid : Theme.wash, in: Capsule())
         }
@@ -71,11 +71,11 @@ private struct ClaudeEmberStarburst: View {
         scheme == .dark ? Color(hex: 0xE28666) : Color(hex: 0xD97757)
     }
 
+    static func wave(_ time: TimeInterval) -> Double { 0.5 - 0.5 * cos(time / 2.2 * 2.0 * .pi) }
+
     var body: some View {
-        let phase = (time / 2.2).truncatingRemainder(dividingBy: 1.0)
-        let innerPhase = ((time - 0.22) / 2.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let wave = staticMode ? 0.5 : (0.5 - 0.5 * cos(phase * 2.0 * .pi))
-        let innerWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(innerPhase * 2.0 * .pi))
+        let wave = staticMode ? 0.5 : Self.wave(time)
+        let innerWave = staticMode ? 0.5 : Self.wave(time - 0.22)
 
         ZStack {
             Circle()
@@ -111,16 +111,14 @@ private struct CodexStepBlossom: View {
     let time: TimeInterval
     @Environment(\.colorScheme) private var scheme
 
-    private var color: Color {
-        scheme == .dark ? Color(hex: 0xECEBE6) : Color(hex: 0x171717)
-    }
+    private var color: Color { Theme.ink }
 
     private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
         let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
         return t * t * (3 - 2 * t)
     }
 
-    private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
+    func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
         if staticMode { return (0, 1, 0.9) }
         if p < 0.55 {
             let t = smoothstep(0, 0.55, p)
@@ -130,7 +128,7 @@ private struct CodexStepBlossom: View {
         return (60.0, 1.05 - 0.10 * t, 1.0 - 0.10 * t)
     }
 
-    private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
+    func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
         if staticMode { return (1.0, 0.35) }
         if p < 0.55 {
             let t = smoothstep(0, 0.55, p)
@@ -203,7 +201,7 @@ private struct GeminiStepSparkle: View {
         return t * t * (3 - 2 * t)
     }
 
-    private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
+    func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
         if staticMode { return (0, 1, 0.92) }
         let quad = floor(p * 4.0)
         let local = p * 4.0 - quad
@@ -216,7 +214,7 @@ private struct GeminiStepSparkle: View {
         return (baseAngle + 90.0, 1.06 - 0.11 * t, 1.0 - 0.10 * t)
     }
 
-    private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
+    func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
         if staticMode { return (1.0, 0.35) }
         if p < 0.55 {
             let t = smoothstep(0, 0.55, p)
@@ -263,6 +261,108 @@ private struct GeminiStepSparkle: View {
     }
 }
 
+#if os(macOS)
+typealias AgentLoopArtwork = MacLoopArtwork
+#else
+typealias AgentLoopArtwork = PhoneLoopArtwork
+#endif
+
+/// The three marks above with the same curves, played by the render server instead of a 24 fps timeline.
+private struct AgentWorkingMark: View {
+    let engine: CliEngine
+    let size: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    #if os(macOS)
+    private typealias WorkingColor = NSColor
+    private typealias WorkingLoop = MacLoop
+    #else
+    private typealias WorkingColor = UIColor
+    private typealias WorkingLoop = PhoneLoop
+    #endif
+    private typealias Track = AgentLoopArtwork.Track
+    private typealias Pose = AgentLoopArtwork.Pose
+
+    private func fraction(_ time: Double, of period: Double) -> Double {
+        (time / period + 10).truncatingRemainder(dividingBy: 1)
+    }
+
+    private func color(_ light: UInt32, _ dark: UInt32) -> WorkingColor { WorkingColor(Color(hex: scheme == .dark ? dark : light)) }
+
+    @MainActor private var claude: [Track] {
+        let ink = color(0xD97757, 0xE28666)
+        func halo(_ time: Double) -> Pose {
+            let wave = ClaudeEmberStarburst.wave(time)
+            return Pose(scale: 0.72 + 0.52 * wave, opacity: 0.25 + 0.67 * wave)
+        }
+        return [
+            Track(layer: WorkingLoop.glow(ink.withAlphaComponent(scheme == .dark ? 0.26 : 0.22), diameter: size + 6, radius: size * 0.68), period: 2.2, pose: halo),
+            Track(layer: WorkingLoop.glow(ink.withAlphaComponent(0.14), diameter: size + 2, radius: size * 0.56), period: 2.2) { halo($0 - 0.22) },
+            Track(layer: AgentLoopArtwork.mark("HarnessClaude", color: ink, size: size), period: 2.2) {
+                let wave = ClaudeEmberStarburst.wave($0)
+                return Pose(scale: 0.91 + 0.15 * wave, angle: -3 + 6 * wave, opacity: 0.74 + 0.26 * wave)
+            },
+        ]
+    }
+
+    @MainActor private var codex: [Track] {
+        let ink = color(0x171717, 0xECEBE6)
+        let mark = CodexStepBlossom(size: size, staticMode: false, time: 0)
+        func halo(_ time: Double) -> Pose {
+            let halo = mark.evalHalo(fraction(time, of: 2.2))
+            return Pose(scale: halo.scale, opacity: halo.opacity)
+        }
+        return [
+            Track(layer: WorkingLoop.glow(ink.withAlphaComponent(scheme == .dark ? 0.16 : 0.12), diameter: size + 6, radius: size * 0.66), period: 2.2, pose: halo),
+            Track(layer: WorkingLoop.glow(WorkingColor(Color(hex: 0x10A37F)).withAlphaComponent(0.14), diameter: size + 4, radius: size * 0.58), period: 2.2) { halo($0 - 0.16) },
+            Track(layer: AgentLoopArtwork.mark("HarnessCodex", color: ink, size: size), period: 2.2) {
+                let step = mark.evalStep(fraction($0, of: 2.2))
+                return Pose(scale: step.scale, angle: step.angle, opacity: step.opacity)
+            },
+        ]
+    }
+
+    @MainActor private var gemini: [Track] {
+        let mark = GeminiStepSparkle(size: size, staticMode: false, time: 0)
+        func halo(_ time: Double) -> Pose {
+            let halo = mark.evalHalo(fraction(time, of: 1.2))
+            return Pose(scale: halo.scale, opacity: halo.opacity)
+        }
+        let sparkle = AgentLoopArtwork.drawn(size: size) { box, context in
+            context.addPath(GeminiSparkleShape().path(in: box).cgPath)
+            context.clip()
+            context.setFillColor(WorkingColor(Color(hex: 0x4285F4)).cgColor)
+            context.fill(box)
+            for (hex, x, y) in [(UInt32(0xEA4335), 0.79, 0.21), (0xFBBC04, 0.21, 0.21), (0x34A853, 0.21, 0.79)] {
+                let petal = WorkingColor(Color(hex: hex))
+                let colors = [petal.withAlphaComponent(0.88).cgColor, petal.withAlphaComponent(0).cgColor] as CFArray
+                guard let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors, locations: nil) else { continue }
+                let center = CGPoint(x: x * box.width, y: y * box.height)
+                context.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: size * 0.55, options: [])
+            }
+        }
+        return [
+            Track(layer: WorkingLoop.glow(color(0x4285F4, 0x6AA4FF).withAlphaComponent(scheme == .dark ? 0.28 : 0.24), diameter: size + 8, radius: size * 0.70), period: 1.2, pose: halo),
+            Track(layer: WorkingLoop.glow(WorkingColor(Color(hex: 0xFBBC04)).withAlphaComponent(0.16), diameter: size + 4, radius: size * 0.58), period: 1.2) { halo($0 - 0.16) },
+            Track(layer: sparkle, period: 4.8) {
+                let step = mark.evalStep(fraction($0, of: 4.8))
+                return Pose(scale: step.scale, angle: step.angle, opacity: step.opacity)
+            },
+        ]
+    }
+
+    var body: some View {
+        AgentLoopArtwork(id: "\(engine.rawValue):\(size):\(scheme == .dark)", size: size) {
+            switch engine {
+            case .claude: claude
+            case .codex: codex
+            default: gemini
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 /// One reply animation for the current assistant and the generic NexAgent indicator.
 private struct ThinkingAvatar: View {
     let appearance: AgentAppearance
@@ -274,6 +374,24 @@ private struct ThinkingAvatar: View {
 
     var body: some View {
         let moving = !reduceMotion && isEnabled && scenePhase == .active
+        #if os(iOS)
+        if moving, case .plush(let avatar) = appearance,
+           let loop = PhonePlushLoop(avatar: avatar, motion: .state(.thinking), size: size, aura: appearance.accent) {
+            loop.allowsHitTesting(false).frame(width: size, height: size).accessibilityHidden(true)
+        } else {
+            breathing(moving)
+        }
+        #else
+        if moving, case .plush(let avatar) = appearance,
+           let loop = MacPlushLoop(avatar: avatar, state: .thinking, size: size, aura: appearance.accent) {
+            loop.allowsHitTesting(false).frame(width: size, height: size).accessibilityHidden(true)
+        } else {
+            breathing(moving)
+        }
+        #endif
+    }
+
+    private func breathing(_ moving: Bool) -> some View {
         AgentAvatar(appearance: appearance, state: .thinking, size: size, animated: moving, showsBadge: false)
             .scaleEffect(moving ? (lifted ? 1.03 : 0.96) : 1)
             .offset(y: moving ? (lifted ? -1.6 : 0.8) : 0)
@@ -318,26 +436,12 @@ private struct LiveWorkingCommandText: View {
                     .foregroundStyle(mutedColor)
                     .lineLimit(1)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
-                    let p = (context.date.timeIntervalSinceReferenceDate / 2.4).truncatingRemainder(dividingBy: 1.0)
-                    let center = -0.35 + p * 1.70
-                    let base = mutedColor.opacity(0.88)
-                    let peak = inkColor
-                    Text(displayedText)
-                        .font(Theme.font(13, weight: .regular))
-                        .lineLimit(1)
-                        .foregroundStyle(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: base, location: max(0, center - 0.24)),
-                                    .init(color: peak, location: min(1, max(0, center))),
-                                    .init(color: base, location: min(1, center + 0.24)),
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                }
+                #if os(iOS)
+                PhoneShimmerText(text: displayedText, base: mutedColor.opacity(0.88), peak: inkColor)
+                #else
+                MacShimmerText(text: displayedText, base: mutedColor.opacity(0.88), peak: inkColor)
+                    .accessibilityLabel(displayedText)
+                #endif
             }
         }
         .opacity(swapOpacity)
@@ -418,32 +522,16 @@ struct AgentWorkingRow: View {
     private var indicator: some View {
         let paused = reduceMotion || !isEnabled || scenePhase != .active
         return HStack(spacing: 7) {
-            if engine == .claude {
-                if paused {
-                    ClaudeEmberStarburst(size: 15, staticMode: true, time: 0)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        ClaudeEmberStarburst(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                }
-            } else if engine == .codex {
-                if paused {
-                    CodexStepBlossom(size: 15, staticMode: true, time: 0)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        CodexStepBlossom(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                }
-            } else if engine == .agy {
-                if paused {
-                    GeminiStepSparkle(size: 15, staticMode: true, time: 0)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        GeminiStepSparkle(size: 15, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                }
-            } else {
+            if engine == .zcode {
                 ThinkingAvatar(appearance: .plush(.green), size: 17)
+            } else if !paused {
+                AgentWorkingMark(engine: engine, size: 15)
+            } else if engine == .claude {
+                ClaudeEmberStarburst(size: 15, staticMode: true, time: 0)
+            } else if engine == .codex {
+                CodexStepBlossom(size: 15, staticMode: true, time: 0)
+            } else {
+                GeminiStepSparkle(size: 15, staticMode: true, time: 0)
             }
             LiveWorkingCommandText(text: label)
         }
@@ -462,7 +550,7 @@ struct NexBotThinkingRow: View {
     let phrase: String
 
     var body: some View {
-        let name = bot?.name ?? "Agent"
+        let name = bot?.name ?? "助手"
         let appearance = bot.map { AgentAppearance.of($0, in: bots) } ?? .plush(.blue)
         HStack(spacing: 10) {
             ThinkingAvatar(appearance: appearance, size: 24)
@@ -520,7 +608,7 @@ struct AgentForkSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }.buttonStyle(.bordered)
                 Button(busy ? "正在创建…" : title) { Task { await fork() } }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(busy || botId.isEmpty)
+                    .primaryProminentButton().disabled(busy || botId.isEmpty)
             }
         }
         .onAppear {
@@ -565,7 +653,7 @@ struct AgentSupervisionSheet: View {
                 Button("重试") { Task { await load() } }.buttonStyle(.bordered)
             }
             if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(Theme.danger) }
-            HStack { Spacer(); Button("完成") { dismiss() }.buttonStyle(.borderedProminent).tint(Theme.brand) }
+            HStack { Spacer(); Button("完成") { dismiss() }.primaryProminentButton() }
         }
         .task { await load() }
     }

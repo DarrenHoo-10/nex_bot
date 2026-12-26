@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -32,21 +30,49 @@ import com.nexorai.nexbot.sync.Repository
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import org.json.JSONObject
 
 // The old Compose reference screens share the workspace artwork and default ID order.
 // Production selection, motion and custom images are handled by WorkspaceScreen's WebView.
-enum class CompanionLook(val file: String, val x: Float, val y: Float, val width: Float, val tilt: Float) {
+enum class CompanionLook(
+    val file: String,
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val width: Float = 0f,
+    val tilt: Float = 0f,
+    val externalAsset: String? = null,
+) {
     Blue("blue", .414f, .542f, .42f, -9.4f),
     Green("green", .4553f, .5027f, .421f, 8.6f),
     Apricot("apricot", .53f, .55f, .41f, -5.7f),
     Iris("iris", .46f, .56f, .41f, 4.9f),
     Petal("petal", .52f, .62f, .38f, 6.6f),
-    Slate("slate", .54f, .56f, .41f, -2f);
+    Slate("slate", .54f, .56f, .41f, -2f),
+    Grok("grok", externalAsset = "grok-bot.png"),
+    Muse("muse", externalAsset = "muse-jolly.png"),
+    Dot("dot", externalAsset = "openai-dot.png");
 
     companion object {
+        private val plush = entries.filter { it.externalAsset == null }
+
         fun appearanceOf(bot: BotRow?, firstId: String?): CompanionLook {
             if (bot == null || bot.id.isEmpty() || bot.id == firstId) return Blue
-            return entries[(bot.id.hashCode().toUInt() % entries.size.toUInt()).toInt()]
+            return plush[(bot.id.hashCode().toUInt() % plush.size.toUInt()).toInt()]
+        }
+
+        /** Match the workspace avatar. Uploaded and unknown external images have no bundled artwork. */
+        fun chosen(bot: BotRow?, bots: List<BotRow>): CompanionLook? {
+            val saved = bot?.appearanceJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (saved != null) {
+                val id = saved.optString("id")
+                when (saved.optString("kind")) {
+                    "external" -> return entries.firstOrNull { it.externalAsset != null && it.file == id }
+                    "plush" -> plush.firstOrNull { it.file == id }?.let { return it }
+                    else -> return null
+                }
+            }
+            val first = bots.filter { it.createdAt != null }.minWithOrNull(compareBy<BotRow>({ it.createdAt }, { it.id }))
+            return appearanceOf(bot, (first ?: bots.firstOrNull())?.id)
         }
     }
 }
@@ -90,13 +116,12 @@ fun companionBadge(state: CompanionState, extra: NexExtraColors): Color? = when 
 @Composable
 fun NexMark(size: Dp, modifier: Modifier = Modifier) {
     val assets = LocalContext.current.assets
-    val theme = if (LocalNexExtra.current == DarkExtra) "dark" else "light"
-    val icon = remember(assets, theme) {
-        assets.open("workspace/brand/nexbot-icon-$theme.webp").use { stream ->
+    val icon = remember(assets) {
+        assets.open("workspace/brand/nexbot-mark.webp").use { stream ->
             requireNotNull(BitmapFactory.decodeStream(stream)).asImageBitmap()
         }
     }
-    Image(icon, null, modifier.size(size).clip(RoundedCornerShape(22)))
+    Image(icon, null, modifier.size(size))
 }
 
 @Composable

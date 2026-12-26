@@ -13,7 +13,7 @@ struct MemoryEditorSheet: View {
     @State private var pending = false
     @State private var error: String?
 
-    private var botName: String { workspace.bot(botID)?.name ?? "Agent" }
+    private var botName: String { workspace.bot(botID)?.name ?? "助手" }
     private var canSave: Bool {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !pending
     }
@@ -26,7 +26,7 @@ struct MemoryEditorSheet: View {
                 Section("可见范围") {
                     Picker("可见范围", selection: $scope) {
                         Text("仅 \(botName)").tag("bot")
-                        Text("与所有 Agent 共享").tag("workspace")
+                        Text("与所有助手共享").tag("workspace")
                     }
                     .pickerStyle(.segmented)
                     .disabled(existing != nil)

@@ -1,5 +1,5 @@
 import type { State } from "./api";
-import { isCallRetention } from "./workspace-sync";
+import { isPrivacyUpdate, syncWorkspaceId } from "./workspace-sync";
 
 type Row = { key: string; scope: string; size: number; used: number; value: unknown };
 type Write = { scope: string; key: string; value: unknown };
@@ -365,14 +365,15 @@ export function restoreLocalCacheScope(sessionId: string | undefined): string | 
 }
 
 export function authorizeLocalCache(sync: State["sync"], sessionId: string | undefined) {
-  if (!sessionId || !sync?.coreId || !Number.isSafeInteger(sync.privacyEpoch)) return;
-  const scope = JSON.stringify([sessionId, sync.coreId, sync.privacyEpoch]);
+  const workspaceId = syncWorkspaceId(sync);
+  if (!sessionId || !workspaceId || !Number.isSafeInteger(sync.privacyEpoch)) return;
+  const scope = JSON.stringify([sessionId, workspaceId, sync.privacyEpoch]);
   try { window.localStorage.setItem(lastScopeStorageKey, scope); } catch { /* ignore */ }
   if (scope === active) {
     authorization ??= { sync, sessionId, agentScope: scope };
     return;
   }
-  const agentScope = authorization?.sessionId === sessionId && isCallRetention(authorization.sync, sync)
+  const agentScope = authorization?.sessionId === sessionId && isPrivacyUpdate(authorization.sync, sync)
     ? authorization.agentScope : scope;
   resetScope(scope, false);
   authorization = { sync, sessionId, agentScope };
@@ -424,6 +425,33 @@ export function queueLocalCache(scope: string | undefined, key: string, value: u
   const fullKey = JSON.stringify([scope, key]);
   queue = [...queue.filter((item) => item.key !== fullKey), { scope, key: fullKey, value }].slice(-maxQueued);
   schedule();
+}
+
+export function scheduleWorkspaceSnapshot(
+  scope: string, state: State, signature: string, saved: { current: string | undefined }, isCurrent: () => boolean,
+) {
+  const expectedGen = generation;
+  const sig = `${expectedGen}\n${signature}`;
+  if (saved.current === sig || scope !== active) return;
+  const save = (urgent = false) => {
+    if (scope !== active || generation !== expectedGen || !isCurrent()) return;
+    if (saved.current !== sig) {
+      queueLocalCache(scope, "workspace-state", state);
+      saved.current = sig;
+    }
+    if (urgent) flushLocalCache(scope, "workspace-state");
+  };
+  const hide = () => save(true);
+  const visibility = () => { if (document.hidden) hide(); };
+  const timer = setTimeout(save, 500);
+  window.addEventListener("pagehide", hide);
+  document.addEventListener("visibilitychange", visibility);
+  if (document.hidden) hide();
+  return () => {
+    clearTimeout(timer);
+    window.removeEventListener("pagehide", hide);
+    document.removeEventListener("visibilitychange", visibility);
+  };
 }
 
 /** Best-effort prompt handoff to IndexedDB (e.g. on pagehide/visibilitychange).

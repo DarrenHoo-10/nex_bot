@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isUint8Array } from "node:util/types";
 import { fileURLToPath } from "node:url";
 import { CLI_LIMITS, MAX_SESSIONS, isCliModel, type CliItem } from "../../../shared/cli-agents.ts";
 import { buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, type LocalSession } from "./items.ts";
@@ -88,6 +89,58 @@ export async function agyTranscript(dir: string, id: string, resolvedRoot?: stri
   return "";
 }
 
+// Read one length-delimited protobuf field from AGY's local summary. Skip unrelated
+// fields without decoding their contents. Unknown wire types or bad lengths fail open.
+function summaryField(bytes: Uint8Array | undefined, field: number): Uint8Array | undefined {
+  if (!bytes) return;
+  let pos = 0;
+  const varint = () => {
+    let value = 0;
+    for (let shift = 0; shift <= 28 && pos < bytes.length; shift += 7) {
+      const byte = bytes[pos++];
+      value += (byte & 127) * 2 ** shift;
+      if (byte < 128) return value;
+    }
+    return -1;
+  };
+  while (pos < bytes.length) {
+    const tag = varint();
+    if (tag < 8 || tag > 0xffffffff) return;
+    switch (tag & 7) {
+      case 0: {
+        // A skipped int64 can take up to ten bytes.
+        const start = pos;
+        while (pos < bytes.length && bytes[pos++] >= 128) {
+          if (pos - start >= 10) return;
+        }
+        break;
+      }
+      case 1: pos += 8; break;
+      case 2: {
+        const size = varint();
+        if (size < 0 || size > bytes.length - pos) return;
+        if ((tag >>> 3) === field) return bytes.subarray(pos, pos + size);
+        pos += size;
+        break;
+      }
+      case 5: pos += 4; break;
+      default: return;
+    }
+  }
+}
+
+function isWorkflowChild(id: string, raw: Uint8Array): boolean {
+  // run_workflow can leave parent_conversation_id empty and nesting_depth zero.
+  // raw_summary still identifies the caller (17.12.1.1) and tool (17.12.1.3.2).
+  const origin = summaryField(summaryField(raw, 17), 12);
+  const invocation = summaryField(origin, 1);
+  const parent = summaryField(invocation, 1);
+  const tool = summaryField(summaryField(invocation, 3), 2);
+  if (parent?.length !== 36 || !tool || Buffer.from(tool).toString() !== "run_workflow") return false;
+  const caller = Buffer.from(parent).toString();
+  return isAgyId(caller) && caller.toLowerCase() !== id.toLowerCase();
+}
+
 function nativeSummaries(dir: string, onError?: (error: unknown) => void): { rows: AgyRecord[]; hiddenIds: Set<string> } {
   const dbPath = path.join(dir, "conversation_summaries.db");
   if (!existsSync(dbPath)) return { rows: [], hiddenIds: new Set() };
@@ -111,6 +164,8 @@ function nativeSummaries(dir: string, onError?: (error: unknown) => void): { row
     const childConditions: string[] = [];
     if (hasParentCol) childConditions.push("COALESCE(parent_conversation_id, '') != ''");
     if (hasDepthCol) childConditions.push("COALESCE(nesting_depth, 0) > 0");
+    // Keep the exclusions and the recent list on one snapshot while AGY spawns workers.
+    db.exec("BEGIN");
     const hiddenIds = new Set<string>();
     if (childConditions.length) {
       const hidden = db.prepare(`SELECT conversation_id FROM conversation_summaries WHERE ${childConditions.join(" OR ")}`).all() as Array<{ conversation_id?: unknown }>;
@@ -120,14 +175,21 @@ function nativeSummaries(dir: string, onError?: (error: unknown) => void): { row
       const linked = db.prepare("SELECT conversation_id FROM conversation_parents").all() as Array<{ conversation_id?: unknown }>;
       for (const row of linked) if (isAgyId(row.conversation_id)) hiddenIds.add(row.conversation_id);
     }
-    const topConditions: string[] = [];
-    if (hasParentCol) topConditions.push("COALESCE(parent_conversation_id, '') = ''");
-    if (hasDepthCol) topConditions.push("COALESCE(nesting_depth, 0) = 0");
-    if (hasParentsTable) topConditions.push("conversation_id NOT IN (SELECT conversation_id FROM conversation_parents)");
-    const where = topConditions.length ? `WHERE ${topConditions.join(" AND ")}` : "";
+    if (columns.has("raw_summary")) {
+      // Only decode bounded candidates. A tool name in the preview is insufficient.
+      const candidates = db.prepare(`SELECT conversation_id, raw_summary FROM conversation_summaries
+        WHERE typeof(raw_summary) = 'blob' AND length(raw_summary) <= 65536
+        AND instr(raw_summary, CAST('run_workflow' AS BLOB)) > 0`);
+      for (const { conversation_id: id, raw_summary: raw } of candidates.iterate()) {
+        if (isAgyId(id) && !hiddenIds.has(id) && isUint8Array(raw) && isWorkflowChild(id, raw)) hiddenIds.add(id);
+      }
+    }
+    // Reuse the same exclusion before LIMIT and when merging the JSON cache.
     const createdCol = columns.has("created_time") ? ", created_time" : columns.has("created_at") ? ", created_at" : "";
     const rows = db.prepare(`SELECT conversation_id, status, not_fully_idle, killed, title, workspace_uris, last_modified_time${createdCol}
-      FROM conversation_summaries ${where} ORDER BY last_modified_time DESC LIMIT ?`).all(RECENT);
+      FROM conversation_summaries WHERE conversation_id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY last_modified_time DESC LIMIT ?`).all(JSON.stringify([...hiddenIds]), RECENT);
+    db.exec("COMMIT");
     return { rows, hiddenIds };
   } catch (error) {
     onError?.(error);
@@ -329,7 +391,12 @@ export async function deleteAgyConversation(dir: string, id: string): Promise<vo
   }
 }
 
-export interface AgyWriters { sessions: Set<string>; unknown: boolean }
+export interface AgyWriters {
+  sessions: Set<string>;
+  unknown: boolean;
+  /** Explicit CLI writer PIDs keyed by lowercase conversation id (device-only, never sent to Core). */
+  pidsBySession?: Map<string, number[]>;
+}
 
 /** Presence files can outlive their owner. Windows denies a read while the App
  * holds the lock. On macOS lsof lists open handles in the presence directory. */
@@ -373,20 +440,29 @@ export async function agyWriters(platform: NodeJS.Platform, ownedPids: ReadonlyS
   const args = platform === "win32" ? ["-NoProfile", "-NonInteractive", "-Command", script] : ["-axo", "pid=,ppid=,command="];
   const result = await run(file, args, { timeoutMs: 3500 });
   const sessions = new Set<string>();
+  const pidsBySession = new Map<string, number[]>();
   let unknown = result.code !== 0;
   for (const line of result.stdout.split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(\d+)\s*(.*)$/.exec(line);
     if (!match || ownedPids.has(Number(match[1])) || ownedPids.has(Number(match[2]))) continue;
+    const pid = Number(match[1]);
     const command = match[3];
     const argv = /^(?:"[^"]*(?:[/\\])?agy(?:\.exe)?"|(?:[^"]*[/\\])?agy(?:\.exe)?)(?:\s+(.*))?$/i.exec(command);
     if (!argv && platform !== "win32") continue;
     const tail = argv?.[1]?.trim() ?? "";
     if (NON_WRITERS.has(tail.split(/\s+/, 1)[0])) continue;
     const id = /(?:^|\s)(?:--conversation|--resume|-r)(?:\s+|=)["']?([\w-]+)/.exec(tail)?.[1];
-    if (isAgyId(id)) sessions.add(id.toLowerCase());
-    else unknown = true;
+    if (isAgyId(id)) {
+      const key = id.toLowerCase();
+      sessions.add(key);
+      if (Number.isInteger(pid) && pid > 1) {
+        const list = pidsBySession.get(key) ?? [];
+        if (!list.includes(pid)) list.push(pid);
+        pidsBySession.set(key, list);
+      }
+    } else unknown = true;
   }
-  return { sessions, unknown };
+  return { sessions, unknown, pidsBySession };
 }
 
 const AGY_QUOTE_MARKER = /@\[Quote\]/gi;

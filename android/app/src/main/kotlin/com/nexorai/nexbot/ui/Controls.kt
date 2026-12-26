@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -39,7 +40,7 @@ import androidx.compose.ui.unit.sp
 
 @Composable
 fun FieldLabel(text: String) {
-    Text(text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onBackground)
+    Text(text, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onBackground)
 }
 
 @Composable
@@ -52,6 +53,11 @@ fun NexField(
     password: Boolean = false,
     singleLine: Boolean = true,
     minHeight: Dp = 44.dp,
+    shape: Shape = RoundedCornerShape(8.dp),
+    borderColor: Color = MaterialTheme.colorScheme.outline,
+    containerColor: Color = MaterialTheme.colorScheme.surface,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
 ) {
@@ -59,33 +65,46 @@ fun NexField(
         FieldLabel(label)
         Spacer(Modifier.height(6.dp))
         Surface(
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            color = MaterialTheme.colorScheme.surface,
+            shape = shape,
+            border = BorderStroke(1.dp, borderColor),
+            color = containerColor,
         ) {
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = minHeight)
-                    .padding(horizontal = 12.dp, vertical = 11.dp),
-                enabled = enabled,
-                singleLine = singleLine,
-                textStyle = TextStyle(fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface),
-                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-                keyboardOptions = keyboardOptions,
-                keyboardActions = keyboardActions,
-                decorationBox = { inner ->
-                    Box {
-                        if (value.isEmpty()) {
-                            Text(placeholder, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    .heightIn(min = minHeight),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                leading?.invoke()
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(
+                            start = if (leading != null) 12.dp else 14.dp,
+                            end = if (trailing != null) 4.dp else 14.dp,
+                            top = 11.dp,
+                            bottom = 11.dp,
+                        ),
+                    enabled = enabled,
+                    singleLine = singleLine,
+                    textStyle = TextStyle(fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+                    keyboardOptions = keyboardOptions,
+                    keyboardActions = keyboardActions,
+                    decorationBox = { inner ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (value.isEmpty()) {
+                                Text(placeholder, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            inner()
                         }
-                        inner()
-                    }
-                },
-            )
+                    },
+                )
+                trailing?.invoke()
+            }
         }
     }
 }
@@ -99,11 +118,12 @@ fun NexButton(
     container: Color = MaterialTheme.colorScheme.primary,
     content: Color = MaterialTheme.colorScheme.onPrimary,
     height: Dp = 44.dp,
+    shape: Shape = RoundedCornerShape(8.dp),
 ) {
     Box(
         modifier = modifier
             .height(height)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(shape)
             .background(if (enabled) container else container.copy(alpha = 0.45f))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp),
@@ -120,17 +140,25 @@ fun NexOutlineButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     height: Dp = 36.dp,
+    shape: Shape = RoundedCornerShape(8.dp),
+    borderColor: Color = MaterialTheme.colorScheme.outline,
 ) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = shape,
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.dp, borderColor),
         modifier = modifier
             .height(height)
+            .clip(shape)
             .clickable(enabled = enabled, onClick = onClick),
     ) {
         Box(Modifier.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
-            Text(text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                text,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

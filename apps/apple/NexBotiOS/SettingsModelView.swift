@@ -233,7 +233,7 @@ private struct ProviderFormIOS: View {
                     credentialField(title: "API Key", field: .apiKey) {
                         HStack(spacing: 8) {
                             Group {
-                                let placeholder = connection?.configured == true ? "留空保留已保存的 Key" : "输入 API Key"
+                                let placeholder = canKeepKey ? "留空保留已保存的 Key" : "输入 API Key"
                                 if showKey { TextField(placeholder, text: $apiKey) } else { SecureField(placeholder, text: $apiKey) }
                             }
                             .font(.body.monospaced())
@@ -272,6 +272,7 @@ private struct ProviderFormIOS: View {
             if consumeProgrammatic(.name, value: newValue) { return }
             markEdited(.name)
         }
+        .onDisappear { showKey = false }
         .onChange(of: endpoint) { oldValue, newValue in
             if consumeProgrammatic(.endpoint, value: newValue) { return }
             handleEndpointChange(old: oldValue, new: newValue)
@@ -431,6 +432,10 @@ private struct ProviderFormIOS: View {
     }
 
     private func handleEndpointChange(old: String, new: String) {
+        if CredentialShapes.providerKind(new) != .apiKey && !old.isEmpty && !CredentialShapes.sameEndpoint(old, new, provider: provider) {
+            setFieldProgrammatically(.apiKey, to: "")
+            showKey = false
+        }
         if CredentialShapes.isPasteLikeChange(old: old, new: new) {
             let kind = CredentialShapes.providerKind(new)
             if kind == .apiKey {
@@ -459,7 +464,8 @@ private struct ProviderFormIOS: View {
     private func handleAPIKeyChange(old: String, new: String) {
         if CredentialShapes.isPasteLikeChange(old: old, new: new),
            CredentialShapes.providerKind(new) == .endpoint {
-            setFieldProgrammatically(.apiKey, to: old)
+            setFieldProgrammatically(.apiKey, to: CredentialShapes.sameEndpoint(endpoint, new, provider: provider) ? old : "")
+            showKey = false
             let tidied = applyTidyEndpoint(new)
             saved = false
             let message = ["这是地址，已移到这里", tidied].compactMap { $0 }.joined(separator: "；")
@@ -488,6 +494,11 @@ private struct ProviderFormIOS: View {
         Task { defer { saving = false }; do { try await body() } catch { self.error = coreMessage(error) } }
     }
 
+    private var canKeepKey: Bool {
+        guard let connection, connection.configured else { return false }
+        return CredentialShapes.sameEndpoint(connection.endpoint, endpoint, provider: provider)
+    }
+
     private func save() {
         guard !saving else { return }
         let tidy = CredentialShapes.tidyEndpoint(endpoint, provider: provider)
@@ -498,7 +509,7 @@ private struct ProviderFormIOS: View {
             (.apiKey, apiKey)
         ]
         for (field, value) in pairs {
-            if let problem = CredentialShapes.providerProblem(field, value, keySaved: connection?.configured == true) {
+            if let problem = CredentialShapes.providerProblem(field, value, keySaved: canKeepKey) {
                 found[field] = ProviderFieldNoteIOS(text: problem, isError: true)
             }
         }
@@ -665,7 +676,7 @@ private struct ProviderModelsIOS: View {
                     }
                 }
                 Button("编辑") { editing = model }
-            } label: { Image(systemName: "ellipsis").foregroundStyle(Theme.muted).frame(width: 30, height: 30) }
+            } label: { Image(systemName: "ellipsis").foregroundStyle(Theme.muted).frame(width: 30, height: 30).hitSlop() }
                 .accessibilityLabel("\(model) 的操作")
             Toggle("启用 \(model)", isOn: Binding(get: { enabled.contains(model) }, set: { _ in autosave?.toggle(model, all: all) })).tint(Theme.brand).labelsHidden().fixedSize()
         }

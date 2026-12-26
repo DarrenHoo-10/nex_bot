@@ -239,7 +239,7 @@ export async function samePiSessionFile(left: string, right: string, platform: N
   return a === b;
 }
 
-interface Writer { cwd?: string; session?: string }
+interface Writer { pid?: number; cwd?: string; session?: string }
 
 // Pi sets process.title, which can replace the original argv on Unix. For an
 // anonymous process correlate its cwd with recent writes, never just its name.
@@ -265,23 +265,37 @@ export async function piWriters(platform: NodeJS.Platform, owned: ReadonlySet<nu
       const out = await run("/usr/sbin/lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"], { timeoutMs: 1000 });
       cwd = out.stdout.split("\n").find(s => s.startsWith("n/"))?.slice(1);
     }
-    writers.push({ cwd, session: flag?.[1] || flag?.[2] });
+    writers.push({ pid: Number(pid), cwd, session: flag?.[1] || flag?.[2] });
   }
   return writers;
 }
 
-export function piWriter(row: LocalSession, writers: Writer[], platform: NodeJS.Platform = process.platform) {
+function matchesExplicitPiWriter(row: LocalSession, w: Writer, platform: NodeJS.Platform): boolean {
+  if (!w.session) return false;
   const api = platform === "win32" ? path.win32 : path.posix;
+  if (row.nativeId === w.session || (w.session.length >= 4 && row.nativeId.startsWith(w.session))) return true;
+  if (api.isAbsolute(w.session)) {
+    return piPathKey(row.transcript, platform) === piPathKey(w.session, platform);
+  }
+  return piPathKey(api.basename(row.transcript), platform) === piPathKey(api.basename(w.session), platform);
+}
+
+export function piWriter(row: LocalSession, writers: Writer[], platform: NodeJS.Platform = process.platform) {
   for (const w of writers) {
     if (w.session) {
-      if (row.nativeId === w.session || (w.session.length >= 4 && row.nativeId.startsWith(w.session))) return "explicit";
-      if (api.isAbsolute(w.session)) {
-        if (piPathKey(row.transcript, platform) === piPathKey(w.session, platform)) return "explicit";
-      } else if (piPathKey(api.basename(row.transcript), platform) === piPathKey(api.basename(w.session), platform)) {
-        return "explicit";
-      }
+      if (matchesExplicitPiWriter(row, w, platform)) return "explicit";
     } else if ((!w.cwd || piPathKey(w.cwd, platform) === piPathKey(row.cwd, platform)) &&
         Date.now() - row.lastActivityAt < 15_000) return "unknown";
   }
   return null;
+}
+
+export function piWriterPids(row: LocalSession, writers: Writer[], platform: NodeJS.Platform = process.platform): number[] {
+  const pids: number[] = [];
+  for (const w of writers) {
+    if (w.pid && Number.isInteger(w.pid) && w.pid > 1 && matchesExplicitPiWriter(row, w, platform) && !pids.includes(w.pid)) {
+      pids.push(w.pid);
+    }
+  }
+  return pids;
 }

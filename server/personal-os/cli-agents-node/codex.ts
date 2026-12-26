@@ -9,9 +9,9 @@ import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, type CliContextUsage, type Cli
 import { codexContext } from "./context-usage.ts";
 import { isCodexCompactRecord } from "./native-compact.ts";
 import { CodexAppDb } from "./codex-app-db.ts";
-import { codexPromptTitle, emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
+import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, type CodexPrompt, type CodexRename } from "./codex-title.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
-import { codexWriter, type CodexWriter } from "./liveness.ts";
+import { codexWriter, warmWindowsCodexLocks, type CodexWriter } from "./liveness.ts";
 
 const DAY_MS = 86_400_000;
 const HEAD_BYTES = 256 * 1024;
@@ -146,7 +146,7 @@ function contentText(content: unknown): string | undefined {
   return parts.length ? parts.join("\n") : undefined;
 }
 
-function firstUserText(records: Rec[]): string | undefined {
+function firstUserPrompt(records: Rec[]): CodexPrompt | undefined {
   for (const rec of records) {
     const payload = asRec(rec.payload);
     if (!payload) continue;
@@ -157,8 +157,8 @@ function firstUserText(records: Rec[]): string | undefined {
       const item = asRec(payload.item);
       if (item?.type === "UserMessage") value = contentText(item.content);
     }
-    const title = codexPromptTitle(value);
-    if (title) return title;
+    const prompt = codexPrompt(value);
+    if (prompt) return prompt;
   }
   return undefined;
 }
@@ -166,7 +166,7 @@ function firstUserText(records: Rec[]): string | undefined {
 interface HeadInfo {
   size: number;
   meta: CodexMeta | null;
-  firstUser?: string;
+  firstUser?: CodexPrompt;
   model?: string;
 }
 
@@ -186,7 +186,7 @@ async function parseHead(file: string, size: number, onError?: (error: unknown) 
     const records = jsonLines(complete);
     const meta = records.length > 0 ? parseMeta(records[0]) : null;
     const info: HeadInfo = { size, meta };
-    const user = firstUserText(records);
+    const user = firstUserPrompt(records);
     if (user) info.firstUser = user;
     for (const rec of records) {
       if (rec.type === "turn_context") {
@@ -209,6 +209,7 @@ interface TailInfo {
   mtimeMs: number;
   /** undefined when the tail contains neither a start nor an end */
   open?: boolean;
+  turnId?: string;
   aborted?: boolean;
   lastTimestamp?: number;
   model?: string;
@@ -243,6 +244,7 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
         if (typeof kind === "string") {
           if (TURN_START.has(kind) || TURN_END.has(kind)) {
             info.open = TURN_START.has(kind);
+            info.turnId = text(payload?.turn_id);
             info.aborted = kind === "turn_aborted";
           } else if (kind === "token_count") info.context = codexContext(payload) ?? info.context;
         }
@@ -279,6 +281,7 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
             if (typeof kind === "string") {
               if (info.open === undefined && (TURN_START.has(kind) || TURN_END.has(kind))) {
                 info.open = TURN_START.has(kind);
+                info.turnId = text(payload?.turn_id);
                 info.aborted = kind === "turn_aborted";
               }
               if (!compacted && !info.context && kind === "token_count") info.context = codexContext(payload);
@@ -306,6 +309,25 @@ export async function codexTurnClosed(file: string): Promise<boolean> {
   return (await parseTail(file, meta.size, meta.mtimeMs)).open === false;
 }
 
+/** Whether a turn began in what the rollout gained after `offset`. */
+export async function codexTurnStartedSince(file: string, offset: number): Promise<boolean> {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    if (size <= offset) return false;
+    return /"type":\s*"(?:task|turn)_started"/.test((await readRange(handle, offset, Math.min(size - offset, 1024 * 1024))).toString("utf8"));
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Bind an explicit steer to the active rollout turn when the CLI records its id. */
+export async function activeCodexTurn(file: string): Promise<string | null | undefined> {
+  const meta = await stat(file);
+  const tail = await parseTail(file, meta.size, meta.mtimeMs);
+  return tail.open === false ? null : tail.turnId;
+}
+
 export async function lastCodexTurnAborted(file: string | null): Promise<boolean> {
   if (!file) return false;
   const meta = await stat(file).catch(() => null);
@@ -318,11 +340,13 @@ export async function lastCodexTurnAborted(file: string | null): Promise<boolean
 export interface CodexScannerOptions {
   historyDays?: number;
   maxSessions?: number;
+  /** Thread IDs (e.g. active collaboration leads) preserved past `maxSessions` for discovery prioritization. */
+  includeIds?: () => ReadonlySet<string>;
   /** defaults to liveness.codexWriter */
   writer?: (home: string, threadId: string, now: number) => CodexWriter;
   /** tests: decides whether a rollout path from the App database exists */
   appDbFileExists?: (file: string) => boolean;
-  updateNames?: (home: string, names: ReadonlyMap<string, string>) => Promise<void>;
+  updateNames?: (home: string, names: ReadonlyMap<string, CodexRename>) => Promise<void>;
   onError?: (error: unknown) => void;
 }
 
@@ -383,6 +407,18 @@ export class CodexScanner {
     const activeRollouts = allEntries.filter((e) => !e.file.archived).sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
     const archivedRollouts = allEntries.filter((e) => e.file.archived).sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
     const chosen = [...activeRollouts.slice(0, limit), ...archivedRollouts.slice(0, Math.max(0, limit - activeRollouts.length))];
+    const includeIds = this.options.includeIds?.();
+    if (includeIds && includeIds.size > 0) {
+      const chosenIds = new Set(chosen.map((entry) => entry.meta.id));
+      for (const id of includeIds) {
+        if (chosenIds.has(id)) continue;
+        const extra = byId.get(id);
+        if (extra) {
+          chosen.push(extra);
+          chosenIds.add(id);
+        }
+      }
+    }
     const rollouts: Array<(typeof chosen)[number] & { tail: TailInfo }> = [];
     for (const entry of chosen) rollouts.push({ ...entry, tail: await this.tail(entry.file) });
     const appChats = (await this.appDb.scan(now)).filter((chat) => !byId.has(chat.nativeId));
@@ -390,7 +426,12 @@ export class CodexScanner {
       ...rollouts.filter(({ tail }) => tail.open === undefined).map(({ meta }) => meta.id),
       ...appChats.map((chat) => chat.nativeId),
     ]);
-    const writer = this.options.writer ?? ((home, id, at) => codexWriter(home, id, { now: at }));
+    if (!this.options.writer && process.platform === "win32") {
+      await warmWindowsCodexLocks(this.home, rollouts.map(({ meta }) => meta.id));
+    }
+    const writer = this.options.writer ?? ((home, id, at) => codexWriter(home, id, {
+      now: at, rolloutMtimeMs: byId.get(id)?.file.mtimeMs,
+    }));
     const rows = rollouts.map(({ file, head, meta, tail }) => this.row(file, head, meta, tail, activeTurns.has(meta.id), now, writer));
     // chats that exist only in the App's database
     for (const chat of appChats) {
@@ -404,18 +445,20 @@ export class CodexScanner {
     return rows;
   }
 
-  private syncNames(rows: LocalSession[], sources: ReadonlyMap<string, { meta: CodexMeta }>, now: number): void {
+  private syncNames(rows: LocalSession[], sources: ReadonlyMap<string, { meta: CodexMeta; head: HeadInfo }>, now: number): void {
     const update = this.options.updateNames;
     if (!update || this.renaming) return;
-    const batch = new Map<string, string>();
+    const batch = new Map<string, CodexRename>();
     for (const [id, attempt] of this.renameAttempts) if (attempt.retryAt <= now) this.renameAttempts.delete(id);
     for (const row of rows) {
       const id = row.nativeId;
       const stored = this.appDb.nexagentNames.get(id);
-      if (!stored && sources.get(id)?.meta.originator !== "nexbot") continue;
+      const source = sources.get(id);
+      if (!stored && source?.meta.originator !== "nexbot") continue;
       const name = this.names.get(id) ?? stored?.name;
-      if (!isNexAgentCodexTitle(id, name) || name === row.title || !row.title || this.renameAttempts.get(id)?.title === row.title) continue;
-      batch.set(id, row.title);
+      if (!name || !isNexAgentCodexTitle(id, name, source?.head.firstUser ?? stored?.prompt)) continue;
+      if (!row.title || name === row.title || this.renameAttempts.get(id)?.title === row.title) continue;
+      batch.set(id, { expected: name, title: row.title });
       this.renameAttempts.set(id, { title: row.title, retryAt: now + 60_000 });
       if (batch.size === 8) break;
     }
@@ -451,8 +494,9 @@ export class CodexScanner {
     }
     const stored = this.appDb.nexagentNames.get(meta.id);
     const name = this.names.get(meta.id) ?? stored?.name;
-    const title = isNexAgentCodexTitle(meta.id, name) && (stored || meta.originator === "nexbot")
-      ? head.firstUser ?? stored?.title ?? emptyCodexTitle(meta.id) : name ?? head.firstUser ?? "";
+    const prompt = head.firstUser ?? stored?.prompt;
+    const title = isNexAgentCodexTitle(meta.id, name, prompt) && (stored || meta.originator === "nexbot")
+      ? prompt?.title ?? emptyCodexTitle(meta.id) : name ?? prompt?.title ?? "";
     const row: LocalSession = {
       engine: "codex",
       nativeId: meta.id,

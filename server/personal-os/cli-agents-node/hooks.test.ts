@@ -2,6 +2,7 @@
 // hook input is what Claude Code writes to stdin, made up here.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { CliRequestWire, DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { HookError, HookServer, REQUEST_TTL_MS, TurnTracker, locateHookPlugin, platformPlugin, windowsHooksJson } from "./hooks.ts";
+import { CliAgentBridge } from "./bridge.ts";
+import { ensureTeamBin } from "./team-cli.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.join(here, "plugin");
@@ -45,7 +48,14 @@ interface Rig {
   turns: TurnTracker;
 }
 
-function rig(options: { ttlMs?: number; dir?: string } = {}): Rig {
+function rig(options: {
+  ttlMs?: number;
+  dir?: string;
+  allowNexInAsk?: () => boolean;
+  teamGuard?: () => boolean;
+  isWorker?: (ref: string) => boolean;
+  sessionCwd?: (ref: string) => string | undefined;
+} = {}): Rig {
   const messages: DeviceCliMessage[] = [];
   const state = { active: true, link: true, live: new Set([REF]) };
   const emit = (message: DeviceCliMessage) => (state.link ? (messages.push(message), true) : false);
@@ -59,6 +69,10 @@ function rig(options: { ttlMs?: number; dir?: string } = {}): Rig {
     isLive: (ref) => state.live.has(ref),
     socketDir: dir,
     ...(options.ttlMs ? { ttlMs: options.ttlMs } : {}),
+    ...(options.allowNexInAsk ? { allowNexInAsk: options.allowNexInAsk } : {}),
+    ...(options.teamGuard ? { teamGuard: options.teamGuard } : {}),
+    ...(options.isWorker ? { isWorker: options.isWorker } : {}),
+    ...(options.sessionCwd ? { sessionCwd: options.sessionCwd } : {}),
   });
   servers.push(server);
   return { server, messages, requests: () => messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request"), state, turns };
@@ -507,6 +521,7 @@ describe("the plugin files", () => {
     const hooks = read("hooks", "hooks.json").hooks;
     expect(Object.keys(hooks).sort()).toEqual(["PermissionRequest", "PostToolUse", "PreToolUse", "Stop"]);
     expect(hooks.PreToolUse[0]).toMatchObject({ matcher: "AskUserQuestion", hooks: [{ type: "command", timeout: 1800 }] });
+    expect(hooks.PreToolUse[1]).toMatchObject({ matcher: "Bash|PowerShell|mcp__nexbot_cli__.*", hooks: [{ type: "command", timeout: 10 }] });
     for (const manifest of [hooks, JSON.parse(windowsHooksJson()).hooks]) {
       for (const tool of ["Edit", "Write", "MultiEdit", "NotebookEdit"]) {
         expect(manifest.PreToolUse.some(({ matcher }: { matcher: string }) => new RegExp(matcher).test(tool))).toBe(false);
@@ -537,6 +552,7 @@ describe("the plugin files", () => {
       // the pipe makes Windows PowerShell wait for the GUI-subsystem client executable
       expect(entry.command).toBe(`if ($env:NEXBOT_HOOK_NODE) { $env:ELECTRON_RUN_AS_NODE = '1'; & $env:NEXBOT_HOOK_NODE "\${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs" ${mode} | Write-Output }; exit 0`);
     }
+    expect(windows.PreToolUse[1].matcher).toBe(shipped.PreToolUse[1].matcher);
   });
 
   it("writes the Windows copy into the data directory and leaves other platforms on the shipped plugin", () => {
@@ -745,5 +761,916 @@ describe("hook.mjs", () => {
     expect(await stop.code).toBe(0);
     expect(await stop.stdout).toBe("");
     expect(r.messages.filter((m) => m.type === "cli.turn")).toHaveLength(1);
+  });
+
+  it("blocks direct agent CLI bypasses in nex_pre (even when oversized) and auto-allows nex MCP tools within workspace", async () => {
+    let guarded = true;
+    let worker = false;
+    const r = await started({
+      allowNexInAsk: () => true,
+      teamGuard: () => guarded,
+      isWorker: () => worker,
+      sessionCwd: () => dir,
+    });
+    const env = hookEnv(r.server);
+
+    // Direct CLI bypass denied on Bash & PowerShell, including commands exceeding hook.mjs's 2000-char string cap
+    const denied = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'agy "review this"' } }, env).stdout;
+    expect(JSON.parse(denied).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    const deniedPs = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "PowerShell",
+      tool_input: { command: `& "C:\\Users\\jay\\AppData\\Local\\Programs\\agy.exe" "review ${"x".repeat(2500)}"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedPs).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("--cwd"),
+    });
+
+    // Direct CLI bypass placed AFTER the 2000-char slim() threshold is still detected and denied
+    const deniedTail = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo ${"a".repeat(2500)}; agy "review tail"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedTail).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    // Direct CLI bypass placed in the middle of a >256 KB command (or heavy JSON-escaped payload) is still caught within LINE_LIMIT
+    const deniedMiddle = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo "${"a".repeat(150_000)}"; agy "review middle"; echo "${"b".repeat(150_000)}"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedMiddle).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    const deniedEscaped = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo "${"\u0001".repeat(100_000)}"; agy "review escaped"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedEscaped).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("nex start agy"),
+    });
+
+    // Huge quoted string containing `; agy review` as literal text must NOT false-positive
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `echo "${"a".repeat(150_000)}; agy review"` },
+    }, env).stdout).toBe("");
+
+    // Huge quoted executable invocation (`& "C:\...\agy.exe" "<150KB>"`) is still denied
+    const deniedHugeQuotedExe = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "PowerShell",
+      tool_input: { command: `& "C:\\Users\\jay\\agy.exe" "review ${"a".repeat(150_000)}"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedHugeQuotedExe).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+    });
+
+    // Huge unquoted env prefix before an absolute CLI path or shell wrapper is still denied
+    const deniedHugeEnvAbs = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `env VAR=${"a".repeat(150_000)} /opt/bin/agy.exe review` },
+    }, env).stdout;
+    expect(JSON.parse(deniedHugeEnvAbs).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+    });
+
+    const deniedHugeEnvBash = await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `env VAR=${"a".repeat(150_000)} bash -c "agy review"` },
+    }, env).stdout;
+    expect(JSON.parse(deniedHugeEnvBash).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+    });
+
+    // Safe inspection/admin invocations pass through untouched
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "agy --version" } }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "claude mcp list" } }, env).stdout).toBe("");
+
+    // Mounted nexbot_cli MCP tools auto-allow in ask mode, except out-of-workspace nex_start.cwd and removed tools
+    const allowMcp = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check" } }, env).stdout;
+    expect(JSON.parse(allowMcp).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const allowDevices = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_devices", tool_input: {} }, env).stdout;
+    expect(JSON.parse(allowDevices).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const allowRemoteAgents = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_agents", tool_input: { device: "Mac Air" } }, env).stdout;
+    expect(JSON.parse(allowRemoteAgents).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const allowRemoteModels = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_models", tool_input: { agent: "codex", device: "Mac Air" } }, env).stdout;
+    expect(JSON.parse(allowRemoteModels).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    // Remote nex_start with `device` must NOT auto-allow in ask mode
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", device: "Mac Air", cwd: "~/repo", title: "remote", body: "check" } }, env).stdout).toBe("");
+    // nex_start with `--in here` / `--in worktree` auto-allows, while `--in <worker>` or invalid `in`/`device`/`cwd` passes
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", in: "here", title: "local", body: "check" } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", in: "worktree", title: "wt", body: "check" } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", in: "codex-1", title: "reuse", body: "check" } }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", device: "", title: "empty-dev", body: "check" } }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", cwd: ` ${dir} `, title: "padded-cwd", body: "check" } }, env).stdout).toBe("");
+    // hook.mjs slim() preserves device/cwd/in beyond MAX_ITEMS (50) and flags oversized target fields (>2000 chars)
+    const manyFields: Record<string, unknown> = {};
+    for (let i = 0; i < 60; i++) manyFields[`pad_${i}`] = "v";
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { ...manyFields, agent: "agy", in: "codex-1", title: "pad-in", body: "check" },
+    }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { ...manyFields, agent: "agy", device: "Mac Air", title: "pad-dev", body: "check" },
+    }, env).stdout).toBe("");
+    expect(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { agent: "agy", in: "x".repeat(2500), title: "huge-in", body: "check" },
+    }, env).stdout).toBe("");
+    // Oversized body with safe local target still auto-allows
+    expect(JSON.parse(await runHook("nex_pre", {
+      hook_event_name: "PreToolUse",
+      tool_name: "mcp__nexbot_cli__nex_start",
+      tool_input: { agent: "agy", in: "here", title: "huge-body", body: "b".repeat(2500) },
+    }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    // CLI ask-mode guards: safe here/worktree allow; `--in <worker>`, duplicate/ambiguous/empty-quoted flags conservatively pass
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'nex start codex --in here --title t --text b' } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    expect(JSON.parse(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'nex start codex --in worktree --title t --text b' } }, env).stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    for (const unsafeCmd of [
+      'nex start codex --in codex-1 --title t --text b',
+      'nex start codex --in here --in codex-1 --title t --text b',
+      'nex start codex --device "Mac Air" --cwd ~/repo --title t --text b',
+      'nex start codex --cwd "" --title t --text b',
+      'nex start codex --unknown flag --title t --text b',
+    ]) {
+      expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: unsafeCmd } }, env).stdout, unsafeCmd).toBe("");
+    }
+    const allowMcpInsideCwd = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check", cwd: dir } }, env).stdout;
+    expect(JSON.parse(allowMcpInsideCwd).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+    const outsideDir = mkdtempSync(path.join(os.tmpdir(), "nex-hooks-out-"));
+    try {
+      expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_start", tool_input: { agent: "agy", title: "review", body: "check", cwd: outsideDir } }, env).stdout).toBe("");
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "mcp__nexbot_cli__nex_open", tool_input: { agent: "agy" } }, env).stdout).toBe("");
+
+    // Worker gets a worker-specific deny reason
+    worker = true;
+    const workerDenied = await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'codex exec "help"' } }, env).stdout;
+    expect(JSON.parse(workerDenied).hookSpecificOutput).toMatchObject({
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("协作工人"),
+    });
+
+    // When collaboration dispatch is turned off, direct CLI invocations are not blocked
+    guarded = false;
+    expect(await runHook("nex_pre", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: 'agy "review this"' } }, env).stdout).toBe("");
+  });
+});
+
+describe("Stage 2: Persistent quiet HTTP hook fallback & resolveAllAsGone (R09 / S2.33 / S2.39)", () => {
+  it("persists per-scope quiet HTTP fallback ports in v2 hook-http.json, preserves saved port on conflict, and isolates A -> B -> A", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    const controlledRanges = async () => ({ dynamic: { start: 49152, end: 65535 }, excluded: [] });
+    const makeScoped = (scopeKey: string) =>
+      new HookServer({
+        dir,
+        socketDir: dir,
+        enableHttpFallback: true,
+        scopeKey,
+        rebindDelaysMs: [0, 5],
+        portRanges: controlledRanges,
+        emit,
+        turns,
+        active: () => true,
+        linked: () => true,
+        isLive: (ref) => ref === REF,
+      });
+
+    // 1. Scope A binds and persists its quiet HTTP port in v2 scope map.
+    const firstA = makeScoped("scope-hook-A");
+    servers.push(firstA);
+    await firstA.start();
+    const portA = firstA.httpPort;
+    expect(portA).toEqual(expect.any(Number));
+    const saved1 = JSON.parse(readFileSync(path.join(dir, "hook-http.json"), "utf8")) as {
+      version: number;
+      scopes: Record<string, { port: number }>;
+    };
+    expect(saved1.version).toBe(2);
+    expect(saved1.scopes["scope-hook-A"]?.port).toBe(portA);
+    await firstA.close();
+
+    // 2. Scope A conflict: hold `portA` occupied -> fallback binds a temporary port, reports conflict,
+    //    preserves `scopes["scope-hook-A"].port === portA`, AND records the temporary fallback port in `fallbackPorts`
+    //    so conflict-era terminals ALSO remain reachable after restart (S2.33)!
+    const blocker = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(portA!, "127.0.0.1", () => resolve());
+    });
+    let conflictFallbackPort: number | null = null;
+    try {
+      const conflictedA = makeScoped("scope-hook-A");
+      servers.push(conflictedA);
+      await conflictedA.start();
+      conflictFallbackPort = conflictedA.httpPort;
+      expect(conflictFallbackPort).toEqual(expect.any(Number));
+      expect(conflictFallbackPort).not.toBe(portA);
+      expect(conflictedA.httpPortConflict).toEqual({
+        scopeKey: "scope-hook-A",
+        expectedPort: portA,
+        activePort: conflictFallbackPort,
+      });
+      const savedDuringConflict = JSON.parse(readFileSync(path.join(dir, "hook-http.json"), "utf8")) as {
+        version: number;
+        scopes: Record<string, { port: number; fallbackPorts?: number[] }>;
+      };
+      expect(savedDuringConflict.scopes["scope-hook-A"]?.port).toBe(portA);
+      expect(savedDuringConflict.scopes["scope-hook-A"]?.fallbackPorts).toContain(conflictFallbackPort);
+      await conflictedA.close();
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+
+    // 3. Scope B picks a distinct port (avoiding A's reserved primary AND fallback ports) while preserving A's entry!
+    const serverB = makeScoped("scope-hook-B");
+    servers.push(serverB);
+    await serverB.start();
+    expect(serverB.httpPort).toEqual(expect.any(Number));
+    expect(serverB.httpPort).not.toBe(portA);
+    expect(serverB.httpPort).not.toBe(conflictFallbackPort);
+    const savedWithB = JSON.parse(readFileSync(path.join(dir, "hook-http.json"), "utf8")) as {
+      version: number;
+      scopes: Record<string, { port: number; fallbackPorts?: number[] }>;
+    };
+    expect(savedWithB.scopes["scope-hook-A"]?.port).toBe(portA);
+    expect(savedWithB.scopes["scope-hook-A"]?.fallbackPorts).toContain(conflictFallbackPort);
+    expect(savedWithB.scopes["scope-hook-B"]?.port).toBe(serverB.httpPort);
+    await serverB.close();
+
+    // 4. Restart Scope A (A -> B -> A) -> cleanly rebinds BOTH its original `portA` AND its conflict-era `conflictFallbackPort` (S2.33)!
+    const restoredA = makeScoped("scope-hook-A");
+    servers.push(restoredA);
+    await restoredA.start();
+    expect(restoredA.httpPort).toBe(portA);
+    expect(restoredA.httpPorts).toContain(portA);
+    expect(restoredA.httpPorts).toContain(conflictFallbackPort);
+    expect(restoredA.httpPortConflict).toBeNull();
+    await restoredA.close();
+  });
+
+  it("discards and closes a paused scope-A HookServer start when bridge switches to scope B mid-startup (S2.33)", async () => {
+    let releaseStartA!: () => void;
+    let startACalled!: () => void;
+    const startAGate = new Promise<void>((resolve) => { releaseStartA = resolve; });
+    const startAStarted = new Promise<void>((resolve) => { startACalled = resolve; });
+    const created: Array<{ scopeKey: string; closed: boolean; server: HookServer }> = [];
+
+    const bridge = new CliAgentBridge({
+      dir,
+      hookSocketDir: dir,
+      pluginDir: PLUGIN,
+      claudeDirs: [path.join(dir, "claude")],
+      codexHomes: [path.join(dir, "codex")],
+      zcodeHomes: [path.join(dir, "zcode")],
+      agyDir: path.join(dir, "agy"),
+      homedir: dir,
+      resolveCli: async () => null,
+      housekeeping: false,
+      sweepHerdrCores: false,
+      createHookServer: (opts) => {
+        const real = new HookServer({ ...opts, enableHttpFallback: false });
+        const rec = { scopeKey: real.scopeKey, closed: false, server: real };
+        created.push(rec);
+        const origStart = real.start.bind(real);
+        const origClose = real.close.bind(real);
+        real.close = async () => {
+          rec.closed = true;
+          await origClose();
+        };
+        if (created.length === 1) {
+          real.start = async () => {
+            startACalled();
+            await startAGate;
+            await origStart();
+          };
+        }
+        return real;
+      },
+    });
+    try {
+      bridge.setScope("https://core-a.test", "core-A", { deviceId: "dev-A" });
+      // Trigger async ensureHooks() for scope A via link() and wait until A's start() pauses.
+      bridge.link({ json: () => true, binary: () => true });
+      await startAStarted;
+      expect(created).toHaveLength(1);
+
+      // Switch to scope B BEFORE scope A's HookServer.start() finishes!
+      bridge.setScope("https://core-b.test", "core-B", { deviceId: "dev-B" });
+      bridge.link({ json: () => true, binary: () => true });
+      await until(() => created.length === 2, "scope B hook server constructed");
+
+      // Release scope A's paused start() and verify A's server is closed and NEVER committed to B.
+      releaseStartA();
+      await until(() => created[0]!.closed, "stale scope A hook server closed");
+      expect(created[0]!.scopeKey).not.toBe(created[1]!.scopeKey);
+      expect(created[1]!.closed).toBe(false);
+    } finally {
+      await bridge.detach();
+    }
+  });
+
+  it("reuses persisted fallback ports on repeated conflicts, preserves >8 fallbacks without eviction, and refuses unpersisted HTTP ports (S2.33)", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    const makeScoped = (scopeKey: string, stateDir = dir) =>
+      new HookServer({
+        dir: stateDir,
+        socketDir: dir,
+        platform: "win32",
+        enableHttpFallback: true,
+        rebindDelaysMs: [0],
+        portRanges: async () => ({ dynamic: { start: 49_152, end: 65_535 }, excluded: [] }),
+        scopeKey,
+        emit,
+        turns,
+        active: () => true,
+        linked: () => true,
+        isLive: (ref) => ref === REF,
+      });
+
+    // 1. Seed a primary port and 9 distinct historical fallback ports -> none of the 9 (including the 1st!) may be truncated!
+    const blockerPrimary = net.createServer();
+    await new Promise<void>((resolve) => blockerPrimary.listen(0, "127.0.0.1", () => resolve()));
+    const primaryPort = (blockerPrimary.address() as net.AddressInfo).port;
+    const reserveSockets: net.Server[] = [];
+    const historicalFallbacks: number[] = [];
+    try {
+      for (let i = 0; i < 9; i += 1) {
+        const s = net.createServer();
+        await new Promise<void>((resolve) => s.listen(0, "127.0.0.1", () => resolve()));
+        historicalFallbacks.push((s.address() as net.AddressInfo).port);
+        reserveSockets.push(s);
+      }
+      // Close all 9 reserved fallback ports so HookServer can rebind them.
+      for (const s of reserveSockets) await new Promise<void>((resolve) => s.close(() => resolve()));
+      reserveSockets.length = 0;
+
+      const stateFile = path.join(dir, "hook-http.json");
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 2,
+          scopes: {
+            "scope-many-fb": {
+              port: primaryPort,
+              updatedAt: Date.now(),
+              fallbackPorts: historicalFallbacks,
+            },
+          },
+        }),
+      );
+
+      // Start while primaryPort is STILL occupied -> MUST reuse an existing registered fallback port (NOT allocate a brand-new one)
+      // AND rebind ALL 9 historical fallbacks including the very first one!
+      const s1 = makeScoped("scope-many-fb");
+      servers.push(s1);
+      await s1.start();
+      expect(historicalFallbacks).toContain(s1.httpPort!);
+      expect(s1.httpPorts).toContain(historicalFallbacks[0]!);
+      for (const fb of historicalFallbacks) {
+        expect(s1.httpPorts).toContain(fb);
+      }
+      await s1.close();
+
+      // 2. Persistence write failure: if `hook-http.json` is an existing directory so rename fails,
+      //    HookServer MUST NOT publish an unpersisted HTTP fallback port!
+      const badDir = mkdtempSync(path.join(os.tmpdir(), "nexbot-hooks-ro-"));
+      try {
+        mkdirSync(path.join(badDir, "hook-http.json"), { recursive: true });
+        const unpersisted = makeScoped("scope-unpersisted", badDir);
+        servers.push(unpersisted);
+        await unpersisted.start();
+        expect(unpersisted.httpPort).toBeNull();
+        expect(unpersisted.httpUrl).toBeNull();
+        await unpersisted.close();
+      } finally {
+        rmSync(badDir, { recursive: true, force: true });
+      }
+    } finally {
+      for (const s of reserveSockets) await new Promise<void>((resolve) => s.close(() => resolve()));
+      await new Promise<void>((resolve) => blockerPrimary.close(() => resolve()));
+    }
+  });
+
+  it("keeps HTTP fallback disabled by default on non-Windows platforms when enableHttpFallback is omitted (S2.39)", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    const unixOnly = new HookServer({
+      dir,
+      socketDir: dir,
+      platform: "linux",
+      scopeKey: "scope-linux-default",
+      emit,
+      turns,
+      active: () => true,
+      linked: () => true,
+      isLive: (ref) => ref === REF,
+    });
+    servers.push(unixOnly);
+    await unixOnly.start();
+    expect(unixOnly.httpPort).toBeNull();
+    expect(unixOnly.httpUrl).toBeNull();
+    await unixOnly.close();
+  });
+
+  it("resolves all open pending approval cards with by='gone' via resolveAllAsGone()", async () => {
+    const r = await started();
+    const conn = talk(r.server.pipe, permission(r.server.tokenFor(REF), BASH));
+    const request = await until(() => r.requests()[0], "cli.request");
+    expect(r.server.pendingCount).toBe(1);
+
+    const closed = r.server.resolveAllAsGone();
+    expect(closed).toBe(1);
+    expect(r.server.pendingCount).toBe(0);
+    expect(await conn.reply).toEqual({ v: 1, decision: "pass" });
+    expect(r.messages.at(-1)).toEqual({ type: "cli.request.resolved", id: request.id, by: "gone" });
+  });
+});
+
+describe("Stage 3 endpoint reclamation & collaborative write idempotency (R09)", () => {
+  it("reports HookServer endpointStatus reclaimed=true on exact HTTP port rebind and reclaimed=false on squatter conflict", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    const makeScoped = () =>
+      new HookServer({
+        dir,
+        socketDir: dir,
+        platform: "win32",
+        scopeKey: "scope-ep-reclaim",
+        enableHttpFallback: true,
+        emit,
+        turns,
+        active: () => true,
+        linked: () => true,
+        isLive: (ref) => ref === REF,
+      });
+
+    const first = makeScoped();
+    servers.push(first);
+    await first.start();
+    const savedPort = first.httpPort!;
+    expect(savedPort).toBeGreaterThan(0);
+    expect(first.endpointStatus()).toMatchObject({ listening: true, actualHttpPort: savedPort, reclaimed: true });
+    await first.close();
+
+    // Restart with port free -> exact port reclaimed!
+    const second = makeScoped();
+    servers.push(second);
+    await second.start();
+    expect(second.endpointStatus()).toMatchObject({
+      listening: true,
+      actualHttpPort: savedPort,
+      expectedHttpPort: savedPort,
+      reclaimed: true,
+    });
+    await second.close();
+
+    // Occupy savedPort -> restart falls back and MUST report reclaimed=false so coordinator refuses silent cutover!
+    const squatter = net.createServer();
+    await new Promise<void>((resolve) => squatter.listen(savedPort, "127.0.0.1", resolve));
+    try {
+      const third = makeScoped();
+      servers.push(third);
+      await third.start();
+      const status = third.endpointStatus();
+      expect(status.listening).toBe(true);
+      expect(status.expectedHttpPort).toBe(savedPort);
+      expect(status.actualHttpPort).not.toBe(savedPort);
+      expect(status.reclaimed).toBe(false);
+      await third.close();
+    } finally {
+      await new Promise<void>((resolve) => squatter.close(() => resolve()));
+    }
+  });
+
+  it("hook.mjs retries retryable pre-write/server-retryable errors with invariant requestId and NEVER auto-retries after write-out (R09)", async () => {
+    const runHook = (pipePath: string, token: string, extraEnv: Record<string, string> = {}) =>
+      new Promise<{ code: number; stdout: string }>((resolve) => {
+        const child = spawn(process.execPath, [HOOK, "permission"], {
+          env: { ...process.env, NEXBOT_HOOK_PIPE: pipePath, NEXBOT_HOOK_TOKEN: token, NEXBOT_HOOK_TIMEOUT_MS: "2500", ...extraEnv },
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        let stdout = "";
+        child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
+        child.on("close", (code) => resolve({ code: code ?? 1, stdout }));
+        child.stdin.end(JSON.stringify(BASH));
+      });
+
+    // 1. Server replies `{ retryable: true }` first, then `{ decision: "allow" }` -> same `requestId` across retries!
+    const pipeRetry = process.platform === "win32"
+      ? `\\\\.\\pipe\\nex-hook-s3-retry-${process.pid}-${Date.now()}`
+      : path.join(dir, "retry.sock");
+    const seenRequestIds: string[] = [];
+    const retryServer = net.createServer((socket) => {
+      let buf = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        buf += chunk;
+        const nl = buf.indexOf("\n");
+        if (nl < 0) return;
+        const msg = JSON.parse(buf.slice(0, nl)) as { requestId?: string };
+        if (msg.requestId) seenRequestIds.push(msg.requestId);
+        if (seenRequestIds.length === 1) {
+          socket.end(JSON.stringify({ v: 1, retryable: true }) + "\n");
+        } else {
+          socket.end(JSON.stringify({ v: 1, decision: "allow" }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>((resolve) => retryServer.listen(pipeRetry, resolve));
+    try {
+      const res = await runHook(pipeRetry, "tok-retry");
+      expect(res.code).toBe(0);
+      expect(seenRequestIds).toHaveLength(2);
+      expect(seenRequestIds[0]).toBe(seenRequestIds[1]);
+      expect(JSON.parse(res.stdout)).toMatchObject({
+        hookSpecificOutput: { decision: { behavior: "allow" } },
+      });
+    } finally {
+      await new Promise<void>((resolve) => retryServer.close(() => resolve()));
+    }
+
+    // 2. Post-write disconnect: server receives written payload and destroys socket -> ZERO automatic retry!
+    const pipeDrop = process.platform === "win32"
+      ? `\\\\.\\pipe\\nex-hook-s3-drop-${process.pid}-${Date.now()}`
+      : path.join(dir, "drop.sock");
+    let dropHits = 0;
+    const dropServer = net.createServer((socket) => {
+      let buf = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        buf += chunk;
+        if (buf.includes("\n")) {
+          dropHits += 1;
+          socket.destroy();
+        }
+      });
+    });
+    await new Promise<void>((resolve) => dropServer.listen(pipeDrop, resolve));
+    try {
+      const res = await runHook(pipeDrop, "tok-drop");
+      expect(res.code).toBe(0);
+      expect(res.stdout.trim()).toBe("");
+      expect(dropHits).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => dropServer.close(() => resolve()));
+    }
+  });
+
+  it("nex.mjs retries HTTP 503 with invariant requestId within budget, and returns explicit unknown (exit 2) with ZERO blind retry after post-write drop (R09)", async () => {
+    const teamPaths = ensureTeamBin(dir, process.execPath);
+    const nexScript = path.join(teamPaths.binDir, "nex.mjs");
+
+    const runNex = (httpUrl: string, args: string[]) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(process.execPath, [nexScript, ...args], {
+          env: {
+            ...process.env,
+            NEX_HTTP: httpUrl,
+            NEX_SESSION: "tok-team",
+            NEX_PIPE: "",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (c) => { stdout += c.toString("utf8"); });
+        child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+        child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+      });
+
+    // 1. Pre-execution HTTP 503 `{ retryable: true }` -> retries with exact same `requestId` and succeeds on attempt 2!
+    const retryIds: string[] = [];
+    const retryHttp = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { requestId?: string };
+        if (body.requestId) retryIds.push(body.requestId);
+        if (retryIds.length === 1) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "draining", data: { retryable: true } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, text: "已送达", requestId: body.requestId }));
+      });
+    });
+    await new Promise<void>((resolve) => retryHttp.listen(0, "127.0.0.1", resolve));
+    const retryAddr = retryHttp.address();
+    if (!retryAddr || typeof retryAddr === "string") throw new Error("bad addr");
+    try {
+      const okRes = await runNex(`http://127.0.0.1:${retryAddr.port}`, ["send", "agy-1", "--text", "hello"]);
+      expect(okRes.code).toBe(0);
+      expect(okRes.stdout).toContain("已送达");
+      expect(retryIds).toHaveLength(2);
+      expect(retryIds[0]).toBe(retryIds[1]);
+    } finally {
+      await new Promise<void>((resolve) => retryHttp.close(() => resolve()));
+    }
+
+    // 2. Post-write disconnect: server receives body and destroys socket -> ZERO automatic retry, exit code 2, explicit `unknown` + `requestId`!
+    const dropIds: string[] = [];
+    const dropHttp = http.createServer((req) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { requestId?: string };
+        if (body.requestId) dropIds.push(body.requestId);
+        req.socket.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => dropHttp.listen(0, "127.0.0.1", resolve));
+    const dropAddr = dropHttp.address();
+    if (!dropAddr || typeof dropAddr === "string") throw new Error("bad addr");
+    try {
+      const unkJsonRes = await runNex(`http://127.0.0.1:${dropAddr.port}`, ["send", "agy-1", "--text", "do-not-dup", "--json"]);
+      expect(dropIds).toHaveLength(1);
+      expect(unkJsonRes.code).toBe(2);
+      expect(JSON.parse(unkJsonRes.stdout)).toMatchObject({
+        ok: false,
+        status: "unknown",
+        uncertain: true,
+        requestId: dropIds[0]!,
+      });
+
+      const unkTextRes = await runNex(`http://127.0.0.1:${dropAddr.port}`, ["send", "agy-1", "--text", "do-not-dup-text"]);
+      expect(dropIds).toHaveLength(2);
+      expect(unkTextRes.code).toBe(2);
+      expect(unkTextRes.stderr).toContain("操作结果未知");
+      expect(unkTextRes.stderr).toContain(dropIds[1]!);
+    } finally {
+      await new Promise<void>((resolve) => dropHttp.close(() => resolve()));
+    }
+  });
+});
+
+describe("Stage B1 native token isolation and pipe/HTTP parity", () => {
+  function postJson(url: string, token: string, payload: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(url);
+      const raw = JSON.stringify(payload);
+      const req = http.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: parsed.pathname,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Length": Buffer.byteLength(raw),
+            Authorization: `Bearer ${token}`,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            try {
+              resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> });
+            } catch (error) {
+              reject(error);
+            }
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end(raw);
+    });
+  }
+
+  it("isolates native tokens from managed tokens, enforces command/source allowlists identically on pipe and HTTP, and revokes on linkLost/rotation", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    const nativeCalls: Array<{ command: string; source: string }> = [];
+    const managedCalls: string[] = [];
+    let holdPromise: Promise<void> | null = null;
+
+    const server = new HookServer({
+      dir,
+      socketDir: dir,
+      enableHttpFallback: true,
+      emit,
+      turns,
+      active: () => true,
+      linked: () => true,
+      isLive: (ref) => ref === REF,
+      teamCall: async (_ref, command) => {
+        managedCalls.push(command);
+        return { ok: true, text: `managed:${command}` };
+      },
+      nativeCall: async (command, _args, caller, ctx) => {
+        if (holdPromise) await holdPromise;
+        if (!ctx.isTokenValid()) return { ok: false, error: "token rotated" };
+        nativeCalls.push({ command, source: caller.source });
+        return { ok: true, text: `native:${caller.source}:${command}` };
+      },
+    });
+    servers.push(server);
+    await server.start();
+
+    const nativeToken = server.issueNativeToken();
+    const managedToken = server.sessionTokenFor(REF);
+    expect(nativeToken).toMatch(/^native\.[0-9a-f]{64}$/);
+    expect(server.refForSession(nativeToken)).toBeNull();
+    expect(server.refForSession(managedToken)).toBe(REF);
+    expect(server.httpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+    const cliCaller = { source: "cli", pid: 2222, ppid: 1111 };
+    const hookCaller = { source: "codex-hook", pid: 2222, ppid: 1111, hints: { codexThreadId: "019a0000-0000-7000-8000-000000000001" } };
+
+    // Valid native call works identically over pipe and HTTP.
+    const pipeOk = await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "devices", args: {}, caller: cliCaller }).reply;
+    expect(pipeOk).toMatchObject({ ok: true, text: "native:cli:devices" });
+    const httpOk = await postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "status", args: {}, caller: cliCaller });
+    expect(httpOk).toMatchObject({ status: 200, body: { ok: true, text: "native:cli:status" } });
+
+    // `pull` / `pull-ack` accepted ONLY for hook sources, rejected for cli/codex-mcp/managed tokens.
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "pull", args: {}, caller: hookCaller }).reply).toMatchObject({ ok: true, text: "native:codex-hook:pull" });
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "pull", args: {}, caller: cliCaller }).reply).toMatchObject({ ok: false });
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: managedToken, command: "pull", args: {} }).reply).toMatchObject({ ok: false });
+    expect(managedCalls).toEqual([]);
+
+    // Forged `args.ref` / `args.native` / `caller.ref` rejected on both transports.
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: nativeToken, command: "devices", args: { ref: REF }, caller: cliCaller }).reply).toMatchObject({ ok: false });
+    expect(await postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "devices", args: { native: true }, caller: cliCaller })).toMatchObject({ body: { ok: false } });
+    expect(await postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "devices", args: {}, caller: { ...cliCaller, ref: REF } })).toMatchObject({ body: { ok: false } });
+
+    // Native token rejected on non-team endpoints over both pipe and HTTP.
+    for (const kind of ["secret", "todo", "memory", "kb"] as const) {
+      expect(await talk(server.pipe, { v: 1, kind, token: nativeToken, command: "list", args: {} }).reply).toMatchObject({ ok: false });
+      expect((await postJson(`${server.httpUrl}/${kind}`, nativeToken, { v: 1, kind, command: "list", args: {} })).status).toBe(401);
+    }
+
+    // Async token rotation invalidates an in-flight native call.
+    const releaseHold: { fn?: () => void } = {};
+    holdPromise = new Promise<void>((resolve) => { releaseHold.fn = resolve; });
+    const pendingRotated = postJson(`${server.httpUrl}/team`, nativeToken, { v: 1, kind: "team", command: "devices", args: {}, caller: cliCaller });
+    await wait(20);
+    const rotatedToken = server.issueNativeToken();
+    expect(rotatedToken).not.toBe(nativeToken);
+    releaseHold.fn?.();
+    holdPromise = null;
+    expect((await pendingRotated).body.ok).toBe(false);
+
+    // `linkLost()` immediately revokes the current native token.
+    server.linkLost();
+    expect(await talk(server.pipe, { v: 1, kind: "team", token: rotatedToken, command: "devices", args: {}, caller: cliCaller }).reply).toMatchObject({ ok: false });
+    expect((await postJson(`${server.httpUrl}/team`, rotatedToken, { v: 1, kind: "team", command: "devices", args: {}, caller: cliCaller })).status).toBe(401);
+    expect(nativeCalls).toEqual([
+      { command: "devices", source: "cli" },
+      { command: "status", source: "cli" },
+      { command: "pull", source: "codex-hook" },
+    ]);
+  });
+
+  it("preserves uncertain/unknown with requestId on mid-flight mutating writes when token invalidates, while keeping pre-dispatch failures non-uncertain", async () => {
+    const messages: DeviceCliMessage[] = [];
+    const emit = (message: DeviceCliMessage) => { messages.push(message); return true; };
+    const turns = new TurnTracker(emit);
+    let mode: "uncertain" | "mutating_ok" | "pre_dispatch_fail" = "uncertain";
+    let pendingGate: Promise<void> | null = null;
+
+    const server = new HookServer({
+      dir,
+      socketDir: dir,
+      enableHttpFallback: true,
+      emit,
+      turns,
+      active: () => true,
+      linked: () => true,
+      isLive: (ref) => ref === REF,
+      nativeCall: async (_command, _args, _caller, ctx) => {
+        if (pendingGate) await pendingGate;
+        if (mode === "uncertain") {
+          return {
+            ok: false,
+            status: "unknown",
+            uncertain: true,
+            requestId: ctx.requestId,
+            error: "设备与 Core 断开连接，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态",
+          };
+        }
+        if (mode === "mutating_ok") {
+          return { ok: true, text: "SENSITIVE_CORE_PAYLOAD", requestId: ctx.requestId };
+        }
+        return { ok: false, requestId: ctx.requestId, error: "身份查验阶段已中止" };
+      },
+    });
+    servers.push(server);
+    await server.start();
+
+    const cliCaller = { source: "cli", pid: 2222, ppid: 1111 };
+
+    // 1. In-flight Core write interrupted by `linkLost()`: preserves `status: "unknown"`, `uncertain: true`, `requestId`, HTTP 200 (never 503 / "请重试").
+    const tok1 = server.issueNativeToken();
+    const gate1: { release?: () => void } = {};
+    pendingGate = new Promise<void>((resolve) => { gate1.release = resolve; });
+    mode = "uncertain";
+    const req1 = postJson(`${server.httpUrl}/team`, tok1, {
+      v: 1,
+      kind: "team",
+      requestId: "req-uncertain-1",
+      command: "start",
+      args: { agent: "codex", title: "t", body: "b" },
+      caller: cliCaller,
+    });
+    await wait(20);
+    server.linkLost();
+    gate1.release?.();
+    pendingGate = null;
+    const res1 = await req1;
+    expect(res1.status).toBe(200);
+    expect(res1.body).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-uncertain-1" });
+    expect(String(res1.body.error)).toContain("请勿重复派发");
+    expect(String(res1.body.error)).not.toContain("请重试");
+
+    // 2. Mutating write returned `ok: true` right as token rotated: strips sensitive payload, returns sanitized `unknown` + `uncertain` + `requestId`.
+    const tok2 = server.issueNativeToken();
+    const gate2: { release?: () => void } = {};
+    pendingGate = new Promise<void>((resolve) => { gate2.release = resolve; });
+    mode = "mutating_ok";
+    const req2 = talk(server.pipe, {
+      v: 1,
+      kind: "team",
+      token: tok2,
+      requestId: "req-mutating-2",
+      command: "send",
+      args: { worker: "codex-1", body: "hi" },
+      caller: cliCaller,
+    }).reply;
+    await wait(20);
+    server.issueNativeToken();
+    gate2.release?.();
+    pendingGate = null;
+    const res2 = await req2;
+    expect(res2).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-mutating-2" });
+    expect(JSON.stringify(res2)).not.toContain("SENSITIVE_CORE_PAYLOAD");
+    expect(String(res2?.error)).not.toContain("请重试");
+
+    // 3. Pre-dispatch failure before reaching Core returns ordinary failure (no `uncertain`, no `status: "unknown"`, no `retryable`).
+    const tok3 = server.issueNativeToken();
+    const gate3: { release?: () => void } = {};
+    pendingGate = new Promise<void>((resolve) => { gate3.release = resolve; });
+    mode = "pre_dispatch_fail";
+    const req3 = postJson(`${server.httpUrl}/team`, tok3, {
+      v: 1,
+      kind: "team",
+      requestId: "req-pre-3",
+      command: "start",
+      args: { agent: "codex", title: "t", body: "b" },
+      caller: cliCaller,
+    });
+    await wait(20);
+    server.linkLost();
+    gate3.release?.();
+    pendingGate = null;
+    const res3 = await req3;
+    expect(res3.status).toBe(200);
+    expect(res3.body).toMatchObject({ ok: false, requestId: "req-pre-3" });
+    expect(res3.body.uncertain).toBeUndefined();
+    expect(res3.body.status).toBeUndefined();
+    expect(String(res3.body.error)).toContain("请求未发出");
   });
 });

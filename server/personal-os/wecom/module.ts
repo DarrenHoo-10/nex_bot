@@ -3,7 +3,7 @@ import { randomInt } from "node:crypto";
 import { looksSecret, maskText } from "../../../shared/secrets.ts";
 import type { WecomAppView, WecomState } from "../../../shared/personal-connectors.ts";
 import type { AgentModule } from "../agents.ts";
-import { appOnlyApproval, channelOrigin } from "../channel-tasks.ts";
+import { appOnlyApproval, channelOrigin, rememberNativeChannelContext } from "../channel-tasks.ts";
 import { attachmentLimit, ChatFiles } from "../chat-files.ts";
 import type { TaskRuntime } from "../runtime.ts";
 import { canonical, hash, id, now, optionalText, text, type CoreStore, type Row } from "../store.ts";
@@ -88,7 +88,7 @@ export class WecomModule {
   save(data: Data) {
     const app = data.id ? this.checked(data) : undefined;
     const botId = text(data.botId ?? app?.bot_id, 100);
-    if (!this.store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", botId, this.store.workspace, this.store.owner)) throw new Error("助手不存在");
+    if (!this.store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", botId, this.store.workspace, this.store.owner)) throw new Error("助手不存在");
     const name = optionalText(data.name ?? app?.name, 80) || null;
     const secret = optionalText(data.secret, 512);
     const wecomBotId = text(data.wecomBotId ?? app?.wecom_bot_id, 128);
@@ -303,6 +303,14 @@ export class WecomModule {
     const taskId = this.store.accept(conversationId, content, clientId);
     if (!reuse) this.store.insert('personal_wecom_task_origins', { task_id: taskId, connector_id: app.connector_id, bot_id: botId,
       receiver_generation: app.receiver_generation, chat_id: msg.chatId, chat_type: msg.chatType, sender_userid: msg.sender });
+    rememberNativeChannelContext(this.store, { taskId }, {
+      channel: 'wecom',
+      chatType: msg.chatType === 'group' ? 'group' : 'p2p',
+      chatId: msg.chatId,
+      senderId: msg.sender,
+      messageId: msg.messageId,
+      timestampMs: now(),
+    });
     const messageId = this.agents.publish(botId, 'user', 'message', content, `agent-input:${botId}:${clientId}`, taskId);
     if (!messageId) throw new Error('企业微信消息未被接收');
     if (!reuse) this.store.insert('agent_task_links', { task_id: taskId, bot_id: botId, origin: 'owner', source_key: `owner-task:${taskId}` });

@@ -8,6 +8,7 @@ import {
   processStartTimes,
   resetProcessStartCache,
   sameProcessStart,
+  warmWindowsCodexLocks,
   type CommandRunner,
 } from "./liveness.ts";
 
@@ -110,6 +111,36 @@ describe("sameProcessStart", () => {
 });
 
 describe("codexWriter", () => {
+  it("discards a recycled Windows PID only with positive start-time evidence and no recent rollout", async () => {
+    const locks = path.join(dir, "thread-writer-locks");
+    mkdirSync(locks);
+    const now = Date.now();
+    const old = new Date(now - 3_600_000);
+    for (const id of ["old", "current"]) {
+      const file = path.join(locks, id + ".lock");
+      writeFileSync(file, JSON.stringify({ pid: process.pid }));
+      if (id === "old") utimesSync(file, old, old);
+    }
+    const options = { platform: "win32" as const, rolloutMtimeMs: old.getTime() };
+    await warmWindowsCodexLocks(dir, ["old"], async () => ({ code: 1, stdout: "" }));
+    expect(codexWriter(dir, "old", options)).toBe("yes");
+    resetProcessStartCache();
+    const start = BigInt(now - 60_000 + 11_644_473_600_000) * 10_000n;
+    let calls = 0;
+    await warmWindowsCodexLocks(dir, ["old", "current"], async () => {
+      calls++;
+      return { code: 0, stdout: `${process.pid} ${start}\r\n` };
+    });
+    expect(calls).toBe(1);
+    expect(codexWriter(dir, "old", options)).toBe("no");
+    expect(codexWriter(dir, "old", { ...options, rolloutMtimeMs: now })).toBe("yes");
+    expect(codexWriter(dir, "old", { platform: "linux" })).toBe("yes");
+    expect(codexWriter(dir, "current", options)).toBe("yes");
+    // A new owner may re-create the lock while the process lookup is in flight.
+    writeFileSync(path.join(locks, "old.lock"), String(process.pid));
+    expect(codexWriter(dir, "old", options)).toBe("yes");
+  });
+
   it("is yes when the lock file names a live pid and no when the pid is gone", () => {
     mkdirSync(path.join(dir, "thread-writer-locks"));
     writeFileSync(path.join(dir, "thread-writer-locks", "t1.lock"), JSON.stringify({ pid: process.pid }));

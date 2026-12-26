@@ -3,10 +3,15 @@ import NexClientKit
 
 /// Shared look of the iOS screens, following the narrow layout of the web UI.
 extension WorkspaceStore {
-    func appearance(of bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
+    func appearance(of bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, firstID: firstCreatedBotID) }
 
     func companionState(of botID: String) -> CompanionState {
-        CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection != .resyncing)
+        if let bot = bot(botID), bot.isExternalBot {
+            if connection == .resyncing { return .offline }
+            if bot.externalWakeStatus == "failed" { return .failed }
+            if isWaitingExternalReply(botID: botID) { return .thinking }
+        }
+        return CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID && !$0.isExternalGroup }, connected: connection != .resyncing)
     }
 
     /// `animated: nil` follows the web sidebar: move only while thinking or working. Detail passes `true`.
@@ -25,14 +30,14 @@ private struct WorkspaceAgentAvatar: View {
     }
 }
 
-/// The signed-in account's display name from Core (`/api/auth/status`).
+/// The signed-in account's display name or custom nickname from Core.
 @MainActor func accountName(_ workspace: WorkspaceStore) -> String {
-    workspace.account?.displayName ?? "NexorAI 账号"
+    resolvedNickname(workspace)
 }
 
 extension View {
     func cardStyle(radius: CGFloat = IOSToneRadius.lg, stroke: Color = Theme.hairline) -> some View {
-        modifier(IOSToneCardSurface(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), stroke: stroke))
+        modifier(CardSurface(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), stroke: stroke))
     }
 }
 
@@ -50,10 +55,10 @@ struct PillButtonStyle: ButtonStyle {
         let pressed = configuration.isPressed && isEnabled
         configuration.label
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(primary ? Theme.onInk : danger ? Theme.danger : Theme.foreground)
+            .foregroundStyle(primary ? Theme.primaryForeground : danger ? Theme.danger : Theme.foreground)
             .padding(.horizontal, 16).padding(.vertical, 8)
             .background(
-                primary ? Theme.ink : danger ? Theme.danger.opacity(0.10) : Theme.secondary,
+                primary ? Theme.primary : danger ? Theme.danger.opacity(0.10) : Theme.secondary,
                 in: shape
             )
             .overlay {

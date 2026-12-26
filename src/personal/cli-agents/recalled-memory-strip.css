@@ -1,0 +1,318 @@
+/* Detached pre-reply disclosure strip for automatically recalled NexBot memories (Scheme B).
+   Sits left-aligned between the user's bubble and the assistant's reply so the user bubble
+   holds only the user's own words. */
+
+.cli-app .na-memory-recall {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  margin: -4px 0 -4px;
+}
+
+.na-stage .cli-app .na-memory-recall {
+  margin: -10px 0 -8px;
+}
+
+.cli-app .na-memory-recall-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 10px 4px 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--na-muted, var(--muted-foreground));
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cli-app .na-memory-recall-toggle:hover,
+.cli-app .na-memory-recall-toggle[aria-expanded="true"] {
+  background: var(--na-hover, var(--wash, rgba(0, 0, 0, 0.045)));
+  color: var(--na-ink, var(--foreground));
+}
+
+.cli-app .na-memory-recall-toggle:focus-visible {
+  outline: 2px solid var(--na-accent, var(--foreground));
+  outline-offset: 1px;
+}
+
+.cli-app .na-memory-recall-icon,
+.cli-app .na-memory-recall-label,
+.cli-app .na-memory-recall-chev {
+  flex: none;
+}
+
+.cli-app .na-memory-recall-preview {
+  min-width: 0;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  color: var(--na-muted, var(--muted-foreground));
+}
+
+.cli-app .na-memory-recall-chev {
+  opacity: 0.7;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cli-app .na-memory-recall-toggle[aria-expanded="true"] .na-memory-recall-chev {
+  transform: rotate(90deg);
+}
+
+.cli-app .na-memory-recall-card {
+  width: 100%;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--na-line, var(--border));
+  background: color-mix(in srgb, var(--na-canvas, var(--background)) 62%, var(--na-paper, var(--card)));
+  overflow: hidden;
+}
+
+.cli-app .na-memory-recall-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--na-line, var(--border));
+  background: color-mix(in srgb, var(--na-inset, var(--secondary)) 42%, var(--na-paper, var(--card)));
+  color: var(--na-muted, var(--muted-foreground));
+  font-size: 12.5px;
+}
+
+.cli-app .na-memory-recall-heading {
+  font-weight: 600;
+  color: var(--na-ink, var(--foreground));
+}
+
+.cli-app .na-memory-recall-scope {
+  font-size: 12px;
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--na-ink, var(--foreground)) 7%, transparent);
+  color: var(--na-muted, var(--muted-foreground));
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cli-app .na-memory-recall-raw-btn {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--na-muted, var(--muted-foreground));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cli-app .na-memory-recall-raw-btn:hover,
+.cli-app .na-memory-recall-raw-btn[aria-pressed="true"] {
+  background: var(--na-inset, var(--secondary));
+  color: var(--na-ink, var(--foreground));
+}
+
+.cli-app .na-memory-recall-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.cli-app .na-memory-recall-row {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 38px 10px 12px;
+  border-bottom: 1px solid var(--na-line, var(--border));
+  transition: background-color 110ms ease;
+}
+
+.cli-app .na-memory-recall-row:last-child {
+  border-bottom: 0;
+}
+
+.cli-app .na-memory-recall-row:hover {
+  background: color-mix(in srgb, var(--na-inset, var(--secondary)) 35%, transparent);
+}
+
+.cli-app .na-memory-recall-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cli-app .na-memory-kind {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 6.5px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  background: color-mix(in srgb, var(--na-ink, var(--foreground)) 7%, transparent);
+  color: var(--na-muted, var(--muted-foreground));
+}
+
+.cli-app .na-memory-kind[data-kind="decision"] {
+  background: rgba(47, 111, 219, 0.11);
+  color: #2258b8;
+}
+
+.cli-app .na-memory-kind[data-kind="rule"] {
+  background: rgba(169, 106, 0, 0.11);
+  color: #8f5800;
+}
+
+.cli-app .na-memory-kind[data-kind="lesson"] {
+  background: rgba(209, 41, 61, 0.09);
+  color: #b82336;
+}
+
+.cli-app .na-memory-kind[data-kind="kb"] {
+  background: rgba(18, 128, 92, 0.11);
+  color: #0f6f50;
+}
+
+:root[data-dark="1"] .cli-app .na-memory-kind[data-kind="decision"],
+[data-dark="1"] .cli-app .na-memory-kind[data-kind="decision"] {
+  background: rgba(124, 168, 255, 0.16);
+  color: #9cc0ff;
+}
+
+:root[data-dark="1"] .cli-app .na-memory-kind[data-kind="rule"],
+[data-dark="1"] .cli-app .na-memory-kind[data-kind="rule"] {
+  background: rgba(242, 181, 74, 0.16);
+  color: #f5c66b;
+}
+
+:root[data-dark="1"] .cli-app .na-memory-kind[data-kind="lesson"],
+[data-dark="1"] .cli-app .na-memory-kind[data-kind="lesson"] {
+  background: rgba(255, 107, 120, 0.15);
+  color: #ff8e98;
+}
+
+:root[data-dark="1"] .cli-app .na-memory-kind[data-kind="kb"],
+[data-dark="1"] .cli-app .na-memory-kind[data-kind="kb"] {
+  background: rgba(91, 214, 160, 0.15);
+  color: #72dfb0;
+}
+
+.cli-app .na-memory-recall-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.48;
+  color: var(--na-ink, var(--foreground));
+  overflow-wrap: anywhere;
+}
+
+.cli-app .na-memory-recall-snippet {
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--na-muted, var(--muted-foreground));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cli-app .na-memory-recall-copy {
+  position: absolute;
+  top: 9px;
+  inset-inline-end: 9px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--na-paper, var(--card));
+  color: var(--na-muted, var(--muted-foreground));
+  box-shadow: 0 0 0 1px var(--na-line, var(--border));
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 110ms ease, color 110ms ease, background-color 110ms ease;
+}
+
+.cli-app .na-memory-recall-row:hover .na-memory-recall-copy,
+.cli-app .na-memory-recall-copy:focus-visible,
+.cli-app .na-memory-recall-copy[data-copied="1"] {
+  opacity: 1;
+}
+
+.cli-app .na-memory-recall-copy:hover {
+  background: var(--na-inset, var(--secondary));
+  color: var(--na-ink, var(--foreground));
+}
+
+.cli-app .na-memory-recall-copy[data-copied="1"] {
+  color: var(--success, #16a34a);
+}
+
+.cli-app .na-memory-recall-raw {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: min(260px, 40vh);
+  overflow: auto;
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--na-muted, var(--muted-foreground));
+  background: color-mix(in srgb, var(--na-inset, var(--secondary)) 45%, var(--na-paper, var(--card)));
+}
+
+/* Narrow viewports, floating mini window & touch ergonomics */
+@media (max-width: 720px) {
+  .cli-app .na-memory-recall-preview {
+    display: none;
+  }
+}
+
+.float-conversation .na-memory-recall {
+  margin: -4px 0 -4px;
+}
+
+.float-conversation .na-memory-recall-preview {
+  display: none;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .cli-app .na-memory-recall-toggle {
+    min-height: 34px;
+  }
+  .cli-app .na-memory-recall-copy {
+    opacity: 0.8;
+    width: 28px;
+    height: 28px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cli-app .na-memory-recall-chev,
+  .cli-app .na-memory-recall-toggle,
+  .cli-app .na-memory-recall-copy {
+    transition: none;
+  }
+}

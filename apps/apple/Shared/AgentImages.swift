@@ -430,6 +430,33 @@ struct AgentComposerAdd: View {
         }
         error = "图片压缩失败"
     }
+
+    static func importImages(_ urls: [URL], to images: inout [CliImageUpload], error: inout String) {
+        var firstError: String?
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let resource = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if resource?.isDirectory == true { continue }
+            let maxBytes = 32 * 1024 * 1024
+            if let size = resource?.fileSize, size > maxBytes {
+                firstError = firstError ?? "图片不能超过 32 MB"
+                continue
+            }
+            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
+                firstError = firstError ?? "无法读取所选图片"
+                continue
+            }
+            if bytes.count > maxBytes {
+                firstError = firstError ?? "图片不能超过 32 MB"
+                continue
+            }
+            var itemError = ""
+            append(name: url.lastPathComponent, bytes: bytes, to: &images, error: &itemError)
+            if !itemError.isEmpty { firstError = firstError ?? itemError }
+        }
+        if let firstError { error = firstError }
+    }
 }
 
 #if os(macOS)
@@ -601,7 +628,7 @@ private struct AgentImageDraft: View {
                     .frame(width: 18, height: 18)
                     .background(.black.opacity(0.72), in: Circle())
                     .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
-                    .contentShape(Circle().inset(by: -6))
+                    .contentShape(Circle().inset(by: -6)).hitSlop()
             }
             .chatPress(.icon)
             #if os(macOS)
@@ -629,6 +656,8 @@ struct AgentGalleryImage: Identifiable {
     let id: String
     let name: String
     let path: String
+    /// Shown beside the counter when there is more than one image.
+    var caption: String? = nil
     var initialData: Data? = nil
     var initialThumbnail: CGImage? = nil
     let load: (String) async throws -> Data
@@ -663,6 +692,7 @@ struct AgentImageMessage: View {
     var streaming = false
     var linkSentFiles = false
     var messageID: String? = nil
+    var embedded = false
     var localImages: [CliImageUpload] = []
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
@@ -822,26 +852,33 @@ struct AgentImageMessage: View {
                     photoQueueStrip(for: images)
                 }
             } else {
-                let parsedAnn = CliTranscript.parseSentAnnotations(caption)
-                let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
-                VStack(alignment: .trailing, spacing: 6) {
+                let cleanCaption = CliTranscript.stripLeadingMemoryContext(caption)
+                let parsedAnn = CliTranscript.parseSentAnnotations(cleanCaption)
+                let bodyText = parsedAnn.annotations.isEmpty ? cleanCaption : parsedAnn.text
+                let trailingLayout = !embedded
+                VStack(alignment: trailingLayout ? .trailing : .leading, spacing: 6) {
                     if !bodyText.isEmpty {
-                        AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
-                            .equatable()
-                            .padding(.horizontal, 15).padding(.vertical, 10)
-                            .background(Theme.nexAgentUserBubble, in: userBubble)
-                            .overlay(userBubble.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                        if embedded {
+                            AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles, fontSize: 13.5, lineSpacing: 3)
+                                .equatable()
+                        } else {
+                            AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
+                                .equatable()
+                                .padding(.horizontal, 15).padding(.vertical, 10)
+                                .background(Theme.nexAgentUserBubble, in: userBubble)
+                                .overlay(userBubble.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                        }
                     }
                     if !videos.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
+                        OutlineFlow(spacing: 6, trailing: trailingLayout) {
                             ForEach(videos, id: \.path) { item in
                                 mediaTile(name: item.name, path: item.path, allImages: images)
                             }
                         }
                     }
-                    photoQueueStrip(for: images, trailing: true)
+                    photoQueueStrip(for: images, trailing: trailingLayout)
                     if !split.pastes.isEmpty || !parsedAnn.annotations.isEmpty {
-                        OutlineFlow(spacing: 6, trailing: true) {
+                        OutlineFlow(spacing: 6, trailing: trailingLayout) {
                             if !split.pastes.isEmpty {
                                 AgentSentDetailsPill(symbol: "doc.text", label: "\(split.pastes.count) 段粘贴文本", count: split.pastes.count) { index in
                                     AgentSentPasteRow(text: split.pastes[index])
@@ -863,7 +900,17 @@ struct AgentImageMessage: View {
     }
 }
 
-private struct AgentSentAnnotationRow: View {
+struct ChatSentAnnotationsPill: View {
+    let annotations: [CliSentAnnotation]
+
+    var body: some View {
+        AgentSentDetailsPill(symbol: "text.bubble", label: "\(annotations.count) 条注释", count: annotations.count) { index in
+            AgentSentAnnotationRow(ann: annotations[index])
+        }
+    }
+}
+
+struct AgentSentAnnotationRow: View {
     let ann: CliSentAnnotation
 
     var body: some View {
@@ -906,7 +953,7 @@ private struct AgentSentPasteRow: View {
             } label: {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .foregroundStyle(Theme.nexAgentMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copied ? "已复制" : "复制")
@@ -914,7 +961,7 @@ private struct AgentSentPasteRow: View {
     }
 }
 
-private struct AgentSentDetailsPill<Row: View>: View {
+struct AgentSentDetailsPill<Row: View>: View {
     let symbol: String
     let label: String
     let count: Int
@@ -984,6 +1031,8 @@ private struct AgentReplyCaption: View, Equatable {
 private struct AgentUserCaptionView: View, Equatable {
     let caption: String
     let linkSentFiles: Bool
+    var fontSize: CGFloat = 15
+    var lineSpacing: CGFloat? = nil
     #if os(macOS)
     @Environment(\.agentSelectionCoordinator) private var selectionCoordinator
     @Environment(\.agentAnnotationMessageID) private var annotationMessageID
@@ -991,22 +1040,28 @@ private struct AgentUserCaptionView: View, Equatable {
     #endif
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        UTF8StringKey.equals(lhs.caption, rhs.caption) && lhs.linkSentFiles == rhs.linkSentFiles
+        UTF8StringKey.equals(lhs.caption, rhs.caption)
+            && lhs.linkSentFiles == rhs.linkSentFiles
+            && lhs.fontSize == rhs.fontSize
+            && lhs.lineSpacing == rhs.lineSpacing
     }
 
     var body: some View {
         let parts = CliTranscript.parseUserMessageParts(caption)
+        let resolvedLineSpacing = lineSpacing ?? (AgentSessionLayout.isPhone ? 6 : 4)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
             #if os(macOS)
             if let coordinator = selectionCoordinator, let messageID = annotationMessageID {
                 let attributed = AgentAttributedBuilder.sentFileAttributed(
                     caption,
-                    fontSize: 15,
-                    lineSpacing: 4,
+                    fontSize: fontSize,
+                    lineSpacing: resolvedLineSpacing,
                     ink: Theme.nexAgentInk,
                     linkSentFiles: linkSentFiles
                 )
-                let signature = (linkSentFiles ? 1 : 0) | ((colorScheme == .dark ? 1 : 0) << 1)
+                let signature = (linkSentFiles ? 1 : 0)
+                    | ((colorScheme == .dark ? 1 : 0) << 1)
+                    | (Int((fontSize * 10).rounded()) << 2)
                 AgentSelectableText(
                     messageID: messageID,
                     blockID: "user:plain",
@@ -1017,15 +1072,15 @@ private struct AgentUserCaptionView: View, Equatable {
                 )
             } else {
                 Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
-                    .font(Theme.font(15))
-                    .lineSpacing(4)
+                    .font(Theme.font(fontSize))
+                    .lineSpacing(resolvedLineSpacing)
                     .foregroundStyle(Theme.nexAgentInk)
                     .textSelection(.enabled)
             }
             #else
             Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
-                .font(Theme.font(15))
-                .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
+                .font(Theme.font(fontSize))
+                .lineSpacing(resolvedLineSpacing)
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
             #endif
@@ -1037,7 +1092,7 @@ private struct AgentUserCaptionView: View, Equatable {
                         AgentUserQuoteCard(text: text)
                             .padding(.top, Self.quoteTopPadding(at: index, in: parts))
                     case .text(let segments):
-                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles)
+                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles, fontSize: fontSize, lineSpacing: resolvedLineSpacing)
                     }
                 }
             }
@@ -1105,10 +1160,12 @@ private struct AgentUserQuoteCard: View {
 private struct AgentUserInlineText: View {
     let segments: [CliUserInlineSegment]
     let linkSentFiles: Bool
+    var fontSize: CGFloat = 15
+    var lineSpacing: CGFloat? = nil
 
     var body: some View {
         Text(attributed())
-            .lineSpacing(AgentSessionLayout.isPhone ? 6 : 4)
+            .lineSpacing(lineSpacing ?? (AgentSessionLayout.isPhone ? 6 : 4))
             .foregroundStyle(Theme.nexAgentInk)
             .textSelection(.enabled)
     }
@@ -1119,7 +1176,7 @@ private struct AgentUserInlineText: View {
             switch segment {
             case .text(let text):
                 var run = ChatLinks.sentFileText(text, enabled: linkSentFiles)
-                run.font = Theme.font(15)
+                run.font = Theme.font(fontSize)
                 result.append(run)
             case .quoteChip:
                 let needsLeadSpace: Bool
@@ -1130,7 +1187,7 @@ private struct AgentUserInlineText: View {
                 }
                 if needsLeadSpace {
                     var lead = AttributedString(" ")
-                    lead.font = Theme.font(15)
+                    lead.font = Theme.font(fontSize)
                     result.append(lead)
                 }
                 var chip = AttributedString(" ❝ 引用 ")
@@ -1146,7 +1203,7 @@ private struct AgentUserInlineText: View {
                 }
                 if needsTrailSpace {
                     var trail = AttributedString(" ")
-                    trail.font = Theme.font(14.5)
+                    trail.font = Theme.font(max(13, fontSize - 0.5))
                     result.append(trail)
                 }
             }
@@ -1520,7 +1577,7 @@ struct AgentImageViewer: View {
                 HStack(spacing: 4) {
                     Button { step(-1) } label: {
                         Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
@@ -1531,6 +1588,9 @@ struct AgentImageViewer: View {
                     #endif
                     .accessibilityLabel("上一张")
 
+                    if let caption = current?.caption {
+                        Text(caption).font(.footnote.weight(.semibold)).foregroundStyle(.white).lineLimit(1).padding(.leading, 4)
+                    }
                     Text("\(safeIndex + 1) / \(items.count)")
                         .font(.footnote.weight(.medium).monospacedDigit())
                         .foregroundStyle(.white)
@@ -1538,7 +1598,7 @@ struct AgentImageViewer: View {
 
                     Button { step(1) } label: {
                         Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
@@ -1559,7 +1619,7 @@ struct AgentImageViewer: View {
             if !saveError.isEmpty {
                 Text(saveError)
                     .font(.footnote)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.onDanger)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Theme.danger.opacity(0.92), in: Capsule())
                     .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 68 : 20)
@@ -1829,7 +1889,7 @@ private func saveAgentImage(data: Data, name: String, contentType: String? = nil
     #endif
 }
 
-private func agentPreview(_ data: Data, pixels: Int) -> CGImage? {
+func agentPreview(_ data: Data, pixels: Int) -> CGImage? {
     guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
     return CGImageSourceCreateThumbnailAtIndex(source, 0, [
         kCGImageSourceCreateThumbnailFromImageAlways: true,

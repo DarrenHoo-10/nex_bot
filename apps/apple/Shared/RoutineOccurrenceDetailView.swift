@@ -29,7 +29,7 @@ struct RoutineButtonStyle: ButtonStyle {
 /// Presentation shared by the two native scheduling surfaces.
 enum RoutineCopy {
     static let activeStatuses: Set<String> = [
-        "pending", "queued", "running", "awaiting_approval", "paused", "needs_reconciliation", "cancelling",
+        "pending", "queued", "running", "retrying", "awaiting_approval", "paused", "needs_reconciliation", "cancelling",
     ]
     static func category(_ kind: RoutineTaskKind) -> String {
         switch kind { case .reminder: "提醒我"; case .monitor: "帮我检查"; case .report: "整理汇总"; case .action: "帮我处理" }
@@ -56,6 +56,7 @@ enum RoutineCopy {
         switch raw {
         case "pending", "queued": "等待开始"
         case "running": "正在处理"
+        case "retrying": "等待重试"
         case "awaiting_approval": "等待你的确认"
         case "needs_reconciliation": "需要确认结果"
         case "cancelling": "正在停止"
@@ -251,11 +252,17 @@ struct RoutineOccurrenceDetailView: View {
         let hasResult = !summary.isEmpty || !streaming.isEmpty || !latestAssistant.isEmpty
 
         VStack(alignment: .leading, spacing: 12) {
-            Text(detail.status == "running" ? "最新进展" : "本次结果")
+            Text(detail.status == "running" ? "最新进展" : detail.status == "retrying" ? "等待重试" : "本次结果")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.muted)
-            if detail.status == "failed" {
-                FailureNotice(text: summary.isEmpty ? reason : summary)
+            if detail.status == "failed" || detail.status == "retrying" {
+                FailureNotice(text: detail.status == "retrying" ? (reason.isEmpty ? summary : reason) : (summary.isEmpty ? reason : summary))
+                if detail.status == "retrying", let retryAt = detail.occurrence.retryAt {
+                    let prefix = detail.occurrence.attempt > 0 ? "第 \(detail.occurrence.attempt)/\(detail.occurrence.maxAttempts) 次未完成，" : ""
+                    Text("\(prefix)将于 \(TimeFormat.formatTime(retryAt)) 自动重试")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                }
             } else if !summary.isEmpty {
                 MarkdownText(source: summary, fontSize: 15)
             } else if !streaming.isEmpty {
@@ -263,10 +270,10 @@ struct RoutineOccurrenceDetailView: View {
             } else if !latestAssistant.isEmpty {
                 MarkdownText(source: latestAssistant, fontSize: 15)
             }
-            if detail.status != "failed" && !reason.isEmpty && reason != summary {
+            if detail.status != "failed" && detail.status != "retrying" && !reason.isEmpty && reason != summary {
                 Text(reason).foregroundStyle(Theme.muted).textSelection(.enabled)
             }
-            if detail.status != "failed" && !hasResult && reason.isEmpty {
+            if detail.status != "failed" && detail.status != "retrying" && !hasResult && reason.isEmpty {
                 let emptyText = (detail.status == "skipped" || detail.status == "cancelled") ? "本次未执行"
                     : RoutineCopy.activeStatuses.contains(detail.status) ? "有新进展会显示在这里" : "暂无结果"
                 Text(emptyText).foregroundStyle(Theme.muted)
@@ -280,7 +287,9 @@ struct RoutineOccurrenceDetailView: View {
         VStack(alignment: .leading, spacing: 5) {
             if let date = run.scheduledAt { Text("原定时间 · \(TimeFormat.formatTime(date))") }
             if let date = run.startedAt { Text("开始时间 · \(TimeFormat.formatTime(date))") }
+            if let date = run.retryAt { Text("下次重试 · \(TimeFormat.formatTime(date))") }
             if let date = run.finishedAt { Text("完成时间 · \(TimeFormat.formatTime(date))") }
+            if run.attempt > 1 || run.status == "retrying" { Text("尝试次数 · \(run.attempt) / \(run.maxAttempts)") }
         }.font(.caption).foregroundStyle(Theme.muted)
     }
 

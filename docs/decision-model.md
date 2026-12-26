@@ -19,7 +19,7 @@ still accepts only room routing and its key check. The personal scenes use `jev-
 | Personal scene | Budget | On unavailability |
 | --- | --- | --- |
 | `groupRouting` | 6 s | Require an explicit mention; do not guess a recipient. |
-| `feishuInteraction` | 6 s | Honor explicit mentions, replies and name prefixes; no unsolicited reactions. |
+| `feishuInteraction` | 6 s | Wake the Bot for explicit mentions, replies and name prefixes; ignore other messages. |
 | `agentTranslation` | 5 s total | Use a temporary [rule decision](verification/nexagent-translation.md). |
 
 Groups and Feishu use `TYPESAFE_API_KEY` or `OMB_JEV_API_KEY`. Translation requires its own

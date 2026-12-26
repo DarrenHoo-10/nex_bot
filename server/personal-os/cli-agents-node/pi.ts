@@ -19,7 +19,7 @@ import type { CliLocalStore } from "./local-store.ts";
 import { PiCatalog, piCommands, piOutput } from "./pi-catalog.ts";
 import { installPiGuard, PI_GUARD_READY, PI_PERMISSION_PREFIX, PI_READ_ONLY_TOOLS } from "./pi-guard-extension.ts";
 import {
-  checkPiPath, forkPiHistory, PiError, piToolResult, piWriter, piWriters, readPiHistory, samePiSessionFile, scanPiHistory, type PiHistory,
+  checkPiPath, forkPiHistory, PiError, piToolResult, piWriter, piWriterPids, piWriters, readPiHistory, samePiSessionFile, scanPiHistory, type PiHistory,
 } from "./pi-native.ts";
 import { object, PiRpcClient, string, type PiObject } from "./pi-rpc.ts";
 import type { ReplacementControl } from "./regeneration.ts";
@@ -40,10 +40,13 @@ interface PiOptions {
   origin(): string;
   fetch?: typeof fetch;
   changed(): void;
-  emit(message: DeviceCliMessage): void;
+  emit(message: DeviceCliMessage): boolean | void;
+  linked?(): boolean;
   ended(id: string, turn: number, reason: CliTurnReason, error?: string): void;
   onStreamChunk(id: string, info: { model?: string; turnStartedAt: number; text: string }): void;
   onStreamDone(id: string, info: { model?: string }): void;
+  onProcessSpawned?(pid: number): void;
+  onProcessExited?(pid: number): void;
   writers?: typeof piWriters;
 }
 
@@ -185,7 +188,12 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     const all = new Map<string, LocalSession>();
     for (const [id, row] of this.native) {
       const writer = piWriter(row, this.writers, this.opt.platform);
-      all.set(id, writer ? { ...row, liveIn: "terminal", state: "idle", writerUnknown: writer === "unknown" } : row);
+      const pids = writer === "explicit" ? piWriterPids(row, this.writers, this.opt.platform) : [];
+      all.set(id, writer ? {
+        ...row, liveIn: "terminal", state: "idle",
+        ...(pids.length ? { localProcess: { pids } } : {}),
+        writerUnknown: writer === "unknown",
+      } : row);
     }
     for (const [id, s] of this.sessions) {
       const row = this.native.get(id);
@@ -193,6 +201,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       all.set(id, {
         ...row, nativeId: id, engine: "pi", configDir: this.opt.dir, cwd: s.cwd,
         transcript: s.file, liveIn: "background", sendVia: "rpc",
+        ...(s.rpc?.pid ? { localProcess: { pids: [s.rpc.pid] } } : {}),
         title: row?.title || s.title || path.basename(s.cwd) || "Pi",
         state: waiting ? "waiting" : s.active || s.compacting ? "running" : "idle",
         createdAt: row?.createdAt ?? s.at, lastActivityAt: Math.max(s.at, row?.lastActivityAt ?? 0),
@@ -362,6 +371,13 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       if (this.approve) args.push("--approve");
     } else throw new PiError("invalid", "Pi 不支持此权限模式");
     if (this.disposed) throw new PiError("paused", "本机控制已暂停");
+    let spawnedPid: number | undefined;
+    let notifiedExit = false;
+    const markExited = () => {
+      if (notifiedExit || spawnedPid === undefined) return;
+      notifiedExit = true;
+      this.opt.onProcessExited?.(spawnedPid);
+    };
     const rpc = new PiRpcClient(executable, args, s.cwd, env, e => {
       if (s.rpc !== rpc) return;
       if (e.type === "extension_ui_request") {
@@ -370,6 +386,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       } else this.event(s, e);
     }, error => {
       this.processes.delete(rpc);
+      markExited();
       if (s.rpc !== rpc) return;
       void rpc.close();
       s.rpc = undefined;
@@ -377,6 +394,8 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       if (s.active) this.finish(s, s.active, error.message);
     });
     this.processes.add(rpc);
+    spawnedPid = rpc.pid;
+    if (spawnedPid !== undefined) this.opt.onProcessSpawned?.(spawnedPid);
     s.rpc = rpc;
     try {
       const state = await rpc.request("get_state");
@@ -697,7 +716,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       return;
     }
     if (!["input", "editor", "select", "confirm"].includes(string(e.method))) return;
-    if (!this.linked || !s.active || s.active.stopping) return cancel();
+    if (!this.isLinked() || !s.active || s.active.stopping) return cancel();
     const timeout = Math.min(300_000, typeof e.timeout === "number" && e.timeout > 0 ? Math.floor(e.timeout) : 300_000);
     const wire: CliRequestWire = {
       id: randomUUID(), ref: cliRef("pi", s.id), expiresAt: Date.now() + timeout,
@@ -780,6 +799,36 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     // Generic Pi dialogs can only cancel or decline. Core forwards their guidance once.
     const needsGuidance = !pending.guard && args.decision === "deny" && args.message;
     return { outcome: needsGuidance ? "denied_without_reason" : "ok" };
+  }
+
+  private isLinked() { return this.linked && (this.opt.linked ? this.opt.linked() : true); }
+
+  get pendingRequestCount() { return this.requests.size; }
+
+  ownedPids(): ReadonlySet<number> {
+    const pids = new Set<number>();
+    for (const proc of this.processes) if (proc.pid) pids.add(proc.pid);
+    return pids;
+  }
+
+  async refreshWritersNow() {
+    if (this.disposed) return;
+    await this.refreshWriters();
+  }
+
+  resolveAllAsGoneIds(): string[] {
+    const ids = [...this.requests.keys()];
+    for (const id of ids) this.resolve(id, "gone");
+    return ids;
+  }
+
+  clearRequestsForScopeSwitch() {
+    for (const [id, pending] of this.requests) {
+      this.requests.delete(id);
+      clearTimeout(pending.timer);
+      pending.reply(undefined);
+    }
+    this.opt.changed();
   }
 
   unlink() {

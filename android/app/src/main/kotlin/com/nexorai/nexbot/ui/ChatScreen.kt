@@ -51,9 +51,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -104,7 +106,7 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
     val bot = state.selectedBot
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
-    val botName = bot?.name ?: "Agent"
+    val botName = bot?.name ?: "助手"
     val processing = SyncPolicy.showsProcessing(
         connected = state.connected,
         sending = state.busy,
@@ -116,6 +118,8 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
     val draft = draftValue.text
     var imeEndedAt by remember { mutableStateOf(0L) }
     var quote by remember(bot?.id) { mutableStateOf<Quote?>(null) }
+    var pastedCards by remember(bot?.id) { mutableStateOf<List<PastedTextCard>>(emptyList()) }
+    var previewingPastedCard by remember(bot?.id) { mutableStateOf<PastedTextCard?>(null) }
     var attachments by remember(bot?.id) { mutableStateOf<List<UploadedAttachment>>(emptyList()) }
     var uploading by remember { mutableStateOf(false) }
     var addMenu by remember { mutableStateOf(false) }
@@ -126,10 +130,11 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
     val toast: (String) -> Unit = { message -> Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
 
     fun submit() {
-        if ((draft.isBlank() && attachments.isEmpty()) || state.busy || uploading) return
-        repository.send(composeBody(quote, draft), attachments.map { it.id })
+        if ((draft.isBlank() && pastedCards.isEmpty() && attachments.isEmpty()) || state.busy || uploading) return
+        repository.send(composeBody(quote, draft, pastedCards), attachments.map { it.id })
         draftValue = TextFieldValue()
         quote = null
+        pastedCards = emptyList()
         attachments = emptyList()
     }
 
@@ -355,6 +360,15 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
         }
 
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            if (pastedCards.isNotEmpty()) {
+                PastedTextCardStrip(
+                    cards = pastedCards,
+                    disabled = state.busy,
+                    onPreview = { previewingPastedCard = it },
+                    onRemove = { card -> pastedCards = pastedCards.filter { it.id != card.id } },
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             if (attachments.isNotEmpty() || uploading) {
                 Row(
                     modifier = Modifier
@@ -413,7 +427,16 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
                             if (draftValue.composition != null && next.composition == null) {
                                 imeEndedAt = android.os.SystemClock.uptimeMillis()
                             }
-                            draftValue = next
+                            val pasted = if (draftValue.composition == null && next.composition == null) {
+                                detectInsertedLongPaste(draftValue.text, next.text)
+                            } else {
+                                null
+                            }
+                            if (pasted != null) {
+                                pastedCards = pastedCards + PastedTextCard(text = pasted)
+                            } else {
+                                draftValue = next
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         textStyle = TextStyle(fontSize = 14.sp, lineHeight = 22.sp, color = MaterialTheme.colorScheme.onSurface),
@@ -525,7 +548,7 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
                             }
                         }
                         Spacer(Modifier.weight(1f))
-                        val canSend = (draft.isNotBlank() || attachments.isNotEmpty()) && !state.busy && !uploading
+                        val canSend = (draft.isNotBlank() || pastedCards.isNotEmpty() || attachments.isNotEmpty()) && !state.busy && !uploading
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
@@ -544,6 +567,29 @@ fun ChatScreen(state: Repository.UiState, repository: Repository) {
                 }
             }
         }
+    }
+    previewingPastedCard?.let { card ->
+        AlertDialog(
+            onDismissRequest = { previewingPastedCard = null },
+            title = { Text("粘贴文本") },
+            text = {
+                SelectionContainer {
+                    Text(
+                        card.text,
+                        modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pastedCards = pastedCards.filter { it.id != card.id }
+                    previewingPastedCard = null
+                }) { Text("移除") }
+            },
+            confirmButton = { TextButton(onClick = { previewingPastedCard = null }) { Text("关闭") } },
+        )
     }
 }
 
@@ -600,8 +646,12 @@ private fun saveDownload(context: Context, name: String, bytes: ByteArray): Bool
     }
 }
 
-private fun composeBody(quote: Quote?, draft: String): String =
-    if (quote == null) draft else "> ${quote.author}：${quote.text}\n\n$draft"
+private fun composeBody(quote: Quote?, draft: String, pastedCards: List<PastedTextCard> = emptyList()): String =
+    listOfNotNull(
+        quote?.let { "> ${it.author}：${it.text}" },
+        draft.takeIf { it.isNotBlank() },
+        pastedCards.map { it.text }.takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
+    ).joinToString("\n\n")
 
 @Composable
 private fun DayDivider(label: String) {
@@ -623,9 +673,9 @@ private fun MessageBlock(
         val peer = bots.firstOrNull { it.id == (message.a2aPeerId ?: message.senderBotId) }
         Text(
             text = when (message.a2aDirection) {
-                "sent" -> "已发消息给 ${peer?.name ?: "Agent"}"
-                "returned" -> "${peer?.name ?: "Agent"} 返回了结果"
-                else -> "消息来自 ${peer?.name ?: "Agent"}"
+                "sent" -> "已发消息给 ${peer?.name ?: "助手"}"
+                "returned" -> "${peer?.name ?: "助手"} 返回了结果"
+                else -> "消息来自 ${peer?.name ?: "助手"}"
             },
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
             fontSize = 11.sp,
@@ -678,7 +728,7 @@ private fun MessageBlock(
                     Text(timeLabel(message.createdAt), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(9.dp))
                 }
-                TextAction("引用") { onQuote(Copy.senderLabel(message, bot?.name ?: "Agent", null), message.content) }
+                TextAction("引用") { onQuote(Copy.senderLabel(message, bot?.name ?: "助手", null), message.content) }
                 Spacer(Modifier.width(9.dp))
                 TextAction("复制") { onCopy(message.content) }
             }
@@ -775,7 +825,7 @@ private fun ToolSteps(steps: List<ToolStep>) {
 private fun TaskStatusRow(state: Repository.UiState, botName: String, repository: Repository) {
     val extra = LocalNexExtra.current
     val phrase = when {
-        state.pendingApprovals.isNotEmpty() -> "Agent 正在工作·等你批准"
+        state.pendingApprovals.isNotEmpty() -> "助手正在工作·等你批准"
         state.activeTasks.isNotEmpty() -> Copy.taskPhrase(state.activeTasks.first()).ifEmpty { "$botName 正在工作" }
         else -> "$botName 正在工作"
     }

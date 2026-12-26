@@ -10,6 +10,7 @@ import { groupActions } from "../../shared/personal-groups.ts";
 import { universalActions } from '../../shared/personal-capabilities.ts';
 import { htmlRenderContent } from '../../shared/html-render.ts';
 import { TopicAccess } from "./topic-access.ts";
+import { assertDeletable, automaticMemory, memoryId } from "./memory-delete.ts";
 import { isCliToolAction, validateCliToolArgs } from "./cli-agents/tool-args.ts";
 import { validateWebFetchArgs } from "./web-fetch.ts";
 import {
@@ -29,11 +30,13 @@ import { validatePlanProposal, validatePlanUpdate } from "./task-plans.ts";
 import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
 import { matchApprovalRule } from "./approval-rules.ts";
 import { avatarRequest } from "./user-avatar.ts";
+import { shareNeedsConfirmation } from "./memory-shares.ts";
+import { parseDocumentAccessLevel } from "./document-access.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
 export const isSkillMutation = (action: string) => skillMutationActions.some(name => name === action);
-export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "user.avatar", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
+export const actions = [...groupActions, "memory.find", "memory.open", "memory.source", "memory.save", "memory.access", "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "user.avatar", "cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -41,7 +44,7 @@ export function policyTools(_policy: Row): string[] {
 /**
  * Background job actions move work between main chat and background jobs; every active assistant has them.
  */
-export const ownerJobActions = ["job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"] as const;
+export const ownerJobActions = ["job.start", "job.split", "job.keep", "job.list", "job.message", "job.stop", "job.archive", "job.restore"] as const;
 export const workerJobActions = ["job.report", "job.progress"] as const;
 export const jobActions: readonly string[] = [...ownerJobActions, ...workerJobActions];
 /** Unrestricted mode: no tool is blocked in the main chat. */
@@ -50,10 +53,164 @@ export const TOPIC_QUESTION_LIMIT = 300;
 export function ownerMayCall(_action: string, _args: Record<string, unknown>) {
   return true;
 }
-export function evaluateTool(store: CoreStore, botId: string, args: Record<string, unknown>) {
+
+const EXACT_OPEN_REF_RE = /^(memory|episode|personal):(\S+)$/;
+const EXACT_SOURCE_REF_RE = /^(message|entry):(\S+)$/;
+
+/**
+ * Single-point translation of the unified memory actions (`memory.find`, `memory.open`, `memory.source`,
+ * `memory.save`, `memory.delete(ref, purge?)`) into the existing legacy actions and arguments before validation,
+ * hashing, approval, retention, or `tool_calls` persistence. Idempotent on already-translated legacy calls.
+ */
+export function normalizeMemoryAction(rawArgs: Record<string, unknown>): Record<string, unknown> {
+  const action = typeof rawArgs.action === "string" ? rawArgs.action.trim() : "";
+  if (action === "memory.find") {
+    if (rawArgs.ref !== undefined) throw new Error("memory.find 用于按问题查找；按标识打开正文请用 memory.open(ref)，看原话请用 memory.source(ref)");
+    const q = text(rawArgs.query, 200).trim();
+    if (EXACT_OPEN_REF_RE.test(q)) throw new Error("这是记忆或档案标识，请改用 memory.open(ref) 打开正文");
+    if (EXACT_SOURCE_REF_RE.test(q)) throw new Error("这是原文或运行记录标识，请改用 memory.source(ref) 查看原文");
+    let forwardedQuery = q;
+    if (rawArgs.project !== undefined && rawArgs.project !== null && rawArgs.project !== "") {
+      const proj = text(rawArgs.project, 100).trim();
+      if (/\s/.test(proj)) throw new Error("project 参数不能包含空格");
+      if (q.startsWith("project:")) throw new Error("已传 project 参数，query 里不要重复写 project:");
+      forwardedQuery = `project:${proj} ${q}`;
+      if (forwardedQuery.length > 200) throw new Error("查询过长，请控制在 200 字以内");
+    }
+    return { action: "memory.search", query: forwardedQuery };
+  }
+  if (action === "memory.open") {
+    if (rawArgs.ref === undefined || rawArgs.ref === null || (typeof rawArgs.ref === "string" && !rawArgs.ref.trim())) {
+      throw new Error("memory.open 需要提供 ref（如 memory:<id> 或 episode:<id>）");
+    }
+    const rawRef = text(rawArgs.ref, 100).trim();
+    if (rawRef.startsWith("message:") || rawRef.startsWith("entry:")) throw new Error("这是原文或运行记录标识，请改用 memory.source(ref) 查看原话");
+    if (rawRef.startsWith("project:")) throw new Error("按项目查找请改用 memory.find(query, project)");
+    if (/\s/.test(rawRef)) throw new Error("memory.open 只接受单条标识（memory:<id>、episode:<id> 或 id）；按问题查找请改用 memory.find(query)");
+    const sliceArgs: Record<string, unknown> = {};
+    if (typeof rawArgs.toc === "boolean") sliceArgs.toc = rawArgs.toc;
+    if (typeof rawArgs.section === "string" && rawArgs.section.trim()) sliceArgs.section = rawArgs.section.trim().slice(0, 200);
+    else if (typeof rawArgs.section === "number" && Number.isSafeInteger(rawArgs.section) && rawArgs.section > 0) sliceArgs.section = rawArgs.section;
+    if (typeof rawArgs.chunk === "number" && Number.isSafeInteger(rawArgs.chunk) && rawArgs.chunk > 0) sliceArgs.chunk = rawArgs.chunk;
+    if (typeof rawArgs.startLine === "number" && Number.isSafeInteger(rawArgs.startLine) && rawArgs.startLine > 0) sliceArgs.startLine = rawArgs.startLine;
+    if (typeof rawArgs.endLine === "number" && Number.isSafeInteger(rawArgs.endLine) && rawArgs.endLine > 0) sliceArgs.endLine = rawArgs.endLine;
+    return { action: "memory.read", documentId: rawRef, ...sliceArgs };
+  }
+  if (action === "memory.source") {
+    if (rawArgs.ref === undefined || rawArgs.ref === null || (typeof rawArgs.ref === "string" && !rawArgs.ref.trim())) {
+      throw new Error("memory.source 需要提供 ref（message:<id> 或 entry:<id>）");
+    }
+    const rawRef = text(rawArgs.ref, 200).trim();
+    if (EXACT_OPEN_REF_RE.test(rawRef)) throw new Error("这是记忆或档案标识，请改用 memory.open(ref) 打开正文");
+    if (rawRef.startsWith("project:")) throw new Error("按项目查找请改用 memory.find(query, project)");
+    if (!EXACT_SOURCE_REF_RE.test(rawRef)) throw new Error("memory.source 只接受 message:<id> 或 entry:<id> 原文标识；打开记忆正文请用 memory.open(ref)，查找记忆请用 memory.find(query)");
+    if ((rawArgs.offset !== undefined || rawArgs.limit !== undefined) && !rawRef.startsWith("entry:")) {
+      throw new Error("分页仅支持 entry:<id> 原文查询");
+    }
+    return {
+      action: "memory.search",
+      query: rawRef,
+      ...(rawArgs.offset !== undefined ? { offset: rawArgs.offset } : {}),
+      ...(rawArgs.limit !== undefined ? { limit: rawArgs.limit } : {}),
+    };
+  }
+  if (action === "memory.save") {
+    if (rawArgs.ref !== undefined && rawArgs.documentId !== undefined && String(rawArgs.ref).trim() !== String(rawArgs.documentId).trim()) {
+      throw new Error("ref 和 documentId 不能同时指定不同值");
+    }
+    const rawRef = rawArgs.ref !== undefined ? rawArgs.ref : rawArgs.documentId;
+    let documentId: string | undefined;
+    if (rawRef !== undefined && rawRef !== null && rawRef !== "") {
+      const trimmed = text(rawRef, 200).trim();
+      if (trimmed.startsWith("episode:")) throw new Error("对话档案不支持修改；如需记录结论，请不传 ref 新记一条记忆");
+      if (trimmed.startsWith("message:") || trimmed.startsWith("entry:")) throw new Error("原文消息和运行记录不支持修改");
+      if (rawArgs.scope === "context") throw new Error("本会话工作笔记（scope=context）不能传 ref");
+      documentId = memoryId(trimmed);
+      if (!documentId) throw new Error("记忆标识无效");
+    }
+    return {
+      action: "memory.write",
+      ...(rawArgs.title !== undefined ? { title: rawArgs.title } : {}),
+      ...(rawArgs.content !== undefined ? { content: rawArgs.content } : {}),
+      ...(documentId !== undefined ? { documentId } : {}),
+      ...(rawArgs.expectedVersion !== undefined ? { expectedVersion: rawArgs.expectedVersion } : {}),
+      ...(rawArgs.scope !== undefined ? { scope: rawArgs.scope } : {}),
+      ...(rawArgs.accessLevel !== undefined ? { accessLevel: rawArgs.accessLevel } : {}),
+      ...(rawArgs.level !== undefined && rawArgs.accessLevel === undefined ? { accessLevel: rawArgs.level } : {}),
+    };
+  }
+  if (action === "memory.access") {
+    const rawRef = rawArgs.ref !== undefined ? rawArgs.ref : rawArgs.documentId;
+    if (rawRef === undefined || rawRef === null || (typeof rawRef === "string" && !rawRef.trim())) {
+      throw new Error("memory.access 需要提供 ref（文档标识 memory:<id> 或 id）");
+    }
+    const trimmed = text(rawRef, 200).trim();
+    if (trimmed.startsWith("episode:") || trimmed.startsWith("message:") || trimmed.startsWith("entry:")) {
+      throw new Error("memory.access 仅支持调整文档权限级别（memory:<id>）");
+    }
+    const rawLevel = rawArgs.level !== undefined ? rawArgs.level : rawArgs.accessLevel;
+    const parsedLevel = parseDocumentAccessLevel(rawLevel);
+    if (!parsedLevel) throw new Error("memory.access 需要提供有效的 level（L1、L2 或 L3）");
+    return { action: "memory.access", documentId: memoryId(trimmed), accessLevel: parsedLevel };
+  }
+  if (action === "memory.delete") {
+    if (rawArgs.ref !== undefined && rawArgs.documentId !== undefined && String(rawArgs.ref).trim() !== String(rawArgs.documentId).trim()) {
+      throw new Error("ref 和 documentId 不能同时指定不同值");
+    }
+    if (rawArgs.purge !== undefined && typeof rawArgs.purge !== "boolean") throw new Error("purge 须为布尔值");
+    const rawRef = rawArgs.ref !== undefined ? rawArgs.ref : rawArgs.documentId;
+    if (rawRef === undefined || rawRef === null || (typeof rawRef === "string" && !rawRef.trim())) {
+      throw new Error("memory.delete 需要提供 ref（记忆标识）");
+    }
+    const trimmed = text(rawRef, 200).trim();
+    if (trimmed.startsWith("episode:")) throw new Error("对话档案不支持删除");
+    if (trimmed.startsWith("message:") || trimmed.startsWith("entry:")) throw new Error("原文消息和运行记录不支持用 memory.delete 删除");
+    if (rawArgs.purge === true) {
+      return {
+        action: "memory.forget",
+        documentId: trimmed,
+        ...(rawArgs.expectedVersion !== undefined ? { expectedVersion: rawArgs.expectedVersion } : {}),
+        ...(rawArgs.risk !== undefined ? { risk: rawArgs.risk } : {}),
+        ...(rawArgs.riskReason !== undefined ? { riskReason: rawArgs.riskReason } : {}),
+      };
+    }
+    if (rawArgs.ref !== undefined || rawArgs.purge !== undefined) {
+      return {
+        action: "memory.delete",
+        documentId: trimmed,
+        ...(rawArgs.expectedVersion !== undefined ? { expectedVersion: rawArgs.expectedVersion } : {}),
+        ...(rawArgs.risk !== undefined ? { risk: rawArgs.risk } : {}),
+        ...(rawArgs.riskReason !== undefined ? { riskReason: rawArgs.riskReason } : {}),
+      };
+    }
+    return rawArgs;
+  }
+  if (action === "memory.forget") {
+    const rawRef = rawArgs.documentId !== undefined ? rawArgs.documentId : rawArgs.ref;
+    if (rawRef !== undefined) {
+      const trimmed = text(rawRef, 200).trim();
+      if (trimmed.startsWith("episode:")) throw new Error("对话档案不支持删除");
+      if (trimmed.startsWith("message:") || trimmed.startsWith("entry:")) throw new Error("原文消息和运行记录不支持用 memory.delete 删除");
+      if (rawArgs.documentId === undefined && rawArgs.ref !== undefined) {
+        return {
+          action: "memory.forget",
+          documentId: trimmed,
+          ...(rawArgs.expectedVersion !== undefined ? { expectedVersion: rawArgs.expectedVersion } : {}),
+          ...(rawArgs.risk !== undefined ? { risk: rawArgs.risk } : {}),
+          ...(rawArgs.riskReason !== undefined ? { riskReason: rawArgs.riskReason } : {}),
+        };
+      }
+    }
+    return rawArgs;
+  }
+  return rawArgs;
+}
+
+export function evaluateTool(store: CoreStore, botId: string, rawArgs: Record<string, unknown>) {
+  const args = normalizeMemoryAction(rawArgs);
   const action = text(args.action, 40);
-  const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
-  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command" || action === "device.phone")) throw new Error("该 Agent 无权调用此能力");
+  const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.id NOT IN (SELECT bot_id FROM external_bots) AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
+  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command" || action === "device.phone")) throw new Error("该助手无权调用此能力");
   let local: Row | undefined;
   let connectorTool: ConnectorTool | undefined;
   let resourceVersion = 0;
@@ -85,7 +242,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   } else if (action === "agent.delegate") {
     text(args.message, 16_000);
     if (args.topic !== undefined) text(args.topic, 200);
-    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", text(args.botId, 100), store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
+    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", text(args.botId, 100), store.workspace, store.owner)) throw new Error("目标助手不存在或已停用");
   } else if (action === 'agent.feishuDelivery') {
     if(!['list','upsert'].includes(String(args.operation))) throw new Error('投递操作无效');
     if(args.operation==='upsert') {text(args.appId,200);text(args.chatId,200);text(args.instanceId,200);}
@@ -97,7 +254,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     avatarRequest(args);
   } else if (action === "agent.update") {
     const targetId = text(args.botId, 100);
-    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", targetId, store.workspace, store.owner)) throw new Error("目标 Agent 不存在或已停用");
+    if (!store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", targetId, store.workspace, store.owner)) throw new Error("目标助手不存在或已停用");
     if (args.name !== undefined) text(args.name, 80);
     if (args.instructions !== undefined) optionalText(args.instructions, 8000);
     if (args.expertise !== undefined && (!Array.isArray(args.expertise) || args.expertise.length > 20 || args.expertise.some((item) => typeof item !== "string" || !item.trim() || item.length > 80))) throw new Error("专长标签无效");
@@ -107,9 +264,28 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     }
     if (action === "routine.save" && args.routineId !== undefined && !store.get("SELECT id FROM agent_routines WHERE id=? AND deleted_at IS NULL", text(args.routineId, 100))) throw new Error("例行任务不存在");
   } else if (action === "memory.write") {
-    text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
     if (args.scope !== undefined && args.scope !== "bot" && args.scope !== "workspace" && args.scope !== "context") throw new Error("记忆范围无效");
-    if(args.scope==='context')text(args.content,6000);
+    if (args.scope !== "context") {
+      text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
+    }
+    if (args.scope !== "context" && args.documentId !== undefined) {
+      const rawRef = text(args.documentId, 200).trim();
+      if (rawRef.startsWith("episode:")) throw new Error("对话档案不支持修改；如需记录结论，请不传 ref 新记一条记忆");
+      if (rawRef.startsWith("message:") || rawRef.startsWith("entry:")) throw new Error("原文消息和运行记录不支持修改");
+      const ident = memoryId(rawRef);
+      const doc = store.get("SELECT id FROM memory_documents WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", ident, store.workspace, store.owner);
+      if (!doc) {
+        const note = store.get("SELECT id,scope,bot_id,version FROM workspace_memories WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", ident, store.workspace, store.owner);
+        if (note) {
+          if (note.scope === "bot" && note.bot_id !== botId) throw new Error("这条记忆不能在这里修改");
+          if (args.expectedVersion !== undefined && (!Number.isSafeInteger(args.expectedVersion) || Number(note.version) !== Number(args.expectedVersion))) throw new Error("记忆版本已变化");
+        } else if (store.get("SELECT m.id FROM assistant_memories m JOIN bots b ON b.id=m.bot_id WHERE m.id=? AND m.status='active' AND b.workspace_id=? AND b.owner_user_id=?", ident, store.workspace, store.owner)) {
+          throw new Error("自动记忆不支持用 memory.save 修改；可以不传 ref 新记一条，或用 memory.delete 删除");
+        } else {
+          throw new Error("没有这条记忆");
+        }
+      }
+    }
   } else if (action === "memory.topic") {
     if (typeof args.op !== "string" || !["tree", "access", "grant", "revoke", "resident", "group", "move", "rename", "merge", "revert"].includes(args.op)) throw new Error("memory.topic 的 op 须为 tree、access、grant、revoke、resident、group、move、rename、merge 或 revert");
   } else if (action === "memory.core.update") {
@@ -118,9 +294,24 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     if (args.scope !== "workspace" && (!Number.isSafeInteger(args.expectedVersion) || Number(args.expectedVersion) < 0)) throw new Error("核心记忆版本无效");
   } else if (action === "memory.read") text(args.documentId, 100);
   else if (action === "memory.delete" || action === "memory.forget") {
-    const doc = store.get("SELECT * FROM memory_documents WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", text(args.documentId, 100), store.workspace, store.owner);
-    if (!doc) throw new Error("记忆不存在");
-    if (!Number.isSafeInteger(args.expectedVersion) || doc.version !== args.expectedVersion) throw new Error("记忆版本已变化");
+    const reference = text(args.documentId, 200).trim();
+    if (reference.startsWith("episode:")) throw new Error("对话档案不支持删除");
+    if (reference.startsWith("message:") || reference.startsWith("entry:")) throw new Error("原文消息和运行记录不支持用 memory.delete 删除");
+    const ident = memoryId(reference);
+    const doc = store.get("SELECT * FROM memory_documents WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", ident, store.workspace, store.owner);
+    if (doc) {
+      if (!Number.isSafeInteger(args.expectedVersion) || doc.version !== args.expectedVersion) throw new Error("记忆版本已变化");
+    } else {
+      const note = store.get("SELECT id,scope,bot_id,version FROM workspace_memories WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=?", ident, store.workspace, store.owner);
+      if (note) {
+        if (note.scope === "bot" && note.bot_id !== botId) throw new Error("这条记忆不能在这里删除");
+        if (args.expectedVersion !== undefined && (!Number.isSafeInteger(args.expectedVersion) || Number(note.version) !== Number(args.expectedVersion))) throw new Error("记忆版本已变化");
+      } else {
+        const memory = automaticMemory(store, botId, reference);
+        if (action === "memory.forget") throw new Error(`「${memory.title}」是自动记忆，请用 memory.delete 删除`);
+        assertDeletable(store, memory, args.expectedVersion);
+      }
+    }
   }
   else if (action === "memory.search" || action === "memory.reflect") {
     const query = text(args.query, action === "memory.reflect" ? 1000 : 200);
@@ -174,8 +365,10 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   dangerousEffect(args, connectorTool);
 
   const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
+  // Opening a document to a group chat is the user's own decision, asked once: not again while it is open.
+  const opening = shareNeedsConfirmation(store, args);
   // A proposed plan is the user's go-ahead, so it waits for them whatever the mode.
-  let approvalRequired = action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete" || action === "user.avatar") && approvalMode === "standard");
+  let approvalRequired = opening || action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete" || action === "user.avatar" || action === "memory.forget") && approvalMode === "standard");
   let secretOriginMismatch = false;
   const secretMismatchScenes: string[] = [];
   const secretRefs = validateSecretReferences(store, action, args);
@@ -294,12 +487,38 @@ function validateSecretReferences(store: CoreStore, action: string, args: Record
 }
 export function directory(store: CoreStore) {
   const grantVersions = store.all("SELECT g.device_id,g.policy_version,g.status,g.scope_json,d.status device_status FROM device_local_grants g JOIN devices d ON d.id=g.device_id ORDER BY g.device_id");
-  const bots = store.all("SELECT b.id,b.name,b.instructions,b.version,p.version policy_version,p.policy_json,x.expertise_json FROM bots b JOIN bot_policies p ON p.bot_id=b.id JOIN bot_public_profiles x ON x.bot_id=b.id WHERE b.status='active' AND b.workspace_id=? AND b.owner_user_id=? ORDER BY b.created_at,b.id", store.workspace, store.owner);
+  const bots = store.all(
+    `SELECT b.id,b.name,COALESCE(NULLIF(e.intro,''),b.instructions) instructions,b.version,p.version policy_version,p.policy_json,x.expertise_json,e.platform external_platform
+     FROM bots b
+     JOIN bot_policies p ON p.bot_id=b.id
+     JOIN bot_public_profiles x ON x.bot_id=b.id
+     LEFT JOIN external_bots e ON e.bot_id=b.id
+     WHERE b.status='active' AND b.workspace_id=? AND b.owner_user_id=?
+     ORDER BY b.created_at,b.id`,
+    store.workspace,
+    store.owner,
+  );
   // What each assistant looks after (section 7): the names of the top-level user topics it is steward of, nothing below them.
   const access = new TopicAccess(store), duties = new Map(bots.map((bot) => [String(bot.id), access.responsibilities(String(bot.id))]));
   const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties] }));
-  return bots.map((bot) => ({ id: bot.id, bot_id: bot.id, name: bot.name, instructions: bot.instructions, description: bot.instructions, version: bot.version,
-    expertise: JSON.parse(String(bot.expertise_json)), capabilities: policyTools(bot),
-    ...(duties.get(String(bot.id))?.length ? { responsibilities: duties.get(String(bot.id)) } : {}),
-    availability: store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot.id) ? "busy" : "ready", profile_version: bot.version, capability_version: bot.policy_version, directory_version: revision }));
+  return bots.map((bot) => {
+    const externalPlatform = bot.external_platform ? String(bot.external_platform) : null;
+    const isExternal = Boolean(externalPlatform);
+    return {
+      id: bot.id,
+      bot_id: bot.id,
+      name: bot.name,
+      instructions: bot.instructions,
+      description: bot.instructions,
+      version: bot.version,
+      expertise: JSON.parse(String(bot.expertise_json)),
+      capabilities: isExternal ? ["external_chat", "group", "memory", "kb", "todo", "cli"] : policyTools(bot),
+      ...(isExternal ? { external: true, platform: externalPlatform, reply_mode: externalPlatform === "dot" ? "scheduled" : "realtime" } : {}),
+      ...(duties.get(String(bot.id))?.length ? { responsibilities: duties.get(String(bot.id)) } : {}),
+      availability: isExternal ? "ready" : (store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot.id) ? "busy" : "ready"),
+      profile_version: bot.version,
+      capability_version: bot.policy_version,
+      directory_version: revision,
+    };
+  });
 }

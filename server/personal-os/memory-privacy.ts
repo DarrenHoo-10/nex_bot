@@ -1,9 +1,15 @@
 import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts";
+import { withdrawShots } from "./cli-agents/dispatch-shots.ts";
 import { Episodes } from "./episodes.ts";
 import { CoreMemory } from "./core-memory.ts";
+import { invalidateTaskRecalls } from "./recall-schema.ts";
+import { deleteNotesForBot, deleteNotesForTask } from "./note-items.ts";
+import { deleteHandoverForConversation, deleteHandoversForBot, deleteHandoversForTask } from "./handover.ts";
 import { dropVectors } from "./retrieval-index.ts";
+import { dropDocumentChunksTx } from "./document-chunks.ts";
+import { memoryId } from "./memory-delete.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
 import { expandSupersedeChain, findDocMirrorMemoryIds, retractWorkspaceMemoriesTx } from "./unified-memory.ts";
 import { refreshBookLinksTx } from "./wiki-kb.ts";
@@ -19,8 +25,8 @@ export class MemoryPrivacy {
   readonly episodes: Episodes;
   constructor(readonly store: CoreStore) { this.episodes = new Episodes(store); }
   preview(botId: string, selector: Record<string, unknown>): ForgetPlan {
-    if (!this.store.get("SELECT id FROM bots WHERE id=?", botId)) throw new Error("Agent 不存在");
-    const document = typeof selector.documentId === "string" ? text(selector.documentId, 100) : undefined;
+    if (!this.store.get("SELECT id FROM bots WHERE id=?", botId)) throw new Error("助手不存在");
+    const document = typeof selector.documentId === "string" ? memoryId(text(selector.documentId, 100)) : undefined;
     const query = document ? "" : text(selector.query, 200).normalize("NFKC").toLocaleLowerCase();
     const docs = document
       ? this.store.all("SELECT d.*,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.workspace_id=? AND d.owner_user_id=?", this.store.workspace, this.store.owner)
@@ -79,12 +85,15 @@ export class MemoryPrivacy {
     if (messageIds.size || hitEpisodes.size) bots.add(botId);
     // Explicit document removal keeps readers. A keyword purge also reaches
     // those readers and documents written by downstream tasks, including edits.
-    const readers = new Map<string, string[]>();
+    const readers = new Map<string, string[]>(), messageReaders = new Map<string, string[]>();
     const writes = document ? [] : this.store.all(`SELECT r.memory_document_id AS document_id, t.task_id
       FROM memory_write_receipts r JOIN tool_calls t ON t.id=r.tool_call_id`);
     if (!document) for (const use of this.store.all("SELECT task_id,message_id FROM assistant_memory_uses")) {
       const ref = String(use.message_id), task = String(use.task_id);
       if (messageIds.has(ref) || hitEpisodes.has(ref)) tasks.add(task);
+      const seenBy = messageReaders.get(ref);
+      if (seenBy) seenBy.push(task);
+      else messageReaders.set(ref, [task]);
       if (ref.startsWith("document:")) {
         const key = ref.slice("document:".length);
         const list = readers.get(key);
@@ -93,7 +102,9 @@ export class MemoryPrivacy {
       }
     }
     const allTasks = this.store.all("SELECT id,bot_id,ended_at FROM tasks"), dependencies = this.store.all("SELECT * FROM memory_task_dependencies");
-    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
+    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id,kept_bot_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, kept: job.kept_bot_id,
+      // The turn that kept the helper may have said what the user likes about it.
+      keptIn: job.kept_bot_id ? this.store.get("SELECT task_id FROM agent_messages WHERE source_key=?", `job-keep:${job.kept_bot_id}`)?.task_id : undefined, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
     for (const message of messages) if (messageIds.has(String(message.id)) && message.task_id) tasks.add(String(message.task_id));
     // Conservative causal closure: a mixed-source answer is removed whole.
     let changed = true;
@@ -103,8 +114,17 @@ export class MemoryPrivacy {
       for (const doc of documents) for (const task of readers.get(doc) ?? []) tasks.add(task);
       for (const dependency of dependencies) if (tasks.has(String(dependency.parent_task_id))) tasks.add(String(dependency.task_id));
       for (const origin of this.store.all("SELECT o.task_id parent_task_id,c.task_id FROM routine_origins o JOIN routine_occurrences c ON c.routine_id=o.routine_id WHERE c.task_id IS NOT NULL")) if (tasks.has(String(origin.parent_task_id))) tasks.add(String(origin.task_id));
+      for (const attempt of this.store.all("SELECT o.task_id parent_task_id,a.task_id FROM routine_origins o JOIN routine_occurrences c ON c.routine_id=o.routine_id JOIN routine_occurrence_attempts a ON a.occurrence_id=c.id")) if (tasks.has(String(attempt.parent_task_id))) tasks.add(String(attempt.task_id));
       // A background job is one context over its rounds, and it was dispatched with the dispatching turn's words.
       for (const job of jobs) if ((job.origin_task_id && tasks.has(String(job.origin_task_id))) || job.tasks.some((task) => tasks.has(task))) for (const task of job.tasks) tasks.add(task);
+      // A helper the user kept opened its chat with that job's result; whoever read it there saw it too.
+      for (const job of jobs) if (job.kept && (tasks.has(String(job.keptIn)) || job.tasks.some((task) => tasks.has(task)))) {
+        for (const message of this.store.all("SELECT id FROM agent_messages WHERE source_key IN (?,?)", `job-kept:${job.kept}`, `job-kept-page:${job.kept}`)) {
+          messageIds.add(String(message.id));
+          for (const task of messageReaders.get(String(message.id)) ?? []) tasks.add(task);
+        }
+        bots.add(String(job.kept));
+      }
       for (const link of this.store.all("SELECT parent_task_id,child_task_id,root_task_id FROM a2a_messages")) if ([link.parent_task_id, link.child_task_id, link.root_task_id].some((t) => tasks.has(String(t)))) for (const t of [link.parent_task_id, link.child_task_id, link.root_task_id]) tasks.add(String(t));
       for (const task of allTasks) if (tasks.has(String(task.id))) bots.add(String(task.bot_id));
       for (const task of allTasks) if (task.ended_at === null && bots.has(String(task.bot_id))) tasks.add(String(task.id));
@@ -247,6 +267,7 @@ export class MemoryPrivacy {
         this.store.run("UPDATE memory_document_versions SET content='',title=? WHERE document_id=?", redacted, document);
         this.store.run("DELETE FROM memory_search WHERE document_id=?", document);
         dropVectors(this.store, "document", document);
+        dropDocumentChunksTx(this.store, document);
         this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", document);
         this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", document);
         this.store.run("DELETE FROM kb_links WHERE from_document_id=? OR to_document_id=?", document, document);
@@ -303,24 +324,36 @@ export class MemoryPrivacy {
           memId,
         );
       }
-      for (const message of plan.messages) this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
+      for (const message of plan.messages) {
+        const row = this.store.get("SELECT conversation_id,source_key FROM agent_messages WHERE id=?", message);
+        const opened = /^job-kept:(.+)$/.exec(String(row?.source_key ?? ""))?.[1];
+        if (opened) this.store.run("UPDATE agent_jobs SET brief_json=json_remove(brief_json,'$.kept','$.keptReport') WHERE kept_bot_id=?", opened);
+        const dispatched = /^cli-dispatch-start:(.+)$/.exec(String(row?.source_key ?? ""))?.[1];
+        if (dispatched) withdrawShots(this.store, "id=?", dispatched);
+        if (row?.conversation_id) deleteHandoverForConversation(this.store, String(row.conversation_id));
+        this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
+      }
       for (const task of plan.tasks) {
         if (!this.store.get("SELECT id FROM tasks WHERE id=?", task)) continue;
         this.store.run("INSERT OR IGNORE INTO memory_forgotten_tasks VALUES(?)", task);
-        // The task's recalled memories and its conversation's working note are derived from what is forgotten.
-        this.store.run("DELETE FROM conversation_working_notes WHERE conversation_id=(SELECT conversation_id FROM tasks WHERE id=?)", task);
+        // The task's recalled memories, prepared handover, and the note items (plus pre-edit history) it wrote are deleted permanently.
+        deleteNotesForTask(this.store, task);
+        deleteHandoversForTask(this.store, task);
         this.store.run("DELETE FROM task_recall WHERE task_id=?", task);
         this.store.run("UPDATE tasks SET objective=?,result_summary=? WHERE id=?", redacted, redacted, task);
         this.store.run("UPDATE conversation_inputs SET content_json=? WHERE task_id=?", JSON.stringify({ text: redacted }), task);
         this.store.run("UPDATE transcript SET content=? WHERE task_id=?", redacted, task);
         if (!assistantLifecycle) this.store.run("UPDATE agent_messages SET content=? WHERE task_id=?", redacted, task);
         this.store.run("UPDATE agent_journal SET objective=?,result=? WHERE task_id=?", redacted, redacted, task);
+        // The pictures of work this task handed out go too; the trigger drops the files.
+        withdrawShots(this.store, "EXISTS(SELECT 1 FROM json_each(shots_tasks_json) WHERE value=?)", task);
         this.store.run("UPDATE tool_calls SET arguments_json='{}',canonical_envelope='{}',result_json=? WHERE task_id=?", JSON.stringify({ forgotten: true }), task);
         this.store.run("UPDATE routine_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", JSON.stringify({ forgotten: true }), task);
         if (!assistantLifecycle) for (const origin of this.store.all("SELECT routine_id FROM routine_origins WHERE task_id=?", task)) {
           this.store.run("UPDATE agent_routines SET name=?,prompt=?,enabled=0,next_due_at=NULL,version=version+1 WHERE id=?", redacted, redacted, origin.routine_id);
           this.store.run("UPDATE routine_occurrences SET name=?,prompt=?,reason=NULL WHERE routine_id=?", redacted, redacted, origin.routine_id);
-          this.store.run("UPDATE routine_occurrences SET status='cancelled' WHERE routine_id=? AND status='pending'", origin.routine_id);
+          this.store.run("UPDATE routine_occurrences SET status='cancelled',retry_at=NULL WHERE routine_id=? AND status IN ('pending','retrying')", origin.routine_id);
+          this.store.run("UPDATE routine_occurrence_attempts SET error=NULL WHERE occurrence_id IN (SELECT id FROM routine_occurrences WHERE routine_id=?)", origin.routine_id);
           this.store.run("UPDATE routine_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE tool_name='routine.save' AND (target_id=? OR id=?))", JSON.stringify({ forgotten: true }), origin.routine_id, String(origin.routine_id).replace(/^tool:/, ""));
         }
         this.store.run("UPDATE call_reconciliations SET evidence_json='{}' WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", task);
@@ -328,22 +361,31 @@ export class MemoryPrivacy {
         this.store.run("UPDATE a2a_messages SET payload=?,result=? WHERE parent_task_id=? OR child_task_id=?", redacted, JSON.stringify({ result: redacted }), task, task);
         this.store.run("UPDATE conversations SET title=? WHERE id=(SELECT conversation_id FROM tasks WHERE id=?)", redacted, task);
         this.store.run("UPDATE routine_occurrences SET name=?,prompt=?,reason=NULL WHERE task_id=?", redacted, redacted, task);
-        this.store.run("UPDATE routine_occurrences SET status='cancelled' WHERE task_id=? AND status IN ('pending','running')", task);
+        this.store.run("UPDATE routine_occurrences SET status='cancelled',retry_at=NULL WHERE task_id=? AND status IN ('pending','running','retrying')", task);
+        this.store.run("UPDATE routine_occurrence_attempts SET error=NULL WHERE task_id=?", task);
         // A background job of a forgotten round keeps no title, brief, progress or report, and takes no more input.
         const job = this.store.get("SELECT j.id FROM agent_jobs j JOIN tasks t ON t.conversation_id=j.conversation_id WHERE t.id=?", task);
         if (job) {
           this.store.run("UPDATE agent_jobs SET title=?,brief_json='{}',progress=NULL,stopped_at=COALESCE(stopped_at,?) WHERE id=?", redacted, now(), job.id);
           this.store.run("UPDATE agent_messages SET content=? WHERE source_key=?", redacted, `job-start:${job.id}`);
         }
-        this.store.run("UPDATE agent_job_reports SET summary=?,question=CASE WHEN question IS NULL THEN NULL ELSE ? END WHERE task_id=?", redacted, redacted, task);
+        for (const split of this.store.all("SELECT id FROM job_splits WHERE origin_task_id=? OR id=(SELECT split_id FROM agent_jobs WHERE id=?)", task, String(job?.id ?? ""))) {
+          this.store.run("UPDATE job_splits SET title=?,stopped_at=COALESCE(stopped_at,?) WHERE id=?", redacted, now(), split.id);
+          this.store.run("UPDATE agent_messages SET content=? WHERE source_key=?", redacted, `job-split:${split.id}`);
+        }
+        this.store.run("UPDATE agent_job_reports SET summary=?,question=CASE WHEN question IS NULL THEN NULL ELSE ? END,detail=NULL WHERE task_id=?", redacted, redacted, task);
         this.store.run("UPDATE job_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", JSON.stringify({ forgotten: true }), task);
       }
-      // Topic lines of core memory that point at something forgotten go with it.
-      const forgotten = new Set<string>(plan.documents.map((document) => `memory:${document}`)), erased = new Set<string>(plan.messages);
+      // Topic lines of core memory and stored task recalls that point at something forgotten go with it.
+      const forgotten = new Set<string>([
+        ...plan.documents.map((document) => `memory:${document}`),
+        ...retractedWorkspaceMemoryIds.map((memId) => `memory:${memId}`),
+      ]), erased = new Set<string>(plan.messages);
       for (const bot of plan.bots) {
         this.store.run('DELETE FROM context_checkpoints WHERE bot_id=?',bot);
         this.store.run('DELETE FROM assistant_working_notes WHERE bot_id=?',bot);
-        this.store.run('DELETE FROM conversation_working_notes WHERE bot_id=?',bot);
+        deleteNotesForBot(this.store, bot);
+        deleteHandoversForBot(this.store, bot);
         this.store.run('DELETE FROM task_recall WHERE bot_id=?',bot);
         // Compaction failure records name entries of this assistant's runtimes.
         this.store.run('DELETE FROM compaction_failures WHERE runtime_id IN (SELECT id FROM runtime_sessions WHERE bot_id=?)',bot);
@@ -375,6 +417,7 @@ export class MemoryPrivacy {
       // Its grants go and the user topics it looked after pass to another steward; they are the user's, not the assistant's.
       if (!assistantLifecycle) for(const bot of plan.bots)forgetBotAccess(this.store,bot);
       new CoreMemory(this.store).dropRefs(forgotten);
+      invalidateTaskRecalls(this.store, forgotten);
       if (!assistantLifecycle) this.store.run("INSERT INTO memory_forget_rules VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at", ruleId, plan.selectorHash, JSON.stringify(plan), "completed", now(), now());
       this.store.run("UPDATE memory_privacy_maintenance SET active=0 WHERE id=1");
       if (!assistantLifecycle) {

@@ -40,6 +40,8 @@ export class ClientUpdater {
   state(): ClientUpdateSnapshot;
   set(status: string, extra?: Partial<ClientUpdateSnapshot>): void;
   clearReady(): void;
+  hasReadyFile(): boolean;
+  matchesFile(file: string, offer: ClientUpdateOffer): Promise<boolean>;
   restoreReady(error?: string): boolean;
   pruneDownloads(): string[];
   check(origin: string, options?: { background?: boolean; prefetchedOffer?: ClientUpdateOffer }): Promise<ClientUpdateSnapshot>;
@@ -54,6 +56,21 @@ export interface InstallerLauncherProcess {
   once(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
   kill(): unknown;
 }
+
+export function buildInstallerAfterExitPlan(options: {
+  downloaded: string;
+  currentExe: string;
+  pid: number;
+  args: string[];
+  installerTimeoutMs?: number;
+  logFile?: string;
+}): {
+  launcherCommand: string;
+  scriptLines: string[];
+  watchdogLines: string[];
+  resolvedLog: string;
+  doneMarker: string;
+};
 
 export function runInstallerAfterExit(options: {
   downloaded: string;
@@ -70,3 +87,44 @@ export function runInstallerAfterExit(options: {
   logFile?: string;
   cwd?: string;
 }): Promise<void>;
+
+export function buildUpdateRelaunchArgs(argv?: readonly string[]): string[];
+
+export function resolveHandoffJournalPath(options: {
+  installDir: string;
+  localAppData?: string;
+}): string;
+
+export function preservePreviousRuntimeSnapshot(options: {
+  sourceRuntimeDir: string;
+  manifestPath?: string;
+  rootDigest?: string | null;
+  backupBaseDir: string;
+  version?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+}): {
+  previousVersionPath: string;
+  previousManifestPath: string;
+  previousAnchorRootDigest: string;
+};
+
+export function prepareWindowsUpdateHandoff(options: Record<string, unknown>): Promise<{
+  ok: boolean;
+  status: string;
+  directSwap?: boolean;
+  relaunchArgs?: string[];
+  reason?: string;
+  error?: string;
+  journalPath: string;
+  journal: Record<string, unknown>;
+}>;
+
+export function finalizeWindowsUpdateHandoffAfterBoot(options: Record<string, unknown>): Promise<{
+  ok: boolean;
+  status: string;
+  rollbackRuntime?: ReturnType<typeof import("./nex-client-daemon.mjs").verifyPackagedRuntimeBeforeImport>;
+  reason?: string;
+  error?: string;
+  journal?: Record<string, unknown>;
+}>;

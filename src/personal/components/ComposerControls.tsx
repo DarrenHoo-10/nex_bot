@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
 import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
-import { AlarmClock, BookOpen, Check, Download, MessageSquarePlus, Paperclip, Plus, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlarmClock, BookOpen, Check, Download, Image as ImageIcon, MessageSquarePlus, Paperclip, Plus, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
 
 import { SkillPicker } from "./SkillPicker";
 import type { SkillOption } from "../../../shared/cli-agents";
@@ -11,8 +11,8 @@ import { useCompactComposer } from "./use-compact-composer";
 import { RoutineSentence, type RoutineDraft } from "./RoutineSentence";
 
 type Props = {
-  mode: string; disabled: boolean; uploading: boolean; canExport: boolean;
-  onMode: (mode: string) => void; onFile: () => void; onModel: (choice: ModelChoice) => void;
+  external?: boolean; mode: string; disabled: boolean; uploading: boolean; canExport: boolean;
+  onMode: (mode: string) => void; onFile: () => void; onPhoto?: () => void; photoActive?: boolean; onModel: (choice: ModelChoice) => void;
   connections: Connection[]; choice: ModelChoice; modelLabel: string;
   onExport: () => void; onNewTopic?: () => void; children: ReactNode;
   loadSkills: (signal: AbortSignal) => Promise<SkillOption[]>; onSkill: (skill: SkillOption) => void;
@@ -22,7 +22,7 @@ type Props = {
   onRoutine?: (draft: RoutineDraft) => Promise<void>;
 };
 
-export function ComposerControls({ mode, disabled, uploading, canExport, onMode, onFile, onModel, onExport, onNewTopic, children, connections, choice, modelLabel, loadSkills, onSkill, approvalRules = [], onRevokeRule, context, onToolPolicy, onRoutine }: Props) {
+export function ComposerControls({ external, mode, disabled, uploading, canExport, onMode, onFile, onPhoto, photoActive = false, onModel, onExport, onNewTopic, children, connections, choice, modelLabel, loadSkills, onSkill, approvalRules = [], onRevokeRule, context, onToolPolicy, onRoutine }: Props) {
   const compact = useCompactComposer();
   const [menu, setMenu] = useState<"add" | "permissions" | "models" | "context" | "skills" | "routine" | null>(null);
   const popover = menu === "add" || menu === "skills" || menu === "permissions" || menu === "routine";
@@ -87,15 +87,35 @@ export function ComposerControls({ mode, disabled, uploading, canExport, onMode,
     </div>}
     {menu === "add" && <div ref={menuRef} id={`${id}-add`} className="composer-popover composer-command-menu" popover="manual" role="menu" aria-label="添加与指令" onKeyDown={navigate}>
       <button type="button" role="menuitem" disabled={disabled || uploading} onClick={() => { close(); onFile(); }}><Paperclip size={18}/><span>添加附件</span></button>
+      {!external && <>
       <button type="button" role="menuitem" onClick={() => setMenu("skills")}><BookOpen size={18}/><span>技能</span></button>
       {onRoutine && <button type="button" role="menuitem" disabled={disabled} onClick={() => setMenu("routine")}><AlarmClock size={18}/><span>定时任务</span></button>}
       <button type="button" role="menuitem" disabled={disabled} onClick={() => setMenu("permissions")}><ModeIcon size={18}/><span>权限</span><span className="menu-value">{full ? "完全权限" : "标准权限"}</span></button>
       {onNewTopic && <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onNewTopic(); }}><MessageSquarePlus size={18}/><span>新话题</span></button>}
+      </>}
       <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onExport(); }}><Download size={18}/><span>导出对话</span><span className="menu-value">Markdown</span></button>
     </div>}
-    <ModelMenu composer label="选择模型" triggerClassName={compact ? "composer-model-trigger is-compact" : "composer-model-trigger"} displayValue={modelLabel} connections={connections} choice={choice}
-      onChange={onModel} disabled={disabled} open={menu === "models"} onOpenChange={open => setMenu(current => open ? "models" : current === "models" ? null : current)}/>
-    <ComposerContext {...context} open={menu === "context"} onOpenChange={open => setMenu(current => open ? "context" : current === "context" ? null : current)}/>
+    {!external ? (
+      <ModelMenu composer label="选择模型" triggerClassName={compact ? "composer-model-trigger is-compact" : "composer-model-trigger"} displayValue={modelLabel} connections={connections} choice={choice}
+        onChange={onModel} disabled={disabled} open={menu === "models"} onOpenChange={open => setMenu(current => open ? "models" : current === "models" ? null : current)}/>
+    ) : null}
+    <span className="composer-toolbar-spacer" aria-hidden="true"/>
+    {onPhoto ? (
+      <button
+        type="button"
+        className="composer-photo-trigger"
+        aria-label="选择图片"
+        title="选择图片"
+        aria-pressed={photoActive || undefined}
+        disabled={disabled || uploading}
+        onClick={() => { setMenu(null); onPhoto(); }}
+      >
+        <ImageIcon size={18} aria-hidden="true"/>
+      </button>
+    ) : null}
+    {!external ? (
+      <ComposerContext {...context} open={menu === "context"} onOpenChange={open => setMenu(current => open ? "context" : current === "context" ? null : current)}/>
+    ) : null}
     {children}
   </div>;
 }

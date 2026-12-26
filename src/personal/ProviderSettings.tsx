@@ -1,3 +1,4 @@
+import { useEscape } from "./ui/overlay";
 import { userErrorText } from "../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { Box, Check, ChevronLeft, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
@@ -44,7 +45,7 @@ export function ProviderSettings({ state, refresh, active }: { state: State; ref
       <div className="provider-detail">
         {connections.length > 0 ? <button type="button" className="provider-mobile-back" onClick={() => setMobileDetail(false)}><ChevronLeft size={16} aria-hidden="true"/><span>供应商列表</span></button> : null}
         {connection ? <ProviderDetail key={connection.id} connection={connection} refresh={refresh} active={active} autoPickDefault={autoPickId === connection.id} onAutoPicked={() => setAutoPickId(null)} onConfigured={(id) => { setSelected(id); setAutoPickId(id); setMobileDetail(true); }}/>
-          : <ProviderForm key="new" refresh={refresh} onCreated={(id) => { setSelected(id); setAutoPickId(id); setMobileDetail(true); }}/>}
+          : <ProviderForm key="new" active={active} refresh={refresh} onCreated={(id) => { setSelected(id); setAutoPickId(id); setMobileDetail(true); }}/>}
       </div>
     </div>
   </section>;
@@ -56,13 +57,23 @@ const formatName = (provider: string) => formats.find((format) => format.value =
 /** The saved provider’s default is immediately editable, independently of the credentials draft. A provider
  * with a saved key shows its connection folded to a summary until 修改; a value pasted into the wrong field
  * moves to its own, and problems show beside the field (docs/plans/2026-12-16-tone-ui-redesign.md §11.7). */
-function ProviderForm({ connection, refresh, onCreated }: { connection?: Connection; refresh: () => Promise<void>; onCreated?: (id: string) => void }) {
+function ProviderForm({ connection, active, refresh, onCreated }: { connection?: Connection; active: boolean; refresh: () => Promise<void>; onCreated?: (id: string) => void }) {
   const [name, setName] = useState(connection?.name ?? ""), [provider, setProvider] = useState(connection?.provider ?? "openai");
   const [endpoint, setEndpoint] = useState(connection?.endpoint ?? ""), [apiKey, setApiKey] = useState(""), [showKey, setShowKey] = useState(false);
   const [pending, setPending] = useState(false), [error, setError] = useState(""), [saved, setSaved] = useState(false), [menu, setMenu] = useState(false), [confirmDelete, setConfirmDelete] = useState(false);
   const [notes, setNotes] = useState<Partial<Record<CredentialField, FieldNoteValue>>>({});
   const [editing, setEditing] = useState(!connection?.configured);
   const folded = Boolean(connection?.configured) && !editing;
+  useEffect(() => { if (!active) setShowKey(false); }, [active]);
+  const address = (value: string) => tidyEndpoint(value, provider).endpoint.replace(/\/+$/, "");
+  const canKeepKey = !!connection?.configured && address(endpoint) === address(connection.endpoint);
+  const changeEndpoint = (next: string) => {
+    if (apiKey && address(endpoint) && address(next) !== address(endpoint)) {
+      setApiKey("");
+      setShowKey(false);
+    }
+    setEndpoint(next);
+  };
   const menuRoot = useRef<HTMLDivElement>(null);
   const inputs = { name: useRef<HTMLInputElement>(null), endpoint: useRef<HTMLInputElement>(null), apiKey: useRef<HTMLInputElement>(null) };
   const fieldId = (field: CredentialField) => `${field === "apiKey" ? "key" : field}-${connection?.id ?? "new"}`;
@@ -71,6 +82,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
     const outside = (event: PointerEvent) => { if (!menuRoot.current?.contains(event.target as Node)) setMenu(false); };
     document.addEventListener("pointerdown", outside); return () => document.removeEventListener("pointerdown", outside);
   }, [menu]);
+  useEscape(menu, () => setMenu(false));
   const changed = !connection || name !== connection.name || provider !== connection.provider || endpoint.replace(/\/+$/, "") !== connection.endpoint || !!apiKey.trim();
   const act = async (fn: () => Promise<unknown>) => {
     setPending(true); setError(""); setSaved(false);
@@ -79,7 +91,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
   const edited = (field: CredentialField) => { setSaved(false); setNotes((current) => current[field] ? { ...current, [field]: undefined } : current); };
   const takeEndpoint = (raw: string) => {
     const tidy = tidyEndpoint(raw, provider);
-    if (tidy.endpoint !== endpoint) { setEndpoint(tidy.endpoint); setSaved(false); }
+    if (tidy.endpoint !== endpoint) { changeEndpoint(tidy.endpoint); setSaved(false); }
     if (tidy.provider !== provider) setProvider(tidy.provider);
     return tidy.note;
   };
@@ -106,7 +118,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
     const tidy = tidyEndpoint(endpoint, provider);
     const found: Partial<Record<CredentialField, FieldNoteValue>> = {};
     for (const [field, value] of [["name", name], ["endpoint", tidy.endpoint], ["apiKey", apiKey]] as const) {
-      const problem = providerProblem(field, value, connection?.configured);
+      const problem = providerProblem(field, value, canKeepKey);
       if (problem) found[field] = { text: problem, error: true };
     }
     const first = (["name", "endpoint", "apiKey"] as const).find((field) => found[field]);
@@ -183,7 +195,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
       </div></div>
       <div className="field"><label htmlFor={fieldId("endpoint")}>Base URL</label><div className="field-control">
         <input ref={inputs.endpoint} id={fieldId("endpoint")} required type="url" spellCheck={false} value={endpoint} {...invalid("endpoint")}
-          onChange={(event) => { setEndpoint(event.target.value); edited("endpoint"); }} onPaste={paste("endpoint")}
+          onChange={(event) => { changeEndpoint(event.target.value); edited("endpoint"); }} onPaste={paste("endpoint")}
           onBlur={() => { const note = takeEndpoint(endpoint); if (note) setNotes((current) => ({ ...current, endpoint: { text: note } })); }}
           placeholder="https://api.example.com/v1"/>
         <FieldNote id={`${fieldId("endpoint")}-note`} note={notes.endpoint}/>
@@ -193,9 +205,9 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
           onChange={(next) => { setProvider(next); setSaved(false); }}/>
       </div></div>
       <div className="field"><label htmlFor={fieldId("apiKey")}>API Key</label><div className="field-control"><div className="preferences-secret-input">
-        <input ref={inputs.apiKey} id={fieldId("apiKey")} type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!connection?.configured} value={apiKey} {...invalid("apiKey")}
+        <input ref={inputs.apiKey} id={fieldId("apiKey")} type={active && showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!canKeepKey} value={apiKey} {...invalid("apiKey")}
           onChange={(event) => { setApiKey(event.target.value); edited("apiKey"); }} onPaste={paste("apiKey")}
-          placeholder={connection?.configured ? "留空保留已保存的 Key" : "输入 API Key"}/>
+          placeholder={canKeepKey ? "留空保留已保存的 Key" : "输入 API Key"}/>
         <button type="button" aria-label={showKey ? "隐藏 API Key" : "显示 API Key"} onClick={() => setShowKey(!showKey)}>{showKey ? <EyeOff size={16}/> : <Eye size={16}/>}</button>
       </div><FieldNote id={`${fieldId("apiKey")}-note`} note={notes.apiKey}/></div></div>
       <div className="preferences-actions">
@@ -223,7 +235,7 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
 
 function ProviderDetail({ connection, refresh, active, autoPickDefault, onAutoPicked, onConfigured }: { connection: Connection; refresh: () => Promise<void>; active: boolean; autoPickDefault?: boolean; onAutoPicked?: () => void; onConfigured?: (id: string) => void }) {
   return <>
-    <ProviderForm connection={connection} refresh={refresh} onCreated={onConfigured}/>
+    <ProviderForm connection={connection} active={active} refresh={refresh} onCreated={onConfigured}/>
     {connection.configured ? <ProviderModels connection={connection} refresh={refresh} active={active} autoPickDefault={autoPickDefault} onAutoPicked={onAutoPicked}/> : null}
   </>;
 }

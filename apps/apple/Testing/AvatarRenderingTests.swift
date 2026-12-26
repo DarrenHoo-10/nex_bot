@@ -1,9 +1,96 @@
 import XCTest
 import SwiftUI
 import NexClientKit
+#if os(macOS)
+import QuartzCore
+#endif
 @testable import NexRenderFixture
 
 final class AvatarRenderingTests: XCTestCase {
+    #if os(macOS)
+    @MainActor func testPerchedCompanionKeepsGazeJumpAndCelebrationIndependent() throws {
+        let slot = PlushCompanionSlot(avatar: .iris, index: 1, idlePhase: 0.55, blinkPhase: 1.5, hopPhase: 0.16)
+        let pet = MacPerchedCompanion.Pet(frame: CGRect(x: 0, y: 0, width: 30, height: 30))
+        func show(running: Bool, gaze: CGSize = .zero, burst: Double? = nil, time: Double = 10) {
+            pet.configure(MacPerchedCompanion(slot: slot, size: 30, running: running, epoch: 100,
+                                              burstStart: burst, gaze: gaze), now: 100 + time)
+        }
+        show(running: false)
+        XCTAssertEqual(pet.coat.animation(forKey: "loop")?.duration, PlushCompanionPose.idlePeriod)
+        XCTAssertEqual(pet.eyes.animation(forKey: "blink")?.duration, PlushMotion.blinkPeriod)
+        XCTAssertEqual(pet.stage.speed, 0)
+        XCTAssertNil(pet.hitTest(.zero))
+        let origin = pet.eyes.position
+        pet.setPlaying(true)
+        show(running: true, burst: 10.09)
+        XCTAssertEqual(pet.coat.animation(forKey: "loop")?.duration, PlushCompanionPose.hopPeriod)
+        let start = try XCTUnwrap(pet.coat.animation(forKey: "burst.transform")?.beginTime)
+        XCTAssertEqual(pet.sparkle.animation(forKey: "burst.opacity")?.beginTime, start)
+        XCTAssertEqual(pet.eyes.animation(forKey: "burst.transform")?.beginTime, start)
+        show(running: true, gaze: CGSize(width: 0.1, height: 0.1), burst: 10.09, time: 10.2)
+        XCTAssertGreaterThan(pet.eyes.position.x, origin.x)
+        XCTAssertLessThan(pet.eyes.position.y, origin.y)
+        XCTAssertEqual(pet.coat.animation(forKey: "burst.transform")?.beginTime, start)
+        show(running: true, burst: 10.3, time: 10.4)
+        XCTAssertEqual(pet.eyes.position, origin)
+        let repeated = try XCTUnwrap(pet.coat.animation(forKey: "burst.transform"))
+        XCTAssertEqual(repeated.timeOffset, 0.1, accuracy: 0.001)
+        XCTAssertEqual(repeated.repeatCount, 0)
+        pet.setPlaying(false)
+        XCTAssertEqual(pet.stage.speed, 0)
+        pet.setPlaying(true)
+        XCTAssertEqual(pet.stage.speed, 1)
+        XCTAssertNotNil(pet.eyes.animation(forKey: "blink"))
+    }
+
+    @MainActor func testMacGlyphCacheSeparatesTintsAndSizes() throws {
+        let glyph = try XCTUnwrap(MacAgentGlyphs.image("HarnessCodex", size: 15))
+        XCTAssertTrue(glyph === MacAgentGlyphs.image("HarnessCodex", size: 15))
+        XCTAssertFalse(glyph === MacAgentGlyphs.image("HarnessCodex", size: 15, tint: .white))
+        XCTAssertFalse(glyph === MacAgentGlyphs.image("HarnessCodex", size: 24))
+    }
+
+    @MainActor func testMacPlushLoopsStopAndSwitchWithoutStaleAnimations() throws {
+        let view = MacPlushLoop.Portrait(frame: .zero)
+        let idle = try XCTUnwrap(MacPlushLoop(avatar: .blue, state: .idle, size: 144))
+        view.configure(idle)
+        let coat = try XCTUnwrap(view.layer?.sublayers?.first)
+        let eyes = try XCTUnwrap(coat.sublayers?.first)
+        XCTAssertNil(eyes.animation(forKey: "blink")) // No window yet.
+        view.setPlaying(true)
+        let body = try XCTUnwrap(coat.animation(forKey: "body") as? CAKeyframeAnimation)
+        XCTAssertEqual(body.duration, PlushMotion.idlePeriod)
+        XCTAssertEqual(body.repeatCount, .infinity)
+        XCTAssertEqual(eyes.animation(forKey: "blink")?.duration, PlushMotion.blinkPeriod)
+        XCTAssertNil(eyes.animation(forKey: "gaze"))
+        view.configure(idle)
+        XCTAssertNotNil(coat.animation(forKey: "body")) // Identical updates keep playing.
+        view.setPlaying(false)
+        XCTAssertNil(coat.animation(forKey: "body"))
+        view.setPlaying(true)
+
+        let thinking = try XCTUnwrap(MacPlushLoop(avatar: .green, state: .thinking, size: 40))
+        view.configure(thinking)
+        XCTAssertNil(coat.animation(forKey: "body"))
+        view.setPlaying(true)
+        XCTAssertNil(coat.animation(forKey: "body"))
+        XCTAssertEqual(eyes.animation(forKey: "gaze")?.duration, PlushMotion.thinkingPeriod)
+        XCTAssertEqual(coat.bounds.width, 40)
+        view.setPlaying(false)
+        XCTAssertNil(eyes.animation(forKey: "blink"))
+        XCTAssertNil(eyes.animation(forKey: "gaze"))
+        view.setPlaying(true)
+        XCTAssertNotNil(eyes.animation(forKey: "blink"))
+    }
+
+    @MainActor func testMacPlushLoopOnlyHandlesRepeatingStates() {
+        for state in CompanionState.allCases {
+            let loop = MacPlushLoop(avatar: .blue, state: state, size: 144)
+            XCTAssertEqual(loop != nil, [.idle, .thinking, .working, .approval].contains(state))
+        }
+    }
+    #endif
+
     @MainActor func testUserPortraitsRenderAtAccountAndPreviewSizes() throws {
         for avatar in UserAvatarPreset.allCases {
             XCTAssertNotNil(PlushArtwork.image("user-" + avatar.rawValue, small: true))

@@ -113,6 +113,7 @@ targetTemplates:
       - path: AvatarRenderingTests.swift
       - path: RoutineRenderingTests.swift
       - path: AgentRenderingTests.swift
+      - path: MarkdownTableLayoutTests.swift
     dependencies:
       - package: NexClientKit
       - package: NexMarkdown
@@ -125,6 +126,8 @@ targets:
     platform: macOS
     sources:
       - path: ../NexBotMac/ApprovalCard.swift
+      - path: ../NexBotMac/MacPlushLoop.swift
+      - path: ../NexBotMac/MacAgentLoops.swift
       - path: ../NexBotMac/ChatModelMenu.swift
       - path: ../NexBotMac/ComputerPreviewMacModel.swift
       - path: ../NexBotMac/ComputerPreviewMacViewer.swift
@@ -140,11 +143,13 @@ targets:
       - path: ../NexBotiOS/FormParts.swift
       - path: ../NexBotiOS/Navigation.swift
       - path: ../NexBotiOS/ParitySupport.swift
+      - path: ../NexBotiOS/PhoneLoops.swift
       - path: ../NexBotiOS/PhoneTaskList.swift
       - path: ../Shared/PlushTabIcon.swift
       - path: ../NexBotiOS/Support.swift
       - path: ../NexBotiOS/ComputerPreviewModel.swift
       - path: ../NexBotiOS/ComputerPreviewViewer.swift
+      - path: ../NexBotiOS/InlinePhotoTray.swift
       - path: ../NexBotiOS/ToneSupport.swift
     settings:
       base:

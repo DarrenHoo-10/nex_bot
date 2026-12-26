@@ -188,15 +188,12 @@ private struct ReferenceContextCard: View {
         let ink: Color
     }
 
-    private static let inkFill = Theme.dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
-    private static let onInk = Theme.dynamic(light: 0xFFFFFF, dark: 0x111110)
-
     private static func badge(for item: TaskReference) -> Badge {
         switch item.kind {
-        case .document: return Badge(label: "知", fill: inkFill, ink: onInk)
+        case .document: return Badge(label: "知", fill: Theme.ink, ink: Theme.onInk)
         case .memory: return Badge(label: "忆", fill: Color(hex: 0xC98A12), ink: .white)
         case .message: return Badge(label: "聊", fill: Color(hex: 0x3569E8), ink: .white)
-        case .episode: return Badge(label: "档", fill: Color(hex: 0x8A8880), ink: .white)
+        case .episode: return Badge(label: "档", fill: Color(hex: 0x656A74), ink: .white)
         case .web: return Badge(label: "网", fill: Color(hex: 0x13867F), ink: .white)
         case .attachment:
             let ext = (item.source as NSString).pathExtension.lowercased()
@@ -204,9 +201,9 @@ private struct ReferenceContextCard: View {
             case "pdf": return Badge(label: "PDF", fill: Color(hex: 0xD3423A), ink: .white)
             case "csv", "xls", "xlsx", "numbers": return Badge(label: "表", fill: Color(hex: 0x1F8A5B), ink: .white)
             case "doc", "docx", "pages", "rtf": return Badge(label: "文", fill: Color(hex: 0x3569E8), ink: .white)
-            case "md", "txt", "log": return Badge(label: "TXT", fill: Color(hex: 0x8A8880), ink: .white)
+            case "md", "txt", "log": return Badge(label: "TXT", fill: Color(hex: 0x656A74), ink: .white)
             case "png", "jpg", "jpeg", "gif", "webp", "heic": return Badge(label: "图", fill: Color(hex: 0x7A5AD8), ink: .white)
-            default: return Badge(label: "件", fill: Color(hex: 0x8A8880), ink: .white)
+            default: return Badge(label: "件", fill: Color(hex: 0x656A74), ink: .white)
             }
         }
     }

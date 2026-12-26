@@ -1516,6 +1516,12 @@ private extension CliItem {
         let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !text.contains($0) }
         return ([text] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
     }
+
+    var cleanUserMessageText: String {
+        let cleanText = CliTranscript.stripLeadingMemoryContext(text)
+        let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !cleanText.contains($0) }
+        return ([cleanText] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 }
 
 /// Owned above the lazy rows so a queue reconciliation or a stream reset cannot lose the edit.
@@ -1533,7 +1539,7 @@ private extension CliItem {
         self.target = target
         self.original = original
         // Devices without file upload append inline text files after the prompt.
-        let text = original.userMessageText
+        let text = original.cleanUserMessageText
         let split = text.range(of: #"(?:^|\n\n)文件：[^\r\n]+\r?\n"#, options: .regularExpression)?.lowerBound ?? text.endIndex
         let inlineFiles = String(text[split...]).trimmingCharacters(in: .newlines)
         let (caption, images) = AgentImageMessage.contents(of: String(text[..<split]))
@@ -1548,7 +1554,7 @@ private extension CliItem {
     }
 
     var message: String {
-        if draft == initialDraft { return original.userMessageText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if draft == initialDraft { return original.cleanUserMessageText.trimmingCharacters(in: .whitespacesAndNewlines) }
         return [draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
@@ -1655,6 +1661,7 @@ struct AgentSessionDetail: View {
     @State private var contextComposerTopY: CGFloat = 0
     @State private var contextAnchorCache = IOSContextAnchorCache()
     @State private var contextCompactRequestNonce = 0
+    @State private var phoneBottomSafeInset: CGFloat = AgentSessionLayout.initialBottomSafeInset
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var composerFocusBridge = IOSKeyboardDismissBridge()
@@ -1839,25 +1846,53 @@ struct AgentSessionDetail: View {
     @State private var discussionFocusRequest = 0
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
+    @State private var reopenedRequestID: String?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var actionError = ""
+    #if os(iOS)
+    @State private var visibilityToken = UUID()
+    #endif
+
+    private var isVisiblyViewingSession: Bool {
+        guard detailVisible, scenePhase == .active, model.selectedKey == key,
+              !CliLaunches.isLaunchKey(key), session != nil else { return false }
+        #if os(macOS)
+        guard controlActiveState == .key else { return false }
+        #else
+        guard phoneNavigation == nil
+                || (!phoneNavigation!.showMenu
+                    && ((phoneNavigation!.rootTab == .agent && phoneNavigation!.path.isEmpty)
+                        || phoneNavigation!.path.last == .agentSessions)),
+              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
+              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return false }
+        #endif
+        return true
+    }
 
     private var visibleAttention: CliAttentionView? {
-        guard detailVisible, scenePhase == .active, model.selectedKey == key,
-              !CliLaunches.isLaunchKey(key), session != nil else { return nil }
-        #if os(macOS)
-        guard controlActiveState == .key else { return nil }
-        #else
-        guard phoneNavigation == nil || phoneNavigation?.rootTab == .agent || phoneNavigation?.path.last == .agentSessions,
-              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
-              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return nil }
-        #endif
+        guard isVisiblyViewingSession else { return nil }
         return model.attention(for: key)
     }
 
+    #if os(iOS)
+    private var visibleSessionKeysForNotifications: Set<CliSessionKey> {
+        guard isVisiblyViewingSession else { return [] }
+        var keys: Set<CliSessionKey> = [key]
+        if resolvedKey != key { keys.insert(resolvedKey) }
+        return keys
+    }
+    #endif
+
     /// A session being started shows as itself at once; the computer starts it in the background.
+    private var resolvedKey: CliSessionKey { model.resolvedRekeyTarget(for: key) }
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
-    private var session: CliSession? { model.session(for: key).flatMap { model.isDeleted($0) ? nil : $0 } ?? launch.map(CliLaunches.row) }
+    private var session: CliSession? {
+        if let direct = model.session(for: key), !model.isDeleted(direct) { return direct }
+        if resolvedKey != key, let rekeyed = model.session(for: resolvedKey), !model.isDeleted(rekeyed) {
+            return rekeyed
+        }
+        return launch.map(CliLaunches.row)
+    }
 
     /// Web's header chip: a starting session's launch status, else 运行中 / 离线 / 已停止.
     private static func headerStatus(_ session: CliSession, launch: CliLaunch?) -> (text: String, tone: CliTone)? {
@@ -1869,9 +1904,7 @@ struct AgentSessionDetail: View {
 
     private static func launchStatus(_ launch: CliLaunch) -> String? {
         switch launch.phase {
-        case .starting: "正在启动"
-        case .sending: launch.request.engine == .codex ? nil : "正在发送"
-        case .sent: launch.request.engine == .codex ? nil : "等待回复"
+        case .starting, .sending, .sent: nil
         case .failed: launch.target == nil ? "未启动" : "发送失败"
         }
     }
@@ -2043,6 +2076,7 @@ struct AgentSessionDetail: View {
             #if os(iOS)
             contextPanelOpen = false
             composerFocusBridge.overlayOpen = false
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: [])
             #endif
             if let session {
                 let t = model.transcript(key)
@@ -2051,8 +2085,19 @@ struct AgentSessionDetail: View {
             model.closeSession(key)
         }
         .onChange(of: visibleAttention, initial: true) { _, view in
-            if let view { model.markSeenIfNeeded(view) }
+            if let view {
+                #if os(macOS)
+                model.markSeenIfNeeded(view, source: .desktopAuto)
+                #else
+                model.markSeenIfNeeded(view, source: .mobile)
+                #endif
+            }
         }
+        #if os(iOS)
+        .onChange(of: visibleSessionKeysForNotifications, initial: true) { _, keys in
+            AgentNotifier.shared.setVisibleCliSession(id: visibilityToken, workspace: workspace, keys: keys)
+        }
+        #endif
         .onChange(of: key, initial: true) { _, nextKey in
             mountState.activeKey = nextKey
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
@@ -2479,13 +2524,36 @@ struct AgentSessionDetail: View {
         let phoneTerminalVisible = !usesSidePane && attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal
         let phoneExecutionVisible = !usesSidePane && executionTarget != nil
         #endif
-        let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
-            ? cards
-            : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
-        let activeModalCard: CliRequestRecord? = visibleCards.first { record in
-            model.cardState(record) == .pending && record.view.kind != .secretFill && record.view.kind != .secretReveal
+        let activeModalCard: CliRequestRecord?
+        let visibleModalCount: Int
+        let inlineCards: [CliRequestRecord]
+        #if os(iOS)
+        let waitingItem: (CliRequest) -> WaitingItem = { request in
+            phoneNavigation?.inbox.cache.item(request) ?? WaitingItem(request)
         }
-        let inlineCards = visibleCards.filter { $0.view.id != activeModalCard?.view.id }
+        let phoneCards = WaitingSessionCards(pendingCards, snoozed: phoneNavigation?.inbox.snoozed ?? [:],
+                                             now: PhoneWaitingInbox.now, makeItem: waitingItem)
+        #endif
+        if AgentSessionLayout.isPhone {
+            #if os(iOS)
+            visibleModalCount = phoneCards.modal.count
+            activeModalCard = phoneCards.selected(minimizedRequestID ?? reopenedRequestID)
+            inlineCards = phoneCards.secrets + cards.filter {
+                model.cardState($0) != .pending && ($0.view.kind == .secretReveal || model.cardState($0) == .expired)
+            }
+            #else
+            visibleModalCount = 0
+            activeModalCard = nil
+            inlineCards = []
+            #endif
+        } else {
+            visibleModalCount = pendingCards.count
+            let visible = pendingCards.isEmpty ? cards
+                : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
+            let modal = visible.first { model.cardState($0) == .pending && $0.view.kind != .secretFill && $0.view.kind != .secretReveal }
+            activeModalCard = modal
+            inlineCards = visible.filter { $0.view.id != modal?.view.id }
+        }
         let modalMinimized = activeModalCard.map { minimizedRequestID == $0.view.id } ?? false
         #if os(iOS)
         let contextPanelBlocked = sessionInfoOpen
@@ -2525,6 +2593,9 @@ struct AgentSessionDetail: View {
         )
 
         #if os(iOS)
+        let phoneExtendsBottomSafeArea = AgentSessionLayout.isPhone && !hideComposer
+        let overlayBottomSafeInset: CGFloat = (phoneExtendsBottomSafeArea && phoneBottomSafeInset > 0 && phoneBottomSafeInset <= 44) ? phoneBottomSafeInset : 0
+        let iosComposerBottomPadding: CGFloat = overlayBottomSafeInset > 0 ? 16 : 10
         let contextOverlay = AgentIOSContextOverlay(
             open: $contextPanelOpen,
             anchorCache: contextAnchorCache,
@@ -2532,6 +2603,8 @@ struct AgentSessionDetail: View {
             compactRequestNonce: contextCompactRequestNonce
         )
         #else
+        let overlayBottomSafeInset: CGFloat = 0
+        let iosComposerBottomPadding: CGFloat = 10
         let contextOverlay = AgentIOSContextOverlay()
         #endif
 
@@ -2610,7 +2683,7 @@ struct AgentSessionDetail: View {
                 engine: session.engine,
                 active: session.state == .running || session.state == .waiting,
                 running: session.state == .running,
-                working: launchFailure == nil && session.online && session.state == .running ? "执行中" : nil,
+                working: launchFailure == nil && session.online && session.state == .running ? "输出中" : nil,
                 suppressWaiting: launchFailure != nil || !pendingCards.isEmpty,
                 pending: pendingBinding,
                 revision: $revision,
@@ -2638,7 +2711,7 @@ struct AgentSessionDetail: View {
                 iosKeyboardDismissBlocked: keyboardDismissBlocked
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(key)
+            .id(model.logicalSessionIdentity(for: key))
             .environment(\.agentSelectionCoordinator, selectionCoordinator)
             .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
                 if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, auto: settings.auto, version: settings.version) }
@@ -2662,6 +2735,7 @@ struct AgentSessionDetail: View {
                                     model.dismissRequests(requestKey, ids: [record.view.id])
                                 }
                             )
+                            .disabled(AgentSessionLayout.isPhone && !model.waitingReady && model.cardState(record) == .pending)
                         }
                     }
                     .frame(maxWidth: 740)
@@ -2674,8 +2748,9 @@ struct AgentSessionDetail: View {
             if let activeModalCard, modalMinimized {
                 AgentRequestMinimizedBar(
                     record: activeModalCard,
-                    queueCount: pendingCards.count
+                    queueCount: visibleModalCount
                 ) {
+                    reopenedRequestID = activeModalCard.id
                     minimizedRequestID = nil
                 }
                 .frame(maxWidth: 740)
@@ -2706,6 +2781,7 @@ struct AgentSessionDetail: View {
                 celebrateNonce: celebrateNonce,
                 autoFocus: autoFocusComposer,
                 hideCompanions: companionsHidden,
+                floating: compact,
                 notes: $notes,
                 guides: $guides,
                 editingQueue: $editingQueue,
@@ -2727,6 +2803,7 @@ struct AgentSessionDetail: View {
                 },
                 focusBridge: composerFocusBridge,
                 contextOverlay: contextOverlay,
+                iosBottomPadding: iosComposerBottomPadding,
                 onKeyChange: { next in onKeyChange(next) }
             )
             .disabled(revision != nil)
@@ -2773,11 +2850,12 @@ struct AgentSessionDetail: View {
                 onOpenSide: canSideChat ? { quote in
                     sideChatQuote = quote
                     openInspector(.sideChats)
-                } : nil
+                } : nil,
+                bottomSafeInset: overlayBottomSafeInset
             )
 
             if !phoneTerminal {
-                sessionPanels(session, teamRuns: teamRuns, attach: attach)
+                sessionPanels(session, teamRuns: teamRuns, attach: attach, bottomSafeInset: overlayBottomSafeInset)
             }
             #if os(iOS)
             if !phoneTerminal && !hideComposer && contextPanelOpen {
@@ -2788,6 +2866,11 @@ struct AgentSessionDetail: View {
             // The iPhone file sheet must outlive the floating card that opened it.
             .agentFileLinks(model: model, key: key)
         }
+        #if os(iOS)
+        // Match Android's low bottom composer dock on iPhone by extending into the home-indicator
+        // container safe area while keeping the `.keyboard` safe area intact.
+        .ignoresSafeArea(phoneExtendsBottomSafeArea ? .container : [], edges: .bottom)
+        #endif
         .animation(.easeOut(duration: 0.16), value: sessionInfoOpen)
         .animation(.easeOut(duration: 0.16), value: teamPanelOpen)
         #if os(iOS)
@@ -2810,7 +2893,21 @@ struct AgentSessionDetail: View {
         }
         #endif
 
-        if let activeModalCard, !modalMinimized {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone,
+           !modalMinimized || phoneNavigation?.inbox.opening?.request?.key == key {
+            ConversationWaitingOverlay(
+                agents: model, workspace: workspace,
+                candidates: phoneCards.modal.map { waitingItem($0.view) }, preferredID: reopenedRequestID
+            ) { item, discuss in
+                minimizedRequestID = item.request?.id
+                if discuss { discussionFocusRequest += 1 }
+            }
+            .onAppear { minimizedRequestID = nil }
+            .id(requestKey)
+        }
+        #endif
+        if let activeModalCard, !modalMinimized, !AgentSessionLayout.isPhone {
             #if os(iOS)
             let modalAlignment: Alignment = .bottom
             #else
@@ -2870,6 +2967,11 @@ struct AgentSessionDetail: View {
                         phoneHeader(session, teamRuns: teamRuns, attach: attach)
                     }
                     phoneLayout(conversationColumn, session: session, attach: attach, teamRuns: teamRuns)
+                        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
+                            guard AgentSessionLayout.isPhone else { return }
+                            let rounded = inset.rounded()
+                            if phoneBottomSafeInset != rounded { phoneBottomSafeInset = rounded }
+                        }
                 }
             }
         }
@@ -3037,9 +3139,9 @@ struct AgentSessionDetail: View {
     }
     #endif
 
-    @ViewBuilder private func sessionPanels(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool) -> some View {
+    @ViewBuilder private func sessionPanels(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool, bottomSafeInset: CGFloat = 0) -> some View {
         if sessionInfoOpen {
-            floatingWorkspaceLayer(compact: !usesSidePane) {
+            floatingWorkspaceLayer(compact: !usesSidePane, bottomSafeInset: bottomSafeInset) {
                 AgentSessionInfoCard(
                     model: model,
                     session: session,
@@ -3055,7 +3157,7 @@ struct AgentSessionDetail: View {
         }
         #if os(iOS)
         if !usesSidePane && teamPanelOpen {
-            floatingWorkspaceLayer(compact: true) {
+            floatingWorkspaceLayer(compact: true, bottomSafeInset: bottomSafeInset) {
                 teamPanel(teamRuns, embedded: true)
             }
         }
@@ -3063,12 +3165,13 @@ struct AgentSessionDetail: View {
     }
 
     /// Top-right floating workspace/team overlay matching Android & Web `.na-workspace-layer`.
-    private func floatingWorkspaceLayer<Card: View>(compact: Bool, @ViewBuilder card: @escaping () -> Card) -> some View {
+    private func floatingWorkspaceLayer<Card: View>(compact: Bool, bottomSafeInset: CGFloat = 0, @ViewBuilder card: @escaping () -> Card) -> some View {
         let topInset: CGFloat = compact ? 8 : 12
         let trailingInset: CGFloat = compact ? 9 : 14
+        let bottomInset = max(topInset, bottomSafeInset)
         return GeometryReader { geo in
             let cardWidth = min(354, max(220, geo.size.width - trailingInset * 2))
-            let maxCardHeight = max(200, geo.size.height - topInset * 2)
+            let maxCardHeight = max(200, geo.size.height - topInset - bottomInset)
             ZStack(alignment: .topTrailing) {
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
@@ -3125,7 +3228,7 @@ struct AgentSessionDetail: View {
                 ? (geo.size.height - measuredTopY + 8)
                 : fallbackBottomInset
             let bottomInset = min(max(rawBottom, 12), max(12, geo.size.height - topInset - 150))
-            let cardWidth = min(448, max(240, geo.size.width - horizontalInset * 2))
+            let cardWidth = min(ContextUsageSummary.panelWidth, max(0, geo.size.width - horizontalInset * 2))
             let maxCardHeight = max(140, geo.size.height - bottomInset - topInset)
             ZStack(alignment: .bottomTrailing) {
                 Color.black.opacity(0.001)
@@ -3152,14 +3255,15 @@ struct AgentSessionDetail: View {
                     }
                 )
                 .frame(width: cardWidth)
-                .frame(maxHeight: maxCardHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                // Decorate the measured card, not the available space above it.
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(Theme.nexAgentBorderStrong)
                         .allowsHitTesting(false)
                 )
                 .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+                .frame(maxHeight: maxCardHeight, alignment: .bottom)
                 .padding(.bottom, bottomInset)
                 .padding(.trailing, horizontalInset)
                 .padding(.top, topInset)
@@ -3190,8 +3294,9 @@ struct AgentSessionDetail: View {
             onCancel: { try await model.cancelTeam($0) },
             onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
-            permissionDetail: { model.permissionDetail($0, $1) },
+            permissionRequest: { model.permissionRequest($0, $1) },
             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
+            deviceName: { model.device($0)?.name },
             embedded: embedded
         )
     }
@@ -3297,7 +3402,7 @@ struct AgentSessionDetail: View {
                         Spacer()
                         Button { sidePaneOpen = false } label: {
                             Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("收起右侧面板")
@@ -3430,8 +3535,9 @@ struct AgentSessionDetail: View {
                             onCancel: { try await model.cancelTeam($0) },
                             onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
                             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
-                            permissionDetail: { model.permissionDetail($0, $1) },
-                            onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) }
+                            permissionRequest: { model.permissionRequest($0, $1) },
+                            onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
+                            deviceName: { model.device($0)?.name }
                         )
                         .frame(width: 360, height: 420)
                     }
@@ -3461,7 +3567,7 @@ struct AgentSessionDetail: View {
                             .foregroundStyle(sidePaneOpen && sidePaneMode == .terminal ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                             .frame(width: 28, height: 28)
                             .background(sidePaneOpen && sidePaneMode == .terminal ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .help(sidePaneOpen && sidePaneMode == .terminal ? "收起远程终端" : "打开远程终端")
@@ -3474,7 +3580,7 @@ struct AgentSessionDetail: View {
                             .font(.system(size: 13.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .help("在悬浮窗中打开")
@@ -3490,7 +3596,7 @@ struct AgentSessionDetail: View {
                         .foregroundStyle(sessionInfoOpen ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                         .frame(width: 28, height: 28)
                         .background(sessionInfoOpen ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .help(sessionInfoOpen ? "收起 Git 工作区" : "展开 Git 工作区")
@@ -3542,7 +3648,7 @@ private struct ProjectSessionPicker: View {
                 let active = item.key == current.key
                 Button { choose(item.key) } label: {
                     HStack(spacing: 12) {
-                        Circle().fill(item.online ? Theme.success : Theme.offline)
+                        Circle().fill(item.online ? Theme.deviceOnline : Theme.offline)
                             .frame(width: 7, height: 7)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(model.displayTitle(for: item)).font(Theme.font(15, weight: .medium)).lineLimit(1)
@@ -3685,7 +3791,7 @@ private struct AgentTerminalPane: View {
                     if let toastText {
                         Text(toastText)
                             .font(.caption)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(toastError ? Theme.onDanger : .white)
                             .padding(.horizontal, 12).padding(.vertical, 6)
                             .background(toastError ? Theme.danger.opacity(0.95) : SwiftUI.Color.black.opacity(0.84), in: Capsule())
                             .padding(.bottom, 12)
@@ -3825,7 +3931,7 @@ private struct AgentTerminalPane: View {
                     .onExitCommand { findOpen = false; actions.focus() }
                     #endif
                 if !label.isEmpty {
-                    Text(label).font(.system(size: 11, design: .monospaced)).foregroundStyle(findMatches.isEmpty ? Theme.danger : Theme.nexAgentMuted)
+                    Text(label).font(.system(size: 12, design: .monospaced)).foregroundStyle(findMatches.isEmpty ? Theme.danger : Theme.nexAgentMuted)
                 }
                 Button { findCaseSensitive.toggle() } label: {
                     Text("Aa").font(Theme.font(11, weight: .semibold))
@@ -3852,7 +3958,7 @@ private struct AgentTerminalPane: View {
             }
             if let currentLine {
                 HStack(spacing: 6) {
-                    Text(currentLine).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
+                    Text(currentLine).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
                     Button("复制行") {
                         #if os(macOS)
@@ -3918,7 +4024,7 @@ private struct AgentTerminalPane: View {
             Circle().fill(statusColor(status)).frame(width: 7, height: 7)
             Text(status.text).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
             if !dims.isEmpty {
-                Text(dims).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
+                Text(dims).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
                     .lineLimit(1)
             }
         }
@@ -3983,7 +4089,7 @@ private struct AgentTerminalPane: View {
                 .foregroundStyle(active ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                 .frame(width: 28, height: 28)
                 .background(active ? Theme.nexAgentSoft : SwiftUI.Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .chatPress(.icon)
         .help(label)
@@ -4025,7 +4131,7 @@ private struct AgentTerminalPane: View {
             if let button, let action {
                 Button(button, action: action)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.onInk)
+                    .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 9).padding(.vertical, 4)
                     .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: ToneRadius.sm, style: .continuous))
                     .buttonStyle(.plain)
@@ -4350,6 +4456,7 @@ struct AgentGuide: Equatable {
         let active: Bool
         let running: Bool
         let pendingCodexTurn: Bool
+        let codex: Bool
         let direct: [AgentPendingSend]
         let guides: [AgentGuide]
         let entries: [CliQueuedEntry]
@@ -4368,7 +4475,7 @@ struct AgentGuide: Equatable {
                       guides: [AgentGuide], entries: [CliQueuedEntry], anchors: [String: CliAgentsModel.QueueAnchor],
                       runs: [CliTeamRunView] = []) -> Presentation {
         let input = Context(owner: owner, key: session.key, epoch: t.epoch, view: t.view, loaded: t.loaded,
-                            state: session.state, active: active, running: running, pendingCodexTurn: pendingCodexTurn,
+                            state: session.state, active: active, running: running, pendingCodexTurn: pendingCodexTurn, codex: session.engine == .codex,
                             direct: direct, guides: guides, entries: entries, anchors: anchors, more: t.more, runs: runs)
         if input == context, let cached {
             // Equal arrays normally share storage. Check the tail first on streaming frames.
@@ -4534,6 +4641,9 @@ struct AgentGuide: Equatable {
     }
 
     private func rowsWithQueue(_ rows: [DisplayRow], items: [CliItem], context: Context) -> [DisplayRow]? {
+        // A Codex question reply and a queued message may have the same text.
+        // Keep the keyed tray independent and render only native transcript rows.
+        guard !context.codex else { return nil }
         let anchors = context.anchors
         let entries = context.entries.filter {
             !$0.isHiddenInQueue && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
@@ -4542,6 +4652,7 @@ struct AgentGuide: Equatable {
             $0.delivery == nil && ($0.status == "sent" || $0.status == "confirmed")
         }) else { return nil }
         let guided = Set(context.guides.map(\.id))
+        let local = Set(context.direct.map(\.id.uuidString))
         var matchedEchoes = Set<String>()
         var replacedRows = Set<String>()
         var messages: [AgentQueuedMessage] = []
@@ -4561,12 +4672,15 @@ struct AgentGuide: Equatable {
             guard !guided.contains(entry.id) else { continue }
             let anchor = anchors[entry.id]
             // Older queue snapshots have no delivery kind. For typed entries only
-            // render a queue handoff observed here, never direct sends or team mail.
-            if let delivery = entry.delivery, delivery != "queue" || anchor == nil { continue }
-            let detached = !liveIDs.contains(entry.id)
-            let delivered = entry.status == "sent" || entry.status == "confirmed" || (detached && anchor != nil && entry.status == "claimed")
+            // render a handoff observed here; a direct send from this page keeps its own bubble.
+            if entry.delivery != nil, anchor == nil { continue }
+            if let client = entry.clientMessageId, local.contains(client) { continue }
+            // Applying settings, resuming and delivering all count as output, so a claimed entry is already here.
+            let delivered = entry.status == "sent" || entry.status == "confirmed" || (anchor != nil && entry.status == "claimed")
             guard delivered else { continue }
-            deliveredCandidates.append((entry: entry, anchor: anchor, message: AgentQueuedMessage(entry)))
+            var message = AgentQueuedMessage(entry)
+            if let handedOverAt = anchor?.observedDeliveredAt { message.at = handedOverAt }
+            deliveredCandidates.append((entry: entry, anchor: anchor, message: message))
         }
 
         // Pass 1a: exact ID matches across all delivered entries first so boundary-less earlier entries cannot steal them.
@@ -4667,22 +4781,27 @@ struct AgentGuide: Equatable {
         }
         guard !messages.isEmpty else { return nil }
         messages.sort { ($0.at, $0.entry?.seq ?? Int.max) < ($1.at, $1.entry?.seq ?? Int.max) }
+        // A recorded message takes its record's place; the others follow what was there when they were handed over.
+        var recorded: [String: AgentQueuedMessage] = [:]
+        for message in messages {
+            if let block = deliveredBlocks[message.id] { recorded[block.id] = message }
+        }
+        let unrecorded = messages.filter { deliveredBlocks[$0.id] == nil }
         var result: [DisplayRow] = []
         var cursor = 0
         func appendMessages(before ts: Int?) {
-            while cursor < messages.count, ts.map({ messages[cursor].at < $0 }) ?? true {
-                let message = messages[cursor]
-                let block = deliveredBlocks[message.id]
-                let row = DisplayRow(id: message.id, byline: false, ts: message.at,
-                                     block: block, queuedEntry: block == nil ? message.entry : nil)
-                result.append(row)
+            while cursor < unrecorded.count, ts.map({ unrecorded[cursor].at < $0 }) ?? true {
+                let message = unrecorded[cursor]
+                result.append(DisplayRow(id: message.id, byline: false, ts: message.at, block: nil, queuedEntry: message.entry))
                 cursor += 1
             }
         }
         let noticeTimes = Dictionary(items.filter { $0.kind == .notice || $0.kind == .turn }.map { ($0.id, $0.ts) }, uniquingKeysWith: { _, last in last })
         for row in rows {
-            if !replacedRows.contains(row.id) {
-                if let ts = row.ts ?? noticeTimes[row.id] { appendMessages(before: ts) }
+            if let ts = row.ts ?? noticeTimes[row.id] { appendMessages(before: ts) }
+            if let message = recorded[row.id] {
+                result.append(DisplayRow(id: message.id, byline: false, ts: row.ts ?? message.at, block: deliveredBlocks[message.id]))
+            } else if !replacedRows.contains(row.id) {
                 result.append(row)
             }
         }
@@ -4768,7 +4887,17 @@ private struct AgentTranscript: View {
 
     var body: some View {
         let t = model.transcript(key)
-        let direct = pending.filter { !$0.queueSubmission }
+        // A queue push may overtake the send receipt. Match only this session's outbox IDs.
+        let qState = model.queueState(for: key)
+        let queue = qState.queue
+        let queueEntries = engine == .codex ? (queue?.entries ?? []) : []
+        let queueIDs = Set(queueEntries.filter {
+            !$0.isHiddenInQueue && ["pending", "claimed", "failed", "uncertain"].contains($0.status)
+                && !($0.status == "claimed" && $0.delivery == "send")
+        }.flatMap { [$0.id, $0.clientMessageId].compactMap { $0 } })
+        let direct = pending.filter {
+            !$0.queueSubmission && !queueIDs.contains($0.id.uuidString) && $0.outboxID.map(queueIDs.contains) != true
+        }
         let sent: [AgentPendingSend] = {
             var consumed = Set<String>()
             var waitingItems: [AgentPendingSend] = []
@@ -4783,8 +4912,6 @@ private struct AgentTranscript: View {
             }
             return waitingItems
         }()
-        let qState = model.queueState(for: key)
-        let queue = qState.queue
         let rawEcho = model.echo(for: key)
         let echo = rawEcho.flatMap { launch in
             let recorded = t.items.contains { $0.kind == .user || (launch.nativeQueued && AgentPendingSend.isAgentRecord($0)) }
@@ -4813,9 +4940,17 @@ private struct AgentTranscript: View {
         let timelineTurns = display.turns
         let translatable = display.translatable
         let awaiting = waiting && live == nil
+        // A message Core is handing over is output to the person who sent it, whatever happens underneath.
+        let handed: CliQueuedEntry? = displayList.last(where: { $0.queuedEntry != nil })?.queuedEntry
+        let handingOver: Bool = {
+            guard let handed, !suppressWaiting, session.online, session.state != .waiting, pendingRequests.isEmpty else { return false }
+            // An entry that already left the queue keeps its last status here, so ask the queue itself.
+            return session.state == .running || queue?.entries.contains { $0.id == handed.id && $0.status == "claimed" } == true
+        }()
         let working: String? = { () -> String? in
+            if handingOver { return "输出中" }
             guard !suspended, !uploading, queue?.compactEntry?.status != "claimed" else { return nil }
-            if awaiting { return engine == .codex ? "输出中" : "等待回复" }
+            if awaiting { return "输出中" }
             guard session.state != .stopped else { return nil }
             if let live {
                 if let activity = live.info.activity, !activity.isEmpty { return activity }
@@ -4824,14 +4959,13 @@ private struct AgentTranscript: View {
                    let tool = details.last(where: { (item: CliItem) in item.kind == .tool && item.status == .running }) {
                     return AgentToolKind.classify(tool.name).liveLabel
                 }
-                return engine == .codex ? "输出中" : "正在思考"
+                return "输出中"
             }
-            guard display.last == nil, let label = self.working else { return nil }
-            return engine == .codex ? "输出中" : label
+            return display.last == nil ? self.working : nil
         }()
         let liveTarget = live.map { CliAgentsModel.ExecutionTarget(key: key, turnId: $0.id, epoch: t.epoch) }
         let progress = working.map { label in
-            AgentWorkingRow(engine: engine, label: label, byline: awaiting || !display.seenAssistant,
+            AgentWorkingRow(engine: engine, label: label, byline: awaiting || handingOver || !display.seenAssistant,
                             preview: AgentGuide.preview(live, guides), openDetails: liveTarget.map { target in
                                 { openExecution(target) }
                             })
@@ -4927,7 +5061,7 @@ private struct AgentTranscript: View {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentInk)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 34, height: 34).hitSlop()
                                     .background(Theme.nexAgentSurface, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.nexAgentBorderStrong))
                                     .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
@@ -4935,8 +5069,8 @@ private struct AgentTranscript: View {
                                     .overlay(alignment: .topLeading) {
                                         if follow.unseen > 0 {
                                             Text(follow.unseen > 99 ? "99+" : String(follow.unseen))
-                                                .font(.caption2.monospacedDigit()).foregroundStyle(Theme.onInk)
-                                                .padding(.horizontal, 5).background(Theme.ink, in: Capsule())
+                                                .font(.caption2.monospacedDigit()).foregroundStyle(Theme.primaryForeground)
+                                                .padding(.horizontal, 5).background(Theme.primary, in: Capsule())
                                                 .offset(x: -6, y: -4)
                                         }
                                     }
@@ -5025,9 +5159,11 @@ private struct AgentTranscript: View {
             settleSubmissions(queue?.entries ?? [])
             AgentSendStore.shared.pruneIfIdle(for: key, items: t.items, engine: engine, currentEpoch: t.epoch)
         }
-        .onChange(of: key) { _, _ in
-            visibleTurns.ids.removeAll()
-            activeTurn.id = nil
+        .onChange(of: key) { previous, next in
+            if model.logicalSessionIdentity(for: previous) != model.logicalSessionIdentity(for: next) {
+                visibleTurns.ids.removeAll()
+                activeTurn.id = nil
+            }
             flashTurnID = nil
             flashTask?.cancel()
             #if os(macOS)
@@ -5053,6 +5189,7 @@ private struct AgentTranscript: View {
         let working: String?
         let livePreview: String?
         let lastItemCount: Int?
+        let lastSettled: Bool
     }
 
     @ViewBuilder
@@ -5095,12 +5232,9 @@ private struct AgentTranscript: View {
             proxy: proxy
         )
         .onChange(of: FollowChange(rowID: displayList.last?.id, messageID: messageID, working: working,
-                                   livePreview: livePreview, lastItemCount: lastItemCount)) {
-            #if os(macOS)
+                                   livePreview: livePreview, lastItemCount: lastItemCount,
+                                   lastSettled: lastAssistantItem.map { translatable.contains($0.id) } ?? false)) {
             follow.refreshIfNeeded(proxy)
-            #else
-            follow.refresh(proxy)
-            #endif
         }
         .onChange(of: messageID) { previous, _ in
             if let previous { follow.received(newReplies(after: previous, in: display.rows)) }
@@ -5160,33 +5294,34 @@ private struct AgentTranscript: View {
             findMatchedScrollIDs: findMatchedScrollIDs,
             proxy: proxy
         )
-        return Group {
-            #if os(iOS)
-            // During a push, a short transcript can receive both the initial bottom
-            // offset and bottom alignment. Give it one viewport to align within.
-            GeometryReader { viewport in
-                ScrollView {
-                    stack
-                        .frame(minHeight: viewport.size.height, alignment: .bottom)
-                        .contentShape(Rectangle())
-                }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
-                .scrollDismissesKeyboard(.interactively)
-                .iosDismissKeyboardOnTapAndSwipeDown(
-                    bridge: iosFocusBridge,
-                    enabled: canDismissKeyboard,
-                    trailingExclusion: timelineTurns.count >= 2 ? 26 : 0
-                )
+        // Measure Markdown at its final width before the first bottom scroll. Give
+        // short transcripts one viewport so offset and alignment don't stack.
+        return GeometryReader { viewport in
+            let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
+            let columnWidth = floor(min(820, viewport.size.width - Self.padH - trailing))
+            ScrollView {
+                stack
+                    .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
+                    .frame(minHeight: viewport.size.height, alignment: .bottom)
+                    #if os(iOS)
+                    .contentShape(Rectangle())
+                    #endif
             }
+            .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            .iosDismissKeyboardOnTapAndSwipeDown(
+                bridge: iosFocusBridge,
+                enabled: canDismissKeyboard,
+                trailingExclusion: timelineTurns.count >= 2 ? 26 : 0
+            )
             #else
-            ScrollView { stack }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
-                .onTapGesture { selectedMessageID = nil }
-                .onKeyPress(.escape) {
-                    guard selectedMessageID != nil else { return .ignored }
-                    selectedMessageID = nil
-                    return .handled
-                }
+            .onTapGesture { selectedMessageID = nil }
+            .onKeyPress(.escape) {
+                guard selectedMessageID != nil else { return .ignored }
+                selectedMessageID = nil
+                return .handled
+            }
             #endif
         }
         .onAppear {
@@ -5219,22 +5354,9 @@ private struct AgentTranscript: View {
     private func settleInitialScroll(proxy: ScrollViewProxy, loaded: Bool, hasContent: Bool) async {
         guard hasContent, !follow.reading, !followPaused else { return }
         let generation = follow.generation
-        #if os(iOS)
-        // Rely on the system bottom anchor and actual layout geometry instead of fixed-delay sleeps.
-        if !follow.atBottom {
-            follow.refreshIfNeeded(proxy)
-        }
-        await follow.waitForFrame()
-        guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-        if !follow.atBottom {
-            follow.refreshIfNeeded(proxy)
-            await follow.waitForFrame()
-            guard !Task.isCancelled, generation == follow.generation, !follow.reading, !followPaused else { return }
-        }
-        if loaded && !initialScrollSettled { initialScrollSettled = true }
-        #else
+        let attempts = 4
         // Rely on the bottom anchor and observed geometry instead of fixed-delay sleeps.
-        for _ in 0..<3 {
+        for _ in 0..<attempts {
             if !follow.atBottom {
                 follow.refreshIfNeeded(proxy)
             }
@@ -5244,7 +5366,6 @@ private struct AgentTranscript: View {
             if follow.hasMeasured && follow.atBottom { break }
         }
         if loaded && !initialScrollSettled { initialScrollSettled = true }
-        #endif
     }
 
     @ViewBuilder
@@ -5265,6 +5386,13 @@ private struct AgentTranscript: View {
         proxy: ScrollViewProxy
     ) -> some View {
         let turnIndices = display.turnIndices
+        // On Mac the scroll target must include the bottom inset, otherwise
+        // a successful scrollTo still measures 16 points away from the end.
+        #if os(macOS)
+        let targetInset = Self.padV
+        #else
+        let targetInset: CGFloat = 0
+        #endif
         LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
             if t.more {
                 Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") {
@@ -5344,11 +5472,11 @@ private struct AgentTranscript: View {
             if let echo { AgentEchoBubble(text: echo.text, pasteRanges: echo.pasteRanges, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             ForEach(sent) { AgentEchoBubble(text: $0.text, pasteRanges: $0.pasteRanges, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             if progressBefore == nil { progress }
-            Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
+            Color.clear.frame(height: 1 + targetInset).id(TranscriptFollow.bottom)
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
-        .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
+        .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV - targetInset, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
         .transcriptContent(follow, proxy: proxy, anchorSizeChanges: true)
     }
 
@@ -5389,7 +5517,8 @@ private struct AgentTranscript: View {
                                tail: AgentGuide.capture(turn, id: entry.id, at: at, guides: guides))
         let questionId = steerQuestionId
         let interrupt = interruptWaiting
-        sessionGuides.append(guide)
+        // Codex projects the actual user record. Never insert a second bubble from the queued text.
+        if session.engine != .codex { sessionGuides.append(guide) }
         queueAction {
             do {
                 let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)
@@ -5565,8 +5694,7 @@ private struct AgentTranscript: View {
     private func pausedQueue(_ queue: CliSessionQueue) -> some View {
         let reason = switch queue.pauseReason {
         case "stopped": "会话已停止，队列已暂停"
-        case "uncertain": "投递结果待确认，队列已暂停"
-        case "failed": "投递失败，队列已暂停"
+        case "uncertain", "failed": "发送失败，队列已暂停"
         case "device_offline": "电脑离线，队列已暂停"
         default: "队列已暂停"
         }
@@ -5608,7 +5736,7 @@ private struct AgentTranscript: View {
                     load: { _ in bytes }
                 ))
             }
-            let (_, images) = AgentImageMessage.contents(of: CliPasteRange.split(text, ranges: pasteRanges).text)
+            let (_, images) = AgentImageMessage.contents(of: CliTranscript.stripLeadingMemoryContext(CliPasteRange.split(text, ranges: pasteRanges).text))
             for item in images where !ChatAttachment.isVideoFileName(item.name) {
                 let isClicked = (clickedMessageID == nil || clickedMessageID == messageID) && item.path == clickedPath
                 if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
@@ -5673,7 +5801,8 @@ private struct AgentTranscript: View {
             guard let block = row.block else { return nil }
             let text: String
             switch block {
-            case .user(let item), .assistant(let item): text = item.text
+            case .user(let item): text = CliTranscript.stripLeadingMemoryContext(item.text)
+            case .assistant(let item): text = item.text
             case .notice(_, _, let notice): text = notice
             case .activity: return nil
             }
@@ -5709,11 +5838,10 @@ private struct AgentTranscript: View {
     private func messageBlock(_ block: CliBlock, conclusions: Set<String>, translatable: Set<String>, loaded: Bool,
                               translate: Bool, autoTranslate: Bool, target: AgentRevisionTarget?, footer: AgentTurnFooter?) -> some View {
         let guide = guides.first { "guide:" + $0.id == block.id }
-        let guideStatus: String? = guide.map { guide in
+        let guideStatus: String? = guide.flatMap { guide -> String? in
             let state = model.queueState(for: key).queue?.entries.first { $0.id == guide.id }?.status
-            if state == "failed" { return "发送失败" }
-            if state == "uncertain" || guide.deliveryStatus == "uncertain" { return "待确认" }
-            return ["sent", "confirmed"].contains(guide.deliveryStatus) ? "已引导本轮" : "投递中"
+            if state == "failed" || state == "uncertain" || guide.deliveryStatus == "uncertain" { return "发送失败" }
+            return ["sent", "confirmed"].contains(guide.deliveryStatus) ? "已引导本轮" : nil
         }
         let startRevision: (() -> Void)?
         if let target, case .user(let item) = block, !item.queued, item.id == target.messageID,
@@ -6065,20 +6193,30 @@ private struct AgentBlockView: View, Equatable {
         case .user(let item):
             if item.pasteRanges == nil, let teamCard = CliTeamCard.parse(item.text) {
                 AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
+            } else if item.id.hasPrefix("guide:") {
+                AgentGuideMessageCard(
+                    item: item,
+                    status: guideStatus,
+                    loadImage: loadImage,
+                    loadOriginalImage: loadOriginalImage,
+                    loadVideo: loadVideo
+                )
             } else {
                 let sent = !item.queued && !item.id.hasPrefix("pending:") && !item.id.hasPrefix("guide:")
+                let recalledMemory = CliTranscript.parseLeadingMemoryContext(item.text).memory
                 let text = item.userMessageText
+                let cleanText = item.cleanUserMessageText
                 let bubble = AgentImageMessage(text: text, pasteRanges: item.pasteRanges, linkSentFiles: sent, messageID: item.id, load: loadImage,
                                                loadOriginal: loadOriginalImage, loadVideo: loadVideo)
                     .environment(\.agentAnnotationMessageID, item.id)
-                HStack {
+                let userRow = HStack {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 2) {
                         if sent {
                             #if os(iOS)
                             bubble.contentShape(Rectangle())
                                 .contextMenu {
-                                    AgentMessageActions(text: text, startRevision: startRevision)
+                                    AgentMessageActions(text: cleanText, startRevision: startRevision)
                                 }
                             #else
                             let selected = isSelected
@@ -6090,7 +6228,7 @@ private struct AgentBlockView: View, Equatable {
                                 .onKeyPress(.return) { toggle(); return .handled }
                                 .onKeyPress(.space) { toggle(); return .handled }
                             if selected {
-                                AgentMessageActions(text: text, startRevision: startRevision)
+                                AgentMessageActions(text: cleanText, startRevision: startRevision)
                             }
                             #endif
                         } else {
@@ -6099,6 +6237,14 @@ private struct AgentBlockView: View, Equatable {
                         if let guideStatus { Text(guideStatus).font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                         if item.queued { Text("排队中").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
                     }
+                }
+                if let recalledMemory {
+                    VStack(alignment: .leading, spacing: 10) {
+                        userRow
+                        AgentRecalledMemoryStrip(memory: recalledMemory)
+                    }
+                } else {
+                    userRow
                 }
             }
         case .assistant(let item):
@@ -6123,6 +6269,301 @@ private struct AgentBlockView: View, Equatable {
                 Text(text).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, alignment: .center)
             }
         }
+    }
+}
+
+/// Compact, lightweight mid-turn guidance echo card (`guide:<id>`) matching the NexAgent surface language.
+private struct AgentGuideMessageCard: View {
+    let item: CliItem
+    let status: String?
+    let loadImage: (String) async throws -> Data
+    var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
+    var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
+
+    private var isFailed: Bool { status == "发送失败" }
+
+    private var accentColor: Color {
+        if isFailed { return Theme.danger }
+        return Theme.nexAgentAccent
+    }
+
+    private var statusColor: Color {
+        if isFailed { return Theme.danger }
+        return Theme.nexAgentMuted
+    }
+
+    private var borderColor: Color {
+        if isFailed { return Theme.danger.opacity(0.32) }
+        return Theme.nexAgentBorderStrong
+    }
+
+    private var symbol: String {
+        if isFailed { return "exclamationmark.triangle.fill" }
+        return "arrow.turn.down.right"
+    }
+
+    var body: some View {
+        let text = item.userMessageText
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: 0) {
+            Spacer(minLength: 40)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("引导")
+                            .font(Theme.font(11, weight: .semibold))
+                    }
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accentColor.opacity(0.12), in: Capsule())
+
+                    if let status, !status.isEmpty {
+                        Text(status)
+                            .font(Theme.font(11, weight: .medium))
+                            .foregroundStyle(statusColor)
+                            .lineLimit(1)
+                    }
+                }
+
+                if !text.isEmpty {
+                    AgentImageMessage(
+                        text: text,
+                        pasteRanges: item.pasteRanges,
+                        linkSentFiles: false,
+                        messageID: item.id,
+                        embedded: true,
+                        load: loadImage,
+                        loadOriginal: loadOriginalImage,
+                        loadVideo: loadVideo
+                    )
+                    .environment(\.agentAnnotationMessageID, item.id)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Theme.nexAgentSurface, in: shape)
+            .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+            .contextMenu {
+                Button("复制", systemImage: "doc.on.doc") { copyAgentText(item.cleanUserMessageText) }
+            }
+            #if os(macOS)
+            .frame(maxWidth: 460, alignment: .trailing)
+            #endif
+        }
+    }
+}
+
+private struct AgentRecalledMemoryStrip: View {
+    let memory: CliRecalledMemoryContext
+    @State private var open = false
+    @State private var showRaw = false
+
+    private var triggerText: String {
+        let count = memory.items.count
+        let scope = memory.project.map { " · \($0)" } ?? ""
+        if memory.mode == .index {
+            return "项目记忆摘要 · \(count) 条\(scope)"
+        }
+        return "已召回 \(count) 条记忆\(scope)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { open.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12, weight: .medium))
+                    Text(triggerText)
+                        .font(Theme.font(12.5, weight: .medium))
+                        .lineLimit(1)
+                    #if os(macOS)
+                    if memory.items.count == 1, !open, let first = memory.items.first {
+                        Text("· \(first.title)")
+                            .font(Theme.font(12.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    #endif
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                        .opacity(0.7)
+                }
+                .foregroundStyle(open ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    open ? Theme.nexAgentInset.opacity(0.65) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if open {
+                VStack(alignment: .leading, spacing: 0) {
+                    headerBar
+                    Divider().overlay(Theme.nexAgentBorder)
+                    if showRaw {
+                        ScrollView(.vertical) {
+                            Text(memory.raw)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(12)
+                        }
+                        .frame(maxHeight: 240)
+                        .background(Theme.nexAgentInset.opacity(0.4))
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(memory.items.enumerated()), id: \.offset) { index, item in
+                                if index > 0 {
+                                    Divider().overlay(Theme.nexAgentBorder)
+                                }
+                                AgentRecalledMemoryRow(item: item)
+                            }
+                        }
+                    }
+                }
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Theme.nexAgentBorder, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.nexAgentMuted)
+            Text(memory.heading)
+                .font(Theme.font(12.5, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+            if let project = memory.project {
+                Text(project)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Theme.nexAgentInk.opacity(0.07), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button {
+                showRaw.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(showRaw ? "结构化" : "原文")
+                        .font(Theme.font(11.5, weight: .medium))
+                }
+                .foregroundStyle(showRaw ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    showRaw ? Theme.nexAgentInset : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Theme.nexAgentInset.opacity(0.42))
+    }
+}
+
+private struct AgentRecalledMemoryRow: View {
+    let item: CliRecalledMemoryItem
+    @State private var copied = false
+
+    private var badgeText: String {
+        if let slug = item.kbSlug, !slug.isEmpty {
+            return "知识库 · \(slug)"
+        }
+        return item.kindLabel
+    }
+
+    private var badgeForeground: Color {
+        switch item.kind {
+        case .decision: Theme.nexAgentCache
+        case .rule: Theme.nexAgentWarn
+        case .lesson: Theme.nexAgentDanger
+        case .kb: Theme.nexAgentTPS
+        case .fact, .observation: Theme.nexAgentMuted
+        }
+    }
+
+    private var badgeBackground: Color {
+        switch item.kind {
+        case .decision: Theme.nexAgentCache.opacity(0.13)
+        case .rule: Theme.nexAgentWarn.opacity(0.14)
+        case .lesson: Theme.nexAgentDanger.opacity(0.12)
+        case .kb: Theme.nexAgentTPS.opacity(0.13)
+        case .fact, .observation: Theme.nexAgentInk.opacity(0.07)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(badgeText)
+                    .font(Theme.font(11, weight: .semibold))
+                    .foregroundStyle(badgeForeground)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(badgeBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                Text(item.title)
+                    .font(Theme.font(13.5, weight: .medium))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if !item.snippet.isEmpty {
+                    Text(item.snippet)
+                        .font(Theme.font(12.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                let text = item.snippet.isEmpty ? item.title : "\(item.title)：\(item.snippet)"
+                copyAgentText(text)
+                copied = true
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(copied ? Theme.success : Theme.nexAgentMuted)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle()).hitSlop()
+            }
+            .buttonStyle(.plain)
+            .help(copied ? "已复制" : "复制该条记忆")
+            .accessibilityLabel(copied ? "已复制" : "复制该条记忆")
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .milliseconds(1200))
+                if !Task.isCancelled { copied = false }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }
 
@@ -6320,7 +6761,7 @@ private struct AgentReplyText: View {
     }
 }
 
-private enum AgentToolKind {
+enum AgentToolKind {
     case shell, read, edit, search, mcp, message, think, other
 
     static func classify(_ name: String) -> Self {
@@ -7086,7 +7527,7 @@ private struct AgentToolRow: View, Equatable {
                                 VStack(alignment: .leading, spacing: 3) {
                                     ForEach(Array(inputFiles.enumerated()), id: \.offset) { _, ref in
                                         Button { openFile.open(ref) } label: {
-                                            Text(verbatim: ref.path).font(.system(size: 11, design: .monospaced))
+                                            Text(verbatim: ref.path).font(.system(size: 12, design: .monospaced))
                                                 .foregroundStyle(Theme.nexAgentAccent)
                                                 .multilineTextAlignment(.leading)
                                         }
@@ -7148,943 +7589,6 @@ private struct AgentToolRow: View, Equatable {
     }
 }
 
-// MARK: Requests — Floating Island
-
-/// Request card type: long content ends in an ellipsis, and the phone uses a smaller size so more of it fits.
-private enum AgentRequestType {
-    #if os(iOS)
-    static let questionLines = 4
-    static let question: CGFloat = 12.5
-    static let option: CGFloat = 12
-    static let optionDetail: CGFloat = 11
-    #else
-    static let questionLines = 6
-    static let question: CGFloat = 13.5
-    static let option: CGFloat = 13
-    static let optionDetail: CGFloat = 12
-    #endif
-}
-
-struct AgentRequestMinimizedBar: View {
-    let record: CliRequestRecord
-    var queueCount = 1
-    let onExpand: () -> Void
-
-    private var summaryLabel: String {
-        let request = record.view
-        if request.kind == .question {
-            let count = request.questions?.count ?? 0
-            let prefix = count > 1 ? "Agent 提问 (\(count) 题)" : "Agent 提问"
-            let title = request.questions?.first?.question ?? request.summary
-            return title.isEmpty ? prefix : "\(prefix)：\(title)"
-        }
-        let verb = AgentToolKind.classify(request.tool).requestVerb
-        return request.summary.isEmpty
-            ? "待审批 · \(request.tool) \(verb)"
-            : "待审批 · \(request.tool) \(verb)：\(request.summary)"
-    }
-
-    var body: some View {
-        Button(action: onExpand) {
-            HStack(spacing: 9) {
-                Circle().fill(Theme.approval).frame(width: 8, height: 8)
-                Text(summaryLabel)
-                    .font(Theme.font(12.5, weight: .medium))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if queueCount > 1 {
-                    Text("待审 1 / \(queueCount)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Theme.nexAgentInset, in: Capsule())
-                }
-                Text("去处理")
-                    .font(Theme.font(11.5, weight: .semibold))
-                    .foregroundStyle(Theme.onInk)
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(Theme.nexAgentSolid, in: Capsule())
-            }
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("展开待处理请求：\(summaryLabel)")
-    }
-}
-
-private struct RequestDetailItem: Identifiable {
-    let id = UUID()
-    let requestID: String
-    let questionIndex: Int?
-    let title: String
-    let text: String
-    let description: String?
-    let mono: Bool
-    let pickLabel: String?
-}
-
-struct AgentRequestCard: View {
-    let model: CliAgentsModel
-    let record: CliRequestRecord
-    /// Total pending requests currently queued in this session (shows `待审 1 / N` when > 1).
-    var queueCount = 1
-    var isModal = false
-    var onDiscuss: (() -> Void)? = nil
-    var onGuidanceError: ((String) -> Void)? = nil
-    var onMinimize: (() -> Void)? = nil
-    var onRetry: (() -> Void)? = nil
-    var onDismiss: (() -> Void)? = nil
-    @State private var selection: CliRequestStore.Selection = [:]
-    @State private var other: CliRequestStore.OtherAnswers = [:]
-    @State private var step = 0
-    @State private var steppingBack = false
-    @State private var advanceTask: Task<Void, Never>?
-    @State private var busy: CliDecision?
-    @State private var busyAlways = false
-    @State private var error = ""
-    @State private var detailItem: RequestDetailItem?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if os(macOS)
-    @State private var keyMonitor = ToneRequestKeyMonitor()
-    #endif
-
-    private static let optionLetters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-    private var request: CliRequest { record.view }
-
-    var body: some View {
-        let state = model.cardState(record)
-        let open = state == .pending
-        Group {
-            if (request.kind == .secretFill || request.kind == .secretReveal), let card = request.secret {
-                SecretCardPanel(card: card, client: model.currentClient, compact: true)
-            } else if state == .expired, let onRetry {
-                lapsedCard(onRetry: onRetry, onDismiss: onDismiss)
-            } else if !open {
-                resolvedPill(state)
-            } else if request.kind == .question {
-                questionIsland
-            } else {
-                permissionIsland
-            }
-        }
-        .chatFeedback(.confirmation, trigger: busy != nil) { _, started in started }
-        .onChange(of: request.id) { _, _ in
-            cancelPendingAdvance()
-            step = 0
-            steppingBack = false
-            selection = [:]
-            other = [:]
-            error = ""
-            detailItem = nil
-            #if os(macOS)
-            installKeyMonitor()
-            #endif
-        }
-        .onDisappear {
-            cancelPendingAdvance()
-            #if os(macOS)
-            keyMonitor.remove()
-            #endif
-        }
-        #if os(macOS)
-        .background(ToneRequestKeyWindow(monitor: keyMonitor))
-        .onAppear { installKeyMonitor() }
-        #endif
-        .sheet(item: $detailItem) { item in
-            requestDetailSheet(item)
-        }
-    }
-
-    private func requestDetailSheet(_ item: RequestDetailItem) -> some View {
-        let questions = request.questions ?? []
-        let multiQ = questions.count > 1
-        let targetIndex: Int? = {
-            guard item.requestID == request.id, let idx = item.questionIndex, questions.indices.contains(idx) else { return nil }
-            return idx
-        }()
-        let entry = targetIndex.map { questions[$0] }
-        let validPickLabel: String? = {
-            guard let pickLabel = item.pickLabel, let entry,
-                  entry.options.contains(where: { $0.label == pickLabel }) else { return nil }
-            return pickLabel
-        }()
-        return VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text(item.title)
-                    .font(Theme.font(14.5, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Button { detailItem = nil } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .frame(width: 28, height: 28)
-                        .background(Theme.nexAgentInset, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭")
-            }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if item.mono {
-                        Text(item.text)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(Theme.nexAgentInk)
-                            .textSelection(.enabled)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    } else {
-                        Text(item.text)
-                            .font(Theme.font(14.5))
-                            .foregroundStyle(Theme.nexAgentInk)
-                            .textSelection(.enabled)
-                        if let desc = item.description, !desc.isEmpty {
-                            Text(desc)
-                                .font(Theme.font(13))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-            }
-
-            if let pickLabel = validPickLabel, let targetIndex, let entry {
-                Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
-                HStack {
-                    Spacer()
-                    islandButton("选择此项", role: .primary, disabled: busy != nil) {
-                        guard busy == nil, item.requestID == request.id else { return }
-                        detailItem = nil
-                        selectOption(label: pickLabel, at: targetIndex, question: entry, multiQ: multiQ, total: questions.count)
-                    }
-                    .disabled(busy != nil)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-            }
-        }
-        .background(Theme.nexAgentSurface)
-        #if os(iOS)
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.hidden)
-        #else
-        .frame(minWidth: 380, idealWidth: 460, minHeight: 220, idealHeight: 340)
-        #endif
-    }
-
-    private func lapsedCard(onRetry: @escaping () -> Void, onDismiss: (() -> Void)?) -> some View {
-        let isQuestion = request.kind == .question
-        let title: String = {
-            if isQuestion {
-                let joined = request.questions?.map(\.question).filter { !$0.isEmpty }.joined(separator: " / ") ?? ""
-                if !joined.isEmpty { return joined }
-                return request.summary.isEmpty ? "Agent 的提问" : request.summary
-            }
-            return "\(request.tool) · \(AgentToolKind.classify(request.tool).requestVerb)"
-        }()
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "clock")
-                    .font(.system(size: 12, weight: .medium))
-                Text("已过期 · Agent 没等到你的回复")
-                    .font(Theme.font(12, weight: .medium))
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(Theme.approval)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(Theme.approvalSoft)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(Theme.font(13.5, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(1)
-                if !isQuestion && !request.summary.isEmpty {
-                    Text(request.summary)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
-
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                if let onDismiss {
-                    Button("忽略", action: onDismiss)
-                        .font(Theme.font(12.5, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .buttonStyle(.plain)
-                }
-                Button(action: onRetry) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text("让它重试")
-                            .font(Theme.font(12.5, weight: .medium))
-                    }
-                    .foregroundStyle(Theme.onInk)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-                }
-                .buttonStyle(TonePressStyle(.button))
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
-        }
-        .frame(maxWidth: 560, alignment: .leading)
-        .clipShape(shape)
-        .cardSurface(shape, fill: Theme.nexAgentSurface)
-        .accessibilityLabel(isQuestion ? "已过期的提问" : "\(request.tool) 的权限请求已过期")
-    }
-
-    private func resolvedPill(_ state: CliCardState) -> some View {
-        let isOK = state == .allowed || state == .always || state == .answered
-        let label = request.kind == .question
-            ? (request.questions?.map(\.question).joined(separator: " / ") ?? (request.summary.isEmpty ? "提问" : request.summary))
-            : request.tool
-        return HStack(spacing: 8) {
-            ZStack {
-                Circle().fill(isOK ? Theme.done : (state == .denied ? Theme.danger.opacity(0.14) : Theme.nexAgentInset))
-                if isOK {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Theme.onDone)
-                } else if state == .denied {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.danger)
-                } else {
-                    Circle().fill(Theme.nexAgentMuted).frame(width: 5, height: 5)
-                }
-            }
-            .frame(width: 18, height: 18)
-            Text(label).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-            Text("· \(state.text)").font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted)
-        }
-        .padding(.leading, 6).padding(.trailing, 14).padding(.vertical, 5)
-        .raisedSurface(Capsule(), fill: Theme.nexAgentSurface)
-    }
-
-    @ViewBuilder
-    private var queueBadge: some View {
-        if queueCount > 1 {
-            Text("待审 1 / \(queueCount)")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Theme.nexAgentMuted)
-                .padding(.horizontal, 7).padding(.vertical, 2)
-                .background(Theme.nexAgentInset, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
-        }
-    }
-
-    private var permissionIsland: some View {
-        let diffs = CliToolEdits.permissionDiffs(tool: request.tool, detail: request.detail)
-        let summary = request.tool == "permissions" ? (request.detail ?? request.summary) : request.summary
-        let showSummaryDetail = summary.count > 64
-        let bodyContent = VStack(alignment: .leading, spacing: 10) {
-            if !isModal {
-                HStack(spacing: 4) {
-                    Text(request.tool).font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
-                    Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted)
-                    queueBadge
-                }
-            }
-            if let diffs, !diffs.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(diffs.enumerated()), id: \.offset) { _, file in
-                        DiffBlockView(file: file)
-                    }
-                }
-            } else if !summary.isEmpty {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(summary)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(Theme.nexAgentInk)
-                        .lineLimit(3)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12).padding(.vertical, 10)
-                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                    if showSummaryDetail {
-                        Button("详情") {
-                            detailItem = RequestDetailItem(
-                                requestID: request.id,
-                                questionIndex: nil,
-                                title: "\(request.tool) 完整内容",
-                                text: summary,
-                                description: nil,
-                                mono: true,
-                                pickLabel: nil
-                            )
-                        }
-                        .font(Theme.font(12, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .padding(.horizontal, 11).padding(.vertical, 10)
-                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                        .buttonStyle(.plain)
-                        .disabled(busy != nil)
-                    }
-                }
-            }
-            if let reason = request.reviewReason {
-                Text("转人工：\(reason)").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-            }
-            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
-        }
-
-        let actionBar = OutlineFlow(spacing: 4, trailing: true) {
-            islandButton("先聊两句", role: .deny, spinning: busy == .discuss) { submit(.discuss) }
-            islandButton("拒绝", role: .deny, keyHint: "Esc", spinning: busy == .deny) { submit(.deny) }
-            if request.offersAlways {
-                islandButton("总是", role: .secondary, spinning: busyAlways) { submit(.allow, always: true) }
-                    .help("本会话总是允许")
-                    .accessibilityLabel("本会话总是允许")
-            }
-            islandButton("允许", role: .primary, keyHint: "↩", spinning: busy == .allow && !busyAlways) { submit(.allow) }
-        }
-        .disabled(busy != nil)
-
-        return Group {
-            if isModal {
-                modalFrame(
-                    badge: "权限审批",
-                    title: "\(request.tool) · \(AgentToolKind.classify(request.tool).requestVerb)",
-                    body: { bodyContent },
-                    footer: {
-                        HStack {
-                            Text("授权前不会执行").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                                .fixedSize()
-                            actionBar
-                        }
-                    }
-                )
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    bodyContent
-                    actionBar
-                }
-                .padding(.horizontal, 16).padding(.vertical, 14)
-                .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
-            }
-        }
-    }
-
-    private func modalFrame<BodyContent: View, FooterContent: View>(
-        badge: String?,
-        title: String,
-        @ViewBuilder body: () -> BodyContent,
-        @ViewBuilder footer: () -> FooterContent
-    ) -> some View {
-        #if os(iOS)
-        let shape = UnevenRoundedRectangle(topLeadingRadius: ToneRadius.xl, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: ToneRadius.xl, style: .continuous)
-        #else
-        let shape = RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous)
-        #endif
-        return VStack(spacing: 0) {
-            #if os(iOS)
-            Capsule()
-                .fill(Theme.nexAgentBorderStrong)
-                .frame(width: 36, height: 4)
-                .padding(.top, 8)
-            #endif
-            HStack(spacing: 8) {
-                if let badge, !badge.isEmpty {
-                    Text(badge)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Theme.nexAgentAccent)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                Text(title)
-                    .font(Theme.font(13.5, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(1)
-                queueBadge
-                Spacer(minLength: 4)
-                if let onMinimize {
-                    Button("收起", action: onMinimize)
-                        .font(Theme.font(12, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16).padding(.vertical, 11)
-            Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
-
-            ScrollView {
-                body()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16).padding(.vertical, 14)
-            }
-            #if os(iOS)
-            .frame(maxHeight: 420)
-            #endif
-
-            Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
-            footer()
-                .padding(.horizontal, 16).padding(.vertical, 11)
-        }
-        .cardSurface(shape, fill: Theme.nexAgentSurface)
-        .shadow(color: Theme.shadowInk.opacity(0.14), radius: 22, y: 8)
-    }
-
-    private var questionIsland: some View {
-        let questions = request.questions ?? []
-        let multiQ = questions.count > 1
-        let currentStep = min(step, max(0, questions.count - 1))
-        let isFirst = currentStep == 0
-        let isLast = currentStep >= questions.count - 1
-        let entry = questions.indices.contains(currentStep) ? questions[currentStep] : nil
-        let currentAnswered = entry.map { CliRequestStore.questionAnswered($0, index: currentStep, selection: selection, other: other) } ?? false
-        let canAdvance = currentAnswered || (entry?.optional ?? false)
-        let complete = CliRequestStore.answersComplete(questions, selection, other: other)
-        let slideTransition: AnyTransition = reduceMotion
-            ? .opacity
-            : .asymmetric(
-                insertion: .move(edge: steppingBack ? .top : .bottom).combined(with: .opacity),
-                removal: .move(edge: steppingBack ? .bottom : .top).combined(with: .opacity)
-            )
-        let bodyContent = VStack(alignment: .leading, spacing: 12) {
-            if let entry {
-                questionSection(
-                    currentStep,
-                    entry,
-                    multiQ: multiQ,
-                    total: questions.count,
-                    isLast: isLast,
-                    canAdvance: canAdvance,
-                    complete: complete
-                )
-                .id("q-\(request.id)-\(currentStep)")
-                .transition(slideTransition)
-            } else if !request.summary.isEmpty {
-                Text(request.summary).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Theme.nexAgentInk)
-            }
-            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
-        }
-        .clipped()
-        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: currentStep)
-        let footerBar = HStack {
-            if multiQ && !isFirst {
-                islandButton("上一题", role: .deny) { goToStep(currentStep - 1, total: questions.count) }
-                    .disabled(busy != nil)
-            }
-            OutlineFlow(spacing: 4, trailing: true) {
-                islandButton("先聊两句", role: .deny, spinning: busy == .discuss) { submit(.discuss) }
-                islandButton("跳过", role: .deny, spinning: busy == .skip) { submit(.skip) }
-                    .help("跳过，按你的判断继续")
-                // Esc does not answer a question for the user, so this button carries no key hint.
-                islandButton("拒绝", role: .deny, spinning: busy == .deny) { submit(.deny) }
-                if multiQ && !isLast {
-                    islandButton((entry?.optional == true && !currentAnswered) ? "跳过本题" : "下一题", role: .primary, disabled: !canAdvance, keyHint: "↩") {
-                        goToStep(currentStep + 1, total: questions.count)
-                    }
-                    .disabled(!canAdvance)
-                } else {
-                    islandButton("提交", role: .primary, disabled: !complete, keyHint: "↩", spinning: busy == .allow) { submit(.allow) }
-                        .disabled(!complete)
-                }
-            }
-            .disabled(busy != nil)
-        }
-        return Group {
-            if isModal {
-                modalFrame(
-                    badge: multiQ ? "\(currentStep + 1) / \(questions.count)" : entry?.header,
-                    title: "Agent 提问",
-                    body: { bodyContent },
-                    footer: { footerBar }
-                )
-            } else {
-                VStack(alignment: .leading, spacing: 12) {
-                    bodyContent
-                    footerBar
-                }
-                .padding(16)
-                .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
-            }
-        }
-    }
-
-    private func questionSection(
-        _ index: Int,
-        _ question: CliQuestion,
-        multiQ: Bool,
-        total: Int,
-        isLast: Bool,
-        canAdvance: Bool,
-        complete: Bool
-    ) -> some View {
-        let chosen = selection[index] ?? []
-        let otherOn = chosen.contains(CliRequestStore.otherChoice)
-        let allowOther = request.tool != "TerminalPrompt" && question.allowOther
-        let onTextSubmit = {
-            guard busy == nil else { return }
-            if multiQ && !isLast {
-                if canAdvance { goToStep(index + 1, total: total) }
-            } else if complete {
-                submit(.allow)
-            }
-        }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                if !isModal && multiQ {
-                    Text("\(index + 1) / \(total)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Theme.nexAgentAccent)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                if (!isModal || multiQ), let header = question.header, !header.isEmpty {
-                    Text(header)
-                        .font(Theme.font(11, weight: .semibold))
-                        .foregroundStyle(Theme.nexAgentAccent)
-                        .padding(.horizontal, 8).padding(.vertical, 2)
-                        .background(Theme.nexAgentSoft, in: Capsule())
-                }
-                Text(question.question)
-                    .font(Theme.font(AgentRequestType.question, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(isModal ? nil : AgentRequestType.questionLines)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                if question.optional { Text("可选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
-                if question.multiSelect { Text("可多选").font(.caption2).foregroundStyle(Theme.nexAgentMuted) }
-                if !isModal { queueBadge }
-            }
-
-            if question.options.isEmpty {
-                TextField(question.optional ? "输入回复（可选）…" : "输入回复…", text: otherBinding(index))
-                    .textFieldStyle(.plain)
-                    .font(Theme.font(13))
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                    .disabled(busy != nil)
-                    .onSubmit(onTextSubmit)
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(question.options.enumerated()), id: \.element.label) { optIndex, option in
-                        let on = chosen.contains(option.label)
-                        let letter = optIndex < Self.optionLetters.count ? String(Self.optionLetters[optIndex]) : "\(optIndex + 1)"
-                        let needsDetail = option.label.count > 26 || (option.description?.count ?? 0) > 26
-                        HStack(alignment: .center, spacing: 8) {
-                            Button {
-                                selectOption(label: option.label, at: index, question: question, multiQ: multiQ, total: total)
-                            } label: {
-                                HStack(alignment: .center, spacing: 10) {
-                                    optionBadge(selected: on, multi: question.multiSelect, marker: letter)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(option.label)
-                                            .font(Theme.font(AgentRequestType.option, weight: .medium))
-                                            .foregroundStyle(Theme.nexAgentInk)
-                                            .lineLimit(2)
-                                        if let description = option.description, !description.isEmpty {
-                                            Text(description)
-                                                .font(Theme.font(AgentRequestType.optionDetail))
-                                                .foregroundStyle(Theme.nexAgentMuted)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 12).padding(.vertical, 9)
-                                .background(on ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.nexAgentAccent : Theme.nexAgentBorder))
-                                .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: on)
-                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            #if os(iOS)
-                            .chatPress(.row)
-                            #else
-                            .buttonStyle(TonePressStyle(.row))
-                            #endif
-                            .disabled(busy != nil)
-                            .toneGlideItem(id: option.label, suppressed: busy != nil || on)
-
-                            if needsDetail {
-                                Button("详情") {
-                                    cancelPendingAdvance()
-                                    detailItem = RequestDetailItem(
-                                        requestID: request.id,
-                                        questionIndex: index,
-                                        title: "选项 \(letter) 完整内容",
-                                        text: option.label,
-                                        description: option.description,
-                                        mono: false,
-                                        pickLabel: option.label
-                                    )
-                                }
-                                .font(Theme.font(12, weight: .medium))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.horizontal, 11).padding(.vertical, 10)
-                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                                #if os(iOS)
-                                .chatPress(.row)
-                                #else
-                                .buttonStyle(TonePressStyle(.row))
-                                #endif
-                                .disabled(busy != nil)
-                                .accessibilityLabel("查看选项 \(letter) 详情")
-                            }
-                        }
-                    }
-
-                    if allowOther {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button {
-                                cancelPendingAdvance()
-                                withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
-                                    selection = CliRequestStore.toggle(selection, index: index, label: CliRequestStore.otherChoice, multi: question.multiSelect)
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    optionBadge(selected: otherOn, multi: question.multiSelect, marker: "…")
-                                    Text(question.multiSelect ? "其他补充" : "其他（自定义输入）")
-                                        .font(Theme.font(13, weight: .medium))
-                                        .foregroundStyle(Theme.nexAgentInk)
-                                    Spacer(minLength: 0)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            #if os(iOS)
-                            .chatPress(.row)
-                            #else
-                            .buttonStyle(TonePressStyle(.row))
-                            #endif
-                            .disabled(busy != nil)
-
-                            if otherOn {
-                                TextField(question.multiSelect ? "输入补充内容…" : "输入自定义回复…", text: otherBinding(index))
-                                    .textFieldStyle(.plain)
-                                    .font(Theme.font(13))
-                                    .padding(.horizontal, 10).padding(.vertical, 7)
-                                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-                                    .padding(.leading, question.multiSelect ? 27 : 34)
-                                    .disabled(busy != nil)
-                                    .onSubmit(onTextSubmit)
-                            }
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(otherOn ? Theme.nexAgentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(otherOn ? Theme.nexAgentAccent : Theme.nexAgentBorder))
-                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: otherOn)
-                        .toneGlideItem(id: "__other__", suppressed: busy != nil || otherOn)
-                    }
-                }
-                .toneGlideContainer(fill: Theme.wash, cornerRadius: 14)
-            }
-        }
-    }
-
-    private func otherBinding(_ index: Int) -> Binding<String> {
-        Binding(get: { other[index] ?? "" }, set: { other[index] = $0 })
-    }
-
-    @ViewBuilder
-    private func optionBadge(selected: Bool, multi: Bool, marker: String) -> some View {
-        if multi {
-            ZStack {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(selected ? Theme.nexAgentSolid : Color.clear)
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(selected ? Theme.nexAgentSolid : Theme.nexAgentBorderStrong, lineWidth: 1.5))
-                if selected {
-                    Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.onInk)
-                        .transition(reduceMotion ? .opacity : .scale(scale: 0.5).combined(with: .opacity))
-                }
-            }
-            .frame(width: 17, height: 17)
-            .animation(ToneAnimation.tactile(reduceMotion: reduceMotion), value: selected)
-        } else {
-            ZStack {
-                Circle().fill(selected ? Theme.nexAgentSolid : Theme.nexAgentInset)
-                Text(selected ? "✓" : marker)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(selected ? Theme.onInk : Theme.nexAgentMuted)
-            }
-            .frame(width: 24, height: 24)
-            .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: selected)
-        }
-    }
-
-    private enum IslandRole { case deny, secondary, primary }
-
-    private func islandButton(
-        _ title: String,
-        role: IslandRole,
-        disabled: Bool = false,
-        keyHint: String? = nil,
-        spinning: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-        return Button(action: action) {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(Theme.font(13, weight: role == .primary ? .semibold : .medium))
-                #if os(macOS)
-                if let keyHint {
-                    Text(keyHint)
-                        .font(Theme.font(11.5))
-                        .opacity(0.55)
-                }
-                #endif
-            }
-            .foregroundStyle(role == .primary ? Theme.onInk : role == .deny ? Theme.nexAgentMuted : Theme.nexAgentInk)
-            .opacity(spinning ? 0 : 1)
-            .overlay {
-                if spinning {
-                    ProgressView().controlSize(.small).scaleEffect(0.72)
-                }
-            }
-            .padding(.horizontal, role == .primary ? 12 : 8)
-            .frame(height: 32)
-            .background(role == .primary ? Theme.ink : Color.clear, in: shape)
-            .contentShape(shape)
-            .chatHitTarget()
-        }
-        .buttonStyle(TonePressStyle(.button))
-        .opacity(disabled ? 0.42 : 1)
-    }
-
-    #if os(macOS)
-    private func installKeyMonitor() {
-        keyMonitor.install { code in handleKey(code) }
-    }
-
-    /// The monitor has already checked the window, the focus and that this card is the only one listening there.
-    private func handleKey(_ code: UInt16) -> Bool {
-        guard model.cardState(record) == .pending,
-              request.kind != .secretFill,
-              request.kind != .secretReveal,
-              detailItem == nil,
-              busy == nil else {
-            return false
-        }
-        let isReturn = code == 36 || code == 76
-        if code == 53 {
-            // Esc declines a permission; it never answers a question for the user (Web minimizes instead).
-            guard request.kind != .question else { return false }
-            submit(.deny)
-            return true
-        }
-        guard isReturn else { return false }
-        if request.kind == .question {
-            let questions = request.questions ?? []
-            let multiQ = questions.count > 1
-            let currentStep = min(step, max(0, questions.count - 1))
-            let isLast = currentStep >= questions.count - 1
-            let entry = questions.indices.contains(currentStep) ? questions[currentStep] : nil
-            let currentAnswered = entry.map { CliRequestStore.questionAnswered($0, index: currentStep, selection: selection, other: other) } ?? false
-            let canAdvance = currentAnswered || (entry?.optional ?? false)
-            if multiQ && !isLast {
-                guard canAdvance else { return false }
-                goToStep(currentStep + 1, total: questions.count)
-                return true
-            }
-            guard CliRequestStore.answersComplete(questions, selection, other: other) else { return false }
-            submit(.allow)
-            return true
-        }
-        submit(.allow)
-        return true
-    }
-    #endif
-
-    private func cancelPendingAdvance() {
-        advanceTask?.cancel()
-        advanceTask = nil
-    }
-
-    private func goToStep(_ next: Int, total: Int) {
-        cancelPendingAdvance()
-        let clamped = max(0, min(total - 1, next))
-        guard clamped != step else { return }
-        steppingBack = clamped < step
-        withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
-            step = clamped
-        }
-    }
-
-    private func selectOption(label: String, at index: Int, question: CliQuestion, multiQ: Bool, total: Int) {
-        guard busy == nil else { return }
-        withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
-            selection = CliRequestStore.toggle(selection, index: index, label: label, multi: question.multiSelect)
-        }
-        if !question.multiSelect {
-            if other[index]?.isEmpty == false { other[index] = "" }
-            if multiQ && index < total - 1 {
-                scheduleAutoAdvance(from: index, total: total)
-            }
-        }
-    }
-
-    private func scheduleAutoAdvance(from index: Int, total: Int) {
-        cancelPendingAdvance()
-        let target = min(total - 1, index + 1)
-        guard target > index else { return }
-        advanceTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(360))
-            guard !Task.isCancelled,
-                  model.cardState(record) == .pending,
-                  step == index,
-                  busy == nil,
-                  detailItem == nil else { return }
-            steppingBack = false
-            withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
-                step = target
-            }
-        }
-    }
-
-    private func submit(_ decision: CliDecision, always: Bool = false) {
-        guard busy == nil else { return }
-        cancelPendingAdvance()
-        busy = decision
-        busyAlways = always
-        error = ""
-        Task {
-            do {
-                try await model.answer(request, decision: decision, selection: selection, other: other, always: always)
-                if decision == .discuss { onDiscuss?() }
-            } catch {
-                let message = CliAgentsModel.answerErrorText(error)
-                self.error = message
-                if (decision == .discuss || decision == .skip), CoreError.wrap(error).code == "unknown" {
-                    onGuidanceError?(message)
-                }
-            }
-            busy = nil; busyAlways = false
-        }
-    }
-}
-
 // MARK: Composer (Direct stopped typing, Inset Queue + Withdraw, Goal Mode, Files, Notes, Slash Skills)
 
 struct AgentCompactStatus: View {
@@ -8107,7 +7611,7 @@ struct AgentCompactStatus: View {
                 action("重试", retry: true).disabled(!model.supportsCompact(session))
                 action("取消")
             case "uncertain":
-                Text("压缩结果待确认")
+                Text("压缩失败")
                 action("关闭")
             default: EmptyView()
             }
@@ -8163,6 +7667,7 @@ private struct AgentComposer: View {
     let celebrateNonce: Int
     var autoFocus: Bool = false
     var hideCompanions: Bool = false
+    var floating: Bool = false
     @Binding var notes: [CliNote]
     @Binding var guides: [AgentGuide]
     @Binding var editingQueue: CliQueuedEntry?
@@ -8177,6 +7682,7 @@ private struct AgentComposer: View {
     let shouldFollowRekey: @MainActor (CliSessionKey) -> Bool
     let focusBridge: IOSKeyboardDismissBridge
     let contextOverlay: AgentIOSContextOverlay
+    var iosBottomPadding: CGFloat = 10
     let onKeyChange: (CliSessionKey) -> Void
 
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
@@ -8197,6 +7703,11 @@ private struct AgentComposer: View {
     #endif
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
+    #if os(iOS)
+    @State private var showPhotoTray = false
+    #else
+    @State private var showImageImporter = false
+    #endif
     @State private var goal: String? = nil
     @State private var effort: String?
     @State private var chosenModel = ""
@@ -8332,7 +7843,10 @@ private struct AgentComposer: View {
         }
     }
     private var canStop: Bool {
-        if model.queueState(for: session.key).queue?.compactEntry?.status == "claimed" { return false }
+        let queue = model.queueState(for: session.key).queue
+        if queue?.compactEntry?.status == "claimed" { return false }
+        // Core is still delivering a message. It refuses Stop until the session has taken it.
+        if queue?.entries.contains(where: { !$0.isHiddenInQueue && $0.status == "claimed" && $0.delivery != "steer" }) == true { return false }
         if case .send(let running) = composerMode { return running }
         return false
     }
@@ -8438,8 +7952,10 @@ private struct AgentComposer: View {
             AgentDrafts.efforts[canonicalSessionKey] = nil
         } else if session.engine == .pi || session.engine == .agy || session.engine == .zcode {
             if !nextModel.isEmpty {
-                let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
-                let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first
+                let current = (effectiveEffort?.isEmpty == false ? effectiveEffort : nil)
+                    ?? (session.effort?.isEmpty == false ? session.effort : nil)
+                    ?? (activeCatalog.currentEffort?.isEmpty == false ? activeCatalog.currentEffort : nil)
+                let calibrated = current.flatMap { CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: $0) }
                 effort = calibrated
                 AgentDrafts.efforts[canonicalSessionKey] = calibrated
             } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
@@ -8447,7 +7963,7 @@ private struct AgentComposer: View {
                 AgentDrafts.efforts[canonicalSessionKey] = nil
             }
         } else if let current = effectiveEffort, !current.isEmpty, !nextOffered.contains(current) {
-            let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high")
+            let calibrated = CliLaunches.resolveEffort(engine: session.engine, offered: nextOffered, preferred: current)
             effort = calibrated
             AgentDrafts.efforts[canonicalSessionKey] = calibrated
         }
@@ -8455,8 +7971,14 @@ private struct AgentComposer: View {
     private var effortLevels: [String] { session.engine == .pi || session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
     private var selectedEffort: String {
         if isDynamicCatalogEngine {
-            let preferred = effectiveEffort ?? activeCatalog.currentEffort ?? "high"
-            return CliLaunches.resolveEffort(engine: session.engine, offered: offered, preferred: preferred) ?? ""
+            return CliLaunches.dynamicSessionEffort(
+                engine: session.engine,
+                offered: offered,
+                reported: session.effort,
+                chosen: effectiveEffort,
+                applied: AgentDrafts.appliedEfforts[canonicalSessionKey],
+                catalogDefault: activeCatalog.currentEffort
+            )
         }
         return CliLaunches.sessionEffort(reported: session.effort, chosen: effectiveEffort, applied: AgentDrafts.appliedEfforts[canonicalSessionKey])
     }
@@ -8502,11 +8024,7 @@ private struct AgentComposer: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        #if os(iOS)
-        .minimal
-        #else
-        .detailed
-        #endif
+        .compact
     }
 
     private func skillPrefix() -> String? {
@@ -8713,10 +8231,8 @@ private struct AgentComposer: View {
         let guided = Set(guides.filter { $0.key == session.key }.map(\.id))
         let liveEntries = (queueSnapshot?.entries ?? []).filter {
             !$0.isHiddenInQueue
-                && ($0.revisesMessageId == nil || $0.status != "claimed")
-                && ["pending", "claimed", "uncertain", "failed"].contains($0.status)
-                // Same as Web `isVisibleQueueEntry`: an in-flight direct send or team mail is not a queued message.
-                && ($0.status != "claimed" || $0.delivery != "send")
+                // Same as Web `isVisibleQueueEntry`: once Core takes a message it sits in the conversation.
+                && ["pending", "uncertain", "failed"].contains($0.status)
                 && !guided.contains($0.id)
         }
         var items = liveEntries.map(AgentQueuedMessage.init)
@@ -8724,12 +8240,17 @@ private struct AgentComposer: View {
             items.append(AgentQueuedMessage(editingQueue))
         }
         let localQueue = pending.filter(\.queueSubmission)
-        let matchedIDs = Set(liveEntries.compactMap(\.clientMessageId) + liveEntries.map(\.id))
+        let known = queueSnapshot?.entries ?? []
+        let matchedIDs = Set(known.compactMap(\.clientMessageId) + known.map(\.id))
         for local in localQueue {
             if matchedIDs.contains(local.id.uuidString) || (local.outboxID.map(matchedIDs.contains) == true) { continue }
             items.append(AgentQueuedMessage(local))
         }
         return items.sorted { ($0.at, $0.entry?.seq ?? Int.max) < ($1.at, $1.entry?.seq ?? Int.max) }
+    }
+    /// Core is delivering a message, so the next one queues behind it.
+    private var handingOver: Bool {
+        (queueSnapshot?.entries ?? []).contains { !$0.isHiddenInQueue && $0.status == "claimed" }
     }
     private var queuePausedNotice: Bool {
         guard let queue = queueSnapshot, queue.paused else { return false }
@@ -8797,7 +8318,7 @@ private struct AgentComposer: View {
         )
         let questionId = traySteerQuestionId
         let interrupt = trayInterruptWaiting
-        guides.append(guide)
+        if session.engine != .codex { guides.append(guide) }
         runQueueAction {
             do {
                 let sent = try await model.steerQueued(entry, in: guide.key, questionId: questionId, interruptWaiting: interrupt)
@@ -8806,6 +8327,65 @@ private struct AgentComposer: View {
             } catch {
                 guides.removeAll { $0.id == entry.id && $0.key == guide.key }
                 throw error
+            }
+        }
+    }
+
+    private func retryQueuedFromTray(_ entry: CliQueuedEntry) {
+        guard !sending, session.online, !entry.isHiddenInQueue else { return }
+        let sourceKey = session.key
+        let requestedKey = canonicalSessionKey
+        let shouldContinue = session.state == .stopped || entry.errorCode == "stopped"
+        runQueueAction {
+            AgentSendStore.shared.existingState(for: requestedKey)?.error = ""
+            var targetKey = requestedKey
+            if shouldContinue {
+                let nextKey = try await model.continueSession(requestedKey)
+                let postCanonical = AgentSendStore.shared.canonicalKey(for: requestedKey)
+                if postCanonical == requestedKey && nextKey != requestedKey {
+                    AgentDrafts.adopt(from: requestedKey, to: nextKey)
+                    targetKey = AgentSendStore.shared.canonicalKey(for: nextKey)
+                } else {
+                    targetKey = postCanonical
+                }
+            }
+            try await model.editQueued(entry, text: entry.text)
+            if editingQueue?.id == entry.id { editingQueue = nil }
+            try await model.resumeQueue(targetKey)
+            _ = await model.refreshQueueAuthoritative(targetKey)
+            if targetKey != sourceKey && (shouldFollowRekey(sourceKey) || shouldFollowRekey(requestedKey)) {
+                onKeyChange(targetKey)
+            }
+        }
+    }
+
+    private func resumeQueueFromTray() {
+        let failedOnly = queueSnapshot?.pauseReason == "failed"
+            && !trayMessages.contains { $0.entry == nil || $0.entry?.status == "pending" }
+        if failedOnly, let headFailed = queueSnapshot?.entries.first(where: { !$0.isHiddenInQueue && $0.status == "failed" }) {
+            retryQueuedFromTray(headFailed)
+            return
+        }
+        let sourceKey = session.key
+        let requestedKey = canonicalSessionKey
+        let shouldContinue = session.state == .stopped
+        runQueueAction {
+            AgentSendStore.shared.existingState(for: requestedKey)?.error = ""
+            var targetKey = requestedKey
+            if shouldContinue {
+                let nextKey = try await model.continueSession(requestedKey)
+                let postCanonical = AgentSendStore.shared.canonicalKey(for: requestedKey)
+                if postCanonical == requestedKey && nextKey != requestedKey {
+                    AgentDrafts.adopt(from: requestedKey, to: nextKey)
+                    targetKey = AgentSendStore.shared.canonicalKey(for: nextKey)
+                } else {
+                    targetKey = postCanonical
+                }
+            }
+            try await model.resumeQueue(targetKey)
+            _ = await model.refreshQueueAuthoritative(targetKey)
+            if targetKey != sourceKey && (shouldFollowRekey(sourceKey) || shouldFollowRekey(requestedKey)) {
+                onKeyChange(targetKey)
             }
         }
     }
@@ -8828,6 +8408,7 @@ private struct AgentComposer: View {
                         queueError: $queueError,
                         steerLabel: traySteerLabel,
                         onSteer: { steerQueuedFromTray($0) },
+                        onRetry: { retryQueuedFromTray($0) },
                         onSaveEdit: {
                             guard let original = editingQueue else { return }
                             let value = AgentQueuedMessage.composeEdit(draft: editedQueueText, original: original.text)
@@ -8857,11 +8438,15 @@ private struct AgentComposer: View {
                             }
                         },
                         onResume: {
-                            runQueueAction { try await model.resumeQueue(session.key) }
+                            resumeQueueFromTray()
                         }
                     )
                     .padding(.horizontal, 10)
+                    #if os(macOS)
+                    .padding(.bottom, -18)
+                    #else
                     .padding(.bottom, -14)
+                    #endif
                     .zIndex(1)
                 }
                 composerCard(running: canStop, stopped: session.state == .stopped, state: state)
@@ -8876,6 +8461,19 @@ private struct AgentComposer: View {
                     }
                     #endif
                     .zIndex(2)
+                #if os(iOS)
+                if showPhotoTray {
+                    InlinePhotoTray(
+                        maxCount: max(0, ChatAttachment.maxCount - images.count),
+                        disabled: sending || state.hasCompact,
+                        onConfirm: appendPickedPhotos,
+                        onError: { setSessionError($0, for: session.key) },
+                        onClose: { showPhotoTray = false }
+                    )
+                    .padding(.top, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                #endif
             }
             let compactError = sending || model.hasCompact(session.key) ? nil : state.compactIssue
             let generalError = compactError ?? (error.isEmpty ? nil : error)
@@ -8922,7 +8520,8 @@ private struct AgentComposer: View {
         .padding(.horizontal, 18).padding(.top, showCompanions ? 24 : 4).padding(.bottom, 14)
         #else
         .padding(.horizontal, AgentSessionLayout.isPhone ? 9 : 16)
-        .padding(.top, showCompanions ? (AgentSessionLayout.isPhone ? 16 : 22) : 4).padding(.bottom, 10)
+        .padding(.top, showCompanions ? (AgentSessionLayout.isPhone ? 16 : 22) : 4)
+        .padding(.bottom, AgentSessionLayout.isPhone ? iosBottomPadding : 10)
         #endif
     }
 
@@ -9106,6 +8705,7 @@ private struct AgentComposer: View {
             dismissedSuggestionToken = ""
             #if os(iOS)
             contextOpen = false
+            showPhotoTray = false
             #endif
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             let canonical = AgentSendStore.shared.canonicalKey(for: nextKey)
@@ -9509,7 +9109,7 @@ private struct AgentComposer: View {
                                 Button {
                                     clearComposerNotes()
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26)
+                                    Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26).hitSlop()
                                 }
                                 .accessibilityLabel("清除待发送注释")
                                 .help("清除待发送注释")
@@ -9525,7 +9125,7 @@ private struct AgentComposer: View {
             }
 
             // Text input + action bar (morphs inline during voice dictation)
-            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !state.tooLong) {
+            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !state.tooLong, floating: floating) {
                 VStack(spacing: 0) {
                     #if os(iOS)
                     IOSComposerTextView(
@@ -9535,7 +9135,7 @@ private struct AgentComposer: View {
                         input: composerInput,
                         fontSize: AgentSessionLayout.isPhone ? 15 : 14,
                         lineLimitRange: (AgentSessionLayout.isPhone || activeSuggestion != nil) ? 2...6 : 1...6,
-                        minimumHeight: AgentSessionLayout.isPhone ? 54 : 24,
+                        minimumHeight: AgentSessionLayout.isPhone ? 48 : 24,
                         onSubmit: {
                             if !dictating && !composerInput.composing { triggerSend() }
                         },
@@ -9559,8 +9159,8 @@ private struct AgentComposer: View {
                         }
                     )
                         .padding(.horizontal, AgentSessionLayout.isPhone ? 18 : 14)
-                        .padding(.top, AgentSessionLayout.isPhone ? 16 : 10)
-                        .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 10)
+                        .padding(.top, AgentSessionLayout.isPhone ? 14 : 10)
+                        .padding(.bottom, AgentSessionLayout.isPhone ? 2 : 10)
                         .overlay(alignment: .topLeading) {
                             if composerFocused, let suggestion = activeSuggestion {
                                 HStack(alignment: .top, spacing: 8) {
@@ -9590,13 +9190,18 @@ private struct AgentComposer: View {
                                     .accessibilityLabel("填入下一步建议")
                                 }
                                 .padding(.horizontal, AgentSessionLayout.isPhone ? 18 : 14)
-                                .padding(.top, AgentSessionLayout.isPhone ? 16 : 10)
-                                .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 10)
+                                .padding(.top, AgentSessionLayout.isPhone ? 14 : 10)
+                                .padding(.bottom, AgentSessionLayout.isPhone ? 2 : 10)
                             }
                         }
                         .layoutPriority(1)
                         // typing closes the context card, as a click outside does on Web
-                        .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
+                        .onChange(of: composerFocused) { _, focused in
+                            if focused {
+                                contextOpen = false
+                                showPhotoTray = false
+                            }
+                        }
                         .dictationHoldField(
                             controller: dictation,
                             client: client,
@@ -9713,10 +9318,33 @@ private struct AgentComposer: View {
                             contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
                             onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
                             compactDisabled: compactDisabled,
+                            onPhoto: {
+                                #if os(iOS)
+                                contextOpen = false
+                                if !showPhotoTray {
+                                    composerInput.cancelPendingFocus()
+                                    composerFocused = false
+                                }
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    showPhotoTray.toggle()
+                                }
+                                #else
+                                showImageImporter = true
+                                #endif
+                            },
+                            photoActive: {
+                                #if os(iOS)
+                                showPhotoTray
+                                #else
+                                false
+                                #endif
+                            }(),
+                            photoDisabled: sending || state.hasCompact,
                             panel: contextPanel
                         )
                         .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || state.hasCompact,
+                                        floating: floating,
                                         onSend: { triggerSend() },
                                         onInsert: markProgrammaticDraftInsert, onError: dictationFailed)
                             .id(session.key)
@@ -9738,14 +9366,14 @@ private struct AgentComposer: View {
                     }
                     #if os(iOS)
                     .padding(.horizontal, AgentSessionLayout.isPhone ? 10 : 5)
-                    .padding(.bottom, AgentSessionLayout.isPhone ? 6 : 3)
+                    .padding(.bottom, AgentSessionLayout.isPhone ? 4 : 3)
                     #else
                     .padding(.horizontal, 10).padding(.bottom, 9)
                     #endif
                 }
             }
         }
-        .messageComposerSurface(focused: composerFocused, dictation: dictation, flat: AgentSessionLayout.isPhone)
+        .messageComposerSurface(focused: composerFocused, dictation: dictation)
         .onChange(of: session.key) {
             dictation.cancel()
             dictationFailureID = nil
@@ -9776,7 +9404,41 @@ private struct AgentComposer: View {
                     .offset(x: -18, y: -24)
             }
         }
+        #if os(macOS)
+        .fileImporter(
+            isPresented: $showImageImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .failure(let cause):
+                setSessionError(cause.localizedDescription, for: session.key)
+            case .success(let urls):
+                var importError = ""
+                AgentComposerAdd.importImages(urls, to: &images, error: &importError)
+                if !importError.isEmpty { setSessionError(importError, for: session.key) }
+            }
+        }
+        #endif
     }
+
+    #if os(iOS)
+    private func appendPickedPhotos(_ picked: [InlinePickedPhoto]) {
+        guard !picked.isEmpty else { return }
+        var added = false
+        for photo in picked {
+            guard images.count < ChatAttachment.maxCount else {
+                setSessionError("最多添加 5 张图片", for: session.key)
+                break
+            }
+            images.append(.init(name: photo.name, data: photo.data))
+            added = true
+        }
+        if added {
+            publishLocalDraftSnapshot()
+        }
+    }
+    #endif
 
     private var composerNotesPopover: some View {
         let rows = VStack(alignment: .leading, spacing: 0) {
@@ -9819,7 +9481,7 @@ private struct AgentComposer: View {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
                                         .foregroundStyle(Theme.nexAgentSurface)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                         .background(Theme.nexAgentInk, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
@@ -9831,7 +9493,7 @@ private struct AgentComposer: View {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(Theme.nexAgentMuted)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("取消编辑")
@@ -9867,7 +9529,7 @@ private struct AgentComposer: View {
                             Image(systemName: "trash")
                                 .font(.system(size: 13))
                                 .foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 26, height: 26)
+                                .frame(width: 26, height: 26).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("删除")
@@ -10086,15 +9748,19 @@ private struct AgentComposer: View {
         HStack(spacing: 4) {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
-            // Web shows the effort beside the model on wide screens and only the name on phones.
-            if !modelPickerDisabled && interactive && horizontalSizeClass == .regular && canChangeEffort && !selectedEffort.isEmpty {
-                Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+            // Keep the selected effort visible on iPhone and iPad, matching Mac and Web.
+            if !modelPickerDisabled && interactive && canChangeEffort && !selectedEffort.isEmpty {
+                Text(CliLaunches.effortLabel(selectedEffort))
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
             if !AgentSessionLayout.isPhone && interactive && (canSetOnResume || canSetOnSend || sessionAccounts.count > 1) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
         }
-        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
+        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 180, alignment: .leading)
         .padding(.horizontal, 8)
         .frame(height: 34)
         .background(showingModels ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
@@ -10279,7 +9945,11 @@ private struct AgentComposer: View {
             // Terminal or non-dispatched/non-enqueued receipt (e.g. failed, withdrawn, uncertain, or Codex rejection).
             sendState.pending.removeAll { $0.id == entryId }
             if sendState.error.isEmpty {
-                sendState.error = engine == .codex ? "消息未能投递，请查看会话状态" : "消息未能投递，请查看队列或会话状态"
+                if let detail = receipt.failureMessage {
+                    sendState.error = "发送失败：\(detail)"
+                } else {
+                    sendState.error = engine == .codex ? "消息未能投递，请查看会话状态" : "消息未能投递，请查看队列或会话状态"
+                }
             }
         }
     }
@@ -10583,7 +10253,7 @@ private struct AgentComposer: View {
         AgentSendStore.shared.pruneSettledDirect(for: sourceKey, in: sendState, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let hasActiveDirect = AgentPendingSend.hasActiveDirectSend(in: sendState.pending, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let queued = canDispatchQueued && !wasStopped
-            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || hasActiveDirect)
+            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || handingOver || hasActiveDirect)
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
         let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages, preserveWhitespace: preserveWS)]
@@ -10698,7 +10368,7 @@ private struct AgentComposer: View {
         AgentSendStore.shared.pruneSettledDirect(for: sourceKey, in: sendState, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let hasActiveDirect = AgentPendingSend.hasActiveDirectSend(in: sendState.pending, items: currentItems, engine: session.engine, currentEpoch: currentTranscript.epoch)
         let queued = canDispatchQueued && !wasStopped
-            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || hasActiveDirect)
+            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || handingOver || hasActiveDirect)
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
         let reuse = failed.canReuseIdempotency
@@ -11299,7 +10969,8 @@ private struct AgentComposer: View {
                 in: activeSendState
             )
             if receipt?.dispatched == false {
-                model.refreshQueue(targetKey)
+                _ = await model.refreshQueueAuthoritative(targetKey)
+                guard isAttemptAlive() else { return }
             }
             if targetKey != sourceKey {
                 followRekeyIfMounted(from: sourceKey, to: targetKey)

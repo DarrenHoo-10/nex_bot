@@ -77,10 +77,14 @@ interface EditDraft {
 
 export function SecretsSettings({
   active,
+  focusItemId,
+  focusNonce = 0,
   setDialog,
   closeDialog,
 }: {
   active: boolean;
+  focusItemId?: string | null;
+  focusNonce?: number;
   setDialog?: (node: ReactNode) => void;
   closeDialog?: () => void;
 }) {
@@ -91,6 +95,9 @@ export function SecretsSettings({
   const [error, setError] = useState("");
   const [showDeleted, setShowDeleted] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const handledFocusNonce = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
   const [eventsById, setEventsById] = useState<Record<string, SecretEventView[]>>({});
   const [revealModal, setRevealModal] = useState<{ item: SecretItemSummary; card: SecretCardView } | null>(null);
   const [revealingId, setRevealingId] = useState<string | null>(null);
@@ -118,11 +125,39 @@ export function SecretsSettings({
   useEffect(() => {
     if (!active) {
       setRevealModal(null);
+      setFocusedId(null);
       return;
     }
     const timer = setTimeout(() => { void load(query); }, query ? 150 : 0);
     return () => clearTimeout(timer);
   }, [active, query, load]);
+
+  useEffect(() => {
+    if (!active || !focusNonce || !focusItemId) return;
+    if (handledFocusNonce.current === focusNonce) return;
+    if (query) setQuery("");
+  }, [active, focusNonce, focusItemId, query]);
+
+  useEffect(() => {
+    if (!active || !focusNonce || !focusItemId) return;
+    if (handledFocusNonce.current === focusNonce) return;
+    if (!items.some((item) => item.id === focusItemId)) return;
+    handledFocusNonce.current = focusNonce;
+    setExpandedId(focusItemId);
+    setFocusedId(focusItemId);
+    void getSecret(focusItemId)
+      .then((detail) => setEventsById((prev) => ({ ...prev, [focusItemId]: detail.events })))
+      .catch(() => {});
+    const raf = requestAnimationFrame(() => {
+      const el = rootRef.current?.querySelector<HTMLElement>(`[data-secret-id="${CSS.escape(focusItemId)}"]`);
+      el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+    const clear = setTimeout(() => setFocusedId((current) => (current === focusItemId ? null : current)), 2400);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(clear);
+    };
+  }, [active, focusNonce, focusItemId, items]);
 
   useEffect(() => () => {
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
@@ -285,7 +320,7 @@ export function SecretsSettings({
   };
 
   return (
-    <div className="secrets-settings">
+    <div ref={rootRef} className="secrets-settings">
       <div className="secrets-toolbar">
         <div className="secrets-search-wrap">
           <Search size={15} className="secrets-search-icon" aria-hidden="true" />
@@ -443,7 +478,7 @@ export function SecretsSettings({
             const timeLabel = item.lastUsedAt ? `最近使用 ${formatRelative(item.lastUsedAt)}` : `更新于 ${formatRelative(item.updatedAt)}`;
             const isCopied = copiedId === item.id;
             return (
-              <div className="secrets-item" key={item.id} data-open={isExpanded ? "1" : undefined}>
+              <div className={`secrets-item ${focusedId === item.id ? "is-focused" : ""}`} key={item.id} data-secret-id={item.id} data-open={isExpanded ? "1" : undefined}>
                 <div className="secrets-item-main">
                   <button
                     type="button"

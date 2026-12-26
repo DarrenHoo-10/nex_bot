@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ConnectorTool } from "../../shared/personal-connectors.ts";
 import type { OAuthCredential } from "./gmail-provider.ts";
+import { oauthFetch } from "./oauth-fetch.ts";
 
 export const GITHUB_CALLBACK = "/api/connectors/oauth/github/callback";
 export const GITHUB_API = "https://api.github.com";
@@ -169,8 +170,12 @@ export class GithubProvider {
     url.search = new URLSearchParams({ client_id: this.config.clientId!, redirect_uri: redirectUri, response_type: "code", scope: GITHUB_SCOPES, state }).toString();
     return url.href;
   }
+  private async fetchGithub(url: string, init: RequestInit) {
+    return oauthFetch(url, init, { direct: !!this.config.fixtureOrigin });
+  }
   private async tokenRequest(path: string, parameters: Record<string, string>, signal: AbortSignal) {
-    const response = await fetch(this.webRoot + path, { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(parameters) });
+    const response = await this.fetchGithub(this.webRoot + path, { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(parameters) });
+    if (!response.ok && response.status !== 400) { await response.body?.cancel(); throw new GithubRequestError(response.status); }
     const value = await bounded(response, 32_000, false);
     if (typeof value.access_token === "string") return { accessToken: value.access_token, scope: typeof value.scope === "string" ? value.scope : "" };
     return { error: typeof value.error === "string" ? value.error : "invalid_response" };
@@ -182,7 +187,8 @@ export class GithubProvider {
     return this.credentialFromToken(result.accessToken, result.scope);
   }
   async deviceBegin(signal: AbortSignal) {
-    const response = await fetch(this.webRoot + "/login/device/code", { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ client_id: this.clientId, scope: GITHUB_SCOPES }) });
+    const response = await this.fetchGithub(this.webRoot + "/login/device/code", { method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ client_id: this.clientId, scope: GITHUB_SCOPES }) });
+    if (!response.ok) { await response.body?.cancel(); throw new GithubRequestError(response.status); }
     const value = await bounded(response, 32_000, false);
     const deviceCode = secret(value.device_code), userCode = clipped(value.user_code, 20), verificationUri = clipped(value.verification_uri, 500);
     const expiresIn = typeof value.expires_in === "number" && value.expires_in > 0 && value.expires_in <= 3600 ? value.expires_in : 900;
@@ -200,7 +206,7 @@ export class GithubProvider {
   }
   async revoke(credential: OAuthCredential, signal: AbortSignal) {
     if (!this.webFlowConfigured) throw new GithubProviderError("此连接由设备码或令牌创建，无法远程撤销");
-    const response = await fetch(`${this.apiRoot}/applications/${enc(this.config.clientId!)}/token`, { method: "DELETE", redirect: "error", signal, headers: { Authorization: `Basic ${Buffer.from(`${this.config.clientId}:${this.clientSecret}`).toString("base64")}`, "Content-Type": "application/json", Accept: "application/vnd.github+json" }, body: JSON.stringify({ access_token: credential.accessToken }) });
+    const response = await this.fetchGithub(`${this.apiRoot}/applications/${enc(this.config.clientId!)}/token`, { method: "DELETE", redirect: "error", signal, headers: { Authorization: `Basic ${Buffer.from(`${this.config.clientId}:${this.clientSecret}`).toString("base64")}`, "Content-Type": "application/json", Accept: "application/vnd.github+json" }, body: JSON.stringify({ access_token: credential.accessToken }) });
     if (response.status === 422) return; // 已失效的 token 视为撤销完成
     if (!response.ok) { await response.body?.cancel(); throw new Error("GitHub 授权撤销失败"); }
     await response.body?.cancel();
@@ -209,7 +215,7 @@ export class GithubProvider {
   private request(path: string, credential: OAuthCredential, signal: AbortSignal, method: "GET" | "POST" | "PUT" | "DELETE", body: Record<string, unknown> | undefined, raw: true): Promise<string>;
   private async request(path: string, credential: OAuthCredential, signal: AbortSignal, method: "GET" | "POST" | "PUT" | "DELETE" = "GET", body?: Record<string, unknown>, raw = false): Promise<Record<string, unknown> | string> {
     if (Date.now() < this.pausedUntil) throw new GithubRequestError(429);
-    const response = await fetch(this.apiRoot + path, { method, redirect: "error", signal, headers: { Authorization: `Bearer ${credential.accessToken}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const response = await this.fetchGithub(this.apiRoot + path, { method, redirect: "error", signal, headers: { Authorization: `Bearer ${credential.accessToken}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
     this.noteRate(response.headers); this.notePause(response.status, response.headers);
     if (response.status === 401 || response.status === 403 && String(response.headers.get("x-github-sso") ?? "").includes("required")) { await response.body?.cancel(); throw new GithubAuthorizationError(); }
     if (!response.ok) { await response.body?.cancel(); throw new GithubRequestError(response.status); }
@@ -249,7 +255,7 @@ export class GithubProvider {
   async notificationsSince(modifiedSince: string, credential: OAuthCredential, signal: AbortSignal): Promise<{ modified: string; items: Record<string, unknown>[] }> {
     if (Date.now() < this.pausedUntil) throw new GithubRequestError(429);
     const headers: Record<string, string> = { Authorization: `Bearer ${credential.accessToken}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...(modifiedSince ? { "If-Modified-Since": modifiedSince } : {}) };
-    const response = await fetch(`${this.apiRoot}/notifications?per_page=50`, { redirect: "error", signal, headers });
+    const response = await this.fetchGithub(`${this.apiRoot}/notifications?per_page=50`, { redirect: "error", signal, headers });
     this.noteRate(response.headers); this.notePause(response.status, response.headers);
     if (response.status === 401) { await response.body?.cancel(); throw new GithubAuthorizationError(); }
     if (response.status === 304) { await response.body?.cancel(); return { modified: modifiedSince, items: [] }; }
@@ -283,7 +289,7 @@ export class GithubProvider {
   }
   /** Job logs redirect to GitHub's blob storage; that redirect is part of the fixed endpoint. */
   private async logTail(path: string, credential: OAuthCredential, signal: AbortSignal) {
-    const response = await fetch(this.apiRoot + path, { redirect: "follow", signal, headers: { Authorization: `Bearer ${credential.accessToken}`, Accept: "application/vnd.github+json" } });
+    const response = await this.fetchGithub(this.apiRoot + path, { redirect: "follow", signal, headers: { Authorization: `Bearer ${credential.accessToken}`, Accept: "application/vnd.github+json" } });
     if (response.status === 404) return null;
     if (!response.ok) { await response.body?.cancel(); throw new GithubRequestError(response.status); }
     const text = await bounded(response, MAX_LOG_BYTES, true);

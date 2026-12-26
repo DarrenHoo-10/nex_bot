@@ -186,14 +186,14 @@
 }
 
 .workspace-tab-label {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.15;
   white-space: nowrap;
 }
 
 .workspace-tab.is-active .workspace-tab-label {
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .workspace-tab-badge {
@@ -206,8 +206,8 @@
   border-radius: 999px;
   background: #3569e8;
   color: #ffffff;
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 600;
   line-height: 14px;
   text-align: center;
   box-sizing: border-box;
@@ -220,7 +220,12 @@
 }
 
 .workspace-tab[data-tab="agent"] .workspace-tab-badge {
-  background: #176643;
+  background: var(--warning);
+  color: #ffffff;
+}
+:root[data-dark="1"] .workspace-tab[data-tab="agent"] .workspace-tab-badge,
+.nex-app-shell[data-dark="1"] .workspace-tab[data-tab="agent"] .workspace-tab-badge {
+  color: #101014;
 }
 
 .workspace-tab-avatar {
@@ -232,15 +237,15 @@
   place-items: center;
   background: linear-gradient(135deg, #5285ff, #2859dc);
   color: #eef4ff;
-  font-size: 11.5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1;
 }
 
 .workspace-tabs-bottom .workspace-tab-avatar {
   width: 22px;
   height: 22px;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .workspace-tab-avatar i {
@@ -282,7 +287,7 @@
 }
 
 .na-stage .cli-app .workspace-brand-title strong {
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.65px;
   font-size: 19px;
 }
@@ -400,7 +405,7 @@
 
 .me-profile-meta strong {
   font-size: 16px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--foreground);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -576,22 +581,32 @@
   align-items: center;
   gap: 5px;
   min-height: 28px;
-  padding: 0 9px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
+  border-radius: 8px;
+  background: transparent;
   color: var(--foreground);
-  font-size: 12px;
-  font-weight: 580;
+  font-size: 13px;
+  font-weight: 500;
   line-height: 1.2;
   white-space: nowrap;
   cursor: pointer;
   flex: none;
-  transition: background-color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.phone-dir-pill:hover,
+.phone-dir-pill > svg:first-child {
+  color: var(--muted-foreground);
+  flex: none;
+}
+.phone-dir-pill:hover {
+  background: var(--wash);
+}
+.phone-dir-pill:hover > svg:first-child,
+.phone-dir-pill.is-selected > svg:first-child {
+  color: var(--foreground);
+}
 .phone-dir-pill.is-selected {
-  background: color-mix(in srgb, var(--foreground) 11%, transparent);
+  background: var(--sidebar-accent);
 }
 .phone-dir-pill .phone-dir-chev {
   color: var(--muted-foreground);
@@ -599,7 +614,7 @@
   flex: none;
 }
 .phone-dir-pill .todo-count {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   padding: 0 5px;
@@ -674,7 +689,7 @@
   background: transparent;
   color: var(--muted-foreground);
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -682,6 +697,12 @@
 .contact-sidebar .side-switch { gap: 4px; }
 .contact-sidebar .side-switch .mode-switch { flex: 1; min-width: 0; }
 .contact-sidebar .na-new-session { display: none; }
+@container sidebar (max-width: 276px) {
+  .phone-dir-toolbar { gap: 2px; }
+  .phone-dir-pill { gap: 4px; padding: 0 6px; font-size: 12.5px; }
+  .phone-dir-pill .phone-dir-chev { display: none; }
+  .phone-dir-spacer { min-width: 2px; }
+}
 
 /* ---------- Mobile root adaptations (<= 720px) ---------- */
 @media (max-width: 720px) {
@@ -749,12 +770,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    background: var(--glass, var(--card, #f5f2eb));
+    background: var(--sidebar, var(--glass, #f5f6f8));
     color: var(--foreground);
     user-select: none;
   }
   .nex-app-shell[data-mode="agent"] > .workspace-tabs-top {
-    background: var(--na-nav, var(--glass, #f5f2eb));
+    background: var(--na-nav, var(--glass, #f5f6f8));
     color: var(--na-ink, var(--foreground));
   }
   .workspace-top-avatar,
@@ -781,11 +802,28 @@
     width: 38px;
     height: 38px;
     font-size: 15px;
-    font-weight: 650;
+    font-weight: 600;
+  }
+  .workspace-top-user {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 0 1 auto;
+    margin-inline-end: auto;
+    max-width: calc(100% - 56px);
+  }
+  .workspace-top-nickname .nickname-value {
+    font-size: 15.5px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    padding: 2px 4px;
+    color: inherit;
   }
   .workspace-top-heading {
     font-size: 19px;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: -0.02em;
     margin-inline-end: auto;
     color: inherit;
@@ -796,7 +834,7 @@
     align-items: center;
     gap: 7px;
     font-size: 16px;
-    font-weight: 680;
+    font-weight: 600;
     letter-spacing: -0.02em;
   }
   .workspace-top-switch {
@@ -844,7 +882,7 @@
   }
   [data-dark="1"] .workspace-top-switch .workspace-tab.is-active {
     background: #2b2d2c;
-    color: #f5f5f3;
+    color: #f4f5f7;
     box-shadow: none;
   }
   .workspace-bottom-dock {
@@ -858,8 +896,8 @@
     padding: 24px 18px calc(18px + env(safe-area-inset-bottom, 0px));
     background: linear-gradient(
       to top,
-      color-mix(in srgb, var(--background, #f6f5f0) 96%, transparent) 0%,
-      color-mix(in srgb, var(--background, #f6f5f0) 65%, transparent) 55%,
+      color-mix(in srgb, var(--background, #f5f6f8) 96%, transparent) 0%,
+      color-mix(in srgb, var(--background, #f5f6f8) 65%, transparent) 55%,
       transparent 100%
     );
     pointer-events: none;
@@ -867,8 +905,8 @@
   .nex-app-shell[data-mode="agent"] .workspace-bottom-dock {
     background: linear-gradient(
       to top,
-      color-mix(in srgb, var(--na-nav, #0f0f0e) 96%, transparent) 0%,
-      color-mix(in srgb, var(--na-nav, #0f0f0e) 65%, transparent) 55%,
+      color-mix(in srgb, var(--na-nav, #0e0e12) 96%, transparent) 0%,
+      color-mix(in srgb, var(--na-nav, #0e0e12) 65%, transparent) 55%,
       transparent 100%
     );
   }
@@ -904,7 +942,7 @@
     min-width: 17px;
     height: 17px;
     padding: 0 5px;
-    font-size: 10.5px;
+    font-size: 12px;
   }
 
   /* Hide redundant per-page mobile headers now that WorkspaceTabs sits on top */
@@ -917,8 +955,8 @@
 
   /* Touch-sized overrides for unified toolbar on mobile */
   .phone-dir-toolbar { gap: 6px; min-height: 44px; padding: 4px 0 6px; }
-  .phone-dir-pill { gap: 6px; min-height: 36px; padding: 6px 12px; font-size: 13.5px; font-weight: 600; }
-  .phone-dir-pill .todo-count { font-size: 11.5px; padding: 1px 6px; }
+  .phone-dir-pill { gap: 5px; min-height: 36px; padding: 6px 10px; font-size: 13px; font-weight: 500; }
+  .phone-dir-pill .todo-count { font-size: 12px; padding: 1px 6px; }
   .phone-dir-search-btn { width: 38px; height: 38px; color: var(--foreground); }
   .phone-inline-search { height: 38px; padding: 0 10px 0 12px; gap: 8px; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); }
   .phone-inline-search input { font-size: 14px; }

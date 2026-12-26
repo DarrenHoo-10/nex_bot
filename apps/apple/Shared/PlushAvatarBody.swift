@@ -39,6 +39,27 @@ extension PlushAvatar {
     static func image(_ name: String, small: Bool) -> CGImage? {
         let key = small ? name + "-small" : name
         if let cached = images[key] { return cached }
+        let image = decode(name, small: small)
+        images[key] = image
+        return image
+    }
+
+    #if os(iOS)
+    /// Decodes in the background what the first screen is about to draw; together these cost several frames there.
+    static func preload(_ names: [String], small: Bool) {
+        Task.detached(priority: .userInitiated) {
+            for name in names {
+                guard let image = decode(name, small: small) else { continue }
+                await MainActor.run {
+                    let key = small ? name + "-small" : name
+                    if images[key] == nil { images[key] = image }
+                }
+            }
+        }
+    }
+    #endif
+
+    nonisolated private static func decode(_ name: String, small: Bool) -> CGImage? {
         guard let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "companions/plush"),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         // Motion sheets pack eight cels across, so the thumbnail limit applies to the entire row.
@@ -48,19 +69,21 @@ extension PlushAvatar {
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
             ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
-        images[key] = image
-        return image
     }
 }
 
 struct PlushMotion: Equatable {
     var rotation = 0.0, lift = 0.0, stretch = 1.0, gazeX = 0.0, gazeY = 0.0, blink = 1.0, press = 0.0
 
+    static let blinkPeriod = 4.8, blinkCenter = 2.3, blinkRadius = 0.11
+    static let idlePeriod = 4.6, thinkingPeriod = 3.7, workingPeriod = 1.5, approvalPeriod = 3.8
+    static let launchPeriod = 2.8
+
     /// Eyes lead the turn. A short blink bridges the two glances.
     static func launch(elapsed: Double) -> Self {
-        let t = max(0, elapsed).truncatingRemainder(dividingBy: 2.8) / 2.8
+        let t = max(0, elapsed).truncatingRemainder(dividingBy: launchPeriod) / launchPeriod
         func ease(_ start: Double, _ end: Double) -> Double {
             let u = min(1, max(0, (t - start) / (end - start)))
             return u * u * (3 - 2 * u)
@@ -81,22 +104,22 @@ struct PlushMotion: Equatable {
             let u = max(0, 1 - abs(x - center) / width)
             return u * u * (3 - 2 * u)
         }
-        let blink = 1 - 0.91 * pulse(t.truncatingRemainder(dividingBy: 4.8), center: 2.3, width: 0.11)
+        let blink = 1 - 0.91 * pulse(t.truncatingRemainder(dividingBy: blinkPeriod), center: blinkCenter, width: blinkRadius)
         switch state {
         case .idle:
-            return .init(stretch: small ? 1 : 1 + 0.015 * sin(t * 2 * .pi / 4.6), blink: blink)
+            return .init(stretch: small ? 1 : 1 + 0.015 * sin(t * 2 * .pi / idlePeriod), blink: blink)
         case .thinking:
-            let turn = -cos(t * 2 * .pi / 3.7)
+            let turn = -cos(t * 2 * .pi / thinkingPeriod)
             return .init(rotation: small ? 4 : 1 + 4 * turn, gazeX: 0.12 * turn, gazeY: -0.17, blink: blink)
         case .working:
-            let phase = t.truncatingRemainder(dividingBy: 1.5) / 1.5
+            let phase = t.truncatingRemainder(dividingBy: workingPeriod) / workingPeriod
             let first = pulse(phase, center: 0.17, width: 0.17)
             let second = pulse(phase, center: 0.62, width: 0.19)
             let press = first + second
             return .init(rotation: -2.4 * first + 1.7 * second, stretch: 1 - (small ? 0.04 : 0.07) * press,
                          gazeY: 0.12, blink: blink, press: press)
         case .approval:
-            return .init(rotation: small ? -7 : -8 + 1.5 * cos(t * 2 * .pi / 3.8), blink: blink)
+            return .init(rotation: small ? -7 : -8 + 1.5 * cos(t * 2 * .pi / approvalPeriod), blink: blink)
         case .done:
             guard t < 0.92 else { return .init() }
             let phase = t / 0.92
@@ -128,10 +151,7 @@ struct PlushAvatarBody: View {
     var body: some View {
         Group {
             if moving && playing {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-                    let elapsed = context.date.timeIntervalSince(started)
-                    artwork(launchMotion ? .launch(elapsed: elapsed) : .sample(state: state, elapsed: elapsed, small: small))
-                }
+                animatedArtwork
             } else {
                 artwork(.sample(state: state, elapsed: state == .done ? 1 : 0, small: small))
             }
@@ -156,6 +176,29 @@ struct PlushAvatarBody: View {
                 hover = CGSize(width: 0.12 * dx / distance, height: 0.14 * dy / distance)
             case .ended: hover = .zero
             }
+        }
+    }
+
+    @ViewBuilder private var animatedArtwork: some View {
+        #if os(macOS)
+        if !onKey, !launchMotion, let loop = MacPlushLoop(avatar: avatar, state: state, size: size) {
+            loop.allowsHitTesting(false)
+        } else {
+            timelineArtwork
+        }
+        #else
+        if !onKey, let loop = PhonePlushLoop(avatar: avatar, motion: launchMotion ? .launch : .state(state), size: size) {
+            loop.allowsHitTesting(false)
+        } else {
+            timelineArtwork
+        }
+        #endif
+    }
+
+    private var timelineArtwork: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+            let elapsed = context.date.timeIntervalSince(started)
+            artwork(launchMotion ? .launch(elapsed: elapsed) : .sample(state: state, elapsed: elapsed, small: small))
         }
     }
 
@@ -212,6 +255,10 @@ struct LaunchSurface<Content: View>: View {
         case .loggedOut: return false
         case .connected:
             guard let workspace = model.workspace else { return true }
+            #if os(iOS)
+            // The saved list is on disk; the first snapshot refreshes it in place.
+            if !workspace.bots.isEmpty { return false }
+            #endif
             return workspace.connection == .connecting && workspace.state == nil && workspace.notice == nil
         }
     }

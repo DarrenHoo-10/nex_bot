@@ -26,51 +26,53 @@
 .rk-workspace .preferences-account button.account-avatar { padding: 0; border: 0; border-radius: 50%; flex: none; }
 .rk-workspace .preferences-account button.account-avatar:hover:not(:disabled) { box-shadow: 0 0 0 3px var(--wash); }
 
-/* Warm neutral surfaces are local to the account picker. The assistant editor has its own palette. */
+/* Neutral paper + NexBot blue surfaces for the account avatar picker. */
 dialog.user-avatar-picker {
   color-scheme: light;
-  --surface-bg: #f7f7f5;
-  --surface-card: #fff;
-  --surface-subtle: #f2f2ef;
-  --ink-primary: #1a1a17;
-  --ink-secondary: #383733;
-  --ink-muted: #504f4a;
-  --border-subtle: #e6e6e1;
-  --accent-primary: #1a1a17;
-  --on-accent: #fff;
-  --status-danger: #ce2d32;
-  --portrait-scrim: rgb(20 20 18 / .3);
-  --portrait-shadow: rgb(26 26 23 / .10);
-  --portrait-edge: rgb(26 26 23 / .13);
+  --surface-bg: #f5f6f8;
+  --surface-card: #ffffff;
+  --surface-subtle: #f2f3f5;
+  --ink-primary: #131417;
+  --ink-secondary: #3b3f47;
+  --ink-muted: #656a74;
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --accent-primary: #3569e8;
+  --on-accent: #ffffff;
+  --status-danger: #d1293d;
+  --portrait-scrim: rgba(0, 0, 0, 0.28);
+  --portrait-shadow: rgba(0, 0, 0, 0.14);
+  --portrait-edge: rgba(0, 0, 0, 0.13);
   --foreground: var(--ink-primary);
   --secondary-foreground: var(--ink-secondary);
   --muted-foreground: var(--ink-muted);
   --secondary: var(--surface-subtle);
   --card: var(--surface-card);
   --brand: var(--accent-primary);
-  --brand-hover: color-mix(in srgb, var(--accent-primary) 90%, var(--surface-card));
+  --brand-hover: #2a5bd7;
   --border-strong: var(--portrait-edge);
-  --wash: color-mix(in srgb, var(--ink-primary) 6%, transparent);
+  --wash: rgba(0, 0, 0, 0.04);
   width: min(664px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px);
-  margin: auto; padding: 0; overflow: hidden; border: 0; border-radius: 20px;
+  margin: auto; padding: 0; overflow: hidden; border: 0; border-radius: 16px;
   background: var(--surface-card); color: var(--ink-primary);
-  box-shadow: 0 0 0 1px var(--portrait-edge), 0 8px 24px var(--portrait-shadow);
+  box-shadow: 0 0 0 1px var(--portrait-edge), 0 12px 28px -12px var(--portrait-shadow);
 }
 dialog.user-avatar-picker[data-dark="1"] {
   color-scheme: dark;
-  --surface-bg: #111110;
-  --surface-card: #191918;
-  --surface-subtle: #141413;
-  --ink-primary: #f0f0ec;
-  --ink-secondary: #d2d0c9;
-  --ink-muted: #b3b1a9;
-  --border-subtle: #252522;
-  --accent-primary: #eeeeec;
-  --on-accent: #111110;
-  --status-danger: #c6292e;
-  --portrait-scrim: rgb(0 0 0 / .47);
-  --portrait-edge: rgb(240 240 236 / .12);
-  --portrait-shadow: rgb(0 0 0 / .26);
+  --surface-bg: #111113;
+  --surface-card: #212124;
+  --surface-subtle: #222226;
+  --ink-primary: #ededf0;
+  --ink-secondary: #d2d3d8;
+  --ink-muted: #9a9ca4;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --accent-primary: #3a6cf0;
+  --on-accent: #ffffff;
+  --brand-hover: #4a7cf5;
+  --status-danger: #ff6b78;
+  --portrait-scrim: rgba(0, 0, 0, 0.48);
+  --portrait-edge: rgba(255, 255, 255, 0.12);
+  --portrait-shadow: rgba(0, 0, 0, 0.55);
+  --wash: rgba(255, 255, 255, 0.06);
 }
 dialog.user-avatar-picker::backdrop { background: var(--portrait-scrim); }
 dialog.user-avatar-picker[open], .user-avatar-picker .portrait-form { display: flex; flex-direction: column; min-height: 0; }

@@ -20,5 +20,24 @@
     "release/**",
     "third_party/**",
     "electron/resources/**"
+  ],
+  "overrides": [
+    {
+      "files": ["src/**/*.{ts,tsx}"],
+      "plugins": ["react"],
+      "rules": {
+        "react/exhaustive-deps": "off",
+        "react/globals": "off",
+        "react/immutability": "off",
+        "react/no-children-prop": "off",
+        "react/preserve-manual-memoization": "off",
+        "react/purity": "off",
+        "react/refs": "off",
+        "react/set-state-in-effect": "off",
+        "react/static-components": "off",
+        "react/use-memo": "off",
+        "react/rules-of-hooks": "error"
+      }
+    }
   ]
 }

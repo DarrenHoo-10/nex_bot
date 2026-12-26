@@ -21,7 +21,7 @@ struct ChatMarkdown: View {
     static let fileScheme = ChatLinks.scheme
 
     var body: some View {
-        MarkdownText(source: source, fontSize: fontSize, pending: pending, hug: hug)
+        MarkdownText(source: source, fontSize: fontSize, pending: pending, hug: hug).equatable()
     }
 }
 
@@ -44,16 +44,20 @@ struct MessageRow: View {
     var onAskReply: ((TaskAskReply) async -> Void)? = nil
     var onConnectAsk: ((TaskAskConnectDestination) -> Void)? = nil
     var onQuote: (_ author: String, _ text: String) -> Void = { _, _ in }
+    var onReplyCollaboration: (BotCollaboration) -> Void = { _ in }
     var onOpenStep: (ToolStep) -> Void = { _ in }
     var onOpenFile: ((String) -> Void)? = nil
     var onOpenPeer: (String) -> Void = { _ in }
     var onOpenJob: (String) -> Void = { _ in }
     var onReplyJob: (Job) -> Void = { _ in }
+    var onOpenSecretVault: ((String?) -> Void)? = nil
+    var onInlineInputFocusChange: ((Bool) -> Void)? = nil
+    var onOpenDevices: (() -> Void)? = nil
     @State private var folded = true
 
     private var peerID: String? { message.a2aPeerID ?? message.senderBotID }
     private var peer: Bot? { peerID.flatMap { workspace.bot($0) } }
-    private var peerName: String { peer?.name ?? "同伴 Agent" }
+    private var peerName: String { peer?.name ?? "同伴助手" }
     private var author: String {
         switch message.role {
         case "user": "我"
@@ -65,7 +69,7 @@ struct MessageRow: View {
     private var parsed: (links: [AttachmentLink], body: String) { AttachmentLink.parse(message.content) }
     private var quotableText: String? {
         guard ["user", "assistant", "peer"].contains(message.role), message.secretCard == nil,
-              !message.isJobStart, !message.isJobReport, !isMarker, !replied else { return nil }
+              !message.isSplitRow, message.keptBotID == nil, !message.isJobStart, !message.isJobReport, !isMarker, !replied else { return nil }
         let text = parsed.body
         guard text.contains(where: { !$0.isWhitespace }) else { return nil }
         if !message.isFromUser, text.contains("](/api/attachments/"), AttachmentLink.stripped(text).isEmpty { return nil }
@@ -87,12 +91,15 @@ struct MessageRow: View {
 
     private var messageBody: some View {
         Group {
-            if message.isJobStart {
+            if let split = message.split {
+                JobSplitCard(split: split, workspace: workspace, appearance: bot.map(workspace.appearance(of:)) ?? .plush(.blue),
+                             actions: JobSplitActions(details: onOpenJob, reply: onReplyJob, quote: { onQuote(bot?.name ?? "助手", $0) }, openBot: onOpenPeer))
+            } else if let kept = message.keptBotID.flatMap({ workspace.bot($0) }) {
+                KeptBotCard(kept: kept, from: bot.map(workspace.appearance(of:)) ?? .plush(.blue), to: workspace.appearance(of: kept), at: message.createdAt) { onOpenPeer(kept.id) }
+            } else if message.isJobStart {
                 JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { if let id = message.jobID { onOpenJob(id) } }
             } else if message.isCliDispatch {
-                CliDispatchMarkerView(message: message) {
-                    if let key = message.cliSessionKey { AgentNotifier.shared.onOpenCliSession?(key) }
-                }
+                BotDispatchRow(message: message, workspace: workspace, reply: onReplyCollaboration, inputFocus: onInlineInputFocusChange) { AgentNotifier.shared.onOpenCliSession?($0) }
             } else if message.isJobReport {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22) }
@@ -113,9 +120,13 @@ struct MessageRow: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22) }
                     VStack(alignment: .leading, spacing: 4) {
-                        SecretCardPanel(card: secretCard, client: workspace.client) {
-                            Task { await workspace.refresh() }
-                        }
+                        SecretCardPanel(
+                            card: secretCard,
+                            client: workspace.client,
+                            onChanged: { Task { await workspace.refresh() } },
+                            onOpenVault: onOpenSecretVault,
+                            onInputFocusChange: onInlineInputFocusChange
+                        )
                         time.padding(.horizontal, 4)
                     }
                 }
@@ -127,6 +138,9 @@ struct MessageRow: View {
                         FailureNotice(text: message.content).frame(maxWidth: .infinity)
                     } else {
                         Text(message.content).font(.caption).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                        if message.sourceKey.hasPrefix("knowledge-reminder:"), message.content != "[已遗忘]" {
+                            KnowledgeReminderLink(workspace: workspace)
+                        }
                     }
                 }
             } else if message.isFromUser {
@@ -134,7 +148,14 @@ struct MessageRow: View {
             } else if message.role == "assistant" {
                 HStack(alignment: .bottom, spacing: 8) {
                     if groupEnd, let bot {
-                        AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22)
+                        if bot.isExternalBot {
+                            ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: onOpenDevices) {
+                                AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26)
+                            }
+                            .padding(.bottom, 22)
+                        } else {
+                            AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22)
+                        }
                     } else {
                         Color.clear.frame(width: 26, height: 1)
                     }
@@ -158,14 +179,16 @@ struct MessageRow: View {
 
     private var userColumn: some View {
         let split = parsed
+        let parsedAnn = CliTranscript.parseSentAnnotations(split.body)
+        let bodyText = parsedAnn.annotations.isEmpty ? split.body : parsedAnn.text
         let media = split.links.filter(\.isMedia), files = split.links.filter { !$0.isMedia }
         let conversation = workspace.conversation(for: message.botID)
         return VStack(alignment: .trailing, spacing: 6) {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(.caption).foregroundStyle(Theme.muted)
             }
-            if !split.body.isEmpty {
-                ChatMarkdown(source: split.body, hug: true)
+            if !bodyText.isEmpty {
+                ChatMarkdown(source: bodyText, hug: true)
                     .environment(\.agentAnnotationMessageID, message.id)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .foregroundStyle(Theme.onUserBubble)
@@ -177,6 +200,9 @@ struct MessageRow: View {
             }
             if !files.isEmpty {
                 AttachmentCards(links: files, workspace: workspace, conversation: conversation, messageID: message.id, trailing: true)
+            }
+            if !parsedAnn.annotations.isEmpty {
+                ChatSentAnnotationsPill(annotations: parsedAnn.annotations)
             }
         }
     }
@@ -207,10 +233,10 @@ struct MessageRow: View {
                 }
             }
             let conversation = workspace.conversation(for: message.botID)
-            let pictures = AttachmentLink.embeddedImages(message.content)
-            let body = AttachmentLink.stripped(message.content)
-            if !body.isEmpty {
-                reply(body).environment(\.agentAnnotationMessageID, message.id)
+            let presentation = ReplyPresentation.of(message.content)
+            let pictures = presentation.pictures
+            if !presentation.body.isEmpty {
+                reply(presentation).environment(\.agentAnnotationMessageID, message.id)
             }
             if !pictures.isEmpty {
                 AttachmentCards(links: pictures, workspace: workspace, conversation: conversation, messageID: message.id, onOpenImage: onOpenImage)
@@ -236,7 +262,8 @@ struct MessageRow: View {
         }
     }
 
-    @ViewBuilder private func reply(_ content: String) -> some View {
+    @ViewBuilder private func reply(_ presentation: ReplyPresentation) -> some View {
+        let content = presentation.body
         let tail = groupEnd && message.role == "assistant"
         let shape = IOSToneBubble.assistant(tail: tail)
         if message.kind == "error" {
@@ -248,8 +275,8 @@ struct MessageRow: View {
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Theme.assistantBubble, in: shape)
             }
-        } else if message.role == "assistant", ReplyLayout.of(content).document {
-            DocumentCard(outline: ReplyLayout.outline(content), tail: tail) { ChatMarkdown(source: content) }
+        } else if message.role == "assistant", presentation.document {
+            DocumentCard(outline: presentation.outline, tail: tail) { ChatMarkdown(source: content) }
         } else {
             ChatMarkdown(source: content, hug: true)
                 .padding(.horizontal, 16).padding(.vertical, 10)

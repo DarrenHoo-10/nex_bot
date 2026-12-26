@@ -168,7 +168,7 @@ struct TodosView: View {
                 HStack(spacing: 7) {
                     Image(systemName: "checkmark.circle.fill")
                         .symbolRenderingMode(.palette)
-                        .foregroundStyle(Theme.onDone, Theme.done)
+                        .foregroundStyle(Theme.done, Theme.brandSoft)
                     Text(toastText).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9)
@@ -473,7 +473,7 @@ struct TodosView: View {
             Button { move(-1) } label: {
                 Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 28, height: 28).hitSlop()
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
             }.buttonStyle(.plain).accessibilityLabel("上一时段")
@@ -487,7 +487,7 @@ struct TodosView: View {
             Button { move(1) } label: {
                 Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 28, height: 28).hitSlop()
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
             }.buttonStyle(.plain).accessibilityLabel("下一时段")
@@ -531,7 +531,7 @@ struct TodosView: View {
         if filtered.isEmpty {
             if unscheduled.isEmpty && overdue.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "calendar").font(.system(size: 28)).foregroundStyle(Theme.muted)
+                    FeltTaskMark(size: 64, tone: .bot)
                     Text(workspace.todoSearch.isEmpty ? "这一天暂时没有匹配的待办" : "没有找到相关待办")
                         .font(.subheadline).foregroundStyle(Theme.muted)
                     Button { editing = TodoItem(date: anchorKey) } label: {
@@ -546,11 +546,6 @@ struct TodosView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 48)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Theme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                )
             }
         } else {
             let statusGroups: [(key: String, title: String, icon: String, tint: Color)] = [
@@ -622,7 +617,7 @@ struct TodosView: View {
                         Spacer(minLength: 0)
                         Button { anchor = day; editing = TodoItem(date: key) } label: {
                             Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
-                                .frame(width: 22, height: 22).background(Theme.secondary, in: Circle())
+                                .frame(width: 22, height: 22).hitSlop().background(Theme.secondary, in: Circle())
                         }
                         .buttonStyle(.plain).accessibilityLabel("在 \(key) 添加待办")
                     }
@@ -708,7 +703,7 @@ struct TodosView: View {
                             Spacer(minLength: 0)
                             Button { anchor = day; editing = TodoItem(date: key) } label: {
                                 Image(systemName: "plus").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.muted)
-                                    .frame(width: 18, height: 18)
+                                    .frame(width: 18, height: 18).hitSlop()
                             }
                             .buttonStyle(.plain).accessibilityLabel("在 \(key) 添加待办")
                         }
@@ -762,7 +757,7 @@ struct TodosView: View {
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(picked ? Theme.primary : Theme.muted)
                         .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
@@ -894,7 +889,7 @@ struct TodosView: View {
         return HStack(spacing: 8) {
             Button { editing = TodoItem(date: quickTarget) } label: {
                 Image(systemName: "plus").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.muted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 30).hitSlop()
                     .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.plain)
@@ -939,7 +934,7 @@ struct TodosView: View {
             Button { Task { await addQuick() } } label: {
                 Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
                     .foregroundStyle(!trimmed.isEmpty ? Theme.primaryForeground : Theme.muted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 30).hitSlop()
                     .background(!trimmed.isEmpty ? Theme.primary : Theme.secondary, in: Circle())
             }
             .buttonStyle(.plain)
@@ -1052,7 +1047,7 @@ struct TodosView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.muted)
-                    .frame(width: 26, height: 26)
+                    .frame(width: 26, height: 26).hitSlop()
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
@@ -1130,7 +1125,7 @@ struct TodosView: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: size))
                 .symbolRenderingMode(.palette)
-                .foregroundStyle(Theme.onDone, Theme.done)
+                .foregroundStyle(Theme.done, Theme.brandSoft)
         default: Image(systemName: "circle").font(.system(size: size)).foregroundStyle(Theme.muted)
         }
     }
@@ -1148,7 +1143,7 @@ struct TodosView: View {
         if owner == "me" {
             UserAvatar(workspace: workspace, size: size, animated: false)
         } else if let bot = workspace.bot(owner) {
-            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: size)
+            AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.firstCreatedBotID), size: size)
         } else {
             Image(systemName: "person.fill").font(.system(size: size * 0.48)).foregroundStyle(Theme.muted)
                 .frame(width: size, height: size).background(Theme.secondary, in: Circle())
@@ -1156,7 +1151,7 @@ struct TodosView: View {
     }
 
     private func ownerName(_ id: String) -> String {
-        id == "me" ? "我" : workspace.bot(id)?.name ?? "已归档 Agent"
+        id == "me" ? "我" : workspace.bot(id)?.name ?? "已归档助手"
     }
 
     private func dueText(_ date: String) -> String {
@@ -1380,12 +1375,188 @@ private struct TodoEditorSheet: View {
     private var lockedOwner: Bool { original.runningAI }
 
     var body: some View {
+        #if os(macOS)
+        macBody
+        #else
+        iosBody
+        #endif
+    }
+
+    #if os(macOS)
+    private var macBody: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(original.version == 0 ? "新建待办" : "编辑待办")
+                    .font(Theme.font(15, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Circle()).hitSlop()
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("待办内容")
+                            .font(Theme.font(12, weight: .medium))
+                            .foregroundStyle(Theme.muted)
+                        TextField("要做什么（例如：整理这周的项目进展）", text: $draft.title)
+                            .textFieldStyle(.plain)
+                            .font(Theme.font(14, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+                            .accessibilityLabel("待办内容")
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("备注")
+                                .font(Theme.font(12, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                            Spacer()
+                            Text("选填")
+                                .font(Theme.font(11))
+                                .foregroundStyle(Theme.muted.opacity(0.75))
+                        }
+                        MultilinePlaceholderEditor(
+                            placeholder: "补充背景、细节或完成标准",
+                            text: $draft.description,
+                            fontSize: 13,
+                            placeholderColor: Theme.muted.opacity(0.65),
+                            horizontalInset: 12,
+                            verticalInset: 10,
+                            accessibilityLabelText: "备注"
+                        )
+                        .frame(minHeight: 88, maxHeight: 140)
+                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("安排")
+                            .font(Theme.font(12, weight: .medium))
+                            .foregroundStyle(Theme.muted)
+
+                        VStack(spacing: 10) {
+                            HStack(spacing: 12) {
+                                Text("交给谁")
+                                    .font(Theme.font(13))
+                                    .foregroundStyle(Theme.foreground)
+                                    .frame(width: 64, alignment: .leading)
+                                Picker("交给谁", selection: $draft.owner) {
+                                    Text("我").tag("me")
+                                    ForEach(workspace.bots) { bot in Text(bot.name).tag(bot.id) }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .disabled(lockedOwner)
+                            }
+
+                            HStack(spacing: 12) {
+                                Text("截止日期")
+                                    .font(Theme.font(13))
+                                    .foregroundStyle(Theme.foreground)
+                                    .frame(width: 64, alignment: .leading)
+                                if !undated || !workspace.supportsTodoInbox {
+                                    DatePicker("截止日期", selection: Binding(
+                                        get: { TodoDates.parse(draft.date) ?? Date() },
+                                        set: { draft.date = TodoDates.key($0) }
+                                    ), displayedComponents: .date)
+                                    .labelsHidden()
+                                }
+                                if workspace.supportsTodoInbox {
+                                    Toggle("无日期", isOn: $undated)
+                                        .toggleStyle(.checkbox)
+                                        .font(Theme.font(12.5))
+                                        .onChange(of: undated) { _, on in
+                                            draft.date = on ? "" : workspace.todoToday
+                                        }
+                                }
+                                Spacer(minLength: 0)
+                            }
+
+                            HStack(spacing: 12) {
+                                Text("优先级")
+                                    .font(Theme.font(13))
+                                    .foregroundStyle(Theme.foreground)
+                                    .frame(width: 64, alignment: .leading)
+                                Picker("优先级", selection: $draft.priority) {
+                                    Text("高").tag("高")
+                                    Text("普通").tag("普通")
+                                    Text("低").tag("低")
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 200)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .padding(12)
+                        .background(Theme.secondary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+                    }
+
+                    if !errorText.isEmpty {
+                        Text(errorText)
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(busy)
+                Button(busy ? "保存中…" : "保存") { Task { await save() } }
+                    .primaryProminentButton()
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .background(Theme.card)
+        .frame(width: 480)
+        .frame(minHeight: 420, idealHeight: 460)
+        .interactiveDismissDisabled(busy)
+    }
+    #endif
+
+    private var iosBody: some View {
         NavigationStack {
             Form {
                 Section("基本内容") {
                     TextField("要做什么（例如：整理这周的项目进展）", text: $draft.title)
-                    TextEditor(text: $draft.description)
-                        .frame(minHeight: 90, maxHeight: 160)
+                    MultilinePlaceholderEditor(
+                        placeholder: "补充背景、细节或完成标准",
+                        text: $draft.description,
+                        fontSize: 14,
+                        placeholderColor: Theme.muted.opacity(0.65),
+                        horizontalInset: 4,
+                        verticalInset: 8,
+                        accessibilityLabelText: "备注"
+                    )
+                    .frame(minHeight: 90, maxHeight: 160)
                 }
                 Section("安排") {
                     Picker("交给谁", selection: $draft.owner) {
@@ -1428,9 +1599,6 @@ private struct TodoEditorSheet: View {
                 }
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 440, idealWidth: 500, minHeight: 420)
-        #endif
         .interactiveDismissDisabled(busy)
     }
 
@@ -1506,12 +1674,12 @@ struct TodoDetailsPane: View {
                 Spacer()
                 Button { deleting = true } label: {
                     Image(systemName: "trash").font(.system(size: 13)).foregroundStyle(Theme.danger)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 28, height: 28).hitSlop()
                 }
                 .buttonStyle(.plain).disabled(busy).accessibilityLabel("删除待办")
                 Button(action: onClose) {
                     Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.muted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 28, height: 28).hitSlop()
                 }
                 .buttonStyle(.plain).accessibilityLabel("关闭详情")
             }
@@ -1670,7 +1838,7 @@ struct TodoDetailsPane: View {
                                             if step.done {
                                                 Image(systemName: "checkmark.square.fill")
                                                     .symbolRenderingMode(.palette)
-                                                    .foregroundStyle(Theme.onDone, Theme.done)
+                                                    .foregroundStyle(Theme.done, Theme.brandSoft)
                                             } else {
                                                 Image(systemName: "square")
                                                     .foregroundStyle(Theme.muted)

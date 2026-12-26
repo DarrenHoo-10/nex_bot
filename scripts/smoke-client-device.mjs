@@ -27,9 +27,9 @@ async function wait(check, label) { const end = Date.now() + 30000; while (!awai
 const fixtureHome = path.join(root, "home");
 mkdirSync(fixtureHome);
 const device = new ClientDevice({
-  directory: path.join(root, "client"), safeStorage, request, interval: 150,
+  directory: path.join(root, "client"), safeStorage, request, interval: 150, fixtureMode: true,
   createNode: (dir, key, changed, origin, options) => createClientNode(dir, key, changed, origin, {
-    ...options, cliAgents: { ...options.cliAgents, homedir: fixtureHome },
+    ...options, cliAgents: { ...(typeof options?.cliAgents === "object" ? options.cliAgents : {}), homedir: fixtureHome },
   }),
 });
 const operator = core.store.get("SELECT * FROM user_sessions WHERE id=?", core.store.session);
@@ -88,10 +88,10 @@ try {
   assert.match(readFileSync(path.join(shared, "saved.md"), "utf8"), /fixture document/);
   cases.push("ordinary-command-saves-local-file-without-approval");
   const fileSaveMs = Date.now() - writeStarted;
-  await device.setPaused(true);
   await device.stop(); await device.start(owner);
-  assert.equal(device.state().paused, true); assert.equal(device.state().connected, false);
-  await device.setPaused(false); await wait(() => device.state().connected, "resume after restart");
+  await wait(() => device.state().connected, "resume after restart");
+  assert.equal("paused" in device.state(), false);
+  assert.equal("setPaused" in device, false);
   assert.equal(device.state().exec, true);
   assert.equal(device.state().deviceId, id);
   cases.push("restart-preserves-device-and-authorization");
@@ -115,14 +115,13 @@ try {
   const again = { ...await core.identity.respond({ ...againTxn, password: " synthetic password " }, operator), origin: core.origin, name: "Fixture computer" };
   await device.start(again); await wait(() => device.state().connected, "new login restores authorization");
   assert.equal(device.state().authorized, true); assert.equal(device.state().exec, true);
-  await device.setPaused(true);
   await device.stop({ revoke: true });
   cases.push("new-login-restores-control-without-prompt");
   const otherTxn = core.identity.start({ account: "other@example.test", name: "Other fixture" }, operator);
   const other = { ...await core.identity.respond({ ...otherTxn, password: " synthetic password " }, operator), origin: core.origin, name: "Other fixture" };
   await device.start(other); await wait(() => device.state().connected, "other account");
   assert.notEqual(device.state().deviceId, id); assert.equal(device.state().root, os.homedir()); assert.equal(device.state().exec, true);
-  assert.equal(device.state().paused, false);
+  assert.equal("paused" in device.state(), false);
   assert.notEqual(device.consentFile, oldConsent);
   const otherId = device.state().deviceId;
   await request(other.origin, "/api/auth/logout", {}, other.token);

@@ -1,4 +1,4 @@
-import { parseSentAnnotations, summarizeUserMessage, unwrapPastedContent } from "./cli-agents.ts";
+import { parseSentAnnotations, parseUserMessageParts, summarizeUserMessage, unwrapPastedContent } from "./cli-agents.ts";
 
 // What a turn was about, in a line a person reads: the device ledger stores requests this way, and the timeline
 // also cleans what older devices stored raw. Wrappers that clients, harnesses and NexAgent teams put around a
@@ -116,6 +116,21 @@ export function requestText(raw: string): string {
   }
   text = plain(summarizeUserMessage(text));
   return text || command || "";
+}
+
+/** Verbatim evidence must not include the quoted text that requestText may add for display. */
+export function userPromptParts(raw: string): string[] {
+  let text = unwrapPastedContent(raw.replace(/\r\n?/g, "\n")).replace(LEADING_MEMORY_CONTEXT, "");
+  const goal = CODEX_GOAL.exec(text);
+  if (goal) return [goal[1]];
+  const ask = CODEX_REQUEST.exec(text);
+  if (ask) text = text.slice(ask.index + ask[0].length);
+  else if (CODEX_PREAMBLE.test(text) || CODEX_CONTINUE.test(text)) return [];
+  const { text: own, annotations } = parseSentAnnotations(text.replace(CONTEXT_BLOCK, "\0").replace(IMAGE, "\0"));
+  return [own, ...annotations.map(a => a.body)].flatMap(part =>
+    parseUserMessageParts(part).flatMap(p => p.kind === "quote" ? [] : p.segments.flatMap(s =>
+      s.kind === "text" ? s.text.replace(/引用「[\s\S]*?(?:」(?=\n\n|$)|$)/g, "\0").split("\0") : [])),
+  ).map(s => s.trim()).filter(Boolean);
 }
 
 /** A stored reply as a sentence worth showing, or "". The ledger keeps a reply's last 400 characters,

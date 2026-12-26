@@ -15,6 +15,7 @@ extension AppearanceChoice {
            let id = value["id"] as? String, let kind = value["kind"] as? String {
             if kind == "custom", CoreClient.isValidCustomAvatarID(id) { return .custom(id) }
             if kind == "plush", let avatar = PlushAvatar(rawValue: id) { return .plush(avatar) }
+            if kind == "external", AppearanceChoice.externalIDs.contains(id) { return .external(id) }
         }
         if bot.id.isEmpty || bot.id == firstID { return .plush(.blue) }
         let seed = bot.id.utf16.reduce(UInt32(0)) { $0 &* 31 &+ UInt32($1) }
@@ -85,6 +86,19 @@ struct AgentAvatar: View {
             switch appearance {
             case .plush(let avatar):
                 PlushAvatarBody(avatar: avatar, state: displayedState, size: size, animated: animated)
+            case .external(let id):
+                if id == "muse" || id == "dot" {
+                    Image(id == "dot" ? "external-dot" : "external-muse").resizable().scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(Circle())
+                        .overlay(Circle().strokeBorder(Theme.foreground.opacity(0.10), lineWidth: 1))
+                } else {
+                    let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                    Image("external-grok").resizable().scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(shape)
+                        .overlay(shape.strokeBorder(Theme.foreground.opacity(0.18), lineWidth: 1))
+                }
             case .custom(let id):
                 CustomAvatarBody(id: id, state: displayedState, size: size, workspace: workspace, animated: animated)
             }

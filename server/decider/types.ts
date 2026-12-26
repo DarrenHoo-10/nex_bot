@@ -12,7 +12,7 @@ export const DECIDER_JOBS: readonly DeciderJob[] = ["roomRouting"];
 /** Where a decision is asked from: a job, or the Settings key check (which
  * runs whatever the switches say, because it tests the key itself). */
 export type DeciderSeam = DeciderJob | "keyCheck";
-export type PersonalDecisionScene = "groupRouting" | "feishuInteraction" | "agentTranslation";
+export type PersonalDecisionScene = "feishuInteraction" | "agentTranslation";
 export type DecisionScene = DeciderSeam | PersonalDecisionScene;
 export type JevAssets = Record<string, { type: "image"; format: "jpeg" | "png"; data_base64: string }>;
 

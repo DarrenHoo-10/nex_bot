@@ -153,7 +153,7 @@ fun AgentsScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    if (query.isNotBlank()) "没有匹配的联系人" else "还没有 Agent",
+                    if (query.isNotBlank()) "没有匹配的联系人" else "还没有助手",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,

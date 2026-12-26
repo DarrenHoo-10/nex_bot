@@ -42,6 +42,14 @@ final class CliBoardRowsTests: XCTestCase {
         XCTAssertTrue(CliBoardRows(edited, tab: .open, snoozed: saved, now: 12).later.isEmpty)
     }
 
+    func testDispatchSurvivesAbsentOrOccupiedWaitingRow() {
+        var changed = board
+        changed.waiting = []
+        XCTAssertEqual(CliBoardRows(changed, tab: .open, snoozed: [:], now: 0).dispatches.map(\.id), ["d"])
+        changed.waiting = [.init(id: "request:p", sessionKey: key, kind: .request, text: "审批")]
+        XCTAssertEqual(CliBoardRows(changed, tab: .open, snoozed: [:], now: 0).dispatches.map(\.id), ["d"])
+    }
+
     func testDoNotOfferActionsForAnUnrelatedDispatch() {
         var changed = board
         changed.waiting[0].sessionKey = "d:codex:b"

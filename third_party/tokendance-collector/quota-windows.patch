@@ -225,7 +225,7 @@ index 8c91d81..c1d6b7c 100644
      fn parses_codex_and_builds_upload_payload() {
          let line = r#"{"type":"event_msg","timestamp":"2026-11-28T12:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":42.5,"window_minutes":300,"resets_at":1795870000}}}}"#;
 diff --git a/collector/apps/service/src/quotas/local.rs b/collector/apps/service/src/quotas/local.rs
-index fce71e3..6b43e0e 100644
+index fce71e3..51b4d11 100644
 --- a/collector/apps/service/src/quotas/local.rs
 +++ b/collector/apps/service/src/quotas/local.rs
 @@ -1,10 +1,11 @@
@@ -234,7 +234,7 @@ index fce71e3..6b43e0e 100644
 -    classify_codex_minutes, codex_home, user_home, AgentQuotaSnapshot, QuotaWindow,
 -    MAX_HTTP_RESPONSE_BYTES,
 +    account_key, classify_codex_minutes, codex_home, quota_json, user_home, AgentQuotaSnapshot,
-+    QuotaWindow,
++    QuotaWindow, MAX_HTTP_RESPONSE_BYTES,
  };
  use chrono::{DateTime, Utc};
  use serde_json::{json, Value};
@@ -242,15 +242,220 @@ index fce71e3..6b43e0e 100644
  use std::collections::HashSet;
  use std::path::{Path, PathBuf};
  use std::process::Stdio;
-@@ -18,6 +19,7 @@ const CODEX_TIMEOUT: Duration = Duration::from_secs(5);
- const AGY_TIMEOUT: Duration = Duration::from_secs(12);
+@@ -15,9 +16,211 @@ use tokio::time::{sleep, timeout};
+ 
+ const MAX_RPC_LINE: usize = 1024 * 1024;
+ const CODEX_TIMEOUT: Duration = Duration::from_secs(5);
+-const AGY_TIMEOUT: Duration = Duration::from_secs(12);
++const AGY_TIMEOUT: Duration = Duration::from_secs(20);
++#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
++const PROXY_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
  const AGY_QUOTA_PATH: &str =
      "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
 +const AGY_STATUS_PATH: &str = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
++const LOOPBACK_NO_PROXY: &str = "localhost,127.0.0.1,::1";
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct LocalProxyEnv {
++    http: String,
++    https: String,
++    no_proxy: String,
++}
++
++fn has_explicit_proxy() -> bool {
++    [
++        "HTTP_PROXY",
++        "http_proxy",
++        "HTTPS_PROXY",
++        "https_proxy",
++        "ALL_PROXY",
++        "all_proxy",
++    ]
++    .into_iter()
++    .any(|key| {
++        std::env::var_os(key)
++            .and_then(|v| v.into_string().ok())
++            .is_some_and(|v| !v.trim().is_empty())
++    })
++}
++
++fn normalize_local_proxy(raw: &str) -> Option<String> {
++    let trimmed = raw.trim().trim_end_matches('/');
++    let host_port = trimmed
++        .strip_prefix("http://")
++        .or_else(|| trimmed.strip_prefix("https://"))
++        .or_else(|| trimmed.strip_prefix("HTTP://"))
++        .or_else(|| trimmed.strip_prefix("HTTPS://"))
++        .unwrap_or(trimmed);
++    let (host, port_str) = host_port.rsplit_once(':')?;
++    let host_lower = host.to_ascii_lowercase();
++    if !matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
++        return None;
++    }
++    let port = port_str.parse::<u16>().ok().filter(|p| *p > 0)?;
++    Some(format!("http://{host_lower}:{port}"))
++}
++
++#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
++fn parse_mac_proxy(output: &str) -> Option<LocalProxyEnv> {
++    let field = |key: &str| {
++        output.lines().find_map(|line| {
++            let (lhs, rhs) = line.split_once(':')?;
++            (lhs.trim() == key).then(|| rhs.trim())
++        })
++    };
++    let pick = |prefix: &str| {
++        if field(&format!("{prefix}Enable")) != Some("1") {
++            return None;
++        }
++        let host = field(&format!("{prefix}Proxy"))?;
++        let port = field(&format!("{prefix}Port"))?;
++        normalize_local_proxy(&format!("{host}:{port}"))
++    };
++    let http = pick("HTTP");
++    let https = pick("HTTPS");
++    let http_url = http.clone().or_else(|| https.clone())?;
++    let https_url = https.or_else(|| Some(http_url.clone()))?;
++    Some(LocalProxyEnv {
++        http: http_url,
++        https: https_url,
++        no_proxy: LOOPBACK_NO_PROXY.into(),
++    })
++}
++
++#[cfg_attr(not(windows), allow(dead_code))]
++fn parse_windows_proxy(output: &str) -> Option<LocalProxyEnv> {
++    let mut enabled = false;
++    let mut server: Option<&str> = None;
++    for line in output.lines() {
++        let trimmed = line.trim();
++        if let Some(rest) = trimmed.strip_prefix("ProxyEnable") {
++            let value = rest.split_whitespace().last().unwrap_or("");
++            enabled = value == "0x1" || value == "1";
++        } else if let Some(rest) = trimmed.strip_prefix("ProxyServer") {
++            if let Some((_, rhs)) = rest.split_once("REG_SZ") {
++                let candidate = rhs.trim();
++                if !candidate.is_empty() {
++                    server = Some(candidate);
++                }
++            }
++        }
++    }
++    if !enabled {
++        return None;
++    }
++    let entries: Vec<&str> = server?
++        .split(';')
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .collect();
++    if entries.is_empty() {
++        return None;
++    }
++    let common = (entries.len() == 1 && !entries[0].contains('=')).then_some(entries[0]);
++    let for_proto = |proto: &str| {
++        let prefix = format!("{proto}=");
++        entries
++            .iter()
++            .find_map(|entry| {
++                let lower = entry.to_ascii_lowercase();
++                lower
++                    .starts_with(&prefix)
++                    .then(|| &entry[prefix.len()..])
++            })
++            .or(common)
++            .and_then(normalize_local_proxy)
++    };
++    let http = for_proto("http");
++    let https = for_proto("https");
++    let http_url = http.clone().or_else(|| https.clone())?;
++    let https_url = https.or_else(|| Some(http_url.clone()))?;
++    Some(LocalProxyEnv {
++        http: http_url,
++        https: https_url,
++        no_proxy: LOOPBACK_NO_PROXY.into(),
++    })
++}
++
++fn proxy_from_nexbot_env() -> Option<LocalProxyEnv> {
++    let http = std::env::var("NEXBOT_CLI_HTTP_PROXY")
++        .ok()
++        .and_then(|v| normalize_local_proxy(&v));
++    let https = std::env::var("NEXBOT_CLI_HTTPS_PROXY")
++        .ok()
++        .and_then(|v| normalize_local_proxy(&v));
++    let http_url = http.clone().or_else(|| https.clone())?;
++    let https_url = https.or_else(|| Some(http_url.clone()))?;
++    let no_proxy = std::env::var("NEXBOT_CLI_NO_PROXY")
++        .ok()
++        .map(|v| v.trim().to_owned())
++        .filter(|v| !v.is_empty())
++        .unwrap_or_else(|| LOOPBACK_NO_PROXY.into());
++    Some(LocalProxyEnv {
++        http: http_url,
++        https: https_url,
++        no_proxy,
++    })
++}
++
++async fn resolve_agy_proxy() -> Option<LocalProxyEnv> {
++    if has_explicit_proxy() {
++        return None;
++    }
++    #[cfg(target_os = "macos")]
++    {
++        let mut cmd = Command::new("scutil");
++        cmd.arg("--proxy")
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .kill_on_drop(true);
++        if let Ok(Ok(out)) = timeout(PROXY_QUERY_TIMEOUT, cmd.output()).await {
++            if out.status.success() {
++                if let Some(proxy) = parse_mac_proxy(&String::from_utf8_lossy(&out.stdout)) {
++                    return Some(proxy);
++                }
++            }
++        }
++    }
++    #[cfg(windows)]
++    {
++        let mut cmd = Command::new("reg");
++        cmd.args([
++            "query",
++            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
++        ])
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .kill_on_drop(true)
++        .creation_flags(0x0800_0000);
++        if let Ok(Ok(out)) = timeout(PROXY_QUERY_TIMEOUT, cmd.output()).await {
++            if out.status.success() {
++                if let Some(proxy) = parse_windows_proxy(&String::from_utf8_lossy(&out.stdout)) {
++                    return Some(proxy);
++                }
++            }
++        }
++    }
++    proxy_from_nexbot_env()
++}
++
++fn apply_agy_proxy(command: &mut Command, proxy: Option<&LocalProxyEnv>) {
++    if let Some(proxy) = proxy {
++        command
++            .env("HTTP_PROXY", &proxy.http)
++            .env("http_proxy", &proxy.http)
++            .env("HTTPS_PROXY", &proxy.https)
++            .env("https_proxy", &proxy.https)
++            .env("NO_PROXY", &proxy.no_proxy)
++            .env("no_proxy", &proxy.no_proxy);
++    }
++}
  
  fn executable(name: &str) -> Option<PathBuf> {
      let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-@@ -168,10 +170,28 @@ pub(super) async fn codex() -> Option<AgentQuotaSnapshot> {
+@@ -168,10 +371,28 @@ pub(super) async fn codex() -> Option<AgentQuotaSnapshot> {
          .await
          .ok()
          .flatten();
@@ -279,7 +484,7 @@ index fce71e3..6b43e0e 100644
  async fn query_codex(rpc: &mut LocalRpc) -> Option<AgentQuotaSnapshot> {
      rpc.call(json!({
          "id": 1, "method": "initialize",
-@@ -179,11 +199,46 @@ async fn query_codex(rpc: &mut LocalRpc) -> Option<AgentQuotaSnapshot> {
+@@ -179,11 +400,46 @@ async fn query_codex(rpc: &mut LocalRpc) -> Option<AgentQuotaSnapshot> {
      }))
      .await?;
      rpc.send(json!({"method": "initialized"})).await?;
@@ -329,7 +534,7 @@ index fce71e3..6b43e0e 100644
  }
  
  fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapshot> {
-@@ -195,6 +250,16 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
+@@ -195,6 +451,16 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
                  v.is_object() && matches!(v["limitId"].as_str().unwrap_or(""), "" | "codex")
              })
          })?;
@@ -346,7 +551,7 @@ index fce71e3..6b43e0e 100644
      let mut windows: Vec<_> = ["primary", "secondary"]
          .into_iter()
          .filter_map(|slot| {
-@@ -204,6 +269,7 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
+@@ -204,6 +470,7 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
                  .filter(|n| (0.0..=100.0).contains(n))?;
              let (label, minutes) = classify_codex_minutes(raw["windowDurationMins"].as_u64()?)?;
              Some(QuotaWindow {
@@ -354,7 +559,7 @@ index fce71e3..6b43e0e 100644
                  used_percent: used,
                  window_minutes: minutes,
                  resets_at: raw["resetsAt"].as_i64(),
-@@ -216,7 +282,7 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
+@@ -216,7 +483,7 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
      (!windows.is_empty()).then(|| AgentQuotaSnapshot {
          harness_id: "codex".into(),
          observed_at: now.to_rfc3339(),
@@ -363,18 +568,116 @@ index fce71e3..6b43e0e 100644
          status: "ready".into(),
          windows,
      })
-@@ -274,24 +340,49 @@ async fn query_agy_quota(port: u16) -> Option<AgentQuotaSnapshot> {
+@@ -224,13 +491,81 @@ fn parse_codex_limits(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSna
+ 
+ pub(super) async fn antigravity() -> Option<AgentQuotaSnapshot> {
+     let cli = executable("agy")?;
++    let proxy = resolve_agy_proxy().await;
++    if let Some(snapshot) = antigravity_usage(&cli, proxy.as_ref()).await {
++        if !snapshot.windows.is_empty() {
++            return Some(snapshot);
++        }
++    }
++    antigravity_acp(&cli, proxy.as_ref()).await
++}
++
++async fn antigravity_usage(cli: &Path, proxy: Option<&LocalProxyEnv>) -> Option<AgentQuotaSnapshot> {
++    let scratch = tempfile::tempdir().ok()?;
++    let log = scratch.path().join("native.log");
++    let mut command = Command::new(cli);
++    command
++        .arg("--log-file")
++        .arg(&log)
++        .args(["usage", "--json"])
++        .current_dir(scratch.path())
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
++        .kill_on_drop(true);
++    #[cfg(windows)]
++    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
++    apply_agy_proxy(&mut command, proxy);
++    let mut child = command.spawn().ok()?;
++    let stdout = child.stdout.take()?;
++    let result = timeout(AGY_TIMEOUT, async {
++        let mut bytes = Vec::new();
++        stdout
++            .take(MAX_HTTP_RESPONSE_BYTES as u64)
++            .read_to_end(&mut bytes)
++            .await
++            .ok()?;
++        let status = child.wait().await.ok()?;
++        if !status.success() {
++            return None;
++        }
++        let parsed: Value = serde_json::from_slice(&bytes).ok()?;
++        let mut snap = parse_agy_usage(&parsed, Utc::now())?;
++        if !snap.windows.is_empty() {
++            let key = match agy_usage_email(&parsed).and_then(|email| agy_email_key(&email)) {
++                Some(key) => Some(key),
++                None => agy_log_account_key(&log).await,
++            };
++            if let Some(key) = key {
++                for window in &mut snap.windows {
++                    window.account_key = Some(key.clone());
++                }
++            }
++        }
++        Some(snap)
++    })
++    .await;
++    match result {
++        Ok(snapshot) => snapshot,
++        Err(_) => {
++            let _ = child.kill().await;
++            let _ = child.wait().await;
++            None
++        }
++    }
++}
++
++async fn antigravity_acp(cli: &Path, proxy: Option<&LocalProxyEnv>) -> Option<AgentQuotaSnapshot> {
+     let scratch = tempfile::tempdir().ok()?;
+     let log = scratch.path().join("native.log");
+     let mut command = Command::new(cli);
+     command
+-        .args(["acp", "--log-file"])
++        .arg("--log-file")
+         .arg(&log)
++        .arg("acp")
+         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
++    apply_agy_proxy(&mut command, proxy);
+     let mut rpc = LocalRpc::start(&mut command, scratch.path())?;
+     let result = timeout(AGY_TIMEOUT, async {
+         let init = rpc
+@@ -274,24 +609,107 @@ async fn query_agy_quota(port: u16) -> Option<AgentQuotaSnapshot> {
          .redirect(reqwest::redirect::Policy::none())
          .build()
          .ok()?;
 -    let mut response = client
 -        .post(format!("http://127.0.0.1:{port}{AGY_QUOTA_PATH}"))
-+    let before = agy_account(&client, port).await;
+-        .header("Connect-Protocol-Version", "1")
+-        .json(&json!({"request": {"forceRefresh": false}}))
+-        .send()
+-        .await
+-        .ok()?;
+-    if !response.status().is_success() {
++    let mut before = agy_account(&client, port).await;
++    if before.is_none() {
++        for _ in 0..10 {
++            sleep(Duration::from_millis(200)).await;
++            before = agy_account(&client, port).await;
++            if before.is_some() {
++                break;
++            }
++        }
++    }
 +    let summary = agy_read(
 +        &client,
 +        port,
 +        AGY_QUOTA_PATH,
-+        json!({"request":{"forceRefresh":false}}),
++        json!({"request": {}, "forceRefresh": true}),
 +    )
 +    .await?;
 +    let mut snap = parse_agy_quota(&summary, Utc::now())?;
@@ -389,6 +692,64 @@ index fce71e3..6b43e0e 100644
 +    Some(snap)
 +}
 +
++fn agy_email_key(raw: &str) -> Option<String> {
++    let email = raw.trim();
++    if !email.contains('@') || email.len() > 320 || email.chars().any(char::is_whitespace) {
+         return None;
+     }
+-    let mut bytes = Vec::new();
+-    while let Some(chunk) = response.chunk().await.ok()? {
+-        if bytes.len() + chunk.len() > MAX_HTTP_RESPONSE_BYTES {
+-            return None;
++    account_key("antigravity-user-v1", &[&email.to_ascii_lowercase()])
++}
++
++fn agy_usage_email(value: &Value) -> Option<String> {
++    let data = value.pointer("/command/data")?;
++    for key in ["email", "userEmail", "user_email"] {
++        if let Some(email) = data.get(key).and_then(Value::as_str) {
++            let trimmed = email.trim();
++            if !trimmed.is_empty() {
++                return Some(trimmed.to_owned());
++            }
++        }
++    }
++    None
++}
++
++fn parse_agy_log_email(text: &str) -> Option<String> {
++    let mut emails = HashSet::new();
++    for line in text.lines() {
++        let candidate = line
++            .split_once("applyAuthResult: email=")
++            .and_then(|(_, rest)| rest.split([',', ' ', '\t', '\r']).next())
++            .or_else(|| {
++                line.split_once("OAuth: authenticated successfully as ")
++                    .and_then(|(_, rest)| rest.split_whitespace().next())
++            });
++        if let Some(raw) = candidate {
++            let email = raw.trim();
++            if email.contains('@') && email.len() <= 320 && !email.chars().any(char::is_whitespace) {
++                emails.insert(email.to_ascii_lowercase());
++            }
+         }
+-        bytes.extend_from_slice(&chunk);
+     }
+-    parse_agy_quota(&serde_json::from_slice(&bytes).ok()?, Utc::now())
++    (emails.len() == 1).then(|| emails.into_iter().next()).flatten()
++}
++
++async fn agy_log_account_key(log: &Path) -> Option<String> {
++    let file = tokio::fs::File::open(log).await.ok()?;
++    let mut bytes = Vec::new();
++    file.take(MAX_RPC_LINE as u64)
++        .read_to_end(&mut bytes)
++        .await
++        .ok()?;
++    let email = parse_agy_log_email(&String::from_utf8_lossy(&bytes))?;
++    agy_email_key(&email)
++}
++
 +async fn agy_account(client: &reqwest::Client, port: u16) -> Option<String> {
 +    let status = timeout(
 +        Duration::from_secs(1),
@@ -396,38 +757,23 @@ index fce71e3..6b43e0e 100644
 +    )
 +    .await
 +    .ok()??;
-+    let email = status.pointer("/userStatus/email")?.as_str()?.trim();
-+    if !email.contains('@') || email.len() > 320 {
-+        return None;
-+    }
-+    account_key("antigravity-user-v1", &[&email.to_ascii_lowercase()])
++    let email = status.pointer("/userStatus/email")?.as_str()?;
++    agy_email_key(email)
 +}
 +
 +async fn agy_read(client: &reqwest::Client, port: u16, path: &str, body: Value) -> Option<Value> {
 +    let response = client
 +        .post(format!("http://127.0.0.1:{port}{path}"))
-         .header("Connect-Protocol-Version", "1")
--        .json(&json!({"request": {"forceRefresh": false}}))
++        .header("Connect-Protocol-Version", "1")
 +        .json(&body)
-         .send()
-         .await
-         .ok()?;
--    if !response.status().is_success() {
--        return None;
--    }
--    let mut bytes = Vec::new();
--    while let Some(chunk) = response.chunk().await.ok()? {
--        if bytes.len() + chunk.len() > MAX_HTTP_RESPONSE_BYTES {
--            return None;
--        }
--        bytes.extend_from_slice(&chunk);
--    }
--    parse_agy_quota(&serde_json::from_slice(&bytes).ok()?, Utc::now())
++        .send()
++        .await
++        .ok()?;
 +    quota_json(response).await
  }
  
  async fn native_port(log: &Path) -> Option<u16> {
-@@ -304,7 +395,7 @@ async fn native_port(log: &Path) -> Option<u16> {
+@@ -304,23 +722,35 @@ async fn native_port(log: &Path) -> Option<u16> {
          .ok()?;
      String::from_utf8_lossy(&bytes).lines().find_map(|line| {
          let (_, suffix) = line.split_once("random port at ")?;
@@ -436,7 +782,141 @@ index fce71e3..6b43e0e 100644
          port.parse::<u16>().ok().filter(|port| *port > 0)
      })
  }
-@@ -405,6 +496,7 @@ fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapsh
+ 
+ fn agy_minutes(bucket: &Value) -> Option<u64> {
++    if let Some(mins) = bucket["windowMinutes"]
++        .as_u64()
++        .or_else(|| bucket["window_minutes"].as_u64())
++        .filter(|m| *m > 0 && *m <= 525_600)
++    {
++        return Some(mins);
++    }
+     let window = bucket["window"]
+         .as_str()
++        .or_else(|| bucket["label"].as_str())
++        .or_else(|| bucket["windowKey"].as_str())
+         .unwrap_or_default()
+         .trim()
+         .to_ascii_lowercase();
+     if window == "daily" {
+         return Some(1440);
+     }
+-    if window == "weekly" {
++    if matches!(window.as_str(), "weekly" | "7d" | "7_day" | "7day") {
+         return Some(10080);
+     }
++    if matches!(window.as_str(), "five_hour" | "five-hour" | "5h") {
++        return Some(300);
++    }
+     if let Some((i, unit)) = window.char_indices().next_back() {
+         if let Ok(amount) = window[..i].parse::<f64>() {
+             let minutes = amount
+@@ -342,21 +772,54 @@ fn agy_minutes(bucket: &Value) -> Option<u64> {
+         }
+     }
+     let id = bucket["bucketId"]
+-        .as_str()?
++        .as_str()
++        .or_else(|| bucket["id"].as_str())?
+         .to_ascii_lowercase()
+         .replace('_', "-");
+     if id.contains("five-hour") || id.contains("fivehour") || id.split('-').any(|word| word == "5h")
+     {
+         Some(300)
+-    } else if id.contains("weekly") || id.split('-').any(|word| matches!(word, "week" | "7d")) {
++    } else if id.contains("weekly")
++        || id.contains("7-day")
++        || id.contains("7day")
++        || id.split('-').any(|word| matches!(word, "week" | "7d"))
++    {
+         Some(10080)
++    } else if id.contains("daily") || id.split('-').any(|word| word == "1d") {
++        Some(1440)
+     } else {
+         None
+     }
+ }
+ 
+-fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapshot> {
+-    let summary = value.get("response")?.as_object()?;
++fn agy_bucket_provider(bucket: &Value, group: &str) -> String {
++    let explicit = bucket["modelId"]
++        .as_str()
++        .or_else(|| bucket["model_id"].as_str())
++        .filter(|s| !s.trim().is_empty())
++        .or_else(|| (!group.trim().is_empty()).then_some(group));
++    if let Some(name) = explicit {
++        return name.trim().chars().take(64).collect();
++    }
++    let id = bucket["bucketId"]
++        .as_str()
++        .or_else(|| bucket["id"].as_str())
++        .unwrap_or_default()
++        .trim()
++        .to_ascii_lowercase();
++    if id.starts_with("gemini-") {
++        "Gemini".into()
++    } else if id.starts_with("3p-") {
++        "Claude and GPT".into()
++    } else {
++        "Google".into()
++    }
++}
++
++fn parse_agy_summary_object(
++    summary: &serde_json::Map<String, Value>,
++    now: DateTime<Utc>,
++) -> Option<AgentQuotaSnapshot> {
+     let groups = summary
+         .get("groups")
+         .map(Value::as_array)
+@@ -370,7 +833,10 @@ fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapsh
+     let bucket_groups = std::iter::once((top, "")).chain(groups.iter().filter_map(|group| {
+         Some((
+             group["buckets"].as_array()?,
+-            group["displayName"].as_str().unwrap_or(""),
++            group["displayName"]
++                .as_str()
++                .or_else(|| group["name"].as_str())
++                .unwrap_or(""),
+         ))
+     }));
+     for (buckets, group) in bucket_groups {
+@@ -378,13 +844,16 @@ fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapsh
+             if bucket["disabled"].as_bool() == Some(true) {
+                 continue;
+             }
+-            let (Some(minutes), Some(remaining)) =
+-                (agy_minutes(bucket), bucket["remainingFraction"].as_f64())
+-            else {
++            let remaining = bucket["remainingFraction"]
++                .as_f64()
++                .or_else(|| bucket["remaining_fraction"].as_f64())
++                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
++            let (Some(minutes), Some(remaining)) = (agy_minutes(bucket), remaining) else {
+                 continue;
+             };
+             let reset = bucket["resetTime"]
+                 .as_str()
++                .or_else(|| bucket["reset_time"].as_str())
+                 .and_then(|time| DateTime::parse_from_rfc3339(time).ok());
+             if reset
+                 .as_ref()
+@@ -392,19 +861,12 @@ fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapsh
+             {
+                 continue;
+             }
+-            let model = bucket["modelId"]
+-                .as_str()
+-                .filter(|s| !s.is_empty())
+-                .unwrap_or(group);
+-            let provider: String = if model.trim().is_empty() {
+-                "Google".into()
+-            } else {
+-                model.chars().take(64).collect()
+-            };
++            let provider = agy_bucket_provider(bucket, group);
+             if !seen.insert((minutes, provider.clone())) {
                  continue;
              }
              windows.push(QuotaWindow {
@@ -444,7 +924,53 @@ index fce71e3..6b43e0e 100644
                  used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
                  window_minutes: minutes,
                  resets_at: reset.map(|time| time.timestamp()),
-@@ -460,14 +552,40 @@ mod tests {
+@@ -419,10 +881,20 @@ fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapsh
+         }
+     }
+     windows.sort_by_key(|window| window.window_minutes);
++    let plan = ["plan", "planName", "plan_name", "tierName", "tier_name"]
++        .into_iter()
++        .find_map(|key| {
++            summary
++                .get(key)
++                .and_then(Value::as_str)
++                .map(str::trim)
++                .filter(|v| !v.is_empty())
++                .map(str::to_owned)
++        });
+     Some(AgentQuotaSnapshot {
+         harness_id: "antigravity".into(),
+         observed_at: now.to_rfc3339(),
+-        plan: None,
++        plan,
+         status: if windows.is_empty() {
+             "unavailable"
+         } else {
+@@ -433,6 +905,23 @@ fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapsh
+     })
+ }
+ 
++fn parse_agy_usage(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapshot> {
++    if value.get("status").and_then(Value::as_str) != Some("SUCCESS") {
++        return None;
++    }
++    let command = value.get("command")?.as_object()?;
++    if command.get("name").and_then(Value::as_str) != Some("usage") {
++        return None;
++    }
++    let data = command.get("data")?.as_object()?;
++    parse_agy_summary_object(data, now)
++}
++
++fn parse_agy_quota(value: &Value, now: DateTime<Utc>) -> Option<AgentQuotaSnapshot> {
++    let summary = value.get("response")?.as_object()?;
++    parse_agy_summary_object(summary, now)
++}
++
+ static EMPTY: Vec<Value> = Vec::new();
+ 
+ #[cfg(test)]
+@@ -460,14 +949,40 @@ mod tests {
                  "initialized" => continue,
                  "account/rateLimits/read" => {
                      assert_eq!(message["params"]["excludeResetCreditDetails"], true);
@@ -487,7 +1013,7 @@ index fce71e3..6b43e0e 100644
              assert_eq!(
                  methods,
                  ["initialize", "initialized", "account/rateLimits/read"]
-@@ -478,7 +596,7 @@ mod tests {
+@@ -478,7 +993,7 @@ mod tests {
      #[tokio::test]
      async fn codex_stdio_queries_quota_without_creating_a_thread_and_times_out() {
          let scratch = tempfile::tempdir().unwrap();
@@ -496,7 +1022,7 @@ index fce71e3..6b43e0e 100644
              let mut command = Command::new(std::env::current_exe().unwrap());
              command
                  .args([
-@@ -488,67 +606,126 @@ mod tests {
+@@ -488,67 +1003,191 @@ mod tests {
                  ])
                  .env("TOKENDANCE_QUOTA_TEST_CHILD", mode);
              let mut rpc = LocalRpc::start(&mut command, scratch.path()).unwrap();
@@ -578,7 +1104,7 @@ index fce71e3..6b43e0e 100644
 +                ),
 +                (
 +                    AGY_QUOTA_PATH,
-+                    json!({"request":{"forceRefresh":false}}),
++                    json!({"request":{},"forceRefresh":true}),
 +                    json!({"response":{"buckets":[{"window":"5h","remainingFraction":0.75}]}}),
 +                ),
 +                (
@@ -659,10 +1185,75 @@ index fce71e3..6b43e0e 100644
 +        let switched = agy_fixture("second@example.test").await;
 +        assert_eq!(switched.windows[0].used_percent, 25.0);
 +        assert!(switched.windows[0].account_key.is_none());
++    }
++
++    #[test]
++    fn antigravity_usage_json_and_log_identity_parse_cleanly() {
++        let now = DateTime::parse_from_rfc3339("2026-12-24T03:00:00Z")
++            .unwrap()
++            .to_utc();
++        let payload = json!({
++            "status": "SUCCESS",
++            "command": {
++                "name": "usage",
++                "data": {
++                    "groups": [
++                        {
++                            "name": "Gemini",
++                            "buckets": [
++                                {
++                                    "id": "gemini-weekly",
++                                    "window": "weekly",
++                                    "remaining_fraction": 0.8271,
++                                    "reset_time": "2026-12-27T17:08:31Z"
++                                }
++                            ]
++                        },
++                        {
++                            "name": "Claude and GPT",
++                            "buckets": [
++                                {
++                                    "id": "3p-weekly",
++                                    "window": "weekly",
++                                    "remaining_fraction": 1.0
++                                }
++                            ]
++                        }
++                    ]
++                }
++            }
++        });
++        let snap = parse_agy_usage(&payload, now).unwrap();
++        assert_eq!(snap.status, "ready");
++        assert_eq!(snap.windows.len(), 2);
++        assert_eq!(snap.windows[0].provider.as_deref(), Some("Gemini"));
++        assert!((snap.windows[0].used_percent - 17.29).abs() < 0.01);
++        assert_eq!(snap.windows[1].provider.as_deref(), Some("Claude and GPT"));
++        assert_eq!(snap.windows[1].used_percent, 0.0);
++
++        let log = "I1224 11:28:56 server_oauth.go:390] applyAuthResult: email=User@Example.test, authMethod=consumer\nI1224 11:28:56 server_oauth.go:408] OAuth: authenticated successfully as user@example.test\n";
++        assert_eq!(parse_agy_log_email(log).as_deref(), Some("user@example.test"));
++        let mixed = "applyAuthResult: email=a@example.test, authMethod=consumer\nOAuth: authenticated successfully as b@example.test\n";
++        assert_eq!(parse_agy_log_email(mixed), None);
++    }
++
++    #[test]
++    fn parses_local_system_proxy_on_macos_and_windows_only_for_loopback() {
++        let mac = "HTTPEnable : 1\nHTTPPort : 12001\nHTTPProxy : 127.0.0.1\nHTTPSEnable : 1\nHTTPSPort : 12001\nHTTPSProxy : 127.0.0.1\n";
++        let parsed_mac = parse_mac_proxy(mac).unwrap();
++        assert_eq!(parsed_mac.http, "http://127.0.0.1:12001");
++        assert_eq!(parsed_mac.https, "http://127.0.0.1:12001");
++
++        let remote_mac = "HTTPEnable : 1\nHTTPPort : 8080\nHTTPProxy : 10.0.0.2\n";
++        assert_eq!(parse_mac_proxy(remote_mac), None);
++
++        let win = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:12012\r\n";
++        let parsed_win = parse_windows_proxy(win).unwrap();
++        assert_eq!(parsed_win.https, "http://127.0.0.1:12012");
      }
  
      #[test]
-@@ -567,6 +744,22 @@ mod tests {
+@@ -567,6 +1206,22 @@ mod tests {
          assert_eq!(snapshot.observed_at, now.to_rfc3339());
          assert_eq!(snapshot.plan.as_deref(), Some("pro"));
          assert_eq!(snapshot.windows[0].used_percent, 57.0);

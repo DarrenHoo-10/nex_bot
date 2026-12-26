@@ -12,7 +12,6 @@ import assistantDemo from "./assets/home-assistant-demo.svg";
 import agentDemo from "./assets/home-agent-demo.svg";
 
 const repo = "https://github.com/DarrenHoo-10/nex_bot";
-export const registerUrl = "https://user.nexorai.com.cn/register/nexbot";
 const links = { releases: `${repo}/releases` };
 
 interface ClientDownload { name?: string; url: string; size?: number; version: string; publishedAt: string; tag?: string; notarized?: boolean; testFlightUrl?: string; appStoreUrl?: string }
@@ -75,7 +74,7 @@ function clientOptions({ windows, mac }: ClientDownloads): ClientOption[] {
   const portable = windows?.name?.endsWith("-Client-Portable.exe");
   return [
     { id: "windows", name: "Windows", extension: "EXE", format: portable ? "x64 便携版" : "x64 安装版",
-      note: "安装包尚无发布者签名", install: portable ? "直接运行 EXE，无需安装。" : "运行安装向导，升级时沿用原安装目录。" },
+      note: "安装包尚无发布者签名", install: portable ? "直接运行 EXE，无需安装。" : "运行安装向导，升级时沿用原安装目录。旧版若提示更新已延后，请在任务结束后重试。" },
     { id: "mac", name: "Mac", extension: "DMG", format: "Apple 芯片 · macOS 14+",
       note: mac?.notarized ? "已通过 Apple 公证" : "临时签名，尚未公证", install: "打开 DMG，将 NexBot 拖入「应用程序」。升级时请先退出 NexBot，再替换旧版。" },
     { id: "android", name: "Android", extension: "APK", format: "Android 8.0+", note: "安装包使用测试签名",
@@ -245,7 +244,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
         <div className="home-nav-actions">
           {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>
             <a {...webLink}>登录</a>
-            <a className="home-button" href={registerUrl} {...external(registerUrl)}>注册</a>
+            <a className="home-button" href="#register">注册</a>
           </>}
         </div>
       </div>
@@ -276,7 +275,7 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
     </main>
     <footer className="home-width home-footer">
       <span><BrandMark size={26}/>NexBot · NexorAI</span>
-      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a><a href={registerUrl} {...external(registerUrl)}>注册</a><a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer">隐私政策</a><a href={termsOfServiceUrl()} target="_blank" rel="noopener noreferrer">服务条款</a><a href={repo} {...external(repo)}>GitHub</a></nav>
+      <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a>{!signedIn && <a href="#register">注册</a>}<a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer">隐私政策</a><a href={termsOfServiceUrl()} target="_blank" rel="noopener noreferrer">服务条款</a><a href={repo} {...external(repo)}>GitHub</a></nav>
     </footer>
     {!signedIn && <dialog id="login" className="home-auth" ref={dialog} tabIndex={-1} aria-label="登录 NexBot"
       onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}

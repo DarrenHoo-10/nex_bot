@@ -1,17 +1,38 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, shell, Tray } from "electron";
+import { execFile } from "node:child_process";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { remoteClipboardWriteAllowed, trustedMicrophoneAllowed } from "./app-permissions.mjs";
+import { assertFixtureChildPathSafe, isPrivateOrigin, resolveFixtureUserData, resolveRealOrAncestor } from "./fixture-isolation.mjs";
 import { ClientDevice } from "./nex-client-device.mjs";
+import {
+  ClientDaemonController,
+  canRepairDefaultInstallProfile,
+  createAuthoritativeSessionApplier,
+  createWindowsLogoutCoordinator,
+  createWindowsQuitCoordinator,
+  hasAnyActiveProfileForInstall,
+  repairDefaultInstallProfile,
+  resolveClientInstallEntry,
+  resolveRequireCodeSignature,
+  runUninstallStopHeadless,
+} from "./nex-client-daemon.mjs";
 import { cancelCliRequest, forwardSessionRequest, installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
 import { localFileTarget, localMediaResponse, localMediaTarget } from "./nex-client-files.mjs";
-import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
+import {
+  ClientUpdater,
+  buildUpdateRelaunchArgs,
+  finalizeWindowsUpdateHandoffAfterBoot,
+  prepareWindowsUpdateHandoff,
+  runInstallerAfterExit,
+} from "./nex-client-update.mjs";
+import { disableWindowsAutostart, enableWindowsAutostart } from "./win-autostart.mjs";
 import { createClientTray } from "./nex-client-tray.mjs";
 import { createClientFloat } from "./nex-client-float.mjs";
 import { activateExistingWindow } from "./single-instance.mjs";
@@ -19,11 +40,38 @@ import { fetchModelCatalog } from "../shared/model-catalog.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const profile = process.argv.find((a) => a.startsWith("--profile="))?.slice(10);
-app.setName(process.platform === "darwin" && profile ? "NexBot Client Fixture " + createHash("sha256").update(profile).digest("hex").slice(0, 12) : "NexBot Client");
-app.setPath("userData", profile ? path.resolve(profile) : path.join(app.getPath("appData"), "NexBotClient"));
-if (process.platform === "win32") app.setAppUserModelId("com.nexbot.client");
+let pendingAutoRelaunch = process.argv.includes("--auto-relaunch");
+const backgroundUpgradeMode = process.argv.includes("--background-upgrade");
+const uninstallStopMode = process.argv.includes("--uninstall-stop");
+const fixtureMode = process.argv.includes("--fixture") || process.env.NEXBOT_FIXTURE === "1" || Boolean(process.env.NEX_CLIENT_SMOKE_OUTPUT);
+const realAppData = resolveRealOrAncestor(app.getPath("appData"));
+const productionUserData = path.join(realAppData, "NexBotClient");
+let effectiveUserData = profile ? path.resolve(profile) : productionUserData;
+let fixtureHadMarker = false;
+if (fixtureMode) {
+  try {
+    const resolved = resolveFixtureUserData({
+      profile,
+      tmpDir: os.tmpdir(),
+      appDataDir: app.getPath("appData"),
+      pid: process.pid,
+    });
+    effectiveUserData = resolved.effectiveUserData;
+    fixtureHadMarker = resolved.fixtureHadMarker;
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(2);
+  }
+}
+const profileName = fixtureMode || profile ? effectiveUserData : "default";
+const fixtureHash = createHash("sha256").update(effectiveUserData).digest("hex").slice(0, 12);
+const activeAppUserModelId = fixtureMode ? `com.nexbot.client.fixture.${fixtureHash}` : "com.nexbot.client";
+app.setName(fixtureMode || (process.platform === "darwin" && profile) ? `NexBot Client Fixture ${fixtureHash}` : "NexBot Client");
+app.setPath("userData", effectiveUserData);
+if (process.platform === "win32") app.setAppUserModelId(activeAppUserModelId);
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
-let device, updater, tray, quitting = false, shuttingDown = false, installing = false;
+let device, daemon, daemonModule, dpapiCodec, updater, tray, quitting = false, shuttingDown = false, installing = false;
+let waitingForUpdateIdle = false, quitRequest;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
 // The phone-code and browser sign-ins opened by client:login-start; their binding tokens never leave this process.
 let pendingSms, pendingBrowser, pendingChoice, choiceTimer;
@@ -31,6 +79,7 @@ function clearChoice() {
   clearTimeout(choiceTimer);
   pendingChoice = undefined;
 }
+let lastAuthoritativeSession = { loginGeneration: 0, tokenVersion: 0 };
 let floating, floatEpoch;
 const LOCAL_MEDIA_PREFIX = "/__nex-local-media/";
 const localMediaTokens = new Map();
@@ -62,10 +111,56 @@ const quitApp = () => {
   ensureProcessExits(installing ? 4000 : 5000);
   app.quit();
 };
+// Tray "退出 NexBot" asks the user BEFORE touching tray or arming hardExitTimer; Cancel has ZERO side effects (§4.1 / S2.41).
+const requestUserQuit = createWindowsQuitCoordinator({
+  isBusy: () => quitting || shuttingDown || (installing && !waitingForUpdateIdle),
+  hasActiveSessionOrDaemon: async () => {
+    const hasActiveDaemon = daemon
+      ? await daemon.hasActiveBackgroundDaemon().catch(() => Boolean(saved))
+      : Boolean(saved && device);
+    return Boolean(saved || hasActiveDaemon);
+  },
+  showDialog: (opts) => (window && !window.isDestroyed() ? dialog.showMessageBox(window, opts) : dialog.showMessageBox(opts)),
+  stopAllAndVerify: async () => {
+    if (daemon) {
+      return daemon.stopAllAndVerify(25_000);
+    }
+    if (device) {
+      await device.stop({ revoke: false }).catch(() => {});
+    }
+    return { verified: true };
+  },
+  showError: async (title, detail) => {
+    if (window && !window.isDestroyed()) {
+      await dialog.showMessageBox(window, { type: "error", title, message: detail, buttons: ["确定"] });
+    } else {
+      dialog.showErrorBox(title, detail);
+    }
+  },
+  detachOnly: () => { daemon?.detach(); },
+  quitApp,
+});
 const cancelled = Object.assign(new Error("已取消"), { cancelled: true });
 const credentials = path.join(app.getPath("userData"), "connection.bin");
 const clientInstanceFile = path.join(app.getPath("userData"), "client-instance-id");
 const connectionPage = pathToFileURL(path.join(root, "electron", "client", "index.html")).href;
+function readSavedCredentials() {
+  if (!existsSync(credentials)) return undefined;
+  const raw = readFileSync(credentials);
+  if (daemonModule?.isDpapiEnvelope?.(raw) && dpapiCodec) {
+    return JSON.parse(daemonModule.unwrapDpapiEnvelope(raw, dpapiCodec));
+  }
+  return JSON.parse(safeStorage.decryptString(raw));
+}
+function writeSavedCredentials(value) {
+  if (fixtureMode) assertFixtureChildPathSafe(effectiveUserData, credentials);
+  const text = JSON.stringify(value);
+  if (daemonModule?.wrapDpapiEnvelope && dpapiCodec) {
+    writeFileSync(credentials, daemonModule.wrapDpapiEnvelope(text, dpapiCodec), { mode: 0o600 });
+    return;
+  }
+  writeFileSync(credentials, safeStorage.encryptString(text), { mode: 0o600 });
+}
 function validate(event, localOnly = false) {
   const url = event.senderFrame?.url;
   if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || (url !== connectionPage && (localOnly || !origin || new URL(url).origin !== origin))) throw new Error("Invalid client sender");
@@ -86,14 +181,81 @@ async function request(address, route, data, token) {
 function setSessionCookie(address, token) {
   return window.webContents.session.cookies.set({ url: address, name: "nex", value: token, httpOnly: true, sameSite: "strict", secure: address.startsWith("https:"), path: "/" });
 }
+const sessionApplier = createAuthoritativeSessionApplier({
+  fixtureMode,
+  isOriginAllowed: isPrivateOrigin,
+  shouldWriteCookie: (nextOrigin, expectedIdentity) =>
+    Boolean(window && !window.isDestroyed() && (origin === nextOrigin || expectedIdentity?.origin === nextOrigin)),
+  setSessionCookie: (nextOrigin, token) => setSessionCookie(nextOrigin, token),
+  onCommit: (snap, nextOrigin) => {
+    logoutCoordinator?.clearVerifiedLogout();
+    const sameIdentity = Boolean(
+      saved &&
+      saved.origin === nextOrigin &&
+      saved.coreId === snap.coreId &&
+      saved.sessionId === snap.sessionId &&
+      (!origin || origin === nextOrigin),
+    );
+    if (!sameIdentity) {
+      localMediaTokens.clear();
+    }
+    saved = {
+      ...(sameIdentity ? saved : {}),
+      origin: nextOrigin,
+      name: snap.name || (sameIdentity ? saved?.name : undefined) || os.hostname() || "此电脑",
+      token: snap.token,
+      coreId: snap.coreId,
+      sessionId: snap.sessionId,
+      expiresAt: snap.expiresAt,
+    };
+  },
+  onBroadcast: (payload) => {
+    if (window && !window.isDestroyed()) {
+      window.webContents.send("nex:session-changed", payload);
+    }
+  },
+});
+function enqueueAuthoritativeSessionApply(snap, { broadcast = false, expectedIdentity } = {}) {
+  return sessionApplier.apply(snap, { broadcast, expectedIdentity }).then((res) => {
+    lastAuthoritativeSession = sessionApplier.getLastVersion();
+    if (res?.applied && (res.state === "logged_out" || res.state === "invalidated" || res.state === "revoked")) {
+      localMediaTokens.clear();
+    }
+    return res;
+  });
+}
+const logoutCoordinator = createWindowsLogoutCoordinator({
+  getDaemon: () => daemon,
+  getLegacyDevice: () => device,
+  getSaved: () => saved,
+  getLoginEpoch: () => loginEpoch,
+  bumpLoginEpoch: () => { loginEpoch++; },
+  getLastAuthoritativeSession: () => lastAuthoritativeSession,
+  applyAuthoritativeSession: (snap, opts) => enqueueAuthoritativeSessionApply(snap, opts),
+  closeFloating: () => { floating?.close(); },
+  resetFloat,
+  requestCoreLogout: (addr, token) => request(addr, "/api/auth/logout", {}, token),
+  clearCredentialsAndResetWindow: async () => {
+    resuming = false;
+    connectionError = "";
+    localMediaTokens.clear();
+    if (existsSync(credentials)) unlinkSync(credentials);
+    saved = undefined;
+    origin = undefined;
+    tray?.refresh();
+    await window.webContents.session.clearStorageData();
+    await window.loadURL(connectionPage);
+  },
+});
 // The device refreshes the login before it expires; keep the saved credential and the window on the rotated token.
 async function sessionRefreshed(next) {
   if (!saved || next.sessionId !== saved.sessionId || next.coreId !== saved.coreId) return;
   saved = { ...saved, token: next.token, expiresAt: next.expiresAt };
-  writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
+  writeSavedCredentials(saved);
   if (origin === saved.origin) await setSessionCookie(saved.origin, saved.token);
 }
 function clientInstanceId() {
+  if (fixtureMode) assertFixtureChildPathSafe(effectiveUserData, clientInstanceFile);
   if (existsSync(clientInstanceFile)) return readFileSync(clientInstanceFile, "utf8").trim();
   const id = randomUUID();
   writeFileSync(clientInstanceFile, id, { mode: 0o600 });
@@ -163,11 +325,19 @@ function beginChoice(pending, result) {
 }
 async function login(settings) {
   const epoch = loginEpoch;
-  await device?.stop();
+  logoutCoordinator.clearVerifiedLogout();
+  if (!daemon) await device?.stop();
   if (epoch !== loginEpoch) throw cancelled;
   const old = saved;
+  // Capture commandSeq & session version at user-action start BEFORE any async network round-trips (S2.16).
+  const capturedCommandSeq = daemon ? daemon.readCurrentCommandSeq() : undefined;
+  const capturedVersion = { ...lastAuthoritativeSession };
   const address = coreOrigin(settings.resume ? (saved?.origin || defaultOrigin) : (settings.origin || defaultOrigin));
-  let session, identity;
+  if (fixtureMode && !isPrivateOrigin(address)) {
+    throw new Error("Fixture mode only allows loopback or private-network Core origins");
+  }
+  if (fixtureMode) assertFixtureChildPathSafe(effectiveUserData, credentials);
+  let session, identity, candidate;
   if (settings.resume) {
     // A token goes to the origin that issued it over HTTPS, so one round trip is enough; a re-pointed or plain-HTTP origin must prove its Core ID first.
     if (repointed || !address.startsWith("https:")) {
@@ -177,10 +347,15 @@ async function login(settings) {
       if (!old || old.coreId !== identity.coreId || identity.loginRequired !== true) throw Object.assign(new Error("Core 身份已变化，请重新登录"), { status: 409 });
     }
     if (!old) throw Object.assign(new Error("Core 身份已变化，请重新登录"), { status: 409 });
-    session = await request(address, "/api/session", { token: old.token });
+    // If Daemon already rotated the token while GUI was closed, resume using Daemon's freshest token (R05).
+    const daemonSnap = daemon?.sessionSnapshot?.();
+    const effective = !repointed && daemonSnap?.state === "active" && daemonSnap.token && daemonSnap.origin === address && daemonSnap.coreId === old.coreId
+      ? { ...old, token: daemonSnap.token, sessionId: daemonSnap.sessionId || old.sessionId, expiresAt: daemonSnap.expiresAt || old.expiresAt }
+      : old;
+    session = await request(address, "/api/session", { token: effective.token });
     if (epoch !== loginEpoch) throw cancelled;
-    if (session.coreId !== old.coreId || !session.authenticated) throw Object.assign(new Error("Core 身份或登录状态不匹配"), { status: 409 });
-    saved = old;
+    if (session.coreId !== effective.coreId || !session.authenticated) throw Object.assign(new Error("Core 身份或登录状态不匹配"), { status: 409 });
+    candidate = effective;
   } else if (["sms", "browser", "choice"].includes(settings.method)) {
     const sms = settings.method === "sms", choosing = settings.method === "choice";
     const pending = choosing ? pendingChoice : sms ? pendingSms : pendingBrowser;
@@ -230,42 +405,183 @@ async function login(settings) {
     if (session.coreId !== pending.coreId) throw new Error("Core 身份在登录期间发生变化");
     if (!session.token || !session.sessionId) throw new Error("登录信息无效，请重新登录");
     clearChoice();
-    saved = { origin: address, account: pending.account, name: pending.name, token: session.token, coreId: session.coreId, sessionId: session.sessionId, expiresAt: session.expiresAt };
-    writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
+    candidate = { origin: address, account: pending.account, name: pending.name, token: session.token, coreId: session.coreId, sessionId: session.sessionId, expiresAt: session.expiresAt };
   } else {
     identity = await accountIdentity(address, "password", epoch);
     const transaction = await request(address, "/api/auth/start", { account: settings.email, name: settings.name, clientInstanceId: clientInstanceId() });
     session = await request(address, "/api/auth/respond", { ...transaction, password: settings.password });
     if (epoch !== loginEpoch) throw cancelled;
     if (session.coreId !== identity.coreId) throw new Error("Core 身份在登录期间发生变化");
-    saved = { origin: address, account: String(settings.email).trim().toLowerCase(), name: String(settings.name), token: session.token, coreId: session.coreId, sessionId: session.sessionId, expiresAt: session.expiresAt };
-    writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
+    candidate = { origin: address, account: String(settings.email).trim().toLowerCase(), name: String(settings.name), token: session.token, coreId: session.coreId, sessionId: session.sessionId, expiresAt: session.expiresAt };
   }
-  // Resuming keeps the HTTP cache and the Agent view preferences in localStorage; a new login starts clean.
-  if (!settings.resume) await window.webContents.session.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "websql", "filesystem", "serviceworkers", "cachestorage"] });
-  await setSessionCookie(address, saved.token);
-  origin = address;
-  connectionError = "";
-  resuming = false;
-  pendingSms = pendingBrowser = undefined;
+  const isStartupAutoRelaunch = Boolean(settings.resume && pendingAutoRelaunch);
+  if (!settings.resume) {
+    // Explicit interactive login consumes any one-shot startup `--auto-relaunch` flag (S2.24).
+    pendingAutoRelaunch = false;
+  }
+  if (daemon) {
+    // Commit with authoritative Daemon FIRST BEFORE mutating global `saved`, cookies, or `origin` so a rejected
+    // or superseded login NEVER mutates `saved` or writes a cross-origin token into another origin's Cookie (S2.34)!
+    const setRes = await daemon.setSession(candidate, {
+      interactive: !isStartupAutoRelaunch,
+      isNewLogin: !settings.resume,
+      autoRelaunch: isStartupAutoRelaunch,
+      loginGeneration: capturedVersion.loginGeneration,
+      tokenVersion: capturedVersion.tokenVersion,
+      ...(typeof capturedCommandSeq === "number" ? { expectedCommandSeq: capturedCommandSeq } : {}),
+    });
+    if (
+      !setRes ||
+      setRes.accepted !== true ||
+      setRes.session?.state !== "active" ||
+      !setRes.session.token ||
+      setRes.session.origin !== address ||
+      setRes.session.coreId !== candidate.coreId ||
+      setRes.session.sessionId !== candidate.sessionId
+    ) {
+      throw new Error(setRes?.reason === "non_interactive_blocked" ? "后台已停止，请手动重新连接" : "后台会话状态已更新，请重试");
+    }
+    if (epoch !== loginEpoch) throw cancelled;
+    if (!settings.resume) {
+      localMediaTokens.clear();
+      await window.webContents.session.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "websql", "filesystem", "serviceworkers", "cachestorage"] });
+    }
+    const applied = await enqueueAuthoritativeSessionApply(setRes.session, {
+      broadcast: false,
+      expectedIdentity: { origin: address, coreId: candidate.coreId, sessionId: candidate.sessionId },
+    });
+    if (!applied?.applied) {
+      throw new Error("后台会话状态已更新，请重试");
+    }
+    if (!settings.resume) localMediaTokens.clear();
+    origin = setRes.session.origin;
+    connectionError = "";
+    resuming = false;
+    pendingSms = pendingBrowser = undefined;
+  } else {
+    const sameIdentity = Boolean(
+      saved &&
+      saved.origin === candidate.origin &&
+      saved.coreId === candidate.coreId &&
+      saved.sessionId === candidate.sessionId &&
+      (!origin || origin === candidate.origin),
+    );
+    if (!settings.resume || !sameIdentity) localMediaTokens.clear();
+    saved = candidate;
+    if (!settings.resume) writeSavedCredentials(saved);
+    // Resuming keeps the HTTP cache and the Agent view preferences in localStorage; a new login starts clean.
+    if (!settings.resume) await window.webContents.session.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "websql", "filesystem", "serviceworkers", "cachestorage"] });
+    if (!settings.resume || !sameIdentity) localMediaTokens.clear();
+    await setSessionCookie(address, saved.token);
+    origin = address;
+    connectionError = "";
+    resuming = false;
+    pendingSms = pendingBrowser = undefined;
+    if (epoch !== loginEpoch) throw cancelled;
+    await device?.start(saved);
+  }
+  if (isStartupAutoRelaunch) pendingAutoRelaunch = false;
   if (epoch !== loginEpoch) throw cancelled;
-  await device?.start(saved);
-  if (epoch !== loginEpoch) throw cancelled;
+  if (process.platform === "win32" && app.isPackaged && !fixtureMode) {
+    // Enable per-user interactive login autostart (`HKCU\...\Run`, normalized default profile only, §4.1).
+    enableWindowsAutostart({
+      exePath: process.execPath,
+      profileArg: profile,
+      fixtureMode,
+      isPackaged: app.isPackaged,
+    });
+  }
   floatEpoch = epoch;
   tray?.refresh();
   await window.loadURL(origin + "/");
   void updater?.check(origin, { background: true });
 }
-if (!app.requestSingleInstanceLock() || process.argv.includes("--quit")) quitApp();
+if (uninstallStopMode) {
+  // Headless `--uninstall-stop` invoked by NSIS real uninstaller even when GUI is closed (R02 / S2.23 / S2.24 / S2.25 / S2.28).
+  // Delegates strictly to `resolveClientInstallEntry({ uninstallStopMode: true })` so unused fresh installs exit 0
+  // under the registry lock BEFORE `registerInstallProfile` or `verifyPackagedRuntimeBeforeImport` ever touch disk!
+  void (async () => {
+    try {
+      const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(root, "dist-personal");
+      const installDir = path.dirname(process.execPath);
+      const entry = resolveClientInstallEntry({
+        uninstallStopMode: true,
+        fixtureMode,
+        isPackaged: app.isPackaged,
+        installDir,
+        profileDir: effectiveUserData,
+        resourceRoot,
+        version: app.getVersion(),
+      });
+      if (entry.action === "exit_clean_unused") {
+        if (!fixtureMode && process.platform === "win32") {
+          disableWindowsAutostart({
+            profileArg: profile,
+            fixtureMode,
+            isPackaged: app.isPackaged,
+          });
+        }
+        app.exit(0);
+        return;
+      }
+      if (entry.action !== "run_uninstall_stop") {
+        app.exit(1);
+        return;
+      }
+      const { runtime, profiles } = entry;
+      const mod = await import(pathToFileURL(runtime.daemonScript).href);
+      const requireCodeSignature = resolveRequireCodeSignature({
+        isPackaged: app.isPackaged,
+        fixtureMode,
+        manifestSigned: runtime.manifestSigned,
+        winIpcHelper: runtime.winIpcHelper,
+        exePath: process.execPath,
+      });
+      let allVerified = true;
+      for (const dir of profiles) {
+        const res = await runUninstallStopHeadless({
+          daemonModule: mod,
+          profileDir: dir,
+          runtime,
+          fixtureMode,
+          requireCodeSignature,
+        });
+        if (!res?.verified) {
+          allVerified = false;
+        }
+      }
+      if (allVerified && !fixtureMode && process.platform === "win32") {
+        disableWindowsAutostart({
+          profileArg: profile,
+          fixtureMode,
+          isPackaged: app.isPackaged,
+        });
+      }
+      app.exit(allVerified ? 0 : 1);
+    } catch {
+      app.exit(1);
+    }
+  })();
+} else if (!app.requestSingleInstanceLock() || process.argv.includes("--quit")) quitApp();
 else {
   app.on("second-instance", (_event, args) => {
-    if (args.includes("--quit")) quitApp();
-    else if (!shuttingDown) {
+    if (args.includes("--quit")) {
+      // Non-interactive `--quit` (updates/shutdown) detaches GUI only without stopping background Daemon (§4.1).
+      daemon?.detach();
+      quitApp();
+    } else if (!shuttingDown) {
       if (tray?.isHidden()) tray.show();
       else activateExistingWindow([window]);
     }
   });
   app.on("window-all-closed", () => { if (quitting || !tray) app.quit(); });
+  // Windows WM_QUERYENDSESSION: non-interactive GUI-only graceful detach without prompting (§4.1).
+  app.on("session-end", () => {
+    clearSensitiveClipboard();
+    daemon?.detach();
+    quitting = true;
+    app.quit();
+  });
   app.on("before-quit", (event) => {
     clearSensitiveClipboard();
     quitting = true;
@@ -273,6 +589,11 @@ else {
     tray?.destroy();
     tray = undefined;
     ensureProcessExits(installing ? 4000 : 5000);
+    if (daemon) {
+      // GUI exit only detaches IPC; background Daemon & running Agent tasks keep running (Stage 2).
+      daemon.detach();
+      return;
+    }
     if (shuttingDown || !device) return;
     event.preventDefault(); shuttingDown = true;
     let finished = false;
@@ -301,27 +622,76 @@ else {
   app.whenReady().then(async () => {
     mkdirSync(app.getPath("userData"), { recursive: true });
     if (!safeStorage.isEncryptionAvailable()) throw new Error("系统加密存储不可用");
-    if (existsSync(credentials)) saved = JSON.parse(safeStorage.decryptString(readFileSync(credentials)));
+    if (fixtureMode) {
+      for (const child of [credentials, clientInstanceFile, path.join(effectiveUserData, "devices")]) {
+        assertFixtureChildPathSafe(effectiveUserData, child);
+      }
+    }
+    const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(root, "dist-personal");
+    const installDir = path.dirname(process.execPath);
+    const uninstaller = path.join(installDir, `Uninstall ${path.basename(process.execPath)}`);
+    const executorFile = path.join(resourceRoot, "client-executor", "client-node", "client-node.js");
+
+    // Delegate normal GUI install-profile registration & packaged runtime verification to the single shared entry
+    // dispatcher (`registerInstallProfile` runs strictly BEFORE `verifyPackagedRuntimeBeforeImport`, S2.24 / S2.25)!
+    const guiEntry = resolveClientInstallEntry({
+      uninstallStopMode: false,
+      fixtureMode,
+      isPackaged: app.isPackaged,
+      installDir,
+      profileDir: effectiveUserData,
+      resourceRoot,
+      version: app.getVersion(),
+    });
+    let resolvedDaemonRuntime = guiEntry.action === "start_gui" ? guiEntry.runtime : null;
+    if (resolvedDaemonRuntime) {
+      daemonModule = await import(pathToFileURL(resolvedDaemonRuntime.daemonScript).href);
+    }
+    if (process.platform === "win32" && daemonModule && resolvedDaemonRuntime?.winIpcHelper && existsSync(resolvedDaemonRuntime.winIpcHelper)) {
+      dpapiCodec = daemonModule.createWindowsDpapiCodec(resolvedDaemonRuntime.winIpcHelper);
+    }
+    if (process.platform === "win32" && app.isPackaged && !fixtureMode && daemonModule && resolvedDaemonRuntime) {
+      const bootRequireCodeSignature = resolveRequireCodeSignature({
+        isPackaged: app.isPackaged,
+        fixtureMode,
+        manifestSigned: resolvedDaemonRuntime.manifestSigned,
+        winIpcHelper: resolvedDaemonRuntime.winIpcHelper,
+        exePath: process.execPath,
+      });
+      const handoff = await finalizeWindowsUpdateHandoffAfterBoot({
+        daemonModule,
+        installDir,
+        profileDir: effectiveUserData,
+        defaultProfileDir: productionUserData,
+        candidateRuntime: resolvedDaemonRuntime,
+        appVersion: app.getVersion(),
+        guiExecutable: process.execPath,
+        uninstallerExecutable: uninstaller,
+        requireCodeSignature: bootRequireCodeSignature,
+        fixtureMode: false,
+      }).catch(() => null);
+      // IPC authenticates the exact node.exe path, including a verified rollback for this profile.
+      if (handoff?.rollbackRuntime) resolvedDaemonRuntime = handoff.rollbackRuntime;
+    }
+
     const overrideOrigin = process.argv.find((a) => a.startsWith("--origin="))?.slice(9) ?? process.env.NEX_CORE_ORIGIN;
     const targetOrigin = overrideOrigin ? coreOrigin(overrideOrigin) : undefined;
-    // An explicit override re-points a saved login; resume still verifies the Core ID before any token is sent.
-    if (saved && targetOrigin && saved.origin !== targetOrigin) {
-      saved = { ...saved, origin: targetOrigin }; repointed = true;
-      writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
+    if (fixtureMode && targetOrigin && !isPrivateOrigin(targetOrigin)) {
+      throw new Error("Fixture mode refused: --origin / NEX_CORE_ORIGIN must target a loopback or private-network Core");
     }
     const titleBarOverlay = { color: "#00000000", symbolColor: "#536174", height: 44 };
-    window = new BrowserWindow({ width: 1240, height: 880, minWidth: 760, minHeight: 600, title: "NexBot", icon: path.join(root, "electron", "client", "nexbot-icon.png"), autoHideMenuBar: true,
+    window = new BrowserWindow({ width: 1240, height: 880, minWidth: 760, minHeight: 600, show: !backgroundUpgradeMode, title: "NexBot", icon: path.join(root, "electron", "client", "nexbot-icon.png"), autoHideMenuBar: true,
       ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay } : {}),
       webPreferences: { preload: path.join(root, "electron", "nex-client-preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false, partition: `nex-client-${randomBytes(12).toString("hex")}` } });
     if (process.platform === "win32") {
       floating = createClientFloat({
-        owner: window, getOrigin: floatOrigin, changed: () => tray?.refresh(),
+        owner: window, getOrigin: floatOrigin, changed: () => { tray?.refresh(); void daemon?.syncProtectedIdentities().catch(() => {}); },
         showMain: () => tray?.show() || activateExistingWindow([window]),
         hideMain: () => {
           if (window.isDestroyed()) return;
           if (!tray?.hide(window)) window.minimize();
         },
-        expired: () => window.webContents.send("nex:session-expired"),
+        expired: (ver) => window.webContents.send("nex:auth-check-needed", ver && typeof ver === "object" ? ver : lastAuthoritativeSession),
       });
       const closeFloat = () => floating?.close();
       for (const event of ["show", "restore", "maximize", "enter-full-screen"]) window.on(event, closeFloat);
@@ -341,9 +711,151 @@ else {
         floating.theme(dark);
       });
     }
-    const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(root, "dist-personal");
-    const executorFile = path.join(resourceRoot, "client-executor", "client-node", "client-node.js");
-    if (existsSync(executorFile)) {
+    const processCreateTimes = new Map();
+    const recordOwnCreateTime = (pid) => {
+      if (!Number.isInteger(pid) || pid <= 1 || processCreateTimes.has(pid)) return;
+      processCreateTimes.set(pid, null);
+      if (process.platform === "win32") {
+        const script = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue; if ($p -and $p.CreationDate) { $p.CreationDate.ToFileTimeUtc().ToString() }`;
+        execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, timeout: 2500 }, (_err, stdout) => {
+          const val = String(stdout ?? "").trim();
+          if (/^\d{10,}$/.test(val)) processCreateTimes.set(pid, val);
+        });
+      } else {
+        execFile("ps", ["-o", "lstart=", "-p", String(pid)], { timeout: 2500, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }, (_err, stdout) => {
+          const val = String(stdout ?? "").trim().replace(/\s+/g, " ");
+          if (val) processCreateTimes.set(pid, val);
+        });
+      }
+    };
+    recordOwnCreateTime(process.pid);
+    const getProtectedIdentities = () => {
+      const seen = new Set();
+      const list = [];
+      const add = (pid, label) => {
+        if (!Number.isInteger(pid) || pid <= 1 || seen.has(pid)) return;
+        seen.add(pid);
+        recordOwnCreateTime(pid);
+        const createTime = processCreateTimes.get(pid);
+        list.push({
+          pid,
+          executablePath: process.execPath,
+          bundleId: activeAppUserModelId,
+          ...(createTime ? { processCreateTime: createTime } : {}),
+          label,
+        });
+      };
+      add(process.pid, "electron-main");
+      try {
+        for (const metric of app.getAppMetrics()) add(metric.pid, metric.type);
+      } catch { /* ignore */ }
+      // Register both canonical production AUMID and active fixture AUMID (P1.09).
+      list.push({ executablePath: process.execPath, bundleId: "com.nexbot.client", label: "aumid-production" });
+      if (activeAppUserModelId !== "com.nexbot.client") {
+        list.push({ executablePath: process.execPath, bundleId: activeAppUserModelId, label: "aumid-active" });
+      }
+      return list;
+    };
+    let pendingRemoteUpgradeReq = null;
+    let remoteUpgradeRunner = null;
+    const queueRemoteUpgrade = (payload) => {
+      if (!payload || typeof payload !== "object" || typeof payload.requestId !== "string") return;
+      if (remoteUpgradeRunner) void remoteUpgradeRunner(payload);
+      else pendingRemoteUpgradeReq = payload;
+    };
+    if (daemonModule && resolvedDaemonRuntime) {
+      const runtime = resolvedDaemonRuntime;
+      const requireCodeSignature = resolveRequireCodeSignature({
+        isPackaged: app.isPackaged,
+        fixtureMode,
+        manifestSigned: runtime.manifestSigned,
+        winIpcHelper: runtime.winIpcHelper,
+        exePath: process.execPath,
+      });
+      daemon = new ClientDaemonController({
+        daemonModule,
+        profileDir: effectiveUserData,
+        profileName,
+        runtime,
+        machineId: clientInstanceId(),
+        appVersion: app.getVersion(),
+        guiExecutable: process.execPath,
+        uninstallerExecutable: uninstaller,
+        fixtureMode,
+        autoRelaunch: pendingAutoRelaunch,
+        requireCodeSignature,
+        safeStorage,
+        getProtectedIdentities,
+        onState: () => tray?.refresh(),
+        onSessionChanged: (snap) => {
+          // Serialize Cookie sync + monotonic version check BEFORE advancing version or notifying renderer (S2.34).
+          // NEVER overwrite legacy `connection.bin` here; Daemon's `daemon/session.bin` is the sole atomic store (S2.17).
+          void enqueueAuthoritativeSessionApply(snap, { broadcast: true }).catch(() => {
+            // Cookie write failed: preserve previous `lastAuthoritativeSession` and skip broadcast so caller retries cleanly.
+          });
+        },
+        onDeviceRevoked: () => tray?.refresh(),
+        onRemoteUpgradeRequested: queueRemoteUpgrade,
+      });
+      // Run lossless Windows DPAPI migration first and DO NOT swallow migration errors (S2.31)!
+      await daemon.ensureWindowsMigration();
+      // Attach to Daemon FIRST; NEVER read legacy `connection.bin` on IPC attach failure or when `daemon/session.bin` exists (S2.17)!
+      let daemonAttached = false;
+      try {
+        const connected = await daemon.ensureConnected({ spawnIfNeeded: !pendingAutoRelaunch, autoRelaunch: pendingAutoRelaunch });
+        daemonAttached = Boolean(connected);
+      } catch {
+        daemonAttached = false;
+      }
+      if (daemonAttached) {
+        let snap = daemon.sessionSnapshot();
+        if (snap?.state === "stopped" && snap.hasPersistedSession && !pendingAutoRelaunch) {
+          // Manual user reopen after `stopped_by_user`: let authoritative Daemon verify & resume its persisted `session.bin` (S2.17).
+          const resumed = await daemon.resumeActive({
+            interactive: true,
+            autoRelaunch: false,
+            expectedCommandSeq: daemon.state()?.commandSeq,
+          }).catch(() => null);
+          if (resumed?.resumed && resumed.session) {
+            snap = resumed.session;
+          }
+        }
+        if (snap?.state === "active" && snap.token && snap.origin && (!fixtureMode || isPrivateOrigin(snap.origin))) {
+          saved = {
+            ...saved,
+            origin: snap.origin,
+            name: snap.name || saved?.name || os.hostname() || "此电脑",
+            token: snap.token,
+            coreId: snap.coreId,
+            sessionId: snap.sessionId,
+            expiresAt: snap.expiresAt,
+          };
+          sessionApplier.setLastVersion({ loginGeneration: snap.loginGeneration ?? 0, tokenVersion: snap.tokenVersion ?? 0 }, "active");
+          lastAuthoritativeSession = sessionApplier.getLastVersion();
+        } else if (
+          snap?.authoritativeSessionStatus === "missing" &&
+          snap?.state !== "stopped" &&
+          existsSync(credentials) &&
+          (!fixtureMode || fixtureHadMarker)
+        ) {
+          // Legacy fallback ONLY when Daemon explicitly confirmed `daemon/session.bin` is ENOENT (never on unreadable/non-file, S2.17)!
+          try {
+            const candidate = readSavedCredentials();
+            if (candidate && (!fixtureMode || isPrivateOrigin(candidate.origin))) {
+              saved = candidate;
+            }
+          } catch { /* ignore unreadable legacy copy */ }
+        }
+      } else {
+        connectionError = "无法连接到本地后台服务，请重试";
+      }
+    } else if (!app.isPackaged && existsSync(executorFile)) {
+      if (existsSync(credentials) && (!fixtureMode || fixtureHadMarker)) {
+        try {
+          const candidate = readSavedCredentials();
+          if (candidate && (!fixtureMode || isPrivateOrigin(candidate.origin))) saved = candidate;
+        } catch { /* ignore */ }
+      }
       const { createClientNode } = await import(pathToFileURL(executorFile).href);
       device = new ClientDevice({
         directory: path.join(app.getPath("userData"), "devices"),
@@ -353,7 +865,19 @@ else {
         changed: () => tray?.refresh(),
         sessionRefreshed,
         machineId: clientInstanceId(),
+        getProtectedIdentities,
+        fixtureMode,
+        profileName,
+        powerHelper: fixtureMode ? false : { enabled: true },
       });
+      if (!fixtureMode) {
+        powerMonitor.on("resume", () => device?.notifySystemWake("electron_resume"));
+      }
+    }
+    // An explicit `--origin` override re-points a saved login; resume still verifies Core ID before any token is sent.
+    if (saved && targetOrigin && saved.origin !== targetOrigin) {
+      saved = { ...saved, origin: targetOrigin }; repointed = true;
+      if (!daemon) writeSavedCredentials(saved);
     }
     try {
       tray = createClientTray({
@@ -368,21 +892,44 @@ else {
             ? floating.close()
             : floating.open(undefined, { hideMain: window.isVisible() && (window.isFullScreen() || window.isMaximized()) }),
         } : undefined,
-        onQuit: quitApp,
+        onQuit: () => {
+          quitRequest ??= requestUserQuit().finally(() => { quitRequest = undefined; });
+        },
       });
     } catch {
       tray = undefined;
     }
     window.on("close", (event) => {
-      if (quitting || shuttingDown || installing || !tray) return;
+      if (quitting || shuttingDown || (installing && !waitingForUpdateIdle) || !tray) return;
       event.preventDefault();
       tray.hide(window);
     });
     window.on("show", () => tray?.windowShown(window));
+    let activeRemoteUpgrade = null;
     // The NSIS uninstaller is present only after installation, including in a custom install directory.
-    const uninstaller = path.join(path.dirname(process.execPath), `Uninstall ${path.basename(process.execPath)}`);
     if (process.platform === "win32" && app.isPackaged && existsSync(uninstaller)) {
-      updater = new ClientUpdater({ version: app.getVersion(), directory: path.join(app.getPath("userData"), "updates"), changed: (state) => { if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state); } });
+      updater = new ClientUpdater({
+        version: app.getVersion(),
+        directory: path.join(app.getPath("userData"), "updates"),
+        changed: (state) => {
+          if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state);
+          if (activeRemoteUpgrade && daemon) {
+            if (state.status === "downloading") {
+              const progress = typeof state.progress === "number" ? state.progress : 0;
+              if (progress === 0 || progress === 1 || Math.abs(progress - activeRemoteUpgrade.lastProgress) >= 0.04) {
+                activeRemoteUpgrade.lastProgress = progress;
+                void daemon.reportUpgradeStatus({
+                  requestId: activeRemoteUpgrade.requestId,
+                  phase: "downloading",
+                  previousVersion: app.getVersion(),
+                  ...(state.version ? { targetVersion: state.version } : {}),
+                  progress,
+                });
+              }
+            }
+          }
+        },
+      });
       updater.pruneDownloads();
       const checkBackground = (staleOnly = false) => {
         if (installing || shuttingDown) return;
@@ -393,6 +940,175 @@ else {
       setInterval(() => checkBackground(false), 30 * 60_000).unref();
       window.on("focus", () => checkBackground(true));
       powerMonitor.on("resume", () => checkBackground(true));
+    }
+
+    const defaultInstall = process.platform === "win32" && app.isPackaged && !fixtureMode && !profile && effectiveUserData === productionUserData;
+    const installProfile = { installDir, profileDir: effectiveUserData };
+    // A local click and a remote upgrade share one handoff. Keep the original
+    // request alive while a daemon-owned turn finishes without blocking new work.
+    const prepareClientHandoff = (prepared, report) => {
+      const epoch = loginEpoch;
+      const login = daemon?.sessionSnapshot();
+      let lastReport = Date.now();
+      return prepareWindowsUpdateHandoff({
+        daemonModule,
+        installDir,
+        fallbackProfileDir: effectiveUserData,
+        targetVersion: prepared.offer.version,
+        currentVersion: app.getVersion(),
+        runtime: resolvedDaemonRuntime,
+        downloadedInstaller: prepared.file,
+        currentExe: process.execPath,
+        pid: process.pid,
+        argv: process.argv,
+        fixtureMode,
+        requireCodeSignature: resolveRequireCodeSignature({
+          isPackaged: app.isPackaged,
+          fixtureMode,
+          manifestSigned: resolvedDaemonRuntime.manifestSigned,
+          winIpcHelper: resolvedDaemonRuntime.winIpcHelper,
+          exePath: process.execPath,
+        }),
+        idleWait: {
+          stillCurrent: () => {
+            const current = daemon?.sessionSnapshot();
+            return !quitting && !shuttingDown && installing && loginEpoch === epoch &&
+              current?.state === login?.state && current?.loginGeneration === login?.loginGeneration &&
+              current?.origin === login?.origin && updater.readyFile === prepared.file &&
+              !!updater.readyOffer && updater.sameOffer(updater.readyOffer, prepared.offer);
+          },
+          verifyInstaller: async () => {
+            // A quit prompt opened while waiting owns the next decision, including stop-all.
+            waitingForUpdateIdle = false;
+            if (quitRequest) await quitRequest;
+            if (await updater.matchesFile(prepared.file, prepared.offer)) return true;
+            updater.clearReady();
+            updater.set("error", { error: "更新文件已丢失或损坏，请重新检查更新", progress: undefined });
+            return false;
+          },
+          onWaiting: async () => {
+            waitingForUpdateIdle = true;
+            // Core expires silent remote upgrades. Refresh only the original request.
+            if (!report || Date.now() - lastReport < 60_000) return;
+            lastReport = Date.now();
+            await report({ phase: "installing", targetVersion: prepared.offer.version, progress: 1 });
+          },
+        },
+      }).finally(() => { waitingForUpdateIdle = false; });
+    };
+    remoteUpgradeRunner = async (req) => {
+      const requestId = req.requestId;
+      const report = async (status) => {
+        await daemon?.reportUpgradeStatus({
+          requestId,
+          previousVersion: app.getVersion(),
+          ...(req.targetVersion ? { targetVersion: req.targetVersion } : {}),
+          ...status,
+        });
+      };
+      const maybeExitHeadless = () => {
+        if (backgroundUpgradeMode && !quitting && !shuttingDown) {
+          setTimeout(() => {
+            daemon?.detach();
+            quitApp();
+          }, 200);
+        }
+      };
+      if (!updater) {
+        await report({ phase: "failed", error: "当前安装方式不支持应用内更新" });
+        maybeExitHeadless();
+        return;
+      }
+      if (installing || activeRemoteUpgrade) {
+        return;
+      }
+      const target = origin ?? saved?.origin ?? req.origin;
+      if (!target) {
+        await report({ phase: "failed", error: "设备尚未连接服务，无法检查更新" });
+        maybeExitHeadless();
+        return;
+      }
+      activeRemoteUpgrade = { requestId, lastProgress: -1 };
+      try {
+        await report({ phase: "checking" });
+        const state = await updater.check(target, { background: false });
+        if (state.status === "current") {
+          await report({ phase: "succeeded", targetVersion: app.getVersion(), progress: 1 });
+          maybeExitHeadless();
+          return;
+        }
+        if (state.status !== "ready") {
+          await report({ phase: "failed", error: state.error || "下载更新失败" });
+          maybeExitHeadless();
+          return;
+        }
+        installing = true;
+        await report({ phase: "installing", ...(state.version ? { targetVersion: state.version } : {}), progress: 1 });
+        const prepared = await updater.prepareInstall(target);
+        if (prepared.action === "current") {
+          installing = false;
+          await report({ phase: "succeeded", targetVersion: app.getVersion(), progress: 1 });
+          maybeExitHeadless();
+          return;
+        }
+        if (prepared.action !== "install") {
+          installing = false;
+          await report({ phase: "failed", error: "更新包正在刷新，请稍后重试" });
+          maybeExitHeadless();
+          return;
+        }
+        if (req.confirmDefaultProfileFor) {
+          // The daemon consumed a one-shot confirmation for the previous failed
+          // request. Recheck the active login, package and profile before handoff.
+          const confirm = () => {
+            const snap = daemon?.sessionSnapshot();
+            return defaultInstall && !!daemonModule && !!resolvedDaemonRuntime && !shuttingDown && !quitting
+              && snap?.state === "active" && snap.origin === req.origin && snap.expiresAt > Date.now()
+              && snap.loginGeneration === req.repairLoginGeneration && prepared.offer?.version === req.targetVersion;
+          };
+          if (!confirm() || !await repairDefaultInstallProfile({ ...installProfile, confirm })) {
+            throw new Error("安装登记或更新状态已变化，请刷新后重试");
+          }
+          if (!await updater.matchesFile(prepared.file, prepared.offer)) {
+            updater.clearReady();
+            throw new Error("更新文件已丢失或损坏，请重新检查更新");
+          }
+        }
+        if (daemonModule && resolvedDaemonRuntime) {
+          const handoff = await prepareClientHandoff(prepared, report);
+          if (!handoff.ok) {
+            installing = false;
+            const missing = handoff.error === "registry_missing_on_used_install";
+            const repairable = missing && defaultInstall && canRepairDefaultInstallProfile(installProfile);
+            const message = missing ? "安装登记不完整，请在本机确认数据目录后更新" : handoff.error || "更新已延后";
+            updater.restoreReady(message);
+            await report({
+              phase: "failed", error: repairable ? handoff.error : message,
+              ...(repairable ? { canRepairDefaultProfile: true, targetVersion: prepared.offer.version } : {}),
+            });
+            maybeExitHeadless();
+            return;
+          }
+        } else {
+          const launchArgs = buildUpdateRelaunchArgs(process.argv);
+          await runInstallerAfterExit({ downloaded: prepared.file, currentExe: process.execPath, pid: process.pid, args: launchArgs });
+        }
+        await report({ phase: "restarting", ...(prepared.offer?.version ? { targetVersion: prepared.offer.version } : {}), progress: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        setTimeout(() => quitApp(), 50);
+      } catch (error) {
+        installing = false;
+        const message = error instanceof Error && error.message ? error.message : "后台升级失败";
+        await report({ phase: "failed", error: message });
+        maybeExitHeadless();
+      } finally {
+        activeRemoteUpgrade = null;
+      }
+    };
+    if (pendingRemoteUpgradeReq) {
+      const queued = pendingRemoteUpgradeReq;
+      pendingRemoteUpgradeReq = null;
+      void remoteUpgradeRunner(queued);
     }
     const bundledUi = path.join(resourceRoot, "client-ui");
     const handleLocalMedia = (req) => {
@@ -461,8 +1177,8 @@ else {
       if (!saved || !origin || event.senderFrame?.url === connectionPage) throw new Error("请先登录");
       return fetchModelCatalog(settings);
     });
-    const requireDevice = (event) => { validate(event); if (!saved || !origin || !device) throw new Error("请先登录并安装完整客户端"); return device; };
-    ipcMain.handle("client:device-state", (event) => { validate(event); return saved && origin && device ? device.state() : { available: false }; });
+    const requireDevice = (event) => { validate(event); if (!saved || !origin || (!daemon && !device)) throw new Error("请先登录并安装完整客户端"); return daemon ?? device; };
+    ipcMain.handle("client:device-state", (event) => { validate(event); return saved && origin && (daemon || device) ? (daemon ?? device).state() : { available: false }; });
     ipcMain.handle("client:save-transcript-pdf", async (event) => {
       validate(event);
       const bytes = await event.sender.printToPDF({ pageSize: "A4", displayHeaderFooter: false });
@@ -491,8 +1207,11 @@ else {
       if (epoch !== loginEpoch) throw new Error("登录已变化");
       return target.reconcile(String(id), Number(version));
     });
-    ipcMain.handle("client:device-stop", async (event) => { validate(event); floating?.close(); await device?.stop({ revoke: true }); });
-    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); resuming = false; void device?.stop(); });
+    ipcMain.handle("client:device-stop", async (event) => {
+      validate(event);
+      return logoutCoordinator.handleDeviceStop();
+    });
+    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); resuming = false; if (!daemon) void device?.stop(); });
     ipcMain.handle("client:connect", async (event, settings) => {
       validate(event, true); loginEpoch++; resetFloat(); resuming = !!settings.resume;
       if (settings.method !== "choice") clearChoice();
@@ -513,6 +1232,9 @@ else {
       clearChoice();
       if (method === "browser") pendingBrowser = undefined;
       const address = coreOrigin(settings.origin || defaultOrigin);
+      if (fixtureMode && !isPrivateOrigin(address)) {
+        throw new Error("Fixture mode only allows loopback or private-network Core origins");
+      }
       const identity = await accountIdentity(address, method === "sms" ? "sms" : `browser:${provider}`, epoch);
       const started = await request(address, "/api/auth/start", { method, ...(method === "sms" ? { account: phone } : { provider }), name: settings.name, clientInstanceId: clientInstanceId() });
       if (epoch !== loginEpoch) throw cancelled;
@@ -529,34 +1251,87 @@ else {
       return { url, opened };
     });
     ipcMain.handle("client:cancel-login", (event) => { validate(event, true); loginEpoch++; pendingBrowser = undefined; clearChoice(); connectionError = ""; });
+    ipcMain.handle("client:check-session-auth", async (event, context) => {
+      validate(event);
+      if (!daemon) return { action: "invalidated", reason: "no_daemon" };
+      const res = await daemon.checkSessionAuth(context && typeof context === "object" ? context : lastAuthoritativeSession);
+      if ((res?.action === "use_newer_token" || res?.action === "valid") && res.session?.token && res.session?.origin) {
+        if (!fixtureMode || isPrivateOrigin(res.session.origin)) {
+          try {
+            await enqueueAuthoritativeSessionApply(res.session, { broadcast: false });
+          } catch {
+            return { action: "network_error", reason: "cookie_sync_failed" };
+          }
+        }
+        return {
+          action: res.action,
+          session: {
+            loginGeneration: lastAuthoritativeSession.loginGeneration,
+            tokenVersion: lastAuthoritativeSession.tokenVersion,
+            state: res.session.state,
+          },
+        };
+      }
+      return { action: res?.action ?? "invalidated", reason: res?.reason };
+    });
     ipcMain.handle("client:remember-login", async (event, loginSession) => {
       validate(event);
       if (!saved || !loginSession || loginSession.coreId !== saved.coreId || !/^[A-Za-z0-9_-]{43}$/.test(loginSession.token)) throw new Error("Invalid login session");
       const epoch = ++loginEpoch;
+      logoutCoordinator.clearVerifiedLogout();
+      const capturedCommandSeq = daemon ? daemon.readCurrentCommandSeq() : undefined;
+      const capturedVersion = { ...lastAuthoritativeSession };
+      pendingAutoRelaunch = false;
       resetFloat();
       const verified = await request(origin, "/api/session", { token: loginSession.token });
       if (epoch !== loginEpoch || !saved) throw cancelled;
       if (!verified.authenticated || verified.coreId !== saved.coreId || verified.sessionId !== loginSession.sessionId) throw new Error("登录已失效，请重新连接");
-      await device?.stop();
+      if (!daemon) await device?.stop();
       if (epoch !== loginEpoch || !saved) throw cancelled;
-      saved = { ...saved, account: undefined, token: loginSession.token, sessionId: verified.sessionId, expiresAt: verified.expiresAt };
-      writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
-      await device?.start(saved);
+      const candidate = { ...saved, account: undefined, token: loginSession.token, sessionId: verified.sessionId, expiresAt: verified.expiresAt };
+      if (daemon) {
+        const res = await daemon.setSession(candidate, {
+          interactive: true,
+          isNewLogin: true,
+          autoRelaunch: false,
+          loginGeneration: capturedVersion.loginGeneration,
+          tokenVersion: capturedVersion.tokenVersion,
+          ...(typeof capturedCommandSeq === "number" ? { expectedCommandSeq: capturedCommandSeq } : {}),
+        });
+        if (
+          !res ||
+          res.accepted !== true ||
+          res.session?.state !== "active" ||
+          res.session.origin !== candidate.origin ||
+          res.session.coreId !== candidate.coreId ||
+          res.session.sessionId !== candidate.sessionId
+        ) {
+          throw new Error("后台会话状态已更新，请重试");
+        }
+        localMediaTokens.clear();
+        const applied = await enqueueAuthoritativeSessionApply(res.session, {
+          broadcast: false,
+          expectedIdentity: { origin: candidate.origin, coreId: candidate.coreId, sessionId: candidate.sessionId },
+        });
+        if (!applied?.applied) throw new Error("后台会话状态已更新，请重试");
+      } else {
+        localMediaTokens.clear();
+        saved = candidate;
+        writeSavedCredentials(saved);
+        await device?.start(saved);
+      }
       if (epoch === loginEpoch) { floatEpoch = epoch; tray?.refresh(); }
     });
     ipcMain.handle("client:forget-login", async (event) => {
-      // Returning to the login screen (e.g. session expiry) stops the local executor without
-      // revoking the device record on Core; explicit logout already calls client:device-stop.
-      validate(event); loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
-      saved = undefined; origin = undefined; tray?.refresh(); await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
+      // Final authoritative guard BEFORE clearing login or stopping Daemon (S2.09 / R05 / R6.02):
+      // Completes cleanly after a verified explicit `client:device-stop` for THIS exact login, while still
+      // guarding against concurrent Account B takeover or 401 token-rotation races!
+      validate(event);
+      return logoutCoordinator.handleForgetLogin();
     });
     ipcMain.handle("client:disconnect", async (event) => {
       validate(event);
-      loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop({ revoke: true });
-      if (saved) await request(saved.origin, "/api/auth/logout", {}, saved.token).catch(() => {});
-      saved = undefined; origin = undefined; tray?.refresh();
-      if (existsSync(credentials)) unlinkSync(credentials);
-      await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
+      return logoutCoordinator.handleDisconnect();
     });
     ipcMain.handle("client:external", async (event, value) => { validate(event); const url = webUrl(value); if (!url) throw new Error("Invalid URL"); await shell.openExternal(url); });
     ipcMain.handle("client:focus-window", (event) => {
@@ -631,6 +1406,7 @@ else {
     ipcMain.handle("client:update-check", (event) => {
       validate(event);
       if (!updater) return unsupportedUpdate();
+      if (installing || activeRemoteUpgrade) return updater.state();
       const target = origin ?? saved?.origin;
       if (!target) throw new Error("请先连接服务");
       return updater.check(target, { background: false });
@@ -638,7 +1414,7 @@ else {
     ipcMain.handle("client:update-install", async (event) => {
       validate(event);
       if (!updater) throw new Error("更新尚未就绪");
-      if (installing) return;
+      if (installing || activeRemoteUpgrade) return;
       installing = true;
       const target = origin ?? saved?.origin;
       let prepared;
@@ -653,11 +1429,63 @@ else {
         return;
       }
       try {
-        await runInstallerAfterExit({ downloaded: prepared.file, currentExe: process.execPath, pid: process.pid, args: process.argv.filter((value) => /^--(profile|origin)=/.test(value)) });
+        if (daemonModule && resolvedDaemonRuntime) {
+          // Only an explicit install from the default profile may repair a lost registration.
+          if (defaultInstall) {
+            let confirmedRepair;
+            await repairDefaultInstallProfile({
+              ...installProfile,
+              confirm: async () => {
+                const { response } = await dialog.showMessageBox(window, {
+                  type: "question",
+                  title: "修复更新登记",
+                  message: "这台电脑上的 NexBot 是否只使用过默认数据目录？",
+                  detail: "安装登记不完整。若使用过 --profile 指定其他目录或不确定，请取消更新。",
+                  buttons: ["仅使用默认目录，修复并更新", "取消"],
+                  defaultId: 1,
+                  cancelId: 1,
+                  noLink: true,
+                });
+                confirmedRepair = response === 0;
+                return confirmedRepair;
+              },
+            });
+            if (confirmedRepair === false) {
+              installing = false;
+              updater.restoreReady();
+              return;
+            }
+            // A confirmation dialog can outlive the package verified by prepareInstall().
+            if (confirmedRepair && !(await updater.matchesFile(prepared.file, prepared.offer))) {
+              updater.clearReady();
+              throw new Error("更新文件已丢失或损坏，请重新检查更新");
+            }
+          }
+          const handoff = await prepareClientHandoff(prepared);
+          if (!handoff.ok) {
+            installing = false;
+            updater.restoreReady(handoff.error || "更新已延后");
+            throw new Error(handoff.error || "更新已延后");
+          }
+        } else {
+          if (
+            daemonModule &&
+            (await hasAnyActiveProfileForInstall({
+              daemonModule,
+              installDir,
+              fallbackProfileDir: effectiveUserData,
+            }).catch(() => true))
+          ) {
+            installing = false;
+            throw new Error("后台仍在运行，请先选择「完全退出并停止后台」后再更新");
+          }
+          const launchArgs = buildUpdateRelaunchArgs(process.argv);
+          await runInstallerAfterExit({ downloaded: prepared.file, currentExe: process.execPath, pid: process.pid, args: launchArgs });
+        }
       } catch (error) {
         installing = false;
         const message = error instanceof Error ? error.message : "无法启动安装程序";
-        if (!existsSync(prepared.file)) {
+        if (!existsSync(prepared.file) || !updater.hasReadyFile()) {
           updater.clearReady();
           updater.set("error", { error: message, progress: undefined });
         } else {
@@ -673,7 +1501,30 @@ else {
     if (saved) try { await login({ resume: true }); } catch (error) {
       if (error.cancelled) return;
       resuming = false; connectionError = error.message;
-      if ([401, 403, 409].includes(error.status)) { if (existsSync(credentials)) unlinkSync(credentials); saved = undefined; }
+      if ([401, 403, 409].includes(error.status)) {
+        // Consult Daemon before clearing saved login on a stale startup 401/403/409 — NEVER clear on network/IPC failure (S2.09 / S2.17 / R05).
+        if (daemon) {
+          let auth;
+          try {
+            auth = await daemon.checkSessionAuth(lastAuthoritativeSession);
+          } catch {
+            auth = { action: "network_error" };
+          }
+          if (auth?.action === "use_newer_token" || auth?.action === "valid") {
+            if (auth.session?.token && auth.session?.origin) {
+              saved = { ...saved, origin: auth.session.origin, token: auth.session.token, sessionId: auth.session.sessionId || saved.sessionId, expiresAt: auth.session.expiresAt || saved.expiresAt };
+            }
+            await login({ resume: true }).catch(() => {});
+            return;
+          }
+          if (auth?.action !== "invalidated") {
+            await window.reload();
+            return;
+          }
+        }
+        if (existsSync(credentials)) unlinkSync(credentials);
+        saved = undefined;
+      }
       await window.reload();
     }
   }).catch((error) => { dialog.showErrorBox("NexBot Client 无法启动", error.message); app.quit(); });

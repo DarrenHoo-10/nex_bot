@@ -4,6 +4,7 @@ import type { MemoryModule } from "./memory.ts";
 import { sensitivityOf } from "./memory-scope.ts";
 import { hash, type Row } from "./store.ts";
 import { sourceRefs, type Source } from "./topic-memory.ts";
+import { VALID_COVERS } from "./wiki-kb.ts";
 
 export interface LibraryWikiMeta {
   bookId: string;
@@ -29,6 +30,7 @@ export interface LibraryMaterial {
   refs: Source[];
   evidence: LibraryMaterial[];
   documentId?: string;
+  projectDecision?: boolean;
   summary?: string;
   wiki?: LibraryWikiMeta;
 }
@@ -80,7 +82,8 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
     d.book_id,d.page_slug,d.page_order,d.summary,
     b.slug AS book_slug,b.title AS book_title,b.cover AS book_cover,b.index_document_id AS book_index_id,b.status AS book_status,
     c.content,t.bot_id AS writer,
-    json_extract(d.source_json,'$.actor') actor,json_extract(d.source_json,'$.generatedBy') generator
+    json_extract(d.source_json,'$.actor') actor,json_extract(d.source_json,'$.generatedBy') generator,
+    json_extract(d.source_json,'$.origin') original_source
     FROM memory_documents d JOIN memory_content c ON c.document_id=d.id
     LEFT JOIN kb_books b ON b.id=d.book_id
     LEFT JOIN tool_calls t ON t.id=json_extract(d.source_json,'$.callId')
@@ -107,7 +110,7 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
           bookId: String(doc.book_id),
           bookSlug: String(doc.book_slug ?? doc.book_id),
           bookTitle: String(doc.book_title ?? doc.title),
-          ...(doc.book_cover ? { cover: String(doc.book_cover) as LibraryCover } : {}),
+          ...(doc.book_cover && VALID_COVERS.has(String(doc.book_cover) as LibraryCover) ? { cover: String(doc.book_cover) as LibraryCover } : {}),
           documentId: docId,
           pageSlug: String(doc.page_slug ?? docId),
           pageOrder: Number(doc.page_order ?? 0),
@@ -124,6 +127,8 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
       refs: [],
       evidence: [],
       documentId: docId,
+      // Manual edits clear generatedBy, but the original project boundary still applies.
+      projectDecision: decisions || doc.original_source === "nexagent-decisions",
       summary: String(doc.summary ?? ""),
       ...(wiki ? { wiki } : {}),
     });
@@ -139,14 +144,15 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
         LEFT JOIN conversations c ON c.id=COALESCE(a.conversation_id,e.conversation_id)
         WHERE a.deleted_at IS NOT NULL OR c.status='deleted')
     ORDER BY m.updated_at DESC,m.id`, store.workspace, store.owner);
+  const readableNames = (topicId: string) =>
+    personal.access.readableBots(topicId).flatMap(key => names.has(key) ? [names.get(key)!] : []);
   const entries = new Map<string, LibraryMaterial>();
   for (const row of rows) {
     const botId = String(row.bot_id), id = String(row.id);
     if (!personal.rowValid(botId, row)) continue;
     const shared = row.topic_owner === "user";
     const restricted = row.topic_sensitivity === "restricted" || row.sensitivity === "restricted";
-    const assistants = !shared ? [names.get(botId)!] : restricted
-      ? personal.access.readers(id).flatMap(key => names.has(key) ? [names.get(key)!] : []) : [];
+    const assistants = !shared ? [names.get(botId)!] : restricted ? readableNames(id) : [];
     const item: MemoryLibraryItem = {
       id: `memory:${id}`, kind: row.kind === "topic" ? "topic" : row.kind === "experience" ? "experience" : "fact",
       title: String(row.title), content: String(row.content), updatedAt: Number(row.updated_at),
@@ -167,8 +173,8 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
       stale.add(String(link.topic_id)); continue;
     }
     if (fact.item.scope === "restricted" && topic.item.scope !== "restricted") {
+      if (topic.item.scope === "workspace") topic.item.assistants = readableNames(String(link.topic_id));
       topic.item.scope = "restricted";
-      topic.item.assistants = [];
     }
     topic.evidence.push(fact);
     topic.item.evidence.push({ content: fact.item.content, origin: fact.item.origin as MemoryEvidence["origin"],

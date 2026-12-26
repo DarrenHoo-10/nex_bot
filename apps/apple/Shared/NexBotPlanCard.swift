@@ -9,12 +9,13 @@ struct NexBotPlanCard: View {
     var onDecide: (@MainActor (Bool) async throws -> Void)? = nil
     var onStop: (@MainActor () async throws -> Void)? = nil
     var onError: ((String) -> Void)? = nil
+    var isKeyboardPrimary = false
 
     var body: some View {
         Group {
             switch plan.status {
             case .waiting:
-                WaitingPlanCard(plan: plan, onDecide: onDecide, onError: onError)
+                WaitingPlanCard(plan: plan, onDecide: onDecide, onError: onError, isKeyboardPrimary: isKeyboardPrimary)
             case .running:
                 RunningPlanCard(plan: plan, onStop: onStop, onError: onError)
             case .done, .stopped, .rejected, .failed:
@@ -26,13 +27,10 @@ struct NexBotPlanCard: View {
 }
 
 private enum PlanPalette {
-    static let doneFill = Theme.done
-    static let onDone = Theme.onDone
-    static let inkPrimary = Theme.ink
-    static let onInkPrimary = Theme.onInk
+    static let doneFill = Theme.brandSoft
     static let summaryBackground = Theme.assistantBubble
     static let cardBackground = Theme.card
-    static let stoppedMark = Theme.dynamic(light: 0x504F4A, dark: 0xB3B1A9, lightAlpha: 0.70, darkAlpha: 0.70)
+    static let stoppedFill = Theme.sidebarAccent
 }
 
 // MARK: - Waiting
@@ -41,6 +39,7 @@ private struct WaitingPlanCard: View {
     let plan: NexBotPlan
     let onDecide: (@MainActor (Bool) async throws -> Void)?
     let onError: ((String) -> Void)?
+    let isKeyboardPrimary: Bool
     @State private var deciding: Bool? = nil // true = allow, false = reject
     @State private var localError: String?
 
@@ -49,7 +48,7 @@ private struct WaitingPlanCard: View {
             title: plan.title,
             timer: nil,
             statusText: "等你批准",
-            statusColor: Theme.brandInk,
+            statusColor: Theme.approval,
             statusWeight: .medium,
             steps: plan.steps
         ) {
@@ -76,6 +75,18 @@ private struct WaitingPlanCard: View {
                 }
             }
         }
+        #if os(macOS)
+        .background {
+            if isKeyboardPrimary, onDecide != nil {
+                ApprovalKeys { allow in
+                    guard deciding == nil else { return false }
+                    decide(allow)
+                    return true
+                }
+                .id([plan.approvalID, plan.argumentHash])
+            }
+        }
+        #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nexbot-plan-waiting")
     }
@@ -91,26 +102,43 @@ private struct WaitingPlanCard: View {
         .foregroundStyle(Theme.muted)
     }
 
+    private func actionLabel(allow: Bool) -> some View {
+        let color = allow ? Theme.primaryForeground : Theme.muted
+        return HStack(spacing: 5) {
+            Text(allow ? "批准" : "拒绝")
+                .font(Theme.font(13, weight: allow ? .semibold : .medium))
+            #if os(macOS)
+            if isKeyboardPrimary {
+                Text(allow ? "↩" : "Esc")
+                    .font(Theme.font(12))
+                    .opacity(0.7)
+            }
+            #endif
+        }
+        .foregroundStyle(color)
+        .opacity(deciding == allow ? 0 : 1)
+        .overlay {
+            if deciding == allow {
+                ProgressView().controlSize(.small).tint(color)
+            }
+        }
+        .padding(.horizontal, allow ? 14 : 12)
+        .frame(height: 32)
+        .accessibilityLabel(allow ? "批准" : "拒绝")
+    }
+
     private var actionButtons: some View {
         HStack(spacing: 8) {
             Button { decide(false) } label: {
-                Text(deciding == false ? "正在拒绝…" : "拒绝")
-                    .font(Theme.font(13, weight: .medium))
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 12)
-                    .frame(height: 32)
+                actionLabel(allow: false)
                     .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
             .buttonStyle(TonePressStyle(.button, expandTarget: true))
             .disabled(deciding != nil || onDecide == nil)
 
             Button { decide(true) } label: {
-                Text(deciding == true ? "正在批准…" : "批准")
-                    .font(Theme.font(13, weight: .semibold))
-                    .foregroundStyle(PlanPalette.onInkPrimary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 32)
-                    .background(PlanPalette.inkPrimary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                actionLabel(allow: true)
+                    .background(Theme.primary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
             .buttonStyle(TonePressStyle(.button, expandTarget: true))
@@ -244,7 +272,7 @@ private struct EndedPlanCard: View {
                         Text("\(plan.steps.count) 步")
                             .monospacedDigit()
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .rotationEffect(.degrees(open ? 180 : 0))
                     }
                     .font(Theme.font(13))
@@ -254,8 +282,8 @@ private struct EndedPlanCard: View {
                 .padding(.trailing, 12)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
-                .background(PlanPalette.summaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(PlanPalette.summaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .chatPress(.row)
             .accessibilityValue(open ? "已展开" : "已收起")
@@ -279,26 +307,22 @@ private struct EndedPlanCard: View {
         let fill: Color = switch plan.status {
         case .done: PlanPalette.doneFill
         case .failed: Theme.danger
-        case .rejected, .stopped, .waiting, .running: PlanPalette.stoppedMark
+        case .rejected, .stopped, .waiting, .running: PlanPalette.stoppedFill
         }
         return ZStack {
             Circle().fill(fill)
             switch plan.status {
             case .done:
                 Image(systemName: "checkmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(PlanPalette.onDone)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.done)
             case .rejected:
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(PlanPalette.onDone)
-            case .failed:
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Color.white)
-                    .frame(width: 7, height: 7)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
             default:
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(PlanPalette.onDone)
+                    .fill(plan.status == .failed ? Theme.onDanger : Theme.muted)
                     .frame(width: 7, height: 7)
             }
         }
@@ -362,7 +386,7 @@ private struct PlanCardShell<Footer: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: PlanPalette.cardBackground)
+        .cardSurface(RoundedRectangle(cornerRadius: 12, style: .continuous), fill: PlanPalette.cardBackground)
     }
 }
 
@@ -420,12 +444,12 @@ private struct PlanStepMark: View {
             case .done:
                 Circle().fill(PlanPalette.doneFill)
                 Image(systemName: "checkmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(PlanPalette.onDone)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.done)
             case .running:
                 cometRing
                 Text("\(number)")
-                    .font(Theme.font(11, weight: .semibold).monospacedDigit())
+                    .font(Theme.font(12, weight: .semibold).monospacedDigit())
                     .foregroundStyle(Theme.foreground)
             case .todo:
                 Circle()
@@ -433,11 +457,10 @@ private struct PlanStepMark: View {
             case .failed:
                 Circle().fill(Theme.danger)
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(Color.white)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.onDanger)
             case .stopped:
-                Circle()
-                    .strokeBorder(Theme.muted.opacity(0.65), lineWidth: 1.5)
+                Circle().fill(PlanPalette.stoppedFill)
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(Theme.muted)
                     .frame(width: 7, height: 7)
@@ -452,25 +475,38 @@ private struct PlanStepMark: View {
             Circle()
                 .strokeBorder(Theme.foreground.opacity(0.5), lineWidth: 2)
         } else {
-            TimelineView(.animation) { context in
-                let angle = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.1) / 1.1 * 360
-                ZStack {
-                    Circle().strokeBorder(Theme.foreground.opacity(0.08), lineWidth: 2)
-                    Circle()
-                        .strokeBorder(
-                            AngularGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0.0),
-                                    .init(color: .clear, location: 0.22),
-                                    .init(color: Theme.foreground.opacity(0.32), location: 0.70),
-                                    .init(color: Theme.foreground, location: 1.0),
-                                ],
-                                center: .center
-                            ),
-                            lineWidth: 2
-                        )
-                        .rotationEffect(.degrees(angle))
-                }
+            CometRing()
+        }
+    }
+}
+
+/// The running step's comet ring, turned by the render server.
+private struct CometRing: View {
+    @Environment(\.self) private var environment
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let size: CGFloat = 22
+        let ink = Theme.foreground.resolve(in: environment).cgColor
+        ZStack {
+            Circle().strokeBorder(Theme.foreground.opacity(0.08), lineWidth: 2)
+            AgentLoopArtwork(id: "comet:\(scheme == .dark)", size: size) {
+                let box = CGRect(x: 0, y: 0, width: size, height: size)
+                let comet = CAGradientLayer()
+                comet.type = .conic
+                comet.bounds = box
+                comet.startPoint = CGPoint(x: 0.5, y: 0.5)
+                comet.endPoint = CGPoint(x: 1, y: 0.5)
+                comet.colors = [0, 0, 0.32, 1].map { ink.copy(alpha: $0) ?? ink }
+                comet.locations = [0, 0.22, 0.70, 1]
+                let ring = CAShapeLayer()
+                ring.frame = box
+                ring.path = CGPath(ellipseIn: box.insetBy(dx: 1, dy: 1), transform: nil)
+                ring.fillColor = nil
+                ring.strokeColor = CGColor(gray: 0, alpha: 1)
+                ring.lineWidth = 2
+                comet.mask = ring
+                return [AgentLoopArtwork.Track(layer: comet, period: 1.1) { .init(angle: $0 / 1.1 * 360) }]
             }
         }
     }

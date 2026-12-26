@@ -1,15 +1,27 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
-import { expireCallDetails, isCallRetention, sameDurableHistory, sameHistory, type HistoryWindow } from "./workspace-sync";
+import { useEventCallback } from "./use-event-callback";
+import { canAppendHistory, expireCallDetails, isCallRetention, isExplicitRewindEvent, isOlderSync, isPrivacyUpdate, mergeHistoryMessages, PRIVACY_CHANGE, refreshHistory, reuseWorkspaceRows, sameDurableHistory, sameHistory, syncWorkspaceId, type HistoryWindow } from "./workspace-sync";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
+import { ReminderReview } from "./KnowledgeReminders";
 import { AssistantActionDialog } from "./components/AssistantActions";
+import { ModalLayer } from "./ui/modal-layer";
 import { MemoryUpdateDetail, type MemoryUpdateNotice } from "./components/MemoryUpdateDetail";
+import { useComposerAutosize } from "./cli-agents/composer-autosize";
 import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
-import { GroupWorkspace } from "./groups";
+import { BotTeamSettings } from "./cli-agents/BotTeamSettings";
+import { DictationButton } from "./dictation/DictationButton";
+import "./groups.css";
+import { activeMemberName, answerCollaboration, CollaborationContext, contactJobs, contactLines, decideCollaboration, isDecisionConflict, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
+import type { BotCollaboration } from "../../shared/bot-collaboration";
+import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
+import { JobSplitCard, KeptBotCard } from "./components/JobSplitCard";
+import { freeLook, JobSplitContext, type JobSplitStore } from "./job-splits";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent as ReactFocusEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { isTextInput } from "./ui/keep-keyboard";
 import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -20,7 +32,7 @@ import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText
 import type { ChatPreviewTarget } from "./components/FileContent";
 import { isChatFilePath } from "../../shared/chat-file-formats";
 import { canPreviewFile, parseFileRef, type FileRef } from "../../shared/cli-files";
-import { isCliKey, type CliSessionKey } from "../../shared/cli-agents";
+import { isCliKey, parseSentAnnotations, type CliSessionKey } from "../../shared/cli-agents";
 import { syncAndroidCliNotifyPreference } from "./cli-agents/notifications";
 import { fileAwareUrlTransform, remarkFileRefs, remarkWindowsPaths } from "./markdown-file-refs";
 import { HtmlPreview } from "./components/HtmlPreview";
@@ -30,20 +42,22 @@ import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES, chatArchiveMime, chatA
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
-import { agentModeAvailable, api, desktop, modelName, modelStatusBanner, openJob, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelRight, Sparkles, Square, X } from "lucide-react";
+import { agentModeAvailable, api, desktop, getSessionAuthVersion, modelName, modelStatusBanner, openJob, reportSuspectedAuthFailure, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type JobSplit, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
-import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope } from "./local-content-cache";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope, scheduleWorkspaceSnapshot } from "./local-content-cache";
 import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "./idle-gate";
-import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsCategory } from "./panels";
-import { ProviderSettings } from "./ProviderSettings";
+import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, type SettingsCategory } from "./panel-controls";
 import { AvatarPicker, UserAvatarPicker } from "./components/AvatarPicker";
 import { UserAvatarProvider } from "./components/UserAvatar";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
+import { ExternalDeviceMenu } from "./components/ExternalDeviceMenu";
+import { isExternalBotPlatform, isExternalSignalLive, type ExternalBotPlatform } from "../../shared/external-bots";
 import { appearanceOf, firstCreatedBotId } from "./avatars/appearance";
 import { AgentAvatar as Avatar, ThinkingAvatar } from "./components/AgentAvatar";
 import { OnboardingChecklist } from "./components/OnboardingChecklist";
+import { ExternalBotDialog } from "./components/ExternalBotDialog";
 import type { TodoItem } from "../../shared/personal-todos";
 import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
 import { todoListRevision, useTodoCache, type TodoVersion } from "./todo/todo-api";
@@ -51,11 +65,14 @@ import { StatsCacheContext, useStatsCache } from "./cli-agents/stats-cache";
 import { DailyTodoPanel } from "./todo/DailyTodoPanel";
 import { InspectorTodos, TodoCard, type TodoLink, type TodoNavigation } from "./todo/TodoSurfaces";
 import { OPEN_GENERAL_SETTINGS_EVENT, PixelCompanions } from "./components/PixelCompanions";
-import { TodoWorkspace } from "./todo/TodoWorkspace";
-import { MemoryLibrary } from "./MemoryLibrary";
+import "./todo/todo-attachments.css";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
+import { isAndroidPhotoTraySupported, PhotoTray } from "./components/PhotoTray";
 import { MePage } from "./components/MePage";
 import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
+import { WaitingTray } from "./components/WaitingTray";
+import { submitErrorResult, useWaitingQueue, type LiveAgentWaitingFeed } from "./cli-agents/use-waiting-queue";
+import { findWaitingItemForTarget, shouldFetchAgentWaiting, type WaitingQueueItem } from "./cli-agents/waiting-queue";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import { ModeSwitch } from "./components/ModeSwitch";
 import { WorkspaceAccount, type ThemePreference } from "./components/WorkspaceAccount";
@@ -88,16 +105,18 @@ import { monoTool, StepMark, ThinkingRow, toolIcon } from "./components/ToolStep
 import { AgentScreen } from "./components/AgentScreen";
 import { AskCards, type AskActions } from "./components/AskCards";
 import type { TaskAsk } from "../../shared/task-asks";
-import { SelectionBar } from "./components/SelectionBar";
+import { AnnotatedMessage } from "./cli-agents/AnnotatedMessage";
+import { SentDetailsPill } from "./cli-agents/UserMessageContent";
+import type { Note } from "./cli-agents/WorkbenchReview";
+import { ComposerNotesControl, formatNotesForSend } from "./components/ComposerNotes";
 import { CodeBlock, DiffBlock } from "./ui/code-block";
 import { looksLikePatch, parsePatch } from "./ui/text-diff";
 import { MessageReferences, type ReferenceActions } from "./components/MessageReferences";
 import type { TaskReferences } from "../../shared/task-references";
 import { companionState, companionLabels, type CompanionState } from "./avatars/appearance";
 import { BrandMark, LaunchMascot } from "./components/BrandMark";
-import { SecretCard } from "./components/SecretCards";
+import { OPEN_SECRETS_VAULT_EVENT, SecretCard } from "./components/SecretCards";
 import type { SecretCardView } from "../../shared/secrets";
-import { DictationButton } from "./dictation/DictationButton";
 import { ComposerControls } from "./components/ComposerControls";
 import { DocumentCard } from "./components/DocumentCard";
 import { replyLayout } from "./long-reply";
@@ -118,15 +137,27 @@ import { FailureNotice } from "./components/FailureNotice";
 import { publicTaskFailure } from "../../shared/public-errors";
 import { JobReportCard, type JobCardActions } from "./components/JobReportCard";
 import { copyText as writeCopyText } from "../lib/copy-text";
-import { findUnreadJumpTarget, mediaFilesFromClipboard, optimisticOutgoing, SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
+import { filesFromClipboard, findUnreadJumpTarget, optimisticOutgoing, SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD, shouldShowScrollToBottom, transcriptMessageKey, withPendingOptimistic, withoutCommittedStreaming, type UnreadJumpTarget } from "./transcript-session";
 import { ComputerPreviewEntry } from "./computer-preview/ComputerPreviewEntry";
-import { ComputerPreviewViewer } from "./computer-preview/ComputerPreviewViewer";
 import { findActiveComputerTask, type ActiveComputerTaskTarget } from "./computer-preview/state";
 import { isComputerPreviewSupported } from "./computer-preview/stream";
 
 // Agent mode pulls in the terminal stack, so it loads only when opened.
 const agentSection = agentModeAvailable;
 const CliAgentsWorkspace = lazy(() => import("./cli-agents/CliAgentsWorkspace").then((module) => ({ default: module.CliAgentsWorkspace })));
+
+const loadSettings = () => import("./panels");
+const loadTodos = () => import("./todo/TodoWorkspace");
+const loadLibrary = () => import("./MemoryLibrary");
+const ProviderSettings = lazy(() => import("./ProviderSettings").then(module => ({ default: module.ProviderSettings })));
+const SettingsPage = lazy(() => loadSettings().then(module => ({ default: module.SettingsPage })));
+const TodoWorkspace = lazy(() => loadTodos().then(module => ({ default: module.TodoWorkspace })));
+const MemoryLibrary = lazy(() => loadLibrary().then(module => ({ default: module.MemoryLibrary })));
+const JobSplitPanel = lazy(() => import("./components/JobSplitPanel").then(module => ({ default: module.JobSplitPanel })));
+const BotCollaborationPanel = lazy(() => import("./components/BotCollaborationPanel").then(module => ({ default: module.BotCollaborationPanel })));
+const GroupWorkspace = lazy(() => import("./groups").then(module => ({ default: module.GroupWorkspace })));
+const ComputerPreviewViewer = lazy(() => import("./computer-preview/ComputerPreviewViewer").then(module => ({ default: module.ComputerPreviewViewer })));
+const WaitingSheet = lazy(() => import("./cli-agents/WaitingSheet"));
 
 const terminal = ["succeeded", "failed", "cancelled", "rejected"];
 const EMPTY_TOPICS: FinanceTopic[] = [];
@@ -147,7 +178,7 @@ const formatDay = (value: RecordRow[string]) => {
 
 function AgentPolicyEditor({ bot, close, save }: { bot: RecordRow; close: () => void; save: (tools: string[]) => Promise<unknown> }) {
   const [tools, setTools] = useState<string[]>(JSON.parse(str(bot.policy_json) || "{}").tools ?? []);
-  const labels: Record<string, string> = { "html.render": "展示交互内容", "image.models": "查看生图模型", "image.generate": "按需生成图片", "memory.search": "检索自身与共享记忆", "memory.reflect": "综合记忆并引用来源", "memory.read": "读取自身与共享记忆", "memory.write": "维护自身私有记忆", "memory.delete": "撤回自身私有记忆", "memory.forget": "彻底遗忘相关原文与副本", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "查看自己的计划", "routine.save": "安排或修改自己的计划", "routine.toggle": "暂停或恢复自己的计划", "routine.run": "立即运行自己的计划", "routine.delete": "删除自己的定时任务", "agent.directory": "读取 Agent 公开目录", "agent.delegate": "联系同伴", "agent.create": "按指示招募新同伴", "agent.update": "按指示更新同伴资料", "user.avatar": "按指示更换我的头像", "device.list": "查看已授权设备目录", "device.read": "读取已授权设备文件", "device.exec": "执行设备终端命令", "device.inventory": "识别设备与在线状态", "device.info": "读取设备系统信息", "device.computer": "使用获准的电脑窗口", "connector.list": "查看可用连接器", "connector.tools": "查看连接器工具", "connector.call": "调用连接器工具", "attachment.read": "读取对话附件" };
+  const labels: Record<string, string> = { "html.render": "展示交互内容", "image.models": "查看生图模型", "image.generate": "按需生成图片", "memory.search": "检索自身与共享记忆", "memory.reflect": "综合记忆并引用来源", "memory.read": "读取自身与共享记忆", "memory.write": "维护自身私有记忆", "memory.delete": "撤回自身私有记忆", "memory.forget": "彻底遗忘相关原文与副本", "tool.search": "查询工具", "todo.list": "查看待办", "todo.save": "保存待办", "todo.delete": "删除待办", "routine.list": "查看自己的计划", "routine.save": "安排或修改自己的计划", "routine.toggle": "暂停或恢复自己的计划", "routine.run": "立即运行自己的计划", "routine.delete": "删除自己的定时任务", "agent.directory": "读取助手公开目录", "agent.delegate": "联系同伴", "agent.create": "按指示招募新同伴", "agent.update": "按指示更新同伴资料", "user.avatar": "按指示更换我的头像", "device.list": "查看已授权设备目录", "device.read": "读取已授权设备文件", "device.exec": "执行设备终端命令", "device.inventory": "识别设备与在线状态", "device.info": "读取设备系统信息", "device.computer": "使用获准的电脑窗口", "connector.list": "查看可用连接器", "connector.tools": "查看连接器工具", "connector.call": "调用连接器工具", "attachment.read": "读取对话附件" };
   return <><div className="modal-heading"><h2>{bot.name} 的工具权限</h2><button aria-label="关闭" onClick={close}><X size={18}/></button></div><form onSubmit={(event) => { event.preventDefault(); void save(tools); }}><div className="policy-grid">{Object.entries(labels).map(([action, label]) => <label className="check-field" key={action}><input type="checkbox" checked={universalActions.some(tool => tool === action) || tools.includes(action)} disabled={universalActions.some(tool => tool === action)} onChange={(event) => setTools((current) => event.target.checked ? [...current, action] : current.filter((tool) => tool !== action))}/>{label}</label>)}</div><div className="actions"><button className="primary">保存</button><button type="button" onClick={close}>取消</button></div></form></>;
 }
 
@@ -365,8 +396,10 @@ function historyWindowPath(bot: string, conversation: string | undefined, cursor
 const latestCursor = (at = Date.now()): HistoryCursor => ({ before: Number.MAX_SAFE_INTEGER, at });
 const afterMessage = (last: RecordRow | undefined): HistoryCursor => ({ after: Number(last?.seq ?? 0), at: Number(last?.created_at ?? 0) });
 
+const EXTERNAL_REPLY_WAIT_MS = 3 * 60_000;
+
 function NexBotProcessingRow({ bot, bots, phrase }: { bot?: RecordRow; bots: RecordRow[]; phrase: string }) {
-  const name = str(bot?.name) || "Agent";
+  const name = str(bot?.name) || "助手";
   const appearance = appearanceOf(bot, firstCreatedBotId(bots));
   return (
     <article className="message assistant processing-message">
@@ -422,9 +455,9 @@ function AgentSendAction({ store, showStop, stopDisabled, sendDisabled, hasPaylo
     ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={stopDisabled} onClick={onStop}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
     : <button className="send" aria-label="发送消息" disabled={sendDisabled || (!hasText && !hasPayload)} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>;
 }
-function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layoutKey, running, placeholder, onChange, onPaste, onSubmit, onDragOver, onDrop, fileInput, beforeField, afterField }: {
+function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layoutKey, running, placeholder, onChange, onPaste, onFocus, onSubmit, onDragOver, onDrop, fileInput, beforeField, afterField }: {
   store: DraftStore; draftKey: string; composerRef: RefObject<HTMLTextAreaElement | null>; peers: RecordRow[]; allBots: RecordRow[]; layoutKey: string;
-  running: boolean; placeholder: string; onChange: (value: string) => void; onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+  running: boolean; placeholder: string; onChange: (value: string) => void; onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void; onFocus?: () => void;
   onSubmit: (event: FormEvent) => void; onDragOver: (event: DragEvent<HTMLFormElement>) => void; onDrop: (event: DragEvent<HTMLFormElement>) => void;
   fileInput: ReactNode; beforeField: ReactNode; afterField: ReactNode;
 }) {
@@ -438,35 +471,7 @@ function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layou
       : current);
   }, [draftKey, store]);
   const imeEndedAt = useRef(0);
-  const lastWidthRef = useRef(-1);
-  const mountedDraftRef = useRef(false);
-  const fit = useCallback(() => {
-    const field = composerRef.current;
-    if (!field) return;
-    field.style.height = "auto";
-    if (field.scrollHeight > 0) field.style.height = `${Math.min(140, field.scrollHeight)}px`;
-  }, [composerRef]);
-  // Keep ResizeObserver and resize listeners across keystrokes instead of rebuilding them per character.
-  useLayoutEffect(() => {
-    const field = composerRef.current;
-    if (!field) return;
-    lastWidthRef.current = field.parentElement?.clientWidth ?? -1;
-    fit();
-    const onParentResize = () => {
-      const width = field.parentElement?.clientWidth ?? -1;
-      if (width > 0 && width === lastWidthRef.current) return;
-      lastWidthRef.current = width;
-      fit();
-    };
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onParentResize) : null;
-    if (observer && field.parentElement) observer.observe(field.parentElement);
-    window.addEventListener("resize", fit);
-    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
-  }, [composerRef, fit, layoutKey]);
-  useLayoutEffect(() => {
-    if (!mountedDraftRef.current) { mountedDraftRef.current = true; return; }
-    fit();
-  }, [draft, fit]);
+  useComposerAutosize(composerRef, draft, layoutKey, "parent");
   const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
   const matchingPeers = atMatch && !atDismissed ? peers.filter((p) => str(p.name).toLowerCase().includes(atMatch[1].toLowerCase())) : [];
   const atIndex = atCurrent && atState.index < matchingPeers.length ? atState.index : 0;
@@ -477,28 +482,37 @@ function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layou
     composerRef.current?.focus();
   };
   return <>
-    {matchingPeers.length > 0 ? <div className="at-menu" role="listbox" aria-label="提及同伴 Agent">{matchingPeers.map((peer, index) => <button type="button" key={str(peer.id)} className={index === atIndex ? "selected" : ""} onMouseDown={(e) => { e.preventDefault(); applyMention(str(peer.name)); }}><Avatar bot={peer} allBots={allBots} size={28}/><div><strong>@{peer.name}</strong><span>{str(peer.instructions) || "同伴 Agent"}</span></div></button>)}</div> : null}
+    {matchingPeers.length > 0 ? <div className="at-menu" role="listbox" aria-label="提及同伴助手">{matchingPeers.map((peer, index) => <button type="button" key={str(peer.id)} className={index === atIndex ? "selected" : ""} onMouseDown={(e) => { e.preventDefault(); applyMention(str(peer.name)); }}><Avatar bot={peer} allBots={allBots} size={28}/><div><strong>@{peer.name}</strong><span>{str(peer.instructions) || "同伴助手"}</span></div></button>)}</div> : null}
     {fileInput}
     <form className="composer conversation-input message-composer glass" data-running={running ? "1" : undefined} onSubmit={onSubmit} onDragOver={onDragOver} onDrop={onDrop}>
       {beforeField}
-      <textarea ref={composerRef} aria-label="发送给 Agent 的消息" placeholder={placeholder} value={draft} onChange={(e) => onChange(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={onPaste} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex + 1) % matchingPeers.length, dismissed: false }); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex - 1 + matchingPeers.length) % matchingPeers.length, dismissed: false }); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtState({ draftKey, revision, index: 0, dismissed: true }); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
+      <textarea ref={composerRef} aria-label="发送给助手的消息" placeholder={placeholder} value={draft} onChange={(e) => onChange(e.target.value)} onFocus={onFocus} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={onPaste} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex + 1) % matchingPeers.length, dismissed: false }); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtState({ draftKey, revision, index: (atIndex - 1 + matchingPeers.length) % matchingPeers.length, dismissed: false }); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtState({ draftKey, revision, index: 0, dismissed: true }); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
       {afterField}
     </form>
   </>;
 }
 
 export function AgentDesktop() {
-  const { status: accountStatus, logout } = useAccount();
+  const { status: accountStatus, logout, updateNickname, syncUserProfile } = useAccount();
   if (accountStatus?.sessionId && !localCacheScope()) restoreLocalCacheScope(accountStatus.sessionId);
   const [state, setState] = useState<State>();
   const [serverStateLoaded, setServerStateLoaded] = useState(false);
   const [groupSelection, setGroupSelection] = useState<{ id?: string; seq?: number }>({});
-  const [page, setPage] = useState(() => {
+  const [page, changePage] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("settings") === "feishu" || params.get("settings") === "team" || params.get("settings") === "stats" || params.get("stats") === "1") return "settings";
     if ((params.get("workspace") === "nexagent-review" || params.get("page") === "cli") && agentSection) return "cli";
     return "agent";
   });
+  const libraryLeave = useRef<((leave: () => void) => void) | undefined>(undefined);
+  const guardLibraryLeave = useCallback((action: () => void) => {
+    if (libraryLeave.current) libraryLeave.current(action);
+    else action();
+  }, []);
+  const setPage = useCallback<typeof changePage>(next => {
+    if (next !== "library" && libraryLeave.current) libraryLeave.current(() => changePage(next));
+    else changePage(next);
+  }, []);
   const showComposerPets = page === "agent";
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -516,7 +530,8 @@ export function AgentDesktop() {
   const [settingsReturnSidebar, setSettingsReturnSidebar] = useState(false);
   const [meSheetOpen, setMeSheetOpen] = useState(false);
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
-  const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
+  const [secretFocusTarget, setSecretFocusTarget] = useState<{ itemId: string | null; nonce: number }>({ itemId: null, nonce: 0 });
+  const enterSettings = useEventCallback((category?: SettingsCategory, statsDate: string | null = null) => {
     // A heatmap date belongs to this navigation, not the next visit to Settings.
     setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
     const enteringFromOutside = page !== "settings";
@@ -532,16 +547,38 @@ export function AgentDesktop() {
       setSettingsDetailOpen(false);
       setSettingsDirectOpen(false);
     }
-    setPage("settings");
+    changePage("settings");
     setSidebarOpen(false);
-  };
+  });
+  const openSettings = useEventCallback((category?: SettingsCategory, statsDate: string | null = null) => {
+    guardLibraryLeave(() => enterSettings(category, statsDate));
+  });
+  const openLibrarySettings = useEventCallback(() => openSettings("library"));
   const openStatsDate = (date: string) => openSettings("stats", date);
   const openGeneralRef = useRef(() => {});
   openGeneralRef.current = () => openSettings("general");
+  const openSecretsVaultRef = useRef<(itemId?: string | null) => void>(() => {});
+  openSecretsVaultRef.current = (itemId?: string | null) => {
+    guardLibraryLeave(() => {
+      setSecretFocusTarget((current) => ({ itemId: itemId ?? null, nonce: current.nonce + 1 }));
+      enterSettings("secrets");
+    });
+  };
+  const openSecretsVault = useCallback((itemId?: string | null) => {
+    openSecretsVaultRef.current(itemId);
+  }, []);
   useEffect(() => {
     const onOpenGeneral = () => openGeneralRef.current();
+    const onOpenSecretsVault = (event: Event) => {
+      const itemId = (event as CustomEvent<{ itemId?: string | null }>).detail?.itemId ?? null;
+      openSecretsVaultRef.current(itemId);
+    };
     window.addEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
-    return () => window.removeEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
+    window.addEventListener(OPEN_SECRETS_VAULT_EVENT, onOpenSecretsVault);
+    return () => {
+      window.removeEventListener(OPEN_GENERAL_SETTINGS_EVENT, onOpenGeneral);
+      window.removeEventListener(OPEN_SECRETS_VAULT_EVENT, onOpenSecretsVault);
+    };
   }, []);
   const closeSettings = useCallback(() => {
     const nextPage = settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage;
@@ -560,9 +597,9 @@ export function AgentDesktop() {
     setSettingsDetailOpen(true);
     setSettingsDirectOpen(false);
   };
-  const [botId, setBotId] = useState(localStorage.getItem("nexbot.selectedAgent") ?? "");
+  const [botId, setBotId] = useState(() => localStorage.getItem("nexbot.selectedAgent") ?? "");
   // The mounted UI belongs to this login, not to the current Core process or disk cache generation.
-  const workspaceScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId]);
+  const workspaceScope = JSON.stringify([accountStatus?.sessionId, syncWorkspaceId(state?.sync)]);
   const [cacheGeneration, setCacheGeneration] = useState(0);
   const viewCacheScope = `${workspaceScope}:${cacheGeneration}`;
   // A successful create returns only the ID. Preview the submitted identity until
@@ -586,8 +623,6 @@ export function AgentDesktop() {
   const topics = topicCatalog.scope === workspaceScope && topicCatalog.botId === botId ? topicCatalog.topics : EMPTY_TOPICS;
   const currentSyncKey = state?.sync ? JSON.stringify([state.sync.cursor, state.sync.revision ?? null]) : "";
   const [olderEnd,setOlderEnd] = useState(false);
-  const [editInput,setEditInput] = useState<string>();
-  const editDrafts = useRef(new Map<string, string>());
   const replyJobDrafts = useRef(new Map<string, { id: string; title: string }>());
   const draftRevisions = useRef(new Map<string, number>());
   const bumpDraftRevision = (key: string) => {
@@ -612,16 +647,16 @@ export function AgentDesktop() {
   const [themePreference, setThemePreference] = useState(readThemePreference);
   const systemDark = useSystemDark();
   const dark = themePreference === "dark" || (themePreference === "system" && systemDark);
-  const chooseTheme = (next: ThemePreference, origin?: { x: number; y: number }) => {
+  const chooseTheme = useCallback((next: ThemePreference, origin?: { x: number; y: number }) => {
     if (next === themePreference) return;
     const nextDark = next === "dark" || (next === "system" && systemDark);
     if (nextDark === dark) { setThemePreference(next); return; }
     revealTheme(() => setThemePreference(next), origin);
-  };
+  }, [themePreference, systemDark, dark]);
   const [sidebarOpen, setSidebarOpen] = useState(() => page === "agent" && !window.matchMedia("(min-width: 721px)").matches);
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
-  const toggleRail = () => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; });
+  const toggleRail = useCallback(() => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; }), []);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey)) return;
@@ -634,14 +669,18 @@ export function AgentDesktop() {
   }, [wide, page]);
   // Desktop has no 我的 page: its account menu lives at the bottom of the sidebar.
   useEffect(() => { if (wide && page === "me") setPage("agent"); }, [wide, page]);
+  useEffect(() => {
+    if (state?.userProfile) syncUserProfile?.(state.userProfile);
+  }, [state?.userProfile, syncUserProfile]);
   useEffect(() => { if (wide && meSheetOpen) setMeSheetOpen(false); }, [wide, meSheetOpen]);
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
+  const [photoTrayOpen, setPhotoTrayOpen] = useState(false);
   const [draftPreview, setDraftPreview] = useState<{ src: string; label: string; kind: "image" | "video" }>();
   const [computerPreview, setComputerPreview] = useState<ActiveComputerTaskTarget | null>(null);
-  const [cliSessionTarget, setCliSessionTarget] = useState<{ key: CliSessionKey; nonce: number } | null>(null);
-  const attachmentDrafts = useRef(new Map<string, Attachment[]>()), pendingDrafts = useRef(new Map<string, PendingUpload[]>()), fileInput = useRef<HTMLInputElement>(null);
+  const [cliSessionTarget, setCliSessionTarget] = useState<{ key: CliSessionKey; nonce: number; fromNotification?: boolean } | null>(null);
+  const attachmentDrafts = useRef(new Map<string, Attachment[]>()), pendingDrafts = useRef(new Map<string, PendingUpload[]>()), fileInput = useRef<HTMLInputElement>(null), imageInput = useRef<HTMLInputElement>(null);
   const uploadRef = useRef<(files: FileList | readonly File[] | null) => Promise<void>>(async () => {});
   const uploading = pending.length > 0;
   const isLocalVideoFile = (file: File) => file.type.startsWith("video/") || isVideoFileName(file.name);
@@ -682,7 +721,7 @@ export function AgentDesktop() {
     try {
       const data = chatArchiveMime(item.file.name) ? undefined : await readFile(item.file);
       if (item.controller.signal.aborted) return;
-      const uploaded = data === undefined ? await uploadArchive(item) : await api<Attachment>("attachments", { botId, name: item.file.name.trim() || "截图.png", data }, item.controller.signal);
+      const uploaded = data === undefined ? await uploadArchive(item) : await api<Attachment>("attachments", { botId, name: item.file.name.trim() || (item.file.type.startsWith("image/") ? "截图.png" : "粘贴的文件"), data }, item.controller.signal);
       if (item.controller.signal.aborted) return;
       setPendingFiles(target, (pendingDrafts.current.get(target) ?? []).filter((entry) => entry.key !== item.key));
       const mime = uploaded.mime || item.file.type || "";
@@ -696,16 +735,20 @@ export function AgentDesktop() {
       setPendingFiles(target, (pendingDrafts.current.get(target) ?? []).map((entry) => entry.key === item.key ? { ...entry, error: userErrorText(error, "上传失败，请重试") } : entry));
     }
   };
+  const clearFileInputs = () => {
+    if (fileInput.current) fileInput.current.value = "";
+    if (imageInput.current) imageInput.current.value = "";
+  };
   const upload = async (files: FileList | readonly File[] | null) => {
     const list = files ? Array.from(files) : [];
     if (!list.length) return;
     const target = draftKey, current = attachmentDrafts.current.get(target) ?? [], waiting = pendingDrafts.current.get(target) ?? [];
-    if (current.length + waiting.length + list.length > 5) { setError("最多添加 5 个附件"); if (fileInput.current) fileInput.current.value = ""; return; }
-    if (list.some((file) => !file.size)) { setError("请选择非空文件"); if (fileInput.current) fileInput.current.value = ""; return; }
+    if (current.length + waiting.length + list.length > 5) { setError("最多添加 5 个附件"); clearFileInputs(); return; }
+    if (list.some((file) => !file.size)) { setError("请选择非空文件"); clearFileInputs(); return; }
     const oversized = list.find((file) => file.size > (chatArchiveMime(file.name) ? CHAT_ARCHIVE_MAX_BYTES : isLocalVideoFile(file) ? CLI_VIDEO_MAX_BYTES : CLI_IMAGE_MAX_BYTES));
     if (oversized) {
       setError(chatArchiveMime(oversized.name) ? "压缩包不能超过 100 MB" : isLocalVideoFile(oversized) ? "视频不能超过 25 MB" : "请选择 5 MB 以内的非空文件");
-      if (fileInput.current) fileInput.current.value = "";
+      clearFileInputs();
       return;
     }
     setError("");
@@ -713,22 +756,35 @@ export function AgentDesktop() {
     bumpDraftRevision(target);
     setPendingFiles(target, [...waiting, ...items]);
     await Promise.all(items.map((item) => uploadOne(target, item)));
-    if (fileInput.current) fileInput.current.value = "";
+    clearFileInputs();
   };
   uploadRef.current = upload;
   const pasteDrafts = useRef(new Map<string, PastedTextCard[]>());
   const [pasteCards, setPasteCards] = useState<PastedTextCard[]>([]);
   const [pastePreview, setPastePreview] = useState<PastedTextCard | null>(null);
+  const noteDrafts = useRef(new Map<string, Note[]>());
+  const [notes, setNotes] = useState<Note[]>([]);
+  const updateNotes = useCallback((next: Note[]) => {
+    const target = destination.current;
+    bumpDraftRevision(target);
+    if (next.length) noteDrafts.current.set(target, next);
+    else noteDrafts.current.delete(target);
+    setNotes(next);
+  }, []);
   const setPastes = (target: string, next: PastedTextCard[]) => {
     bumpDraftRevision(target);
     if (next.length) pasteDrafts.current.set(target, next);
     else pasteDrafts.current.delete(target);
     if (destination.current === target) setPasteCards(next);
   };
-  const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = mediaFilesFromClipboard(event.clipboardData);
+  const pasteFiles = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = filesFromClipboard(event.clipboardData);
     if (files.length) {
       event.preventDefault();
+      if (replyJob) {
+        setError("回复后台任务时不能附带文件");
+        return;
+      }
       void upload(files);
       return;
     }
@@ -811,9 +867,21 @@ export function AgentDesktop() {
   const [streaming, setStreaming] = useState<Array<{ taskId: string; text: string }>>([]);
   const [sendPinNonce, setSendPinNonce] = useState(0);
   const draftStore = useMemo(createDraftStore, []), setDraft = draftStore.set;
-  const [search, setSearch] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  // null closes directory search. An empty string keeps the focused field open.
+  const [search, setSearch] = useState<string | null>(null);
+  const directorySearchOpen = search !== null;
+  useEffect(() => {
+    if (!wide && !sidebarOpen) setSearch(null);
+  }, [wide, sidebarOpen]);
+  const [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [sendingBotId, setSendingBotId] = useState<string>();
-  const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
+  const [externalWait, setExternalWait] = useState<{ botId: string; messageId?: string; at: number } | null>(null);
+  const [externalWaitNow, setExternalWaitNow] = useState(() => Date.now());
+  const [deviceActionBusy, setDeviceActionBusy] = useState(false);
+  const [deviceActionError, setDeviceActionError] = useState<{ kind: "wake" | "sleep"; deviceId: string; message: string } | null>(null);
+  const [externalDeviceMenu, setExternalDeviceMenu] = useState<{ botId: string; anchor: HTMLElement; allowAvatarEdit?: boolean } | null>(null);
+  const [externalBotLaunch, setExternalBotLaunch] = useState<{ platform?: ExternalBotPlatform; botId?: string } | null>(null);
+  const [connected, setConnected] = useState(true), [linkDown, setLinkDown] = useState(false), linkDownRef = useRef(false), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
   const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
   const modelReady = currentModelStatus?.ready ?? false;
@@ -841,6 +909,8 @@ export function AgentDesktop() {
   const hasUnfinishedReply = useRef(false);
   hasUnfinishedReply.current = chatVisible && botHasUnfinishedTask;
   const chatInView = chatVisible && (wide || !sidebarOpen);
+  const directoryOnly = useRef(false);
+  directoryOnly.current = chatVisible && !chatInView;
   const chatStreamingActive = chatInView && (wide || !preview);
   const chatInViewRef = useRef(chatStreamingActive);
   chatInViewRef.current = chatStreamingActive;
@@ -849,6 +919,10 @@ export function AgentDesktop() {
   const prevChatInView = useRef(false);
   const prevChatStreamingView = useRef(false);
   const prevChatVisible = useRef(false);
+  const prevChatKey = useRef(draftKey);
+  const reloadOnEntry = useRef<(() => void) | undefined>(undefined);
+  const latestEntry = useRef<{ key: string; started: boolean } | undefined>(undefined);
+  const [latestEntryRevision, setLatestEntryRevision] = useState(0);
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
   const section = page === "settings" || page === "library" ? page : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
     : (detail && tab === "settings") || (modelChooserOpen && !modelReady) ? "chat-settings" : detail ? "work" : "chat";
@@ -893,7 +967,74 @@ export function AgentDesktop() {
   const statsCache = useStatsCache(viewCacheScope);
   const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
   const hasState = Boolean(state);
+  const waitingQueueScope = state?.sync.workspaceCoreId ?? state?.sync.coreId ?? workspaceScope;
+  const [liveAgentFeed, setLiveAgentFeed] = useState<LiveAgentWaitingFeed | null>(null);
+  const liveAgentFeedRef = useRef(liveAgentFeed);
+  liveAgentFeedRef.current = liveAgentFeed;
+  const collaborations = useBotCollaborations(agentSection, page === "groups" ? { groupId: groupSelection.id } : { botId }, state?.sync.revision);
+  const waitingQueue = useWaitingQueue({
+    enabled: !wide,
+    scope: waitingQueueScope,
+    account: accountStatus?.sessionId ?? "",
+    serverReady: serverStateLoaded,
+    agentSection,
+    showingAgent: showingAgentWorkspace,
+    liveAgentFeed: wide ? null : liveAgentFeed,
+    cliAgents: state?.cliAgents,
+    approvals: state?.approvals ?? EMPTY_ROWS,
+    bots: state?.bots ?? EMPTY_ROWS,
+    jobs: state?.jobs,
+    collaborations: collaborations.list,
+  });
+  const waitingQueueRef = useRef(waitingQueue);
+  waitingQueueRef.current = waitingQueue;
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const serverStateLoadedRef = useRef(serverStateLoaded);
+  serverStateLoadedRef.current = serverStateLoaded;
+  const pendingAndroidBotRef = useRef<{ botId: string; seq: number; timer: number; open: () => void } | null>(null);
+  const fallbackWaitingLines = useMemo(() => {
+    const map = new Map<CliSessionKey, string>();
+    for (const item of waitingQueue.items) {
+      if (item.side === "agent" && !map.has(item.sessionKey)) {
+        map.set(item.sessionKey, item.summaryLine);
+      }
+    }
+    return map;
+  }, [waitingQueue.items]);
+  const androidNotifySeqRef = useRef(0);
+  const cancelBotNotification = useCallback(() => {
+    window.clearTimeout(pendingAndroidBotRef.current?.timer);
+    pendingAndroidBotRef.current = null;
+  }, []);
+  useLayoutEffect(() => () => {
+    ++androidNotifySeqRef.current;
+    cancelBotNotification();
+  }, [accountStatus?.sessionId, cancelBotNotification]);
+  // Cold-start Android bot notification waits for the initial state load (never fires a duplicate state request).
+  useEffect(() => {
+    if (!serverStateLoaded || !pendingAndroidBotRef.current) return;
+    const pending = pendingAndroidBotRef.current;
+    cancelBotNotification();
+    if (androidNotifySeqRef.current !== pending.seq) return;
+    const match = findWaitingItemForTarget(waitingQueue.items, { kind: "bot", botId: pending.botId });
+    if (match) waitingQueue.openSheet(match, null);
+    else pending.open();
+  }, [serverStateLoaded, waitingQueue, cancelBotNotification]);
   useEffect(() => retainIdleGate(), []);
+  useEffect(() => {
+    if (!serverStateLoaded) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const warmPages = async () => {
+      for (const load of [loadSettings, loadTodos, loadLibrary]) {
+        if (!await sleepWithSignal(1500, signal)) return;
+        await runInPrefetchSlot(signal, async () => { await load(); }).catch(() => {});
+      }
+    };
+    void warmPages();
+    return () => controller.abort();
+  }, [serverStateLoaded]);
   const [visitedCliScope, setVisitedCliScope] = useState<string>();
   useEffect(() => {
     if (showingAgentWorkspace) { setVisitedCliScope(workspaceScope); return; }
@@ -917,11 +1058,13 @@ export function AgentDesktop() {
   const todoBackRef = useRef<(() => boolean) | undefined>(undefined);
   const libraryBackRef = useRef<(() => boolean) | undefined>(undefined);
   const openTodo = useCallback((item?: TodoItem) => {
-    setDaily(current => ({ ...current, open: false }));
-    setTodoTarget(current => ({ scope: workspaceScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
-    setPage("todo");
-    setSidebarOpen(false);
-  }, [workspaceScope]);
+    guardLibraryLeave(() => {
+      setDaily(current => ({ ...current, open: false }));
+      setTodoTarget(current => ({ scope: workspaceScope, id: item?.id, date: item?.date, sequence: (current?.sequence ?? 0) + 1 }));
+      changePage("todo");
+      setSidebarOpen(false);
+    });
+  }, [workspaceScope, guardLibraryLeave]);
   const supportsTodos = !!summary;
   const todoNavigation = useMemo(() => supportsTodos ? { cache: todoCache, openTodo } : undefined, [supportsTodos, todoCache, openTodo]);
 
@@ -933,6 +1076,13 @@ export function AgentDesktop() {
     return replies;
   }, [messages]);
   const selected = useRef(botId), pageRef = useRef(page), scroll = useRef<HTMLDivElement>(null), transcriptInner = useRef<HTMLDivElement>(null), composerRef = useRef<HTMLTextAreaElement>(null), serial = useRef(0);
+  const requestLatestEntry = useCallback((key: string) => {
+    // Reopening the same chat may not change any navigation state. Invalidate
+    // reads from before the tap without dropping the visible conversation or draft.
+    serial.current++;
+    latestEntry.current = { key, started: false };
+    setLatestEntryRevision(value => value + 1);
+  }, []);
   const botsRef = useRef<RecordRow[]>([]);
   botsRef.current = state?.bots ?? [];
   const topicsRef = useRef<FinanceTopic[]>([]);
@@ -962,6 +1112,7 @@ export function AgentDesktop() {
       if (page === "todo" && todoBackRef.current?.()) return;
       if (page === "settings" && !wide && settingsDetailOpen && !settingsDirectOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
+      if (!wide && sidebarOpen && directorySearchOpen) { setSearch(null); return; }
       if (page === "me") { void desktop?.minimize?.(); return; }
       if (page !== "agent") {
         if (!wide && sidebarOpen) {
@@ -983,28 +1134,87 @@ export function AgentDesktop() {
     const select = (event: Event) => {
       const targetBot = String((event as CustomEvent).detail ?? "");
       if (!targetBot) return;
-      historyTarget.current = undefined;
-      setFocusedMessage("");
-      loaded.current = undefined;
-      setTopicId(undefined);
-      setMeSheetOpen(false);
-      setDialog(null);
-      setPreview(undefined);
-      setDetail(false);
-      setBotId(targetBot);
-      setPage("agent");
-      setSidebarOpen(false);
+      const openTargetBot = () => {
+        guardLibraryLeave(() => {
+          requestLatestEntry(targetBot);
+          historyTarget.current = undefined;
+          scrolledTarget.current = "";
+          setFocusedMessage("");
+          setJobView(undefined);
+          setTopicId(undefined);
+          setMeSheetOpen(false);
+          setDialog(null);
+          setPreview(undefined);
+          setDetail(false);
+          setBotId(targetBot);
+          changePage("agent");
+          setSidebarOpen(false);
+        });
+      };
+      if (wide) { openTargetBot(); return; }
+      const seq = ++androidNotifySeqRef.current;
+      cancelBotNotification();
+      waitingQueueRef.current.resetSheet();
+      const existing = findWaitingItemForTarget(waitingQueueRef.current.items, { kind: "bot", botId: targetBot });
+      if (serverStateLoadedRef.current && existing) {
+        waitingQueueRef.current.openSheet(existing, null);
+        return;
+      }
+      // Initial state already loaded and no matching approval exists: open chat immediately with zero network wait.
+      if (serverStateLoadedRef.current) {
+        openTargetBot();
+        return;
+      }
+      // Cold start: wait for the initial workspace state fetch already in flight instead of firing another one.
+      const timer = window.setTimeout(() => {
+        if (pendingAndroidBotRef.current?.seq !== seq || androidNotifySeqRef.current !== seq) return;
+        pendingAndroidBotRef.current = null;
+        openTargetBot();
+      }, 5_000);
+      pendingAndroidBotRef.current = { botId: targetBot, seq, open: openTargetBot, timer };
     };
     const selectCliSession = (event: Event) => {
       const targetKey = String((event as CustomEvent).detail ?? "");
       if (!agentSection || !isCliKey(targetKey)) return;
-      setMeSheetOpen(false);
-      setDialog(null);
-      setPreview(undefined);
-      setDetail(false);
-      setSidebarOpen(false);
-      setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1 }));
-      setPage("cli");
+      const openTargetCli = () => {
+        guardLibraryLeave(() => {
+          setMeSheetOpen(false);
+          setDialog(null);
+          setPreview(undefined);
+          setDetail(false);
+          setSidebarOpen(false);
+          setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1, fromNotification: true }));
+          changePage("cli");
+        });
+      };
+      if (wide) { openTargetCli(); return; }
+      const seq = ++androidNotifySeqRef.current;
+      cancelBotNotification();
+      waitingQueueRef.current.resetSheet();
+      const existing = findWaitingItemForTarget(waitingQueueRef.current.items, { kind: "cli", sessionKey: targetKey });
+      if (existing) {
+        waitingQueueRef.current.openSheet(existing, null);
+        return;
+      }
+      // When Core already reports 0 waiting and Agent tab is not live, open the session immediately with zero delay.
+      if (serverStateLoadedRef.current && !liveAgentFeedRef.current && !shouldFetchAgentWaiting(stateRef.current?.cliAgents)) {
+        openTargetCli();
+        return;
+      }
+      // Otherwise fetch board waiting only (deduped) with a 1.5s cap; fall back to opening the session on miss/timeout.
+      void waitingQueueRef.current.refreshBoardForNotification(1_500).then((outcome) => {
+        if (androidNotifySeqRef.current !== seq) return;
+        if (outcome.status === "ok") {
+          const match = findWaitingItemForTarget(outcome.items, { kind: "cli", sessionKey: targetKey });
+          if (match) {
+            waitingQueueRef.current.openSheet(match, null, outcome.items);
+            return;
+          }
+        }
+        openTargetCli();
+      }).catch(() => {
+        if (androidNotifySeqRef.current === seq) openTargetCli();
+      });
     };
     const downloadError = () => setError("附件下载失败，请重试");
     window.addEventListener("nex-android-back", back);
@@ -1017,7 +1227,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-cli-session", selectCliSession);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen]);
+  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen, guardLibraryLeave, cancelBotNotification, agentSection, requestLatestEntry]);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
     syncAndroidCliNotifyPreference();
@@ -1179,7 +1389,8 @@ export function AgentDesktop() {
     if (!options?.preserveDirty || options?.resetGeneration) dirtyStreamRef.current.clear();
     setStreaming((current) => (current.length ? [] : current));
   }, [cancelDeltaRaf]);
-  const offline = useCallback(() => { ++serial.current; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); historySync.current = undefined; pendingSend.current = undefined; clearStreaming({ resetGeneration: true }); setConnected(false); setMessages([]); setSendingBotId(undefined); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, [clearStreaming, setMessages]);
+  const pendingRewind = useRef<{ workspaceId: string; bootId: string; cursor: number; privacyEpoch: number } | undefined>(undefined);
+  const offline = useCallback(() => { ++serial.current; pendingRewind.current = undefined; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); historySync.current = undefined; pendingSend.current = undefined; clearStreaming({ resetGeneration: true }); setConnected(false); setMessages([]); setSendingBotId(undefined); setExternalWait(null); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, [clearStreaming, setMessages]);
   const drafts = useRef(new Map<string, string>()), readPositions = useRef(new Map<string, number>()), retries = useRef(new Map<string, { botId: string; text: string; id: string }>());
   selected.current = botId; pageRef.current = page;
   const markRead = useCallback((currentBot: string, key: string, topicConversation: string | undefined, history: RecordRow[]) => {
@@ -1202,6 +1413,22 @@ export function AgentDesktop() {
     } catch { /* Ignore storage failures in restricted contexts. */ }
   }, [dark, themePreference]);
 
+  // Content that may have been withdrawn must not outlive a quiet reload that never succeeds.
+  const refreshDeadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(refreshDeadline.current), []);
+  const expireUnrefreshed = useCallback(() => {
+    clearTimeout(refreshDeadline.current);
+    refreshDeadline.current = setTimeout(() => {
+      for (const [key, entry] of localHistory.current) if (entry.unverified) localHistory.current.delete(key);
+      if (!loaded.current?.unverified) return;
+      if (document.visibilityState === "hidden" || !chatInViewRef.current) { expireUnrefreshed(); return; }
+      loaded.current = undefined;
+      setMessages(shown => withPendingOptimistic([], shown));
+      setHistoryLoading(true);
+      reloadOnEntry.current?.();
+    }, 10_000);
+  }, [setMessages, setHistoryLoading]);
+
   const changeGeneration = useCallback((next: State["sync"], rewind = false) => {
     const previous = historySync.current;
     historySync.current = next;
@@ -1209,15 +1436,24 @@ export function AgentDesktop() {
     lastSavedStateSig.current = undefined;
     lastCacheWrite.current = undefined;
     prefetchedBots.current.clear();
-    if (!rewind && previous && isCallRetention(previous, next)) {
+    if (!rewind && previous && isPrivacyUpdate(previous, next)) {
       authorizeLocalCache(next, sessionIdRef.current);
-      const { update, scrub } = expireCallDetails(previous, next);
-      if (loaded.current) loaded.current = update(loaded.current);
+      const refreshed = isCallRetention(previous, next) ? undefined : refreshHistory(previous, next);
+      const { update, scrub } = refreshed ?? expireCallDetails(previous, next);
+      const shown = loaded.current;
+      if (shown) loaded.current = update(shown);
       for (const [key, entry] of localHistory.current) localHistory.current.set(key, update(entry));
       setMessages(scrub);
+      if (refreshed) {
+        const gone = shown?.messages.filter(row => refreshed.removed.includes(String(row.id))) ?? [];
+        setPreview(open => open?.attachmentId && gone.some(row => String(row.content).includes(open.attachmentId!)) ? undefined : open);
+        expireUnrefreshed();
+        window.dispatchEvent(new CustomEvent(PRIVACY_CHANGE, { detail: refreshed.removed }));
+      }
       return;
     }
     clearLocalCache();
+    pendingRewind.current = undefined;
     loaded.current = undefined;
     localHistory.current.clear();
     readPositions.current.clear();
@@ -1226,23 +1462,26 @@ export function AgentDesktop() {
     setTopicCatalog({ scope: "", botId: "", syncKey: "", topics: EMPTY_TOPICS });
     setServerStateLoaded(false);
     setState(undefined); setMessages([]); setPreview(undefined);
-  }, [clearStreaming, setMessages]);
+  }, [clearStreaming, setMessages, expireUnrefreshed]);
 
   const reload = useCallback(async (forceHistory = false, signal?: AbortSignal) => {
     if (destination.current !== draftKey || selected.current !== botId) return;
     const request = ++serial.current, current = selected.current;
+    // An accepted send still needs its post-accept feed before releasing the receipt.
+    const deferChat = directoryOnly.current && pendingSend.current?.botId !== current;
     const releaseSend = () => {
       const pending = pendingSend.current;
       if (!pending || request <= pending.acceptedAfter) return;
       pendingSend.current = undefined;
       setSendingBotId((id) => id === pending.botId ? undefined : id);
     };
-    const valid = () => !signal?.aborted && request === serial.current && selected.current === current && destination.current === draftKey;
+    const valid = () => !signal?.aborted && request === serial.current && selected.current === current && destination.current === draftKey
+      && (!deferChat || directoryOnly.current);
     const target=historyTarget.current?.botId===current?historyTarget.current:undefined;
     const statePath = `state?view=workspace&page=${sectionRef.current}&bot=${encodeURIComponent(current)}`;
     const conversationQuery = conversation ? "&conversationId=" + encodeURIComponent(conversation) : "";
     const topicQuery = `bot=${encodeURIComponent(current)}&view=compact`;
-    const wantsTopics = Boolean(current && (chatVisible || workPanelVisibleRef.current));
+    const wantsTopics = Boolean(current && !deferChat && (chatVisible || workPanelVisibleRef.current));
     const readWorkspace = async () => {
       const snapshot = await api<State>(statePath + conversationQuery, undefined, signal);
       // A stale directory immediately after creation must not select another
@@ -1253,22 +1492,44 @@ export function AgentDesktop() {
       }
       return snapshot;
     };
-    const [next, initialTopicList] = await Promise.all([
+    const latest = !target && !conversation && !deferChat && chatVisible && latestEntry.current?.key === draftKey
+      ? latestEntry.current : undefined;
+    if (latest) latest.started = true;
+    // Read the tail alongside state, even if the previous read said we were up to date.
+    // Only publish after validating workspace, generation and the server's latest seq.
+    const [next, initialTopicList, latestPage] = await Promise.all([
       readWorkspace(),
       wantsTopics && topicMode ? api<{topics:FinanceTopic[]}>(`agents/topics?${topicQuery}`, undefined, signal).catch((error:Error)=>({topics:[],error})) : undefined,
+      latest ? api<HistoryFeed>(historyWindowPath(current, undefined, latestCursor()), undefined, signal).catch(() => undefined) : undefined,
     ]);
     if (!valid()) return;
+    const currentSync = historySync.current ?? publishedSync.current;
+    const rewindTarget = pendingRewind.current;
+    const verifiedRewind = Boolean(
+      rewindTarget
+      && syncWorkspaceId(next.sync) === rewindTarget.workspaceId
+      && next.sync.bootId === rewindTarget.bootId
+      && next.sync.privacyEpoch >= rewindTarget.privacyEpoch
+      && next.sync.cursor >= rewindTarget.cursor,
+    );
+    if (currentSync && isOlderSync(next.sync, currentSync) && !verifiedRewind) {
+      if (!deferChat) setHistoryLoading(false);
+      return;
+    }
+    if (verifiedRewind || (currentSync && !isOlderSync(next.sync, currentSync))) {
+      pendingRewind.current = undefined;
+    }
     const previous = historySync.current;
-    changeGeneration(next.sync, !!previous && previous.cursor > next.sync.cursor && previous.bootId !== next.sync.bootId);
+    changeGeneration(next.sync, verifiedRewind || (!!previous && previous.cursor > next.sync.cursor && previous.bootId !== next.sync.bootId));
     authorizeLocalCache(next.sync, accountStatus?.sessionId);
     const persistedScope = accountStatus?.sessionId ? localCacheScope() : undefined;
-    const nextScope = JSON.stringify([accountStatus?.sessionId, next.sync.coreId]);
+    const nextScope = JSON.stringify([accountStatus?.sessionId, syncWorkspaceId(next.sync)]);
     const nextSyncKey = JSON.stringify([next.sync.cursor, next.sync.revision ?? null]);
     if (current && !next.bots.some(bot=>bot.id===current)) {
       const replacement=next.bots.find(bot=>bot.replaces_id===current);
-      bumpDraftRevision(draftKey); drafts.current.delete(draftKey); editDrafts.current.delete(draftKey); replyJobDrafts.current.delete(draftKey); pasteDrafts.current.delete(draftKey); retries.current.delete(draftKey); attachmentDrafts.current.delete(draftKey); pendingDrafts.current.delete(draftKey);
-      loaded.current=undefined; historyTarget.current=undefined; setDraft(""); setEditInput(undefined); setReplyJob(undefined); setPasteCards([]); setPastePreview(null); setPreview(undefined); setDraftPreview(undefined);
-      publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setTopicId(undefined); setTopicCatalog({ scope: nextScope, botId: "", syncKey: nextSyncKey, topics: EMPTY_TOPICS }); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); clearStreaming(); releaseSend(); return;
+      bumpDraftRevision(draftKey); drafts.current.delete(draftKey); replyJobDrafts.current.delete(draftKey); pasteDrafts.current.delete(draftKey); retries.current.delete(draftKey); attachmentDrafts.current.delete(draftKey); pendingDrafts.current.delete(draftKey);
+      loaded.current=undefined; historyTarget.current=undefined; setDraft(""); setReplyJob(undefined); setPasteCards([]); setPastePreview(null); setPreview(undefined); setDraftPreview(undefined);
+      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setTopicId(undefined); setTopicCatalog({ scope: nextScope, botId: "", syncKey: nextSyncKey, topics: EMPTY_TOPICS }); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); clearStreaming(); releaseSend(); return;
     }
     if(initialTopicList && "error" in initialTopicList)throw initialTopicList.error;
     const nextBotRow = next.bots.find((entry) => entry.id === current);
@@ -1278,7 +1539,7 @@ export function AgentDesktop() {
       topicList = await api<{topics:FinanceTopic[]}>(`agents/topics?${topicQuery}`, undefined, signal);
       if (!valid()) return;
     }
-    if (chatVisible && conversation && !topicList?.topics.some(topic => topic.conversationId === conversation)) {
+    if (chatVisible && !deferChat && conversation && !topicList?.topics.some(topic => topic.conversationId === conversation)) {
       localHistory.current.delete(draftKey);
       loaded.current = undefined; setMessages([]); clearStreaming();
       setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS }); setTopicId(undefined); setError("");
@@ -1302,15 +1563,15 @@ export function AgentDesktop() {
     }
     memoryVersions.current = new Map(next.memories.map((m) => [str(m.id), `${m.version}:${m.updated_at}`]));
 
-    if (chatVisible && current) {
+    if (chatVisible && !deferChat && current) {
       // Commit task state with its feed below, so the typing indicator cannot
       // disappear a network round trip before the final reply arrives.
       const cacheKey = `history:${draftKey}`;
       const available = !target ? (loaded.current?.key === draftKey ? loaded.current : localHistory.current.get(draftKey)) : undefined;
-      const persisted = !available && !target ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey, true) : undefined;
+      const persisted = !available && !target && !latest ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey, true) : undefined;
       if (!valid()) return;
       const cached = available ?? persisted;
-      const same = cached?.key === draftKey && sameDurableHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor;
+      const same = !latest && canAppendHistory(cached, draftKey, next);
       const refreshFrom = same ? cached.refreshFrom : undefined;
       let history = !same ? [] : refreshFrom === undefined ? cached.messages : cached.messages.filter(row => Number(row.seq) < refreshFrom);
       // A reconnect can miss reply deltas even when there were no durable writes.
@@ -1328,7 +1589,10 @@ export function AgentDesktop() {
       const liveCatchUp = (forceHistory || (chatInViewRef.current && streamDirty))
         && (streamDirty || next.tasks.some(task => task.bot_id === current && task.origin === "owner" && !terminal.includes(str(task.status))));
       try {
-        if (!same || cached.incomplete || refreshFrom !== undefined || cached.sync.bootId !== next.sync.bootId
+        if (latestPage && sameHistory(latestPage.sync, next.sync)
+          && Number(latestPage.messages.at(-1)?.seq ?? 0) >= (next.historySeq ?? 0)
+          && !isOlderSync(latestPage.sync, next.sync)) feed = latestPage;
+        else if (!same || cached.incomplete || refreshFrom !== undefined || cached.sync.bootId !== next.sync.bootId
           || target || feedAfterAccept || advanced || liveCatchUp) feed = await loadPage(cursor);
       }
       catch (failure) {
@@ -1343,16 +1607,25 @@ export function AgentDesktop() {
         if (!sameHistory(feed.sync, next.sync)) {
           const retry = !feedRetry.current;
           feedRetry.current = true;
-          changeGeneration(feed.sync, feed.sync.cursor < next.sync.cursor);
+          const activeSync = historySync.current ?? publishedSync.current;
+          const staleFeed = isOlderSync(feed.sync, next.sync) || (!!activeSync && isOlderSync(feed.sync, activeSync));
+          if (!staleFeed) {
+            changeGeneration(feed.sync, feed.sync.cursor < next.sync.cursor);
+          }
           if (retry) setTimeout(() => { if (!signal?.aborted) void reload(true, signal).catch((error: unknown) => { setError(userErrorText(error, "操作失败")); setHistoryLoading(false); }); }, 0);
           return;
         }
-        history = [...history, ...feed.messages];
+        const beforeCount = history.length;
+        const beforeLastSeq = Number(history.at(-1)?.seq ?? 0);
+        history = mergeHistoryMessages(history, feed.messages);
         if (!feed.hasMore) break;
         if (!feed.messages.length) break;
+        const nextLastSeq = Number(history.at(-1)?.seq ?? 0);
+        if (history.length === beforeCount && nextLastSeq <= beforeLastSeq) break;
         feed = await loadPage(afterMessage(history.at(-1)));
       }
       if (!valid()) return;
+      if (latest && latestEntry.current === latest) latestEntry.current = undefined;
       // Resolve earliest unread jump target BEFORE markRead advances read_seq.
       let pendingJump: { key: string; kind: UnreadJumpTarget["kind"]; id: string } | undefined;
       if (!target) {
@@ -1495,7 +1768,8 @@ export function AgentDesktop() {
         setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS });
       }
       if (pendingCreatedBotId.current === current) setCreatedBot(undefined);
-      publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setConnected(true); setError(""); setHistoryLoading(false); releaseSend();
+      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setConnected(true); linkDownRef.current = false; setLinkDown(false); setError("");
+      if (!deferChat) { setHistoryLoading(false); releaseSend(); }
     }
   }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty, changeGeneration]);
 
@@ -1528,7 +1802,7 @@ export function AgentDesktop() {
       historySync.current = cached.sync;
       setState(cached);
       const selected = botId && cached.bots.some((entry) => str(entry.id) === botId) ? botId : str(cached.bots[0]?.id);
-      if (!selected) return;
+      if (!selected || directoryOnly.current) return;
       const preview = await readLocalCache<HistoryWindow>(scope, `history:${selected}`);
       if (cancelled || !preview?.messages?.length || publishedSync.current || localCacheScope() !== scope
         || !sameDurableHistory(preview.sync, cached.sync)) return;
@@ -1543,13 +1817,10 @@ export function AgentDesktop() {
     const scope = localCacheScope();
     if (!serverStateLoaded || !state || !scope || !sameDurableHistory(historySync.current, state.sync)) return;
     const sig = `${scope}\n${state.sync.cursor}\n${state.bots.map((entry) => `${str(entry.id)}|${str(entry.version)}|${str(entry.name)}|${str(entry.last_message_at)}|${str(entry.last_message)}|${str(entry.unread_count)}|${str(entry.read_seq)}`).join("\n")}`;
-    if (sig === lastSavedStateSig.current) return;
-    lastSavedStateSig.current = sig;
-    const timer = setTimeout(() => {
-      if (localCacheScope() === scope) queueLocalCache(scope, "workspace-state", state);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [serverStateLoaded, state]);
+    const generation = currentDataGeneration();
+    return scheduleWorkspaceSnapshot(scope, state, sig, lastSavedStateSig, () =>
+      generation === currentDataGeneration() && publishedSync.current === state.sync && sameHistory(historySync.current, state.sync));
+  }, [serverStateLoaded, state, currentDataGeneration]);
 
   // Serially prefetch the latest messages of non-topic Bots in the background while idle.
   const streamingCountRef = useRef(streaming.length);
@@ -1563,7 +1834,7 @@ export function AgentDesktop() {
   const isPrefetchBusy = useCallback(() => (
     streamingCountRef.current > 0
     || hasUnfinishedReply.current
-    || historyLoadingRef.current
+    || (!directoryOnly.current && historyLoadingRef.current)
     || (streamTextRef.current.get(destination.current)?.size ?? 0) > 0
   ), []);
   const busySourceId = useId();
@@ -1710,57 +1981,152 @@ export function AgentDesktop() {
     return () => { scope.abort(); clearTimeout(timer); };
   }, [workspaceScope, coreDate]);
   useEffect(() => {
-    const query = new URLSearchParams({ incremental: "1" });
-    if (publishedSync.current?.cursor) query.set("after", String(publishedSync.current.cursor));
-    if (chatVisible && botId) {
-      query.set("bot", botId);
-      if (conversation) query.set("conversationId", conversation);
-    }
-    const events = new EventSource(`/api/events?${query}`);
+    const buildEventsUrl = () => {
+      const query = new URLSearchParams({ incremental: "1" });
+      const cursor = publishedSync.current?.cursor ?? historySync.current?.cursor;
+      if (cursor) query.set("after", String(cursor));
+      if (chatVisible && botId) {
+        query.set("bot", botId);
+        if (conversation) query.set("conversationId", conversation);
+      }
+      return `/api/events?${query}`;
+    };
+    let events!: EventSource;
     const scope = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let foregroundProbe: ReturnType<typeof setTimeout> | undefined;
+    let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+    let reopenAttempt = 0;
     let running = false, stale = false, forceHistory = false, opened = false, catchUpAfterOpen = false, lastFrame = Date.now();
     let lastEvent: (State["sync"] & { reset?: boolean }) | undefined;
+    const clearReopen = () => {
+      if (reopenTimer !== undefined) {
+        clearTimeout(reopenTimer);
+        reopenTimer = undefined;
+      }
+    };
+    const reopenEventsNow = () => {
+      if (scope.signal.aborted) return;
+      clearReopen();
+      try { events?.close(); } catch { /* ignore */ }
+      events = openEvents();
+    };
+    const scheduleReopen = () => {
+      if (scope.signal.aborted || reopenTimer !== undefined) return;
+      const delay = Math.min(15_000, 1000 * 2 ** Math.min(reopenAttempt++, 4));
+      reopenTimer = setTimeout(() => {
+        reopenTimer = undefined;
+        if (scope.signal.aborted) return;
+        if (events.readyState === 2) reopenEventsNow();
+      }, delay);
+    };
+    const openEvents = () => {
+      const next = new EventSource(buildEventsUrl());
+      const capturedVersion = getSessionAuthVersion();
+      next.addEventListener("change", ((event: Event) => {
+        if (events !== next || scope.signal.aborted) return;
+        reopenAttempt = 0;
+        clearReopen();
+        change(event as MessageEvent);
+      }) as EventListener);
+      next.addEventListener("delta", ((event: Event) => {
+        if (events !== next || scope.signal.aborted) return;
+        delta(event as MessageEvent);
+      }) as EventListener);
+      // Treat SSE `revoked` as a suspected auth signal bound to the stream's opening version; NEVER
+      // tear down the workspace until Daemon confirms invalidation (S2.34).
+      next.addEventListener("revoked", () => {
+        if (events !== next || scope.signal.aborted) return;
+        clearReopen();
+        reportSuspectedAuthFailure(capturedVersion, "nex-session-expired");
+      });
+      next.onopen = () => {
+        if (events !== next || scope.signal.aborted) return;
+        lastFrame = Date.now();
+        reopenAttempt = 0;
+        clearReopen();
+        catchUpAfterOpen = opened;
+        if (opened) waitingQueueRef.current.workspaceChanged(true);
+        opened = true;
+      };
+      next.onerror = () => {
+        if (events !== next || scope.signal.aborted) return;
+        if (next.readyState === 2) scheduleReopen();
+        if (document.visibilityState !== "hidden") refresh(true);
+      };
+      return next;
+    };
     const needed = () => {
       const current = publishedSync.current;
       return !lastEvent || !current || !sameHistory(current, lastEvent) || current.cursor < lastEvent.cursor
         || (current.revision ?? -1) < (lastEvent.revision ?? 0) || lastEvent.revision === undefined;
     };
+    let drainGeneration = 0;
     const drain = async () => {
       // Electron can start its workspace with a hidden document. Let that
       // first snapshot unlock the shell, then pause background refreshes.
-      if (running || scope.signal.aborted || (publishedSync.current && document.visibilityState === "hidden")) return;
+      const priority = latestEntry.current?.key === draftKey && !latestEntry.current.started && chatInViewRef.current;
+      if ((running && !priority) || scope.signal.aborted || (publishedSync.current && document.visibilityState === "hidden")) return;
+      const generation = ++drainGeneration;
       running = true;
       try {
         while (stale && !scope.signal.aborted) {
           stale = false;
           const force = forceHistory; forceHistory = false;
           try { await reload(force, scope.signal); }
-          catch (error) { if (!scope.signal.aborted) { setError(userErrorText(error, "操作失败")); setHistoryLoading(false); } }
+          catch (error) { if (!scope.signal.aborted) {
+            // No answer, or a gateway error: the account says it is reconnecting until a refresh succeeds.
+            if (generation !== drainGeneration) return;
+            const code = (error as { status?: number }).status;
+            if (!code || code >= 502) { linkDownRef.current = true; setLinkDown(true); }
+            setError(userErrorText(error, "操作失败")); setHistoryLoading(false); } }
+          if (generation !== drainGeneration) return;
           if (!forceHistory && !needed()) stale = false;
         }
-      } finally { running = false; }
+      } finally { if (generation === drainGeneration) running = false; }
     };
     const refresh = (force = false) => {
       stale = true; forceHistory ||= force;
       if (!timer && !running) timer = setTimeout(() => { timer = undefined; void drain(); }, 180);
     };
+    reloadOnEntry.current = () => { stale = forceHistory = true; void drain(); };
     const change = (event: MessageEvent) => {
       lastFrame = Date.now();
       const value = JSON.parse(event.data) as State["sync"] & { reset?: boolean };
+      const previous = historySync.current ?? publishedSync.current;
+      const explicitRewind = Boolean(previous && isExplicitRewindEvent(value, previous));
+      if (!explicitRewind && previous && isOlderSync(value, previous)) {
+        const catchUp = catchUpAfterOpen;
+        catchUpAfterOpen = false;
+        if (catchUp || linkDownRef.current) refresh(catchUp);
+        return;
+      }
       lastEvent = value;
-      const previous = historySync.current;
-      const generationChanged = previous && !sameHistory(previous, value);
-      const cursorRewound = !!previous && (value.reset || previous.bootId !== value.bootId) && previous.cursor > value.cursor;
+      if (explicitRewind) {
+        // Record the rewind signaled by the active SSE connection and verify it via /api/state before wiping cached history.
+        pendingRewind.current = {
+          workspaceId: syncWorkspaceId(value),
+          bootId: value.bootId,
+          cursor: value.cursor,
+          privacyEpoch: value.privacyEpoch,
+        };
+        ++serial.current;
+        catchUpAfterOpen = false;
+        refresh(true);
+        return;
+      }
+      const generationChanged = Boolean(previous && !sameHistory(previous, value));
+      const cursorRewound = Boolean(previous && previous.bootId !== value.bootId && previous.cursor > value.cursor);
       if (generationChanged || cursorRewound) {
         ++serial.current;
         changeGeneration(value, cursorRewound);
       }
-      const changed = needed() || value.reset;
-      const catchUp = catchUpAfterOpen && (changed || hasUnfinishedReply.current);
+      const changed = needed() || Boolean(value.reset);
+      if (changed) waitingQueueRef.current.workspaceChanged();
+      const catchUp = catchUpAfterOpen;
       catchUpAfterOpen = false;
-      if (changed || catchUp) refresh(!!value.reset || catchUp);
+      // The link is back but nothing changed meanwhile: one refresh still has to succeed to say so.
+      if (changed || catchUp || linkDownRef.current) refresh(Boolean(value.reset) || catchUp);
     };
     const delta = (event: MessageEvent) => {
       lastFrame = Date.now();
@@ -1792,12 +2158,32 @@ export function AgentDesktop() {
       texts.set(frame.taskId, (texts.get(frame.taskId) ?? "") + frame.text);
       if (chatInViewRef.current) scheduleDeltaFlush(draftKey);
     };
-    const expired = () => { scope.abort(); offline(); events.close(); setComputerPreview(null); setError("此设备的登录已过期或被撤销，请重新连接。"); };
+    const expired = () => { clearReopen(); scope.abort(); offline(); events.close(); setComputerPreview(null); setError("此设备的登录已过期或被撤销，请重新连接。"); };
+    const rotated = () => {
+      if (scope.signal.aborted) return;
+      clearReopen();
+      reopenAttempt = 0;
+      try { events.close(); } catch { /* ignore */ }
+      opened = false;
+      catchUpAfterOpen = false;
+      events = openEvents();
+      refresh(true);
+    };
+    const onOnline = () => {
+      if (scope.signal.aborted) return;
+      reopenAttempt = 0;
+      if (events.readyState === 2) reopenEventsNow();
+      if (document.visibilityState !== "hidden") refresh(true);
+    };
     const focused = () => {
       if (document.visibilityState === "hidden") return;
       if (chatInViewRef.current && botId && loaded.current?.key === draftKey) markRead(botId, draftKey, conversation, loaded.current.messages);
       if (stale) refresh();
-      if (events.readyState !== 1) refresh(true);
+      if (events.readyState === 2) {
+        reopenAttempt = 0;
+        reopenEventsNow();
+        refresh(true);
+      } else if (events.readyState !== 1) refresh(true);
       else if (!foregroundProbe && Date.now() - lastFrame > 20_000) {
         // A suspended renderer may have a heartbeat waiting to be delivered when it becomes visible.
         foregroundProbe = setTimeout(() => {
@@ -1811,12 +2197,10 @@ export function AgentDesktop() {
       if (stale || hasUnfinishedReply.current || isStreamDirty(draftKey)) refresh(true);
       focused();
     };
-    events.addEventListener("change", change as EventListener);
-    events.addEventListener("delta", delta as EventListener);
-    events.addEventListener("revoked", () => window.dispatchEvent(new Event("nex-session-expired")));
-    events.onopen = () => { lastFrame = Date.now(); catchUpAfterOpen = opened; opened = true; };
-    events.onerror = () => { if (document.visibilityState !== "hidden") refresh(true); };
+    events = openEvents();
     window.addEventListener("nex-session-expired", expired);
+    window.addEventListener("nex-session-rotated", rotated);
+    window.addEventListener("online", onOnline);
     window.addEventListener("focus", focused);
     document.addEventListener("visibilitychange", visibilityChanged);
     const interval = setInterval(focused, 25_000);
@@ -1839,9 +2223,13 @@ export function AgentDesktop() {
       if (leavingChat) leftChatVisibleRef.current = true;
       clearStreaming({ preserveDirty: stayingSameDraft });
       if (leavingChat && draftKey && hadActiveStream) markStreamDirty(draftKey);
+      reloadOnEntry.current = undefined;
+      clearReopen();
       scope.abort(); clearTimeout(timer); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
+      window.removeEventListener("online", onOnline);
       window.removeEventListener("focus", focused);
       window.removeEventListener("nex-session-expired", expired);
+      window.removeEventListener("nex-session-rotated", rotated);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [reload, offline, chatVisible, botId, conversation, draftKey, markRead, clearStreaming, changeGeneration, isStreamDirty, markStreamDirty, scheduleDeltaFlush]);
@@ -1856,7 +2244,10 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    if (historyTarget.current) {
+    if (latestEntry.current?.key === targetKey) {
+      unreadEntry.current = { key: targetKey, state: "done", readSeq: 0, mainUnread: 0, topicUnread: 0 };
+      stickToBottom.current = true;
+    } else if (historyTarget.current) {
       unreadEntry.current = { key: targetKey, state: "done", readSeq: 0, mainUnread: 0, topicUnread: 0 };
       stickToBottom.current = false;
     } else if (targetConversation) {
@@ -1882,10 +2273,12 @@ export function AgentDesktop() {
   useLayoutEffect(() => {
     const switched = loadedBot.current !== draftKey;
     loadedBot.current = draftKey;
+    if (latestEntry.current?.key !== draftKey || !chatVisible || historyTarget.current) latestEntry.current = undefined;
+    if (!switched && latestEntry.current && !latestEntry.current.started) armChatEntry(botId, conversation, draftKey);
     if (switched) {
       const entry = historyTarget.current ? undefined : localHistory.current.get(draftKey);
       const cached = entry && historySync.current && sameDurableHistory(entry.sync, historySync.current) ? entry : undefined;
-      loaded.current = cached; setEditInput(editDrafts.current.get(draftKey)); setOlderEnd(!!cached?.olderEnd);
+      loaded.current = cached; setOlderEnd(!!cached?.olderEnd);
       lastSeenTailSeq.current = { key: draftKey, seq: Number(cached?.messages.at(-1)?.seq ?? 0) };
       armChatEntry(botId, conversation, draftKey);
       setQuote(undefined);
@@ -1898,12 +2291,13 @@ export function AgentDesktop() {
       setDraft(drafts.current.get(draftKey) ?? "");
       setPasteCards(pasteDrafts.current.get(draftKey) ?? []);
       setPastePreview(null);
+      setNotes(noteDrafts.current.get(draftKey) ?? []);
       setAttachments(attachmentDrafts.current.get(draftKey) ?? []);
       setPending(pendingDrafts.current.get(draftKey) ?? []);
       setDraftPreview(undefined);
     }
     if (botId && switched) setHistoryLoading(!loaded.current);
-  }, [botId, conversation, draftKey, armChatEntry, clearStreaming]);
+  }, [botId, conversation, draftKey, armChatEntry, clearStreaming, latestEntryRevision, chatVisible]);
   const prevRevealActive = useRef(chatStreamingActive);
   useLayoutEffect(() => {
     const wasActive = prevRevealActive.current;
@@ -1926,24 +2320,29 @@ export function AgentDesktop() {
     const entered = chatInView && !prevChatInView.current;
     const enteredView = chatStreamingActive && !prevChatStreamingView.current;
     const visibilityChanged = chatVisible && !prevChatVisible.current;
+    const sameDraft = prevChatKey.current === draftKey;
+    prevChatKey.current = draftKey;
     prevChatInView.current = chatInView;
     prevChatStreamingView.current = chatStreamingActive;
     prevChatVisible.current = chatVisible;
     if (!botId) return;
+    if (chatInView && latestEntry.current?.key === draftKey) {
+      if (!latestEntry.current.started) reloadOnEntry.current?.();
+      return;
+    }
     const streamDirty = isStreamDirty(draftKey);
     if (entered) {
       const currentEntry = unreadEntry.current;
       if (loadedBot.current === draftKey && currentEntry?.key === draftKey && currentEntry.state !== "await-fresh" && currentEntry.state !== "pending") {
         armChatEntry(botId, conversation, draftKey);
-        // Returning from mobile sidebar leaves chatVisible unchanged, so reload once to check unread and mark read.
-        if (!visibilityChanged && (loaded.current?.key === draftKey || streamDirty)) void reload(streamDirty).catch(() => {});
-      } else if (!visibilityChanged && ((loaded.current?.key === draftKey && currentEntry?.key === draftKey) || streamDirty)) {
-        void reload(streamDirty).catch(() => {});
       }
+      // A new stream already reloads on a page or draft switch. Reopening the same
+      // directory entry needs a read even when no history has been loaded yet.
+      if (!visibilityChanged && sameDraft) reloadOnEntry.current?.();
     } else if (enteredView && streamDirty) {
       void reload(true).catch(() => {});
     }
-  }, [chatInView, chatStreamingActive, chatVisible, botId, conversation, draftKey, armChatEntry, reload, isStreamDirty]);
+  }, [chatInView, chatStreamingActive, chatVisible, botId, conversation, draftKey, armChatEntry, reload, isStreamDirty, latestEntryRevision]);
   useEffect(() => {
     if (page !== "library" || desktop || window.matchMedia("(min-width: 721px)").matches) return;
     // One opaque history entry for mobile browsers, never the book, query or source.
@@ -1952,7 +2351,7 @@ export function AgentDesktop() {
     const back = () => {
       if (history.state?.library === marker) return;
       if (closeTopLayer() || libraryBackRef.current?.()) keep();
-      else { setPage("agent"); setSidebarOpen(true); }
+      else guardLibraryLeave(() => { changePage("agent"); setSidebarOpen(true); });
     };
     keep();
     window.addEventListener("popstate", back);
@@ -1960,7 +2359,7 @@ export function AgentDesktop() {
       window.removeEventListener("popstate", back);
       if (history.state?.library === marker) history.back();
     };
-  }, [page]);
+  }, [page, guardLibraryLeave]);
   const fileHistoryEntry = useRef<string | undefined>(undefined);
   const openFilePreview = useCallback((target: ChatPreviewTarget) => {
     if (!desktop && !window.matchMedia("(min-width: 721px)").matches && !fileHistoryEntry.current) {
@@ -1970,12 +2369,17 @@ export function AgentDesktop() {
     setPreview(target);
   }, []);
   // Reference cards under a reply open the memory in the knowledge library, or the attachment (§9.6).
-  const [libraryItem, setLibraryItem] = useState<string>();
+  const [libraryTarget, setLibraryTarget] = useState<{ itemId?: string; fromReply?: boolean; selectedId?: string }>();
+  const openMemories = (selectedId?: string) => {
+    setLibraryTarget({ selectedId });
+    setPage("library");
+    setSidebarOpen(false);
+  };
   const referenceActions = useMemo<ReferenceActions>(() => ({
-    openLibrary: (itemId) => { setLibraryItem(itemId); setPage("library"); setSidebarOpen(false); },
+    openLibrary: (itemId) => { setLibraryTarget({ itemId, fromReply: true }); setPage("library"); setSidebarOpen(false); },
     openAttachment: (attachmentId, name) => openFilePreview({ attachmentId, path: name }),
   }), [openFilePreview]);
-  useEffect(() => { if (page !== "library") setLibraryItem(undefined); }, [page]);
+  useEffect(() => { if (page !== "library") setLibraryTarget(undefined); }, [page]);
   useEffect(() => {
     const back = () => {
       if (fileHistoryEntry.current && history.state?.fileReader !== fileHistoryEntry.current) {
@@ -2016,7 +2420,7 @@ export function AgentDesktop() {
     const entry = localHistory.current.get(nextKey);
     const cached = entry && historySync.current && sameDurableHistory(entry.sync, historySync.current) ? entry : undefined;
     setTranscriptState({ key: nextKey, messages: cached?.messages ?? EMPTY_ROWS, loading: !cached });
-    clearStreaming(); setEditInput(editDrafts.current.get(nextKey)); setReplyJob(replyJobDrafts.current.get(nextKey));
+    clearStreaming(); setReplyJob(replyJobDrafts.current.get(nextKey));
     setTopicId(id);
     const targetTopic = id ? topicsRef.current.find((item) => item.conversationId === id) : undefined;
     stickToBottom.current = !(targetTopic && Number(targetTopic.unread_count ?? 0) > 0);
@@ -2035,7 +2439,8 @@ export function AgentDesktop() {
     setSendingBotId(target);
     void run(async () => {
       try {
-        await api("agents/input", { botId: target, text, clientId: crypto.randomUUID(), attachments: [], ...card, ...(topicMode && conversation ? { conversationId: conversation } : {}) });
+        const result = await api<{ messageId?: string }>("agents/input", { botId: target, text, clientId: crypto.randomUUID(), attachments: [], ...card, ...(topicMode && conversation ? { conversationId: conversation } : {}) });
+        if (state?.bots.find((b) => b.id === target)?.external_platform) setExternalWait({ botId: target, messageId: result.messageId, at: Date.now() });
         if (card?.askAction === "discuss" && destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
         pendingSend.current = { botId: target, acceptedAfter: serial.current };
       } catch (error) { setSendingBotId((id) => id === target ? undefined : id); throw error; }
@@ -2046,18 +2451,19 @@ export function AgentDesktop() {
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
   const send = (event: FormEvent) => {
-    event.preventDefault(); const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
-    if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
+    event.preventDefault();
+    const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), savedNotes = notes, bodyWithNotes = [raw, ...formatNotesForSend(savedNotes)].filter(Boolean).join("\n\n"), target = botId;
+    if ((!bodyWithNotes && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
     if (replyJob) {
-      sendJobReply(raw, currentDraft, pasteCards, target, draftKey, replyJob);
+      sendJobReply(bodyWithNotes, currentDraft, pasteCards, savedNotes, target, draftKey, replyJob);
       if (keepFocus) composerRef.current?.focus({ preventScroll: true });
       return;
     }
     const originKey = draftKey;
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => !isExternalGroupTopic(t) && t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? quotePrefix(quote) : "";
-    const content = prefix + raw, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, editInput, content, attachmentIds]);
+    const content = prefix + bodyWithNotes, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, content, attachmentIds]);
     const existingRetry = retries.current.get(originKey);
     const retryEntry = existingRetry && existingRetry.botId === target && existingRetry.text === requestKey
       ? existingRetry
@@ -2070,12 +2476,12 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    const savedDraft = currentDraft, savedQuote = quote, savedPastes = pasteCards, savedEdit = editInput;
+    const savedDraft = currentDraft, savedQuote = quote, savedPastes = pasteCards;
     drafts.current.delete(originKey);
-    editDrafts.current.delete(originKey);
     pasteDrafts.current.delete(originKey);
+    noteDrafts.current.delete(originKey);
     const clearedRevision = bumpDraftRevision(originKey);
-    if (destination.current === originKey) { setDraft(""); setEditInput(undefined); setPasteCards([]); setPastePreview(null); setQuote(undefined); }
+    if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setNotes([]); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
     const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
@@ -2102,13 +2508,12 @@ export function AgentDesktop() {
     setSendPinNonce((n) => n + 1);
     void run(async () => {
       try {
-        const result = await api<{conversationId?:string}>(savedEdit ? "agents/edit" : "agents/input", {
+        const result = await api<{ conversationId?: string; messageId?: string }>("agents/input", {
           botId:target, text:content, clientId, attachments:attachmentIds,
-          ...(savedEdit ? {messageId:savedEdit} : {}),
           ...(topicMode && replyConversation ? {conversationId:replyConversation} : startsNewTopic ? {newConversation:true, sourceContext:{channel:"nexbot"}} : {}),
         });
+        if (state?.bots.find((b) => b.id === target)?.external_platform) setExternalWait({ botId: target, messageId: result.messageId, at: Date.now() });
         if (destination.current === originKey) {
-          if (draftRevision(originKey) === clearedRevision) setEditInput(undefined);
           if (startsNewTopic && !conversation && result.conversationId) openTopic(result.conversationId);
         }
         pendingSend.current = { botId: target, acceptedAfter: serial.current };
@@ -2130,16 +2535,15 @@ export function AgentDesktop() {
           ? (error as { status: number }).status
           : undefined;
         const definiteRejection = errorStatus !== undefined && errorStatus >= 400 && errorStatus < 500 && errorStatus !== 408 && errorStatus !== 429;
-        const editRejected = Boolean(savedEdit && definiteRejection);
         if (definiteRejection && retries.current.get(originKey)?.id === clientId) retries.current.delete(originKey);
         if (draftRevision(originKey) === clearedRevision) {
           if (savedDraft) drafts.current.set(originKey, savedDraft);
-          if (savedEdit && !editRejected) editDrafts.current.set(originKey, savedEdit);
           if (savedPastes.length) pasteDrafts.current.set(originKey, savedPastes);
+          if (savedNotes.length) noteDrafts.current.set(originKey, savedNotes);
           if (destination.current === originKey) {
             setDraft(savedDraft);
-            if (savedEdit && !editRejected) setEditInput(savedEdit);
             setPasteCards(savedPastes);
+            setNotes(savedNotes);
             setQuote((current) => current ?? savedQuote);
           }
         }
@@ -2147,11 +2551,32 @@ export function AgentDesktop() {
       }
     });
   };
+  useEffect(() => { setPhotoTrayOpen(false); }, [draftKey, page, replyJob]);
+  const openPhotoPicker = () => {
+    if (replyJob) {
+      setError("回复后台任务时不能附带文件");
+      return;
+    }
+    if (isAndroidPhotoTraySupported()) {
+      if (!photoTrayOpen) composerRef.current?.blur();
+      setPhotoTrayOpen((prev) => !prev);
+      return;
+    }
+    imageInput.current?.click();
+  };
+  const attachPhotos = (files: File[]) => {
+    if (replyJob) {
+      setError("回复后台任务时不能附带文件");
+      return;
+    }
+    return upload(files);
+  };
   /** A reply to a background job: no attachments, the job gets it as input; the draft comes back to the originating conversation if Core refuses it and the composer was not repurposed. */
   const sendJobReply = (
     raw: string,
     savedDraft: string,
     savedPastes: PastedTextCard[],
+    savedNotes: Note[],
     target: string,
     originKey: string,
     job: { id: string; title: string },
@@ -2170,9 +2595,10 @@ export function AgentDesktop() {
     setShowScrollPill(false);
     drafts.current.delete(originKey);
     pasteDrafts.current.delete(originKey);
+    noteDrafts.current.delete(originKey);
     replyJobDrafts.current.delete(originKey);
     const clearedRevision = bumpDraftRevision(originKey);
-    if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setReplyJob(undefined); }
+    if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setNotes([]); setReplyJob(undefined); }
     setMessages((shown) => shown.some((row) => row.id === `optimistic:${clientId}`) ? shown : [...shown, { ...optimisticOutgoing(clientId, raw), job_id: job.id, job_title: job.title }]);
     setSendPinNonce((n) => n + 1);
     void run(async () => {
@@ -2182,10 +2608,12 @@ export function AgentDesktop() {
         if (draftRevision(originKey) === clearedRevision) {
           if (savedDraft) drafts.current.set(originKey, savedDraft);
           if (savedPastes.length) pasteDrafts.current.set(originKey, savedPastes);
+          if (savedNotes.length) noteDrafts.current.set(originKey, savedNotes);
           replyJobDrafts.current.set(originKey, job);
           if (destination.current === originKey) {
             setDraft(savedDraft);
             setPasteCards(savedPastes);
+            setNotes(savedNotes);
             setReplyJob(job);
           }
         }
@@ -2222,9 +2650,22 @@ export function AgentDesktop() {
   const matchesApprovalScope = (approval: RecordRow) => conversation
     ? (str(approval.root_conversation_id) || str(approval.conversation_id)) === conversation
     : Number(approval.external_group) !== 1;
-  const visibleApprovals = state?.approvals.filter((a) => a.tool_name !== "plan.propose" && matchesApprovalScope(a) && (conversation ? true : a.bot_id === botId)) ?? [];
-  const hasScopedApproval = state?.approvals.some((a) => matchesApprovalScope(a) && (conversation ? true : a.bot_id === botId)) ?? false;
-  const avatarState = !connected ? "offline" : tasks.length ? companionState(tasks[0], hasScopedApproval, connected) : sendingBotId === botId ? "thinking" : settledState;
+  const decideApproval = async (approval: RecordRow, decision: { allow: boolean; remember?: boolean; action?: "discuss" }) => {
+    if (Number(approval.expires_at) > 0 && Number(approval.expires_at) <= Date.now()) return;
+    try {
+      await api("approvals", { id: approval.id, hash: approval.argument_hash, ...decision });
+    } catch (cause) {
+      const result = submitErrorResult(cause, true);
+      if (result === "submitGone" || result === "submitUncertain") {
+        waitingQueue.hideApproval(approval);
+        void reload().catch(() => { /* retain the original approval error */ });
+      }
+      throw cause;
+    }
+    waitingQueue.hideApproval(approval);
+  };
+  const visibleApprovals = waitingQueue.approvals.filter((a) => a.tool_name !== "plan.propose" && matchesApprovalScope(a) && (conversation || a.bot_id === botId));
+  const hasScopedApproval = waitingQueue.approvals.some((a) => matchesApprovalScope(a) && (conversation || a.bot_id === botId));
   const completedTaskIds = useMemo(
     () => new Set((state?.tasks ?? []).filter((task) => terminal.includes(str(task.status))).map((task) => str(task.id))),
     [state?.tasks],
@@ -2234,7 +2675,40 @@ export function AgentDesktop() {
     topicMode && !conversation ? streaming.filter(s => !topics.some(item => item.activeTask?.id === s.taskId)) : streaming,
     completedTaskIds,
   );
-  const processing = connected && !liveStreaming.length && (sendingBotId === botId || tasks.some((task) => ["queued", "running", "cancelling"].includes(str(task.status))));
+  const isExternalBot = Boolean(bot?.external_platform);
+  const linkedDeviceId = isExternalBot ? str(bot?.external_linked_device_id) : "";
+  const linkedDeviceOnline = Boolean(linkedDeviceId && state?.onlineDevices?.includes(linkedDeviceId));
+  const externalWakeStatus = isExternalBot ? str(bot?.external_wake_status) : "";
+  const externalWakeFailed = isExternalBot && externalWakeStatus === "failed";
+  const externalWakeNotice = externalWakeFailed
+    ? (str(bot?.external_wake_error) ? `唤醒失败：${str(bot?.external_wake_error)}` : "唤醒已失效，请重新绑定")
+    : "";
+  const externalWaitUntil = (() => {
+    if (!connected || !isExternalBot || conversation || externalWakeFailed || externalWakeStatus === "disabled" || tasks.length > 0 || liveStreaming.length > 0) return 0;
+    let lastTurn: RecordRow | undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const row = messages[i];
+      if (row.role === "user" || row.role === "assistant" || row.kind === "error") {
+        lastTurn = row;
+        break;
+      }
+    }
+    if (lastTurn?.role !== "user") return 0;
+    const lastId = str(lastTurn.id);
+    const isOptimistic = lastId.startsWith("optimistic:");
+    const matchedLocal = externalWait?.botId === botId && (isOptimistic || (Boolean(externalWait.messageId) && externalWait.messageId === lastId));
+    const anchor = matchedLocal ? externalWait.at : (isOptimistic ? Date.now() : Number(lastTurn.created_at) || 0);
+    return anchor > 0 ? anchor + EXTERNAL_REPLY_WAIT_MS : 0;
+  })();
+  const externalWaitRemaining = externalWaitUntil > 0 ? externalWaitUntil - Math.max(Date.now(), externalWaitNow) : 0;
+  const externalPending = externalWaitRemaining > 0;
+  useEffect(() => {
+    if (externalWaitRemaining <= 0) return;
+    const timer = window.setTimeout(() => setExternalWaitNow(Date.now()), externalWaitRemaining + 50);
+    return () => window.clearTimeout(timer);
+  }, [externalWaitUntil, externalWaitRemaining]);
+  const avatarState = !connected ? "offline" : tasks.length ? companionState(tasks[0], hasScopedApproval, connected) : sendingBotId === botId || externalPending ? "thinking" : externalWakeFailed ? "failed" : settledState;
+  const processing = connected && !liveStreaming.length && (sendingBotId === botId || externalPending || tasks.some((task) => ["queued", "running", "cancelling"].includes(str(task.status))));
   const syncScrollPill = useCallback((followingOverride?: boolean) => {
     const el = scroll.current;
     const following = followingOverride ?? stickToBottom.current;
@@ -2334,13 +2808,13 @@ export function AgentDesktop() {
   const descendantTasks = new Set(tasks.map((task) => task.id));
   for (let depth = 0; depth < 3; depth++) for (const link of state?.delegations ?? []) if (descendantTasks.has(link.parent_task_id)) descendantTasks.add(link.child_task_id);
   const visibleApprovalIds = new Set(visibleApprovals.map((a) => str(a.id)));
-  const waitingPeers = state?.approvals.filter((approval) =>
+  const waitingPeers = waitingQueue.approvals.filter((approval) =>
     approval.bot_id !== botId
     && !visibleApprovalIds.has(str(approval.id))
     && Number(approval.external_group) !== 1
     && descendantTasks.has(approval.task_id)
     && matchesApprovalScope(approval),
-  ) ?? [];
+  );
   const peers = state?.bots.filter((b) => b.id !== botId) ?? [];
   useEffect(()=>{
     if(!focusedMessage||scrolledTarget.current===focusedMessage)return;
@@ -2348,34 +2822,108 @@ export function AgentDesktop() {
     if(message){message.scrollIntoView({block:'center'});scrolledTarget.current=focusedMessage;}
   },[focusedMessage,messages,page]);
   const latestMessages=useCallback(()=>{historyTarget.current=undefined;scrolledTarget.current='';scrolledBottomKey.current='';setFocusedMessage('');setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=true;setShowScrollPill(false);setMessages([]);setHistoryLoading(true);setChatEntrySeq((value) => value + 1);void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});}, [reload]);
-  const openSearchResult=(match:ConversationMatch)=>{
-    setTopicId(undefined);
-    ++serial.current;
-    historyTarget.current={botId:match.botId,id:match.id};scrolledTarget.current='';setFocusedMessage(match.id);setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=false;
-    setMessages([]);clearStreaming();setHistoryLoading(true);setError('');setPage('agent');setSidebarOpen(false);
-    if(selected.current===match.botId && !conversation)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
-    else setBotId(match.botId);
-  };
-  const closeDialog = useCallback(() => setDialog(null), []);
-  const select = useCallback((target: string) => {
-    const hadHistoryTarget = !!historyTarget.current;
-    setTopicId(undefined);
-    if (hadHistoryTarget && target === selected.current) latestMessages();
-    historyTarget.current = undefined;
-    scrolledTarget.current = "";
-    setFocusedMessage("");
-    if (target === selected.current && !hadHistoryTarget && !conversation && pageRef.current === "agent" && !jobView) {
-      armChatEntry(target, undefined, target);
-    }
-    setJobView(undefined);
-    setBotId(target);
-    setPage("agent");
-    setSidebarOpen(false);
+  const openSearchResult = useEventCallback((match: ConversationMatch) => {
+    guardLibraryLeave(() => {
+      setTopicId(undefined);
+      ++serial.current;
+      historyTarget.current={botId:match.botId,id:match.id};scrolledTarget.current='';setFocusedMessage(match.id);setUnreadAnchor(undefined);setNewBelowCount(0);loaded.current=undefined;stickToBottom.current=false;
+      setMessages([]);clearStreaming();setHistoryLoading(true);setError('');changePage('agent');setSidebarOpen(false);
+      if(selected.current===match.botId && !conversation && !directoryOnly.current)void reload().catch((e:Error)=>{setError(userErrorText(e));setHistoryLoading(false);});
+      else setBotId(match.botId);
+    });
+  });
+  const closeDialog = useCallback(() => { setDeviceActionError(null); setExternalDeviceMenu(null); setExternalBotLaunch(null); setDialog(null); }, []);
+  useEffect(() => {
+    setExternalDeviceMenu(null);
+  }, [page, showingAgentWorkspace]);
+  useEffect(() => {
+    if (deviceActionError?.kind !== "wake") return;
+    if (!state?.onlineDevices?.includes(deviceActionError.deviceId)) return;
+    const staleMsg = deviceActionError.message;
+    setDeviceActionError(null);
+    setError((current) => current === staleMsg ? "" : current);
+  }, [deviceActionError, state?.onlineDevices]);
+  const wakeExternalDeviceById = useCallback(async (deviceId: string) => {
+    if (!deviceId || deviceActionBusy) return;
+    setDeviceActionBusy(true);
+    setDeviceActionError(null);
     setError("");
-  }, [latestMessages, conversation, jobView, armChatEntry]);
-  const assistantAction=(id:string,action:"reset_memory"|"delete")=>setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>);
+    try {
+      const res = await api<{ ok?: boolean; detail?: string; online?: boolean }>("external-bots/wake", {
+        deviceId,
+        waitOnlineMs: 60_000,
+      });
+      await reload();
+      if (res && res.ok === false && !res.online) {
+        const msg = res.detail || "唤醒失败";
+        setDeviceActionError({ kind: "wake", deviceId, message: msg });
+        setError(msg);
+      }
+    } catch (e) {
+      await reload().catch(() => {});
+      const msg = userErrorText(e, "唤醒失败");
+      setDeviceActionError({ kind: "wake", deviceId, message: msg });
+      setError(msg);
+    } finally {
+      setDeviceActionBusy(false);
+    }
+  }, [deviceActionBusy, reload]);
+  const sleepExternalDeviceById = useCallback(async (deviceId: string) => {
+    if (!deviceId || deviceActionBusy) return;
+    setDeviceActionBusy(true);
+    setDeviceActionError(null);
+    setError("");
+    try {
+      await api("external-bots/sleep", { deviceId });
+      await reload();
+    } catch (e) {
+      const msg = userErrorText(e, "休眠失败");
+      setDeviceActionError({ kind: "sleep", deviceId, message: msg });
+      setError(msg);
+    } finally {
+      setDeviceActionBusy(false);
+    }
+  }, [deviceActionBusy, reload]);
+  const wakeLinkedDevice = useCallback(() => wakeExternalDeviceById(linkedDeviceId), [wakeExternalDeviceById, linkedDeviceId]);
+  const sleepLinkedDevice = useCallback(() => sleepExternalDeviceById(linkedDeviceId), [sleepExternalDeviceById, linkedDeviceId]);
+  const closeExternalDeviceMenu = useCallback(() => {
+    setExternalDeviceMenu(null);
+  }, []);
+  const openExternalDeviceMenu = useCallback((targetBotId: string, anchor: HTMLElement, allowAvatarEdit = false) => {
+    const target = state?.bots.find((entry) => entry.id === targetBotId);
+    if (!target?.external_linked_device_id && !target?.external_platform) return;
+    setDeviceActionError(null);
+    setExternalDeviceMenu((current) =>
+      current?.botId === targetBotId && current.anchor === anchor
+        ? null
+        : { botId: targetBotId, anchor, allowAvatarEdit },
+    );
+  }, [state?.bots]);
+  const select = useCallback((target: string) => {
+    guardLibraryLeave(() => {
+      const hadHistoryTarget = !!historyTarget.current;
+      const bot = botsRef.current.find(row => row.id === target);
+      const latest = isMobile && bot && bot.chat_mode !== "topics" && !Number(bot.topic_count);
+      setTopicId(undefined);
+      if (latest) requestLatestEntry(target);
+      else if (hadHistoryTarget && target === selected.current) latestMessages();
+      historyTarget.current = undefined;
+      scrolledTarget.current = "";
+      setFocusedMessage("");
+      if (!latest && target === selected.current && !hadHistoryTarget && !conversation && pageRef.current === "agent" && !jobView) {
+        armChatEntry(target, undefined, target);
+      }
+      setJobView(undefined);
+      setBotId(target);
+      changePage("agent");
+      setSidebarOpen(false);
+      setExternalDeviceMenu(null);
+      setError("");
+    });
+  }, [latestMessages, conversation, jobView, armChatEntry, guardLibraryLeave, isMobile, requestLatestEntry]);
+  const assistantAction = useCallback((id: string, action: "reset_memory" | "delete") => setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>), [reload, closeDialog]);
   const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={firstCreatedBotId(state.bots)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
-  const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="Agent 身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
+  const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="助手身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他助手会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
     : setDialog("create-bot");
   const openMemoryUpdate = (notice: MemoryUpdateNotice) => {
     const dismiss = () => setMemoryNotice((current) => (current?.id === notice.id ? null : current));
@@ -2391,7 +2939,7 @@ export function AgentDesktop() {
       />,
     );
   };
-  const editMemory = (existing?: RecordRow) => setDialog(<Editor title={existing ? "编辑记忆" : "添加记忆"} onClose={closeDialog} fields={[{ name: "title", label: "标题", value: str(existing?.title), required: true }, { name: "content", label: "记忆内容", value: str(existing?.content), multiline: true, required: true }, { name: "scope", label: "可见范围", value: str(existing?.scope) || "bot", choices: [{ value: "bot", label: `仅 ${bot?.name}` }, { value: "workspace", label: "与所有 Agent 共享" }] }]} onSubmit={(data) => run(async () => { await api("memory", { ...data, botId: existing?.bot_id ?? botId, documentId: existing?.id, expectedVersion: existing?.version ?? 0 }); closeDialog(); })}/>);
+  const editMemory = (existing?: RecordRow) => setDialog(<Editor title={existing ? "编辑记忆" : "添加记忆"} onClose={closeDialog} fields={[{ name: "title", label: "标题", value: str(existing?.title), required: true }, { name: "content", label: "记忆内容", value: str(existing?.content), multiline: true, required: true }, { name: "scope", label: "可见范围", value: str(existing?.scope) || "bot", choices: [{ value: "bot", label: `仅 ${bot?.name}` }, { value: "workspace", label: "与所有助手共享" }] }]} onSubmit={(data) => run(async () => { await api("memory", { ...data, botId: existing?.bot_id ?? botId, documentId: existing?.id, expectedVersion: existing?.version ?? 0 }); closeDialog(); })}/>);
   const viewRoutine = (routine: RecordRow) => setDialog(<RoutineDetail routine={routine} latest={state?.occurrences.find((o) => o.routine_id === routine.id)} close={closeDialog} showResult={(id) => openOccurrence(id)} disable={async () => { await api("routines/toggle", { id: routine.id, version: routine.version, enabled: false }); await reload(); closeDialog(); }} remove={async () => { await api("routines/delete", { id: routine.id, version: routine.version }); await reload(); closeDialog(); }}/>);
   const openOccurrence = (id: string) => setDialog(<RoutineOccurrenceDetail key={id} id={id} close={closeDialog} renderContent={(value, pending) => <RichText value={value} pending={pending}/>}/>);
   // A job opens as its own conversation in place of the main chat; on a narrow window the profile drawer closes for it.
@@ -2416,8 +2964,6 @@ export function AgentDesktop() {
       const targetKey = destination.current;
       const nextReply = { id: job.id, title: job.title };
       bumpDraftRevision(targetKey);
-      editDrafts.current.delete(targetKey);
-      setEditInput(undefined);
       replyJobDrafts.current.set(targetKey, nextReply);
       setQuote(undefined);
       setReplyJob(nextReply);
@@ -2431,9 +2977,92 @@ export function AgentDesktop() {
   const bots = state?.bots;
   const showingChat = page === "agent" && !!bot && !jobView;
   const [messageSelection, setMessageSelection] = useState<Set<string> | null>(null);
+  const [inlineInputFocused, setInlineInputFocused] = useState(false);
+  const inlineInputBlurTimer = useRef<number | undefined>(undefined);
   const [chatGallery, setChatGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   const { active: actionMessage, toggle: toggleActions } = useMessageActions(draftKey, !!messageSelection || !showingChat);
-  useEffect(() => { setMessageSelection(null); setChatGallery(null); }, [draftKey, showingChat]);
+  useEffect(() => {
+    setMessageSelection(null);
+    setChatGallery(null);
+    setInlineInputFocused(false);
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+  }, [draftKey, showingChat]);
+  useEffect(() => () => {
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+  }, []);
+  const keepInlineFieldVisible = useCallback(() => {
+    const container = scroll.current;
+    const active = document.activeElement;
+    if (!container || !(active instanceof HTMLElement) || !container.contains(active) || !isTextInput(active)) return;
+    const target = active.closest<HTMLElement>(".secret-field") ?? active;
+    if (typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, []);
+  const handleTranscriptFocusCapture = useCallback((event: ReactFocusEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!isTextInput(target)) return;
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+    transcriptScroll.detach();
+    setInlineInputFocused(true);
+    requestAnimationFrame(() => keepInlineFieldVisible());
+  }, [keepInlineFieldVisible, transcriptScroll.detach]);
+  const handleTranscriptBlurCapture = useCallback((event: ReactFocusEvent<HTMLDivElement>) => {
+    if (inlineInputBlurTimer.current !== undefined) {
+      window.clearTimeout(inlineInputBlurTimer.current);
+      inlineInputBlurTimer.current = undefined;
+    }
+    const related = event.relatedTarget instanceof Element ? event.relatedTarget : null;
+    const container = scroll.current;
+    if (related && container?.contains(related)) {
+      if (isTextInput(related)) return;
+      if (related.closest(".secret-card")) {
+        // Keep composer hidden briefly while a card button (save/cancel/eye) finishes its tap without shifting layout.
+        inlineInputBlurTimer.current = window.setTimeout(() => {
+          inlineInputBlurTimer.current = undefined;
+          const active = document.activeElement;
+          if (!container || !(active instanceof Element) || !container.contains(active) || !isTextInput(active)) {
+            setInlineInputFocused(false);
+          }
+        }, 180);
+        return;
+      }
+    }
+    requestAnimationFrame(() => {
+      const currentContainer = scroll.current;
+      const active = document.activeElement;
+      if (!currentContainer || !(active instanceof Element) || !currentContainer.contains(active) || !isTextInput(active)) {
+        setInlineInputFocused(false);
+      }
+    });
+  }, []);
+  useEffect(() => {
+    if (!inlineInputFocused) return;
+    const onResize = () => requestAnimationFrame(() => keepInlineFieldVisible());
+    window.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("resize", onResize);
+    };
+  }, [inlineInputFocused, keepInlineFieldVisible]);
+  useEffect(() => {
+    if (!inlineInputFocused) return;
+    const container = scroll.current;
+    const active = document.activeElement;
+    if (!container || !(active instanceof Element) || !container.contains(active) || (!isTextInput(active) && !active.closest(".secret-card"))) {
+      setInlineInputFocused(false);
+    }
+  }, [inlineInputFocused, messages]);
   const toggleSelected = useCallback((id: string) => setMessageSelection(current => {
     const next = new Set(current);
     if (next.has(id)) next.delete(id); else next.add(id);
@@ -2542,7 +3171,10 @@ export function AgentDesktop() {
     return () => cancelAnimationFrame(raf);
   }, [showingChat, chatFindOpen, chatFindQuery, chatFindMatches, chatFindMatchedIds, activeChatFindMatch, chatFindNavNonce, setFollowing]);
 
-  const handleSecretChanged = useCallback(() => { void reload(); }, [reload]);
+  const handleSecretChanged = useCallback(() => {
+    setInlineInputFocused(false);
+    void reload(true);
+  }, [reload]);
   const galleryDataRef = useRef({ messages, optimisticMediaById, deleteMessageImage });
   galleryDataRef.current = { messages, optimisticMediaById, deleteMessageImage };
   const chatGalleryController = useMemo<ImageGalleryController>(() => ({
@@ -2601,15 +3233,89 @@ export function AgentDesktop() {
     setQuote({ author, text, isSelection: excerpt !== undefined });
     composerRef.current?.focus();
   }, []);
-  const quoteSelection = useCallback((text: string, messageId: string) => {
-    const message = messagesRef.current.find((row) => str(row.id) === messageId);
-    if (message) handleQuoteMessage(message, text);
-  }, [handleQuoteMessage]);
   const openCliSession = useCallback((key: CliSessionKey) => {
     if (!agentSection) return;
-    setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
-    startTransition(() => { setPage("cli"); setSidebarOpen(false); });
-  }, []);
+    guardLibraryLeave(() => {
+      setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
+      startTransition(() => { changePage("cli"); setSidebarOpen(false); });
+    });
+  }, [guardLibraryLeave]);
+
+  const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
+  const openHere = useMemo(() => openCollaborations(collaborations.list, botId), [collaborations.list, botId]);
+  const contactWork = useMemo(() => contactLines(collaborations.list), [collaborations.list]);
+  const contactJobsMap = useMemo(() => contactJobs(collaborations.list), [collaborations.list]);
+  const [collabFocus, setCollabFocus] = useState<{ id: string; member: string; opener?: HTMLElement | null }>();
+  const [keeping, setKeeping] = useState<Job>();
+  const [splitFocus, setSplitFocus] = useState<{ split: JobSplit; jobId: string; opener?: HTMLElement | null }>();
+  const [pendingCollabJump, setPendingCollabJump] = useState<{ id: string; botId: string; member: string; nonce: number } | null>(null);
+  const [groupCollabJump, setGroupCollabJump] = useState<{ id: string; groupId: string; member: string; nonce: number } | null>(null);
+  useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
+  useEffect(() => { setSplitFocus(undefined); }, [botId, page, conversation]);
+  useEffect(() => {
+    if (!pendingCollabJump) return;
+    if (page !== "agent" || botId !== pendingCollabJump.botId || conversation || jobView) return;
+    const frame = window.requestAnimationFrame(() => {
+      const card = document.getElementById(collaborationAnchor(pendingCollabJump.id));
+      if (card) {
+        transcriptScroll.detach();
+        card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
+        setPendingCollabJump(null);
+        return;
+      }
+      // Wait until the target Bot's transcript has actually committed and finished loading before falling back to the panel.
+      const ready = transcriptState.key === draftKey
+        && !transcriptState.loading
+        && loaded.current?.key === draftKey
+        && !loaded.current?.unverified;
+      if (ready) {
+        setCollabFocus({ id: pendingCollabJump.id, member: pendingCollabJump.member });
+        setPendingCollabJump(null);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pendingCollabJump, page, botId, conversation, jobView, draftKey, transcriptState.key, transcriptState.loading, messages.length, motion, transcriptScroll]);
+  const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
+  const jobSplitStore = useMemo<JobSplitStore>(() => ({
+    focus: splitFocus && { splitId: splitFocus.split.id, jobId: splitFocus.jobId },
+    open: (split, jobId, opener) => { setCollabFocus(undefined); setSplitFocus({ split, jobId, opener }); },
+    stop: async (split) => { await api("jobs/split/stop", { splitId: split.id }); await reload(true); },
+  }), [splitFocus, reload]);
+  // The panel follows its message: it knows the parts after they left the workspace's recent jobs, and when it is gone
+  // from the chat on screen (another topic, or forgotten) nothing of it stays open.
+  const splitItem = splitFocus && (messages.find((m) => (m as { split?: JobSplit }).split?.id === splitFocus.split.id) as { split?: JobSplit } | undefined)?.split;
+  const reloadCollaborations = collaborations.reload;
+  const collaborationStore = useMemo<CollaborationStore>(() => ({
+    byId: collaborations.byId, placed: placedDispatches,
+    open: (id, member, opener) => { setSplitFocus(undefined); setCollabFocus({ id, member, opener }); },
+    answer: async (request, decision, answers) => {
+      await answerCollaboration(request, decision, answers);
+      waitingQueueRef.current.workspaceChanged(true);
+      reloadCollaborations();
+    },
+    decide: async (decision) => {
+      try {
+        await decideCollaboration(decision);
+        waitingQueueRef.current.workspaceChanged(true);
+        reloadCollaborations();
+      } catch (failure) {
+        if (isDecisionConflict(failure)) {
+          waitingQueueRef.current.workspaceChanged(true);
+          reloadCollaborations();
+        }
+        throw failure;
+      }
+    },
+    reload: reloadCollaborations,
+    stop: async (id) => { await stopCollaboration(id); reloadCollaborations(); },
+    reply: (item) => {
+      bumpDraftRevision(destination.current);
+      setQuote({ author: str(botsRef.current.find((entry) => entry.id === item.botId)?.name), text: (item.endedAt === null && item.question) || item.title, isSelection: false });
+      composerRef.current?.focus();
+    },
+    openSession: (key) => openCliSession(key as CliSessionKey),
+    openRequest: wide ? undefined : (request, opener) => waitingQueueRef.current.openRequestItem(request, opener),
+  }), [collaborations.byId, placedDispatches, reloadCollaborations, openCliSession, wide]);
 
   // Composer-only changes, including a model choice, can reuse the history subtree.
   // A finished plan sits right before the first reply of its task; open ones follow the transcript.
@@ -2617,7 +3323,8 @@ export function AgentDesktop() {
   const livePlans = (conversation ? (state?.plans ?? []) : botPlans).filter((plan) => {
     if (plan.status !== "waiting" && plan.status !== "running") return false;
     const planTask = state?.tasks.find((t) => str(t.id) === plan.taskId);
-    const planApproval = plan.approvalId ? state?.approvals.find((a) => str(a.id) === plan.approvalId) : undefined;
+    const planApproval = plan.approvalId ? waitingQueue.approvals.find((a) => str(a.id) === plan.approvalId) : undefined;
+    if (plan.status === "waiting" && plan.approvalId && !planApproval) return false;
     if (conversation) {
       if (planApproval) return (str(planApproval.root_conversation_id) || str(planApproval.conversation_id)) === conversation;
       if (planTask) return (str(planTask.root_conversation_id) || str(planTask.conversation_id)) === conversation || topic?.activeTask?.id === plan.taskId;
@@ -2649,11 +3356,10 @@ export function AgentDesktop() {
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
         {planRow}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null}/></SelectableMessage>}
-        {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { bumpDraftRevision(draftKey); replyJobDrafts.current.delete(draftKey); setReplyJob(undefined); editDrafts.current.set(draftKey, str(m.id)); setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage onLibrarySettings={openLibrarySettings} todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} onAvatarClick={(linkedDeviceId || isExternalBot) ? (anchor) => openExternalDeviceMenu(botId, anchor, false) : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} onOpenSecretVault={openSecretsVault} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null} notes={notes} onNotes={updateNotes} disableAnnotations={Boolean(messageSelection)}/></SelectableMessage>}
       </div>;
     });
-  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, botId, linkedDeviceId, isExternalBot, openExternalDeviceMenu, messages, optimisticMediaById, lastJobReply, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, openSecretsVault, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions, notes, updateNotes]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -2683,8 +3389,120 @@ export function AgentDesktop() {
     setMessages((shown) => withPendingOptimistic(merged, shown));
   };
   const agentCreateRef = useRef<(() => void) | null>(null);
+  const signOut = useCallback(() => { void logout().catch(() => setError("退出登录未完成，请重试")); }, [logout]);
+  const userDisplayName = state?.userProfile?.nickname || accountStatus?.account?.displayName || "NexorAI 用户";
+  const userNicknameQuota = state?.userProfile?.quota ?? accountStatus?.account?.nicknameQuota;
+  const handleUpdateNickname = useMemo(() => updateNickname
+    ? async (nickname: string) => {
+        const profile = await updateNickname(nickname);
+        setState((current) => current ? { ...current, userProfile: profile } : current);
+        return profile;
+      }
+    : undefined, [updateNickname]);
+  const navigate = useCallback((target: string) => {
+    if (target === "library") {
+      changePage("library");
+      setSidebarOpen(false);
+      return;
+    }
+    if (target === "agent") {
+      guardLibraryLeave(() => {
+        changePage("agent");
+        setSidebarOpen(!wide);
+        if (!wide) setDetail(false);
+      });
+      return;
+    }
+    if (target === "cli" && agentSection) {
+      // Leave the current directory on screen until the lazy workspace is ready.
+      guardLibraryLeave(() => {
+        startTransition(() => { changePage("cli"); setSidebarOpen(false); });
+      });
+      return;
+    }
+    if (target === "me") {
+      guardLibraryLeave(() => {
+        changePage("me");
+        setSidebarOpen(false);
+        if (!wide) setDetail(false);
+      });
+      return;
+    }
+    if (target === "todo") {
+      guardLibraryLeave(() => {
+        setTodoTarget(undefined);
+        changePage("todo");
+        setSidebarOpen(false);
+      });
+      return;
+    }
+    openSettings();
+  }, [wide, openSettings, guardLibraryLeave]);
+  const openGroup = useCallback((id?: string, seq?: number) => {
+    guardLibraryLeave(() => {
+      setGroupSelection({ id, seq });
+      changePage("groups");
+      setSidebarOpen(false);
+      setSearch(null);
+    });
+  }, [guardLibraryLeave]);
+  const botUnread = useMemo(() => state?.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0) ?? 0, [state?.bots]);
+  const agentWaiting = state?.cliAgents?.needsYou ?? state?.cliAgents?.waiting ?? 0;
+  const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
+    ? "me"
+    : showingAgentWorkspace
+      ? "agent"
+      : "bot";
+  const selectTab = useCallback((tab: WorkspaceTab) => {
+    if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
+    else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
+    else setMeSheetOpen((open) => !open);
+  }, [navigate]);
+  const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
+  // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
+  const modeSwitch = useMemo(() => wide && agentSection
+    ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
+    : undefined, [wide, activeTab, botUnread, agentWaiting, selectTab]);
+  const online = connected && !linkDown;
+  const accountBar = useMemo(() => wide
+    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={online} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
+        onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
+    : null, [wide, userDisplayName, userNicknameQuota, handleUpdateNickname, online, themePreference, page, openSettings, chooseTheme, signOut]);
+  const createMenu = useCallback(() => setDialog("create-menu"), []);
+  const createBot = useCallback(() => setDialog("create-bot"), []);
+  const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+  const openContactCollaboration = useCallback((job: BotCollaboration) => {
+    const member = activeMemberName(job);
+    setSidebarOpen(false);
+    if (job.group) {
+      const groupId = job.group.id;
+      if (page !== "groups" || groupSelection.id !== groupId) {
+        openGroup(groupId);
+      }
+      setGroupCollabJump((prev) => ({ id: job.id, groupId, member, nonce: (prev?.nonce ?? 0) + 1 }));
+      return;
+    }
+    if (page === "agent" && botId === job.botId && !conversation && !jobView && !historyLoading && transcriptState.key === draftKey) {
+      const card = document.getElementById(collaborationAnchor(job.id));
+      if (card) {
+        transcriptScroll.detach();
+        card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
+      } else {
+        setCollabFocus({ id: job.id, member });
+      }
+      return;
+    }
+    if (conversation) openTopic();
+    if (jobView) setJobView(undefined);
+    select(job.botId);
+    setPendingCollabJump((prev) => ({ id: job.id, botId: job.botId, member, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, [page, groupSelection.id, openGroup, botId, conversation, jobView, historyLoading, transcriptState.key, draftKey, motion, transcriptScroll, openTopic, select]);
+  const sidebarState = useMemo(() => state && ({
+    bots: state.bots, tasks: state.tasks, jobs: state.jobs, approvals: [...waitingQueue.approvals], todoSummary: state.todoSummary,
+    sync: { coreId: state.sync.coreId, privacyEpoch: state.sync.privacyEpoch, bootId: state.sync.bootId },
+  }), [state?.bots, state?.tasks, state?.jobs, waitingQueue.approvals, state?.todoSummary, state?.sync.coreId, state?.sync.privacyEpoch, state?.sync.bootId]);
   if (!state && !error) return <div className="boot"><LaunchMascot/></div>;
-  if (!state) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
+  if (!state || !sidebarState) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
   const botUsage = state.usage?.find((u) => u.bot_id === botId);
   const exportTranscript = async () => {
     const text = messages.map((m) => `[${formatTime(m.created_at)}] ${senderLabel(m, bot, state.bots)}: ${str(m.content)}`).join("\n\n");
@@ -2697,13 +3515,13 @@ export function AgentDesktop() {
     const initial = state.sync;
     for (;;) {
       const feed = await api<HistoryFeed>(historyWindowPath(target, conversation, cursor));
-      if (destination.current !== draftKey || feed.sync.coreId !== initial.coreId || feed.sync.privacyEpoch !== initial.privacyEpoch) throw new Error("对话已变化，请重新导出");
+      if (destination.current !== draftKey || !sameDurableHistory(feed.sync, initial)) throw new Error("对话已变化，请重新导出");
       rows.push(...feed.messages);
       if (!feed.hasMore || !feed.messages.length) break;
       cursor = afterMessage(feed.messages.at(-1));
     }
     const current = await api<State>("state?view=workspace&page=tasks");
-    if (selected.current !== target || current.sync.coreId !== initial.coreId || current.sync.privacyEpoch !== initial.privacyEpoch) throw new Error("对话已变化，请重新导出");
+    if (selected.current !== target || !sameDurableHistory(current.sync, initial)) throw new Error("对话已变化，请重新导出");
     const content = rows.map((m) => `### ${senderLabel(m, bot, state.bots)} · ${formatTime(m.created_at)}\n\n${str(m.content)}`).join("\n\n---\n\n");
     const name = `${str(bot?.name).replace(/[\\/:*?"<>|]/g, "_") || "NexBot"}-对话.md`;
     if (desktop?.saveFile) { await desktop.saveFile(name, content); return; }
@@ -2713,7 +3531,6 @@ export function AgentDesktop() {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30_000);
   };
-  const signOut = () => { void logout().catch(() => setError("退出登录未完成，请重试")); };
   // The assistant's provider, model (or that provider's default model) and reasoning effort.
   const modelChoice = modelSelection.choice;
   const botConnection = connections.find((item) => item.id === modelChoice.connectionId) ?? defaultConnection;
@@ -2726,70 +3543,32 @@ export function AgentDesktop() {
       closeDialog();
     })}/>);
   };
-  const userDisplayName = accountStatus?.account?.displayName || "个人账号";
-  const panelOpen = page === "agent" && detail && !!displayBot, railClosed = !rail && wide;
+  const panelOpen = page === "agent" && (detail || (wide && (!!collabItem || !!splitItem))) && !!displayBot, railClosed = !rail && wide;
   const routines = state.routines.filter((r) => r.bot_id === botId);
-  const heroState = !connected ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : avatarState === "idle" ? "在线" : companionLabels[avatarState];
+  const heroState = !online ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : externalPending ? "等待回复" : externalWakeFailed ? "唤醒失败" : avatarState === "idle" ? "在线" : companionLabels[avatarState];
 
-  const navigate = (target: string) => {
-    if (target === "agent") {
-      setPage("agent");
-      setSidebarOpen(!wide);
-      if (!wide) setDetail(false);
-      return;
-    }
-    if (target === "cli" && agentSection) {
-      // Leave the current directory on screen until the lazy workspace is ready.
-      startTransition(() => { setPage("cli"); setSidebarOpen(false); });
-      return;
-    }
-    if (target === "me") {
-      setPage("me");
-      setSidebarOpen(false);
-      if (!wide) setDetail(false);
-      return;
-    }
-    if (target === "todo") setTodoTarget(undefined);
-    if (target === "todo" || target === "library") { setPage(target); setSidebarOpen(false); }
-    else openSettings();
-  };
-  const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
-  const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
-  const agentWaiting = state.cliAgents?.needsYou ?? state.cliAgents?.waiting ?? 0;
-  const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
-    ? "me"
-    : showingAgentWorkspace
-      ? "agent"
-      : "bot";
-  const selectTab = (tab: WorkspaceTab) => {
-    if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
-    else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
-    else setMeSheetOpen((open) => !open);
-  };
-  const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
-  // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
-  const modeSwitch = wide && agentSection
-    ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
-    : undefined;
-  const accountBar = wide
-    ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
-        onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
-    : null;
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar work={contactWork} jobsByOwner={contactJobsMap} onOpenCollaboration={openContactCollaboration} visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
-    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onBotCreated={preview => {
+    {keeping ? <CreateHubDialog initialMode="bot" bots={state.bots} onClose={() => setKeeping(undefined)} onGroupCreated={() => {}}
+      keep={{ name: keeping.title, appearance: freeLook(state.bots), save: (body) => api<{ id: string }>("jobs/keep", { jobId: keeping.id, ...body }) }}
+      onBotCreated={() => { setKeeping(undefined); if (!wide) setSplitFocus(undefined); void reload(true); }}/> : null}
+    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onConnectExternal={(platform) => { setExternalBotLaunch(platform ? { platform } : null); setDialog("external-bot"); }} onBotCreated={preview => {
     setCreatedBot({ scope: workspaceScope, preview });
     closeDialog();
     select(preview.id);
   }} onGroupCreated={id => {
     closeDialog();
     openGroup(id);
+  }}/> : dialog === "external-bot" ? <ExternalBotDialog key={`${externalBotLaunch?.platform ?? "pick"}:${externalBotLaunch?.botId ?? ""}`} initialPlatform={externalBotLaunch?.platform} rebindBotId={externalBotLaunch?.botId} onClose={closeDialog} onConnected={id => {
+    closeDialog();
+    void reload();
+    select(id);
   }}/> : dialog === "user-avatar" ? (state.userAvatar && <UserAvatarPicker current={state.userAvatar} onChange={reload} close={closeDialog}/>)
-    : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
+    : dialog ? <ModalLayer onClose={closeDialog}>{dialog}</ModalLayer> : null}</>;
 
   const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", groups: "返回", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
   const hideSidebar = page === "library" || page === "me" || (page === "settings" && settingsReturnPage === "me");
@@ -2809,20 +3588,28 @@ export function AgentDesktop() {
           : null
     )}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-    <SettingsPage key={workspaceScope} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
+    <Suspense fallback={null}><SettingsPage key={workspaceScope} openMemories={openMemories} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} secretFocusItemId={secretFocusTarget.itemId} secretFocusNonce={secretFocusTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/></Suspense>
   </> : undefined;
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
     key={workspaceScope} active={showingAgentWorkspace} keepAlive={!isMobile} prefetch={!isMobile} dark={dark} collapsed={railClosed} canViewTimeline={false}
-    accountScope={state.sync.coreId} createRef={agentCreateRef}
+    accountScope={state.sync.workspaceCoreId ?? state.sync.coreId} createRef={agentCreateRef}
     sidebar={renderSidebar} sidebarList={wide} mobileNavigation={mobileNavigation} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { navigate("agent"); select(id); }}
+    onOpenWaitingItem={(item, request, opener) => {
+      if (!waitingQueue.openBoardItem(item, request, opener)) {
+        openCliSession(item.sessionKey);
+      }
+    }}
+    onOpenWaitingRequest={wide ? undefined : (request, opener) => waitingQueue.openRequestItem(request, opener)}
+    fallbackWaitingLines={wide ? undefined : fallbackWaitingLines}
+    onLiveWaitingChange={wide ? undefined : setLiveAgentFeed}
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
-    : page === "groups" ? <GroupWorkspace key={viewCacheScope} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>
+    : page === "groups" ? <GroupWorkspace key={viewCacheScope} collaborations={collaborations} openSession={openCliSession} id={groupSelection.id} focus={groupSelection.seq} jumpCollab={groupCollabJump} onConsumedJumpCollab={() => setGroupCollabJump(null)} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <WorkspaceFrame className={panelOpen ? "with-detail" : ""} data-file-open={preview && page === "agent" ? "1" : undefined}
@@ -2830,31 +3617,40 @@ export function AgentDesktop() {
       sidebar={!hideSidebar && sidebarNode} collapsed={railClosed} resizable={wide && !hideSidebar}
       data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
 
-    <main inert={!!preview && !wide}>
-      {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} dark={dark} initialItem={libraryItem}
-        account={(compact) => <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
+    <main inert={!!preview && !wide} data-inline-input={inlineInputFocused ? "1" : undefined}>
+      {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} leaveRef={libraryLeave} dark={dark} initialTarget={libraryTarget} privacyEpoch={state.sync.privacyEpoch}
+        openCliSession={agentSection ? key => openCliSession(key as CliSessionKey) : undefined}
+        account={(compact) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={online} theme={themePreference} compact={compact} settingsSelected={false}
           onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
-        blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("model")}/>
+        blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={openLibrarySettings}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>
           {desktop?.mode === "client" && desktop.platform !== "android" ? <header className="me-window-bar" aria-hidden="true"/> : null}
           {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-          <MePage userName={userDisplayName} connected={connected} onlineDevices={state.onlineDevices.length} theme={themePreference} onSettings={(category) => openSettings(category)} onTheme={chooseTheme} onLogout={signOut}/>
+          <MePage userName={userDisplayName} connected={online} onlineDevices={state.onlineDevices.length} theme={themePreference} onSettings={(category) => openSettings(category)} onTheme={chooseTheme} onLogout={signOut}/>
         </> : <>
       <header>
-        <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
+        <div className="header-side"><button type="button" className="icon-button mobile-menu" aria-label="返回助手列表" onClick={() => setSidebarOpen(true)}><ChevronLeft size={22} aria-hidden="true"/></button></div>
         {page === "agent" && displayBot
-          ? <AssistantSwitcher key={botId} assistants={bot ? state.bots : [...state.bots, displayBot]} activeId={botId} onSelect={select}>
+          ? <AssistantSwitcher key={botId} assistants={bot ? state.bots : [...state.bots, displayBot]} activeId={botId} onSelect={select}
+              phone={!wide}
+              headerAction={linkedDeviceId ? {
+                label: deviceActionBusy ? (linkedDeviceOnline ? "正在休眠…" : "唤醒中…") : linkedDeviceOnline ? "休眠设备" : "唤醒设备",
+                status: linkedDeviceOnline ? "在线" : externalWakeFailed ? "唤醒失效" : "休眠",
+                busy: deviceActionBusy || !connected,
+                online: linkedDeviceOnline,
+                onClick: () => void (linkedDeviceOnline ? sleepLinkedDevice() : wakeLinkedDevice()),
+              } : undefined}>
               <Avatar bot={displayBot} allBots={state.bots} size={30} state={avatarState} animate/>
               <strong>{displayBot.name}</strong>
             </AssistantSwitcher>
-          : <div className="contact-heading who"><strong>你的 Agent</strong></div>}
+          : <div className="contact-heading who"><strong>你的助手</strong></div>}
         <div className="header-actions">
-          {page === "agent" && bot && memoryNotice ? <button type="button" className="memory-pill" title={`查看「${memoryNotice.title}」的更新详情`} onClick={() => openMemoryUpdate(memoryNotice)}><Sparkles size={13} aria-hidden="true"/><span className="memory-pill-text">已更新记忆：{memoryNotice.title}</span><ChevronRight size={12} className="memory-pill-arrow" aria-hidden="true"/></button> : null}
+          {page === "agent" && bot && memoryNotice ? <button type="button" className="memory-pill" aria-label={`已更新记忆：${memoryNotice.title}`} title={`查看「${memoryNotice.title}」的更新详情`} onClick={() => openMemoryUpdate(memoryNotice)}><Sparkles size={13} aria-hidden="true"/><span className="memory-pill-text">已更新记忆：{memoryNotice.title}</span><ChevronRight size={12} className="memory-pill-arrow" aria-hidden="true"/></button> : null}
           {page === "agent" && displayBot ? <button type="button" className="bt-round glass assistant-inspector-toggle"
             data-jobs={badgeJobs.length > 0 && !panelOpen ? badgeJobs.length : undefined}
             aria-label={panelOpen ? "收起助手详情" : "助手详情"} title={panelOpen ? "收起助手详情" : "打开助手详情"}
-            aria-expanded={panelOpen} aria-controls="assistant-inspector" onClick={() => setDetail(!detail)}><PanelRight size={18} aria-hidden="true"/></button> : null}
+            aria-expanded={panelOpen} aria-controls="assistant-inspector" onClick={() => { if (collabFocus || splitFocus) { setCollabFocus(undefined); setSplitFocus(undefined); setDetail(false); } else setDetail(!detail); }}><PanelRight size={18} aria-hidden="true"/></button> : null}
         </div>
       </header>
 
@@ -2865,13 +3661,14 @@ export function AgentDesktop() {
           : null}
       {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
       {page === "agent" && modelSelection.error ? <div role="alert" className="error-banner">{modelSelection.error}<button onClick={modelSelection.dismissError} aria-label="关闭模型错误"><X size={16}/></button></div> : null}
-      {modelBanner ? <div className="notice model-chooser-notice"><div>{modelBanner.message}<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>{modelBanner.actionLabel}</button></div>{modelChooserOpen && <ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/>}</div> : null}
+      {modelBanner ? <div className="notice model-chooser-notice"><div>{modelBanner.message}<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>{modelBanner.actionLabel}</button></div>{modelChooserOpen && <Suspense fallback={null}><ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/></Suspense>}</div> : null}
+      {page === "agent" && externalWakeNotice ? <div role="alert" className="notice">{externalWakeNotice}</div> : null}
 
       {page === "agent" && !displayBot ? <div className="welcome">
         <BrandMark size={64}/>
-        <h1>创建你的第一个 Agent</h1>
-        <button className="primary" onClick={() => editBot()}><Plus size={16}/>创建 Agent</button>
-      </div> : page === "agent" && jobView ? <JobChat key={jobView} id={jobView} actions={jobActions} reload={reload} botId={botId} jobRevision={botJobs.find(job => job.id === jobView)?.version} botName={str(bot?.name) || "Agent"} avatar={<Avatar bot={bot} allBots={state.bots} size={26}/>} back={() => setJobView(undefined)} renderContent={(value, pending) => <RichText value={value} pending={pending} onPreviewFile={openFilePreview}/>}/>
+        <h1>创建你的第一个助手</h1>
+        <button className="primary" onClick={() => editBot()}><Plus size={16}/>创建助手</button>
+      </div> : page === "agent" && jobView ? <JobChat key={jobView} id={jobView} actions={jobActions} reload={reload} botId={botId} jobRevision={botJobs.find(job => job.id === jobView)?.version} botName={str(bot?.name) || "助手"} avatar={<Avatar bot={bot} allBots={state.bots} size={26}/>} back={() => setJobView(undefined)} renderContent={(value, pending) => <RichText value={value} pending={pending} onPreviewFile={openFilePreview}/>}/>
       : page === "agent" ? <>
         {conversation ? <>
           <div className="topic-context"><button type="button" onClick={() => openTopic()}>‹ 返回聊天</button><strong>{topicDisplayTitle(topic, activeExternalGroup)}</strong><small>{topicContextBarSubtitle(topic, activeExternalGroup)}</small></div>
@@ -2898,8 +3695,7 @@ export function AgentDesktop() {
           />
         ) : null}
         <ImageGalleryContext.Provider value={chatGalleryController}>
-        {!messageSelection && <SelectionBar key={draftKey} root={scroll} onQuote={quoteSelection}/>}
-        <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll}>
+        <div className="transcript" ref={scroll} onScroll={transcriptScroll.onScroll} onFocusCapture={handleTranscriptFocusCapture} onBlurCapture={handleTranscriptBlurCapture}>
           <div className="transcript-inner" ref={transcriptInner}>
           {focusedMessage ? <button type="button" className="older" onClick={latestMessages}>返回最新消息</button> : null}
           {!focusedMessage && !olderEnd && Number(rawMessages[0]?.seq) > 1 ? <button className="older" onClick={() => void loadOlder().catch((failure: unknown) => setError(userErrorText(failure, "加载失败")))}>加载更早的消息</button> : null}
@@ -2913,19 +3709,19 @@ export function AgentDesktop() {
               {peers.length ? <button type="button" onClick={() => { changeDraft(`@${peers[0].name} `); composerRef.current?.focus(); }}><AtSign size={13}/>让 {peers[0].name} 协作</button> : null}
             </div>
             <OnboardingChecklist state={state} botId={bot ? str(bot.id) : undefined} onSettings={(category) => openSettings(category)} onWrite={() => composerRef.current?.focus()}/>
-          </div> : historyRows}
+          </div> : <CollaborationContext.Provider value={collaborationStore}><JobSplitContext.Provider value={jobSplitStore}>{historyRows}</JobSplitContext.Provider></CollaborationContext.Provider>}
           {liveStreaming.map((s) => {
             const link = state.delegations.find((d) => d.child_task_id === s.taskId), peer = state.bots.find((b) => b.id === link?.sender_bot_id);
             return <article className={`message assistant streaming ${link ? "a2a-reply" : ""}`} key={s.taskId}>
               <Avatar bot={bot} allBots={state.bots} size={26} state={avatarState}/>
               <div className="message-body">
-                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "Agent"} pending/></> : <><StreamingReply text={s.text} active={revealActive} initialLength={revealedSeedRef.current.get(s.taskId) ?? 0} onPreviewFile={openFilePreview}/>{livePlans.some((plan) => plan.taskId === s.taskId) ? null : <span className="muted">正在回复…</span>}</>}
+                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "助手"} pending/></> : <><StreamingReply text={s.text} active={revealActive} initialLength={revealedSeedRef.current.get(s.taskId) ?? 0} onPreviewFile={openFilePreview}/>{livePlans.some((plan) => plan.taskId === s.taskId) ? null : <span className="muted">正在回复…</span>}</>}
               </div>
             </article>;
           })}
           {/* The reply's opening words come first, then the plan they introduce. */}
           {livePlans.map((plan) => <NexBotPlan key={plan.callId} plan={plan} onError={setError}/>)}
-          {processing && !livePlans.length ? <NexBotProcessingRow bot={displayBot} bots={state.bots} phrase={tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"} /> : null}
+          {processing && !livePlans.length ? <NexBotProcessingRow bot={displayBot} bots={state.bots} phrase={tasks[0] ? taskPhrase(tasks[0]) : sendingBotId === botId ? "正在发送…" : "等待回复…"} /> : null}
           </div>
         </div>
         </ImageGalleryContext.Provider>
@@ -2941,18 +3737,23 @@ export function AgentDesktop() {
             ++serial.current; loaded.current = undefined; localHistory.current.clear();
             setMessages(rows => rows.filter(row => !ids.includes(str(row.id))));
           }} updated={reload}/> : <div className="composer-area">
+          <CollaborationDock key={botId} items={openHere} revision={messages.length} onOpen={(item) => {
+            const card = document.getElementById(collaborationAnchor(item.id));
+            if (!card) { setCollabFocus({ id: item.id, member: activeMemberName(item) }); return; }
+            transcriptScroll.detach();
+            card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
+          }}/>
           {activeComputerTask ? <ComputerPreviewEntry deviceName={activeComputerTask.deviceName} subtitle={activeComputerTask.taskSummary} onOpen={() => setComputerPreview(activeComputerTask)}/> : null}
-          {visibleApprovals.map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); const approvalBotName = state.bots.find((entry) => entry.id === a.bot_id)?.name ?? (a.bot_id === botId ? (bot?.name ?? "Agent") : "Agent"); const approvalJob = state.jobs?.find((item) => item.taskId === a.task_id); return <section className="approval" key={str(a.id)}><strong>{approvalBotName} 需要你的批准{approvalJob ? ` · 后台任务「${approvalJob.title}」` : ""}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small>{a.review_reason ? <small>转人工：{a.review_reason}</small> : null}<details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
+          {visibleApprovals.map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); const approvalBotName = state.bots.find((entry) => entry.id === a.bot_id)?.name ?? (a.bot_id === botId ? (bot?.name ?? "助手") : "助手"); const approvalJob = state.jobs?.find((item) => item.taskId === a.task_id); return <section className="approval" key={str(a.id)}><strong>{approvalBotName} 需要你的批准{approvalJob ? ` · 后台任务「${approvalJob.title}」` : ""}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他助手", "agent.create": "创建新的助手", "agent.update": "修改助手的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small>{a.review_reason ? <small>转人工：{a.review_reason}</small> : null}<details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
             <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(async () => {
-              await api("approvals", { id: a.id, hash: a.argument_hash, allow: false, action: "discuss" });
+              await decideApproval(a, { allow: false, action: "discuss" });
               if (destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
             })}>先聊两句</ConversationActionButton>
-            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: false }))}>拒绝</ConversationActionButton>
-            {!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许 ${approvalBotName}：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}
-            <ConversationActionButton data-decision="once" disabled={busy} onClick={() => void run(() => api("approvals", { id: a.id, hash: a.argument_hash, allow: true }))}>允许一次</ConversationActionButton>
+            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => decideApproval(a, { allow: false }))}>拒绝</ConversationActionButton>
+            {!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许 ${approvalBotName}：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => decideApproval(a, { allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}
+            <ConversationActionButton data-decision="once" disabled={busy} onClick={() => void run(() => decideApproval(a, { allow: true }))}>允许一次</ConversationActionButton>
           </div></section>; })}
           {waitingPeers.map((approval) => <div className="task-status" key={str(approval.id)}><span>{state.bots.find((peer) => peer.id === approval.bot_id)?.name ?? "同伴"} 等待你的批准</span><button onClick={() => select(str(approval.bot_id))}>前往处理</button></div>)}
-          {editInput ? <div className="quote-bar"><div><strong>正在编辑排队消息</strong></div><button type="button" aria-label="取消编辑" onClick={() => { bumpDraftRevision(draftKey); editDrafts.current.delete(draftKey); retries.current.delete(draftKey); setEditInput(undefined); changeDraft(""); }}><X size={14}/></button></div> : null}
           {replyJob ? <div className="quote-bar reply-job-bar"><div><strong>回复后台任务：{replyJob.title}</strong></div><button type="button" aria-label="取消回复" onClick={() => { bumpDraftRevision(draftKey); replyJobDrafts.current.delete(draftKey); retries.current.delete(`job:${draftKey}:${replyJob.id}`); setReplyJob(undefined); }}><X size={14}/></button></div> : null}
           {quote ? <div className="quote-bar"><div><strong>引用 {quote.author}</strong><span>{quote.text}</span></div><button type="button" aria-label="取消引用" onClick={() => { bumpDraftRevision(draftKey); setQuote(undefined); }}><X size={14}/></button></div> : null}
           <AgentComposerForm
@@ -2963,13 +3764,14 @@ export function AgentDesktop() {
             allBots={state.bots}
             layoutKey={JSON.stringify([botId, page, detail, rail])}
             running={tasks.length > 0}
-            placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`}
+            placeholder={replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "助手"} 发消息…`}
             onChange={changeDraft}
-            onPaste={pasteImages}
+            onPaste={pasteFiles}
+            onFocus={() => setPhotoTrayOpen(false)}
             onSubmit={send}
             onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }}
             onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}
-            fileInput={<input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>}
+            fileInput={<><input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/><input ref={imageInput} type="file" accept="image/*" hidden multiple aria-label="选择图片" onChange={(event) => void upload(event.target.files)}/></>}
             beforeField={<>
               {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0} active={motion && !showScrollPill}/>}
               {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
@@ -3011,25 +3813,40 @@ export function AgentDesktop() {
                 onExpand={expandPasteCard}
                 onRemove={removePasteCard}
               />
+              <ComposerNotesControl
+                notes={notes}
+                disabled={busy}
+                onChange={updateNotes}
+                onFocusComposer={() => composerRef.current?.focus({ preventScroll: true })}
+              />
             </>}
-            afterField={<ComposerControls onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
+            afterField={<ComposerControls external={!!bot?.external_platform} onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onPhoto={openPhotoPicker} photoActive={photoTrayOpen} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
                 modelKey: JSON.stringify([botConnection?.id, botConnection?.version, chosenModel]),
                 activityKey: JSON.stringify([rawMessages.at(-1)?.id, tasks.map(task => [task.id, task.status])]) }}>
-              <DictationButton key={JSON.stringify([draftKey, editInput, replyJob?.id, viewCacheScope])} field={composerRef}
+              <DictationButton key={JSON.stringify([draftKey, replyJob?.id, viewCacheScope])} field={composerRef}
                 change={changeDraft} error={setError} disabled={busy || !connected || !bot || !chatInView} activeChange={setDictating}
                 canSend={Boolean(modelReady && bot && !modelSelection.saving && !uploading)}/>
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
               <AgentSendAction
                 store={draftStore}
-                showStop={tasks.length > 0 && !pasteCards.length && !attachments.length && !pending.length}
+                showStop={tasks.length > 0 && !pasteCards.length && !attachments.length && !pending.length && !notes.length}
                 stopDisabled={busy || !connected || tasks.every((task) => task.status === "cancelling")}
                 sendDisabled={dictating || busy || modelSelection.saving || uploading || !modelReady || !bot}
-                hasPayload={pasteCards.length > 0 || attachments.length > 0}
+                hasPayload={pasteCards.length > 0 || attachments.length > 0 || notes.length > 0}
                 onStop={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}
               />
             </ComposerControls>}
           />
+          {photoTrayOpen && isAndroidPhotoTraySupported() ? (
+            <PhotoTray
+              maxCount={Math.max(0, 5 - attachments.length - pending.length)}
+              disabled={busy || !connected || !bot || uploading}
+              onConfirm={attachPhotos}
+              onError={setError}
+              onClose={() => setPhotoTrayOpen(false)}
+            />
+          ) : null}
         </div>}
         </div>
       </> : null }
@@ -3039,11 +3856,18 @@ export function AgentDesktop() {
     {pastePreview && page === "agent" && <PastedTextPreviewPane className="paste-drawer-side glass" card={pastePreview} onExpand={() => expandPasteCard(pastePreview)} onClose={() => setPastePreview(null)}/>}
     {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, viewCacheScope])} botId={botId} {...preview} mobile={!wide} close={closeFilePreview} open={openFilePreview}
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
-    {page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
+    {page === "agent" && splitItem && splitFocus && bot ? (() => {
+      const panel = <Suspense fallback={null}><JobSplitPanel split={splitItem} jobs={jobById} jobId={splitFocus.jobId} opener={splitFocus.opener} select={(jobId) => setSplitFocus({ split: splitItem, jobId })} actions={jobActions}
+        ask={(part) => { const key = destination.current; bumpDraftRevision(key); replyJobDrafts.current.delete(key); setReplyJob(undefined); setQuote({ author: str(bot.name), text: `${splitItem.title} · ${part.title}`, isSelection: false }); if (!wide) setSplitFocus(undefined); composerRef.current?.focus(); }}
+        keep={setKeeping} bots={state.bots} openBot={select} close={() => setSplitFocus(undefined)}/></Suspense>;
+      return wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`拆开做：${splitItem.title}`}>{panel}</aside> : panel;
+    })() : page === "agent" && collabItem && collabFocus ? (wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`协作：${collabItem.title}`}>
+      <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} opener={collabFocus.opener} select={(member) => setCollabFocus((current) => current ? { ...current, member } : { id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>
+    </aside> : <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} opener={collabFocus.opener} select={(member) => setCollabFocus((current) => current ? { ...current, member } : { id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>) : page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="助手资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
-        <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${displayBot.name} 的头像`} disabled={!bot} onClick={editAvatar}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
+        <button type="button" className="profile-avatar-button" title={(linkedDeviceId || isExternalBot) ? "连接状态或更换头像" : "更换头像"} aria-label={(linkedDeviceId || isExternalBot) ? `${displayBot.name} 操作` : `更换 ${displayBot.name} 的头像`} aria-haspopup={(linkedDeviceId || isExternalBot) ? "menu" : undefined} disabled={!bot} onClick={(e) => (linkedDeviceId || isExternalBot) ? openExternalDeviceMenu(botId, e.currentTarget, true) : editAvatar()}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
         <button type="button" className="profile-name-button" title="修改名称" aria-label={`修改 ${displayBot.name} 的名称`} disabled={!bot} onClick={() => editBot(bot)}>{displayBot.name}</button>
-        <span className="hero-state" data-state={avatarState}><i/>{heroState}</span>
+        <span className="hero-state" data-state={online ? avatarState : "offline"}><i/>{heroState}</span>
       </div>
 
       <div className="inspector-tabs">
@@ -3053,7 +3877,7 @@ export function AgentDesktop() {
       {bot && <div className="inspector-content">
         {tab === "profile" ? <>
           {panelOpen && summary && <InspectorTodos key={botId} owner={botId} today={summary.date} revise={reviseTodo} cache={todoCache} openTodo={openTodo}/>}
-          <JobPanel key={botId} botId={botId} jobs={openJobs} current={jobView} hasHistory={!!state.jobHistoryBotIds?.includes(botId)}
+          <JobPanel key={`jobs:${botId}`} botId={botId} jobs={openJobs} current={jobView} hasHistory={!!state.jobHistoryBotIds?.includes(botId)}
             actions={jobActions} reload={reload}/>
           <InspectorGroupChats key={`groups:${botId}`} groups={externalGroups} currentTopicId={jobView ? undefined : conversation} onOpenTopic={openGroupTopic}/>
 
@@ -3087,6 +3911,12 @@ export function AgentDesktop() {
 
           {agentSection ? (
             <div className="ds-field-group">
+              <div className="ds-field-label">协作分工</div>
+              <div className="ds-field-card"><BotTeamSettings key={str(bot.id)} botId={str(bot.id)} active={panelOpen && tab === "settings"}/></div>
+            </div>
+          ) : null}
+          {agentSection ? (
+            <div className="ds-field-group">
               <div className="ds-field-label">NexAgent 派发</div>
               <div className="ds-field-card">
                 <BotDispatchDefaults
@@ -3113,7 +3943,7 @@ export function AgentDesktop() {
 </div></section>
           <div className="profile-actions">
             {messages.length > 0 ? <button className="text-button" onClick={() => exportTranscript()}>{exported ? "已复制记录" : "导出记录"}</button> : null}
-            <button className="text-button danger-link" onClick={() => setDialog(<Confirm title="归档这个 Agent？" detail="保留消息与记忆，停用例行任务。" onClose={closeDialog} onConfirm={() => run(async () => { await api("bots/archive", { id: bot.id, version: bot.version }); closeDialog(); })}/>)}>归档 Agent</button>
+            <button className="text-button danger-link" onClick={() => setDialog(<Confirm title="归档这个助手？" detail="保留消息与记忆，停用例行任务。" onClose={closeDialog} onConfirm={() => run(async () => { await api("bots/archive", { id: bot.id, version: bot.version }); closeDialog(); })}/>)}>归档助手</button>
           </div>
         </> : null}
 
@@ -3142,24 +3972,129 @@ export function AgentDesktop() {
             : <ImageLightbox src={draftPreview.src} alt={draftPreview.label} deleteLabel="移除图片" onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/>;
         })())
       : null}
-    {computerPreview ? <ComputerPreviewViewer key={computerPreview.taskId} taskId={computerPreview.taskId} deviceId={computerPreview.deviceId} deviceName={computerPreview.deviceName} devicePlatform={computerPreview.devicePlatform} onClose={() => setComputerPreview(null)}/> : null}
+    {computerPreview ? <Suspense fallback={null}><ComputerPreviewViewer key={computerPreview.taskId} taskId={computerPreview.taskId} deviceId={computerPreview.deviceId} deviceName={computerPreview.deviceName} devicePlatform={computerPreview.devicePlatform} onClose={() => setComputerPreview(null)}/></Suspense> : null}
     </WorkspaceFrame>
   </div>;
+  const waitingTraySuppressed = Boolean(
+    wide
+    || waitingQueue.sheetOpen
+    || Boolean(collabItem)
+    || Boolean(splitItem)
+    || meSheetOpen
+    || dialog
+    || preview
+    || draftPreview
+    || chatGallery
+    || dailyOpen
+    || externalDeviceMenu
+    || computerPreview
+    || search !== null
+    || page === "me"
+    || page === "settings"
+    || page === "library"
+    || page === "todo"
+    || page === "groups"
+    || (!showingAgentWorkspace && !sidebarOpen),
+  );
+  const handleWaitingTrayOpen = (item: WaitingQueueItem, opener: HTMLElement) => {
+    if (!item.canHandleInSheet) {
+      if (item.side === "bot") {
+        navigate("agent");
+        select(item.botId);
+      } else {
+        openCliSession(item.sessionKey);
+      }
+      return;
+    }
+    waitingQueue.openSheet(item, opener);
+  };
+  const waitingTrayVisible = Boolean(!waitingTraySuppressed && waitingQueue.trayItem && showBottomTabs);
+  const waitingTrayNode = !wide ? (
+    <WaitingTray
+      item={waitingQueue.trayItem}
+      count={waitingQueue.items.length}
+      truncated={waitingQueue.truncated}
+      bots={state.bots}
+      connected={online}
+      suppressed={waitingTraySuppressed}
+      transientNotice={waitingQueue.transientNotice}
+      onOpen={handleWaitingTrayOpen}
+      onRestoreSnoozed={waitingQueue.restoreAllSnoozed}
+    />
+  ) : undefined;
   return (
     <UserAvatarProvider preference={state.userAvatar} motion={motion} edit={() => {
       if (state.userAvatar) { setMeSheetOpen(false); setDialog("user-avatar"); }
     }}>
     <StatsCacheContext.Provider value={statsCache}>
-      <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
+      <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"} data-waiting-tray={waitingTrayVisible ? "1" : undefined}>
         <WorkspaceBody key={viewCacheScope} scope={workspaceScope} showingAgent={showingAgentWorkspace} renderAgent={cliWorkspace} main={main}
-          tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, connected, onSelect: selectTab,
+          tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, hideAgentBadge: waitingTrayVisible, userName: userDisplayName, nicknameQuota: userNicknameQuota, onUpdateNickname: handleUpdateNickname, connected: online, onSelect: selectTab,
             onCreate: activeTab === "agent" ? () => agentCreateRef.current?.() : activeTab === "bot" ? () => setDialog("create-menu") : undefined,
-            createLabel: activeTab === "agent" ? "新建会话" : "新建" }}/>
+            createLabel: activeTab === "agent" ? "新建会话" : "新建",
+            tray: waitingTrayNode }}/>
+        {!wide && waitingQueue.sheetOpen ? (
+          <Suspense fallback={null}>
+            <WaitingSheet
+              queue={waitingQueue}
+              dark={dark}
+              bots={state.bots}
+              onOpenCliSession={(key) => openCliSession(key)}
+              onOpenBot={(id, focusComposer) => {
+                navigate("agent");
+                select(id);
+                if (focusComposer) window.requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
+              }}
+              onReloadBotState={reload}
+              onReloadCollaborations={reloadCollaborations}
+            />
+          </Suspense>
+        ) : null}
+        {externalDeviceMenu ? (() => {
+          const targetBot = state.bots.find((entry) => entry.id === externalDeviceMenu.botId);
+          if (!targetBot) return null;
+          const targetDeviceId = str(targetBot.external_linked_device_id);
+          const targetPlatform = isExternalBotPlatform(targetBot.external_platform) ? targetBot.external_platform : undefined;
+          if (!targetDeviceId && !targetPlatform) return null;
+          const targetDeviceRow = targetDeviceId ? state.devices.find((d) => d.id === targetDeviceId) : undefined;
+          const targetDeviceName = str(targetDeviceRow?.name) || "Grok 云电脑";
+          const targetOnline = Boolean(targetDeviceId && state.onlineDevices?.includes(targetDeviceId));
+          const targetWakeFailed = str(targetBot.external_wake_status) === "failed";
+          const targetWakeNotice = targetWakeFailed
+            ? (str(targetBot.external_wake_error) ? `唤醒失败：${str(targetBot.external_wake_error)}` : "唤醒已失效，请重新绑定")
+            : "";
+          const activeError = (targetDeviceId && deviceActionError?.deviceId === targetDeviceId ? deviceActionError.message : "") || targetWakeNotice;
+          const signalLastSeenAt = typeof targetBot.external_signal_last_seen_at === "number" ? targetBot.external_signal_last_seen_at : null;
+          const checkinEveryMinutes = typeof targetBot.external_checkin_every_minutes === "number" ? targetBot.external_checkin_every_minutes : null;
+          return <ExternalDeviceMenu
+            anchor={externalDeviceMenu.anchor}
+            botName={str(targetBot.name) || (targetPlatform === "muse" ? "Muse" : targetPlatform === "dot" ? "Dot" : "Grok Bot")}
+            hasLinkedDevice={Boolean(targetDeviceId)}
+            deviceName={targetDeviceName}
+            online={targetOnline}
+            busy={deviceActionBusy}
+            connected={online}
+            wakeFailed={targetWakeFailed}
+            signalLive={isExternalSignalLive(signalLastSeenAt)}
+            checkinEveryMinutes={checkinEveryMinutes}
+            errorMessage={activeError || undefined}
+            allowAvatarEdit={externalDeviceMenu.allowAvatarEdit}
+            onWake={targetDeviceId ? () => void wakeExternalDeviceById(targetDeviceId) : undefined}
+            onSleep={targetDeviceId ? () => void sleepExternalDeviceById(targetDeviceId) : undefined}
+            onOpenDevices={targetDeviceId ? () => { setSidebarOpen(false); openSettings("devices"); } : undefined}
+            onRebind={targetPlatform ? () => {
+              setExternalBotLaunch({ platform: targetPlatform, botId: str(targetBot.id) });
+              setDialog("external-bot");
+            } : undefined}
+            onEditAvatar={externalDeviceMenu.allowAvatarEdit ? editAvatar : undefined}
+            onClose={closeExternalDeviceMenu}
+          />;
+        })() : null}
         {!wide && meSheetOpen ? (
           <MePage
             asSheet
             userName={userDisplayName}
-            connected={connected}
+            connected={online}
             onlineDevices={state.onlineDevices.length}
             theme={themePreference}
             onSettings={(category) => {
@@ -3204,7 +4139,7 @@ function WorkspaceBody({ scope, showingAgent, renderAgent, main, tabs }: {
 }
 
 function A2AMarker({ direction, peer, bots, timestamp, select }: { direction: string; peer?: RecordRow; bots: RecordRow[]; timestamp: RecordRow[string]; select: (id: string) => void }) {
-  return <div className="a2a-marker" data-a2a-direction={direction}><span>{direction === "sent" ? "已发消息给" : "消息来自"}</span><button className="a2a-contact" aria-label={`打开 ${peer?.name ?? "Agent"} 的消息`} disabled={!peer} onClick={() => { if (peer) select(str(peer.id)); }}><Avatar bot={peer} allBots={bots} size={20}/><span>{peer?.name ?? "Agent"}</span></button><time title={timestamp ? new Date(Number(timestamp)).toLocaleString("zh-CN") : undefined}>{formatTime(timestamp)}</time></div>;
+  return <div className="a2a-marker" data-a2a-direction={direction}><span>{direction === "sent" ? "已发消息给" : "消息来自"}</span><button className="a2a-contact" aria-label={`打开 ${peer?.name ?? "助手"} 的消息`} disabled={!peer} onClick={() => { if (peer) select(str(peer.id)); }}><Avatar bot={peer} allBots={bots} size={20}/><span>{peer?.name ?? "助手"}</span></button><time title={timestamp ? new Date(Number(timestamp)).toLocaleString("zh-CN") : undefined}>{formatTime(timestamp)}</time></div>;
 }
 function FoldedReply({ content, recipient, pending = false }: { content: string; recipient: string; pending?: boolean }) {
   return <details className="bubble folded-content folded-reply"><summary><span className="reply-recipient">{pending ? "正在回复给" : "已回复给"}{recipient}</span><span aria-hidden="true">·</span><span className="expand-label">展开</span><span className="collapse-label">收起</span><ChevronDown size={13}/></summary><div className="folded-body" data-reply-content><RichText value={content} pending={pending}/></div></details>;
@@ -3212,8 +4147,8 @@ function FoldedReply({ content, recipient, pending = false }: { content: string;
 function senderLabel(m: RecordRow, bot: RecordRow | undefined, bots: RecordRow[]) {
   if (m.role === "user") return "我";
   if (m.role === "system") return "系统";
-  if (m.role === "peer") return str(bots.find((b) => b.id === (m.a2a_peer_id ?? m.sender_bot_id))?.name) || "同伴 Agent";
-  return str(bot?.name) || "Agent";
+  if (m.role === "peer") return str(bots.find((b) => b.id === (m.a2a_peer_id ?? m.sender_bot_id))?.name) || "同伴助手";
+  return str(bot?.name) || "助手";
 }
 function JobMarker({ message, job, open }: { message: RecordRow; job?: Job; open: (id: string) => void }) {
   return <div className="a2a-marker job-marker"><span>已交给后台</span><button type="button" className="a2a-contact" aria-label={`查看后台任务：${job?.title ?? str(message.job_title)}`} onClick={() => open(str(message.job_id))}><span>{job?.title ?? str(message.job_title)}</span></button><time title={message.created_at ? new Date(Number(message.created_at)).toLocaleString("zh-CN") : undefined}>{formatTime(message.created_at)}</time></div>;
@@ -3238,6 +4173,11 @@ function cliDispatchMeta(message: RecordRow): { label: string; tone: "running" |
 function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key: CliSessionKey) => void }) {
   const key = str(message.cli_session_key) as CliSessionKey;
   const title = str(message.cli_dispatch_title) || "NexAgent 会话";
+  const store = useCollaborations(), collaboration = store?.byId.get(str(message.cli_dispatch_id));
+  if (collaboration && store) {
+    if (message.cli_dispatch_event === "start") return <BotCollaborationCard item={collaboration}/>;
+    if (store.placed.has(collaboration.id)) return null;
+  }
   const { label, tone, detail } = cliDispatchMeta(message);
   return <div className="a2a-marker cli-dispatch-marker" data-tone={tone}>
     <div className="cli-dispatch-row">
@@ -3250,9 +4190,10 @@ function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key:
     {detail ? <p className="cli-dispatch-detail">{detail}</p> : null}
   </div>;
 }
-const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, references, askAnswer = null, askActions }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; references?: ReferenceActions }) {
+const AgentMessage = memo(function AgentMessage({ onLibrarySettings, todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, onAvatarClick, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { onLibrarySettings: () => void; todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[]; split?: JobSplit }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; onAvatarClick?: (anchor: HTMLElement) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
+  const parsedAnn = useMemo(() => (m.role === "user" && parsed.text ? parseSentAnnotations(parsed.text) : { text: parsed.text, annotations: [] }), [m.role, parsed.text]);
   const toggleStep = (step: ToolStep) => {
     if (step.tool_name === "device.read" && step.summary) { onPreviewFile({ path: step.summary }); return; }
     if (stepDetail?.id === step.id) { setStepDetail(undefined); return; }
@@ -3263,15 +4204,21 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
   };
   const direction = str(m.a2a_direction), peer = bots.find((b) => b.id === (m.a2a_peer_id ?? m.sender_bot_id));
   const jobId = str(m.job_id), job = jobId ? jobs.get(jobId) : undefined;
+  const msgId = str(m.id);
+  const isOptimistic = msgId.startsWith("optimistic:");
+  const annotationsDisabled = disableAnnotations || isOptimistic || !msgId;
   const cards = todoNavigation && (m.todos ?? (m.todo ? [m.todo] : [])).map(link =>
     <TodoCard key={link.id} link={link} bots={bots} {...todoNavigation}/>);
   const secretCard = m.secret;
-  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged} onOpenVault={onOpenSecretVault}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (m.split) return <><JobSplitCard split={m.split} jobs={jobs} bot={bot} bots={bots}/>{cards}</>;
+  const kept = m.kept_bot_id ? bots.find((entry) => entry.id === m.kept_bot_id) : undefined;
+  if (kept) return <><KeptBotCard kept={kept} at={Number(m.created_at)} bot={bot} bots={bots} open={select}/>{cards}</>;
   if (jobId && str(m.source_key).startsWith("job-start:")) return <><JobMarker message={m} job={job} open={jobActions.open}/>{cards}</>;
   if (str(m.cli_session_key) && str(m.source_key).startsWith("cli-dispatch")) return <><CliDispatchMarker message={m} open={onOpenCliSession}/>{cards}</>;
-  if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <RichText value={value} onPreviewFile={onPreviewFile}/>} onDeleteImage={(image) => onDeleteImage(str(m.id), image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={value} onPreviewFile={onPreviewFile}/></AnnotatedMessage>} onDeleteImage={(image) => onDeleteImage(msgId, image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
   if (direction === "sent" || direction === "returned" || direction === "received") return <><A2AMarker direction={direction} peer={peer} bots={bots} timestamp={m.created_at} select={select}/>{cards}</>;
-  if (direction === "replied" && m.role === "assistant") return <article className="message assistant a2a-reply"><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><div className="message-author"><strong>{bot?.name ?? "Agent"}</strong></div><FoldedReply content={str(m.content)} recipient={peer?.name ? str(peer.name) : "Agent"}/>{cards}<time>{formatTime(m.created_at)}</time></div></article>;
+  if (direction === "replied" && m.role === "assistant") return <article className="message assistant a2a-reply"><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><div className="message-author"><strong>{bot?.name ?? "助手"}</strong></div><FoldedReply content={str(m.content)} recipient={peer?.name ? str(peer.name) : "助手"}/>{cards}<time>{formatTime(m.created_at)}</time></div></article>;
   const canAct = m.role === "user" || m.role === "assistant" || m.role === "peer";
   const showTime = m.role !== "user" && (groupEnd || m.role !== "assistant");
   const showActions = canAct && actionsOpen;
@@ -3281,27 +4228,30 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
   const progressDurationMs = earliestStep > 0 && messageAt > earliestStep ? messageAt - earliestStep : undefined;
   const images = optimisticImages?.length ? [...optimisticImages, ...parsed.images] : parsed.images;
   const screenStep = steps.reduce<ToolStep | undefined>((latest, step) => step.screen ? step : latest, undefined);
-  const { text, files } = parsed;
+  const { files } = parsed;
+  const text = parsedAnn.annotations.length ? parsedAnn.text : parsed.text;
   const assistant = m.role === "assistant", document = assistant && !!text && replyLayout(text).document;
-  return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={str(m.id)}>
-    {assistant ? groupEnd ? <Avatar bot={bot} allBots={bots} size={26}/> : <span className="message-gutter" aria-hidden="true"/> : null}
-    <div className="message-body" {...(canAct && messageActionTarget(str(m.id), showActions, toggleActions))}>
+  return <article className={`message ${m.role} ${m.kind} ${joined ? "joined" : ""} ${groupEnd ? "group-end" : ""} ${document ? "has-doc" : ""}`} data-message-id={msgId} data-page={str(m.source_key).startsWith("a2a-page:") || undefined}>
+    {assistant ? groupEnd ? (onAvatarClick ? <button type="button" className="message-avatar-button" aria-label={`${bot?.name ?? "助手"} 设备操作`} aria-haspopup="menu" title="唤醒或管理云电脑" onClick={(e) => onAvatarClick(e.currentTarget)}><Avatar bot={bot} allBots={bots} size={26}/></button> : <Avatar bot={bot} allBots={bots} size={26}/>) : <span className="message-gutter" aria-hidden="true"/> : null}
+    <div className="message-body" {...(canAct && messageActionTarget(msgId, showActions, toggleActions))}>
       {m.role === "user" && jobId ? <div className="job-reply-label">回复后台任务：{job?.title ?? str(m.job_title)}</div> : null}
-      {m.role === "peer" ? <div className="message-author"><Avatar bot={peer} allBots={bots} size={22}/>{peer?.name ?? "Agent"} · {m.kind === "request" ? "发来任务" : "返回结果"}</div> : null}
+      {m.role === "peer" ? <div className="message-author"><Avatar bot={peer} allBots={bots} size={22}/>{peer?.name ?? "助手"} · {m.kind === "request" ? "发来任务" : "返回结果"}</div> : null}
       {m.stream_progress || steps.length > 0 ? <MoreContent durationMs={progressDurationMs} onDetach={onDetach}>{() => <>
         {m.stream_progress ? <ThinkingRow preview={str(m.stream_progress).split("\n")[0]}><RichText value={str(m.stream_progress)} onPreviewFile={onPreviewFile}/></ThinkingRow> : null}
         {steps.length > 0 ? <div className="step-list">{steps.map((step) => <div className="step-item" key={step.id} data-status={step.status}><button type="button" className="step-row" aria-expanded={stepDetail?.id === step.id ? "true" : "false"} onClick={() => toggleStep(step)} title={stepDetail?.id === step.id ? "点击收起" : "点击展开详情"}><StepMark icon={toolIcon(step.tool_name)} running={step.status === "running"}/><strong>{toolLabel(step.tool_name)}</strong>{step.summary ? <span className="step-chip" data-mono={monoTool(step.tool_name) || undefined}>{step.summary}</span> : null}{step.status !== "succeeded" ? <small data-status={step.status}>{statuses[step.status] ?? step.status}</small> : null}</button>{stepDetail?.id === step.id ? <div className="step-detail"><ToolStepDetail tool={step.tool_name} item={stepDetail.item} loading={stepDetail.loading}/></div> : null}</div>)}</div> : null}
       </>}</MoreContent> : null}
       {screenStep ? <AgentScreen step={screenStep} live={steps.some((step) => step.status === "executing" || step.status === "running")}/> : null}
       {m.kind === "error" && m.role !== "user" ? <FailureNotice text={str(m.content)}/> : <>
-      {document ? <DocumentCard markdown={text} onExpand={onDetach}><RichText value={text} onPreviewFile={onPreviewFile}/></DocumentCard> : (text || files?.length) ? <div className="bubble">
-        {text && <RichText value={text} onPreviewFile={onPreviewFile}/>}
+      {document ? <DocumentCard markdown={text} onExpand={onDetach}><AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={text} onPreviewFile={onPreviewFile}/></AnnotatedMessage></DocumentCard> : (text || files?.length) ? <div className="bubble">
+        {text && <AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={text} onPreviewFile={onPreviewFile}/></AnnotatedMessage>}
         {!!files?.length && <div className="message-files">
-          {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={str(m.id).startsWith("optimistic:")}/>)}
+          {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={isOptimistic}/>)}
         </div>}
       </div> : null}
-      <MessageImages images={images} messageKey={str(m.id)} onDelete={str(m.id).startsWith("optimistic:") ? undefined : (image) => onDeleteImage(str(m.id), image)}/>
+      <MessageImages images={images} messageKey={msgId} onDelete={isOptimistic ? undefined : (image) => onDeleteImage(msgId, image)}/>
+      {parsedAnn.annotations.length > 0 ? <div className="na-sent-pills"><SentDetailsPill annotations={parsedAnn.annotations}/></div> : null}
       </>}
+      {m.role === "system" && str(m.source_key).startsWith("knowledge-reminder:") && text !== "[已遗忘]" && <ReminderReview onSettings={onLibrarySettings}/>}
       {assistant && m.references?.total && references ? <MessageReferences references={m.references} actions={references}/> : null}
       {assistant && m.asks?.length && askActions ? <AskCards asks={m.asks} answer={askAnswer} actions={askActions} busy={busy}/> : null}
       {cards}

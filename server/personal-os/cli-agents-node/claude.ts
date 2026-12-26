@@ -13,7 +13,7 @@ import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { claudeCacheHitRate, claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
-import { clipUnits, type LocalSession } from "./items.ts";
+import { claudeApiFailure, clipUnits, isRetryingApiError, type LocalSession } from "./items.ts";
 import { isPidAlive, processStartTimes, sameProcessStart, type ProcessStartOptions } from "./liveness.ts";
 
 const EDGE_BYTES = 64 * 1024;
@@ -59,6 +59,8 @@ export interface LiveClaudeSession {
   liveIn?: CliLiveIn;
   /** the process start time could not be compared (query failed or unknown format) */
   unverified: boolean;
+  /** OS process start time recorded in `<pid>.json` (`procStart` or `procStartFt`); device only */
+  procStart?: string;
   /** where the session's inbox listens (named pipe or unix socket); device only */
   messagingSocketPath?: string;
   /** the inbox protocol version the session speaks */
@@ -152,6 +154,7 @@ export async function scanLive(configDir: string, options: ScanLiveOptions = {})
     const recorded = recordedStart(file, platform);
     const verdict = sameProcessStart(recorded, starts.get(pid));
     if (verdict === "mismatch") continue; // the pid now belongs to another process
+    const procStart = recorded !== undefined ? String(recorded).trim() : "";
     const entrypoint = text(file.entrypoint);
     const kind = text(file.kind);
     const state = claudeState(file.status);
@@ -163,6 +166,7 @@ export async function scanLive(configDir: string, options: ScanLiveOptions = {})
       state,
       updatedAt: epochMs(file.updatedAt),
       unverified: verdict === "unverified",
+      ...(procStart ? { procStart } : {}),
     };
     if (kind) session.kind = kind;
     if (entrypoint) session.entrypoint = entrypoint;
@@ -186,16 +190,30 @@ export async function scanLive(configDir: string, options: ScanLiveOptions = {})
   return [...bySession.values()];
 }
 
+/** Parses a valid Windows FILETIME (100 ns ticks since 1601-01-01 UTC) decimal value.
+ * Accepts 1970-01-01..~2550-01-01 so Unix epoch seconds/ms, .NET ticks (>3e17), and POSIX lstart strings are rejected. */
+function parseWindowsFiletime(value: unknown): string | undefined {
+  const raw =
+    typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value > 0
+      ? String(value)
+      : typeof value === "string"
+        ? value.trim()
+        : "";
+  if (!/^\d{17,19}$/.test(raw)) return undefined;
+  const ticks = BigInt(raw);
+  if (ticks < 116_444_736_000_000_000n || ticks > 300_000_000_000_000_000n) return undefined;
+  return raw;
+}
+
 /** The start time Claude recorded for this platform's flavour, or undefined
- * when only the other flavour is present (never compared across flavours). */
+ * when only the other flavour is present (never compared across flavours).
+ * On Windows, Claude 2.1.x may record the decimal FILETIME in `procStartFt` OR directly in `procStart`. */
 function recordedStart(file: Rec, platform: NodeJS.Platform): unknown {
   if (platform === "win32") {
-    const ft = file.procStartFt;
-    if (typeof ft === "number" || (typeof ft === "string" && /^\d+$/.test(ft.trim()))) return ft;
-    return undefined;
+    return parseWindowsFiletime(file.procStartFt) ?? parseWindowsFiletime(file.procStart);
   }
   const lstart = file.procStart;
-  return typeof lstart === "string" && !/^\d+$/.test(lstart.trim()) ? lstart : undefined;
+  return typeof lstart === "string" && lstart.trim() !== "" && !/^\d+$/.test(lstart.trim()) ? lstart : undefined;
 }
 
 async function readUtf8(file: string): Promise<string> {
@@ -460,6 +478,25 @@ function jsonLines(buf: Buffer, dropFirst: boolean): Rec[] {
   return out;
 }
 
+/** Inspect only the current turn, even when the live scan skipped busy entirely. */
+export async function latestClaudeFailure(file: string) {
+  const handle = await open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const from = Math.max(0, size - EDGE_BYTES);
+    for (const row of jsonLines(await readRange(handle, from, size - from), from > 0).reverse()) {
+      if (row.isSidechain === true) continue;
+      if (row.type !== "user" && row.type !== "assistant" && !(row.type === "system" && row.subtype === "api_error")) continue;
+      if (isRetryingApiError(row)) return "retrying" as const;
+      const error = claudeApiFailure(row);
+      const endedAt = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : epochMs(row.timestamp);
+      return error && endedAt > 0 ? { error, endedAt } : undefined;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Head 64 KB and tail 64 KB of one transcript, walking further back (up to 4 MiB)
  * if large trailing attachments or system records push the latest assistant usage past 64 KB.
  * Null for a sidechain file. */
@@ -715,6 +752,12 @@ function row(
   if (entry?.gitBranch) result.gitBranch = clipUnits(entry.gitBranch, CLI_LIMITS.gitBranch);
   if (live?.waitingFor) result.waitingFor = live.waitingFor;
   if (live?.liveIn) result.liveIn = live.liveIn;
+  if (live) {
+    result.localProcess = {
+      pids: [live.pid],
+      ...(live.procStart ? { procStart: live.procStart } : {}),
+    };
+  }
   // a live session of the user's own terminal or the desktop app takes messages through its inbox
   if (live?.messagingSocketPath && live.peerProtocol === INBOX_PEER_PROTOCOL) {
     result.sendVia = "inbox";

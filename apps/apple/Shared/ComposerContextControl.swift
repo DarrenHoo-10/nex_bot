@@ -15,7 +15,14 @@ struct ComposerModelLabel: View {
         HStack(spacing: 4) {
             Text(name).lineLimit(1).truncationMode(.tail)
             #if os(macOS)
-            if !model.isEmpty { Text(effort).foregroundStyle(Theme.muted).fixedSize() }
+            if !model.isEmpty {
+                Text(effort)
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
             Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.muted)
             #endif
         }
@@ -205,6 +212,48 @@ private struct EffortTrack: View {
     }
 }
 
+struct ContextUsageBar: View {
+    let fraction: Double
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.progressTrack)
+                Capsule().fill(tint)
+                    .frame(width: geo.size.width * CGFloat(min(1, max(0, fraction))))
+            }
+        }
+        .frame(height: 6)
+        .accessibilityHidden(true)
+    }
+}
+
+struct ContextUsageSummary: View {
+    static let panelWidth: CGFloat = 320
+    let fraction: Double?
+    let detail: String
+    let tint: Color
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if let fraction {
+                Text("\(Int((fraction * 100).rounded()))%")
+                    .font(Theme.font(23, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize()
+            }
+            Text(detail)
+                .font(Theme.font(13).monospacedDigit())
+                .foregroundStyle(Theme.muted)
+                .minimumScaleFactor(0.85)
+        }
+        if let fraction {
+            ContextUsageBar(fraction: fraction, tint: tint)
+        }
+    }
+}
+
 struct ComposerContextControl: View {
     let workspace: WorkspaceStore
     let conversation: ConversationStore
@@ -239,7 +288,7 @@ struct ComposerContextControl: View {
         guard let used = current?.usedTokens, let capacity = current?.contextWindow, capacity > 0 else { return nil }
         return min(1, max(0, Double(used) / Double(capacity)))
     }
-    private var tint: Color { (fraction ?? 0) >= 0.85 ? Theme.danger : (fraction ?? 0) >= 0.6 ? .orange : Theme.nexAgentAccent }
+    private var tint: Color { (fraction ?? 0) >= 0.85 ? Theme.danger : (fraction ?? 0) >= 0.6 ? Theme.approval : Theme.brand }
 
     var body: some View {
         Button { details.toggle() } label: {
@@ -250,16 +299,19 @@ struct ComposerContextControl: View {
         .accessibilityLabel("上下文窗口")
         .accessibilityValue("\(current?.usedTokens?.formatted() ?? "—") / \(current?.contextWindow?.formatted() ?? "—") tokens")
         .popover(isPresented: $details, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 7) {
-                Text("已使用 / 上下文窗口").font(.footnote)
-                HStack(spacing: 0) {
-                    Text(current?.usedTokens?.formatted() ?? "—").foregroundStyle(current?.usedTokens == nil ? Theme.muted : tint)
-                    Text(" / \(current?.contextWindow?.formatted() ?? "—") tokens").foregroundStyle(Theme.muted)
-                }
-                .font(.footnote.monospacedDigit())
-                ProgressView(value: fraction ?? 0).tint(tint).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("已使用 / 上下文窗口")
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                ContextUsageSummary(
+                    fraction: fraction,
+                    detail: "\(current?.usedTokens?.formatted() ?? "—") / \(current?.contextWindow?.formatted() ?? "—") tokens",
+                    tint: tint
+                )
             }
-            .padding(13).frame(width: 220)
+            .padding(16)
+            .frame(idealWidth: ContextUsageSummary.panelWidth, maxWidth: ContextUsageSummary.panelWidth, alignment: .leading)
+            .background(Theme.popover)
             #if os(iOS)
             .presentationCompactAdaptation(.popover)
             #endif

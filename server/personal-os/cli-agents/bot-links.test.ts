@@ -13,13 +13,17 @@ import { CoreStore, hash } from "../store.ts";
 import { DeviceGateway } from "../devices.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
-import type { CliAgentsCapability, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
+import type { CliAgentsCapability, CliFileRead, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
 import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, REWORK_MAX, TRANSCRIPT_VERIFY_MAX_PAGES, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
-import { CliAgentHub, CliOpError } from "./hub.ts";
+import { readBotCollaborations } from "./bot-collaborations.ts";
+import { CliAgentHub, CliOpError, gitChanges } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
+import { undoGroupDispatch } from "../group-schema-test-utils.ts";
 import { dispatchChecksSchema } from "./bot-link-schema.ts";
+import { withdrawShots } from "./dispatch-shots.ts";
+import { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -27,6 +31,8 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 const OWNER = "synthetic-bot-links-owner";
 const CAP: CliAgentsCapability = { version: 1, engines: ["claude", "codex"], features: ["permissions"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(read: () => T | undefined | null | false, what = "condition", ms = 20_000): Promise<T> {
@@ -55,6 +61,10 @@ interface Device {
   /** Optional error returned for a read op on the given ref. */
   readError: Record<string, { code: string; message?: string }>;
   checkFailures: Record<string, string>;
+  /** What a file op finds on the device, by file name. */
+  files: Record<string, Buffer>;
+  /** Runs before a file op is answered. */
+  onFile?: () => Promise<unknown>;
   send(message: unknown): void;
   /** Drops the device's link to Core. */
   close(): void;
@@ -89,7 +99,7 @@ async function fixture() {
     const ws = new WebSocket(app.origin.replace("http:", "ws:") + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
     cleanups.push(() => { ws.terminate(); });
     const device: Device = {
-      id: String(pair.deviceId), msgs: [], prompts: {}, replies: {}, readItems: {}, readError: {}, checkFailures: {},
+      id: String(pair.deviceId), msgs: [], prompts: {}, replies: {}, readItems: {}, readError: {}, checkFailures: {}, files: {},
       send: (message) => ws.send(JSON.stringify(message)),
       close: () => ws.terminate(),
       ops: (op) => device.msgs.filter((m) => m.type === "cli.op" && (!op || m.op === op)),
@@ -114,6 +124,13 @@ async function fixture() {
           item, ok: !device.checkFailures[item], detail: device.checkFailures[item] ?? "",
         }));
         device.send({ type: "cli.reply", opId: message.opId, ok: true, result: { checks } });
+        return;
+      }
+      if (message.op === "file") {
+        const bytes = device.files[path.posix.basename(message.args.path)];
+        void Promise.resolve(device.onFile?.()).then(() => device.send(bytes
+          ? { type: "cli.reply", opId: message.opId, ok: true, result: { path: message.args.path, size: bytes.length, mtime: Date.now(), data: bytes.toString("base64"), truncated: false } satisfies CliFileRead }
+          : { type: "cli.reply", opId: message.opId, ok: false, error: { code: "not_found" } }));
         return;
       }
       const customItems = device.readItems[ref];
@@ -178,6 +195,11 @@ async function fixture() {
 }
 
 describe("paths, arguments and the wake-up text", () => {
+  it("discounts old device scratch files without treating similar names as scratch", () => {
+    expect(gitChanges({ source: "worktree", files: [".nex-team/task", "sub\\.nex-team\\run", ".nex-team-other/file"],
+      fileCount: 3, untracked: 3, added: 0, removed: 0 })).toMatchObject({ files: 1, untracked: 1 });
+  });
+
   it("stores directories without trailing separators and matches whole path segments", () => {
     expect(normalizeCwd("/w/app/")).toBe("/w/app");
     expect(normalizeCwd("/")).toBe("/");
@@ -217,6 +239,9 @@ describe("paths, arguments and the wake-up text", () => {
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "字".repeat(41) })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "  " })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", doneWhen: ["a"] })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", screens: true })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", screens: true })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", screens: "yes" })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: Array(7).fill("a") })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: ["x".repeat(201)] })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key, text: "go", title: "t", doneWhen: [" "] })).toThrow();
@@ -364,6 +389,70 @@ describe("any Agent drives any session", () => {
 });
 
 describe("dispatches", () => {
+  it("keeps the roster through old-client saves and hashes the actual team prompt for collection", async () => {
+    const f = await fixture();
+    const device = await f.connect("协作机", [wire("lead", "/repo")], { ...CAP, features: ["permissions", "team", "launchOptions"] });
+    const key = device.key("lead");
+    const bot = f.bot("甲");
+    const defaults = new CliDispatchDefaultsStore(f.app.store);
+    const primary = { deviceId: device.id, engine: "codex" };
+    const team = [{ role: "把关", engine: "claude", model: "opus", effort: "high" }, { role: "审查", engine: "codex" }];
+    defaults.saveGlobal({ primary, team });
+    expect(defaults.saveGlobal({ primary }).global.team).toHaveLength(2);
+    defaults.saveBot(bot, { team: [{ role: "实现", engine: "agy" }] });
+    expect(defaults.saveBot(bot, { primary }).bots[bot].team?.[0].role).toBe("实现");
+    expect(defaults.saveBot(bot, null).bots[bot].team?.[0].role).toBe("实现");
+    expect(defaults.saveBot(bot, { team: [] }).bots[bot]).toBeUndefined();
+    const execute = cliToolExecutor(f.app.cliHub, f.app.store, f.links, undefined, defaults, undefined, f.app.cliTeams);
+    const call = (tool_name: string, args: Record<string, unknown>) =>
+      execute({ id: randomUUID(), bot_id: bot, tool_name, task_id: null }, args);
+    await call("cli.start", { team: true, cwd: "/repo" });
+    expect(device.ops("start")[0]?.args).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
+    const send = { key, title: "交付", text: "修复错误", team: true };
+    await expect(call("cli.start", { cwd: "/repo", team })).rejects.toThrow("布尔");
+    await expect(call("cli.send", { ...send, title: undefined })).rejects.toThrow("title");
+    await expect(call("cli.send", { ...send, team: [{ role: "实现", engine: "agy" }] })).rejects.toThrow(/实现.*安装/);
+    f.app.cliTeams.saveSettings({ dispatchMode: "off" });
+    await expect(call("cli.send", send)).rejects.toThrow("关闭");
+    f.app.cliTeams.saveSettings({ dispatchMode: "auto", enabledEngines: ["claude"] });
+    await expect(call("cli.send", send)).rejects.toThrow(/审查.*停用/);
+    f.app.cliTeams.saveSettings({ enabledEngines: ["claude", "codex"] });
+    await expect(call("cli.send", { ...send, text: "x".repeat(32700) })).resolves.toMatchObject({ code: "too_large" });
+    expect(device.ops("send")).toHaveLength(0);
+    const { dispatchId } = await call("cli.send", send) as { dispatchId: string };
+    const body = device.prompts["claude:lead"]!;
+    expect(body).toContain("带队和把关");
+    expect(body).not.toContain("角色 把关");
+    expect(body).toContain("角色 审查，引擎 codex");
+    expect(body).toContain("--review codex");
+    expect(f.dispatch(dispatchId)?.prompt_hash).toBe(dispatchPromptHash(body));
+    expect(dispatchPromptHash(body)).not.toBe(dispatchPromptHash(send.text));
+    f.fake.scripts.push(f.say("已收到汇报"));
+    device.replies["claude:lead"] = "已修复";
+    device.turn("lead", 1);
+    await until(() => f.dispatch(dispatchId)?.result_text === "已修复", "team prompt collected");
+    const projected = f.app.agents.projectMessages(["start", "accepted", "cancelled", "question", "recovery", "approval", "escalated", ""]
+      .map(kind => ({ source_key: `cli-dispatch${kind && "-" + kind}:${dispatchId}:1`, role: "system" })));
+    expect(projected.every(row => row.cli_dispatch_id === dispatchId)).toBe(true);
+  }, 60_000);
+
+  it("only chooses a reviewer automatically when the roster leaves the work unassigned", async () => {
+    const f = await fixture();
+    const device = await f.connect("协作机", [wire("one", "/repo"), wire("two", "/repo")],
+      { ...CAP, features: ["permissions", "team", "launchOptions"] });
+    const bot = f.bot("甲");
+    const execute = cliToolExecutor(f.app.cliHub, f.app.store, f.links, undefined, undefined, undefined, f.app.cliTeams);
+    for (const name of ["one", "two"]) {
+      const team = name === "one" ? [{ role: "实现", engine: "claude" }] : true;
+      await execute({ id: randomUUID(), bot_id: bot, tool_name: "cli.send", task_id: null },
+        { key: device.key(name), title: "交付", text: "修复错误", team });
+      expect(device.prompts[`claude:${name}`]).toContain("你负责带队和把关。");
+    }
+    expect(device.prompts["claude:one"]).toContain("完成后自己核对再汇报。");
+    expect(device.prompts["claude:one"]).not.toContain("--review");
+    expect(device.prompts["claude:two"]).toContain("--review <审查引擎>");
+  });
+
   it("allows one open dispatch per session and holds sends while a result waits for review", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/lib")]);
@@ -444,6 +533,9 @@ describe("dispatches", () => {
     expect(f.result("d-review")).toEqual({ reviewed: true, key: k1, dispatchId, status: "accepted" });
     expect(f.dispatch(dispatchId)?.status).toBe("accepted");
     expect(f.dispatch(dispatchId)?.delivered_at).not.toBeNull();
+    const saved = await f.http("bots/collaborations?botId=" + a);
+    expect(saved.data.collaborations[0]).toMatchObject({ id: dispatchId, status: "accepted",
+      changes: { files: 3, additions: 9, deletions: 4 }, members: [{ lead: true, activity: "已修复空行问题，单测全部通过" }] });
     await f.idle(a);
     f.links.drain(); f.links.recover();
     await wait(200);
@@ -515,6 +607,127 @@ describe("dispatches", () => {
     expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", question: null, rework_count: 2 });
 
   }, 120_000);
+
+  it("puts the pictures a session took on the card, and tells them from an earlier round's", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    const pictures = (entries: unknown) => "\n\n```nex-shots\n" + JSON.stringify(entries) + "\n```";
+    const card = () => readBotCollaborations(f.app.store, f.app.cliHub, f.app.cliTeams, a).collaborations.find((item) => item.id === dispatchId)!;
+    const published = () => f.app.store.all("SELECT id FROM cli_agent_images WHERE published=1").map((row) => String(row.id)).sort();
+    d1.files["before.png"] = PNG;
+    d1.files["after.png"] = PNG;
+
+    f.fake.scripts.push(f.tool("p-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "改首页" }), f.say("已派"));
+    await f.chat(a, "派活", "shots-1");
+    const dispatchId = String(f.result("p-send").dispatchId);
+    const dir = String(f.dispatch(dispatchId)?.shots_dir);
+    expect(dir).toMatch(/^nex-shots-[0-9a-f]{12}$/);
+    expect(String(d1.ops("send").at(-1)?.args.text)).toContain(`/tmp/${dir}/home-before.png`);
+
+    f.fake.scripts.push(f.tool("p-rework", { action: "cli.review", key: k1, verdict: "rework", text: "字再大一点" }), f.say("已返工"));
+    d1.replies["claude:s1"] = "加好了。" + pictures([{ name: "首页", before: `/tmp/${dir}/before.png`, after: `/tmp/${dir}/after.png` }, { name: "设置", after: `/tmp/${dir}/gone.png` }]);
+    d1.turn("s1", 1);
+    expect(await f.settled("p-rework")).toBe("succeeded");
+    await f.idle(a);
+    expect(f.dispatch(dispatchId)?.result_text).toBe("加好了。");
+    expect(f.fake.requests.some((request) => request.body.includes("1 处改动的之前和现在") && request.body.includes("有 1 张截图没取到"))).toBe(true);
+    expect(String(d1.ops("send").at(-1)?.args.text)).toContain("重新截「现在」");
+    const [first] = card().shots!;
+    expect(first).toEqual({ name: "首页", before: { id: expect.any(String), width: 1, height: 1 }, after: { id: expect.any(String), width: 1, height: 1 }, outdated: true });
+
+    f.fake.scripts.push(f.tool("p-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "改大了。" + pictures([{ name: "首页", after: `/tmp/${dir}/after.png` }]);
+    d1.turn("s1", 2);
+    expect(await f.settled("p-accept")).toBe("succeeded");
+    await f.idle(a);
+    const [last] = card().shots!;
+    expect(last.outdated).toBeUndefined();
+    expect(last.before).toEqual(first.before);
+    expect(last.after!.id).not.toBe(first.after!.id);
+    expect(published()).toEqual([last.before!.id, last.after!.id].sort());
+
+    expect(d1.ops("file").every((op) => op.args.root === `/tmp/${dir}`)).toBe(true);
+
+    f.app.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
+    expect(published()).toEqual([]);
+  }, 120_000);
+
+  it("keeps no picture once the card is deleted, not even one still on its way", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("w-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    await f.chat(a, "派活", "shots-withdrawn");
+    const dispatchId = String(f.result("w-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+
+    const card = f.app.store.get("SELECT id FROM agent_messages WHERE source_key=?", "cli-dispatch-start:" + dispatchId)!;
+    expect((await f.http("agents/messages/delete", { botId: a, messageIds: [card.id] })).status).toBe(202);
+    expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", shots_off: 1 });
+
+    f.fake.scripts.push(f.tool("w-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("w-accept")).toBe("succeeded");
+    expect(f.dispatch(dispatchId)).toMatchObject({ shots_json: null, result_text: "加好了。" });
+    expect(d1.ops("file")).toHaveLength(0);
+    expect(f.app.store.get("SELECT 1 FROM cli_agent_images WHERE published=1")).toBeUndefined();
+  }, 60_000);
+
+  it("drops a picture on its way when it is withdrawn", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["before.png"] = d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("f-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    const taskId = await f.chat(a, "派活", "shots-forgotten");
+    const dispatchId = String(f.result("f-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+    expect(JSON.parse(String(f.dispatch(dispatchId)?.shots_tasks_json))).toEqual([taskId]);
+
+    d1.onFile = async () => { withdrawShots(f.app.store, "EXISTS(SELECT 1 FROM json_each(shots_tasks_json) WHERE value=?)", taskId); };
+    f.fake.scripts.push(f.tool("f-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", before: `/tmp/${dir}/before.png`, after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("f-accept")).toBe("succeeded");
+    expect(d1.ops("file")).toHaveLength(1);
+    expect(f.dispatch(dispatchId)?.shots_json).toBeNull();
+    expect(f.app.store.get("SELECT 1 FROM cli_agent_images")).toBeUndefined();
+  }, 60_000);
+
+  it("forgets the pictures with the chat behind the work, long after its receipts expired", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("g-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    await f.chat(a, "绿色封皮那件事，派出去吧", "shots-forget");
+    const dispatchId = String(f.result("g-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+    f.fake.scripts.push(f.tool("g-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("g-accept")).toBe("succeeded");
+    await f.idle(a);
+    expect(f.app.store.all("SELECT 1 FROM cli_agent_images WHERE published=1")).toHaveLength(1);
+
+    f.app.store.run("UPDATE tool_calls SET result_json='{}'");
+    const memory = f.app.runtime.memory, plan = memory.privacy.preview(a, { query: "绿色封皮" });
+    memory.forget(a, { query: "绿色封皮" }, plan.revision);
+    expect(f.dispatch(dispatchId)).toMatchObject({ shots_off: 1, shots_json: null });
+    expect(f.app.store.all("SELECT 1 FROM cli_agent_images WHERE published=1")).toHaveLength(0);
+  }, 60_000);
+
+  it("ties the pictures only to work that reached the session", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")]);
+    const a = f.bot("甲"), k1 = d1.key("s1"), call = (task_id: string) => ({ bot_id: a, task_id, conversation_id: null });
+    const opened = await f.links.send(call("first"), k1, { text: "做", title: "一单" }, async () => undefined, undefined, "nex-shots-0123456789ab");
+    const tasks = () => JSON.parse(String(f.dispatch(String(opened.dispatchId))?.shots_tasks_json));
+    await expect(f.links.send(call("refused"), k1, { text: "再加一句" }, async () => { throw new CliOpError("device_offline"); })).rejects.toThrow();
+    expect(tasks()).toEqual(["first"]);
+    await expect(f.links.send(call("maybe"), k1, { text: "再加一句" }, async () => { throw new CliOpError("unknown"); })).rejects.toThrow();
+    expect(tasks()).toEqual(["first", "maybe"]);
+  }, 60_000);
 });
 
 describe("HTTP", () => {
@@ -1286,6 +1499,84 @@ describe("scheduling fixes and directory isolation", () => {
     expect(f.dispatch(id4)?.status).toBe("running");
   }, 90_000);
 
+  it("does not queue a dispatch when directory trust is accompanied by another prompt", async () => {
+    const f = await fixture();
+    const device = await f.connect("主机", [wire("s1", "/repo", "waiting")]);
+    const key = device.key("s1");
+    for (const header of ["目录信任", "选择设置"]) {
+      device.send({ type: "cli.request", ref: "claude:s1", id: randomUUID(), kind: "question", tool: "TerminalPrompt",
+        summary: header, questions: [{ header, question: header, options: [{ label: "是" }, { label: "否" }], multiSelect: false }],
+        expiresAt: Date.now() + 90_000 });
+    }
+    await until(() => f.app.cliHub.requests(key).length === 2);
+    await expect(f.links.send({ bot_id: f.bot("助手"), task_id: null }, key, { text: "处理", title: "任务" }, async () => undefined))
+      .rejects.toThrow(WAITING_SESSION_ERROR);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries ?? []).toEqual([]);
+  });
+
+  it.each(["accept", "deny", "exit"] as const)("queues a titled dispatch behind only directory trust (%s)", async mode => {
+    const f = await fixture();
+    const device = await f.connect("主机", [wire("s1", "/repo", mode === "exit" ? "waiting" : "idle")]);
+    const botId = f.bot("开发助手"), key = device.key("s1");
+    const { cliHub: hub, cliTeams: teams, store } = f.app;
+    const question = "是否信任此文件夹？", no = "No, exit", yes = "Yes, I trust this folder";
+    const prompt = { type: "cli.request", ref: "claude:s1", id: "trust", kind: "question", tool: "TerminalPrompt",
+      summary: question, questions: [{ header: "目录信任", question, options: [{ label: no }, { label: yes }], multiSelect: false, allowOther: false }],
+      expiresAt: Date.now() + 90_000 };
+    device.send(prompt);
+    await until(() => hub.requests(key).length === 1);
+    const caller = { bot_id: botId, task_id: null, id: randomUUID(), tool_name: "cli.send" };
+    const execute = cliToolExecutor(hub, store, f.links);
+    await expect(execute(caller, { key, text: "补充" })).rejects.toThrow(WAITING_SESSION_ERROR);
+    const sent = await execute(caller, { key, title: "修复", text: "修复导航" }) as { dispatchId: string; queued: boolean };
+    expect(sent.queued).toBe(true);
+    expect(readBotCollaborations(store, hub, teams, botId).collaborations[0].requests).toMatchObject([{ id: "trust" }]);
+    expect(device.ops("send")).toHaveLength(0);
+    f.fake.scripts.push(f.say("已收到失败原因"));
+    if (mode === "exit") {
+      device.send({ type: "cli.sessions", full: false, seq: ++seq, removes: [], upserts: [{ ...wire("s1", "/repo"), state: "stopped" }] });
+    } else {
+      await hub.answer(OWNER, "trust", "allow", { [question]: mode === "accept" ? yes : no });
+    }
+    if (mode === "accept") {
+      await until(() => device.ops("send").length === 1);
+      expect(device.ops("send")[0].args.text).toContain("修复导航");
+      device.readItems["claude:s1"] = [];
+      device.send({ type: "cli.turn", ref: "claude:s1", turn: 1, endedAt: Date.now(), reason: "error", error: "模型服务的密钥无效或没有权限" });
+    }
+    const id = sent.dispatchId;
+    await until(() => f.dispatch(id)?.delivered_at);
+    expect(f.dispatch(id)).toMatchObject({ status: "reviewing", result_reason: "error" });
+    expect(f.dispatch(id)?.result_text).toContain(mode === "accept" ? "权限" : "目录");
+    const card = readBotCollaborations(store, hub, teams, botId).collaborations[0];
+    expect(card.requests).toEqual([]);
+    expect(card.members[0].status).toBe("failed");
+    expect(device.ops("send")).toHaveLength(mode === "accept" ? 1 : 0);
+    expect(store.get("SELECT id FROM cli_agent_outbox WHERE session_key=? AND status='pending'", key)).toBeUndefined();
+  }, 60_000);
+
+  it("holds a dispatch for a session its CLI has not listed yet, because the folder question comes first", async () => {
+    const f = await fixture();
+    const device = await f.connect("主机", []);
+    const botId = f.bot("开发助手");
+    const { cliHub: hub, cliTeams: teams, store } = f.app;
+    const { key } = await hub.start(OWNER, device.id, "claude", "/repo");
+    const ref = key.slice(device.id.length + 1), question = "Trust this folder?", yes = "Yes, I trust this folder";
+    device.send({ type: "cli.request", ref, id: "trust-new", kind: "question", tool: "TerminalPrompt", summary: question,
+      questions: [{ header: "目录信任", question, options: [{ label: "No, exit" }, { label: yes }], multiSelect: false, allowOther: false }], expiresAt: Date.now() + 90_000 });
+    await until(() => hub.requests(key).length === 1);
+    expect(hub.session(key)).toBeNull();
+    const sent = await cliToolExecutor(hub, store, f.links)({ bot_id: botId, task_id: null, id: randomUUID(), tool_name: "cli.send" }, { key, title: "看目录", text: "列出文件" }) as { dispatchId: string };
+    expect(readBotCollaborations(store, hub, teams, botId).collaborations[0].requests).toMatchObject([{ id: "trust-new" }]);
+    await hub.answer(OWNER, "trust-new", "allow", { [question]: yes });
+    await wait(200);
+    expect(device.ops("send")).toHaveLength(0);
+    expect(f.dispatch(sent.dispatchId)?.status).toBe("running");
+    device.send({ type: "cli.sessions", full: false, seq: ++seq, removes: [], upserts: [wire(ref.slice("claude:".length), "/repo")] });
+    await until(() => device.ops("send").length === 1);
+    expect(device.ops("send")[0].args.text).toContain("列出文件");
+  }, 60_000);
+
   it("refuses Bot cli.send (titled/untitled) and cli.review rework when session state is waiting, while allowing accepted/needs_user", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [
@@ -1950,7 +2241,7 @@ describe("PR #33 residual fixes", () => {
     const at = Date.now();
     const objects = () => store.all(`SELECT type,name FROM sqlite_master
       WHERE name LIKE 'cli_agent_%' OR name LIKE 'bot_%' OR name LIKE 'apns_%' ORDER BY type,name`);
-    const columns = () => ["cli_agent_sessions", "cli_agent_workbench", "bot_cli_dispatches", "cli_team_dispatches"].map(table =>
+    const columns = () => ["cli_agent_sessions", "cli_agent_workbench", "bot_cli_dispatches", "cli_team_dispatches", "apns_devices"].map(table =>
       store.all("SELECT name,type,[notnull],dflt_value FROM pragma_table_info(?) ORDER BY name", table));
     const fresh = { objects: objects(), columns: columns() };
     store.insert("bot_cli_dispatches", {
@@ -1970,7 +2261,7 @@ describe("PR #33 residual fixes", () => {
         DROP TABLE apns_devices;
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
         ALTER TABLE bot_cli_dispatches DROP COLUMN git_base;
-        DELETE FROM schema_migrations WHERE version IN (102,104,112,113);
+        DELETE FROM schema_migrations WHERE version IN (102,104,112,113,114);
       `);
     }
     if (source !== "merged") store.run("DELETE FROM schema_migrations WHERE version=105");
@@ -2010,6 +2301,9 @@ describe("PR #33 residual fixes", () => {
     expect(history()).toEqual(before);
     expect(store.all("SELECT version FROM schema_migrations WHERE version BETWEEN 102 AND 105 ORDER BY version"))
       .toEqual([{ version: 102 }, { version: 103 }, { version: 104 }, { version: 105 }]);
+    expect(store.all("SELECT version FROM schema_migrations WHERE version IN (112,113,114) ORDER BY version"))
+      .toEqual([{ version: 112 }, { version: 113 }, { version: 114 }]);
+    expect(store.all("SELECT alerts_enabled,reply_all_bots,muted_bot_ids,activity_cli_enabled FROM apns_devices")).toEqual([]);
     expect({ objects: objects(), columns: columns() }).toEqual(fresh);
     expect(store.get("SELECT prompt_hash,checks_json,team_runs_json FROM bot_cli_dispatches WHERE id='prior'")).toEqual({
       prompt_hash: "saved",
@@ -2109,7 +2403,8 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
         DROP INDEX IF EXISTS cli_agent_ops_session;
         -- Retain 100–102 and their unrelated tables and columns from the fixture.
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
-        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105);
+        ${undoGroupDispatch}
+        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105,139,141);
       `);
       preStore.db.exec(preMergeBotLinkSchema);
       preStore.insert("schema_migrations", { version: 97, checksum: hash(preMergeBotLinkSchema), applied_at: at });
@@ -2156,6 +2451,12 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     expect(cols.has("delivery_attempts")).toBe(true);
     expect(preStore.get("SELECT id,title,prompt_hash,delivery_task_id,delivery_attempts FROM bot_cli_dispatches WHERE id='legacy-disp-1'"))
       .toEqual({ id: "legacy-disp-1", title: "升级前旧单", prompt_hash: null, delivery_task_id: null, delivery_attempts: 0 });
+
+    // The columns and triggers for pictures arrive with it.
+    expect(preStore.get("SELECT shots_dir,shots_off,shots_tasks_json,shots_json FROM bot_cli_dispatches WHERE id='legacy-disp-1'")).toEqual({ shots_dir: null, shots_off: 0, shots_tasks_json: "[]", shots_json: null });
+    for (const trigger of ["bot_dispatch_shots_removed", "bot_dispatch_shots_replaced"]) {
+      expect(preStore.get("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", trigger)).toBeDefined();
+    }
 
     // cli_agent_ops_session index exists.
     expect(preStore.get("SELECT name FROM sqlite_master WHERE type='index' AND name='cli_agent_ops_session'")?.name).toBe("cli_agent_ops_session");
@@ -2305,4 +2606,147 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     await until(() => f.app.cliHub.requests(k1).some((r) => r.id === "perm-fallback"), "fallback exposed to user");
     await f.idle(a);
   }, 60_000);
+});
+
+describe("native group collaboration", () => {
+  it("keeps device results in the group FIFO and transfers review without private notifications", async () => {
+    const f = await fixture();
+    const { groups, store, runtime, agents } = f.app;
+    runtime.kick = () => {};
+    const wake = vi.spyOn(agents, "systemInput");
+    const device = await f.connect("设备", [wire("other", "/private"), wire("shared", "/repo")]);
+    const key = device.key("shared"), first = f.bot("甲"), next = f.bot("乙");
+    const group = (op: string, fields: Record<string, unknown>) => groups.handle(op,
+      { clientId: randomUUID(), ...fields }, { session: store.session }) as { id: string };
+    const groupId = group("create", { name: "群", memberIds: [first, next] }).id;
+    const send = (content: string) => group("send", { groupId, content });
+    const task = () => store.get(`SELECT t.* FROM group_deliveries d JOIN tasks t ON t.id=d.task_id
+      WHERE d.group_id=? AND d.status='running' AND t.ended_at IS NULL`, groupId);
+    const active = async () => {
+      const row = await until(task);
+      store.run("UPDATE tasks SET status='running' WHERE id=?", row.id);
+      return row;
+    };
+    const finish = (taskId: string, content: string) => store.transaction(() => {
+      store.run("UPDATE tasks SET status='succeeded',ended_at=?,result_summary=? WHERE id=?", Date.now(), content, taskId);
+      groups.settle(taskId);
+    });
+    send("请实现登录限流");
+    const t = await active();
+    const call = { id: randomUUID(), bot_id: first, task_id: t.id, conversation_id: t.conversation_id };
+    f.links.recordBotActivity({ ...call, tool_name: "cli.start" }, key);
+    const exec = cliToolExecutor(f.app.cliHub, store, f.links);
+    expect(await exec({ ...call, tool_name: "cli.list" }, {})).toMatchObject({ total: 1, sessions: [{ key }] });
+    await expect(exec({ ...call, tool_name: "cli.read" }, { key: device.key("other") })).rejects.toThrow(/本群/);
+    const result = await exec({ ...call, tool_name: "cli.send" }, { key, title: "登录限流", text: "内部派活指令" }) as { dispatchId: string };
+    finish(String(t.id), "已开始");
+    const card = (await f.http("bots/collaborations?groupId=" + groupId)).data.collaborations[0];
+    expect(card).toMatchObject({ id: result.dispatchId, group: { id: groupId } });
+    expect(store.get("SELECT content FROM group_messages WHERE id=?", card.group.messageId)?.content).toBe("开始：登录限流");
+    send("新的问题");
+    const busy = await active();
+    device.replies["claude:shared"] = "内部结果 /repo";
+    device.turn("shared", 1);
+    await until(() => f.dispatch(result.dispatchId)?.delivered_at);
+    expect(task()?.id).toBe(busy.id);
+    expect(busy.conversation_id).toBe(t.conversation_id);
+    group("update", { groupId, version: 1, leadId: next });
+    finish(String(busy.id), "已答复");
+    const review = await active();
+    expect(review.bot_id).toBe(next);
+    expect(review.objective).toContain("内部结果");
+    await exec({ id: randomUUID(), bot_id: next, task_id: review.id, tool_name: "cli.review" },
+      { key, dispatchId: result.dispatchId, verdict: "accepted" });
+    finish(String(review.id), "限流已完成。git diff /repo");
+    expect(f.dispatch(result.dispatchId)?.status).toBe("accepted");
+    expect(wake).not.toHaveBeenCalled();
+    expect(store.get("SELECT 1 FROM agent_messages WHERE source_key LIKE 'cli-dispatch%'")).toBeUndefined();
+    expect(JSON.stringify(group("history", { groupId }))).not.toMatch(/内部派活指令|内部结果/);
+  }, 30_000);
+
+  it("cancelling a team run via HTTP also cancels its linked Bot dispatch and stops the lead", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("工作机", [
+      wire("lead-live", "/w/live", "running"),
+      wire("lead-off", "/w/off", "idle"),
+      wire("lead-solo", "/w/solo", "running"),
+    ]);
+    const botId = f.bot("排查助手");
+    const caller = { bot_id: botId, task_id: null, conversation_id: null };
+    const deliver = async () => undefined;
+    const insertRun = (runId: string, leadKey: string, status: "active" | "paused" = "active") => {
+      const ts = Date.now();
+      f.app.store.insert("cli_team_runs", {
+        id: runId, lead_key: leadKey, device_id: d1.id, title: "协作 " + runId, cwd: "/w",
+        limits_json: "{}", status, limit_hit: null, summary: null,
+        created_at: ts, updated_at: ts, finished_at: null,
+      });
+    };
+
+    // 1. Live lead with linked Bot dispatch: ending collaboration cancels dispatch immediately and interrupts lead.
+    const liveKey = d1.key("lead-live");
+    const liveRes = await f.links.send(caller, liveKey, { title: "回执链路", text: "实现回执" }, deliver);
+    const liveDispatchId = String(liveRes.dispatchId);
+    insertRun("run-live", liveKey, "active");
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=? WHERE id=?", JSON.stringify([{ id: "run-live", round: 0 }]), liveDispatchId);
+
+    const beforeCancel = await f.http("bots/collaborations?botId=" + botId);
+    expect(beforeCancel.data.collaborations.find((c: { id: string }) => c.id === liveDispatchId)).toMatchObject({
+      status: "running",
+      endedAt: null,
+    });
+
+    const cancelLive = await f.http("cli-agents/teams/run-live/cancel", {});
+    expect(cancelLive.status).toBe(200);
+    expect(cancelLive.data.run).toMatchObject({ id: "run-live", status: "cancelled" });
+    expect(f.dispatch(liveDispatchId)?.status).toBe("cancelled");
+    expect(d1.ops("interrupt").some((op) => op.args?.ref === "claude:lead-live")).toBe(true);
+
+    const afterCancel = await f.http("bots/collaborations?botId=" + botId);
+    const cancelledCard = afterCancel.data.collaborations.find((c: { id: string }) => c.id === liveDispatchId);
+    expect(cancelledCard).toMatchObject({ status: "cancelled" });
+    expect(cancelledCard?.endedAt).not.toBeNull();
+
+    // 2. Standalone collaboration (no Bot dispatch): cancels the run without interrupting the lead session.
+    const soloKey = d1.key("lead-solo");
+    insertRun("run-solo", soloKey, "active");
+    const interruptsBeforeSolo = d1.ops("interrupt").length;
+    const cancelSolo = await f.http("cli-agents/teams/run-solo/cancel", {});
+    expect(cancelSolo.status).toBe(200);
+    expect(cancelSolo.data.run).toMatchObject({ id: "run-solo", status: "cancelled" });
+    expect(d1.ops("interrupt").length).toBe(interruptsBeforeSolo);
+
+    // 3. Offline lead with linked Bot dispatch: ending collaboration still cancels dispatch immediately.
+    const offKey = d1.key("lead-off");
+    const offRes = await f.links.send(caller, offKey, { title: "离线协作", text: "排查离线" }, deliver);
+    const offDispatchId = String(offRes.dispatchId);
+    insertRun("run-off", offKey, "active");
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=? WHERE id=?", JSON.stringify([{ id: "run-off", round: 0 }]), offDispatchId);
+    d1.close();
+    await until(() => f.app.cliHub.session(offKey)?.online === false);
+
+    const cancelOff = await f.http("cli-agents/teams/run-off/cancel", {});
+    expect(cancelOff.status).toBe(200);
+    expect(cancelOff.data.run).toMatchObject({ id: "run-off", status: "cancelled" });
+    expect(f.dispatch(offDispatchId)?.status).toBe("cancelled");
+
+    // 4. Stopping via /api/bots/collaborations/stop tolerates missing run ids and legacy null team_runs_json.
+    const legacyRes = await f.links.send(caller, offKey, { title: "旧派活", text: "兼容旧数据" }, deliver);
+    const legacyId = String(legacyRes.dispatchId);
+    insertRun("run-legacy", offKey, "active");
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=NULL WHERE id=?", legacyId);
+    const stopLegacy = await f.http("bots/collaborations/stop", { id: legacyId });
+    expect(stopLegacy.status).toBe(200);
+    expect(stopLegacy.data).toMatchObject({ ok: true, stopped: true });
+    expect(f.dispatch(legacyId)?.status).toBe("cancelled");
+    expect(f.app.store.get("SELECT status FROM cli_team_runs WHERE id='run-legacy'")?.status).toBe("cancelled");
+
+    const missingRunRes = await f.links.send(caller, offKey, { title: "缺失协作行", text: "容错" }, deliver);
+    const missingId = String(missingRunRes.dispatchId);
+    f.app.store.run("UPDATE bot_cli_dispatches SET team_runs_json=? WHERE id=?", JSON.stringify([{ id: "run-missing", round: 0 }]), missingId);
+    const stopMissing = await f.http("bots/collaborations/stop", { id: missingId });
+    expect(stopMissing.status).toBe(200);
+    expect(stopMissing.data).toMatchObject({ ok: true, stopped: true });
+    expect(f.dispatch(missingId)?.status).toBe("cancelled");
+  }, 30_000);
 });

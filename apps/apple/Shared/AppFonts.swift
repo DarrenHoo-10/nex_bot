@@ -78,7 +78,11 @@ enum AppFonts {
         }
     }
 
-    static func font(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
+    /// The smallest text in the interface, as on the web (docs/plans/2026-12-16-tone-ui-redesign.md, section 2).
+    static let minimumSize: CGFloat = 12
+
+    static func font(_ requested: CGFloat, weight: Font.Weight = .regular) -> Font {
+        let size = max(requested, minimumSize)
         if let ctFont = cachedCTFont(size: size, weight: weight) {
             return Font(ctFont)
         }

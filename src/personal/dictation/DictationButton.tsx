@@ -76,10 +76,14 @@ const waveWeights = [0.46, 0.82, 1, 0.76, 0.5];
 const maxSeconds = Math.floor(DICTATION_MAX_MS / 1000);
 const warnSeconds = maxSeconds - 20;
 
+function isAndroidWebView() {
+  const bridge = (window as unknown as { nex?: { platform?: string } }).nex;
+  return bridge?.platform === "android";
+}
+
 function isTouchPrimary() {
   if (typeof window === "undefined") return false;
-  const bridge = (window as unknown as { nex?: { platform?: string } }).nex;
-  return bridge?.platform === "android" || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+  return isAndroidWebView() || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
 }
 
 function haptic(ms = 12) {
@@ -90,6 +94,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const hold = useRef<Session | null>(null);
   const fieldHold = useRef<PendingFieldHold | null>(null);
   const suppressFieldClick = useRef(false);
+  const lastPointerBeginAt = useRef(0);
   const previewRef = useRef<HTMLDivElement>(null);
   const editInputRef = useRef<HTMLTextAreaElement>(null);
   const cancelPillRef = useRef<HTMLDivElement>(null);
@@ -493,6 +498,18 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       // so the permission dialog stays unobstructed; Android still completes the grant.
       if (hold.current?.recording.awaitingPermission && !hold.current.releaseAction) interrupt();
     };
+    const onAndroidPause = () => {
+      clearFieldHold();
+      if (hold.current && hold.current.releaseAction !== "edit") interrupt();
+      audioCache.clear();
+    };
+    const onFocus = () => {
+      // A held touch pointer cannot survive an OS pause/resume cycle; drop any orphaned pointer hold.
+      const session = hold.current;
+      if (session && typeof session.input === "number" && !session.releaseAction) {
+        interrupt();
+      }
+    };
     const onContextMenu = (event: Event) => {
       if ((hold.current && hold.current.releaseAction !== "edit") || fieldHold.current) event.preventDefault();
     };
@@ -537,6 +554,14 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       const pendingField = fieldHold.current;
       if (pendingField && pendingField.pointerId === event.pointerId) {
         clearFieldHold();
+        // WebView may skip the compatibility mouse events that focus the field
+        // (e.g. after a lost primary touch). Stay inside the tap's user gesture.
+        const editor = field.current;
+        if (isAndroidWebView() && editor && event.target === editor && !event.defaultPrevented &&
+            !hold.current && !editor.disabled && !editor.readOnly && !editor.value &&
+            Math.hypot(event.clientX - pendingField.startX, event.clientY - pendingField.startY) < shortTapMovePx) {
+          editor.focus({ preventScroll: true });
+        }
         return;
       }
       const session = hold.current;
@@ -591,6 +616,8 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     };
 
     window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("nex-android-pause", onAndroidPause);
     window.addEventListener("pagehide", leave);
     window.addEventListener("contextmenu", onContextMenu, true);
     window.addEventListener("keydown", escape, true);
@@ -601,6 +628,8 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     document.addEventListener("visibilitychange", hidden);
     return () => {
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("nex-android-pause", onAndroidPause);
       window.removeEventListener("pagehide", leave);
       window.removeEventListener("contextmenu", onContextMenu, true);
       window.removeEventListener("keydown", escape, true);
@@ -729,23 +758,29 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   }
 
   function pointerDown(event: PointerEvent<HTMLButtonElement>) {
-    if (!event.isPrimary || event.button !== 0 || hold.current) return;
+    // Android Chromium WebView can get stuck with a phantom primary touch after an OS gesture
+    // steals a touch, delivering subsequent real touches with isPrimary=false. Accept touch
+    // pointers whenever no dictation hold is active so the mic button stays responsive.
+    const isTouch = event.pointerType === "touch";
+    if ((!event.isPrimary && !isTouch) || (!isTouch && event.button !== 0) || hold.current) return;
     event.preventDefault();
+    lastPointerBeginAt.current = performance.now();
     try { event.currentTarget.setPointerCapture?.(event.pointerId); } catch { /* Synthetic events have no active pointer. */ }
     begin(event.pointerId, event.clientX, event.clientY, event.currentTarget);
   }
 
   function fieldPointerDown(event: globalThis.PointerEvent) {
-    if (!event.isPrimary || event.button !== 0) return;
+    if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
+    if (!event.isPrimary && (fieldHold.current || hold.current)) return;
+    if (event.pointerType !== "touch" && event.button !== 0) return;
     clearFieldHold();
     suppressFieldClick.current = false;
     const editor = field.current;
     if (!editor || disabled || editor.disabled || editor.readOnly || editor.value || document.activeElement === editor || hold.current) return;
-    if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
     const pointerId = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
-    // Leave native text focus untouched until the finger has actually held the field.
+    // Wait for release or hold before changing focus.
     const timer = setTimeout(() => {
       const pending = fieldHold.current;
       if (!pending || pending.pointerId !== pointerId) return;
@@ -962,7 +997,12 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         onKeyDown={event => key(event, true)}
         onKeyUp={event => key(event, false)}
         onClick={event => {
-          if (event.detail !== 0) return;
+          if (event.detail !== 0) {
+            // Fallback for Android WebView touch events where pointerdown was skipped or lost.
+            if (performance.now() - lastPointerBeginAt.current < 500 || hold.current) return;
+            begin("accessible");
+            return;
+          }
           if (hold.current?.input === "accessible") release("draft");
           else begin("accessible");
         }}

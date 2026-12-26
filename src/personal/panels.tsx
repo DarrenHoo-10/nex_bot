@@ -1,21 +1,25 @@
 ﻿import { DailyPanelToggle } from "./todo/TodoSurfaces";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Select, Switch } from "./ui";
+import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Switch } from "./ui";
 import { AccountControls, AccountDeletion, useAccount } from "./auth";
 import { AccountMethods } from "./AccountMethods";
-import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, SlidersHorizontal, Smartphone, UserRound, X } from "lucide-react";
+import { BarChart3, BookOpen, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, SlidersHorizontal, Smartphone, UserRound } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
-import { api, type State } from "./api";
+import { api, desktop, type State } from "./api";
 import { Devices } from "./DevicesPanel";
 import { ConnectorsPage } from "./ConnectorsPage";
+import { LibraryFontSize, LibraryPreferences } from "./LibraryPreferences";
 import { ModelSettingsPanels } from "./ModelSettings";
 import { SecretsSettings } from './SecretsSettings';
-import { TeamSettings } from './cli-agents/TeamSettings';
-import { StatsDashboard } from './cli-agents/StatsDashboard';
+import { Confirm, SETTINGS_CATEGORY_LABELS, type SettingsCategory } from "./panel-controls";
+export type { SettingsCategory } from "./panel-controls";
 import { setCompanionsEnabled, useCompanionsEnabled } from "./components/PixelCompanions";
 import type { ThemePreference } from "./components/WorkspaceAccount";
 import { eventOrigin, SegmentedControl } from "./ui/motion";
 import { disableNotifications, enableNotifications, notificationsEnabled, notificationsSupported } from "./cli-agents/notifications";
+
+const TeamSettings = lazy(() => import("./cli-agents/TeamSettings").then(module => ({ default: module.TeamSettings })));
+const StatsDashboard = lazy(() => import("./cli-agents/StatsDashboard").then(module => ({ default: module.StatsDashboard })));
 
 const THEME_OPTIONS = [
   { value: "system", label: "跟随系统" },
@@ -26,14 +30,6 @@ const THEME_OPTIONS = [
 const GENERAL_COMPANION_PREVIEW = ["apricot", "iris", "petal", "slate"] as const;
 const DEFAULT_MAX_CLIENT_SESSIONS = 10;
 
-interface Field { name: string; label: string; value?: string; required?: boolean; multiline?: boolean; hint?: string; choices?: Array<{ value: string; label: string }> }
-export function Editor({ title, fields, onClose, onSubmit }: { title: string; fields: Field[]; onClose: () => void; onSubmit: (data: Record<string, string>) => Promise<unknown> }) {
-  const [pending, setPending] = useState(false);
-  return <><div className="modal-heading"><h2>{title}</h2><button onClick={onClose} aria-label="关闭"><X size={18}/></button></div><form onSubmit={(e) => { e.preventDefault(); const data = Object.fromEntries(new FormData(e.currentTarget)) as Record<string, string>; setPending(true); void onSubmit(data).finally(() => setPending(false)); }}>{fields.map((field, index) => <label className="field" key={field.name}>{field.label}{field.choices ? <Select name={field.name} defaultValue={field.value} required={field.required} options={field.choices}/> : field.multiline ? <textarea name={field.name} required={field.required} defaultValue={field.value} rows={6}/> : <input autoFocus={index === 0} name={field.name} required={field.required} defaultValue={field.value}/>} {field.hint ? <small>{field.hint}</small> : null}</label>)}<div className="actions"><button className="primary" disabled={pending}>保存</button><button type="button" onClick={onClose}>取消</button></div></form></>;
-}
-export function Confirm({ title, detail, onClose, onConfirm }: { title: string; detail: string; onClose: () => void; onConfirm: () => Promise<unknown> }) {
-  return <><h2>{title}</h2><p>{detail}</p><div className="actions"><button className="danger" onClick={() => void onConfirm()}>确认</button><button autoFocus onClick={onClose}>取消</button></div></>;
-}
 function deviceIcon(name: string) {
   const lower = name.toLowerCase();
   if (/\b(?:android|iphone|ipad|ios|mobile|phone|pixel|huawei|xiaomi|redmi|honor|oppo|vivo|oneplus|samsung)\b|手机/.test(lower)) {
@@ -45,20 +41,10 @@ function deviceIcon(name: string) {
   return Laptop;
 }
 
-export type SettingsCategory = "general" | "account" | "model" | "secrets" | "connectors" | "devices" | "team" | "stats" | "about";
-export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
-  general: "通用",
-  account: "账号与登录设备",
-  model: "模型",
-  secrets: "密钥",
-  connectors: "连接器",
-  devices: "设备",
-  team: "协作",
-  stats: "用量统计",
-  about: "关于",
-};
-export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
+export function SettingsPage({ state, openMemories, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, secretFocusItemId, secretFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; openMemories: (id?: string) => void; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; secretFocusItemId?: string | null; secretFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
+  const [visitedTeam, setVisitedTeam] = useState(false);
+  useEffect(() => { if (category === "team") setVisitedTeam(true); }, [category]);
   const pageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (pageRef.current) pageRef.current.scrollTop = 0;
@@ -67,6 +53,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
     { id: "general", label: SETTINGS_CATEGORY_LABELS.general, icon: SlidersHorizontal },
     { id: "account", label: SETTINGS_CATEGORY_LABELS.account, icon: UserRound },
     { id: "model", label: SETTINGS_CATEGORY_LABELS.model, icon: KeyRound },
+    { id: "library", label: SETTINGS_CATEGORY_LABELS.library, icon: BookOpen },
     { id: "secrets", label: SETTINGS_CATEGORY_LABELS.secrets, icon: Lock },
     { id: "connectors", label: SETTINGS_CATEGORY_LABELS.connectors, icon: Plug },
     { id: "devices", label: SETTINGS_CATEGORY_LABELS.devices, icon: Cpu },
@@ -98,9 +85,13 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           <AccountDeletion/>
         </section>
         <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category}/>
+        <section id={`${sectionId}-library`} hidden={category !== "library"} aria-label="知识库" className="preferences-panel">
+          <div className="preferences-panel-heading"><h2>知识库</h2></div>
+          {category === "library" && <LibraryPreferences state={state} openMemories={openMemories}/>}
+        </section>
         <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>密钥</h2></div>
-          <SecretsSettings active={category === "secrets"} setDialog={setDialog} closeDialog={closeDialog}/>
+          <SecretsSettings active={category === "secrets"} focusItemId={secretFocusItemId} focusNonce={secretFocusNonce} setDialog={setDialog} closeDialog={closeDialog}/>
         </section>
         <section id={`${sectionId}-connectors`} hidden={category !== "connectors"} aria-label="连接器" className="preferences-panel">
           <ConnectorsPage state={state} refresh={refresh}/>
@@ -109,10 +100,10 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           <Devices state={state} run={run} setDialog={setDialog} closeDialog={closeDialog} active={category === "devices"}/>
         </section>
         <section id={`${sectionId}-team`} hidden={category !== "team"} aria-label="协作" className="preferences-panel">
-          <TeamSettings active={category === "team"}/>
+          {(visitedTeam || category === "team") && <Suspense fallback={null}><TeamSettings active={category === "team"}/></Suspense>}
         </section>
         <section id={`${sectionId}-stats`} hidden={category !== "stats"} aria-label="用量统计" className="preferences-panel preferences-panel-stats">
-          {category === "stats" && mobileDetail && <StatsDashboard embedded focusDate={statsFocusDate} focusNonce={statsFocusNonce}/>}
+          {category === "stats" && mobileDetail && <Suspense fallback={null}><StatsDashboard embedded focusDate={statsFocusDate} focusNonce={statsFocusNonce}/></Suspense>}
         </section>
         <section id={`${sectionId}-about`} hidden={category !== "about"} aria-label="关于" className="preferences-panel">
           <AboutSettings/>
@@ -123,6 +114,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
 }
 
 function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void> }) {
+  const isAndroid = desktop?.platform === "android";
   const companionsEnabled = useCompanionsEnabled();
   const notifySupported = notificationsSupported();
   const [notifyOn, setNotifyOn] = useState(() => notificationsEnabled());
@@ -164,6 +156,7 @@ function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State
               />
             </div>
           ) : null}
+          <LibraryFontSize/>
           <div className="pref-row">
             <div className="pref-copy">
               <strong>输入框桌宠</strong>
@@ -184,31 +177,35 @@ function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State
         </div>
       </div>
 
-      <div className="pref-group">
-        <h3 className="pref-group-label">工作区与通知</h3>
-        <div className="pref-card">
-          {state.todoSummary ? (
-            <div className="pref-row pref-row-todo">
-              <div className="pref-copy">
-                <strong>今日待办</strong>
+      {(!isAndroid || state.todoSummary) ? (
+        <div className="pref-group">
+          <h3 className="pref-group-label">{isAndroid ? "工作区" : "工作区与通知"}</h3>
+          <div className="pref-card">
+            {state.todoSummary ? (
+              <div className="pref-row pref-row-todo">
+                <div className="pref-copy">
+                  <strong>今日待办</strong>
+                </div>
+                <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh} asSwitch/>
               </div>
-              <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh}/>
-            </div>
-          ) : null}
-          <div className="pref-row">
-            <div className="pref-copy">
-              <strong>会话通知</strong>
-              {!notifySupported ? <small>当前环境不支持系统通知</small> : notifyHint ? <small>{notifyHint}</small> : null}
-            </div>
-            <Switch
-              aria-label="会话通知"
-              checked={notifyOn}
-              disabled={!notifySupported || notifyPending}
-              onChange={(event) => void toggleNotify(event.target.checked)}
-            />
+            ) : null}
+            {!isAndroid ? (
+              <div className="pref-row">
+                <div className="pref-copy">
+                  <strong>会话通知</strong>
+                  {!notifySupported ? <small>当前环境不支持系统通知</small> : notifyHint ? <small>{notifyHint}</small> : null}
+                </div>
+                <Switch
+                  aria-label="会话通知"
+                  checked={notifyOn}
+                  disabled={!notifySupported || notifyPending}
+                  onChange={(event) => void toggleNotify(event.target.checked)}
+                />
+              </div>
+            ) : null}
           </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }

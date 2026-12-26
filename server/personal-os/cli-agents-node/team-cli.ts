@@ -2,12 +2,17 @@
 // `nex-mcp.mjs`) and constructs lead instructions and single-launch Codex MCP
 // override flags for multi-agent collaboration ("协作", code name `team`).
 //
-// Managed sessions receive PATH/env/argv per launch. Native sessions reach
-// only devices and open via a separate, revocable launcher (native-open.ts).
+// Managed sessions receive PATH/env/argv per launch. Native sessions reach lead
+// collaboration commands via a separate, revocable native.json launcher (native-nex.ts).
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { mountedMcpServerName } from "../../drivers/codex-mcp-names.ts";
-import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
+import {
+  GUARDED_TEAM_ENGINES,
+  parsePureNexCommand,
+  type CliTeamDispatchMode,
+  type GuardedTeamEngine,
+} from "../../../shared/cli-team.ts";
 import { parseNexFindingsArg } from "../../../shared/cli-findings-arg.mjs";
 import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
@@ -22,19 +27,14 @@ export function isInsideDir(root: string, target: string, platform: NodeJS.Platf
   return rel === "" || (!rel.startsWith("..") && !pathApi.isAbsolute(rel));
 }
 
-/** Validates a pure standalone `nex` command for ask-mode auto-approval, and
- * ensures any `--file`/`--findings` paths resolve strictly inside `sessionCwd`
- * (including after symlink resolution) so ask mode cannot silently exfiltrate
- * out-of-workspace files without prompting the user. */
-export function isSafeAutoApproveNexCommand(
-  command: unknown,
+/** Returns true when `rawPath` exists and resolves (including symlinks) strictly inside `sessionCwd`. */
+export function isPathWithinWorkspace(
   sessionCwd: string | undefined,
+  rawPath: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const parsed = parsePureNexCommand(command);
-  if (!parsed) return false;
-  if (parsed.fileArgs.length === 0) return true;
   if (!sessionCwd) return false;
+  if (!rawPath || rawPath.startsWith("~") || /^[\\/]{2}/.test(rawPath) || rawPath.includes("\0")) return false;
   const pathApi = platform === "win32" ? path.win32 : path.posix;
   if (!pathApi.isAbsolute(sessionCwd)) return false;
   let rootReal: string;
@@ -43,16 +43,38 @@ export function isSafeAutoApproveNexCommand(
   } catch {
     return false;
   }
-  for (const rawPath of parsed.fileArgs) {
-    if (!rawPath || rawPath.startsWith("~") || /^[\\/]{2}/.test(rawPath) || rawPath.includes("\0")) return false;
-    const candidate = pathApi.resolve(sessionCwd, rawPath);
-    if (!isInsideDir(sessionCwd, candidate, platform)) return false;
-    try {
-      const targetReal = realpathSync(candidate);
-      if (!isInsideDir(rootReal, targetReal, platform)) return false;
-    } catch {
-      return false;
-    }
+  const candidate = pathApi.resolve(sessionCwd, rawPath);
+  if (!isInsideDir(sessionCwd, candidate, platform)) return false;
+  try {
+    const targetReal = realpathSync(candidate);
+    return isInsideDir(rootReal, targetReal, platform);
+  } catch {
+    return false;
+  }
+}
+
+/** Validates a pure standalone `nex` command for ask-mode auto-approval, and
+ * ensures any `--file`/`--findings` and `nex start --cwd` paths resolve strictly
+ * inside `sessionCwd` (including after symlink resolution) so ask mode cannot
+ * silently exfiltrate out-of-workspace files or spawn full-access workers outside
+ * the workspace without prompting the user. */
+export function isSafeAutoApproveNexCommand(
+  command: unknown,
+  sessionCwd: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const parsed = parsePureNexCommand(command);
+  if (!parsed) return false;
+  // Remote `--device` and `--in <worker>` (which may reuse a remote device or out-of-workspace cwd)
+  // cannot be verified against the local workspace in ask mode.
+  if (parsed.subcommand === "start") {
+    if (parsed.deviceArg !== undefined) return false;
+    if (parsed.inArg !== undefined && parsed.inArg !== "here" && parsed.inArg !== "worktree") return false;
+  }
+  const scopedPaths = parsed.cwdArg !== undefined ? [...parsed.fileArgs, parsed.cwdArg] : parsed.fileArgs;
+  if (scopedPaths.length === 0) return true;
+  for (const rawPath of scopedPaths) {
+    if (!isPathWithinWorkspace(sessionCwd, rawPath, platform)) return false;
   }
   return true;
 }
@@ -62,12 +84,17 @@ export interface TeamBinPaths {
   mcpScript: string;
 }
 
+export interface TeamGuardPaths {
+  guardDir: string;
+  guardScript: string;
+  modeFile: string;
+}
+
 export const NEX_MCP_TOOL_NAMES = [
   "nex_agents",
   "nex_devices",
   "nex_models",
   "nex_start",
-  "nex_open",
   "nex_status",
   "nex_inbox",
   "nex_send",
@@ -75,6 +102,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_approve",
   "nex_read",
   "nex_stop",
+  "nex_decide",
   "nex_done",
   "nex_guide",
   "nex_task",
@@ -91,10 +119,13 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_todo_list",
   "nex_todo_show",
   "nex_linux_command",
+  "nex_find",
+  "nex_memory_save",
   "nex_memory_recall",
   "nex_memory_create",
   "nex_memory_update",
   "nex_memory_delete",
+  "nex_memory_forget",
   "nex_memory_list",
   "nex_memory_show",
   "nex_memory_status",
@@ -109,37 +140,65 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_kb_links",
 ] as const;
 
-/** Restrained, static lead-session trigger injected ONLY on new sessions
- * (AGY `systemPrompt.append` and Codex `-c developer_instructions=...`; never
- * mutated on resume to preserve KV prefix cache). Detailed rules live in
- * `nex guide` on demand. Empty when dispatch is off. */
+/** Restrained, static lead-session trigger injected on managed sessions
+ * (Claude `--append-system-prompt-file`, AGY `systemPrompt.append`, and Codex
+ * `-c developer_instructions=...`). Detailed rules live in `nex guide` on demand.
+ * Empty when dispatch is off. */
 export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
+  const guard =
+    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线电脑再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），自动审查用 `--review <agent>`，手动多轮评审优先用 `nex send <工人名>` 复用已有工人。";
   if (mode === "auto") {
-    return "支持 NexAgent 协作模式（`nex` / `nex_*`）：用户要求协作或适合并行/独立审查时，先执行 `nex guide`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。";
+    return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
   }
-  return "支持 NexAgent 协作模式（`nex` / `nex_*`）：仅在用户要求多 Agent 协作或独立审查时，先执行 `nex guide`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。";
+  return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：仅在用户要求多 Agent 协作或独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
 }
 
 const NEX_TODO_INSTRUCTION =
   "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
   "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。" +
-  "读写项目与工作区记忆用 `nex memory recall|create|update|delete|list|show|status`（或 `nex_memory_*`）；" +
+  "查以前的事用 `nex find <问题>`，看正文用 `nex find --open <标识>`，核对原话用 `nex find --source <标识>`（或 `nex_find`）。" +
+  "读写项目与工作区记忆用 `nex memory save|delete|list|status`（或 `nex_memory_save` / `nex_memory_delete` / `nex_memory_list` / `nex_memory_status`）。改正已有记忆用 `nex memory save <标识> --text <新内容>`；当前用户明确纠正记忆时加 `--supersede`，保留取代关系；`delete` 和 `delete --purge` 都要等用户确认卡通过；" +
   "维护多页互链知识库用 `nex kb list|toc|read|search|create-book|create|update|delete|links`（或 `nex_kb_*`，大块知识请按 LLM Wiki 思路拆成多页并用 `[[页标识]]` 互链；删除操作会弹审批确认）。";
 
-/** Static session prompt injected ONLY on new AGY / Codex sessions (never
- * mutated on resume to preserve KV prefix cache): combines collaboration lead
- * instructions (when dispatch is enabled) with always-on read-only `nex` tools. */
+/** Static session prompt injected on managed Claude / AGY / Codex lead sessions:
+ * combines collaboration lead instructions (when dispatch is enabled) with
+ * always-on read-only `nex` tools. */
 export function sessionInstruction(mode: CliTeamDispatchMode): string {
   const lead = leadInstruction(mode);
-  return lead ? `${lead}\n仅在用户明确要求时，用 nex open <agent> [--text <首条消息>]（或 nex_open）以最高权限（full）另开独立会话，不等待回报。默认本机当前项目；跨设备先用 nex devices（nex_devices）查看在线电脑与可用工具，再加 --device <设备ID或唯一名称> --cwd "目标目录"，不要猜测远端路径。\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
+  return lead ? `${lead}\n${NEX_TODO_INSTRUCTION}` : NEX_TODO_INSTRUCTION;
 }
 
-/** Default Codex `[mcp_servers.<name>]` key for the single-launch NexBot CLI MCP bridge.
+/** Default Codex/Claude MCP server name for the single-launch NexBot CLI MCP bridge.
  * Must stay distinct from generic user-configured servers like `[mcp_servers.nex]` (e.g.
  * the Nex MCP gateway), because Codex merges `-c mcp_servers.<name>.*` onto any same-named
  * table in `config.toml` — laying stdio `command` over an HTTP `url` entry aborts startup. */
 export const CODEX_NEX_MCP_SERVER = "nexbot_cli";
+export const CLAUDE_NEX_MCP_SERVER = CODEX_NEX_MCP_SERVER;
+
+/** Builds a Claude Code `--mcp-config` JSON payload mounting the NexBot CLI stdio MCP server. */
+export function claudeMcpConfigJson(input: {
+  node: string;
+  mcpScript: string;
+  pipe: string;
+  httpUrl?: string | null;
+  sessionToken: string;
+}): string {
+  return JSON.stringify({
+    mcpServers: {
+      [CLAUDE_NEX_MCP_SERVER]: {
+        command: input.node,
+        args: [input.mcpScript],
+        env: {
+          ELECTRON_RUN_AS_NODE: "1",
+          NEX_PIPE: input.pipe,
+          NEX_SESSION: input.sessionToken,
+          ...(input.httpUrl ? { NEX_HTTP: input.httpUrl } : {}),
+        },
+      },
+    },
+  });
+}
 
 /** Single-launch Codex `-c` overrides to mount the out-of-sandbox MCP bridge
  * without modifying `~/.codex/config.toml` (Phase 0 verified). */
@@ -170,7 +229,9 @@ export function codexMcpArgs(input: {
   ];
   if (input.allowInAsk) {
     for (const tool of NEX_MCP_TOOL_NAMES) {
-      if (tool === "nex_open") continue;
+      // `nex_start` spawns full-access workers and accepts cross-directory / cross-device `cwd`;
+      // Codex's static per-tool `approval_mode` cannot inspect arguments, so ask mode must confirm it.
+      if (tool === "nex_start") continue;
       args.push("-c", `mcp_servers.${serverName}.tools.${tool}.approval_mode="approve"`);
     }
   }
@@ -200,6 +261,37 @@ export function ensureTeamBin(dataDir: string, nodePath: string, platform: NodeJ
     writeIfChanged(path.join(binDir, "nex.cmd"), windowsCmdWrapper(nodePath));
   }
   return { binDir, mcpScript };
+}
+
+/** Writes the per-data-dir `cli-agents-guard/` PATH shims (`claude`, `codex`, `agy` + `.cmd`
+ * on Windows) backed by `nex-guard.mjs`. Kept separate from `cli-agents-bin/` so only managed
+ * NexBot sessions receive the guard on PATH (never ZCode or native harnesses). */
+export function ensureTeamGuard(
+  dataDir: string,
+  nodePath: string,
+  dispatchMode: CliTeamDispatchMode,
+  platform: NodeJS.Platform = process.platform,
+): TeamGuardPaths {
+  const guardDir = path.join(dataDir, "cli-agents-guard");
+  mkdirSync(guardDir, { recursive: true });
+  const guardScript = path.join(guardDir, "nex-guard.mjs");
+  const modeFile = path.join(guardDir, "mode.json");
+  writeIfChanged(guardScript, NEX_GUARD_SOURCE);
+  writeTeamGuardMode(dataDir, dispatchMode);
+  for (const engine of GUARDED_TEAM_ENGINES) {
+    writeIfChanged(path.join(guardDir, engine), guardPosixWrapper(nodePath, engine), 0o755, platform);
+    if (platform === "win32") {
+      writeIfChanged(path.join(guardDir, `${engine}.cmd`), guardWindowsCmdWrapper(nodePath, engine));
+    }
+  }
+  return { guardDir, guardScript, modeFile };
+}
+
+/** Updates the live collaboration dispatch mode read by `nex-guard.mjs` without restarting terminals. */
+export function writeTeamGuardMode(dataDir: string, dispatchMode: CliTeamDispatchMode): void {
+  const guardDir = path.join(dataDir, "cli-agents-guard");
+  mkdirSync(guardDir, { recursive: true });
+  writeIfChanged(path.join(guardDir, "mode.json"), JSON.stringify({ dispatchMode }) + "\n");
 }
 
 function writeIfChanged(file: string, content: string, mode?: number, platform: NodeJS.Platform = process.platform): void {
@@ -255,24 +347,292 @@ export function posixWrapper(nodePath: string, script?: string): string {
   ].join("\n");
 }
 
+export interface CollabUnknownReply {
+  ok: false;
+  status: "unknown";
+  uncertain: true;
+  requestId: string;
+  error: string;
+}
+
+/** Classifies whether a transport error occurred strictly BEFORE any request bytes were written (R09). */
+export function isRetryablePreWriteError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { notWritten?: unknown; code?: unknown; message?: unknown };
+  if (rec.notWritten === false) return false;
+  const msg = typeof rec.message === "string" ? rec.message : "";
+  if (msg.startsWith("UNCERTAIN_")) return false;
+  if (rec.notWritten === true) return true;
+  const code = typeof rec.code === "string" ? rec.code : "";
+  return code === "ECONNREFUSED" || code === "ENOENT" || code === "EADDRNOTAVAIL" || msg === "CONNECT_TIMEOUT";
+}
+
+/** Builds the canonical explicit `unknown` reply when a mutating collaborative write lost contact after write-out (R09). */
+export function buildCollabUnknownReply(requestId: string, customError?: string): CollabUnknownReply {
+  const hint =
+    customError && customError.includes(requestId)
+      ? customError
+      : `${customError ? `${customError}（` : "操作结果未知（"}requestId: ${requestId}），可能已送达服务端，严禁自动重复提交；请运行 \`nex status\` 或 \`nex inbox\` 核对实际状态。`;
+  return { ok: false, status: "unknown", uncertain: true, requestId, error: hint };
+}
+
+export function guardWindowsCmdWrapper(nodePath: string, engine: GuardedTeamEngine): string {
+  const safeNode = nodePath.replace(/%/g, "%%");
+  return [
+    "@echo off",
+    "setlocal DisableDelayedExpansion",
+    'set "NEX_NODE=%NEXBOT_HOOK_NODE%"',
+    `if "%NEX_NODE%"=="" set "NEX_NODE=${safeNode}"`,
+    'set "ELECTRON_RUN_AS_NODE=1"',
+    `"%NEX_NODE%" "%~dp0nex-guard.mjs" ${engine} %*`,
+    "exit /b %ERRORLEVEL%",
+    "",
+  ].join("\r\n");
+}
+
+export function guardPosixWrapper(nodePath: string, engine: GuardedTeamEngine): string {
+  const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  return [
+    "#!/usr/bin/env sh",
+    'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+    'SCRIPT="$DIR/nex-guard.mjs"',
+    "if command -v cygpath >/dev/null 2>&1; then",
+    '  SCRIPT="$(cygpath -w "$SCRIPT")"',
+    "fi",
+    `NODE_BIN=${quote(nodePath)}`,
+    'NODE_BIN="${NEXBOT_HOOK_NODE:-$NODE_BIN}"',
+    `ELECTRON_RUN_AS_NODE=1 exec "$NODE_BIN" "$SCRIPT" ${engine} "$@"`,
+    "",
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency `nex-guard.mjs` PATH shim (blocks direct CLI bypass in managed sessions)
+
+export const NEX_GUARD_SOURCE = `// NexBot managed-session guard shim for claude / codex / agy.
+// Blocks direct prompt/exec/review CLI bypasses when collaboration mode is enabled,
+// while transparently delegating inspection/protocol/admin calls (or dispatchMode=off)
+// to the real executable further down PATH.
+import { spawnSync } from "node:child_process";
+import { accessSync, constants as fsConstants, readFileSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Inline guard logic (must stay behaviour-identical to shared/cli-team.ts).
+const SAFE_DIRECT_COMMON_FIRST = new Set(["--version", "-V", "--help", "-h", "help", "version"]);
+const SAFE_DIRECT_SUBCOMMANDS = {
+  claude: new Set(["-v", "mcp", "plugin", "plugins", "doctor", "config", "update", "install", "setup-token", "auth", "login", "logout", "migrate-installer"]),
+  codex: new Set(["login", "logout", "auth", "mcp", "mcp-server", "app-server", "completion", "features", "debug"]),
+  agy: new Set(["-v", "acp", "auth", "login", "logout", "account", "accounts", "models", "config", "doctor", "mcp", "update", "version"]),
+};
+
+function isSafeDirectAgentCliArgs(engine, args) {
+  if (!args || args.length === 0) return false;
+  const first = args[0];
+  if (SAFE_DIRECT_COMMON_FIRST.has(first)) return true;
+  const allowed = SAFE_DIRECT_SUBCOMMANDS[engine];
+  return Boolean(allowed && allowed.has(String(first).toLowerCase()));
+}
+
+function directAgentCliBypassError(engine, isWorker) {
+  if (isWorker) {
+    return \`[NexBot] 当前会话是协作工人，禁止在终端直接调用 \${engine} CLI。请只完成分配给你的任务；如需主会话协助，请运行 \\\`nex ask\\\` 或 \\\`nex escalate\\\`。\`;
+  }
+  return \`[NexBot] 当前在 NexBot 托管会话中，禁止绕过协作模式直接调用 \${engine} CLI（直接调用不会建立父子关联，也不会自动回传结果）。请先运行 \\\`nex guide\\\`，再使用 \\\`nex start \${engine}\\\`（或 MCP 工具 \\\`nex_start\\\`）派发协作工人；跨仓库或已有工作树可用 \\\`--cwd <绝对路径>\\\`，多轮评审请用 \\\`nex send <工人名>\\\` 复用已有工人。\`;
+}
+
+const guardFile = fileURLToPath(import.meta.url);
+const guardDir = path.dirname(guardFile);
+const isWin = process.platform === "win32";
+
+function normDir(dir) {
+  let resolved = path.resolve(dir);
+  try { resolved = realpathSync(resolved); } catch { /* best effort */ }
+  return isWin ? resolved.toLowerCase() : resolved;
+}
+
+function readDispatchMode() {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(guardDir, "mode.json"), "utf8"));
+    if (raw && (raw.dispatchMode === "prompt" || raw.dispatchMode === "auto" || raw.dispatchMode === "off")) {
+      return raw.dispatchMode;
+    }
+  } catch {
+    // default to guarded in managed sessions
+  }
+  return "prompt";
+}
+
+function isExecutableFile(file) {
+  try {
+    const st = statSync(file);
+    if (!st.isFile()) return false;
+    if (!isWin) accessSync(file, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findRealExecutable(engine, env) {
+  const pathKey = isWin ? (Object.keys(env).find((k) => k.toLowerCase() === "path") || "PATH") : "PATH";
+  const sep = isWin ? ";" : ":";
+  const guardNorm = normDir(guardDir);
+  const dirs = String(env[pathKey] || "")
+    .split(sep)
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  const cleanDirs = dirs.filter((d) => {
+    try { return normDir(d) !== guardNorm; } catch { return true; }
+  });
+  const nextEnv = { ...env, [pathKey]: cleanDirs.join(sep) };
+  delete nextEnv.ELECTRON_RUN_AS_NODE;
+
+  const exts = isWin
+    ? String(env.PATHEXT || env.PathExt || ".COM;.EXE;.BAT;.CMD")
+        .split(";")
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+    : [""];
+
+  for (const dir of cleanDirs) {
+    if (isWin) {
+      const exeFirst = path.join(dir, engine + ".exe");
+      if (isExecutableFile(exeFirst)) return { bin: exeFirst, env: nextEnv };
+      for (const ext of exts) {
+        const candidate = path.join(dir, engine + ext);
+        if (isExecutableFile(candidate)) return { bin: candidate, env: nextEnv };
+      }
+    } else {
+      const candidate = path.join(dir, engine);
+      if (isExecutableFile(candidate)) return { bin: candidate, env: nextEnv };
+    }
+  }
+  return { bin: null, env: nextEnv };
+}
+
+function quoteCmdArg(arg) {
+  if (!arg) return '""';
+  if (!/[\\s"&|<>^%]/.test(arg)) return arg;
+  return '"' + arg.replace(/"/g, '""') + '"';
+}
+
+const engine = process.argv[2];
+const args = process.argv.slice(3);
+
+if (engine !== "claude" && engine !== "codex" && engine !== "agy") {
+  process.stderr.write("Invalid guarded engine.\\n");
+  process.exit(2);
+}
+
+const inManagedSession = Boolean(process.env.NEX_SESSION);
+const allowOverride = process.env.NEX_ALLOW_DIRECT_CLI === "1";
+const dispatchMode = readDispatchMode();
+
+if (inManagedSession && !allowOverride && dispatchMode !== "off" && !isSafeDirectAgentCliArgs(engine, args)) {
+  const isWorker = process.env.NEX_TEAM_ROLE === "worker";
+  process.stderr.write(directAgentCliBypassError(engine, isWorker) + "\\n");
+  process.exit(126);
+}
+
+const { bin, env } = findRealExecutable(engine, process.env);
+if (!bin) {
+  process.stderr.write(\`\${engine}: command not found\\n\`);
+  process.exit(127);
+}
+
+let res;
+if (isWin && /\\.(cmd|bat)$/i.test(bin)) {
+  const comSpec = env.ComSpec || env.COMSPEC || "cmd.exe";
+  const line = '""' + bin + '" ' + args.map(quoteCmdArg).join(" ") + '"';
+  res = spawnSync(comSpec, ["/d", "/s", "/c", line], { stdio: "inherit", env, windowsVerbatimArguments: true });
+} else {
+  res = spawnSync(bin, args, { stdio: "inherit", env });
+}
+
+if (res.error) {
+  process.stderr.write(\`Failed to execute \${bin}: \${res.error.message}\\n\`);
+  process.exit(126);
+}
+if (res.signal) {
+  try { process.kill(process.pid, res.signal); } catch { /* ignore */ }
+  process.exit(1);
+}
+process.exit(typeof res.status === "number" ? res.status : 0);
+`;
+
 // ---------------------------------------------------------------------------
 // Zero-dependency `nex.mjs` CLI source (executed via ELECTRON_RUN_AS_NODE=1)
 
-export const NEX_CLI_SOURCE = `// NexAgent CLI (zero dependencies; native harnesses may only list targets and open sessions).
+export const NEX_CLI_SOURCE = `// NexAgent CLI (zero dependencies; supports managed sessions and verified native sessions).
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-const MUTATING = new Set(["open", "start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate"]);
-const OPEN_UNCERTAIN = "创建结果待确认，请先查看 NexAgent 会话列表，不要重复创建。";
+const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
+const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done"]);
+const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
+const HOOK_STDIN_LIMIT = 256 * 1024;
+const HOOK_PROMPT_TIMEOUT_MS = 2800;
 const TIMEOUT_MS = 65_000;
+const TEAM_STAGEABLE_TIMEOUT_MS = 70_000;
+const TEAM_STAGEABLE_COMMANDS = new Set(["report", "ask", "escalate", "note", "reply", "send"]);
 const SECRET_WAIT_TIMEOUT_MS = 560_000;
 const SECRET_ACK_TIMEOUT_MS = 10_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
+const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
+const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
+
+function hasAnyManagedEnv(env = process.env) {
+  return Boolean(
+    (env.NEX_SESSION && env.NEX_SESSION.trim()) ||
+    (env.NEX_PIPE && env.NEX_PIPE.trim()) ||
+    (env.NEX_HTTP && env.NEX_HTTP.trim()) ||
+    (env.NEXBOT_HOOK_TOKEN && env.NEXBOT_HOOK_TOKEN.trim()) ||
+    (env.NEXBOT_HOOK_PIPE && env.NEXBOT_HOOK_PIPE.trim()) ||
+    (env.NEX_TEAM_ROLE && env.NEX_TEAM_ROLE.trim())
+  );
+}
+
+function readNativeEndpoint() {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(new URL("./native.json", import.meta.url), "utf8"));
+  } catch {
+    throw new Error("请先在当前电脑登录 NexBot 并保持在线。");
+  }
+  const token = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.token === "string" ? raw.token.trim() : "";
+  const pipe = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.pipe === "string" ? raw.pipe.trim() : "";
+  const httpUrl = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.httpUrl === "string" ? raw.httpUrl.trim() : "";
+  if (!token || (!pipe && !httpUrl)) {
+    throw new Error("请先在当前电脑登录 NexBot 并保持在线。");
+  }
+  return { token, pipe, httpUrl };
+}
+
+function buildNativeCliCaller() {
+  const hints = {};
+  // Codex 0.177.3: only CODEX_THREAD_ID identifies the current thread (never CODEX_SESSION_ID).
+  const codexThreadId = typeof process.env.CODEX_THREAD_ID === "string" ? process.env.CODEX_THREAD_ID.trim() : "";
+  if (codexThreadId) hints.codexThreadId = codexThreadId;
+  const claudeSessionId = typeof process.env.CLAUDE_CODE_SESSION_ID === "string" ? process.env.CLAUDE_CODE_SESSION_ID.trim() : "";
+  if (claudeSessionId) hints.claudeSessionId = claudeSessionId;
+  let cwd;
+  try { cwd = process.cwd(); } catch { cwd = undefined; }
+  return {
+    source: "cli",
+    pid: process.pid,
+    ppid: process.ppid,
+    ...(cwd ? { cwd } : {}),
+    ...(Object.keys(hints).length ? { hints } : {}),
+  };
+}
 
 // --- Inline secret masking (must stay behaviour-identical to shared/secrets.ts) ---
 function escapeRegExp(literal) {
@@ -382,15 +742,18 @@ class StreamMasker {
 function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
-    "可用设备:   nex devices | nex open --list [--device <设备名或ID>]",
-    "独立会话（完全访问）: nex open <claude|codex|agy|zcode|pi> [--device <设备名或ID> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]",
-    "跨设备时，--cwd 需为目标电脑上的绝对路径或带引号的 ~/ 路径。",
-    "主会话命令: agents | models | start | status | inbox | send | reply | approve | read | stop | done | guide",
+    "可用设备:   nex devices",
+    "主会话命令: devices | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
+    "跨设备派发: 先用 nex devices 查看在线电脑与设备 ID，再加 --device <设备名或ID> --cwd <目标目录>（目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
-    "审查汇报:   nex report --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
+    "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
+    "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
+    "更换审查者: nex decide <实现者> extend --assignment <编号> --review <agent> [--review-model <模型>] [--review-effort <强度>]，每个关卡最多 extend 两次",
+    "审查汇报:   nex report [--assignment <指派编号>] [--verdict pass|fail] --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
-    "记忆命令:   memory recall | create | update | delete | list | show | status | embed",
+    "查找事项:   find <问题> | find --open <标识> | find --source <标识> [--json]",
+    "记忆命令:   memory save | delete [--purge] | list | status | embed",
     "知识库命令: kb list | toc | read | search | create-book | create | update | delete | links",
     "Linux 命令: linux command（接入 Linux 服务器的一次性安装命令）",
     "运行 \`nex guide\` 查看完整协作、密钥、记忆与知识库说明。",
@@ -408,12 +771,10 @@ function todoUsage() {
 function memoryUsage() {
   return [
     "用法: nex memory <子命令> [选项]",
-    "  recall <查询词> [--project <仓库|auto|all>] [--kind <fact|decision|rule|lesson|observation>] [--include-kb] [--limit <n>] [--json]",
-    "  create --text <内容> | --file <路径> [--title <标题>] [--project <仓库|auto|workspace>] [--kind <类型>] [--tags <a,b>] [--sync-embed] [--json]",
-    "  update <id> [--text <内容> | --file <路径>] [--title <标题>] [--supersede] [--version <v>] [--sync-embed] [--json]",
-    "  delete <id> [--version <v>] [--json]  (删除将弹 NexBot 审批卡)",
+    "  nex find <问题> | nex find --open <标识> | nex find --source <标识> [--json]",
+    "  save [标识] (--text <内容> | --file <路径>) [--title <标题>] [--kind <fact|decision|rule|lesson|observation>] [--project <仓库|auto|workspace>] [--scope <workspace|project>] [--tags <a,b>] [--supersede] [--version <v>] [--sync-embed] [--json]",
+    "  delete <标识> [--purge] [--version <v>] [--json]  (删除或 --purge 彻底遗忘均会弹 NexBot 审批卡)",
     "  list [--project <仓库|auto|all>] [--kind <类型>] [--status <active|superseded|deleted|all>] [--limit <n>] [--json]",
-    "  show <id> [--json]",
     "  status [--json] | embed [--limit <n>] [--json]",
   ].join("\\n");
 }
@@ -479,15 +840,29 @@ function parseCliArgs(argv) {
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       const name = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
-      if (eq < 0 && (boolFlags.has(name) || (positional[0] === "open" && name === "list"))) {
+      if (eq < 0 && boolFlags.has(name)) {
         flags[name] = true;
         continue;
       }
-      const target = positional[0] === "open" && (name === "device" || name === "cwd");
+      if (name === "steer" || name === "queue") {
+        if (positional[0] !== "send") throw new Error(\`选项 --\${name} 仅用于 nex send\`);
+        if (eq >= 0) throw new Error(\`选项 --\${name} 不接受参数值\`);
+        if (flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
+        flags[name] = true;
+        continue;
+      }
+      const target =
+        (["start", "decide"].includes(positional[0]) && ["review", "review-model", "review-effort"].includes(name)) ||
+        (positional[0] === "start" && name === "review-rounds") ||
+        (positional[0] === "report" && name === "verdict") ||
+        (["decide", "report"].includes(positional[0]) && name === "assignment") ||
+        (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in" || name === "account")) ||
+        ((positional[0] === "agents" || positional[0] === "models") && name === "device") ||
+        (positional[0] === "models" && name === "account");
       if (valueFlags.has(name) || target) {
-        if (target && flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
+        if ((target || name === "in") && flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
         const value = eq > 2 ? arg.slice(eq + 1) : argv[++i];
-        if (value === undefined || (target && (!value.trim() || (eq < 0 && value.startsWith("--"))))) throw new Error(\`选项 --\${name} 缺少参数值\`);
+        if (value === undefined || ((target || name === "in") && (!value.trim() || (eq < 0 && value.startsWith("--"))))) throw new Error(\`选项 --\${name} 缺少参数值\`);
         flags[name] = value;
         continue;
       }
@@ -506,18 +881,38 @@ function buildPayload(command, positional, flags) {
     if (positional.length || Object.keys(flags).length) throw new Error("用法: nex devices [--json]");
     return args;
   }
-  if (command === "open") {
+  if (command === "agents") {
+    if (positional.length) throw new Error("用法: nex agents [--device <设备>] [--json]");
     if (flags.device !== undefined) args.device = flags.device;
-    if (flags.list && !positional.length && Object.keys(flags).every((key) => key === "device" || key === "list")) return { ...args, list: true };
-    if (positional.length !== 1 || Object.keys(flags).some((key) => !["device", "cwd", "text", "file", "model", "effort"].includes(key))) {
-      throw new Error("用法: nex open --list [--device <设备>] 或 nex open <claude|codex|agy|zcode|pi> [--device <设备> --cwd <目标目录>] [--text <首条消息> | --file <文件>] [--model <ID>] [--effort <强度>]");
+    return args;
+  }
+  if (command === "start" || command === "decide") {
+    if (flags.review !== undefined) args.review = flags.review;
+    if (flags["review-model"] !== undefined) args.reviewModel = flags["review-model"];
+    if (flags["review-effort"] !== undefined) args.reviewEffort = flags["review-effort"];
+    if (command === "decide" && Object.keys(args).length && (positional[1] !== "extend" || !args.review)) {
+      throw new Error("仅 extend 可用 --review <agent> [--review-model <模型>] [--review-effort <强度>] 更换审查者");
     }
-    if (flags.cwd !== undefined) args.cwd = flags.cwd;
-    if (flags.file !== undefined && flags.text !== undefined) throw new Error("--text 和 --file 不能同时使用");
-    args.agent = positional[0];
-  } else if (command === "start" || command === "models") {
+  }
+  if (command === "start" || command === "models") {
     if (positional[0]) args.agent = positional[0];
-  } else if (command === "send" || command === "read" || command === "stop") {
+    if (flags.device !== undefined) args.device = flags.device;
+    if (flags.account !== undefined) args.account = flags.account;
+    if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
+    if (flags["review-rounds"] !== undefined) {
+      if (!/^[1-5]$/.test(flags["review-rounds"])) throw new Error("--review-rounds 须为 1–5 的整数");
+      args.reviewRounds = Number(flags["review-rounds"]);
+    }
+  } else if (command === "decide") {
+    if (positional.length !== 2 || !flags.assignment) throw new Error("用法: nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>");
+    args.worker = positional[0];
+    args.decision = positional[1];
+  } else if (command === "send") {
+    if (positional[0]) args.worker = positional[0];
+    if (flags.steer && flags.queue) throw new Error("--steer 与 --queue 不能同时使用");
+    if (flags.steer) args.mode = "steer";
+    else if (flags.queue) args.mode = "queue";
+  } else if (command === "read" || command === "stop") {
     if (positional[0]) args.worker = positional[0];
   } else if (command === "reply") {
     if (positional[0]) args.mailId = positional[0];
@@ -532,6 +927,8 @@ function buildPayload(command, positional, flags) {
   for (const key of ["title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason"]) {
     if (flags[key] !== undefined) args[key] = flags[key];
   }
+  if (flags.assignment !== undefined) args.assignmentId = flags.assignment;
+  if (flags.verdict !== undefined) args.verdict = flags.verdict;
   if (flags.limit !== undefined) {
     const n = Number(flags.limit);
     if (!Number.isFinite(n) || n < 1) throw new Error("--limit 须为正整数");
@@ -552,6 +949,10 @@ function buildPayload(command, positional, flags) {
   return args;
 }
 
+function makeTransportError(message, { notWritten, code } = {}) {
+  return Object.assign(new Error(message), { notWritten: Boolean(notWritten), ...(code ? { code } : {}) });
+}
+
 function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -560,8 +961,8 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     let byteLen = 0;
     const socket = net.connect(pipe);
     const timer = setTimeout(() => {
-      finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT"));
-    }, timeoutMs);
+      finish(makeTransportError(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !sent, code: sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" }));
+    }, Math.max(50, timeoutMs));
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -570,8 +971,15 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       if (err) reject(err);
       else resolve(value);
     };
-    socket.on("error", (err) => finish(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    socket.on("close", () => finish(new Error(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED")));
+    socket.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (!sent) {
+        finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+      } else {
+        finish(makeTransportError("UNCERTAIN_ERROR", { notWritten: false, code }));
+      }
+    });
+    socket.on("close", () => finish(makeTransportError(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED", { notWritten: !sent, code: sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED" })));
     socket.on("connect", () => {
       sent = true;
       socket.write(JSON.stringify(payload) + "\\n");
@@ -579,7 +987,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     socket.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
       byteLen += buf.length;
-      if (byteLen > REPLY_LIMIT) return finish(new Error("REPLY_TOO_LARGE"));
+      if (byteLen > REPLY_LIMIT) return finish(makeTransportError("REPLY_TOO_LARGE", { notWritten: false }));
       chunks.push(buf);
       if (buf.indexOf(0x0a) < 0) return;
       const merged = Buffer.concat(chunks);
@@ -588,7 +996,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       try {
         finish(null, JSON.parse(merged.subarray(0, nl).toString("utf8")));
       } catch {
-        finish(new Error("INVALID_REPLY"));
+        finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
       }
     });
   });
@@ -596,7 +1004,15 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
 
 function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let sent = false;
+    let settled = false;
+    let connected = false;
+    let written = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value);
+    };
     const url = new URL(route, httpUrl);
     const body = JSON.stringify(payload);
     const req = http.request(
@@ -610,9 +1026,10 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
           "Content-Length": Buffer.byteLength(body),
           Authorization: \`Bearer \${token}\`,
         },
-        timeout: timeoutMs,
+        timeout: Math.max(50, timeoutMs),
       },
       (res) => {
+        written = true;
         const chunks = [];
         let size = 0;
         let overflow = false;
@@ -626,55 +1043,187 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
         });
         res.on("end", () => {
           if (overflow) {
-            reject(new Error("REPLY_TOO_LARGE"));
+            finish(makeTransportError("REPLY_TOO_LARGE", { notWritten: false }));
             return;
           }
           try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (res.statusCode === 503 && parsed && typeof parsed === "object" && parsed.ok === false) {
+              const nextData = parsed.data && typeof parsed.data === "object" ? { ...parsed.data, retryable: true } : { retryable: true };
+              finish(null, { ...parsed, data: nextData });
+              return;
+            }
+            finish(null, parsed);
           } catch {
-            reject(new Error("INVALID_REPLY"));
+            if (res.statusCode === 503) {
+              finish(null, { ok: false, error: "服务暂不可用", data: { retryable: true } });
+              return;
+            }
+            finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
           }
         });
       },
     );
-    req.on("timeout", () => {
-      req.destroy(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT"));
+    req.on("socket", (sock) => {
+      if (!sock.connecting) connected = true;
+      sock.once("connect", () => {
+        connected = true;
+        written = true;
+      });
     });
-    req.on("error", (err) => reject(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    req.on("finish", () => { sent = true; });
+    req.on("finish", () => {
+      if (connected || (req.socket && req.socket.bytesWritten > 0)) {
+        written = true;
+      }
+    });
+    req.on("timeout", () => {
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      req.destroy(makeTransportError(actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !actuallyWritten, code: actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" }));
+    });
+    req.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      if (!actuallyWritten && (PRE_WRITE_CODES.has(code) || err.notWritten === true)) {
+        finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+        return;
+      }
+      if (actuallyWritten) {
+        finish(makeTransportError(err instanceof Error && err.message.startsWith("UNCERTAIN_") ? err.message : "UNCERTAIN_CLOSED", { notWritten: false, code }));
+        return;
+      }
+      finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: false, code }));
+    });
     req.end(body);
   });
 }
 
-async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS) {
+function formatUnknownReply(requestId, customError) {
+  const base = customError && typeof customError === "string" && customError.trim()
+    ? customError.trim()
+    : "操作结果未知，可能已送达服务端，严禁自动重复提交；请运行 \`nex status\` 或 \`nex inbox\` 核对实际状态。";
+  const error = base.includes(requestId) ? base : \`\${base}（requestId: \${requestId}）\`;
+  return { ok: false, status: "unknown", uncertain: true, requestId, error };
+}
+
+/**
+ * End-to-end R09 transport:
+ * - Generates ONE stable UUID \`requestId\` per logical operation (invariant across retries & pipe->HTTP fallback).
+ * - Bounded backoff strictly accounted inside the original \`timeoutMs\` budget ONLY when confirmed NOT written
+ *   or when the server explicitly returns HTTP 503 / \`{ retryable: true }\`.
+ * - NEVER retries blindly after bytes were written to the socket; surfaces explicit \`unknown\` with \`requestId\`.
+ */
+async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS, explicitRequestId, options = {}) {
+  const managedEnv = hasAnyManagedEnv();
   let pipe = process.env.NEX_PIPE;
   let httpUrl = process.env.NEX_HTTP;
   let token = process.env.NEX_SESSION;
-  if (!token && !pipe && !httpUrl && kind === "team" && (command === "devices" || command === "open")) {
-    try {
-      ({ pipe, httpUrl, token } = JSON.parse(readFileSync(new URL("./open.json", import.meta.url), "utf8")));
-    } catch {
-      throw new Error("请先在当前电脑登录 NexBot 并保持在线。");
+  let nativeMode = false;
+  let caller;
+  if (managedEnv) {
+    // Never degrade to native.json when any managed session environment is present.
+    if (!token || (!pipe && !httpUrl)) {
+      throw new Error("托管会话环境不完整，缺少 NexBot 连接凭据。");
     }
-    args = { ...args, sourceCwd: process.cwd() };
-  }
-  if (!token || (!pipe && !httpUrl)) {
-    throw new Error("原生会话仅支持 nex devices 和 nex open；其他命令需要由 NexBot 启动的会话。");
-  }
-  const payload = { v: 1, kind, token, command, args };
-  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  if (pipe) {
-    try {
-      return await callPipe(pipe, payload, timeoutMs);
-    } catch (error) {
-      const code = error && typeof error === "object" ? error.code : undefined;
-      if (httpUrl && (code === "EPERM" || code === "EACCES" || code === "ENOENT")) {
-        return await callHttp(httpUrl, token, payload, route, timeoutMs);
+  } else {
+    if (kind !== "team") {
+      throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+    }
+    const hookCaller = options && options.hookCaller ? options.hookCaller : null;
+    if (hookCaller) {
+      if (!NATIVE_HOOK_TEAM_COMMANDS.has(command)) {
+        throw new Error("原生钩子不支持该命令。");
       }
-      throw error;
+      caller = hookCaller;
+    } else {
+      if (!NATIVE_PUBLIC_TEAM_COMMANDS.has(command)) {
+        throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+      }
+      caller = buildNativeCliCaller();
     }
+    ({ pipe, httpUrl, token } = readNativeEndpoint());
+    nativeMode = true;
   }
-  return await callHttp(httpUrl, token, payload, route, timeoutMs);
+  const requestId = typeof explicitRequestId === "string" && explicitRequestId.trim() ? explicitRequestId.trim() : randomUUID();
+  const payload = { v: 1, kind, token, requestId, command, args, ...(caller ? { caller } : {}) };
+  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
+  const isStageableTeam = kind === "team" && !nativeMode && TEAM_STAGEABLE_COMMANDS.has(command) && !(command === "send" && args && (args.mode === "steer" || args.steer === true));
+  const defaultTimeoutMs = timeoutMs === TIMEOUT_MS && isStageableTeam ? TEAM_STAGEABLE_TIMEOUT_MS : timeoutMs;
+  const effectiveTimeoutMs = !(options && options.hookCaller) && Number(process.env.NEX_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.NEX_REQUEST_TIMEOUT_MS) : defaultTimeoutMs;
+  const maxRetries = typeof options?.maxRetries === "number" ? Math.max(0, Math.min(options.maxRetries, PRE_WRITE_BACKOFF_MS.length)) : PRE_WRITE_BACKOFF_MS.length;
+  const deadline = Date.now() + effectiveTimeoutMs;
+
+  const attemptOnce = async (budgetMs) => {
+    if (pipe) {
+      try {
+        return await callPipe(pipe, payload, budgetMs);
+      } catch (error) {
+        const code = error && typeof error === "object" ? error.code : undefined;
+        // Fall back to loopback HTTP ONLY when confirmed NOT written on pipe (R09).
+        if (httpUrl && error && error.notWritten === true && (code === "EPERM" || code === "EACCES" || code === "ENOENT" || code === "ECONNREFUSED")) {
+          const left = deadline - Date.now();
+          if (left <= 50) throw makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" });
+          return await callHttp(httpUrl, token, payload, route, left);
+        }
+        throw error;
+      }
+    }
+    return await callHttp(httpUrl, token, payload, route, budgetMs);
+  };
+
+  const formatNativeTransportError = (error) => {
+    const err = error instanceof Error ? error : new Error(String(error));
+    if (
+      nativeMode &&
+      !(options && options.hookCaller) &&
+      err.notWritten === true &&
+      typeof process.env.CODEX_THREAD_ID === "string" &&
+      process.env.CODEX_THREAD_ID.trim() &&
+      !err.message.includes("MCP")
+    ) {
+      return Object.assign(new Error(\`\${err.message}（若在 Codex 沙箱中受限，请改用 nex_* MCP 工具）\`), { notWritten: true, code: err.code, requestId });
+    }
+    return Object.assign(err, { requestId });
+  };
+
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw formatNativeTransportError(makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" }));
+    }
+    let reply;
+    try {
+      reply = await attemptOnce(remaining);
+    } catch (error) {
+      const canRetry = Boolean(error && error.notWritten === true);
+      if (!canRetry || attempt >= maxRetries) {
+        throw formatNativeTransportError(error);
+      }
+      const leftAfter = deadline - Date.now();
+      if (leftAfter <= 50) {
+        throw formatNativeTransportError(error);
+      }
+      const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    const serverRetryable = Boolean(
+      reply &&
+      reply.ok === false &&
+      !reply.uncertain &&
+      reply.status !== "unknown" &&
+      reply.data &&
+      reply.data.retryable === true,
+    );
+    if (!serverRetryable || attempt >= maxRetries) {
+      return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
+    }
+    const leftAfter = deadline - Date.now();
+    if (leftAfter <= 50) {
+      return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
+    }
+    const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
 }
 
 function readStdinUtf8() {
@@ -731,11 +1280,17 @@ ${parseNexMemoryArgs.toString()}
 ${parseNexKbArgs.toString()}
 
 // Core answers "retryable" only before it ran anything (the computer just reconnected), so sending again is safe.
+// \`sendRequest\` already enforces bounded retry with ONE invariant \`requestId\` strictly within \`timeoutMs\` (R09).
 async function sendSecretRequest(command, args, timeoutMs = TIMEOUT_MS) {
-  for (let attempt = 0; ; attempt++) {
-    const reply = await sendRequest(command, args, "secret", timeoutMs);
-    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  const requestId = randomUUID();
+  try {
+    return await sendRequest(command, args, "secret", timeoutMs, requestId);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (MUTATING_SECRET.has(command) && msg.startsWith("UNCERTAIN_")) {
+      return formatUnknownReply(requestId, "密钥写操作连接中断或超时，结果未知");
+    }
+    throw error;
   }
 }
 
@@ -751,6 +1306,9 @@ async function ackSecretWait(reply) {
 }
 
 async function runSecretCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(secretUsage() + "\\n");
@@ -972,14 +1530,13 @@ async function runSecretCli(rawArgv) {
 }
 
 async function sendTodoRequest(command, args, timeoutMs = TIMEOUT_MS) {
-  for (let attempt = 0; ; attempt++) {
-    const reply = await sendRequest(command, args, "todo", timeoutMs);
-    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
+  return await sendRequest(command, args, "todo", timeoutMs, randomUUID());
 }
 
 async function runTodoCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(todoUsage() + "\\n");
@@ -1023,6 +1580,9 @@ async function runTodoCli(rawArgv) {
 }
 
 async function runLinuxCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const json = rawArgv.includes("--json");
   const rest = rawArgv.filter((arg) => arg !== "--json");
   if (rest.length !== 1 || rest[0] !== "command") {
@@ -1046,6 +1606,9 @@ async function sendMemoryRequest(command, args, timeoutMs = TIMEOUT_MS) {
 }
 
 async function runMemoryCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(memoryUsage() + "\\n");
@@ -1080,16 +1643,50 @@ async function runMemoryCli(rawArgv) {
   if (flags.file !== undefined) args.content = readUtf8File(flags.file, "--file", 200 * 1024);
   else if (flags.text !== undefined) args.content = flags.text;
 
-  if (parsed.sub === "recall") {
+  const stripMemoryPrefix = (value) => (typeof value === "string" ? value.trim().replace(/^memory:/, "") : value);
+  const invalidMemoryIdRe = /\\s|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]/u;
+  if (flags.purge && parsed.sub !== "delete") {
+    throw new Error("--purge 仅用于 nex memory delete");
+  }
+  let wireCommand = parsed.sub;
+  if (parsed.sub === "save") {
+    if (positional.length > 1) {
+      throw new Error("记录新记忆请用：nex memory save --text <内容>（改正已有记忆只传一个 <标识>）");
+    }
+    if (positional[0]) {
+      const candidate = positional[0].trim();
+      if (!candidate || invalidMemoryIdRe.test(positional[0])) {
+        throw new Error("记忆标识不能包含空白或中日韩文字；记录新记忆请用：nex memory save --text <内容>");
+      }
+      args.id = stripMemoryPrefix(candidate);
+      wireCommand = "update";
+    } else {
+      if (flags.supersede || flags.version !== undefined) {
+        throw new Error("--supersede 和 --version 仅用于改正已有记忆：nex memory save <标识> --text <新内容>");
+      }
+      wireCommand = "create";
+    }
+  } else if (parsed.sub === "delete") {
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    if (positional[0]) args.id = stripMemoryPrefix(positional[0]);
+    wireCommand = flags.purge ? "forget" : "delete";
+  } else if (parsed.sub === "recall") {
     args.query = flags.query !== undefined ? flags.query : positional.join(" ");
-  } else if (parsed.sub === "show" || parsed.sub === "update" || parsed.sub === "delete") {
+  } else if (parsed.sub === "update" || parsed.sub === "forget") {
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    if (positional[0]) args.id = stripMemoryPrefix(positional[0]);
+  } else if (parsed.sub === "show") {
     if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
     if (positional[0]) args.id = positional[0];
   } else if (parsed.sub === "create" && !args.content && positional.length) {
     args.content = positional.join(" ");
   }
 
-  const reply = await sendMemoryRequest(parsed.sub, args, parsed.sub === "delete" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS);
+  const reply = await sendMemoryRequest(
+    wireCommand,
+    args,
+    wireCommand === "delete" || wireCommand === "forget" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS,
+  );
   const ok = Boolean(reply && reply.ok);
   if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
   else if (ok) {
@@ -1107,6 +1704,9 @@ async function sendKbRequest(command, args, timeoutMs = TIMEOUT_MS) {
 }
 
 async function runKbCli(rawArgv) {
+  if (!hasAnyManagedEnv()) {
+    throw new Error("此命令仅支持在 NexBot 托管会话中使用。");
+  }
   const sub = rawArgv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(kbUsage() + "\\n");
@@ -1173,8 +1773,166 @@ async function runKbCli(rawArgv) {
   process.exitCode = ok ? 0 : 1;
 }
 
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[^\\x20-\\x7e]/g, (char) => "\\\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
+function readHookStdin(budgetMs) {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY || budgetMs <= 0) return resolve("");
+    let settled = false;
+    const chunks = [];
+    let size = 0;
+    const finish = (text) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(text);
+    };
+    const timer = setTimeout(() => {
+      try { process.stdin.destroy(); } catch { /* ignore */ }
+      finish("");
+    }, Math.max(50, budgetMs));
+    timer.unref?.();
+    process.stdin.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
+      if (size > HOOK_STDIN_LIMIT) {
+        chunks.length = 0;
+        try { process.stdin.destroy(); } catch { /* ignore */ }
+        finish("");
+        return;
+      }
+      chunks.push(buf);
+    });
+    process.stdin.on("end", () => finish(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", () => finish(""));
+  });
+}
+
+function isHookSubagentInput(input, env = process.env) {
+  if ((env.CLAUDE_CODE_SUBAGENT && env.CLAUDE_CODE_SUBAGENT.trim()) || (env.CODEX_SUBAGENT && env.CODEX_SUBAGENT.trim())) {
+    return true;
+  }
+  if (!input || typeof input !== "object") return true;
+  if (
+    input.is_subagent === true ||
+    input.isSidechain === true ||
+    input.subagent === true ||
+    (typeof input.agent_id === "string" && input.agent_id.trim()) ||
+    (typeof input.agent_type === "string" && input.agent_type.trim()) ||
+    (typeof input.subagent_id === "string" && input.subagent_id.trim()) ||
+    (typeof input.parent_session_id === "string" && input.parent_session_id.trim()) ||
+    (typeof input.parent_thread_id === "string" && input.parent_thread_id.trim()) ||
+    input.thread_source === "subagent" ||
+    (typeof input.source === "string" && input.source.startsWith("subagent")) ||
+    (input.source && typeof input.source === "object" && Boolean(input.source.subagent))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function writeStdoutStrict(text) {
+  return new Promise((resolve) => {
+    if (process.stdout.destroyed || process.stdout.writableEnded) {
+      resolve(false);
+      return;
+    }
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      process.stdout.off("error", onError);
+      resolve(ok);
+    };
+    const onError = () => finish(false);
+    process.stdout.once("error", onError);
+    try {
+      process.stdout.write(text, (err) => finish(!err));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function runHookCli(rawArgv) {
+  const deadline = Date.now() + HOOK_PROMPT_TIMEOUT_MS;
+  const watchdog = setTimeout(() => process.exit(0), 2950);
+  watchdog.unref?.();
+  try {
+    if (hasAnyManagedEnv()) return;
+    if (rawArgv[0] !== "prompt") return;
+    let engine = "";
+    for (let i = 1; i < rawArgv.length; i++) {
+      const arg = rawArgv[i];
+      if (arg === "--engine") {
+        engine = rawArgv[++i] || "";
+      } else if (arg.startsWith("--engine=")) {
+        engine = arg.slice("--engine=".length);
+      } else {
+        return;
+      }
+    }
+    if (engine !== "codex" && engine !== "claude") return;
+
+    const stdinBudget = Math.min(500, deadline - Date.now());
+    const rawStdin = await readHookStdin(stdinBudget);
+    if (!rawStdin) return;
+    let input;
+    try {
+      input = JSON.parse(rawStdin);
+    } catch {
+      return;
+    }
+    if (!input || typeof input !== "object" || Array.isArray(input)) return;
+    if (input.hook_event_name !== "UserPromptSubmit") return;
+    if (isHookSubagentInput(input)) return;
+
+    // Whitelist identity ONLY: never forward prompt body, user config, or arbitrary env.
+    const sessionId = typeof input.session_id === "string" ? input.session_id.trim() : "";
+    if (!sessionId || !/^[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$/.test(sessionId)) return;
+
+    const hookCaller = engine === "codex"
+      ? { source: "codex-hook", pid: process.pid, ppid: process.ppid, hints: { codexThreadId: sessionId } }
+      : { source: "claude-hook", pid: process.pid, ppid: process.ppid, hints: { claudeSessionId: sessionId } };
+
+    const pullBudget = Math.min(1800, deadline - Date.now());
+    if (pullBudget < 100) return;
+    const reply = await sendRequest("pull", {}, "team", pullBudget, undefined, { hookCaller, maxRetries: 1 });
+    if (!reply || !reply.ok || typeof reply.text !== "string" || !reply.text.trim()) return;
+
+    const output = {
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: reply.text,
+      },
+    };
+    const wrote = await writeStdoutStrict(asciiJson(output) + "\\n");
+    if (!wrote) return;
+
+    const data = reply.data && typeof reply.data === "object" ? reply.data : null;
+    const runId = data && typeof data.runId === "string" ? data.runId.trim() : "";
+    const ids = data && Array.isArray(data.ids)
+      ? data.ids.filter((id) => typeof id === "string" && id.trim().length > 0)
+      : [];
+    const ackBudget = Math.min(800, deadline - Date.now());
+    if (runId && ids.length > 0 && ackBudget >= 100) {
+      await sendRequest("pull-ack", { runId, ids }, "team", ackBudget, undefined, { hookCaller, maxRetries: 0 });
+    }
+  } catch {
+    // Silent exit 0 on any failure so hooks never block user prompts.
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === "hook") {
+    await runHookCli(rawArgv.slice(1));
+    process.exit(0);
+  }
   if (rawArgv[0] === "linux") {
     await runLinuxCli(rawArgv.slice(1));
     return;
@@ -1187,6 +1945,16 @@ async function main() {
     await runTodoCli(rawArgv.slice(1));
     return;
   }
+  if (rawArgv[0] === "find") {
+    const args = rawArgv.slice(1);
+    const show = args[0] === "--open" || args[0] === "--source";
+    if (show) args.shift();
+    if (args.some(arg => arg.startsWith("-") && !["--json", "--help", "-h"].includes(arg))) {
+      throw new Error("用法: nex find <问题> | --open <标识> | --source <标识> [--json]");
+    }
+    await runMemoryCli([show ? "show" : "recall", ...args]);
+    return;
+  }
   if (rawArgv[0] === "memory") {
     await runMemoryCli(rawArgv.slice(1));
     return;
@@ -1195,32 +1963,44 @@ async function main() {
     await runKbCli(rawArgv.slice(1));
     return;
   }
+  if (rawArgv[0] === "open") {
+    const msg = "nex open 已移除，请用 nex start（跨设备加 --device）";
+    if (rawArgv.includes("--json")) process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + "\\n");
+    else process.stderr.write(msg + "\\n");
+    process.exit(1);
+  }
   const { json, positional, flags } = parseCliArgs(rawArgv);
   const command = positional[0];
   if (!command || flags.help) {
     process.stdout.write(usage() + "\\n");
     process.exit(0);
   }
-  const args = buildPayload(command, positional.slice(1), flags);
-  let reply;
-  try {
-    reply = await sendRequest(command, args);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (MUTATING.has(command) && !args.list && msg.startsWith("UNCERTAIN_")) {
-      const uncertain = { ok: false, uncertain: true, error: command === "open" ? OPEN_UNCERTAIN : "结果待确认，请运行 \`nex status\` 或 \`nex inbox\` 确认，不要盲目重试。" };
-      if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
-      else process.stderr.write(uncertain.error + "\\n");
-      process.exit(2);
-    }
+  if (NATIVE_HOOK_TEAM_COMMANDS.has(command)) {
+    const msg = \`未知命令: \${command}\`;
     if (json) process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + "\\n");
     else process.stderr.write(msg + "\\n");
     process.exit(1);
   }
+  const args = buildPayload(command, positional.slice(1), flags);
+  const requestId = randomUUID();
+  let reply;
+  try {
+    reply = await sendRequest(command, args, "team", TIMEOUT_MS, requestId);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (MUTATING.has(command) && msg.startsWith("UNCERTAIN_")) {
+      const uncertain = formatUnknownReply(requestId);
+      if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
+      else process.stderr.write(uncertain.error + "\\n");
+      process.exit(2);
+    }
+    if (json) process.stdout.write(JSON.stringify({ ok: false, requestId, error: msg }, null, 2) + "\\n");
+    else process.stderr.write(msg + "\\n");
+    process.exit(1);
+  }
 
-  if (reply?.uncertain && command === "open" && args.list) reply = { ok: false, error: "读取运行工具列表失败，请检查本机 NexBot 连接。" };
-  if (reply && reply.uncertain && MUTATING.has(command)) {
-    const uncertain = { ok: false, uncertain: true, error: command === "open" ? OPEN_UNCERTAIN : reply.error || "结果待确认，请运行 \`nex status\` 或 \`nex inbox\` 确认，不要盲目重试。" };
+  if (reply && (reply.uncertain || reply.status === "unknown") && MUTATING.has(command)) {
+    const uncertain = formatUnknownReply(reply.requestId || requestId, reply.error);
     if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
     else process.stderr.write(uncertain.error + "\\n");
     process.exit(2);
@@ -1249,24 +2029,87 @@ main().catch((error) => {
 export const NEX_MCP_SOURCE = `// Thin stdio MCP bridge for NexAgent collaboration & secrets (runs outside Codex sandbox).
 // Security boundary: NEVER reads local file paths on behalf of a sandboxed model;
 // callers pass UTF-8 strings inline via JSON tool arguments (body/text).
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 
 const TIMEOUT_MS = 65_000;
+const TEAM_STAGEABLE_TIMEOUT_MS = 70_000;
+const TEAM_STAGEABLE_COMMANDS = new Set(["report", "ask", "escalate", "note", "reply", "send"]);
 const REPLY_LIMIT = 2 * 1024 * 1024;
+const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
+const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
+const NATIVE_LEAD_TOOL_NAMES = new Set([
+  "nex_devices",
+  "nex_guide",
+  "nex_agents",
+  "nex_models",
+  "nex_start",
+  "nex_status",
+  "nex_inbox",
+  "nex_send",
+  "nex_reply",
+  "nex_approve",
+  "nex_read",
+  "nex_stop",
+  "nex_decide",
+  "nex_done",
+]);
+const NATIVE_CODEX_FLAG = process.argv.includes("--native-codex");
+
+function hasAnyManagedEnv(env = process.env) {
+  return Boolean(
+    (env.NEX_SESSION && env.NEX_SESSION.trim()) ||
+    (env.NEX_PIPE && env.NEX_PIPE.trim()) ||
+    (env.NEX_HTTP && env.NEX_HTTP.trim()) ||
+    (env.NEXBOT_HOOK_TOKEN && env.NEXBOT_HOOK_TOKEN.trim()) ||
+    (env.NEXBOT_HOOK_PIPE && env.NEXBOT_HOOK_PIPE.trim()) ||
+    (env.NEX_TEAM_ROLE && env.NEX_TEAM_ROLE.trim())
+  );
+}
+
+const MANAGED_ENV_AT_START = hasAnyManagedEnv();
+const IS_NATIVE_MODE = NATIVE_CODEX_FLAG || !MANAGED_ENV_AT_START;
+
+function readNativeEndpoint() {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(new URL("./native.json", import.meta.url), "utf8"));
+  } catch {
+    return null;
+  }
+  const token = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.token === "string" ? raw.token.trim() : "";
+  const pipe = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.pipe === "string" ? raw.pipe.trim() : "";
+  const httpUrl = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.httpUrl === "string" ? raw.httpUrl.trim() : "";
+  if (!token || (!pipe && !httpUrl)) return null;
+  return { token, pipe, httpUrl };
+}
 
 const TOOLS = [
   { name: "nex_guide", command: "guide", description: "打印当前版本的多 Agent 协作完整指南、规则与用户协作配置脚本。", inputSchema: { type: "object", properties: {} } },
-  { name: "nex_agents", command: "agents", description: "查看本机可派活的 Agent 及各引擎当前可用模型 ID（工人默认最高权限，Codex 审查角色只读）。", inputSchema: { type: "object", properties: {} } },
   {
-    name: "nex_models", command: "models", description: "查看指定（或全部）Agent 当前可用模型 ID、名称与推理强度，启动协作前用于选择准确 model。",
+    name: "nex_agents", command: "agents", description: "查看本机或目标设备可派活的 Agent 及各引擎当前可用模型 ID（工人默认最高权限，审查角色通过规则软约束为只读）。",
     inputSchema: {
       type: "object",
-      properties: { agent: { type: "string", enum: ["claude", "codex", "agy", "pi"] } },
+      properties: {
+        device: { type: "string", description: "可选：同账号电脑的设备 ID 或唯一名称（先通过 nex_devices 查看）" },
+      },
     },
   },
   {
-    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用）；指定 model 时请先从 nex_agents / nex_models 获取准确模型 ID。",
+    name: "nex_models", command: "models", description: "查看指定（或全部）Agent 在本机或目标设备上当前可用模型 ID、名称与推理强度，启动协作前用于选择准确 model。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", enum: ["claude", "codex", "agy", "pi"] },
+        account: { type: "string", description: "可选：nex_agents 列出的账号名，查看该账号的模型（需同时传 agent）" },
+        device: { type: "string", description: "可选：同账号电脑的设备 ID 或唯一名称（先通过 nex_devices 查看）" },
+      },
+    },
+  },
+  {
+    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy/pi）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；用 review 自动送审、修复和复审，手动多轮评审用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1274,8 +2117,15 @@ const TOOLS = [
         title: { type: "string" },
         body: { type: "string", description: "任务说明正文（直接传 UTF-8 字符串）" },
         role: { type: "string" },
+        device: { type: "string", description: "可选：目标电脑的设备 ID 或唯一名称（先通过 nex_devices 查看；跨设备时 cwd 必填）" },
         in: { type: "string", description: "here | worktree | <工人名>" },
-        after: { type: "string", description: "逗号分隔的依赖工人名" },
+        cwd: { type: "string", description: "目标设备上的绝对目录（本机跨仓库/已有工作树可选；跨设备时必填，也支持 ~/...；不能与 in=<工人名> 同时使用）" },
+        after: { type: "string", description: "逗号分隔的依赖工人名，验收后才启动" },
+        review: { type: "string", enum: ["claude", "codex", "agy", "pi"], description: "在实现者目录自动审查，预留一个工人名额" },
+        reviewModel: { type: "string" },
+        reviewEffort: { type: "string" },
+        reviewRounds: { type: "integer", minimum: 1, maximum: 5, description: "启用 review 时默认 3 轮" },
+        account: { type: "string", description: "可选：nex_agents 列出的账号名；不传用该设备的默认账号" },
         model: { type: "string", description: "来自 nex_agents / nex_models 的精确模型 ID" },
         effort: { type: "string" },
       },
@@ -1283,32 +2133,20 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_devices", command: "devices", description: "查看同账号下的 NexAgent 电脑、设备 ID、在线状态和可用运行工具。",
+    name: "nex_devices", command: "devices", description: "查看同账号下在线的 NexAgent 电脑、设备 ID、平台与可派发工人的运行工具。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
-    name: "nex_open", command: "open", description: "仅在用户要求时以最高权限（full）另开独立 NexAgent 会话。默认使用本机当前项目。跨设备先用 nex_devices 确认设备，再指定 device 和目标 cwd。传 list=true 仅查看可用工具。",
-    inputSchema: {
-      type: "object",
-      properties: {
-        device: { type: "string", description: "同账号电脑的设备 ID 或唯一名称" },
-        cwd: { type: "string", description: "仅跨设备创建时必填：目标电脑上的绝对路径或 ~/ 路径" },
-        agent: { type: "string", enum: ["claude", "codex", "agy", "zcode", "pi"] },
-        list: { type: "boolean" },
-        body: { type: "string", description: "可选首条消息" },
-        model: { type: "string" },
-        effort: { type: "string" },
-      },
-      additionalProperties: false,
-    },
   },
   { name: "nex_status", command: "status", description: "查看当前协作及所有工人状态。", inputSchema: { type: "object", properties: {} } },
   { name: "nex_inbox", command: "inbox", description: "读取未读协作消息并标记已读。", inputSchema: { type: "object", properties: {} } },
   {
-    name: "nex_send", command: "send", description: "向已有工人发送跟进或补充说明（仅主会话可用）。",
+    name: "nex_send", command: "send", description: "向已有工人发送跟进或补充说明（仅主会话可用）。由主控选择 mode：queue（默认，进入有界排队等工人本轮空闲后投递）或 steer（直接引导运行中的工人；不支持或无法实时引导时直接报错，不自动改排队）。",
     inputSchema: {
       type: "object",
-      properties: { worker: { type: "string" }, body: { type: "string", description: "消息正文（直接传 UTF-8 字符串）" } },
+      properties: {
+        worker: { type: "string" },
+        body: { type: "string", description: "消息正文（直接传 UTF-8 字符串）" },
+        mode: { type: "string", enum: ["queue", "steer"], description: "投递方式：queue（默认排队，等对方本轮结束后按序投递）| steer（直接引导运行中的工人；无法实时引导时直接报错，不自动转排队）" },
+      },
       required: ["worker", "body"],
     },
   },
@@ -1350,6 +2188,20 @@ const TOOLS = [
     },
   },
   {
+    name: "nex_decide", command: "decide", description: "主会话裁决满轮或无法进行的审查。extend 最多两次，未通过时退回修复，审查出错时重审，指定 review 可换人审当前版本。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        worker: { type: "string", description: "实现者名称" }, assignmentId: { type: "string", description: "裁决通知中的编号" },
+        decision: { type: "string", enum: ["accept", "extend", "cancel"] },
+        review: { type: "string", enum: ["claude", "codex", "agy", "pi"], description: "仅 extend 可更换审查者" },
+        reviewModel: { type: "string" },
+        reviewEffort: { type: "string" },
+      },
+      required: ["worker", "assignmentId", "decision"],
+    },
+  },
+  {
     name: "nex_done", command: "done", description: "所有工人结算后结束协作并保存交付摘要（仅主会话可用）。",
     inputSchema: {
       type: "object",
@@ -1372,6 +2224,8 @@ const TOOLS = [
       type: "object",
       properties: {
         outcome: { type: "string", enum: ["succeeded", "failed"] },
+        assignmentId: { type: "string", description: "自动审查流程必传，取自当前 nex_task" },
+        verdict: { type: "string", enum: ["pass", "fail"], description: "审查完成必传，fail 必须附具体 findings，pass 不得附问题" },
         brief: { type: "string", description: "面向用户展示的 1–3 句精炼简报（实现者说明实现了哪些功能/修复了哪些 bug；审查员说明发现了几个 P1/P2 问题）" },
         body: { type: "string", description: "汇报正文（直接传 UTF-8 字符串，供主会话决策使用）" },
         files: { type: "array", items: { type: "string" } },
@@ -1481,56 +2335,40 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
-    name: "nex_memory_recall", kind: "memory", command: "recall", description: "走 NexBot 混合召回（BM25 + 本地向量 + 重排）检索项目与工作区记忆，可附加检索知识库。",
+    name: "nex_find", kind: "memory", command: "recall", description: "查以前的事、看正文或核对原话。query、open、source 三选一。",
     inputSchema: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "自然语言问题或关键词" },
-        project: { type: "string", description: "仓库名，默认 auto（自动按当前目录识别），填 all 跨全部项目" },
-        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
-        includeKb: { type: "boolean", description: "是否同时召回知识库页面" },
-        limit: { type: "integer", description: "最多返回条数，默认 8" },
-      },
-      required: ["query"],
+      type: "object", additionalProperties: false, minProperties: 1, maxProperties: 1,
+      properties: { query: { type: "string" }, open: { type: "string" }, source: { type: "string" } },
     },
   },
   {
-    name: "nex_memory_create", kind: "memory", command: "create", description: "向 NexBot 写入一条新的项目或工作区记忆，自动去重与向量化。",
+    name: "nex_memory_save", kind: "memory", command: "save", description: "记录新的项目或工作区记忆，或传 id 改正已有记忆（可带 supersede=true 保留取代关系）。",
     inputSchema: {
       type: "object",
       properties: {
-        content: { type: "string", description: "记忆正文（简洁明确，含适用范围、精确数值或决定原因）" },
+        id: { type: "string", description: "改正已有记忆时传标识（可带或不带 memory: 前缀）；省略则新建" },
+        content: { type: "string", description: "记忆正文（新建必填；也可传 text）" },
+        text: { type: "string", description: "content 的别名" },
         title: { type: "string", description: "可选简短标题" },
         project: { type: "string", description: "仓库名，默认 auto；填 workspace 记为跨项目全局记忆" },
+        scope: { type: "string", enum: ["workspace", "project"], description: "记忆范围，默认按 project 自动推断" },
         kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"], description: "默认 fact" },
         tags: { type: "array", items: { type: "string" } },
+        expectedVersion: { type: "integer" },
+        supersede: { type: "boolean", description: "改正时为 true 保留旧记忆为 superseded 并建新条" },
         syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
       },
-      required: ["content"],
     },
   },
   {
-    name: "nex_memory_update", kind: "memory", command: "update", description: "更新已有记忆，或用 supersede=true 建新条取代旧记忆并保留历史。",
+    name: "nex_memory_delete", kind: "memory", command: "delete", description: "删除一条记忆（传 purge=true 彻底遗忘正文、历史版本和取代链；均会向用户发送 NexBot 审批确认卡）。",
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string", description: "记忆 ID" },
-        content: { type: "string" },
-        title: { type: "string" },
-        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
-        tags: { type: "array", items: { type: "string" } },
+        id: { type: "string", description: "记忆标识（可带或不带 memory: 前缀）" },
         expectedVersion: { type: "integer" },
-        supersede: { type: "boolean", description: "为 true 时保留旧记忆为 superseded 并建新条" },
-        syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
+        purge: { type: "boolean", description: "为 true 时彻底遗忘正文、历史版本和取代链" },
       },
-      required: ["id"],
-    },
-  },
-  {
-    name: "nex_memory_delete", kind: "memory", command: "delete", description: "删除一条记忆（会向用户发送 NexBot 审批确认卡，批准后软删除并清理索引）。",
-    inputSchema: {
-      type: "object",
-      properties: { id: { type: "string" }, expectedVersion: { type: "integer" } },
       required: ["id"],
     },
   },
@@ -1545,10 +2383,6 @@ const TOOLS = [
         limit: { type: "integer" },
       },
     },
-  },
-  {
-    name: "nex_memory_show", kind: "memory", command: "show", description: "查看单条记忆的完整正文、版本历史与取代链。",
-    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
   },
   {
     name: "nex_memory_status", kind: "memory", command: "status", description: "查看 NexBot 记忆数量、向量覆盖率及本地 Embedding/Rerank 服务状态。",
@@ -1642,7 +2476,20 @@ const TOOLS = [
   },
 ];
 
-const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
+const LEGACY_TOOLS = [
+  { name: "nex_memory_recall", kind: "memory", command: "recall" },
+  { name: "nex_memory_show", kind: "memory", command: "show" },
+  { name: "nex_memory_create", kind: "memory", command: "create" },
+  { name: "nex_memory_update", kind: "memory", command: "update" },
+  { name: "nex_memory_forget", kind: "memory", command: "forget" },
+];
+
+const ACTIVE_TOOLS = IS_NATIVE_MODE ? TOOLS.filter((t) => NATIVE_LEAD_TOOL_NAMES.has(t.name)) : TOOLS;
+const ACTIVE_TOOL_BY_NAME = new Map((IS_NATIVE_MODE ? ACTIVE_TOOLS : [...ACTIVE_TOOLS, ...LEGACY_TOOLS]).map((t) => [t.name, t]));
+
+function makeTransportError(message, { notWritten, code } = {}) {
+  return Object.assign(new Error(message), { notWritten: Boolean(notWritten), ...(code ? { code } : {}) });
+}
 
 function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
@@ -1651,7 +2498,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     const chunks = [];
     let byteLen = 0;
     const socket = net.connect(pipe);
-    const timer = setTimeout(() => finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT")), timeoutMs);
+    const timer = setTimeout(() => finish(makeTransportError(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !sent, code: sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" })), Math.max(50, timeoutMs));
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -1660,8 +2507,12 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       if (err) reject(err);
       else resolve(value);
     };
-    socket.on("error", (err) => finish(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    socket.on("close", () => finish(new Error(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED")));
+    socket.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (!sent) finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+      else finish(makeTransportError("UNCERTAIN_ERROR", { notWritten: false, code }));
+    });
+    socket.on("close", () => finish(makeTransportError(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED", { notWritten: !sent, code: sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED" })));
     socket.on("connect", () => {
       sent = true;
       socket.write(JSON.stringify(payload) + "\\n");
@@ -1669,7 +2520,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
     socket.on("data", (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
       byteLen += buf.length;
-      if (byteLen > REPLY_LIMIT) return finish(new Error("返回内容过大"));
+      if (byteLen > REPLY_LIMIT) return finish(makeTransportError("返回内容过大", { notWritten: false }));
       chunks.push(buf);
       if (buf.indexOf(0x0a) < 0) return;
       const merged = Buffer.concat(chunks);
@@ -1678,7 +2529,7 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       try {
         finish(null, JSON.parse(merged.subarray(0, nl).toString("utf8")));
       } catch {
-        finish(new Error("返回格式无效"));
+        finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
       }
     });
   });
@@ -1686,7 +2537,15 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
 
 function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let sent = false;
+    let settled = false;
+    let connected = false;
+    let written = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value);
+    };
     const url = new URL(route, httpUrl);
     const body = JSON.stringify(payload);
     const req = http.request(
@@ -1700,9 +2559,10 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
           "Content-Length": Buffer.byteLength(body),
           Authorization: \`Bearer \${token}\`,
         },
-        timeout: timeoutMs,
+        timeout: Math.max(50, timeoutMs),
       },
       (res) => {
+        written = true;
         const chunks = [];
         let size = 0;
         let overflow = false;
@@ -1716,68 +2576,217 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
         });
         res.on("end", () => {
           if (overflow) {
-            reject(new Error("返回内容过大"));
+            finish(makeTransportError("返回内容过大", { notWritten: false }));
             return;
           }
-          try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
-          catch { reject(new Error("返回格式无效")); }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (res.statusCode === 503 && parsed && typeof parsed === "object" && parsed.ok === false) {
+              const nextData = parsed.data && typeof parsed.data === "object" ? { ...parsed.data, retryable: true } : { retryable: true };
+              finish(null, { ...parsed, data: nextData });
+              return;
+            }
+            finish(null, parsed);
+          } catch {
+            if (res.statusCode === 503) {
+              finish(null, { ok: false, error: "服务暂不可用", data: { retryable: true } });
+              return;
+            }
+            finish(makeTransportError("UNCERTAIN_INVALID_REPLY", { notWritten: false }));
+          }
         });
       },
     );
-    req.on("timeout", () => req.destroy(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT")));
-    req.on("error", (err) => reject(sent && payload.command === "open" ? new Error("UNCERTAIN_CLOSED") : err));
-    req.on("finish", () => { sent = true; });
+    req.on("socket", (sock) => {
+      if (!sock.connecting) connected = true;
+      sock.once("connect", () => {
+        connected = true;
+        written = true;
+      });
+    });
+    req.on("finish", () => {
+      if (connected || (req.socket && req.socket.bytesWritten > 0)) written = true;
+    });
+    req.on("timeout", () => {
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      req.destroy(makeTransportError(actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT", { notWritten: !actuallyWritten, code: actuallyWritten ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT" }));
+    });
+    req.on("error", (err) => {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      const actuallyWritten = written || connected || Boolean(req.socket && req.socket.bytesWritten > 0);
+      if (!actuallyWritten && (PRE_WRITE_CODES.has(code) || err.notWritten === true)) {
+        finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: true, code }));
+        return;
+      }
+      if (actuallyWritten) {
+        finish(makeTransportError(err instanceof Error && err.message.startsWith("UNCERTAIN_") ? err.message : "UNCERTAIN_CLOSED", { notWritten: false, code }));
+        return;
+      }
+      finish(makeTransportError(err instanceof Error ? err.message : String(err), { notWritten: false, code }));
+    });
     req.end(body);
   });
 }
 
-async function invokeTool(tool, rawArgs) {
-  const pipe = process.env.NEX_PIPE;
-  const httpUrl = process.env.NEX_HTTP;
-  const token = process.env.NEX_SESSION;
-  if (!token || (!pipe && !httpUrl)) {
-    return { ok: false, error: "只能在 NexBot 启动的会话里使用 nex 工具。" };
+async function invokeTool(tool, rawArgs, meta = null) {
+  const args = { ...(rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}) };
+  const stripMemoryPrefix = (value) => (typeof value === "string" ? value.trim().replace(/^memory:/, "") : value);
+  let wireCommand = tool.command;
+  if (tool.name === "nex_find") {
+    const keys = Object.keys(args);
+    const key = keys[0];
+    if (keys.length !== 1 || !["query", "open", "source"].includes(key) || typeof args[key] !== "string" || !args[key].trim()) {
+      return { ok: false, error: "query、open、source 必须且只能提供一个非空字符串" };
+    }
+    if (key !== "query") return invokeTool({ kind: "memory", command: "show" }, { id: args[key] }, meta);
+  } else if (tool.name === "nex_memory_save") {
+    if (args.content === undefined && typeof args.text === "string") {
+      args.content = args.text;
+    }
+    delete args.text;
+    const rawId = typeof args.id === "string" ? args.id.trim() : "";
+    if (rawId) {
+      if (/\\s|[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]/u.test(rawId)) {
+        return { ok: false, error: "id 不能包含空白或中日韩文字；记录新记忆请省略 id 并传 content/text（CLI 用 nex memory save --text <内容>）" };
+      }
+      args.id = stripMemoryPrefix(rawId);
+      wireCommand = "update";
+    } else {
+      delete args.id;
+      if (args.supersede === true || args.expectedVersion !== undefined) {
+        return { ok: false, error: "supersede 和 expectedVersion 仅用于改正已有记忆，请传入 id" };
+      }
+      wireCommand = "create";
+    }
+  } else if (tool.name === "nex_memory_delete") {
+    if (args.purge !== undefined && typeof args.purge !== "boolean") {
+      return { ok: false, error: "purge 须为布尔值" };
+    }
+    if (typeof args.id === "string") args.id = stripMemoryPrefix(args.id);
+    if (args.purge === true) wireCommand = "forget";
+    delete args.purge;
+  } else if (tool.name === "nex_memory_update" || tool.name === "nex_memory_forget") {
+    if (typeof args.id === "string") args.id = stripMemoryPrefix(args.id);
   }
-  const args = { ...(rawArgs && typeof rawArgs === "object" ? rawArgs : {}) };
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
   }
   const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : tool.kind === "memory" ? "memory" : tool.kind === "kb" ? "kb" : "team";
+  let pipe = process.env.NEX_PIPE;
+  let httpUrl = process.env.NEX_HTTP;
+  let token = process.env.NEX_SESSION;
+  let caller;
+  if (IS_NATIVE_MODE) {
+    if (NATIVE_CODEX_FLAG && hasAnyManagedEnv()) {
+      return { ok: false, error: "当前处于 NexBot 托管会话环境，请使用托管会话的 nex_* 工具。" };
+    }
+    if (hasAnyManagedEnv()) {
+      return { ok: false, error: "托管会话环境不完整，缺少 NexBot 连接凭据。" };
+    }
+    if (kind !== "team" || !NATIVE_LEAD_TOOL_NAMES.has(tool.name)) {
+      return { ok: false, error: "原生会话仅支持主会话协作工具。" };
+    }
+    if (args.ref !== undefined || args.native !== undefined) {
+      return { ok: false, error: "不允许在工具参数中指定会话身份或原生标志。" };
+    }
+    // Codex 0.177.3: read per-call params._meta.threadId only (never arguments, never sessionId, never cached).
+    const threadId = meta && typeof meta.threadId === "string" ? meta.threadId.trim() : "";
+    if (!threadId) {
+      return { ok: false, error: "无法确认当前 Codex 会话线程 ID（缺少 _meta.threadId），已拒绝操作。" };
+    }
+    const endpoint = readNativeEndpoint();
+    if (!endpoint) {
+      return { ok: false, error: "请先在当前电脑登录 NexBot 并保持在线。" };
+    }
+    ({ pipe, httpUrl, token } = endpoint);
+    caller = {
+      source: "codex-mcp",
+      pid: process.pid,
+      ppid: process.ppid,
+      hints: { codexThreadId: threadId },
+    };
+  } else {
+    // Managed MCP instance: never fall back to native.json on missing env, invalid token, or transport errors.
+    if (!token || (!pipe && !httpUrl)) {
+      return { ok: false, error: "只能在 NexBot 启动的会话里使用 nex 工具。" };
+    }
+  }
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  const timeoutMs = (kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && tool.command === "delete") ? 560_000 : TIMEOUT_MS;
-  const payload = { v: 1, kind, token, command: tool.command, args };
-  const sendOnce = async () => {
+  const isStageableTeam = kind === "team" && !caller && TEAM_STAGEABLE_COMMANDS.has(wireCommand) && !(wireCommand === "send" && args && (args.mode === "steer" || args.steer === true));
+  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : isStageableTeam ? TEAM_STAGEABLE_TIMEOUT_MS : TIMEOUT_MS;
+  const requestId = randomUUID();
+  const payload = { v: 1, kind, token, requestId, command: wireCommand, args, ...(caller ? { caller } : {}) };
+  const deadline = Date.now() + timeoutMs;
+
+  const sendOnce = async (budgetMs) => {
     if (pipe) {
       try {
-        return await callPipe(pipe, payload, timeoutMs);
+        return await callPipe(pipe, payload, budgetMs);
       } catch (error) {
         const code = error && typeof error === "object" ? error.code : undefined;
-        const msg = error instanceof Error ? error.message : String(error);
-        // Only fall back to loopback HTTP when connecting failed BEFORE sending, never after a mutating write.
-        if (msg.startsWith("UNCERTAIN_")) {
-          if (kind === "todo") return { ok: false, error: "读取待办超时或连接中断，请重试。" };
-          return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
+        // Only fall back to loopback HTTP when connecting failed strictly BEFORE sending (R09).
+        if (httpUrl && error && error.notWritten === true && (code === "EPERM" || code === "EACCES" || code === "ENOENT" || code === "ECONNREFUSED")) {
+          const left = deadline - Date.now();
+          if (left <= 50) throw makeTransportError("CONNECT_TIMEOUT", { notWritten: true, code: "CONNECT_TIMEOUT" });
+          return await callHttp(httpUrl, token, payload, route, left);
         }
-        if (!httpUrl || (code !== "EPERM" && code !== "EACCES" && code !== "ENOENT")) return { ok: false, error: msg };
+        throw error;
       }
     }
+    return await callHttp(httpUrl, token, payload, route, budgetMs);
+  };
+
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { ok: false, requestId, error: "连接超时，未发送请求，请重试。" };
+    }
+    let reply;
     try {
-      return await callHttp(httpUrl, token, payload, route, timeoutMs);
+      reply = await sendOnce(remaining);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      if (msg.startsWith("UNCERTAIN_")) {
-        if (kind === "todo") return { ok: false, error: "读取待办超时或连接中断，请重试。" };
-        return { ok: false, uncertain: true, error: "结果待确认，请调用 nex_status 或 nex_inbox 确认，不要盲目重试。" };
+      if (error && error.notWritten === true && attempt < PRE_WRITE_BACKOFF_MS.length) {
+        const leftAfter = deadline - Date.now();
+        if (leftAfter > 50) {
+          const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+          if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
       }
-      return { ok: false, error: msg };
+      if (msg.startsWith("UNCERTAIN_")) {
+        if (kind === "todo") return { ok: false, requestId, error: "读取待办超时或连接中断，请重试。" };
+        return {
+          ok: false,
+          status: "unknown",
+          uncertain: true,
+          requestId,
+          error: \`结果未知（requestId: \${requestId}），可能已送达服务端，请调用 nex_status 或 nex_inbox 核对，不要盲目重试。\`,
+        };
+      }
+      return { ok: false, requestId, error: msg };
     }
-  };
-  for (let attempt = 0; ; attempt++) {
-    const reply = await sendOnce();
-    if (attempt >= 2 || (kind !== "secret" && kind !== "todo" && kind !== "memory" && kind !== "kb") || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) {
-      return reply;
+    const serverRetryable = Boolean(
+      reply &&
+      reply.ok === false &&
+      !reply.uncertain &&
+      reply.status !== "unknown" &&
+      reply.data &&
+      reply.data.retryable === true,
+    );
+    if (!serverRetryable || attempt >= PRE_WRITE_BACKOFF_MS.length) {
+      if (reply && (reply.uncertain || reply.status === "unknown")) {
+        const effId = reply.requestId || requestId;
+        const base = reply.error ? String(reply.error) : "结果未知，请勿重复派发，请调用 nex_status 或 nex_inbox 核对状态。";
+        const errText = base.includes(effId) ? base : \`\${base}（requestId: \${effId}）\`;
+        return { ok: false, status: "unknown", uncertain: true, requestId: effId, error: errText };
+      }
+      return reply && typeof reply === "object" && !reply.requestId ? { ...reply, requestId } : reply;
     }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const leftAfter = deadline - Date.now();
+    if (leftAfter <= 50) return reply;
+    const waitMs = Math.min(PRE_WRITE_BACKOFF_MS[attempt], Math.max(0, leftAfter - 50));
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 }
 
@@ -1817,7 +2826,7 @@ async function handleRequest(msg) {
       jsonrpc: "2.0",
       id,
       result: {
-        tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+        tools: ACTIVE_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
       },
     });
     return;
@@ -1825,15 +2834,14 @@ async function handleRequest(msg) {
 
   if (method === "tools/call") {
     const name = params && typeof params.name === "string" ? params.name : "";
-    const tool = TOOL_BY_NAME.get(name);
+    const tool = ACTIVE_TOOL_BY_NAME.get(name);
     if (!tool) {
       writeMessage({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: \`未知工具: \${name}\` }] } });
       return;
     }
-    const reply = await invokeTool(tool, params?.arguments ?? {});
-    const text = tool.command === "open" && reply?.uncertain
-      ? (params?.arguments?.list ? "读取运行工具列表失败，请检查本机 NexBot 连接。" : "创建结果待确认，请先查看 NexAgent 会话列表，不要重复创建。")
-      : reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "命令失败");
+    const meta = params && typeof params._meta === "object" && params._meta !== null && !Array.isArray(params._meta) ? params._meta : null;
+    const reply = await invokeTool(tool, params?.arguments ?? {}, meta);
+    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "命令失败");
     writeMessage({
       jsonrpc: "2.0",
       id,

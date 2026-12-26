@@ -17,7 +17,7 @@ struct SettingsView: View {
                             Image(systemName: item.icon)
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(Theme.foreground)
-                                .frame(width: 32, height: 32)
+                                .frame(width: 32, height: 32).hitSlop()
                                 .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                             Text(item.rawValue)
                                 .font(.body)
@@ -53,6 +53,7 @@ struct SettingsDetailView: View {
     let workspace: WorkspaceStore
     let agents: CliAgentsModel
     let category: SettingsCategory
+    @Environment(Navigation.self) private var nav
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(ComposerCompanionsPref.key) private var companionsRaw = "1"
     @State private var confirmLogout = false
@@ -86,6 +87,17 @@ struct SettingsDetailView: View {
         }
         .background(Theme.canvas)
         .navigationTitle(category.rawValue)
+        .toolbar(.visible, for: .navigationBar)
+        .navigationBarBackButtonHidden(returnsToLibrary)
+        .toolbar {
+            if returnsToLibrary {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { if nav.path.last == .settingsCategory(.library) { nav.path.removeLast() } } label: {
+                        Label("返回知识库", systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                    }
+                }
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
         .toolbarBackground(Theme.canvas, for: .navigationBar)
@@ -99,6 +111,10 @@ struct SettingsDetailView: View {
         .sheet(isPresented: $confirmLogout) { LogoutConfirmationSheet(model: model, isPresented: $confirmLogout) }
     }
 
+    private var returnsToLibrary: Bool {
+        category == .library && nav.path.dropLast().last == .library
+    }
+
     private var settingsScroll: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -107,10 +123,11 @@ struct SettingsDetailView: View {
                     case .general: general
                     case .account: account
                     case .model: SettingsModelView(workspace: workspace, form: modelForm)
+                    case .library: SettingsMemoryView(workspace: workspace)
                     case .team: AgentTeamSettingsView(workspace: workspace)
                     case .stats: EmptyView() // Owns its scroll view and refresh action.
                     case .connectors: ConnectorsView(workspace: workspace)
-                    case .secrets: SecretsManagementView(workspace: workspace)
+                    case .secrets: SecretsManagementView(workspace: workspace, focusItemID: nav.secretFocusItemID, focusNonce: nav.secretFocusNonce)
                     case .devices: DevicesView(workspace: workspace)
                     case .about: AboutSettingsView(workspace: workspace)
                     }
@@ -165,6 +182,10 @@ struct SettingsDetailView: View {
 
                     Divider().overlay(Theme.hairline).padding(.leading, 16)
 
+                    LibraryFontSetting()
+                        .padding(.horizontal, 16).padding(.vertical, 12)
+                    Divider().overlay(Theme.hairline).padding(.leading, 16)
+
                     Toggle(isOn: companionsBinding) {
                         HStack(spacing: 10) {
                             Text("输入框桌宠")
@@ -206,22 +227,9 @@ struct SettingsDetailView: View {
                         Divider().overlay(Theme.hairline).padding(.leading, 16)
                     }
 
-                    Toggle(isOn: Binding(
-                        get: { agents.notificationsOn },
-                        set: { next in
-                            Task {
-                                if !next { agents.setNotifications(false) }
-                                else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
-                            }
-                        }
-                    )) {
-                        Text("会话通知")
-                            .font(.body)
-                            .foregroundStyle(Theme.foreground)
-                    }
-                    .tint(Theme.nexAgentAccent)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
+                    MessageNotificationsControl(showIcon: false)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
                 }
                 .cardStyle()
             }
@@ -235,9 +243,11 @@ struct SettingsDetailView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     EditUserAvatarButton(workspace: workspace)
-                    Text(workspace.account?.displayName ?? "NexorAI 用户")
-                        .font(.body.weight(.semibold))
-                        .lineLimit(1)
+                    EditableNicknameView(
+                        workspace: workspace,
+                        font: .body.weight(.semibold),
+                        showQuotaWhenIdle: true
+                    )
                     Spacer(minLength: 8)
                     Button { confirmLogout = true } label: {
                         Text("退出登录")

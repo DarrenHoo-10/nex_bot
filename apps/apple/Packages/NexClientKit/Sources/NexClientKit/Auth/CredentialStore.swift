@@ -4,6 +4,34 @@ import Security
 import LocalAuthentication
 #endif
 
+/// Monotonic `(loginGeneration, tokenVersion)` version tuple owned by the Daemon session authority (R05).
+public struct SessionVersion: Codable, Sendable, Equatable, Comparable {
+    public var loginGeneration: Int
+    public var tokenVersion: Int
+
+    public init(loginGeneration: Int = 0, tokenVersion: Int = 0) {
+        self.loginGeneration = loginGeneration
+        self.tokenVersion = tokenVersion
+    }
+
+    public static func < (lhs: SessionVersion, rhs: SessionVersion) -> Bool {
+        if lhs.loginGeneration != rhs.loginGeneration {
+            return lhs.loginGeneration < rhs.loginGeneration
+        }
+        return lhs.tokenVersion < rhs.tokenVersion
+    }
+}
+
+/// Non-interactive Keychain read outcome (P1-03): never prompts while locked and distinguishes
+/// temporary lock (`-25308`) from absent item, ACL mismatch, or corrupt payload.
+public enum KeychainReadOutcome<Value: Sendable & Equatable>: Sendable, Equatable {
+    case found(Value)
+    case notFound
+    case temporarilyUnavailable(status: OSStatus)
+    case aclMismatch(status: OSStatus)
+    case corrupt
+}
+
 /// The persisted login record. The password is never stored.
 public struct StoredCredential: Codable, Sendable, Equatable {
     public var origin: String
@@ -13,8 +41,31 @@ public struct StoredCredential: Codable, Sendable, Equatable {
     public var sessionId: String
     /// Epoch milliseconds.
     public var expiresAt: Double
-    public init(origin: String, name: String, token: String, coreId: String, sessionId: String, expiresAt: Double) {
+    /// Monotonic session authority generation & token version (optional for backwards compatibility).
+    public var loginGeneration: Int?
+    public var tokenVersion: Int?
+
+    public var version: SessionVersion {
+        SessionVersion(loginGeneration: loginGeneration ?? 0, tokenVersion: tokenVersion ?? 0)
+    }
+
+    /// True iff both records refer to the exact same `(origin, coreId, sessionId)` login identity (S2.20 / S2.21).
+    public func sameIdentity(as other: StoredCredential) -> Bool {
+        origin == other.origin && coreId == other.coreId && sessionId == other.sessionId
+    }
+
+    public init(
+        origin: String,
+        name: String,
+        token: String,
+        coreId: String,
+        sessionId: String,
+        expiresAt: Double,
+        loginGeneration: Int? = nil,
+        tokenVersion: Int? = nil
+    ) {
         self.origin = origin; self.name = name; self.token = token; self.coreId = coreId; self.sessionId = sessionId; self.expiresAt = expiresAt
+        self.loginGeneration = loginGeneration; self.tokenVersion = tokenVersion
     }
 }
 
@@ -22,12 +73,52 @@ public struct StoredCredential: Codable, Sendable, Equatable {
 public protocol CredentialStore: Sendable {
     func clientInstanceId() throws -> String?
     func load() throws -> StoredCredential?
+    func loadSilent() -> KeychainReadOutcome<StoredCredential>
     func save(_ credential: StoredCredential) throws
+    func saveIfGenerationMatches(_ credential: StoredCredential, expectedGeneration: Int) throws -> Bool
     func delete() throws
 }
 
 public extension CredentialStore {
     func clientInstanceId() throws -> String? { nil }
+
+    func loadSilent() -> KeychainReadOutcome<StoredCredential> {
+        do {
+            if let existing = try load() { return .found(existing) }
+            return .notFound
+        } catch let err as KeychainError {
+            return KeychainCredentialStore.classifyKeychainStatus(err.status)
+        } catch {
+            return .corrupt
+        }
+    }
+
+    func saveIfGenerationMatches(_ credential: StoredCredential, expectedGeneration: Int) throws -> Bool {
+        switch loadSilent() {
+        case .found(let existing):
+            if let existingGen = existing.loginGeneration, existingGen > expectedGeneration {
+                return false
+            }
+            // Reject deferred writeback over a newer manual login that hasn't received a generation yet (S2.20).
+            if existing.loginGeneration == nil && expectedGeneration > 0 && !existing.sameIdentity(as: credential) {
+                return false
+            }
+            if existing.sameIdentity(as: credential) && existing.version > credential.version {
+                return false
+            }
+            if !existing.sameIdentity(as: credential) && existing.version >= credential.version {
+                return false
+            }
+        case .temporarilyUnavailable(let status):
+            throw KeychainError(status: status)
+        case .aclMismatch(let status):
+            throw KeychainError(status: status)
+        case .notFound, .corrupt:
+            break
+        }
+        try save(credential)
+        return true
+    }
 }
 
 public struct KeychainError: Error, LocalizedError, Sendable {
@@ -41,7 +132,9 @@ public struct KeychainCredentialStore: CredentialStore {
     public static let service = "com.nexbot.client"
     public let account: String
 
-    public init(profile: String? = nil) { account = (profile?.isEmpty ?? true) ? "default" : profile! }
+    public init(profile: String? = nil) {
+        account = LaunchOptions.normalizeProfileName(profile) ?? "default"
+    }
 
     private var query: [String: Any] {
         Self.genericPasswordQuery(service: Self.service, account: account)
@@ -50,6 +143,61 @@ public struct KeychainCredentialStore: CredentialStore {
     public func load() throws -> StoredCredential? {
         guard let data = try Self.readGenericPassword(service: Self.service, account: account) else { return nil }
         return try? JSONDecoder().decode(StoredCredential.self, from: data)
+    }
+
+    /// Silent Keychain read that NEVER shows a modal password/unlock dialog (P1-03).
+    public func loadSilent() -> KeychainReadOutcome<StoredCredential> {
+        switch Self.readGenericPasswordSilent(service: Self.service, account: account) {
+        case .found(let data):
+            guard let decoded = try? JSONDecoder().decode(StoredCredential.self, from: data) else {
+                return .corrupt
+            }
+            return .found(decoded)
+        case .notFound:
+            return .notFound
+        case .temporarilyUnavailable(let status):
+            return .temporarilyUnavailable(status: status)
+        case .aclMismatch(let status):
+            return .aclMismatch(status: status)
+        case .corrupt:
+            return .corrupt
+        }
+    }
+
+    /// Classifies an OSStatus from Keychain operations into a non-interactive outcome (P1-03).
+    public static func classifyKeychainStatus<T: Sendable & Equatable>(_ status: OSStatus) -> KeychainReadOutcome<T> {
+        switch status {
+        case errSecItemNotFound:
+            return .notFound
+        case errSecInteractionNotAllowed:
+            // -25308: Keychain locked / background non-interactive access denied temporarily.
+            return .temporarilyUnavailable(status: status)
+        case errSecAuthFailed, errSecUserCanceled, errSecMissingEntitlement:
+            return .aclMismatch(status: status)
+        case errSecDecode:
+            return .corrupt
+        default:
+            return .temporarilyUnavailable(status: status)
+        }
+    }
+
+    /// Strictly silent Keychain read (`interactionNotAllowed = true` on macOS) with ZERO interactive fallback (P1-03).
+    public static func readGenericPasswordSilent(service: String, account: String) -> KeychainReadOutcome<Data> {
+        var readQuery = genericPasswordQuery(service: service, account: account)
+        readQuery[kSecReturnData as String] = true
+        readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        #if os(macOS)
+        let silentContext = LAContext()
+        silentContext.interactionNotAllowed = true
+        readQuery[kSecUseAuthenticationContext as String] = silentContext
+        #endif
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(readQuery as CFDictionary, &result)
+        if status == errSecSuccess {
+            guard let data = result as? Data else { return .corrupt }
+            return .found(data)
+        }
+        return classifyKeychainStatus(status)
     }
 
     /// Stable per-profile installation UUID for deduplicating sessions on Core.
@@ -143,6 +291,21 @@ public struct KeychainCredentialStore: CredentialStore {
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw KeychainError(status: status) }
         return data
+        #endif
+    }
+
+    /// Adds a generic password item ONLY if none already exists (`SecItemAdd` without `SecItemDelete`, S2.20).
+    /// Throws `KeychainError(status: errSecDuplicateItem)` rather than overwriting an existing key.
+    public static func writeGenericPasswordAddOnly(_ data: Data, service: String, account: String) throws {
+        var add = genericPasswordQuery(service: service, account: account)
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
+        #if os(macOS)
+        if let stamp = stableSigningStamp() {
+            UserDefaults.standard.set(stamp, forKey: aclStampKey(service: service, account: account))
+        }
         #endif
     }
 

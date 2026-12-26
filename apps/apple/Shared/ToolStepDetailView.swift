@@ -335,7 +335,15 @@ struct InlineToolStepsList: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Button { toggle(step) } label: {
                         HStack(alignment: .center, spacing: 7) {
-                            Circle().fill(dotColor(step.status)).frame(width: 6, height: 6)
+                            if step.status == "succeeded" {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(Theme.done, Theme.brandSoft)
+                                    .font(.system(size: 16))
+                                    .accessibilityHidden(true)
+                            } else {
+                                Circle().fill(dotColor(step.status)).frame(width: 6, height: 6)
+                            }
                             Text(step.label)
                                 .font(Theme.font(12, weight: .medium))
                                 .foregroundStyle(Theme.foreground)
@@ -412,7 +420,6 @@ struct InlineToolStepsList: View {
 
     private func dotColor(_ status: String) -> Color {
         switch status {
-        case "succeeded": Theme.success
         case "failed", "rejected": Theme.danger
         case "running", "pending", "queued", "awaiting_approval": Theme.approval
         default: Theme.muted

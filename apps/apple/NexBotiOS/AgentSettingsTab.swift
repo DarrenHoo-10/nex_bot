@@ -31,6 +31,10 @@ struct AgentSettingsTab: View {
                 .cardStyle()
             }
 
+            group("分工") {
+                BotTeamSection(workspace: workspace, botID: botID).padding(14).cardStyle()
+            }
+
             group("用量") {
                 let usage = state?.usage(botID: botID)
                 row("累计调用") { Text("\(usage?.calls ?? 0) 次").font(.footnote) }
@@ -52,14 +56,14 @@ struct AgentSettingsTab: View {
                             .accessibilityLabel("分享对话记录")
                     }
                 }
-                Button("归档 Agent") { confirmArchive = true }
+                Button("归档助手") { confirmArchive = true }
                     .font(.footnote.weight(.semibold)).foregroundStyle(Theme.danger).buttonStyle(.plain)
                     .disabled(archiving)
             }
         }
         .iosToneConfirmSheet(
             isPresented: $confirmArchive,
-            title: "归档这个 Agent？",
+            title: "归档这个助手？",
             message: "保留消息与记忆，停用例行任务。",
             confirmTitle: "确认",
             destructive: true,

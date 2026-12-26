@@ -12,17 +12,21 @@ const LIMITS = { title: 120, label: 40, detail: 160, note: 300, tool: 40, source
 
 export function validateAskChoice(args: Record<string, unknown>) {
   text(args.title, LIMITS.title);
-  if (!Array.isArray(args.fields) || args.fields.length < 2 || args.fields.length > 4) throw new Error("fields 需要 2–4 个选项 [{label, detail}]，第一个是你的推荐");
+  askOptions(args.fields, "fields");
+  if (args.note !== undefined) text(args.note, LIMITS.note);
+}
+
+export function askOptions(fields: unknown, field = "options") {
+  if (!Array.isArray(fields) || fields.length < 2 || fields.length > 4) throw new Error(`${field} 需要 2–4 个选项 [{label, detail}]，第一个是你的推荐`);
   const labels = new Set<string>();
-  for (const option of args.fields as unknown[]) {
+  return (fields as unknown[]).map(option => {
     if (!option || typeof option !== "object" || Array.isArray(option)) throw new Error("每个选项须为 {label, detail}");
     const { label, detail } = option as Record<string, unknown>;
     const name = text(label, LIMITS.label);
     if (labels.has(name)) throw new Error("选项的 label 不能重复");
     labels.add(name);
-    if (detail !== undefined) text(detail, LIMITS.detail);
-  }
-  if (args.note !== undefined) text(args.note, LIMITS.note);
+    return { label: name, ...(detail !== undefined && { detail: text(detail, LIMITS.detail) }) };
+  });
 }
 
 export function validateAskConnect(args: Record<string, unknown>) {

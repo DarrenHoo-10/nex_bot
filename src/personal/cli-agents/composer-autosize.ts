@@ -85,6 +85,7 @@ export function useComposerAutosize(
   ref: RefObject<HTMLTextAreaElement | null>,
   text: string,
   resetKey: string,
+  widthSource: "field" | "parent" = "field",
 ): void {
   const nativeRef = useRef(false);
   const didMountRef = useRef(false);
@@ -100,7 +101,8 @@ export function useComposerAutosize(
       if (el.style.height) el.style.height = "";
       return;
     }
-    pending.needsMeasure = !measureTextarea(el);
+    if (widthSource === "parent") scheduleMeasure(pending, ref, nativeRef);
+    else pending.needsMeasure = !measureTextarea(el);
     let lastWidth = -1;
     const handleWidth = (width: number) => {
       if (width <= 0) {
@@ -124,25 +126,27 @@ export function useComposerAutosize(
             if (typeof width === "number") handleWidth(width);
           })
         : null;
-    observer?.observe(el);
+    observer?.observe(widthSource === "parent" ? el.parentElement ?? el : el);
     const onResize = () => {
-      if (ref.current) handleWidth(ref.current.clientWidth);
+      if (widthSource === "parent") scheduleMeasure(pending, ref, nativeRef);
+      else if (ref.current) handleWidth(ref.current.clientWidth);
     };
     const onVisibility = () => {
       if (typeof document !== "undefined" && document.visibilityState === "visible" && pending.needsMeasure) {
         scheduleMeasure(pending, ref, nativeRef);
       }
     };
-    if (!observer && typeof window !== "undefined") window.addEventListener("resize", onResize);
+    const listenForResize = (!observer || widthSource === "parent") && typeof window !== "undefined";
+    if (listenForResize) window.addEventListener("resize", onResize);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
     return () => {
       didMountRef.current = false;
       cancelScheduled(pending);
       observer?.disconnect();
-      if (!observer && typeof window !== "undefined") window.removeEventListener("resize", onResize);
+      if (listenForResize) window.removeEventListener("resize", onResize);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [ref]);
+  }, [ref, widthSource]);
 
   useEffect(() => {
     const el = ref.current;
@@ -155,6 +159,10 @@ export function useComposerAutosize(
     const pending = pendingRef.current;
     if (lastResetKeyRef.current !== resetKey) {
       lastResetKeyRef.current = resetKey;
+      if (widthSource === "parent") {
+        scheduleMeasure(pending, ref, nativeRef);
+        return;
+      }
       cancelScheduled(pending);
       pending.needsMeasure = !measureTextarea(el);
       return;
@@ -166,5 +174,5 @@ export function useComposerAutosize(
       return;
     }
     scheduleMeasure(pending, ref, nativeRef);
-  }, [ref, text, resetKey]);
+  }, [ref, text, resetKey, widthSource]);
 }

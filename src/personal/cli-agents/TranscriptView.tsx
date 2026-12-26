@@ -8,7 +8,7 @@ import { searchTranscriptEntries, type SearchableEntry } from "../transcript-sea
 // The chat-style record of a session: the newest page over HTTP, then pushes
 // from the stream. Older pages load on request and keep the reader's place.
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, splitCliPastes, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
+import { cliRegenerationTarget, completedCliReplies, hasTranslatableEnglishCandidate, isCliCommandRecord, isInterruptRecord, normalizeCliTaskItem, parseLeadingMemoryContext, splitCliPastes, stripLeadingMemoryContext, translatableCliReplies, unwrapPastedContent, type CliEngine, type CliItem, type CliPasteRange, type CliSessionKey, type CliTranslationVerdictRecord, type CliTurnPlan } from "../../../shared/cli-agents";
 import { ImageGalleryContext, MessageImages, toLightboxImageItem, type ImageGalleryController } from "../components/MessageImages";
 import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightbox";
 import { parseMessageMedia } from "../message-media";
@@ -23,7 +23,7 @@ import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
 import { cliErrorText, fetchItems, fetchTranslationPolicy } from "./api";
 import { useCoreReply, type CoreReply } from "./use-core-reply";
-import type { CliStream } from "./stream";
+import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 import { agentWorkspaceScope, localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistOlderPage, persistTranscript, readOlderPage, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
@@ -35,6 +35,7 @@ import { extractTimelineTurns, MessageTimeline, type TimelineTurn } from "./Mess
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext, SessionFileContext, useSessionFileOpener } from "./file-open";
 import { UserMessageContent } from "./UserMessageContent";
+import { RecalledMemoryStrip } from "./RecalledMemoryStrip";
 import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
 import { RegenerationEditor, SentMessageActions, type MessageSelection, type Regenerate } from "./SentMessageActions";
@@ -449,13 +450,15 @@ const BlockView = memo(function BlockView({
       if (isInterruptRecord(block.item.text)) return wrapAnnotated(<div className="cli-notice">你已中断本次请求</div>);
       const teamCard = block.item.pasteRanges ? null : parseTeamCard(block.item.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
+      const parsedMemory = parseLeadingMemoryContext(unwrapPastedContent(block.item.text));
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
+      const cleanUserText = [parsedMemory.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !parsedMemory.text.includes(path))].filter(Boolean).join("\n");
       const edit = editableEpoch === undefined ? undefined : () =>
-        selectMessage?.({ id: block.id, edit: { text: fullUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } });
+        selectMessage?.({ id: block.id, edit: { text: cleanUserText, turnId: block.item.turnId, ts: block.item.ts, epoch: editableEpoch } });
       const toggle = selectMessage && !block.item.queued ? () => {
         if (!window.getSelection()?.toString()) selectMessage(selected ? null : { id: block.id });
       } : undefined;
-      return wrapAnnotated(
+      const userNode = wrapAnnotated(
         <div ref={setTurnRef} className="cli-msg is-user" data-testid="cli-user" data-turn-id={block.id} {...findAttrs}
           data-message-selected={selected ? "1" : undefined} data-timeline-flash={flash ? "1" : undefined}
           onClick={event => {
@@ -463,11 +466,16 @@ const BlockView = memo(function BlockView({
             if (event.target instanceof Element && event.target.closest(".message-media") && !event.currentTarget.querySelector(".cli-bubble")) toggle?.();
           }}>
           <UserMessageContent text={fullUserText} pasteRanges={block.item.pasteRanges} messageKey={block.id} toggle={toggle} expanded={!!selected} onEdit={edit}/>
-          {selected && <SentMessageActions text={fullUserText} onEdit={edit}/>}
+          {selected && <SentMessageActions text={cleanUserText} onEdit={edit}/>}
           {guideStatus && <small>{guideStatus}</small>}
           {block.item.queued ? <small>排队中</small> : null}
         </div>,
       );
+      if (!parsedMemory.memory) return userNode;
+      return <>
+        {userNode}
+        <RecalledMemoryStrip memory={parsedMemory.memory}/>
+      </>;
     }
     case "assistant": {
       const executionNode = executionTurnId && (onOpenExecution ? (executionHasDetails || executionDuration || executionPlan) : executionPlan)
@@ -652,7 +660,7 @@ export function EchoMessage({ text, images, messageKey, pasteRanges }: MessageEc
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop, onScrollPillChange }: { onStop?(): Promise<unknown>; onScrollPillChange?(visible: boolean): void; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, notificationNonce, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop, onScrollPillChange }: { onStop?(): Promise<unknown>; onScrollPillChange?(visible: boolean): void; scrollPinNonce?: number; notificationNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string>; /** a queued message is on its way to the CLI */ handingOver?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): index touched paths lazily on bare-name click.
@@ -762,6 +770,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const fetchedAt = useRef(0);
   const streamResets = useRef(0);
   const refreshDeltas = useRef<TranscriptDelta[] | null>(null);
+  const refreshFromNotification = useRef<(() => void) | undefined>(undefined);
+  const handledNotification = useRef<number | undefined>(undefined);
+  const latestNotification = useRef(notificationNonce);
+  latestNotification.current = notificationNonce;
   const generation = useRef(0);
   const localTail = useRef<StoredTail | undefined>(undefined);
   const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -883,7 +895,49 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (!promotedFromLaunch && !memory?.position) scroll.reset(true);
     const scope = localCacheScope(), workspace = agentWorkspaceScope();
     localTail.current = undefined;
-    let stopped = false, removed = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false, removed = false, unauthorized = false, sawDisconnect = stream.status === "reconnecting", wasOnline: boolean | undefined;
+    let release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
+    const clearFallback = () => {
+      clearTimeout(fallback);
+      fallback = undefined;
+    };
+    const cancelPendingRead = () => {
+      generation.current++;
+      refreshDeltas.current = null;
+      if (loadingRef.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
+    };
+    let priorityRead = false;
+    let openingNonce = latestNotification.current;
+    const readNow = () => {
+      const read = loadFirst();
+      const request = generation.current;
+      void read.then(() => { if (generation.current === request) priorityRead = false; });
+    };
+    const scheduleFallback = () => {
+      clearFallback();
+      if (stopped || removed || unauthorized || isLaunchKey(sessionKey)) return;
+      if (priorityRead) {
+        if (!refreshDeltas.current) readNow();
+        return;
+      }
+      fallback = setTimeout(() => {
+        fallback = undefined;
+        if (!stopped && !removed && !unauthorized) void loadFirst();
+      }, 1200);
+    };
+    // A notification is evidence of a newer reply even when the cached tail is warm.
+    // Keep the socket subscription and its reset/delta guards while HTTP catches up.
+    refreshFromNotification.current = () => {
+      if (stopped || removed || unauthorized || stream.status === "closed" || isLaunchKey(sessionKey)) return;
+      clearFallback();
+      priorityRead = true;
+      // Reuse the cold read begun on this tap, never one started before the tap.
+      if (release && (!refreshDeltas.current || openingNonce !== latestNotification.current)) readNow();
+      openingNonce = undefined;
+    };
     const settingsController = new AbortController();
     const onSettingsChanged = (event: Event) => {
       const detail = (event as CustomEvent<boolean | null | { enabled?: boolean | null; auto?: boolean }>).detail;
@@ -897,7 +951,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     };
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
-      if (stopped || removed || release || workspace !== agentWorkspaceScope()) return;
+      if (stopped || removed || unauthorized || release || workspace !== agentWorkspaceScope()) return;
       // Call retention can rotate the disk cache while this same session is still mounted.
       if (scope !== localCacheScope()) cached = undefined;
       if (isLaunchKey(sessionKey)) { loadingRef.current = false; setLoading(false); return; }
@@ -911,8 +965,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks.filter(Boolean) ?? [] : undefined);
-      if (!cached) {
-        void loadFirst();
+      if (!cached || priorityRead) {
+        readNow();
         return;
       }
       if (!memory || memory.translationEnabled === undefined || Date.now() - memory.refreshedAt >= 30_000) {
@@ -923,15 +977,25 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           }
         }, () => { /* A transient failure keeps the cached preference. */ });
       }
-      fallback = setTimeout(() => void loadFirst(), 1200);
+      scheduleFallback();
     };
     if (memory || !scope) open(memory);
     else void readTail(scope, sessionKey).then(open);
     let batch: { items: CliItem[]; more?: boolean; nextBefore?: string; epoch?: number; view?: "conversation" } | undefined;
-    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string) => {
-      clearTimeout(fallback);
+    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string, fromSnapshot = false) => {
+      clearFallback();
+      priorityRead = false;
       streamResets.current++;
       fetchedAt.current = Date.now();
+      if (!fromSnapshot && localTail.current) {
+        const tailEpoch = localTail.current.epoch ?? 0;
+        const epochChanged = epoch !== undefined && tailEpoch > 0 && epoch !== tailEpoch;
+        const viewChanged = view !== undefined && localTail.current.view !== undefined && view !== localTail.current.view;
+        if (epochChanged || viewChanged) {
+          localTail.current = undefined;
+          stream.updateSessionKnown(sessionKey, []);
+        }
+      }
       commitPreview(null);
       setError("");
       loadingRef.current = false;
@@ -951,19 +1015,77 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       });
     };
     const off = stream.on((event) => {
-      if (event.type === "status") batch = undefined;
-      if (event.type !== "message") return;
+      if (event.type === "status") {
+        batch = undefined;
+        if (event.status === "closed" && event.code === CLOSE_UNAUTHORIZED) {
+          unauthorized = true;
+          priorityRead = false;
+          sawDisconnect = false;
+          clearFallback();
+          cancelPendingRead();
+        } else if (event.status === "reconnecting") {
+          unauthorized = false;
+          sawDisconnect = true;
+          clearFallback();
+          // Discard pre-disconnect HTTP reads so a late pre-restart page cannot overwrite post-reconnect state.
+          cancelPendingRead();
+        } else if (event.status === "connecting") {
+          unauthorized = false;
+        } else if (event.status === "open") {
+          unauthorized = false;
+          if (sawDisconnect && release) {
+            sawDisconnect = false;
+            scheduleFallback();
+          }
+        }
+        return;
+      }
+      if (event.type !== "message" || unauthorized) return;
       const message = event.message;
-      if ((message.type === "list.delta" && message.removes.includes(sessionKey)) ||
-          (message.type === "list" && !message.sessions.some(row => row.key === sessionKey))) {
+      if (message.type === "list") {
+        const found = message.sessions.find(row => row.key === sessionKey);
+        if (found) {
+          const recovered = removed || (wasOnline === false && found.online);
+          removed = false;
+          wasOnline = found.online;
+          if (recovered && release) scheduleFallback();
+          return;
+        }
+        // Ignore an incomplete empty list push while this session already has transcript state.
+        if (message.devices.length === 0 && message.sessions.length === 0 && (liveTranscriptRef.current.items.length > 0 || localTail.current)) {
+          return;
+        }
         removed = true;
-        clearTimeout(fallback);
+        clearFallback();
+        cancelPendingRead();
+        return;
+      }
+      if (message.type === "list.delta") {
+        if (message.removes.includes(sessionKey)) {
+          removed = true;
+          clearFallback();
+          cancelPendingRead();
+          return;
+        }
+        const upserted = message.upserts.find(row => row.key === sessionKey);
+        if (upserted) {
+          const recovered = removed || (wasOnline === false && upserted.online);
+          removed = false;
+          wasOnline = upserted.online;
+          if (recovered && release) scheduleFallback();
+        }
+        return;
+      }
+      if (message.type === "error") {
+        if (!removed && release && message.message === sessionKey && fallback === undefined && !loadingRef.current) {
+          scheduleFallback();
+        }
         return;
       }
       if (removed || message.type !== "items" || message.key !== sessionKey) return;
       if (message.snapshot) {
         batch = undefined;
-        clearTimeout(fallback);
+        clearFallback();
         const previous = localTail.current;
         const byMark = new Map(previous?.marks.map((mark, index) => [mark, previous.items[index]]));
         const changed = new Map(message.items.map(item => [item.id, item]));
@@ -985,7 +1107,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         };
         localTail.current = tail;
         stream.updateSessionKnown(sessionKey, tail.marks);
-        acceptPage(rebuilt, message.more === true, message.epoch, message.view, message.nextBefore);
+        acceptPage(rebuilt, message.more === true, message.epoch, message.view, message.nextBefore, true);
         return;
       }
       if (message.reset) {
@@ -1017,13 +1139,21 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
       generation.current++;
       stopped = true;
+      refreshDeltas.current = null;
+      refreshFromNotification.current = undefined;
       settingsController.abort();
       window.removeEventListener("nex-translation-settings", onSettingsChanged);
-      clearTimeout(fallback);
+      clearFallback();
       off();
       release?.();
     };
   }, [stream, sessionKey, memory, loadFirst, scroll.reset, commitPreview, commitTranscript]);
+
+  useEffect(() => {
+    if (!notificationNonce || notificationNonce === handledNotification.current || !paneVisible) return;
+    handledNotification.current = notificationNonce;
+    refreshFromNotification.current?.();
+  }, [notificationNonce, paneVisible, sessionKey]);
 
   useEffect(() => {
     schedulePersist();
@@ -1091,6 +1221,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   useLayoutEffect(() => {
     if (scrollPinNonce > 0) scroll.pinToBottom("auto");
   }, [scrollPinNonce, scroll.pinToBottom]);
+
+  useLayoutEffect(() => {
+    if (notificationNonce && paneVisible && notificationNonce !== handledNotification.current) scroll.pinToBottom("auto");
+  }, [notificationNonce, paneVisible, scroll.pinToBottom]);
 
   const olderBusy = useRef(false);
   const nextBeforeRef = useRef<string | undefined>(undefined);
@@ -1558,7 +1692,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const awaitingCodex = engine === "codex" && known && !hasNewAgentItem(transcript.items, known, engine);
   const tail = transcript.items.at(-1);
   const pendingTurn = awaitingCodex && tail && !known.has(tail.id) ? latestTurn : undefined;
-  const showWorking = displayWorking && (awaitingCodex || directEcho || (!hasFinal && (
+  const showWorking = displayWorking && (displayWorking.handingOver || awaitingCodex || directEcho || (!hasFinal && (
     (engine !== "codex" && known) || liveTurn || !latestTurn || preview !== null
   )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
@@ -1636,7 +1770,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       switch (block.kind) {
         case "user": {
           if (isInterruptRecord(block.item.text)) return;
-          const text = unwrapPastedContent(block.item.text);
+          const text = stripLeadingMemoryContext(unwrapPastedContent(block.item.text));
           if (text.trim()) out.push({ id: block.id, text });
           return;
         }
@@ -1724,8 +1858,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const autoCore = hasCore && translationAuto;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
     const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
-    const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" ? "待确认"
-      : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : "正在引导";
+    const guideStatus = !guide ? undefined : status === "failed" || status === "uncertain" ? "发送失败"
+      : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : undefined;
     // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
     const conclusion = complete && block.id === turn.conclusion && (keptClosed || block.id !== turn.info.provisionalId);
     const isFindHit = findOpen && findMatchedIds.has(block.id);
@@ -1908,7 +2042,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           if (row.kind === "user") {
             if (isInterruptRecord(row.item.text) || parseTeamCard(row.item.text)) continue;
             const fullUserText = [row.item.text, ...(row.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !row.item.text.includes(path))].filter(Boolean).join("\n");
-            pushImages(row.id, parseMessageMedia(unwrapPastedContent(splitCliPastes(fullUserText, row.item.pasteRanges).text), true).images);
+            pushImages(row.id, parseMessageMedia(stripLeadingMemoryContext(unwrapPastedContent(splitCliPastes(fullUserText, row.item.pasteRanges).text)), true).images);
           } else if (row.kind === "assistant") {
             if (parseTeamCard(row.item.text)) continue;
             const shown = (trans && Object.hasOwn(trans, row.item.text) ? trans[row.item.text] : undefined) || row.item.text;

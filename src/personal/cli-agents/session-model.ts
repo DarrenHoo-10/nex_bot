@@ -21,6 +21,24 @@ export function sessionTone(session: Pick<CliSessionView, "state" | "online">): 
   return session.online ? session.state : "offline";
 }
 
+/** Child sessions belong to their parent conversation and stay out of top-level directories. */
+export function isChildSession(
+  session: Pick<CliSessionView, "key" | "forkOf" | "sideOf">,
+  meta?: { kind?: string; parent?: string | null; parentId?: string | null },
+  childKeys?: ReadonlySet<CliSessionKey>,
+): boolean {
+  return Boolean(
+    session.forkOf ||
+    session.sideOf ||
+    meta?.parent ||
+    meta?.parentId ||
+    meta?.kind === "fork" ||
+    meta?.kind === "side" ||
+    meta?.kind === "worker" ||
+    childKeys?.has(session.key),
+  );
+}
+
 export function folderLabel(cwd: string): string {
   const parts = cwd.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || cwd || "未知目录";
@@ -197,20 +215,25 @@ export function orderSessions<T extends SortableCliSession>(rows: readonly T[], 
   return [...rows].sort((a, b) => compareSessionsByOrder(withOrder(a), withOrder(b)));
 }
 
-/** Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+/** Compare two sessions by fixed order (user sortOrder ?? createdAt desc, then createdAt desc,
+ * then UTF-16 code-unit order on `key`). Never falls back to mutable `lastActivityAt`. */
+export function compareFixedSessionOrder(
+  a: SortableCliSession,
+  b: SortableCliSession,
+  overrides?: ReadonlyMap<CliSessionKey, number>,
+): number {
+  const scoreA = overrides?.get(a.key) ?? a.sortOrder ?? a.createdAt ?? 0;
+  const scoreB = overrides?.get(b.key) ?? b.sortOrder ?? b.createdAt ?? 0;
+  if (scoreB !== scoreA) return scoreB - scoreA;
+  const createdDiff = (b.createdAt ?? 0) - (a.createdAt ?? 0);
+  if (createdDiff !== 0) return createdDiff;
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+/** Fixed sibling order for Recent view children and live pinned roots: never falls back to mutable `lastActivityAt`,
  * and breaks ties by cross-platform UTF-16 code-unit order on `key`. */
 export function orderRecentChildren<T extends SortableCliSession>(rows: readonly T[], overrides?: ReadonlyMap<CliSessionKey, number>): T[] {
-  const scoreOf = (row: T): number => {
-    const ov = overrides?.get(row.key);
-    return ov ?? row.sortOrder ?? row.createdAt ?? 0;
-  };
-  return [...rows].sort((a, b) => {
-    const scoreDiff = scoreOf(b) - scoreOf(a);
-    if (scoreDiff !== 0) return scoreDiff;
-    const createdDiff = (b.createdAt ?? 0) - (a.createdAt ?? 0);
-    if (createdDiff !== 0) return createdDiff;
-    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
-  });
+  return [...rows].sort((a, b) => compareFixedSessionOrder(a, b, overrides));
 }
 
 /** Projects whose sessions are hidden from the list per device; the device-level
@@ -260,6 +283,53 @@ export function matchesTerms(text: string, query: string): boolean {
 export function forkParentKey(session: CliSessionView): CliSessionKey | null {
   const key: CliSessionKey | null = session.forkOf ? `${session.deviceId}:${session.engine}:${session.forkOf}` : null;
   return key && key !== session.key ? key : null;
+}
+
+/** Resolves the visible ancestor lead a worker attaches to within `byKey`.
+ * Returns `session` itself when not a worker, when its parent is absent from `byKey`, or when a cycle is detected. */
+export function resolveWorkerAnchor(
+  session: CliSessionView,
+  byKey: ReadonlyMap<CliSessionKey, CliSessionView>,
+  isWorker: (session: CliSessionView) => boolean,
+  parentOf: (session: CliSessionView) => CliSessionKey | null | undefined,
+): CliSessionView {
+  if (!isWorker(session)) return session;
+  let cur = session;
+  const seen = new Set<CliSessionKey>([session.key]);
+  while (isWorker(cur)) {
+    const parentKey = parentOf(cur);
+    if (!parentKey) break;
+    const next = byKey.get(parentKey);
+    if (!next) break;
+    if (seen.has(next.key)) return session;
+    seen.add(next.key);
+    cur = next;
+  }
+  return cur;
+}
+
+/** Partitions listed sessions into per-device directory buckets.
+ * In all-devices mode (`crossDevice = true`), a team worker whose lead is visible in `sessions`
+ * is hosted in its lead's device bucket so it nests under the lead without duplication;
+ * when filtered to a single device (`crossDevice = false`) or when the lead is not visible,
+ * the worker remains in its own real device bucket. */
+export function partitionDirectorySessionsByDevice(
+  deviceIds: readonly string[],
+  sessions: readonly CliSessionView[],
+  crossDevice: boolean,
+  isWorker: (session: CliSessionView) => boolean,
+  parentOf: (session: CliSessionView) => CliSessionKey | null | undefined,
+): Map<string, CliSessionView[]> {
+  const buckets = new Map<string, CliSessionView[]>(deviceIds.map((id) => [id, []]));
+  const byKey = crossDevice ? new Map(sessions.map((s) => [s.key, s] as const)) : null;
+  for (const session of sessions) {
+    const host = byKey ? resolveWorkerAnchor(session, byKey, isWorker, parentOf) : session;
+    const hostId = buckets.has(host.deviceId) ? host.deviceId : session.deviceId;
+    const list = buckets.get(hostId);
+    if (list) list.push(session);
+    else buckets.set(hostId, [session]);
+  }
+  return buckets;
 }
 
 /** Tree parent per session key within `rows`: the parent only counts when it is in `rows`, and a loop is
@@ -402,7 +472,7 @@ export function recentCwds(sessions: readonly CliSessionView[], deviceId: string
 /** Why a new session cannot start on this computer, or null when it can. */
 export function deviceBlocker(device: CliDeviceView | undefined, engine?: CliEngine): string | null {
   if (!device) return "电脑离线";
-  if (!device.online) return "电脑离线";
+  if (!device.online) return device.wakeable ? null : "电脑离线";
   if (!device.cliAgents) return "未开启 Agent 会话";
   const { agyNeedsUpdate, engines, terminal } = device.cliAgents;
   if (engine === "agy") return engines.includes("agy") ? null : agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI";

@@ -1,53 +1,6 @@
 import SwiftUI
+import Observation
 import NexClientKit
-
-struct NativeGroupRules: Codable, Equatable, Sendable {
-    var instructions = ""
-    var minimum = 0.7
-    var margin = 0.1
-    var history = 8
-
-    var json: JSONValue {
-        .object(["instructions": .string(instructions), "minimum": .number(minimum),
-                 "margin": .number(margin), "history": .number(Double(history))])
-    }
-}
-
-struct NativeGroup: Decodable, Identifiable, Equatable, Sendable {
-    let id, name, preview: String
-    let memberIds, managerIds: [String]
-    let rules: NativeGroupRules
-    let version, readSeq, unread: Int
-    let archived, inheritsRules: Bool
-}
-
-struct NativeGroupFile: Decodable, Identifiable, Equatable, Sendable {
-    let id, name: String
-    let size: Int
-}
-
-struct NativeGroupMessage: Decodable, Identifiable, Equatable, Sendable {
-    let id, author, content, route, note: String
-    let seq: Int
-    let senderId, quoteId: String?
-    let mentions: [String]
-    let files: [NativeGroupFile]
-}
-
-struct NativeGroupDelivery: Decodable, Identifiable, Equatable, Sendable {
-    let id, botId, messageId, status, stage, detail: String
-    var label: String {
-        ["queued": "排队中", "running": "处理中", "waiting": "等待汇总", "done": "已回复",
-         "failed": "失败", "stopped": "已停止", "paused": "已暂停", "awaiting_approval": "等待批准", "needs_reconciliation": "待核对"][status] ?? status
-    }
-}
-
-struct NativeGroupHistory: Decodable, Equatable, Sendable {
-    let group: NativeGroup
-    var messages: [NativeGroupMessage]
-    let deliveries: [NativeGroupDelivery]
-    let manualOnly, hasMore: Bool
-}
 
 struct NativeGroupTarget: Identifiable {
     let id: String
@@ -57,7 +10,7 @@ struct NativeGroupTarget: Identifiable {
 
 struct NativeGroupAck: Decodable, Sendable { let id: String }
 private struct GroupListing: Decodable, Sendable { let groups: [NativeGroup] }
-private struct GroupHit: Decodable, Identifiable, Sendable { let id, groupId, name, content: String; let seq: Int }
+private struct GroupHit: Decodable, Identifiable, Equatable, Sendable { let id, groupId, name, content: String; let seq: Int }
 
 typealias GroupFields = [String: JSONValue]
 
@@ -97,7 +50,7 @@ struct NativeGroupAvatar: View {
                 HStack(spacing: 1) {
                     ForEach(rows[index], id: \.self) { id in
                         if let id, let bot = workspace.bots.first(where: { $0.id == id }) {
-                            AgentAvatar(appearance: .of(bot, in: workspace.bots), size: cell)
+                            AgentAvatar(appearance: .of(bot, firstID: workspace.firstCreatedBotID), size: cell)
                         } else if id == nil {
                             UserAvatar(workspace: workspace, size: cell, animated: false)
                         } else {
@@ -116,21 +69,74 @@ struct NativeGroupAvatar: View {
     }
 }
 
+/// Group names, group messages and private messages share one search footer per directory.
+@MainActor @Observable
+final class GroupSearch {
+    fileprivate struct Key: Equatable {
+        let core: String?
+        let boot: String?
+        let epoch: Int?
+        let query: String
+        let retry: Int
+    }
+
+    fileprivate var listKey: Key?
+    fileprivate var messageKey: Key?
+    fileprivate var groups: [NativeGroup]?
+    fileprivate var hits: [GroupHit]?
+    fileprivate var listFailed = false
+    fileprivate var messagesFailed = false
+    private var retryCount = 0
+
+    fileprivate func key(_ sync: SyncIdentity?, query: String = "") -> Key {
+        Key(core: sync?.coreId, boot: sync?.bootId, epoch: sync?.privacyEpoch, query: query, retry: retryCount)
+    }
+
+    fileprivate func matchingGroups(_ query: String) -> [NativeGroup] {
+        (groups ?? []).filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    struct Status {
+        let isLoading: Bool
+        let isEmpty: Bool
+        let error: String?
+    }
+
+    func status(for search: ConversationSearch, sync: SyncIdentity?) -> Status {
+        let current = listKey == key(sync) && messageKey == key(sync, query: search.query)
+        let failed = current && (listFailed || messagesFailed)
+        let ready = current && groups != nil && hits != nil
+        let error = search.error ?? (failed ? "群聊搜索失败" : nil)
+        return Status(
+            isLoading: error == nil && (search.isLoading || !ready),
+            isEmpty: search.isEmpty && ready && !failed && hits?.isEmpty == true && matchingGroups(search.query).isEmpty,
+            error: error
+        )
+    }
+
+    func retry(_ search: ConversationSearch) {
+        if listFailed || messagesFailed { retryCount += 1 }
+        if search.error != nil { Task { await search.retry() } }
+    }
+}
+
 struct NativeGroupRows: View {
     let workspace: WorkspaceStore
     var query = ""
     var collapsed = false
     var scrollSearch = false
     let select: (NativeGroupTarget) -> Void
-    @State private var groups: [NativeGroup] = []
-    @State private var hits: [GroupHit] = []
+    @Environment(GroupSearch.self) private var search
 
-    private var visible: [NativeGroup] { groups.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) } }
+    private var listKey: GroupSearch.Key { search.key(workspace.sync) }
+    private var messageKey: GroupSearch.Key { search.key(workspace.sync, query: query) }
+    private var visible: [NativeGroup] { search.listKey == listKey ? search.matchingGroups(query) : [] }
+    private var hits: [GroupHit] { search.messageKey == messageKey ? search.hits ?? [] : [] }
 
     private var rows: some View {
         VStack(alignment: collapsed ? .center : .leading, spacing: 4) {
             if !visible.isEmpty && !collapsed {
-                Text("群组").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text("群组").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.muted)
             }
             ForEach(visible) { group in
                 Button { select(.init(id: group.id)) } label: {
@@ -139,10 +145,12 @@ struct NativeGroupRows: View {
                         if !collapsed {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name).lineLimit(1)
-                                Text(group.archived ? "已归档" : group.preview).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                let work = group.archived ? nil : workspace.collaborationLine(.group(group.id))
+                                Text(group.archived ? "已归档" : work ?? group.preview.replacing(/[*_`#>]+/, with: "")).font(Theme.font(12))
+                                    .foregroundStyle(work != nil ? AnyShapeStyle(Theme.approval) : AnyShapeStyle(Theme.muted)).lineLimit(1)
                             }
                             Spacer(minLength: 0)
-                            if group.unread > 0 { Text("\(group.unread)").font(.caption).foregroundStyle(Theme.brand) }
+                            if group.unread > 0 { Text("\(group.unread)").font(Theme.font(12)).foregroundStyle(Theme.brand) }
                         }
                     }
                     .padding(.horizontal, collapsed ? 4 : 8)
@@ -152,14 +160,21 @@ struct NativeGroupRows: View {
                 .buttonStyle(TonePressStyle(.row))
                 .toneGlideItem(id: "group:\(group.id)")
                 .accessibilityLabel(group.name)
+                if !collapsed && !group.archived {
+                    CollaborationJobs(workspace: workspace, scope: .group(group.id)) {
+                        select(.init(id: group.id))
+                    }
+                }
             }
             ForEach(hits) { hit in
                 Button { select(.init(id: hit.groupId, seq: hit.seq)) } label: {
                     HStack(spacing: 8) {
-                        if let group = groups.first(where: { $0.id == hit.groupId }) { NativeGroupAvatar(workspace: workspace, members: group.memberIds) }
+                        if let group = search.groups?.first(where: { $0.id == hit.groupId }) {
+                            NativeGroupAvatar(workspace: workspace, members: group.memberIds)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(hit.name).lineLimit(1)
-                            Text(hit.content).font(.caption).lineLimit(2).foregroundStyle(.secondary)
+                            Text(hit.content).font(Theme.font(12)).lineLimit(2).foregroundStyle(Theme.muted)
                         }
                         Spacer(minLength: 0)
                     }
@@ -185,18 +200,44 @@ struct NativeGroupRows: View {
                 }
             } else { rows }
         }
-        .task(id: "\(workspace.sync?.coreId ?? "")|\(query)") {
-            groups = []; hits = []
+        .task(id: listKey) {
+            if search.listKey != listKey {
+                search.listKey = listKey
+                search.groups = nil
+                search.listFailed = false
+            }
+            guard listKey.core != nil else { return }
             repeat {
                 do {
-                    let result = try await groupRequest(workspace, "list", [:], as: GroupListing.self)
-                    let found = query.isEmpty ? [] : try await groupRequest(workspace, "search", ["query": .string(query)], as: [GroupHit].self)
+                    let next = try await groupRequest(workspace, "list", [:], as: GroupListing.self).groups
                     try Task.checkCancellation()
-                    groups = result.groups
-                    hits = found
-                } catch { if Task.isCancelled { return } }
+                    if search.groups != next { search.groups = next }
+                    search.listFailed = false
+                } catch {
+                    if Task.isCancelled { return }
+                    search.listFailed = true
+                }
                 try? await Task.sleep(for: .seconds(5))
             } while !Task.isCancelled
+        }
+        .task(id: messageKey) {
+            search.messageKey = messageKey
+            search.hits = nil
+            search.messagesFailed = false
+            guard !query.isEmpty, messageKey.core != nil else { return }
+            try? await Task.sleep(for: ConversationSearch.debounce)
+            while !Task.isCancelled {
+                do {
+                    let next = try await groupRequest(workspace, "search", ["query": .string(query)], as: [GroupHit].self)
+                    try Task.checkCancellation()
+                    if search.hits != next { search.hits = next }
+                    search.messagesFailed = false
+                } catch {
+                    if Task.isCancelled { return }
+                    search.messagesFailed = true
+                }
+                try? await Task.sleep(for: .seconds(5))
+            }
         }
     }
 }
@@ -208,6 +249,7 @@ struct NativeGroupEditor: View {
     @State private var name: String
     @State private var members: [String]
     @State private var managers: [String]
+    @State private var chosenLead: String?
     @State private var mutation = NativeGroupMutation()
     @State private var busy = false
     @State private var confirming = false
@@ -220,6 +262,13 @@ struct NativeGroupEditor: View {
         _name = State(initialValue: group?.name ?? "")
         _members = State(initialValue: group?.memberIds ?? [])
         _managers = State(initialValue: group?.managerIds ?? [])
+        _chosenLead = State(initialValue: group?.leadId)
+    }
+
+    /// The choice, or the first local member.
+    private var lead: String? {
+        if let chosenLead, members.contains(chosenLead) { return chosenLead }
+        return members.first { id in workspace.bots.first { $0.id == id }?.isExternalBot == false } ?? members.first
     }
 
     private func toggleMember(_ id: String) {
@@ -251,10 +300,12 @@ struct NativeGroupEditor: View {
                 ForEach(workspace.bots) { bot in
                     GroupMemberRosterRow(
                         bot: bot,
-                        appearance: .of(bot, in: workspace.bots),
+                        appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                         selected: members.contains(bot.id),
+                        isLead: lead == bot.id,
                         isManager: members.contains(bot.id) && managers.contains(bot.id),
                         disabled: busy,
+                        onLead: { chosenLead = bot.id },
                         onToggleMember: { toggleMember(bot.id) },
                         onToggleManager: { toggleManager(bot.id) }
                     )
@@ -270,6 +321,7 @@ struct NativeGroupEditor: View {
                     "memberIds": .array(members.map(JSONValue.string)),
                     "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
                 ]
+                if let lead { fields["leadId"] = .string(lead) }
                 if group == nil { fields["rules"] = .null }
                 change(group == nil ? "create" : "update", fields)
             }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

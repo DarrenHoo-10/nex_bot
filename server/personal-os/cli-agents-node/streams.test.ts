@@ -140,6 +140,52 @@ describe("TermStreams", () => {
     expect(attached[0].closed).toBe(true);
     expect(sent).toEqual([]);
   });
+
+  it("silently discards a pending open that completes or fails after closeAll and sid reuse (P1.02)", async () => {
+    const sent: DeviceCliMessage[] = [];
+    const frames: Uint8Array[] = [];
+    let releaseFirst!: (stream: FakeStream) => void;
+    let rejectFirstErr!: (err: Error) => void;
+    let call = 0;
+    const streams = new TermStreams({
+      attach: async (params: TermAttachParams) => {
+        call += 1;
+        if (call === 1) {
+          return new Promise<FakeStream>((resolve) => { releaseFirst = resolve; });
+        }
+        if (call === 3) {
+          return new Promise<FakeStream>((_, reject) => { rejectFirstErr = reject; });
+        }
+        return new FakeStream(params.terminal, params, 100, 30);
+      },
+      send: (message) => void sent.push(message),
+      sendBinary: (frame) => void frames.push(frame),
+      coalesceMs: 5,
+    });
+
+    // 1. Pending open(sid=1) hangs, link drops (closeAll), new connection reuses sid=1
+    const staleOpen = open(streams, 1, { address: "t-old" });
+    streams.closeAll("link_lost");
+    await open(streams, 1, { address: "t-new" });
+    expect(sent).toEqual([{ type: "cli.term.opened", sid: 1, cols: 100, rows: 30, observe: false }]);
+    expect(streams.addresses()).toEqual(["t-new"]);
+
+    // Old attach resolves late -> MUST close stale stream silently without clobbering sid=1 or emitting opened
+    const staleStream = new FakeStream("t-old", { terminal: "t-old", cols: 100, rows: 30, history: 0, observe: false }, 100, 30);
+    releaseFirst(staleStream);
+    await staleOpen;
+    expect(staleStream.closed).toBe(true);
+    expect(streams.addresses()).toEqual(["t-new"]);
+    expect(sent).toEqual([{ type: "cli.term.opened", sid: 1, cols: 100, rows: 30, observe: false }]);
+
+    // 2. Pending open(sid=2) fails AFTER closeAll -> MUST NOT emit stale cli.term.error onto the new link
+    sent.length = 0;
+    const staleErrOpen = open(streams, 2, { address: "t-err" });
+    streams.closeAll("link_lost");
+    rejectFirstErr(new HcError("not_found", "gone"));
+    await staleErrOpen;
+    expect(sent).toEqual([]);
+  });
 });
 
 describe("hcErrorCode", () => {

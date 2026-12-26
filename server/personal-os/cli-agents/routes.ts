@@ -27,6 +27,7 @@ import {
   parseClaudeSettings,
   parseCliPasteRanges,
   parseCliAccountUpsertInput,
+  parseCliShellImportIds,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
   parseCliKey,
@@ -55,6 +56,7 @@ import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
+import type { CliTeamRunView } from "../../../shared/cli-team.ts";
 import type { CliNextStepService } from "./next-step.ts";
 import {
   resolveOwnerNexIdentity,
@@ -125,6 +127,8 @@ export interface CliRouteExtras {
   images?: CliImages;
   /** multi-agent collaboration scheduler */
   teams?: CliAgentTeamScheduler;
+  /** Ends any linked Bot dispatch together with a user-initiated team cancel. */
+  onCancelTeamRun?: (actor: string, runId: string, cancelRun: () => Promise<CliTeamRunView>) => Promise<CliTeamRunView>;
   /** TokenDance unified stats & quota client */
   tokendance?: TokenDanceClient;
   /** Core device inventory mapper for deviceId <-> installationId enrichment */
@@ -287,7 +291,10 @@ export class CliAgentRoutes {
         case "/api/cli-agents/accounts/remove": return await this.removeAccount(request, data);
         case "/api/cli-agents/accounts/default": return await this.setDefaultAccount(request, data);
         case "/api/cli-agents/accounts/probe": return await this.probeAccounts(request, data);
+        case "/api/cli-agents/accounts/shell-scan": return await this.shellAccounts(request, data);
+        case "/api/cli-agents/accounts/shell-import": return await this.shellAccounts(request, data, true);
         case "/api/cli-agents/harnesses/status": return await this.harnessStatus(request, data);
+        case "/api/cli-agents/harnesses/install": return await this.installHarness(request, data);
         case "/api/cli-agents/harnesses/upgrade": return await this.upgradeHarness(request, data);
         case "/api/cli-agents/auth/start": return await this.authStart(request, data);
         case "/api/cli-agents/auth/submit": return await this.authSubmit(request, data);
@@ -626,7 +633,7 @@ export class CliAgentRoutes {
   private putDispatchDefaults(data: Record<string, unknown>): CliRouteResult {
     try {
       if (data.botId !== undefined) {
-        if (typeof data.botId !== "string" || !data.botId.trim()) return cliErrorResult("invalid", "Bot ID 无效");
+        if (typeof data.botId !== "string" || !data.botId.trim()) return cliErrorResult("invalid", "助手 ID 无效");
         if (!("config" in data)) return cliErrorResult("invalid", "缺少 config 参数");
         return { status: 200, body: this.dispatchDefaults.saveBot(data.botId, data.config) };
       }
@@ -654,7 +661,11 @@ export class CliAgentRoutes {
     }
     if (route.action === "pause") return { status: 200, body: { run: teams.pauseRun(request.sessionId, route.runId) } };
     if (route.action === "resume") return { status: 200, body: { run: teams.resumeRun(request.sessionId, route.runId) } };
-    return { status: 200, body: { run: await teams.cancelRun(request.sessionId, route.runId) } };
+    const cancelRun = () => teams.cancelRun(request.sessionId, route.runId);
+    const run = this.extras.onCancelTeamRun
+      ? await this.extras.onCancelTeamRun(request.sessionId, route.runId, cancelRun)
+      : await cancelRun();
+    return { status: 200, body: { run } };
   }
 
   private supervision(): CliRouteResult {
@@ -1028,7 +1039,10 @@ export class CliAgentRoutes {
   private listAccounts(request: CliRouteRequest): CliRouteResult {
     const deviceId = request.search.get("deviceId");
     if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
-    return { status: 200, body: { accounts: this.hub.accounts(deviceId) } };
+    return { status: 200, body: {
+      accounts: this.hub.accounts(deviceId),
+      api: this.hub.hasFeature(deviceId, "accountApi"), shell: this.hub.hasFeature(deviceId, "accountShell"),
+    } };
   }
 
   private async upsertAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
@@ -1045,9 +1059,21 @@ export class CliAgentRoutes {
         return cliErrorResult("conflict", "该账号仍有绑定会话，仅支持修改名称；如需更改目录请新建账号");
       }
     }
-    this.store.audit("cli.account_upsert", "device", deviceId, { sessionId: request.sessionId, engine: input.engine, id: input.id });
+    // Never log the key.
+    this.store.audit("cli.account_upsert", "device", deviceId, { sessionId: request.sessionId, engine: input.engine, id: input.id, ...(input.api ? { baseUrl: input.api.baseUrl } : {}) });
     const result = await this.hub.upsertAccount(request.sessionId, deviceId, input);
     return { status: 200, body: result };
+  }
+
+  /** Endpoint and key pairs in the computer's shell aliases: what is there, or saving the chosen ones. */
+  private async shellAccounts(request: CliRouteRequest, data: Record<string, unknown>, save = false): Promise<CliRouteResult> {
+    const { deviceId } = data;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    if (!save) return { status: 200, body: await this.hub.scanShellAccounts(request.sessionId, deviceId) };
+    const ids = parseCliShellImportIds(data.ids);
+    if (!ids) return cliErrorResult("invalid");
+    this.store.audit("cli.account_shell_import", "device", deviceId, { sessionId: request.sessionId, count: ids.length });
+    return { status: 200, body: await this.hub.importShellAccounts(request.sessionId, deviceId, ids) };
   }
 
   private async removeAccount(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
@@ -1087,6 +1113,21 @@ export class CliAgentRoutes {
     const refresh = data.refresh === true ? true : undefined;
     const result = await this.hub.harnessStatus(request.sessionId, deviceId, refresh);
     return { status: 200, body: result };
+  }
+
+  private async installHarness(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const { deviceId, engine } = data;
+    if (!isCliDeviceId(deviceId) || !isCliEngine(engine) || engine === "zcode") return cliErrorResult("invalid");
+    const audit = { sessionId: request.sessionId, engine };
+    this.store.audit("cli.harness_install", "device", deviceId, audit);
+    try {
+      const harness = await this.hub.installHarness(request.sessionId, deviceId, engine);
+      this.store.audit("cli.harness_install_result", "device", deviceId, { ...audit, ok: true, version: harness.version });
+      return { status: 200, body: harness };
+    } catch (error) {
+      this.store.audit("cli.harness_install_result", "device", deviceId, { ...audit, ok: false, code: error instanceof CliOpError ? error.code : "unknown" });
+      throw error;
+    }
   }
 
   private async upgradeHarness(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
@@ -1440,7 +1481,6 @@ export class CliAgentRoutes {
     if (data.pasteRanges !== undefined && !pasteRanges) return cliErrorResult("invalid");
     // The audit row records how much was sent, never the text itself.
     this.store.audit("cli.send", "cli_session", key, { sessionId: request.sessionId, length: text.length });
-    this.extras.teams?.recordUserInput(key);
     const workbench = this.extras.workbench;
     const delivery = data.delivery;
     const contract = typeof data.clientMessageId === "string" || typeof data.requestId === "string" || delivery !== undefined;
@@ -1457,6 +1497,7 @@ export class CliAgentRoutes {
       if (revisesMessageId !== undefined && (typeof revisesMessageId !== "string" || revisesMessageId.length < 1 || revisesMessageId.length > 200)) return cliErrorResult("invalid");
       const attachments = data.attachments;
       if (attachments !== undefined && (!Array.isArray(attachments) || attachments.length > 20 || attachments.some((entry) => typeof entry !== "string" || entry.length > 4096))) return cliErrorResult("invalid");
+      this.extras.teams?.recordUserInput(key);
       const result = await workbench.submit(request.sessionId, key, {
         text,
         pasteRanges,
@@ -1472,6 +1513,7 @@ export class CliAgentRoutes {
       this.touchWorktreeForSession(key);
       return { status: 200, body: { ...result, messageId: result.messageId } };
     }
+    this.extras.teams?.recordUserInput(key);
     if (!contract && workbench?.hasPendingHandoff(key)) {
       const result = await workbench.submit(request.sessionId, key, {
         text,
@@ -1558,14 +1600,22 @@ export class CliAgentRoutes {
     const hasAll = Object.hasOwn(data, "all") && data.all !== undefined;
     const hasKey = Object.hasOwn(data, "key") && data.key !== undefined;
     if (hasAll === hasKey) return cliErrorResult("invalid");
+    const hasSource = Object.hasOwn(data, "source") && data.source !== undefined;
+    let source: "explicit" | "desktop-auto" | "mobile" = "explicit";
+    if (hasSource) {
+      if (data.source !== "explicit" && data.source !== "desktop-auto" && data.source !== "mobile") {
+        return cliErrorResult("invalid");
+      }
+      source = data.source;
+    }
     if (hasAll) {
-      if (data.all !== true) return cliErrorResult("invalid");
+      if (data.all !== true || (hasSource && source !== "explicit")) return cliErrorResult("invalid");
       attention.seenAll();
       return { status: 200, body: { ok: true } };
     }
     const key = this.key(data.key);
     if (!key) return cliErrorResult("invalid");
-    attention.seen(key);
+    attention.seen(key, source);
     return { status: 200, body: { ok: true } };
   }
 
@@ -1608,12 +1658,26 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: {
           configured: false,
+          period: params.range || "30d",
+          calendar: [],
+          devices: [],
+          availableAgents: [],
+          availableModels: [],
+        },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: {
+          configured: true,
+          error: UNLINKED_NEX_IDENTITY_ERROR,
           period: params.range || "30d",
           calendar: [],
           devices: [],
@@ -1629,12 +1693,27 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: {
           configured: false,
+          period: params.range || "30d",
+          models: [],
+          agents: [],
+          trendMode: params.mode || "by_model",
+          seriesKeys: [],
+          trendPoints: [],
+        },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: {
+          configured: true,
+          error: UNLINKED_NEX_IDENTITY_ERROR,
           period: params.range || "30d",
           models: [],
           agents: [],
@@ -1651,11 +1730,17 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return {
         status: 200,
         body: { configured: false, period: params.range || "30d", items: [] },
+      };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return {
+        status: 200,
+        body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, period: params.range || "30d", items: [] },
       };
     }
     return { status: 200, body: await tokendance.getSkills(identity, params, devices) };
@@ -1665,9 +1750,12 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return { status: 200, body: { configured: false, devices: [] } };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return { status: 200, body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, devices: [] } };
     }
     return { status: 200, body: await tokendance.getQuotas(identity, params, devices) };
   }
@@ -1676,13 +1764,18 @@ export class CliAgentRoutes {
     const params = this.parseStatsParams(request.search);
     const tokendance = this.extras.tokendance;
     const devices = this.extras.devices?.() ?? [];
-    const identity = resolveOwnerNexIdentity(this.store);
-    if (!tokendance?.configured || !identity) {
+    if (!tokendance?.configured) {
       return { status: 200, body: { configured: false, period: params.range || "30d", items: [] } };
+    }
+    const identity = resolveOwnerNexIdentity(this.store);
+    if (!identity) {
+      return { status: 200, body: { configured: true, error: UNLINKED_NEX_IDENTITY_ERROR, period: params.range || "30d", items: [] } };
     }
     return { status: 200, body: await tokendance.getActivity(identity, params, devices) };
   }
 }
+
+const UNLINKED_NEX_IDENTITY_ERROR = "当前工作区尚未关联 NexorAI 账号";
 
 const POST_ROUTES = new Set([
   "/api/cli-agents/file/site",
@@ -1717,7 +1810,10 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/accounts/remove",
   "/api/cli-agents/accounts/default",
   "/api/cli-agents/accounts/probe",
+  "/api/cli-agents/accounts/shell-scan",
+  "/api/cli-agents/accounts/shell-import",
   "/api/cli-agents/harnesses/status",
+  "/api/cli-agents/harnesses/install",
   "/api/cli-agents/harnesses/upgrade",
   "/api/cli-agents/auth/start",
   "/api/cli-agents/auth/submit",

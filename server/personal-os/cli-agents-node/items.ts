@@ -13,6 +13,7 @@ import {
   cliTaskNotice,
   formatCliAgentSender,
   isCliCommandRecord,
+  modelFailureReason,
   parseCliAgentMessage,
   parseCliTaskNotification,
   truncateUtf8,
@@ -26,6 +27,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isVideoFileName, stripLocalCliMediaHints, videoExtension } from "../../../shared/cli-images.ts";
+import { publicFailureText } from "../../../shared/public-errors.ts";
 import { formatCompactTokens } from "../../../shared/token-count.ts";
 import { claudeCompactUsage } from "./context-usage.ts";
 import { isCodexCompactRecord, isSuccessfulCodexCompactItem } from "./native-compact.ts";
@@ -53,10 +55,24 @@ export interface AppChat {
   threadId: string;
 }
 
+/** Device-only local process identity for native caller verification. Never sent to Core. */
+export interface LocalProcessIdentity {
+  pids: number[];
+  /** OS process creation timestamp recorded by the harness (e.g. Claude `procStart` / `procStartFt`). */
+  procStart?: string;
+  /** True when the PID may be shared across multiple sessions/threads. */
+  sharedPid?: boolean;
+}
+
 /** A session row as the scanners and the discovery keep it on the computer.
  * `transcript` is the session file path (empty when none exists yet) and is
- * never sent to Core; neither are `route` and `appChat`. */
-export type LocalSession = CliSessionWire & { transcript: string; route?: SendRoute; appChat?: AppChat };
+ * never sent to Core; neither are `route`, `appChat`, and `localProcess`. */
+export type LocalSession = CliSessionWire & {
+  transcript: string;
+  route?: SendRoute;
+  appChat?: AppChat;
+  localProcess?: LocalProcessIdentity;
+};
 
 /** Cuts to `max` UTF-16 units without splitting a surrogate pair (the wire
  * parsers cap strings in units). */
@@ -546,7 +562,15 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
   // system
   const subtype = asStr(record.subtype);
   if (subtype === "api_error") {
-    return { items: [notice(baseId, ts, "error", systemErrorText(record))] };
+    const raw = systemErrorText(record);
+    if (isRetryingApiError(record)) {
+      const attempt = typeof record.retryAttempt === "number" ? record.retryAttempt : undefined;
+      const max = typeof record.maxRetries === "number" ? record.maxRetries : undefined;
+      const progress = attempt !== undefined && max !== undefined ? `（${attempt}/${max}）` : "";
+      const reason = modelFailureReason(raw) ?? publicFailureText(raw, "请求异常");
+      return { items: [notice(baseId, ts, "info", `模型请求重试中${progress}：${reason}`)] };
+    }
+    return { items: [notice(baseId, ts, "error", raw)] };
   }
   if (subtype === "compact_boundary") {
     const { before, after } = claudeCompactUsage(record.compactMetadata);
@@ -569,6 +593,26 @@ function stripTags(text: string): string {
     .trim();
 }
 
+/** True when Claude's `system/api_error` record is an intermediate SDK retry rather than a terminal failure. */
+export function isRetryingApiError(record: Rec): boolean {
+  const attempt = typeof record.retryAttempt === "number" ? record.retryAttempt : undefined;
+  const max = typeof record.maxRetries === "number" ? record.maxRetries : undefined;
+  if (attempt !== undefined && max !== undefined) return max > 0 && attempt < max;
+  return attempt !== undefined && attempt > 0 && typeof record.retryInMs === "number" && record.retryInMs > 0;
+}
+
+/** Only send a short, classified reason to Core. API bodies can contain credentials. */
+export function claudeApiFailure(record: Rec): string | undefined {
+  if (record.isSidechain === true || isRetryingApiError(record)) return;
+  if (record.type === "assistant" && record.isApiErrorMessage === true) {
+    const message = isRec(record.message) ? blocksText(record.message.content) : "";
+    return modelFailureReason("API error: " + (asStr(record.error) ?? "") + " " + message) ?? "模型请求失败";
+  }
+  if (record.type === "system" && record.subtype === "api_error") {
+    return modelFailureReason("API error: " + systemErrorText(record)) ?? "模型请求失败";
+  }
+}
+
 function systemErrorText(record: Rec): string {
   const direct = nonEmpty(record.content) ?? nonEmpty(record.message);
   if (direct) return direct;
@@ -576,9 +620,21 @@ function systemErrorText(record: Rec): string {
   if (typeof error === "string") return error;
   if (isRec(error)) {
     const inner = isRec(error.error) ? error.error : undefined;
-    const innerMessage = inner && isRec(inner.error) ? asStr(inner.error.message) : undefined;
-    const text = innerMessage ?? asStr(inner?.message) ?? asStr(error.message) ?? (typeof error.status === "number" ? `HTTP ${error.status}` : undefined);
-    if (text) return text;
+    const deep = inner && isRec(inner.error) ? inner.error : undefined;
+    const cause = isRec(error.cause) ? error.cause : undefined;
+    const status = typeof error.status === "number" ? error.status : undefined;
+    const innerType = nonEmpty(inner?.type);
+    const kind = nonEmpty(deep?.type) ?? (innerType && innerType !== "error" ? innerType : undefined) ?? nonEmpty(error.type);
+    const code = nonEmpty(error.code) ?? nonEmpty(cause?.code);
+    const message = nonEmpty(deep?.message) ?? nonEmpty(inner?.message) ?? nonEmpty(error.message) ?? nonEmpty(cause?.message);
+    const headParts: string[] = [];
+    if (status !== undefined) headParts.push(`HTTP ${status}`);
+    if (kind && (!message || !message.toLowerCase().includes(kind.toLowerCase()))) headParts.push(kind);
+    if (code && (!message || !message.toLowerCase().includes(code.toLowerCase()))) headParts.push(code);
+    const head = headParts.join(" ");
+    if (head && message) return `${head}: ${message}`;
+    if (message) return message;
+    if (head) return head;
   }
   return "API error";
 }
@@ -658,7 +714,8 @@ function claudeAssistant(record: Rec, message: Rec | undefined, ctx: ItemContext
   const idFor = (index: number) => clipId(uuid ? `${uuid}:${index}` : fallbackId(ctx, index));
 
   if (record.isApiErrorMessage === true) {
-    const text = blocksText(content) || "API error";
+    const text = blocksText(content) || asStr(record.error) || "API error";
+    if (isRetryingApiError(record)) return result([notice(idFor(0), ts, "info", "模型请求重试中")]);
     return result([notice(idFor(0), ts, "error", text)]);
   }
   const blocks: unknown[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
@@ -767,9 +824,12 @@ function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
   const kind = asStr(payload.type);
   switch (kind) {
     case "task_started":
+    case "turn_started":
     case "task_complete":
+    case "turn_complete":
     case "turn_aborted": {
-      const phase = kind === "task_started" ? "started" : kind === "task_complete" ? "ended" : "aborted";
+      const phase = kind === "task_started" || kind === "turn_started" ? "started"
+        : kind === "task_complete" || kind === "turn_complete" ? "ended" : "aborted";
       const turnId = nonEmpty(payload.turn_id);
       return { items: [{ kind: "turn", id: clipId(turnId ? `${turnId}:${phase}` : fallbackId(ctx)), ts, phase }] };
     }

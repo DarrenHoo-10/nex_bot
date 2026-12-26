@@ -1,13 +1,18 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Bell, Globe, KeyRound, Laptop, Monitor, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowUpCircle, Bell, Globe, KeyRound, Laptop, LoaderCircle, Monitor, Package, Pencil, SlidersHorizontal, Smartphone, Terminal, Trash2 } from "lucide-react";
 import type { CliAccountView } from "../../shared/cli-agents";
-import { inferClientPlatform, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
+import { inferClientPlatform, isNexBotUpgradeActive, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
 import { userErrorText } from "../lib/http-errors";
 import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
-import { disableNotifications, enableNotifications, isAndroidCliNotifyEnabled } from "./cli-agents/notifications";
+import {
+  isAndroidCliNotifyEnabled,
+  setAndroidNotificationsEnabled,
+  supportsUnifiedAndroidNotifications,
+  type AndroidNotificationState,
+} from "./cli-agents/notifications";
 import { fetchAccounts } from "./cli-agents/api";
-import { DeviceManageDialog, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
+import { DeviceManageDialog, formatNexBotUpgradePhase, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
 
 interface DeviceSession {
   session_id: string;
@@ -159,9 +164,9 @@ export function stabilizeOnlineDevices(
   previousIds: readonly string[],
   localDeviceId?: string,
 ): ManagedDeviceView[] {
-  const online = incoming.filter((device) => device.online);
+  const visible = incoming.filter((device) => device.online || device.wakeable || isNexBotUpgradeActive(device.nexbot?.upgrade?.phase));
   const byId = new Map<string, ManagedDeviceView>();
-  for (const device of online) {
+  for (const device of visible) {
     if (!byId.has(device.id)) byId.set(device.id, device);
   }
 
@@ -178,18 +183,19 @@ export function stabilizeOnlineDevices(
   const isEffectiveCurrent = (device: ManagedDeviceView) =>
     device.isCurrent || (Boolean(localDeviceId) && device.deviceId === localDeviceId);
 
-  const newcomers = online
+  const newcomers = visible
     .filter((device) => !seen.has(device.id))
     .map((device, index) => ({ device, index }))
     .sort((a, b) =>
       Number(b.device.kind === "computer") - Number(a.device.kind === "computer")
+      || Number(b.device.online) - Number(a.device.online)
       || Number(isEffectiveCurrent(b.device)) - Number(isEffectiveCurrent(a.device))
       || a.index - b.index,
     )
     .map((entry) => entry.device);
 
   ordered.push(...newcomers);
-  return ordered;
+  return ordered.sort((a, b) => Number(b.online) - Number(a.online));
 }
 
 function CpuSparkline({ values, tone }: { values: readonly number[]; tone: "ok" | "warn" | "danger" }) {
@@ -266,6 +272,10 @@ export function Devices({
   const [local, setLocal] = useState<LocalDeviceState>();
   const [mainAlerts, setMainAlerts] = useState(isAndroidCliNotifyEnabled);
   const [permission, setPermission] = useState<boolean>();
+  const [unifiedAlerts, setUnifiedAlerts] = useState(false);
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyError, setNotifyError] = useState("");
+  const notifySeqRef = useRef(0);
   const [phone, setPhone] = useState<{ status: string; count: number; review: boolean }>();
   const [devices, setDevices] = useState<ManagedDeviceView[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -278,7 +288,26 @@ export function Devices({
   const [renameDraft, setRenameDraft] = useState("");
   const [renameSaving, setRenameSaving] = useState(false);
 
+  const applyNotificationState = useCallback((latest: AndroidNotificationState, seq: number) => {
+    if (seq < notifySeqRef.current) return;
+    setUnifiedAlerts(supportsUnifiedAndroidNotifications(latest));
+    setMainAlerts(latest.enabled);
+    setPermission(latest.permission);
+  }, []);
+
+  const refreshNotificationState = useCallback(async () => {
+    if (desktop?.platform !== "android" || !desktop.notificationState) return;
+    const seq = notifySeqRef.current;
+    try {
+      const latest = await desktop.notificationState();
+      if (latest) applyNotificationState(latest, seq);
+    } catch {
+      if (seq >= notifySeqRef.current) setUnifiedAlerts(false);
+    }
+  }, [applyNotificationState]);
+
   const fetchDevices = useCallback(async () => {
+    const notifySeq = notifySeqRef.current;
     const results = await Promise.allSettled([
       api<ClientsResponse>("clients"),
       desktop?.deviceState?.() ?? Promise.resolve(undefined),
@@ -286,7 +315,11 @@ export function Devices({
       desktop?.notificationState?.() ?? Promise.resolve(undefined),
     ]);
     const [clients, device, phoneState, notifications] = results;
-    if (notifications.status === "fulfilled") setPermission(notifications.value?.permission);
+    if (notifications.status === "fulfilled" && notifications.value) {
+      applyNotificationState(notifications.value, notifySeq);
+    } else if (notifications.status === "rejected" && notifySeq >= notifySeqRef.current) {
+      setUnifiedAlerts(false);
+    }
     if (phoneState.status === "fulfilled") setPhone(phoneState.value);
     const nowMs = Date.now();
     const localState = device.status === "fulfilled" ? device.value : undefined;
@@ -305,7 +338,7 @@ export function Devices({
     } else {
       setError("设备列表加载失败");
     }
-  }, [status?.sessionId]);
+  }, [applyNotificationState, status?.sessionId]);
 
   useEffect(() => {
     if (!active) return;
@@ -315,16 +348,30 @@ export function Devices({
         if (alive) setError("设备列表加载失败");
       });
     };
+    void refreshNotificationState();
     load();
     const timer = setInterval(load, 2000);
+    const onResume = () => {
+      if (!alive) return;
+      void refreshNotificationState();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onResume();
+    };
+    window.addEventListener("focus", onResume);
+    window.addEventListener("pageshow", onResume);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       clearInterval(timer);
+      window.removeEventListener("focus", onResume);
+      window.removeEventListener("pageshow", onResume);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [active, fetchDevices]);
+  }, [active, fetchDevices, refreshNotificationState]);
 
   const effectiveDevices = devices
-    .filter((device) => device.online)
+    .filter((device) => device.online || device.wakeable || isNexBotUpgradeActive(device.nexbot?.upgrade?.phase))
     .map((device) => {
       const isCurrent = device.isCurrent || (Boolean(local?.deviceId) && device.deviceId === local?.deviceId);
       const isHost = Boolean(device.isHost) || (Boolean(state.hostDeviceId) && device.deviceId === state.hostDeviceId);
@@ -333,7 +380,8 @@ export function Devices({
 
   const computers = effectiveDevices.filter((d) => d.kind === "computer");
   const clients = effectiveDevices.filter((d) => d.kind === "client");
-  const onlineCount = effectiveDevices.length;
+  const onlineCount = effectiveDevices.filter((d) => d.online).length;
+  const sleepingCount = effectiveDevices.filter((d) => !d.online && d.wakeable).length;
   const activeAgentCount = computers.reduce((sum, d) => sum + d.activeSessions, 0);
   const computerDeviceIds = computers.map((d) => d.deviceId).filter((id): id is string => Boolean(id)).join(",");
 
@@ -392,6 +440,39 @@ export function Devices({
     }
   };
 
+  const wakeDevice = async (device: ManagedDeviceView) => {
+    if (!device.deviceId) return;
+    setPendingId(device.id);
+    setError("");
+    try {
+      const res = await api<{ ok?: boolean; detail?: string; online?: boolean }>("external-bots/wake", {
+        deviceId: device.deviceId,
+        waitOnlineMs: 60_000,
+      });
+      await fetchDevices();
+      if (res && res.ok === false && !res.online) setError(res.detail || "唤醒失败");
+    } catch (e) {
+      await fetchDevices().catch(() => {});
+      setError(userErrorText(e, "唤醒失败"));
+    } finally {
+      setPendingId(undefined);
+    }
+  };
+
+  const sleepDevice = async (device: ManagedDeviceView) => {
+    if (!device.deviceId) return;
+    setPendingId(device.id);
+    setError("");
+    try {
+      await api("external-bots/sleep", { deviceId: device.deviceId });
+      await fetchDevices();
+    } catch (e) {
+      setError(userErrorText(e, "休眠失败"));
+    } finally {
+      setPendingId(undefined);
+    }
+  };
+
   const deleteDevice = async (device: ManagedDeviceView) => {
     setPendingId(device.id);
     setError("");
@@ -416,9 +497,11 @@ export function Devices({
   };
 
   const promptDelete = (device: ManagedDeviceView) => {
-    const title = device.kind === "computer" ? "断开并删除设备？" : "删除设备？";
+    const title = device.kind === "computer" ? (device.online ? "断开并删除设备？" : "删除设备？") : "删除设备？";
     const detail = device.kind === "computer"
-      ? `「${device.name}」当前在线，删除后将断开连接并撤销其登录与设备凭据。`
+      ? (device.online
+        ? `「${device.name}」当前在线，删除后将断开连接并撤销其登录与设备凭据。`
+        : `「${device.name}」正在休眠，删除后将撤销其设备凭据，需要重新配对。`)
       : `删除后「${device.name}」需要重新登录。`;
     setDialog(
       <ConfirmBody
@@ -458,14 +541,66 @@ export function Devices({
         <div className="nb-dev-phone-access">
           <Bell size={18} aria-hidden="true" />
           <div>
-            <strong>主会话通知</strong>
-            <small role="status">{!mainAlerts ? "已关闭" : permission === false ? "系统通知已关闭" : "已开启"}</small>
+            <strong>{unifiedAlerts ? "消息通知" : "主会话通知"}</strong>
+            {unifiedAlerts && <small>Bot 与 Agent 主会话，结束后通知</small>}
+            <small role="status">
+              {!mainAlerts
+                ? "已关闭"
+                : permission === false
+                  ? (unifiedAlerts ? "系统通知已关闭，请在系统设置中开启" : "系统通知已关闭")
+                  : "已开启"}
+            </small>
+            {notifyError && <small role="alert" className="nb-dev-notify-error">{notifyError}</small>}
           </div>
-          <button type="button" role="switch" aria-label="主会话通知" aria-checked={mainAlerts} onClick={async () => {
-            if (mainAlerts) disableNotifications();
-            else await enableNotifications();
-            setMainAlerts(isAndroidCliNotifyEnabled());
-          }}>{mainAlerts ? "关闭" : "开启"}</button>
+          <div className="nb-dev-phone-actions">
+            {unifiedAlerts && mainAlerts && permission === false && desktop.openNotificationSettings && (
+              <button
+                type="button"
+                disabled={notifyBusy}
+                onClick={async () => {
+                  setNotifyError("");
+                  try {
+                    await desktop!.openNotificationSettings!();
+                  } catch (e) {
+                    setNotifyError(userErrorText(e, "无法打开系统通知设置"));
+                  }
+                }}
+              >
+                前往设置
+              </button>
+            )}
+            <button
+              type="button"
+              role="switch"
+              aria-label={unifiedAlerts ? "消息通知" : "主会话通知"}
+              aria-checked={mainAlerts}
+              disabled={notifyBusy}
+              onClick={async () => {
+                if (notifyBusy) return;
+                const next = !mainAlerts;
+                const seq = ++notifySeqRef.current;
+                setNotifyBusy(true);
+                setNotifyError("");
+                try {
+                  await setAndroidNotificationsEnabled(next);
+                  const latest = await desktop?.notificationState?.().catch(() => undefined);
+                  if (latest) {
+                    applyNotificationState(latest, seq);
+                  } else if (seq >= notifySeqRef.current) {
+                    setMainAlerts(next);
+                  }
+                } catch (e) {
+                  setNotifyError(userErrorText(e, "通知设置更新失败，请重试"));
+                  const latest = await desktop?.notificationState?.().catch(() => undefined);
+                  if (latest) applyNotificationState(latest, seq);
+                } finally {
+                  setNotifyBusy(false);
+                }
+              }}
+            >
+              {mainAlerts ? "关闭" : "开启"}
+            </button>
+          </div>
         </div>
       )}
       {desktop?.platform === "android" && desktop.phoneSettings && (
@@ -481,12 +616,20 @@ export function Devices({
         </div>
       )}
 
-      {loaded && !error && onlineCount > 0 && (
+      {loaded && !error && (onlineCount > 0 || sleepingCount > 0) && (
         <div className="nb-devices-summary">
-          <span className="nb-devices-summary-online">
-            <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
-            {onlineCount} 台在线
-          </span>
+          {onlineCount > 0 && (
+            <span className="nb-devices-summary-online">
+              <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+              {onlineCount} 台在线
+            </span>
+          )}
+          {sleepingCount > 0 && (
+            <>
+              {onlineCount > 0 && <span aria-hidden="true">·</span>}
+              <span>{sleepingCount} 台休眠</span>
+            </>
+          )}
           {activeAgentCount > 0 && (
             <>
               <span aria-hidden="true">·</span>
@@ -497,7 +640,7 @@ export function Devices({
       )}
 
       {!loaded && <p className="preferences-description" role="status">正在加载…</p>}
-      {loaded && !error && onlineCount === 0 && <p className="preferences-description">暂无在线设备</p>}
+      {loaded && !error && onlineCount === 0 && sleepingCount === 0 && <p className="preferences-description">暂无在线设备</p>}
       {error && <p role="alert" className="model-error nb-devices-error">{error}</p>}
 
       {computers.length > 0 && (
@@ -508,7 +651,7 @@ export function Devices({
             const busy = pendingId === device.id;
             const subtitle = hardwareSubtitle(device);
 
-            const t = device.telemetry;
+            const t = device.online ? device.telemetry : undefined;
             const cpuPct = t ? t.cpuPercent : 0;
             const memPct = t ? Math.round((t.memUsedBytes / t.memTotalBytes) * 100) : 0;
             const hasDisk = Boolean(t?.diskTotalBytes && t.diskTotalBytes > 0 && t.diskUsedBytes !== undefined);
@@ -583,6 +726,7 @@ export function Devices({
                             </button>
                           )}
                           {device.isCurrent && <span className="nb-dev-tag is-brand">本机</span>}
+                          {device.externalBotName && <span className="nb-dev-tag is-brand">{device.externalBotName}</span>}
                           {highLoad && <span className="nb-dev-tag is-danger">高负载</span>}
                         </div>
                       )}
@@ -590,10 +734,46 @@ export function Devices({
                     </div>
                   </div>
                   <div className="nb-dev-head-actions">
-                    <span className="nb-dev-status" data-state="online">
-                      <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
-                      <span>在线</span>
-                    </span>
+                    {device.online ? (
+                      <>
+                        <span className="nb-dev-status" data-state="online">
+                          <i className="nb-dev-dot" data-state="online" aria-hidden="true" />
+                          <span>在线</span>
+                        </span>
+                        {device.wakeable && device.activeSessions === 0 && (
+                          <button
+                            type="button"
+                            className="nb-dev-delete-pill is-subtle"
+                            disabled={busy}
+                            onClick={() => void sleepDevice(device)}
+                          >
+                            休眠
+                          </button>
+                        )}
+                      </>
+                    ) : isNexBotUpgradeActive(device.nexbot?.upgrade?.phase) ? (
+                      <span className="nb-dev-status" data-state="online">
+                        <LoaderCircle size={12} className="na-busy-icon" aria-hidden="true" />
+                        <span>{formatNexBotUpgradePhase(device.nexbot) ?? "升级中…"}</span>
+                      </span>
+                    ) : (
+                      <>
+                        <span className="nb-dev-status" data-state={device.wakeState === "failed" ? "error" : "offline"}>
+                          <i className="nb-dev-dot" data-state={device.wakeState === "failed" ? "error" : "offline"} aria-hidden="true" />
+                          <span>{busy || device.wakeState === "waking" ? "唤醒中…" : device.wakeState === "failed" ? "唤醒失效" : "休眠"}</span>
+                        </span>
+                        {device.wakeable && (
+                          <button
+                            type="button"
+                            className="nb-dev-delete-pill is-subtle"
+                            disabled={busy || device.wakeState === "waking"}
+                            onClick={() => void wakeDevice(device)}
+                          >
+                            {busy || device.wakeState === "waking" ? "唤醒中…" : "唤醒"}
+                          </button>
+                        )}
+                      </>
+                    )}
                     {canDelete && (
                       <button
                         type="button"
@@ -601,7 +781,7 @@ export function Devices({
                         disabled={busy}
                         onClick={() => promptDelete(device)}
                         aria-label={`删除 ${device.name}`}
-                        title="断开并删除设备"
+                        title={device.online ? "断开并删除设备" : "删除设备"}
                       >
                         <Trash2 size={14} aria-hidden="true" />
                       </button>
@@ -609,7 +789,19 @@ export function Devices({
                   </div>
                 </div>
 
-                {t ? (
+                {!device.online && isNexBotUpgradeActive(device.nexbot?.upgrade?.phase) ? (
+                  <div className="nb-dev-telemetry is-pending">
+                    <span>
+                      {device.nexbot?.upgrade?.targetVersion
+                        ? `正在升级并重启至 v${device.nexbot.upgrade.targetVersion.replace(/^v/i, "")}…`
+                        : "正在升级并重启…"}
+                    </span>
+                  </div>
+                ) : !device.online && device.wakeable ? (
+                  <div className="nb-dev-telemetry is-pending">
+                    <span>{device.wakeState === "failed" ? (device.wakeError || "唤醒失效") : busy || device.wakeState === "waking" ? "正在连接开发机…" : "休眠中"}</span>
+                  </div>
+                ) : t ? (
                   <div className="nb-dev-telemetry">
                     <div className="nb-dev-metric">
                       <div className="nb-dev-metric-row">
@@ -672,27 +864,56 @@ export function Devices({
                     )}
                   </div>
                   <div className="nb-dev-foot-right">
-                    {device.deviceId && (
-                      <>
-                        <button
-                          type="button"
-                          className="nb-dev-manage-btn"
-                          onClick={() => setManaging({ deviceId: device.deviceId!, tab: "harnesses" })}
-                        >
-                          <SlidersHorizontal size={13} aria-hidden="true" />
-                          <span>Harness 管理</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="nb-dev-manage-btn"
-                          onClick={() => setManaging({ deviceId: device.deviceId!, tab: "accounts" })}
-                        >
-                          <KeyRound size={13} aria-hidden="true" />
-                          <span>账号管理</span>
-                          {unauthCount > 0 && <span className="nb-dev-acc-badge">{unauthCount}</span>}
-                        </button>
-                      </>
-                    )}
+                    {device.deviceId && (() => {
+                      const nb = device.nexbot;
+                      const nbPhase = formatNexBotUpgradePhase(nb);
+                      const nbUpgrading = Boolean(nbPhase);
+                      const nbVer = nb?.version ? `v${nb.version.replace(/^v/i, "")}` : "";
+                      const nbHasUpdate = Boolean(nb?.updateAvailable && !nbUpgrading);
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            className={`nb-dev-manage-btn${nbHasUpdate ? " is-update" : ""}`}
+                            onClick={() => setManaging({ deviceId: device.deviceId!, tab: "nexbot" })}
+                            title={
+                              nbHasUpdate && nb?.latestVersion
+                                ? `NexBot ${nbVer}（可升级至 v${nb.latestVersion.replace(/^v/i, "")}）`
+                                : nbVer
+                                  ? `NexBot ${nbVer}`
+                                  : "查看 NexBot 信息与后台升级"
+                            }
+                          >
+                            {nbUpgrading ? (
+                              <LoaderCircle size={13} className="na-busy-icon" aria-hidden="true" />
+                            ) : nbHasUpdate ? (
+                              <ArrowUpCircle size={13} aria-hidden="true" />
+                            ) : (
+                              <Package size={13} aria-hidden="true" />
+                            )}
+                            <span>{nbUpgrading ? nbPhase : nbVer ? `NexBot ${nbVer}` : "NexBot"}</span>
+                            {nbHasUpdate && <i className="nb-dev-update-dot" aria-hidden="true" />}
+                          </button>
+                          <button
+                            type="button"
+                            className="nb-dev-manage-btn"
+                            onClick={() => setManaging({ deviceId: device.deviceId!, tab: "harnesses" })}
+                          >
+                            <SlidersHorizontal size={13} aria-hidden="true" />
+                            <span>Harness 管理</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="nb-dev-manage-btn"
+                            onClick={() => setManaging({ deviceId: device.deviceId!, tab: "accounts" })}
+                          >
+                            <KeyRound size={13} aria-hidden="true" />
+                            <span>账号管理</span>
+                            {unauthCount > 0 && <span className="nb-dev-acc-badge">{unauthCount}</span>}
+                          </button>
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               </article>
@@ -831,9 +1052,12 @@ export function Devices({
             deviceId={target.deviceId}
             deviceName={target.name}
             platform={target.platform}
+            osLabel={target.osLabel}
+            online={target.online}
             isCurrentDevice={target.isCurrent}
             initialTab={managing.tab}
             initialAccounts={accountsByDevice[target.deviceId]}
+            nexbot={target.nexbot}
             onAccountsChange={(next) => {
               const did = target.deviceId!;
               setAccountsByDevice((prev) => ({ ...prev, [did]: next }));

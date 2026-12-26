@@ -6,7 +6,7 @@ import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timelin
 import { requestText } from "../../../shared/cli-turn-text.ts";
 import { redactSecretsInText } from "../../../shared/redact.ts";
 import { harnessFor } from "./harness.ts";
-import type { LedgerToolInputs } from "./items.ts";
+import { claudeApiFailure, type LedgerToolInputs } from "./items.ts";
 import type { CodexAppDb } from "./codex-app-db.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -205,7 +205,13 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
       result(state, string(entry.tool_use_id), output, entry.is_error !== true, ts);
     }
   }
-  if (row.type === "system" && row.subtype === "api_error") finish(state, completed, ts, "error");
+  const failure = engine === "claude" && claudeApiFailure(row);
+  if (failure) {
+    // Some startup failures are the only record in the transcript.
+    if (!state.open && !state.lastTs && row.type === "assistant") start(state, string(row.uuid) || "claude-error:" + offset, ts, offset);
+    if (state.open) state.open.reply = failure;
+    finish(state, completed, ts, "error");
+  }
   if (state.open) state.lastTs = Math.max(state.lastTs, ts);
   return completed;
 }
@@ -336,7 +342,7 @@ export class TurnLedger {
             if (timestamp(object(record)) >= cutoff) {
               const { openPosition, initialSteps } = cursor.state;
               const closed = consumeRecord(cursor.state,src.engine,record,cursor.offset);
-              rememberEnds(cursor.recent,closed,openPosition,initialSteps,since);
+              rememberEnds(cursor.recent,closed,openPosition ?? cursor.state.openPosition,initialSteps,since);
               batch.push(...closed.filter(t => cursor.offset >= resumeAt || (t.endedAt ?? 0) >= since));
             }
           }

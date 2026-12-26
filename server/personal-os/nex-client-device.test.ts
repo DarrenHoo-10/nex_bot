@@ -1,8 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientDevice, consentScope, REFRESH_LEAD_MS } from "../../electron/nex-client-device.mjs";
+import { createClientNode } from "./client-node.ts";
+import { resolveTelemetryPaths } from "./node.ts";
 
 // Control of a computer follows its login: there is no pause, and a pause an earlier client
 // stored is dropped so that computer connects again after the update.
@@ -10,7 +13,7 @@ describe("ClientDevice control", () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
-  function setup(options: { machineId?: string; sessionRefreshed?: (next: unknown) => unknown } = {}) {
+  function setup(options: { machineId?: string; sessionRefreshed?: (next: unknown) => unknown; fixtureMode?: boolean; profileName?: string; getProtectedIdentities?: () => unknown[] } = {}) {
     const directory = mkdtempSync(path.join(os.tmpdir(), "nex-client-device-"));
     const safeStorage = { encryptString: (text: string) => Buffer.from(text, "utf8"), decryptString: (bytes: Buffer) => bytes.toString("utf8") };
     const session = { origin: "https://core.test", name: "测试电脑", token: "login-token", coreId: "core-1", sessionId: "session-1", expiresAt: Date.now() + 3_600_000 };
@@ -46,6 +49,10 @@ describe("ClientDevice control", () => {
     const { device, session, createNode, consentFile } = setup();
     await device.start(session);
     expect(createNode).toHaveBeenCalledTimes(1);
+    expect(createNode).toHaveBeenCalledWith(
+      expect.any(String), expect.any(Buffer), expect.any(Function), session.origin,
+      expect.objectContaining({ cliAgents: { nativeNex: true } }),
+    );
     expect(JSON.parse(readFileSync(consentFile, "utf8"))).toEqual({ allowed: true });
   });
 
@@ -67,5 +74,80 @@ describe("ClientDevice control", () => {
     const refreshCalls = request.mock.calls.filter(([, route]) => route === "/api/auth/refresh");
     expect(refreshCalls).toHaveLength(1);
     expect(sessionRefreshed).not.toHaveBeenCalled();
+  });
+
+  it("forwards protected identities, profileName, and fixtureMode into createNode and isolates collector/metrics in fixture mode (Stage 0 / P1-12)", async () => {
+    const getProtectedIdentities = () => [{ pid: 99999, bundleId: "com.nexbot.client" }];
+    const { device, session, createNode } = setup({
+      fixtureMode: true,
+      profileName: "fixture-alpha",
+      getProtectedIdentities,
+    });
+    await device.start(session);
+    expect(createNode).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(Buffer),
+      expect.any(Function),
+      session.origin,
+      expect.objectContaining({
+        fixtureMode: true,
+        cliAgents: true,
+        profileName: "fixture-alpha",
+        computer: expect.objectContaining({ getProtectedIdentities }),
+      }),
+    );
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nex-fixture-node-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    // Even if agent.metricsDir or TOKENDANCE_DATA_ROOT tries to escape, fixture mode keeps BOTH collector & bridge confined inside node dir (P1.11 / P1.12).
+    const runtime = createClientNode(dir, randomBytes(32), () => {}, undefined, {
+      autoConnect: false,
+      fixtureMode: true,
+      profileName: "fixture-alpha",
+      cliAgents: { metricsDir: path.join(os.homedir(), ".nexbot", "escape-attempt"), binary: null },
+    });
+    try {
+      runtime.node.syncBridge();
+      const expectedMetrics = path.join(dir, "node", "stream-metrics");
+      expect(runtime.node.collector.available()).toBe(false);
+      expect(runtime.node.collector.getCollectorDir()).toBe(path.join(dir, "node", "collector"));
+      expect(runtime.node.collector.getMetricsDir()).toBe(expectedMetrics);
+      expect(runtime.node.bridge?.streamMetricsDir()).toBe(expectedMetrics);
+    } finally {
+      await runtime.close();
+    }
+
+    // Custom TOKENDANCE_DATA_ROOT aligns collectorDir and stream-metrics identically for default profile (P1.11)
+    const customRoot = path.join(dir, "custom-td-root");
+    const resolvedEnv = resolveTelemetryPaths({
+      nodeDir: path.join(dir, "node"),
+      homedir: os.homedir(),
+      env: { TOKENDANCE_DATA_ROOT: customRoot },
+      fixtureMode: false,
+    });
+    expect(resolvedEnv.collectorDir).toBe(path.resolve(customRoot));
+    expect(resolvedEnv.metricsDir).toBe(path.join(path.resolve(customRoot), "stream-metrics"));
+
+    // Distinct custom profiles stay confined inside their own nodeDir even when TOKENDANCE_DATA_ROOT is set in env (P1.11)
+    const profileANode = path.join(dir, "profile-a", "node");
+    const profileBNode = path.join(dir, "profile-b", "node");
+    const resolvedA = resolveTelemetryPaths({
+      nodeDir: profileANode,
+      homedir: os.homedir(),
+      env: { TOKENDANCE_DATA_ROOT: customRoot },
+      profileName: "profile-a",
+      fixtureMode: false,
+    });
+    const resolvedB = resolveTelemetryPaths({
+      nodeDir: profileBNode,
+      homedir: os.homedir(),
+      env: { TOKENDANCE_DATA_ROOT: customRoot },
+      profileName: "profile-b",
+      fixtureMode: false,
+    });
+    expect(resolvedA.collectorDir).toBe(path.join(profileANode, "collector"));
+    expect(resolvedB.collectorDir).toBe(path.join(profileBNode, "collector"));
+    expect(resolvedA.metricsDir).toBe(path.join(profileANode, "stream-metrics"));
+    expect(resolvedB.metricsDir).toBe(path.join(profileBNode, "stream-metrics"));
   });
 });

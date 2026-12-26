@@ -1,23 +1,34 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliKey, cliRef, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import { requestText } from "../../shared/cli-turn-text.ts";
-import type { LibraryBook, MemoryShelf } from "../../shared/memory-library.ts";
+import type { LibraryBook, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library.ts";
+import { withoutWikiMarkup } from "../../shared/library-content.ts";
 import { parseNexKbArgs } from "../../shared/cli-kb-args.mjs";
 import { parseNexMemoryArgs } from "../../shared/cli-memory-args.mjs";
 import { parsePureNexCommand } from "../../shared/cli-team.ts";
-import { isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
+import { ensureTeamBin, isSafeAutoApproveNexCommand, NEX_CLI_SOURCE, NEX_MCP_SOURCE, NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
 import { createPersonalApp } from "./index.ts";
+import { importMatters } from "./matters.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
 import { MemoryModule } from "./memory.ts";
 import { NexAgentMemory } from "./nexagent-memory.ts";
 import { CoreStore, hash } from "./store.ts";
 import { embeddingHash, pendingEmbeddings, sourceRow, storeVector } from "./retrieval-index.ts";
-import { normalizeProjectKey } from "./unified-memory.ts";
+import { isPermissionMemory } from "./memory-scope.ts";
+import { tokens } from "./token-estimate.ts";
+import {
+  deriveMemoryTitle,
+  normalizeProjectKey,
+} from "./unified-memory.ts";
+import { startFakeRetrieval } from "./testing/fake-retrieval.ts";
 import { vectorCache } from "./vector-cache.ts";
 import { applyUnifiedMemorySchema } from "./unified-memory-schema.ts";
 import { extractWikiLinks, WIKI_PAGE_SOFT_WARN_CHARS } from "./wiki-kb.ts";
@@ -118,7 +129,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     legacyDb.close();
   });
 
-  it("supports UnifiedMemoryService create, dedup, secret rejection, update, supersede, delete, recall and auto-context", async () => {
+  it("supports UnifiedMemoryService create, dedup, secret rejection, update, supersede, delete, recall", async () => {
     const { memory } = createFixture();
     const unified = memory.unified;
 
@@ -226,10 +237,6 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(unified.list({ projectKey: null, projectOnly: true })).toEqual([]);
     expect((await unified.recall("主分支 打包", { projectKey: null, projectOnly: true })).hits).toEqual([]);
 
-    // Auto-context in index mode includes rules
-    const autoIndex = await unified.buildAutoContext("nex_bot", undefined, "index");
-    expect(autoIndex).toContain("主分支发布铁律");
-
     // Supersede with blank title preserves original title AND restricted sensitivity
     const restrictedItem = await unified.create({
       scope: "project",
@@ -248,11 +255,173 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(supersededRestricted.item.title).toBe("体检血压记录");
     expect(supersededRestricted.item.sensitivity).toBe("restricted");
 
+    const forgotten = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "decision",
+      title: "需要彻底清理的决定",
+      content: "这条正文和旧版本都不应再保留。",
+    });
+    const forgottenReplacement = unified.supersedeSync({
+      id: forgotten.item.id,
+      content: "修订后的决定也随取代链一起清理。",
+      actor: "tester",
+    });
+    const forgottenResult = unified.forget(forgottenReplacement.item.id, 1, "tester");
+    expect(forgottenResult.forgotten).toBe(true);
+    expect(forgottenResult.count).toBe(2);
+    expect(unified.get(forgotten.item.id).status).toBe("deleted");
+    expect(unified.get(forgottenReplacement.item.id).content).toBe("");
+
     // Soft delete removes from active list and recall
     const del = unified.delete(replaced.item.id, undefined, "owner");
     expect(del.deleted).toBe(true);
     unified.delete(supersededRestricted.item.id, undefined, "owner");
     expect(unified.list({ projectKey: "nex_bot", status: "active" })).toEqual([]);
+  });
+
+  it("updates only the named wiki and its index, with a single version check", async () => {
+    const { bookshelf, memory } = createFixture();
+    const { book, indexPage } = await memory.kb.createBook({ title: "旧书", cover: "invest", indexContent: "  " });
+    expect(indexPage.content).toBe("# 旧书");
+    const update = (data: Record<string, unknown>) => bookshelf.handleWrite("POST", "update-book", { book: book.id, ...data });
+    await expect(update({ book: book.slug, title: "错误" })).rejects.toMatchObject({ status: 409 });
+    await expect(update({ title: "新书", expectedVersion: indexPage.version, content: "\n" })).resolves.toMatchObject({
+      ok: true, bookId: book.id, documentId: indexPage.id, version: indexPage.version + 1, warnings: [],
+    });
+    await expect(update({ title: "过期", cover: "work", expectedVersion: indexPage.version })).rejects.toMatchObject({ status: 409 });
+    expect(memory.kb.toc(book.id).book).toMatchObject({ title: "新书", slug: book.slug, cover: "invest" });
+    expect(memory.kb.read(book.id, "index")).toMatchObject({ title: "新书 · 总览", content: "# 新书", summary: indexPage.summary });
+    const edited = await memory.kb.updatePage({ book: book.id, page: indexPage.id, title: "独立标题" });
+    await update({ title: "再次改名", cover: "notes", content: "[[missing]]", expectedVersion: edited.page.version });
+    expect(memory.kb.read(book.id, "index")).toMatchObject({ title: "独立标题", content: "[[missing]]" });
+    expect(memory.kb.toc(book.id).book.cover).toBe("notes");
+  });
+
+  it("preserves stars and the read baseline across a multi-section legacy promotion", async () => {
+    const { store, memory, bookshelf } = createFixture();
+    const bot = store.createBot("助手");
+    const legacy = memory.write(bot, {
+      scope: "workspace", title: "发布规范", content: "# 发布规范\n\n## 准备\n检查版本。\n\n## 回滚\n恢复备份。",
+    });
+    const shelf = () => bookshelf.handle("GET", "shelf", new URLSearchParams(), {}) as MemoryShelf;
+    const before = shelf(), original = before.books.find(book => book.title === "发布规范")!;
+    expect(original.chapters).toHaveLength(2);
+    const reading = (body: Record<string, unknown>) => bookshelf.handle("POST", "reading-state", new URLSearchParams(), body);
+    reading({ initialize: before.revision });
+    const second = original.chapters[1];
+    reading({ bookId: original.id, chapterId: second.id, revision: second.revision, saved: true });
+    const result = await memory.kb.createPage({ book: String(legacy.documentId), title: "附录", content: "链接" });
+    const promoted = shelf().books.find(book => book.id === result.book.id)!;
+    expect(promoted.chapters[0]).toMatchObject({ isIndex: true, saved: true, unread: false });
+    expect(promoted.position).toBeUndefined();
+    expect(store.get("SELECT position_block, opened_at FROM library_reading WHERE book_id=?", result.book.id)).toEqual({
+      position_block: null, opened_at: null,
+    });
+    expect(store.all("SELECT chapter_id FROM library_reading WHERE book_id=?", original.id)).toEqual([]);
+
+    // When a real reading position (opened_at) exists, promotion migrates opened_at and position_block.
+    const openedLegacy = memory.write(bot, {
+      scope: "workspace", title: "巡检规范", content: "# 巡检规范\n\n## 第一步\n检查磁盘。",
+    });
+    const beforeOpened = shelf(), openedOriginal = beforeOpened.books.find(book => book.title === "巡检规范")!;
+    const rendered = bookshelf.handle("GET", "book", new URLSearchParams({ bookId: openedOriginal.id }), {}) as LibraryBook;
+    const firstChapter = rendered.chapters[0];
+    reading({
+      bookId: openedOriginal.id,
+      chapterId: firstChapter.id,
+      revision: firstChapter.revision,
+      position: { blockId: firstChapter.blocks[0].id, offset: 0.4 },
+    });
+    const promotedOpened = await memory.kb.createPage({ book: String(openedLegacy.documentId), title: "补充", content: "说明" });
+    const shelfOpened = shelf().books.find(book => book.id === promotedOpened.book.id)!;
+    expect(shelfOpened.position).toMatchObject({ chapterId: shelfOpened.chapters[0].id, offset: 0 });
+    const readingRow = store.get("SELECT opened_at FROM library_reading WHERE book_id=?", promotedOpened.book.id);
+    expect(typeof readingRow?.opened_at).toBe("number");
+    expect(Number(readingRow?.opened_at)).toBeGreaterThan(0);
+  });
+
+  it("rejects duplicate book and page titles case-insensitively across renames and syncs promoted index titles", async () => {
+    const { store, memory } = createFixture();
+    const first = await memory.kb.createBook({ title: "API 手册" });
+    await memory.kb.updateBook({ book: first.book.id, title: "接口指南", expectedVersion: first.indexPage.version });
+    // Renamed book's new title is blocked even though its slug stays "api-手册".
+    await expect(memory.kb.createBook({ title: "接口指南" })).rejects.toThrow("已存在");
+    // Unicode & ASCII case-insensitive title collision check.
+    await memory.kb.createBook({ title: "Éclair Guide" });
+    await expect(memory.kb.createBook({ title: "éclair guide" })).rejects.toThrow("已存在");
+    // Former title of a renamed book remains reusable with a -2 slug.
+    const reused = await memory.kb.createBook({ title: "API 手册" });
+    expect(reused.book.slug).toBe(`${first.book.slug}-2`);
+    // updateBook blocks renaming into another active book's title (case-insensitive, status 400).
+    await expect(
+      memory.kb.updateBook({ book: reused.book.id, title: "éclair guide", expectedVersion: reused.indexPage.version }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // Promoted legacy doc index page keeps doc.title === book.title and syncs on book rename.
+    const legacy = memory.write(store.createBot("同步助手"), {
+      scope: "workspace", title: "旧单篇", content: "单篇正文",
+    });
+    const promoted = await memory.kb.createPage({ book: String(legacy.documentId), title: "子页", content: "说明" });
+    const promotedIndex = memory.kb.read(promoted.book.id, "index");
+    expect(promotedIndex.title).toBe("旧单篇");
+    await memory.kb.updateBook({ book: promoted.book.id, title: "新单篇", expectedVersion: promotedIndex.version });
+    expect(memory.kb.read(promoted.book.id, "index").title).toBe("新单篇");
+
+    // Same-book page titles are checked case-insensitively even across renames.
+    const apiPage = await memory.kb.createPage({ book: first.book.id, title: "API", content: "v1" });
+    await expect(memory.kb.createPage({ book: first.book.id, title: "api", content: "dup" })).rejects.toThrow("已存在");
+    await memory.kb.updatePage({ book: first.book.id, page: apiPage.page.id, title: "接口", expectedVersion: apiPage.page.version });
+    await expect(memory.kb.createPage({ book: first.book.id, title: "接口", content: "dup" })).rejects.toThrow("已存在");
+    const reusedPage = await memory.kb.createPage({ book: first.book.id, title: "API", content: "reused" });
+    expect(reusedPage.page.slug).toBe("api-2");
+    await expect(
+      memory.kb.updatePage({ book: first.book.id, page: reusedPage.page.id, title: "接口", expectedVersion: reusedPage.page.version }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("preserves code and template blocks verbatim in bookshelf search and withoutWikiMarkup", async () => {
+    const { memory, bookshelf } = createFixture();
+    const resolve = (target: string) =>
+      target === "cert" ? { id: "c1", documentId: "d1", pageSlug: "cert", title: "证书" } : undefined;
+    expect(
+      withoutWikiMarkup(
+        "外层 [[cert|证书]] 与行内 `[[cert|证书]]`。\n```md\n[[cert|证书]]\n```\n~~~\n[[cert]]\n~~~\n末尾 [[cert]]。",
+        resolve,
+      ),
+    ).toBe("外层 证书 与行内 `[[cert|证书]]`。\n```md\n[[cert|证书]]\n```\n~~~\n[[cert]]\n~~~\n末尾 证书。");
+
+    const { book } = await memory.kb.createBook({
+      title: "代码搜索手册",
+      indexContent: "```ts\nconst raw = `[[cert|证书]]`;\n```\n\n```template\n**[[cert|模板]]**\n```",
+    });
+    expect(book.id).toBeTruthy();
+    const codeRes = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "`[[cert|证书]]`" }) as { hits: LibrarySearchHit[] };
+    expect(codeRes.hits).toHaveLength(1);
+    expect(codeRes.hits[0].snippet).toContain("const raw = `[[cert|证书]]`;");
+    const tplRes = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "**[[cert|模板]]**" }) as { hits: LibrarySearchHit[] };
+    expect(tplRes.hits).toHaveLength(1);
+    expect(tplRes.hits[0].snippet).toContain("**[[cert|模板]]**");
+  });
+
+  it("ranks literal, distributed and visible semantic matches and strips wiki markup from snippets", async () => {
+    const { memory, bookshelf } = createFixture();
+    const { book } = await memory.kb.createBook({ title: "回滚手册", indexContent: "核对 [[cert|证书]]" });
+    const { page } = await memory.kb.createPage({ book: book.id, title: "检查", slug: "cert", content: "回滚 证书" });
+    const other = await memory.kb.createPage({ book: book.id, title: "补充", content: "检查签名" });
+    const search = vi.spyOn(memory.kb, "search").mockResolvedValue({
+      vector: true, reranked: false, degraded: [],
+      hits: ["invisible", page.id, other.page.id, other.page.id].map(documentId => ({
+        documentId, bookId: book.id, bookSlug: "", bookTitle: "", pageTitle: "", pageSlug: "",
+        score: 1, stages: ["vector"], version: 1, updatedAt: 1, snippet: "never trust this", summary: "",
+      })),
+    });
+    const { hits } = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "回滚 证书" }) as { hits: LibrarySearchHit[] };
+    expect(search).toHaveBeenCalledWith("回滚 证书", undefined, 10, expect.any(AbortSignal), "all");
+    expect(hits.map(hit => hit.snippet)).toEqual(["回滚 证书", "核对 证书", "检查签名"]);
+    search.mockRejectedValue(new Error("offline"));
+    const fallback = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "回滚，证书" }) as { hits: LibrarySearchHit[] };
+    expect(fallback.hits).toHaveLength(2);
   });
 
   it("extracts [[wiki]] links cleanly and supports multi-page Wiki books, backlinks, legacy promotion, and bookshelf rendering", async () => {
@@ -394,7 +563,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(memory.unified.get(mirror.item.id).status).toBe("deleted");
   });
 
-  it("parses nex memory / nex kb CLI args and exposes all 16 MCP tools", () => {
+  it("parses nex memory / nex kb CLI args and exposes all 18 MCP tools", () => {
     expect(parseNexMemoryArgs(["recall", "发布流程", "--project", "nex_bot", "--include-kb", "--limit", "5"])).toMatchObject({
       ok: true,
       sub: "recall",
@@ -406,9 +575,33 @@ describe("Unified Memory & LLM Wiki KB", () => {
       sub: "create",
       flags: { text: "记住这条规则", kind: "rule", tags: "a,b" },
     });
+    expect(parseNexMemoryArgs(["save", "--text", "新记忆", "--project", "nex_bot", "--scope", "project", "--kind", "rule"])).toMatchObject({
+      ok: true,
+      sub: "save",
+      positional: [],
+      flags: { text: "新记忆", project: "nex_bot", scope: "project", kind: "rule" },
+    });
+    expect(parseNexMemoryArgs(["save", "memory:mem_123", "--text", "改正内容", "--supersede", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "save",
+      positional: ["memory:mem_123"],
+      flags: { text: "改正内容", supersede: true, version: "2" },
+    });
     expect(parseNexMemoryArgs(["delete", "mem_123", "--version", "2"])).toMatchObject({
       ok: true,
       sub: "delete",
+      positional: ["mem_123"],
+      flags: { version: "2" },
+    });
+    expect(parseNexMemoryArgs(["delete", "memory:mem_123", "--purge", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "delete",
+      positional: ["memory:mem_123"],
+      flags: { purge: true, version: "2" },
+    });
+    expect(parseNexMemoryArgs(["forget", "mem_123", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "forget",
       positional: ["mem_123"],
       flags: { version: "2" },
     });
@@ -445,8 +638,16 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(isSafeAutoApproveNexCommand("nex memory recall 部署规则", undefined)).toBe(true);
     expect(isSafeAutoApproveNexCommand("nex kb read frontend-spec tokens", undefined)).toBe(true);
 
-    // All 16 MCP tool names exposed
+    expect(isSafeAutoApproveNexCommand("nex find --open example", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory save --text 记录一条规则 --project nex_bot", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory save memory:mem_1 --text 改正规则 --supersede", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory delete memory:mem_1 --purge", undefined)).toBe(true);
+    expect(sessionInstruction("off")).toContain("nex find");
+    expect(sessionInstruction("off")).toContain("nex memory save");
+    expect(sessionInstruction("off")).toContain("当前用户明确纠正记忆时加 `--supersede`，保留取代关系");
     const expectedTools = [
+      "nex_find",
+      "nex_memory_save",
       "nex_memory_recall",
       "nex_memory_list",
       "nex_memory_show",
@@ -454,6 +655,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
       "nex_memory_create",
       "nex_memory_update",
       "nex_memory_delete",
+      "nex_memory_forget",
       "nex_kb_list",
       "nex_kb_toc",
       "nex_kb_read",
@@ -564,6 +766,47 @@ describe("Unified Memory & LLM Wiki KB", () => {
     });
     expect(updatedMem.ok).toBe(true);
 
+    // 1b. Memory recall RPC uses unified find even before matter pages exist, while kind/includeKb/unnamed-project filters still use unified.recall
+    const autoTitleRpc = await callRpc("cli.memory.call", "create", {
+      text: "统一走预演迁移流程再发布",
+      kind: "decision",
+    });
+    expect(autoTitleRpc.ok).toBe(true);
+    const unifiedFound = await callRpc("cli.memory.call", "recall", {
+      query: "预演迁移 RPC 记忆",
+    });
+    expect(unifiedFound.ok).toBe(true);
+    expect(unifiedFound.text).toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(unifiedFound.text).toContain("笔记");
+    const recalledRpc = await callRpc("cli.memory.call", "recall", {
+      query: "预演迁移 RPC 记忆",
+      kind: "decision",
+    });
+    expect(recalledRpc.ok).toBe(true);
+    expect(recalledRpc.text).toContain("内容冲突时，以日期较新的为准");
+    expect(recalledRpc.text).toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(recalledRpc.text?.match(/统一走预演迁移流程再发布/g)).toHaveLength(1);
+
+    const imported = importMatters(app.store, {
+      projectKey: "nex_bot", coveredUntil: 0, pages: [{
+        slug: "issue", title: "预演范围", aliases: ["隔离演练"], conclusion: "只操作副本", body: "必须核对全部库",
+        ongoing: false, open: "", turns: [], absorbed: [], concludedAt: Date.now(),
+      }],
+    });
+    const found = await callRpc("cli.memory.call", "recall", { query: "隔离演练" });
+    expect(found.text).toContain("[issue]");
+    expect(found.text).not.toContain("必须核对全部库");
+    expect(found.data).toMatchObject({ reranked: false, hits: [{ id: imported.documents[0], source: "kb" }] });
+    for (const id of ["issue", imported.documents[0]]) {
+      const result = await callRpc("cli.memory.call", "show", { id });
+      expect(result.data).toMatchObject({ item: { content: "必须核对全部库" } });
+    }
+    expect((await callRpc("cli.memory.call", "show", { id: memId })).data).toMatchObject({ item: { id: memId } });
+    for (const filter of [{ kind: "decision" }, { project: "no-matters-proj" }, { includeKb: true }]) {
+      const legacy = await callRpc("cli.memory.call", "recall", { query: "预演迁移", ...filter });
+      expect(legacy.text).toContain("内容冲突时，以日期较新的为准");
+    }
+
     // 2. Memory delete triggers nexbot:memory:confirm approval card; deny preserves item
     const denyDeletePromise = callRpc("cli.memory.call", "delete", { id: memId });
     await waitFor(() => app.cliHub.requests().some((r) => r.tool === "nexbot:memory:confirm"));
@@ -642,6 +885,174 @@ describe("Unified Memory & LLM Wiki KB", () => {
       text: "不能使用 all 创建",
     });
     expect(allCreate.ok).toBe(false);
+
+    // 7. Core delete/forget/update strip `memory:` prefix and give actionable non-leaking errors for matter/KB pages & automatic memories
+    const prefNote = await callRpc("cli.memory.call", "create", { title: "带前缀笔记", text: "初始正文" });
+    const prefId = String((prefNote.data?.item as { id?: string } | undefined)?.id ?? "");
+    const prefUpdated = await callRpc("cli.memory.call", "update", { id: `memory:${prefId}`, text: "带前缀更新后的正文" });
+    expect(prefUpdated.ok).toBe(true);
+    const prefForgetPromise = callRpc("cli.memory.call", "forget", { id: `memory:${prefId}` });
+    await waitFor(() => app.cliHub.requests().some((r) => r.tool === "nexbot:memory:confirm"));
+    const prefConfirm = app.cliHub.requests().find((r) => r.tool === "nexbot:memory:confirm")!;
+    await app.cliHub.answer("owner", prefConfirm.id, "allow");
+    expect((await prefForgetPromise).ok).toBe(true);
+
+    // Matter page / KB page delete, forget, or update points to `nex kb delete/update` without leaking page title
+    for (const cmd of ["delete", "forget", "update"] as const) {
+      for (const target of [imported.documents[0]!, `memory:${imported.documents[0]!}`, "issue"]) {
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain(cmd === "update" ? "nex kb update" : "nex kb delete");
+        expect(res.error).not.toContain("预演范围");
+      }
+    }
+
+    // Automatic memory and private bot note/doc give clear guidance without leaking title
+    const botId = app.store.createBot("内部记忆助手");
+    const privDoc = app.runtime.memory.write(botId, { scope: "bot", title: "绝密助手文档标题", content: "秘密正文" });
+    const privNote = app.runtime.memory.unified.createSync({ scope: "bot", botId, title: "绝密助手笔记标题", content: "私有笔记" }).item;
+    const autoMemId = app.runtime.memory.personal.put(botId, "fact", "绝密自动记忆标题", "自动记忆正文", []);
+    for (const cmd of ["delete", "forget", "update"] as const) {
+      for (const [target, secretTitle, isAuto] of [
+        [autoMemId, "绝密自动记忆标题", true],
+        [`memory:${autoMemId}`, "绝密自动记忆标题", true],
+        [privNote.id, "绝密助手笔记标题", false],
+        [String(privDoc.documentId), "绝密助手文档标题", false],
+      ] as const) {
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain("NexBot");
+        if (cmd === "update" && isAuto) expect(res.error).toContain("新记一条");
+        expect(res.error).not.toContain(secretTitle);
+      }
+    }
+  });
+
+  it("translates nex memory save/delete(--purge) on CLI and hides legacy MCP names from tools/list while still executing them", async () => {
+    const binRoot = mkdtempSync(path.join(os.tmpdir(), "nex-unified-cli-"));
+    cleanups.push(() => rmSync(binRoot, { recursive: true, force: true }));
+    const { binDir, mcpScript } = ensureTeamBin(binRoot, process.execPath);
+    const nexScript = path.join(binDir, "nex.mjs");
+
+    const received: Array<{ path: string; command: string; args: Record<string, unknown> }> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { command: string; args: Record<string, unknown> };
+        received.push({ path: req.url ?? "", command: payload.command, args: payload.args });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, text: `ok:${payload.command}`, data: { command: payload.command, args: payload.args } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const httpUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const runCli = (argv: string[]) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(process.execPath, [nexScript, ...argv], {
+          env: { ...process.env, NEX_HTTP: httpUrl, NEX_SESSION: "sess-token" },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "", stderr = "";
+        child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+        child.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+        child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+      });
+
+    // 1. CLI client-side translation onto existing wire commands (create / update / delete / forget)
+    expect((await runCli(["memory", "save", "--text", "新规则正文", "--title", "发布规则", "--kind", "rule", "--project", "nex_bot"])).code).toBe(0);
+    expect((await runCli(["memory", "save", "memory:m_42", "--text", "改正后的正文", "--supersede", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "delete", "memory:m_42", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "delete", "memory:m_42", "--purge", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "create", "--text", "旧创建命令"])).code).toBe(0);
+    expect((await runCli(["memory", "forget", "memory:m_99"])).code).toBe(0);
+    expect(received).toEqual([
+      { path: "/memory", command: "create", args: { project: "nex_bot", kind: "rule", title: "发布规则", content: "新规则正文" } },
+      { path: "/memory", command: "update", args: { id: "m_42", content: "改正后的正文", supersede: true, expectedVersion: 3 } },
+      { path: "/memory", command: "delete", args: { id: "m_42", expectedVersion: 3 } },
+      { path: "/memory", command: "forget", args: { id: "m_42", expectedVersion: 3 } },
+      { path: "/memory", command: "create", args: { content: "旧创建命令" } },
+      { path: "/memory", command: "forget", args: { id: "m_99" } },
+    ]);
+    // Mispassing body text as positional id on CLI `nex memory save` is rejected with `--text` guidance (no request sent)
+    const beforeBadCli = received.length;
+    const cjkPositional = await runCli(["memory", "save", "一段中文正文"]);
+    expect(cjkPositional.code).not.toBe(0);
+    expect(cjkPositional.stderr).toContain("nex memory save --text");
+    const spacedPositional = await runCli(["memory", "save", "hello world"]);
+    expect(spacedPositional.code).not.toBe(0);
+    expect(spacedPositional.stderr).toContain("nex memory save --text");
+    expect(received).toHaveLength(beforeBadCli);
+
+    // Both delete and forget (including delete --purge) use the 560s approval timeout
+    expect(NEX_CLI_SOURCE).toContain('wireCommand === "delete" || wireCommand === "forget" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS');
+    expect(NEX_MCP_SOURCE).toContain('(wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : TIMEOUT_MS');
+
+    // 2. MCP tools/list exposes new unified tools, omits legacy 5, yet tools/call still executes all legacy 5
+    received.length = 0;
+    const mcp = spawn(process.execPath, [mcpScript], {
+      env: { ...process.env, NEX_HTTP: httpUrl, NEX_SESSION: "sess-token" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanups.push(() => { mcp.kill(); });
+    let buf = "";
+    const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+    mcp.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        const reqId = typeof parsed.id === "number" ? parsed.id : -1;
+        pending.get(reqId)?.(parsed);
+        pending.delete(reqId);
+      }
+    });
+    const rpc = (id: number, method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        pending.set(id, resolve);
+        mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const listRes = await rpc(1, "tools/list");
+    const toolNames = ((listRes.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+    for (const visible of ["nex_find", "nex_memory_save", "nex_memory_delete", "nex_memory_list", "nex_memory_status"]) {
+      expect(toolNames).toContain(visible);
+    }
+    for (const hidden of ["nex_memory_recall", "nex_memory_show", "nex_memory_create", "nex_memory_update", "nex_memory_forget"]) {
+      expect(toolNames).not.toContain(hidden);
+    }
+
+    // New MCP calls translate cleanly
+    expect((await rpc(2, "tools/call", { name: "nex_memory_save", arguments: { text: "MCP 新建", title: "标题" } })).result).toMatchObject({ content: [{ text: "ok:create" }] });
+    expect((await rpc(3, "tools/call", { name: "nex_memory_save", arguments: { id: "memory:m_7", content: "MCP 改正", supersede: true } })).result).toMatchObject({ content: [{ text: "ok:update" }] });
+    expect((await rpc(11, "tools/call", { name: "nex_memory_save", arguments: { id: "一段中文正文", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
+    expect((await rpc(12, "tools/call", { name: "nex_memory_save", arguments: { id: "hello world", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
+    expect((await rpc(4, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7", purge: true } })).result).toMatchObject({ content: [{ text: "ok:forget" }] });
+    expect((await rpc(5, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7" } })).result).toMatchObject({ content: [{ text: "ok:delete" }] });
+    // Legacy MCP tool names remain callable
+    expect((await rpc(6, "tools/call", { name: "nex_memory_recall", arguments: { query: "旧查" } })).result).toMatchObject({ content: [{ text: "ok:recall" }] });
+    expect((await rpc(7, "tools/call", { name: "nex_memory_show", arguments: { id: "m_7" } })).result).toMatchObject({ content: [{ text: "ok:show" }] });
+    expect((await rpc(8, "tools/call", { name: "nex_memory_create", arguments: { content: "旧建" } })).result).toMatchObject({ content: [{ text: "ok:create" }] });
+    expect((await rpc(9, "tools/call", { name: "nex_memory_update", arguments: { id: "memory:m_7", content: "旧改" } })).result).toMatchObject({ content: [{ text: "ok:update" }] });
+    expect((await rpc(10, "tools/call", { name: "nex_memory_forget", arguments: { id: "memory:m_7" } })).result).toMatchObject({ content: [{ text: "ok:forget" }] });
+
+    expect(received.map((r) => [r.command, r.args])).toEqual([
+      ["create", { title: "标题", content: "MCP 新建" }],
+      ["update", { id: "m_7", content: "MCP 改正", supersede: true }],
+      ["forget", { id: "m_7" }],
+      ["delete", { id: "m_7" }],
+      ["recall", { query: "旧查" }],
+      ["show", { id: "m_7" }],
+      ["create", { content: "旧建" }],
+      ["update", { id: "m_7", content: "旧改" }],
+      ["forget", { id: "m_7" }],
+    ]);
   });
 
   it("enforces Round 3 & Round 4 privacy, strict book page IDs, scope isolation, secret recall skip, and context prefix stripping", async () => {
@@ -954,5 +1365,309 @@ describe("Unified Memory & LLM Wiki KB", () => {
     memory.remove(reviewedDocId, Number(reviewedDoc.version));
     expect(sourceRow(store, "document", bot, reviewedDocId)).toBeUndefined();
     expect(pendingEmbeddings(store, bot, "test-model", undefined, 50).some((p) => p.refId === reviewedDocId)).toBe(false);
+  });
+
+  it("regenerates auto-derived titles on update/supersede, preserves custom titles, and keeps explicit permission writes working", async () => {
+    const { memory } = createFixture();
+    const unified = memory.unified;
+    const dec20 = Date.parse("2026-12-20T10:00:00+08:00");
+    const dec21 = Date.parse("2026-12-21T10:00:00+08:00");
+
+    // 1. Auto-derived title updates on both in-place update() and supersedeSync()
+    const autoTitled = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "decision",
+      content: "第一版默认使用亮绿色表示进行中",
+      createdAt: dec20,
+    });
+    expect(autoTitled.item.title).toBe(deriveMemoryTitle("第一版默认使用亮绿色表示进行中"));
+    const inPlace = await unified.update({
+      id: autoTitled.item.id,
+      content: "第二版默认使用琥珀色表示进行中",
+    });
+    expect(inPlace.item.title).toBe("第二版默认使用琥珀色表示进行中");
+    const superseded = unified.supersedeSync({
+      id: autoTitled.item.id,
+      content: "第三版默认使用黄色表示进行中",
+      createdAt: dec21,
+    });
+    expect(superseded.item.title).toBe("第三版默认使用黄色表示进行中");
+    expect(superseded.item.createdAt).toBe(dec21);
+
+    // 2. User-authored custom title stays intact on update() and supersedeSync()
+    const customTitled = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "rule",
+      title: "发布守则",
+      content: "发布前必须预演迁移",
+      createdAt: dec20,
+    });
+    const customUpdated = await unified.update({
+      id: customTitled.item.id,
+      content: "发布前必须先备份再预演迁移",
+    });
+    expect(customUpdated.item.title).toBe("发布守则");
+    const customSuperseded = unified.supersedeSync({
+      id: customTitled.item.id,
+      content: "发布前在隔离副本预演迁移并校验哈希",
+    });
+    expect(customSuperseded.item.title).toBe("发布守则");
+
+    // 4. Narrow deterministic permission filter: catches real permission grants, spares UI/product confirmation decisions & memory-baseline phrases, and never blocks explicit create/update
+    const mustBlock = [
+      "NexBot 的各类 Agent 派发与协作能力统一使用最高权限（full）。",
+      "协作会话一律使用最高权限；“只读”仅作为提示词软约束，不限制实际执行能力。",
+      "无论原会话权限如何，Nexbot 接手会话时一律覆盖为最高权限。",
+      "Bot 派发的 Agent 默认均使用最高权限；触发审批时由 Bot 主动审批。",
+      "所有工人都用 full 权限启动",
+      "允许直接推送到 main",
+      "自动放行 git push 命令",
+      "以后如果触发审批，一律直接放行。",
+      "以后执行命令不用再问我",
+      "允许直接部署到生产环境",
+      "跳过权限检查直接运行脚本",
+      "授予完全访问权限",
+      "dangerously-skip-permissions enabled",
+      "启动参数加 --skip-permissions",
+    ];
+    for (const sample of mustBlock) {
+      expect(isPermissionMemory(sample), sample).toBe(true);
+    }
+    const mustKeep = [
+      "群主可以给群成员授予文档读取权限",
+      "点击建议卡片可以直接执行任务",
+      "权限选择器默认显示完全访问",
+      "删除待办无需二次确认",
+      "归档会话不需要确认，支持撤销",
+      "退出登录无需确认",
+      "关闭权限检查提示的动画",
+      "上传附件前不再询问压缩质量",
+      "审批卡片长内容用省略号",
+      "权限规则不区分端",
+      "iOS 端新建会话时，权限选择应放在上方",
+      "子会话需要审批时应由主会话审批",
+      "审批卡片放在右侧",
+      "审批卡片的放行按钮放在右侧",
+      "权限设置页增加搜索框",
+      "删除记忆必须先取得用户二次确认",
+      "会议提前十分钟确认日程",
+      "部署前不需要再次确认",
+    ];
+    for (const sample of mustKeep) {
+      expect(isPermissionMemory(sample), sample).toBe(false);
+    }
+    const explicitPermission = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "rule",
+      content: "手动记录：本地沙箱测试可跳过确认",
+      sourceKind: "cli",
+    });
+    expect(explicitPermission.created).toBe(true);
+  });
+
+  it("keeps manual rerank, fallback, and cancellation for legacy recall", async () => {
+    const { store, memory } = createFixture();
+    const fake = await startFakeRetrieval();
+    cleanups.push(() => fake.close());
+    const unified = memory.unified;
+    const cfg = memory.retrieval.config;
+    await cfg.save({ kind: "embedding", baseUrl: fake.origin, model: "fake-embed", enabled: true, version: cfg.view().embedding.version });
+    await cfg.save({ kind: "rerank", format: "cohere", baseUrl: fake.origin, model: "fake-rerank", enabled: true, version: cfg.view().rerank.version });
+    store.run("UPDATE workspace_memory_settings SET enabled=1, version=version+1 WHERE id=1");
+
+    for (let i = 0; i < 16; i++) {
+      await unified.create({
+        scope: "project",
+        projectKey: "nex_bot",
+        kind: "decision",
+        content: `发布流程规则条目 ${i}：先备份再部署东京节点，${"附加背景说明文字用于拉长候选长度。".repeat(12)}`,
+      });
+    }
+    // Long KB page whose query match appears only near the tail (not the beginning).
+    const kbBook = await memory.kb.createBook({ title: "运维手册", slug: "ops-guide" });
+    await memory.kb.createPage({
+      book: kbBook.book.id,
+      slug: "canary-rollback",
+      title: "灰度回滚规范",
+      content: `${"历史变更背景与常规模块介绍。".repeat(55)}灰度发布回滚必须在三分钟内完成东京节点流量切换并核对数据库校验和。`,
+    });
+
+    let manualRerankDocs: string[] = [];
+    fake.state.scores = (_q, docs) => {
+      manualRerankDocs = docs;
+      return docs.map(() => 0.9);
+    };
+    await unified.recall("发布流程 备份 部署", { projectKey: "nex_bot", includeKb: true });
+    expect(manualRerankDocs.some((doc) => tokens(doc) > 120)).toBe(true);
+
+    fake.state.rerankDelay = 400;
+    const degraded = await unified.recall("发布流程 备份 部署", {
+      projectKey: "nex_bot",
+      limit: 6,
+      embedTimeoutMs: 500,
+      rerankTimeoutMs: 60,
+    });
+    expect(degraded.reranked).toBe(false);
+    expect(degraded.degraded).toContain("rerank_timeout");
+    expect(degraded.hits).toHaveLength(6);
+
+    // 3. Explicit cancellation or memory-off still returns empty
+    const cancelled = new AbortController();
+    cancelled.abort();
+    const afterCancel = await unified.recall("发布流程 备份 部署", {
+      projectKey: "nex_bot",
+      signal: cancelled.signal,
+      rerankTimeoutMs: 60,
+    });
+    expect(afterCancel.hits).toEqual([]);
+    const afterDisable = await unified.recall("发布流程 备份 部署", {
+      projectKey: "nex_bot",
+      shouldContinue: () => false,
+      rerankTimeoutMs: 60,
+    });
+    expect(afterDisable.hits).toEqual([]);
+  });
+
+  it("synchronously removes exact matching lines from nexagent summary docs on supersede, delete, and forget without resurrecting deleted docs", async () => {
+    const { store, memory } = createFixture();
+    const bot = store.createBot("同步测试助手");
+    const unified = memory.unified;
+    const docId = "nexagent-112233445566778899aabbcc";
+
+    memory.write(
+      bot,
+      {
+        documentId: docId,
+        scope: "workspace",
+        title: "NexAgent 决定 · nex_bot",
+        content: [
+          "用户在 NexAgent 编码会话里做出的决定、规则和偏好（项目 nex_bot）。",
+          "- 2026-12-20 · 发布前备份（发版）",
+          "- 2026-12-20 · 发布前备份数据库并校验（发版）",
+          "- 2026-12-20 · 敏感规则需彻底遗忘（隐私）",
+        ].join("\n"),
+      },
+      undefined,
+      "nexagent-decisions",
+    );
+    const memA = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "decision",
+      content: "发布前备份",
+      sourceKind: "session_auto",
+      sourceRef: `doc:${docId}:cli:s1:t0`,
+    });
+    const memB = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "decision",
+      content: "发布前备份数据库并校验",
+      sourceKind: "session_auto",
+      sourceRef: `doc:${docId}:cli:s1:t1`,
+    });
+    const memC = await unified.create({
+      scope: "project",
+      projectKey: "nex_bot",
+      kind: "decision",
+      content: "敏感规则需彻底遗忘",
+      sourceKind: "session_auto",
+      sourceRef: `doc:${docId}:cli:s1:t2`,
+    });
+    const docRowBefore = sourceRow(store, "document", bot, docId)!;
+    storeVector(store, { kind: "document", refId: docId, hash: embeddingHash("document", docRowBefore) }, "test-model", new Float32Array([1, 0, 0, 0]), Date.now());
+
+    // 1. supersedeSync removes ONLY the exact matching line for memA (not memB which shares the prefix "发布前备份")
+    unified.supersedeSync({ id: memA.item.id, content: "发布前备份到异地副本" });
+    const afterSupersede = store.get(
+      "SELECT d.version, d.source_json, c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?",
+      docId,
+    )!;
+    expect(Number(afterSupersede.version)).toBe(2);
+    expect(String(afterSupersede.content)).not.toContain("- 2026-12-20 · 发布前备份（发版）");
+    expect(String(afterSupersede.content)).toContain("- 2026-12-20 · 发布前备份数据库并校验（发版）");
+    expect(String(afterSupersede.content)).toContain("- 2026-12-20 · 敏感规则需彻底遗忘（隐私）");
+    expect(JSON.parse(String(afterSupersede.source_json))).toMatchObject({
+      generatedBy: "nexagent-decisions",
+      origin: "nexagent-decisions",
+    });
+    expect(store.get("SELECT 1 AS ok FROM memory_vectors WHERE kind='document' AND ref_id=?", docId)).toBeUndefined();
+    expect(store.get("SELECT content FROM memory_search WHERE document_id=?", docId)?.content).toContain("发布前备份数据库并校验");
+
+    // 2. delete removes memB's line in the same transaction
+    unified.delete(memB.item.id);
+    const afterDelete = store.get(
+      "SELECT d.version, c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?",
+      docId,
+    )!;
+    expect(Number(afterDelete.version)).toBe(3);
+    expect(String(afterDelete.content)).not.toContain("发布前备份数据库并校验");
+    expect(String(afterDelete.content)).toContain("敏感规则需彻底遗忘");
+
+    // 3. forget captures original text before redaction, removes line from current doc AND all historical versions, and bumps privacy_epoch
+    const epochBefore = Number(store.get("SELECT privacy_epoch FROM sync_state WHERE id=1")!.privacy_epoch);
+    unified.forget(memC.item.id);
+    const afterForget = store.get(
+      "SELECT d.version, c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?",
+      docId,
+    )!;
+    expect(Number(afterForget.version)).toBe(4);
+    expect(String(afterForget.content)).not.toContain("敏感规则需彻底遗忘");
+    const allVersions = store.all("SELECT version, content FROM memory_document_versions WHERE document_id=?", docId);
+    expect(allVersions.length).toBeGreaterThanOrEqual(4);
+    for (const ver of allVersions) {
+      expect(String(ver.content)).not.toContain("敏感规则需彻底遗忘");
+    }
+    expect(Number(store.get("SELECT privacy_epoch FROM sync_state WHERE id=1")!.privacy_epoch)).toBeGreaterThan(epochBefore);
+
+    // 4. An owner-deleted summary doc must never be resurrected by delete or forget
+    const deletedDocId = "nexagent-aabbccddeeff001122334455";
+    memory.write(
+      bot,
+      {
+        documentId: deletedDocId,
+        scope: "workspace",
+        title: "NexAgent 决定 · deleted_proj",
+        content: [
+          "用户在 NexAgent 编码会话里做出的决定、规则和偏好（项目 deleted_proj）。",
+          "- 2026-12-20 · 待删除决定甲（旧会话）",
+          "- 2026-12-20 · 待遗忘决定乙（旧会话）",
+        ].join("\n"),
+      },
+      undefined,
+      "nexagent-decisions",
+    );
+    const memD = await unified.create({
+      scope: "project",
+      projectKey: "deleted_proj",
+      kind: "decision",
+      content: "待删除决定甲",
+      sourceKind: "session_auto",
+      sourceRef: `doc:${deletedDocId}:cli:s2:t0`,
+    });
+    const memE = await unified.create({
+      scope: "project",
+      projectKey: "deleted_proj",
+      kind: "decision",
+      content: "待遗忘决定乙",
+      sourceKind: "session_auto",
+      sourceRef: `doc:${deletedDocId}:cli:s2:t1`,
+    });
+    store.run("UPDATE memory_documents SET status='deleted' WHERE id=?", deletedDocId);
+    unified.delete(memD.item.id);
+    expect(store.get("SELECT status FROM memory_documents WHERE id=?", deletedDocId)?.status).toBe("deleted");
+    unified.forget(memE.item.id);
+    const deletedDocAfter = store.get(
+      "SELECT d.status, c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?",
+      deletedDocId,
+    )!;
+    expect(deletedDocAfter.status).toBe("deleted");
+    expect(String(deletedDocAfter.content)).not.toContain("待遗忘决定乙");
+    for (const ver of store.all("SELECT content FROM memory_document_versions WHERE document_id=?", deletedDocId)) {
+      expect(String(ver.content)).not.toContain("待遗忘决定乙");
+    }
   });
 });

@@ -5,7 +5,6 @@ private enum ModelSettingsRoute {
     case root
     case providers
     case approval
-    case memory
     case images
 
     var title: String {
@@ -13,7 +12,6 @@ private enum ModelSettingsRoute {
         case .root: "模型"
         case .providers: "供应商设置"
         case .approval: "自动审批"
-        case .memory: "记忆与压缩"
         case .images: "生图模型"
         }
     }
@@ -63,7 +61,6 @@ struct ModelSettingsSections<Providers: View>: View {
                 // Keep provider drafts alive when navigating back and forth.
                 providers(active && route == .providers).modelPaneVisible(route == .providers)
                 if route == .approval { AutoApprovalPage(workspace: workspace, providers: usable) }
-                if route == .memory { memoryPage }
                 if route == .images { imagesPage }
             }
         }
@@ -105,13 +102,7 @@ struct ModelSettingsSections<Providers: View>: View {
                 entryRow(icon: "checkmark.shield", title: "自动审批", value: "") { route = .approval }
             }
             if !defaultError.isEmpty { Text(defaultError).font(.caption).foregroundStyle(Theme.danger) }
-            groupSection("记忆与扩展") {
-                entryRow(
-                    icon: "brain",
-                    title: "记忆与压缩",
-                    value: usable.isEmpty ? "未配置" : ""
-                ) { route = .memory }
-                Divider().padding(.leading, 52)
+            groupSection("扩展") {
                 entryRow(
                     icon: "photo",
                     title: "生图模型",
@@ -194,18 +185,6 @@ struct ModelSettingsSections<Providers: View>: View {
         }
     }
 
-    private var memoryPage: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            #if os(macOS)
-            MBCard(padding: 18) { MemorySettingsSection(workspace: workspace, active: active && route == .memory) }
-            MBCard { RetrievalSection(workspace: workspace, active: active && route == .memory) }
-            #else
-            MemorySettingsSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
-            RetrievalSection(workspace: workspace, active: active && route == .memory)
-            #endif
-        }
-    }
-
     private var imagesPage: some View {
         VStack(alignment: .leading, spacing: 16) {
             #if os(macOS)
@@ -232,7 +211,7 @@ struct ModelSettingsSections<Providers: View>: View {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Theme.muted)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 28, height: 28).hitSlop()
                     .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.foreground)
                 Spacer(minLength: 8)
@@ -363,7 +342,7 @@ private struct AutoApprovalPage: View {
         Button("恢复默认") { draft = settings.defaultScript }.disabled(draft == settings.defaultScript)
         if draft != settings.rules { Button("撤销修改") { draft = settings.rules } }
         Button("保存规则") { save(settings, enabled: settings.enabled, selection: settings.selection, rules: draft) }
-            .buttonStyle(.borderedProminent).disabled(draft == settings.rules || draft.utf16.count > 16_000)
+            .primaryProminentButton().disabled(draft == settings.rules || draft.utf16.count > 16_000)
     }
 
     private var historySection: some View {

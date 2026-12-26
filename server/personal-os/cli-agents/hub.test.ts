@@ -866,6 +866,24 @@ describe("transcript cache", () => {
 });
 
 describe("operations", () => {
+  it("dispatches only the selected engine, publishes the verified capability and refuses legacy executors", async () => {
+    const f = await fixture();
+    const cap = { ...CAP, engines: ["claude"], features: ["harnesses", "harnessInstall"] };
+    const device = await connectDevice(f, "install", { cap });
+    const old = await connectDevice(f, "install-old", { cap: { ...cap, features: ["harnesses"] } });
+    const harness = { engine: "codex", installed: true, version: "1.2.3", canUpgrade: true, running: 0 };
+    device.onOp = (message) => message.op === "harness_install"
+      ? { ok: true, result: { harness, capability: { ...cap, engines: ["claude", "codex"] } } }
+      : defaultOp(message);
+    const route = "cli-agents/harnesses/install";
+    expect((await f.call(route, { deviceId: old.id, engine: "codex" })).status).toBe(400);
+    expect(old.ops("harness_install")).toHaveLength(0);
+    expect((await f.call(route, { deviceId: device.id, engine: "zcode" })).status).toBe(400);
+    expect(await f.call(route, { deviceId: device.id, engine: "codex", url: "https://invalid.example" })).toEqual({ status: 200, data: harness });
+    expect(device.ops("harness_install").map(({ args }) => args)).toEqual([{ engine: "codex" }]);
+    expect(f.app.cliHub.list().devices.find((d) => d.id === device.id)?.cliAgents?.engines).toContain("codex");
+  });
+
   it.each([
     { engine: "claude", features: ["harnesses"], deadlineMs: 120_000 },
     { engine: "agy", features: ["harnesses", "harnessUpgrade5m"], deadlineMs: 300_000 },
@@ -881,6 +899,51 @@ describe("operations", () => {
     const upgrades = device.ops("harness_upgrade");
     expect(upgrades).toHaveLength(1);
     expect(parseCoreCliMessage(upgrades[0])).toMatchObject({ args: { engine }, deadlineMs });
+  });
+
+  it("passes an account's key to its computer and keeps it out of every record", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "keys", { cap: { ...CAP, features: ["accounts", "accountApi", "accountShell"] } });
+    const key = "sk-synthetic-000000000abcd";
+    const view = {
+      id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "",
+      status: "ok", api: { baseUrl: "https://glm.example.com", keyHint: "abcd", model: "glm-5" }, team: true,
+    };
+    device.onOp = (message) => message.op === "account_upsert" ? { ok: true, result: { account: view } }
+      : message.op === "account_shell_import" ? { ok: true, result: { accounts: [view] } } : defaultOp(message);
+    const input = { engine: "claude", name: "GLM", team: true, api: { baseUrl: "https://glm.example.com", key, model: "glm-5" } };
+    expect(await f.call("cli-agents/accounts/upsert", { deviceId: device.id, ...input })).toMatchObject({ status: 200, data: { account: view } });
+    expect(device.ops("account_upsert")[0].args).toEqual(input);
+    expect(JSON.stringify([
+      f.app.store.all("SELECT args_json FROM cli_agent_ops"), f.app.store.all("SELECT details_json FROM audit_records"),
+    ])).not.toContain(key);
+
+    expect((await f.call("cli-agents/accounts/shell-import", { deviceId: device.id, ids: ["a"] })).status).toBe(200);
+    expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toEqual({ accounts: [{ ...view, deviceId: device.id }], api: true, shell: true });
+  });
+
+  it("refuses an endpoint and key for a computer whose NexBot would drop them", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "old", { cap: { ...CAP, features: ["accounts"] } });
+    const answer = await f.call("cli-agents/accounts/upsert", { deviceId: device.id, engine: "claude", name: "GLM", api: { baseUrl: "https://glm.example.com", key: "sk-1" } });
+    expect(answer.status).not.toBe(200);
+    expect(device.ops("account_upsert")).toHaveLength(0);
+  });
+
+  it("ignores malformed cached api_json when loading accounts", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "corrupt-api", { cap: { ...CAP, features: ["accounts", "accountApi"] } });
+    device.send({
+      type: "cli.accounts",
+      accounts: [{
+        id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false,
+        continuationKey: "k", dirLabel: "", status: "ok", api: { baseUrl: "https://glm.example.com", keyHint: "abcd" },
+      }],
+    });
+    await until(() => f.app.cliHub.accounts(device.id).length === 1, "account stored");
+    f.app.store.run("UPDATE cli_agent_accounts SET api_json=? WHERE device_id=? AND account_id=?", "{bad-json", device.id, "acc_1");
+    expect(f.app.cliHub.accounts(device.id)).toMatchObject([{ id: "acc_1", name: "GLM" }]);
+    expect(f.app.cliHub.accounts(device.id)[0]?.api).toBeUndefined();
   });
 
   it("returns the device result and maps a device error to its code", async () => {
@@ -1417,7 +1480,7 @@ describe("summary", () => {
       const routes = new CliAgentRoutes(restarted,hub.store);
       const request = { method:"GET",pathname:"/api/cli-agents/timeline",owner:false,sessionId:"fixture",search:new URLSearchParams({from:"1",to:"2"}) };
       expect((await routes.handle(request))?.status).toBe(403);
-      for (const [method,path] of [["GET","summary-settings"],["PUT","summary-settings"],["GET","session-summary"]])
+      for (const [method,path] of [["GET","summary-settings"],["PUT","summary-settings"],["GET","session-summary"],["POST","harnesses/install"]])
         expect((await routes.handle({...request,method,pathname:"/api/cli-agents/"+path}))?.status).toBe(403);
       expect((await routes.handle({...request,owner:true}))?.status).toBe(200);
       expect((await routes.handle({...request,owner:true,search:new URLSearchParams()}))?.status).toBe(400);
@@ -1879,6 +1942,79 @@ describe("search, launch options and attachments", () => {
     }
   });
 
+  it("remembers each session's chosen effort across disconnects, restarts, continues, forks, and claude settings sends", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "effort-persist", { cap: { ...FULL, engines: ["claude", "agy"], forkEngines: ["claude"], features: [...FULL.features, "launchOptions", "claudeSettings"] } });
+    const deltas: Array<{ key: string; effort?: string }> = [];
+    const unsubscribe = f.app.cliHub.onList((delta) => {
+      for (const s of delta.upserts) deltas.push({ key: s.key, effort: s.effort });
+    });
+    try {
+      const agyId = "22222222-2222-4222-8222-222222222222";
+      const agyKey = keyOf(device, agyId, "agy");
+      device.onOp = (message) => message.op === "start" || message.op === "continue"
+        ? { ok: true, result: { ref: `agy:${agyId}` } }
+        : defaultOp(message);
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "agy", cwd: "C:/proj", effort: "xhigh" })).status).toBe(200);
+      // Even when the device row omits wire.effort (like agy/zcode), Core keeps and publishes the chosen effort.
+      device.sessions([wire(agyId, { engine: "agy", liveIn: "background", sendVia: "acp" })], { full: true });
+      await until(() => f.app.cliHub.session(agyKey) !== null, "agy listed");
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("xhigh");
+
+      // Continuing without a new effort inherits the persisted effort.
+      expect((await f.call("cli-agents/continue", { key: agyKey })).status).toBe(200);
+      expect(device.ops("continue").at(-1)!.args).toEqual({ ref: `agy:${agyId}`, effort: "xhigh" });
+
+      // Continuing with a new effort updates the view and emits a list delta.
+      expect((await f.call("cli-agents/continue", { key: agyKey, effort: "medium" })).status).toBe(200);
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("medium");
+      expect(deltas.at(-1)).toEqual({ key: agyKey, effort: "medium" });
+
+      // Transient discovery removal keeps persisted effort when the session reappears (matching sessionPermissions).
+      const agyRow = wire(agyId, { engine: "agy", liveIn: "background", sendVia: "acp" });
+      device.sessions([], { removes: [`agy:${agyId}`] });
+      await until(() => f.app.cliHub.session(agyKey) === null, "agy transiently removed");
+      device.sessions([agyRow]);
+      await until(() => f.app.cliHub.session(agyKey) !== null, "agy rediscovered");
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("medium");
+
+      // Claude sessions inherit effort on fork and record claudeSettings.effort from send.
+      const claudeKey = keyOf(device, "ce1");
+      device.onOp = (message) => message.op === "start"
+        ? { ok: true, result: { ref: message.args.forkFrom ? "claude:ce2" : "claude:ce1", terminal: "t" } }
+        : message.op === "send"
+          ? { ok: true, result: { turn: 1, started: true } }
+          : defaultOp(message);
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", effort: "max" })).status).toBe(200);
+      device.sessions([wire("ce1", { liveIn: "nexbot", terminal: "t" })]);
+      await until(() => f.app.cliHub.session(claudeKey) !== null, "claude listed");
+      expect(f.app.cliHub.session(claudeKey)?.effort).toBe("max");
+
+      expect((await f.call("cli-agents/start", { deviceId: device.id, engine: "claude", cwd: "C:/proj", forkFrom: claudeKey })).status).toBe(200);
+      expect(device.ops("start").at(-1)!.args).toEqual({ engine: "claude", cwd: "C:/proj", forkFrom: "claude:ce1", effort: "max" });
+
+      expect((await f.call("cli-agents/send", { key: claudeKey, text: "next", delivery: "send", clientMessageId: "m1", requestId: "r1", claudeSettings: { effort: "xhigh" } })).status).toBe(200);
+      expect(f.app.cliHub.session(claudeKey)?.effort).toBe("xhigh");
+
+      // Disconnecting the device does not erase Core's persisted effort.
+      device.kill();
+      await until(() => f.app.cliHub.session(agyKey)?.online === false, "offline");
+      expect(f.app.cliHub.session(agyKey)?.effort).toBe("medium");
+      expect(f.app.cliHub.session(claudeKey)?.effort).toBe("xhigh");
+
+      // Hydrating a fresh hub from the same SQLite store restores both persisted efforts.
+      const rehydrated = new CliAgentHub(f.app.store, f.app.cliHub.link, () => undefined);
+      try {
+        expect(rehydrated.session(agyKey)?.effort).toBe("medium");
+        expect(rehydrated.session(claudeKey)?.effort).toBe("xhigh");
+      } finally {
+        rehydrated.close();
+      }
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it("overrides the previous permission on desktop Antigravity takeover and keeps later manual changes", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "agy-desktop", { cap: { ...FULL, engines: ["agy"], features: [...FULL.features, "permissions", "permissionModes"] } });
@@ -1906,6 +2042,49 @@ describe("search, launch options and attachments", () => {
     await f.app.cliHub.continueSession(OWNER, key, { model: "gemini-fixture" });
     expect(device.ops("continue").at(-1)?.args.permissions).toBe("edits");
     await f.app.cliHub.send(OWNER, key, "next");
+    expect(device.ops("continue")).toHaveLength(4);
+  });
+
+  it("recovers a detached managed Windows Codex only before a human send and waits for the exact terminal", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "win-codex", { cap: { ...FULL, features: [...FULL.features, "permissions", "accounts"] } });
+    const hub = f.app.cliHub;
+    const key = keyOf(device, "lost", "codex");
+    const ref = "codex:lost";
+    const row = wire("lost", { engine: "codex", accountId: "acc1" });
+    f.app.store.run("UPDATE devices SET platform='windows' WHERE id=?", device.id);
+    device.sessions([row], { full: true });
+    await until(() => hub.session(key)?.state === "idle");
+    device.onOp = message => message.op === "continue"
+      ? { ok: false, error: { code: "open_elsewhere" } }
+      : { ok: false, error: { code: "not_in_terminal" } };
+    await expect(hub.send(OWNER, key, "unmanaged")).rejects.toMatchObject({ code: "not_in_terminal" });
+    f.app.store.insert("cli_agent_ops", {
+      id: "managed-start", device_id: device.id, session_key: key, op: "start",
+      args_json: JSON.stringify({ engine: "codex", cwd: row.cwd, permissions: "ask", accountId: "acc1" }),
+      status: "succeeded", created_by: OWNER, created_at: 1, finished_at: 2,
+    });
+    await expect(hub.send("bot:fixture", key, "automatic")).rejects.toMatchObject({ code: "not_in_terminal" });
+    await expect(hub.send(OWNER, key, "/compact")).rejects.toMatchObject({ code: "not_in_terminal" });
+    expect(device.ops("continue")).toHaveLength(0);
+    await expect(hub.send(OWNER, key, "blocked")).rejects.toMatchObject({ code: "open_elsewhere" });
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref, permissions: "ask", accountId: "acc1" });
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    await expect(hub.send(OWNER, key, "resume uncertain")).rejects.toMatchObject({ code: "hc_unavailable" });
+    device.onOp = () => ({ ok: true, result: { ref, terminal: "unconfirmed" } });
+    await expect(hub.send(OWNER, key, "no route")).rejects.toMatchObject({ code: "stopped" });
+    const before = device.ops("send").length;
+    expect(before).toBe(3);
+    device.onOp = message => {
+      if (message.op === "continue") {
+        device.sessions([{ ...row, liveIn: "nexbot", terminal: "new", sendVia: "terminal" }]);
+        return { ok: true, result: { ref, terminal: "new" } };
+      }
+      return defaultOp(message);
+    };
+    await hub.send(OWNER, key, "deliver once");
+    expect(device.ops("send").slice(before).map(message => message.args)).toEqual([{ ref, text: "deliver once" }]);
+    await hub.send(OWNER, key, "already attached");
     expect(device.ops("continue")).toHaveLength(4);
   });
 
@@ -1959,7 +2138,29 @@ describe("search, launch options and attachments", () => {
     await f.app.cliHub.continueSession("bot:fixture", keyOf(device, "app", "agy"));
     await f.app.cliHub.send("bot:fixture", keyOf(device, "app", "agy"), "hello");
     await f.app.cliHub.continueSession(OWNER, keyOf(device, "cli", "agy"));
-    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli" }]);
+    expect(device.ops("continue").map(message => message.args)).toEqual([{ ref: "agy:app" }, { ref: "agy:cli", permissions: "full" }]);
+  });
+
+  it("gives the user full access when a session without a recorded mode is resumed, and keeps a recorded one", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "unrecorded", { cap: { ...FULL, features: [...FULL.features, "permissions"] } });
+    device.sessions([
+      wire("outside", { state: "stopped" }), wire("automated", { state: "stopped" }), wire("chosen", { state: "stopped" }),
+      wire("live", { liveIn: "nexbot", terminal: "t" }), wire("busy", { state: "running", liveIn: "terminal" }),
+    ], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 5);
+    device.onOp = message => message.op === "continue" ? { ok: true, result: { ref: message.args.ref, terminal: "t" } } : defaultOp(message);
+    const resumed = async (actor: string, id: string, launch = {}) => {
+      await f.app.cliHub.continueSession(actor, keyOf(device, id), launch);
+      return device.ops("continue").at(-1)!.args.permissions;
+    };
+    expect(await resumed(OWNER, "outside")).toBe("full");
+    expect(f.app.cliHub.session(keyOf(device, "outside"))?.permissions).toBe("full");
+    expect(await resumed("bot:fixture", "automated")).toBeUndefined();
+    await resumed(OWNER, "chosen", { permissions: "ask" });
+    expect(await resumed(OWNER, "chosen")).toBe("ask");
+    expect(await resumed(OWNER, "live")).toBeUndefined();
+    expect(await resumed(OWNER, "busy")).toBeUndefined();
   });
 
   it.each(["snapshot", "delta"])("restores Antigravity full access after a %s temporarily drops the session", async (inventory) => {
@@ -2269,5 +2470,90 @@ describe("search, launch options and attachments", () => {
       await expect(f.app.cliHub.continueSession(actor, sessionKey, { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
       await expect(f.app.cliHub.start(actor, device.id, "claude", "C:/proj", "claude:s1", { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
     }
+  });
+
+  it("injects auto-context using start cwd even before cli.sessions lands, bounds wait to 1500ms, and logs sanitized timeout reason", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "auto-ctx-dev");
+    device.onOp = (message) => {
+      if (message.op === "start") return { ok: true, result: { ref: "claude:fresh-1", terminal: "t1", cwd: "C:/work/nex_bot" } };
+      if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+      return defaultOp(message);
+    };
+    const seenCwds: string[] = [];
+    f.app.cliHub.setAutoContextProvider(async (cwd) => {
+      seenCwds.push(cwd);
+      return "## NexBot 自动召回记忆（nex_bot）\n- [decision]（2026-12-20 id v1）：先备份再发布";
+    });
+    // Start returns ref without sending cli.sessions yet -> sessionRow is missing, start cwd fallback still injects.
+    const started = await f.app.cliHub.start("owner", device.id, "claude", "C:/work/nex_bot");
+    expect(f.app.cliHub.session(started.key)).toBeNull();
+    await f.app.cliHub.send("owner", started.key, "检查部署流程");
+    expect(seenCwds).toEqual(["C:/work/nex_bot"]);
+    const firstSendText = String(device.ops("send").at(-1)?.args?.text ?? "");
+    expect(firstSendText).toContain("<nexbot-memory-context>");
+    expect(firstSendText).toContain("先备份再发布");
+    expect(firstSendText).toContain("检查部署流程");
+
+    // Hanging provider is bounded to 1500ms, sends original text, and logs one sanitized line.
+    device.onOp = (message) => {
+      if (message.op === "start") return { ok: true, result: { ref: "claude:fresh-2", terminal: "t2", cwd: "C:/work/nex_bot" } };
+      if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+      return defaultOp(message);
+    };
+    f.app.cliHub.setAutoContextProvider((_cwd, _prompt, signal) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(""), { once: true });
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const slow = await f.app.cliHub.start("owner", device.id, "claude", "C:/work/nex_bot");
+      const t0 = Date.now();
+      await f.app.cliHub.send("owner", slow.key, "PRIVATE-USER-PROMPT-42");
+      expect(Date.now() - t0).toBeLessThan(2500);
+      expect(device.ops("send").at(-1)?.args?.text).toBe("PRIVATE-USER-PROMPT-42");
+      const logged = warn.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(logged).toContain("[memory-auto-context] timeout");
+      expect(logged).not.toContain("PRIVATE-USER-PROMPT-42");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("tracks per-session current-link sync freshness across reconnect and notifies onSessionsSynced even when rows are unchanged", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "sync-fresh-dev");
+    const key = keyOf(device, "s1");
+    const syncedDevices: string[] = [];
+    const seenSyncedInList: boolean[] = [];
+    cleanups.push(f.app.cliHub.onSessionsSynced((deviceId) => syncedDevices.push(deviceId)));
+    cleanups.push(f.app.cliHub.onList((delta) => {
+      if (delta.upserts.some((u) => u.key === key)) {
+        seenSyncedInList.push(f.app.cliHub.isSessionsSynced(device.id));
+      }
+    }));
+
+    device.sessions([wire("s1", { state: "idle" })], { full: true });
+    await until(() => syncedDevices.length === 1, "initial full sync notified");
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(true);
+    expect(seenSyncedInList.at(-1)).toBe(true);
+
+    device.kill();
+    await until(() => !f.app.cliHub.isDeviceOnline(device.id), "offline");
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(false);
+
+    // Reconnect: before the device sends fresh `cli.sessions`, cached DB row is online but NOT fresh on the current link.
+    const reconnected = await dial(
+      f.app.origin.replace("http:", "ws:"),
+      { deviceId: device.id, token: device.token },
+      CAP,
+      "sync-fresh-dev",
+    );
+    expect(f.app.cliHub.session(key)?.online).toBe(true);
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(false);
+
+    // Sending an identical `full: true` snapshot (zero DB column diff) still marks session fresh and triggers `onSessionsSynced`.
+    reconnected.sessions([wire("s1", { state: "idle" })], { full: true });
+    await until(() => syncedDevices.length === 2, "reconnect full sync notified without column diff");
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(true);
   });
 });

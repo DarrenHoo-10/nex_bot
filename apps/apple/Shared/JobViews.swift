@@ -518,7 +518,7 @@ struct JobDetailView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.firstCreatedBotID), size: 26)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(job?.title ?? "后台任务")
@@ -613,7 +613,7 @@ struct JobDetailView: View {
         case .assistant(let progress, let question):
             HStack(alignment: .bottom, spacing: 8) {
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.firstCreatedBotID), size: 26)
                         .padding(.bottom, 18)
                 } else {
                     Color.clear.frame(width: 26, height: 1)
@@ -652,7 +652,7 @@ struct JobDetailView: View {
         let streaming = detail?.streaming ?? ""
         return HStack(alignment: .bottom, spacing: 8) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), state: .working, size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.firstCreatedBotID), state: .working, size: 26)
                     .padding(.bottom, 16)
             } else {
                 Color.clear.frame(width: 26, height: 1)
@@ -727,7 +727,7 @@ struct JobDetailView: View {
                         else { Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)) }
                     }
                     .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 34, height: 34).hitSlop()
                     .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                 }
                 .buttonStyle(.plain)

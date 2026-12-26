@@ -2,7 +2,7 @@ import { useEffect, useState, type ClipboardEvent } from "react";
 import { ArrowUpRight, Check, Copy, Plus, RefreshCw } from "lucide-react";
 import { Select } from "./ui";
 import { userErrorText } from "../lib/http-errors";
-import wecomLogo from "./assets/wecom-logo.svg";
+import wecomLogo from "./assets/wecom.png";
 import { wecomApi, type State, type WecomAppView } from "./api";
 
 const WECOM_CONSOLE_URL = "https://work.weixin.qq.com/wework_admin/frame#apps";

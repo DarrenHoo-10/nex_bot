@@ -38,20 +38,32 @@ struct GmailCatalogButton: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: open) {
-                ConnectorAppLabel(name: "Gmail", description: "搜索和读取邮件",
-                                  status: direct ? nil : .accounts(accounts, available: available),
-                                  count: accounts.isEmpty ? nil : "\(accounts.count) 个账户") { GmailMark(size: 36) }
-            }.buttonStyle(.plain).accessibilityIdentifier("gmail-catalog")
-            if direct {
-                VStack(alignment: .leading, spacing: 6) {
-                    Divider()
-                    if authorization.authorizationURL == nil { connectButton }
-                    status
-                }.padding(.horizontal, 14).padding(.bottom, 9)
+            ConnectorCatalogRow(
+                name: "Gmail",
+                description: "搜索和读取邮件",
+                connected: !accounts.isEmpty,
+                status: .accounts(accounts, available: available),
+                count: accounts.isEmpty ? nil : "\(accounts.count) 个账户",
+                accessibilityID: "gmail-catalog",
+                open: open,
+                mark: { GmailMark(size: 40) },
+                trailing: {
+                    if direct {
+                        if authorization.authorizationURL == nil {
+                            connectButton
+                        }
+                    } else if !available {
+                        ConnectorStatusPill(text: "暂不可用", status: ConnectorCatalogStatus(label: "暂不可用"))
+                    }
+                }
+            )
+            if direct && (authorization.authorizationURL != nil || authorization.error != nil) {
+                status
+                    .padding(.leading, 66)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
             }
         }
-        .modifier(ConnectorCatalogCard())
         .task(id: "\(authorization.attempt?.id ?? "")-\(scenePhase == .active)") {
             if scenePhase == .active { await authorization.waitForCompletion() }
         }
@@ -59,17 +71,10 @@ struct GmailCatalogButton: View {
     }
 
     private var connectButton: some View {
-        Button {
+        ConnectorConnectPill(title: authorization.starting ? "准备中…" : "连接", busy: authorization.starting, disabled: authorization.busy) {
             Task { if let url = await authorization.start() { launch(url) } }
-        } label: {
-            HStack(spacing: 6) {
-                if authorization.starting { ProgressView().controlSize(.small) }
-                Text(authorization.starting ? "准备连接…" : "连接")
-            }
-            .font(.subheadline.weight(.medium)).foregroundStyle(Theme.brandInk)
-            .padding(.horizontal, 12).padding(.vertical, 6).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
         }
-        .buttonStyle(.plain).disabled(authorization.busy).accessibilityIdentifier("gmail-catalog-connect")
+        .accessibilityIdentifier("gmail-catalog-connect")
     }
 
     @ViewBuilder private var status: some View {
@@ -83,10 +88,13 @@ struct GmailCatalogButton: View {
                 HStack(spacing: 14) { waiting; Spacer(minLength: 8); actions }
                 VStack(alignment: .leading, spacing: 8) { waiting; actions }
             }
-            .font(.subheadline).buttonStyle(.borderless)
+            .font(.caption).buttonStyle(.borderless)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .accessibilityIdentifier("gmail-catalog-authorizing")
         } else if let message = authorization.error {
-            Text(message).font(Theme.font(13)).foregroundStyle(Theme.danger)
+            Text(message).font(Theme.font(12)).foregroundStyle(Theme.danger)
                 .accessibilityIdentifier("gmail-catalog-feedback")
         }
     }

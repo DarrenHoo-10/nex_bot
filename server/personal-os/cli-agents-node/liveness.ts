@@ -168,6 +168,29 @@ export interface CodexWriterOptions {
   now?: number;
   /** how recent a rollout write counts as an active writer */
   recentMs?: number;
+  platform?: NodeJS.Platform;
+  rolloutMtimeMs?: number;
+}
+
+const WINDOWS_LOCK_START_TTL_MS = 30_000;
+
+/** A readable Windows lock can outlive its owner. Batch only the live PID
+ * candidates, then re-read the locks after the asynchronous process lookup. */
+export async function warmWindowsCodexLocks(home: string, ids: Iterable<string>, run?: CommandRunner): Promise<void> {
+  const pids: number[] = [];
+  for (const id of ids) {
+    const pid = codexWriterPid(home, id);
+    if (pid !== null) pids.push(pid);
+  }
+  if (pids.length) await processStartTimes(pids, { platform: "win32", run, timeoutMs: 2500, ttlMs: WINDOWS_LOCK_START_TTL_MS });
+}
+
+function reusedWindowsPid(pid: number, lock: string, now: number): boolean {
+  const start = startCache.get(`win32:${pid}`);
+  if (!start?.value || now - start.at > WINDOWS_LOCK_START_TTL_MS || !/^\d{18}$/.test(start.value)) return false;
+  // FILETIME is in 100 ns intervals since 1601. Allow for filesystem rounding.
+  const startedMs = Number(BigInt(start.value) / 10_000n) - 11_644_473_600_000;
+  return startedMs <= now + 2000 && startedMs > statSync(lock).mtimeMs + 2000;
 }
 
 /** Best effort: a writer lock file `thread-writer-locks/<id>.lock` whose
@@ -178,18 +201,22 @@ export function codexWriter(home: string, threadId: string, options: CodexWriter
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(threadId)) return "unknown";
   const now = options.now ?? Date.now();
   const recentMs = options.recentMs ?? 60_000;
+  const windows = (options.platform ?? process.platform) === "win32";
   const locks = path.join(home, "thread-writer-locks");
   try {
     const lock = path.join(locks, `${threadId}.lock`);
     if (existsSync(lock)) {
       const pid = lockPid(lock);
       if (pid === null) return statSync(lock).mtimeMs > now - 10 * 60_000 ? "yes" : "unknown";
-      return isPidAlive(pid) ? "yes" : "no";
+      if (!isPidAlive(pid)) return "no";
+      if (!windows || !reusedWindowsPid(pid, lock, now)) return "yes";
+      // A stale PID does not rule out a new writer updating the rollout.
+      if (options.rolloutMtimeMs !== undefined) return options.rolloutMtimeMs >= now - recentMs ? "yes" : "no";
     }
   } catch (error) {
     // On Windows Codex holds this file with an exclusive handle. A stale lock
     // can be read, but reading a held one fails with a sharing violation (EBUSY).
-    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EBUSY") return "yes";
+    if (windows && (error as NodeJS.ErrnoException).code === "EBUSY") return "yes";
     return "unknown";
   }
   try {
@@ -198,6 +225,22 @@ export function codexWriter(home: string, threadId: string, options: CodexWriter
     return "unknown";
   }
   return existsSync(locks) ? "no" : "unknown";
+}
+
+/** Best-effort live owner PID from `thread-writer-locks/<id>.lock`, or null when absent,
+ * exclusively locked (Windows EBUSY), unreadable, or dead. Device-only; never sent to Core. */
+export function codexWriterPid(home: string, threadId: string): number | null {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(threadId)) return null;
+  const lock = path.join(home, "thread-writer-locks", `${threadId}.lock`);
+  try {
+    if (!existsSync(lock)) return null;
+    const pid = lockPid(lock);
+    if (pid === null || !Number.isInteger(pid) || pid <= 1) return null;
+    if (process.platform === "win32" && reusedWindowsPid(pid, lock, Date.now())) return null;
+    return isPidAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
 }
 
 function lockPid(file: string): number | null {

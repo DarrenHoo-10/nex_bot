@@ -1,10 +1,11 @@
 // Assistant broker tools for Agent sessions: cli.list, cli.read, cli.start,
 // cli.send, cli.interrupt, cli.review and cli.approve. The bot is the actor, so the
 // same device checks, operation records and audit rows as the web client apply.
-// The dispatches a titled cli.send opens are kept in bot-links.ts; every Agent may drive every session.
+// The dispatches a titled cli.send opens are kept in bot-links.ts; native group sessions stay scoped to the group.
 import { createHash } from "node:crypto";
-import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, parseCliKey, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
-import { emptyDispatchDefaults, isDispatchConfigEmpty, resolveDispatchCandidates } from "../../../shared/cli-dispatch.ts";
+import { BOT_TEAM_LEAD_ROLE, type BotTeamRole } from "../../../shared/bot-collaboration.ts";
+import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, parseCliKey, stripLeadingMemoryContext, unwrapPastedContent, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
+import { emptyDispatchDefaults, isDispatchConfigEmpty, resolveDispatchCandidates, resolveDispatchConfig, validateDispatchTeam } from "../../../shared/cli-dispatch.ts";
 import { CLI_IMAGE_MAX_BYTES, CLI_VIDEO_MAX_BYTES, cliImageReference, cliMediaMime, mapCliImageLinks } from "../../../shared/cli-images.ts";
 import { formatNativeChannelHint, resolveNativeChannelContext } from "../channel-tasks.ts";
 import type { ChatFiles } from "../chat-files.ts";
@@ -15,6 +16,8 @@ import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts"
 import { AUTOMATION_PAUSED_ERROR, CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
+import { askForShots, newShotsDir, shotsReminder, shotsRequest, wantsShots } from "./dispatch-shots.ts";
+import type { CliAgentTeamScheduler } from "./team.ts";
 import { MAX_CLI_ATTACHMENTS, isCliToolAction, normalizeCliAttachmentIds, validateCliToolArgs } from "./tool-args.ts";
 
 export { CLI_TOOL_ACTIONS, cliToolDevice, isCliToolAction, validateCliToolArgs, type CliToolAction } from "./tool-args.ts";
@@ -131,6 +134,22 @@ function failure(error: unknown, mutating: boolean) {
   throw error;
 }
 
+function teamInstructions(workers: BotTeamRole[]): string {
+  const assignments = workers.length
+    ? ["请用协作模式（nex）派给下列 Agent：", ...workers.map(({ role, engine, model, effort }) =>
+      `- 角色 ${role}，引擎 ${engine}，模型 ${model || "默认"}，强度 ${effort || "默认"}`)].join("\n")
+    : "请用协作模式（nex）自行安排 Agent 分工实现和审查。";
+  const reviewer = workers.find(w => w.role === "审查") ?? workers.find(w => /审查|评审|复核|review/i.test(w.role));
+  const intro = `\n\n你负责带队和把关。${assignments}\n`;
+  if (workers.length && !reviewer) return intro + "完成后自己核对再汇报。";
+  const flags = [
+    "--review", reviewer?.engine ?? "<审查引擎>",
+    ...(reviewer?.model ? ["--review-model", reviewer.model] : []),
+    ...(reviewer?.effort ? ["--review-effort", reviewer.effort] : []),
+  ].join(" ");
+  return `${intro}每个实现类任务必须用 nex start 并带 ${flags}。调度器把问题退回原来的工人改，改完由同一个审查工人复审，无需另派审查者。满轮或审查无法进行时按通知用 nex decide 裁决。全部验收后自己核对再用 nex done 汇报。`;
+}
+
 /** The executor the runtime calls for an approved (or never dangerous) cli.* call. */
 export function cliToolExecutor(
   hub: CliAgentHub,
@@ -139,14 +158,22 @@ export function cliToolExecutor(
   guard?: CliInputGuard,
   defaults?: CliDispatchDefaultsStore,
   media?: CliToolMedia,
+  teams?: Pick<CliAgentTeamScheduler, "assertBotTeam">,
+  status?: (taskId: string, args: Record<string, unknown>) => unknown,
 ) {
   return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
     validateCliToolArgs(action, args);
+    if (action === "cli.status") return status?.(String(call.task_id), args) ?? { dispatches: [] };
+    const group = links?.checkScope(call, args);
     const botId = String(call.bot_id);
     const actor = `bot:${botId}`;
     const detail = { botId, toolCallId: String(call.id) };
+    const checkTeam = (deviceId: string, engine: CliEngine, workers?: BotTeamRole[], key?: string) => {
+      if (!teams) throw new Error("未配置协作派活");
+      teams.assertBotTeam(deviceId, engine, workers, key);
+    };
     const assertNotPaused = () => {
       if (hub.automationPaused?.()) throw new CliOpError("paused", AUTOMATION_PAUSED_ERROR);
     };
@@ -162,18 +189,16 @@ export function cliToolExecutor(
         const { devices, sessions } = hub.list();
         const only = typeof args.deviceId === "string" ? args.deviceId : undefined;
         const visible = sessions.filter((session) => !session.hidden && (!only || session.deviceId === only));
-        // Every Agent sees every session, with the open dispatch on it (who sent it) if any.
-        const entries = links ? links.listFor(visible) : visible.map((session) => ({ session, dispatch: undefined }));
+        // Scope before pagination so neither counts nor titles disclose other sessions.
+        const entries = links ? links.listFor(visible, group ? String(group.group_id) : undefined) : visible.map((session) => ({ session, dispatch: undefined }));
         const allDefaults = defaults?.get();
-        const activeDefaults = allDefaults
-          ? (allDefaults.bots[botId] && !isDispatchConfigEmpty(allDefaults.bots[botId]) ? allDefaults.bots[botId] : allDefaults.global)
-          : null;
+        const activeDefaults = allDefaults && resolveDispatchConfig(allDefaults, botId);
         return {
           devices: devices.filter((device) => !only || device.id === only).map((device) => ({ id: device.id, name: device.name, online: device.online, engines: device.cliAgents?.engines ?? [] })),
           ...(activeDefaults && !isDispatchConfigEmpty(activeDefaults) ? { defaults: activeDefaults } : {}),
           sessions: entries.slice(0, LIST_MAX).map(({ session, dispatch }) => ({
             key: session.key, deviceId: session.deviceId, engine: session.engine, title: cut(session.title, 120).text, cwd: session.cwd,
-            state: session.state, ...(session.waitingFor ? { waitingFor: cut(session.waitingFor, 200).text } : {}), ...(session.liveIn ? { liveIn: session.liveIn } : {}),
+            state: session.state, ...(!group && session.waitingFor ? { waitingFor: cut(session.waitingFor, 200).text } : {}), ...(session.liveIn ? { liveIn: session.liveIn } : {}),
             online: session.online, lastActivityAt: session.lastActivityAt,
             ...(dispatch ? { dispatch: { ...dispatch, title: cut(dispatch.title, 120).text } } : {}),
           })),
@@ -183,14 +208,26 @@ export function cliToolExecutor(
       if (action === "cli.read") {
         const key = String(args.key);
         if (!hub.session(key)) throw new CliOpError("not_found");
-        return readView(await hub.items(actor, key, typeof args.before === "string" ? args.before : undefined));
+        const page = await hub.items(actor, key, typeof args.before === "string" ? args.before : undefined);
+        if (!group) return readView(page);
+        links?.checkScope(call, args);
+        // The group may have been local-only when a session received private
+        // automatic context. Never copy that envelope into its fixed conversation.
+        return readView({ ...page, items: page.items.map(item => item.kind === "user"
+          ? { ...item, text: stripLeadingMemoryContext(unwrapPastedContent(item.text)) } : item) });
       }
       if (action === "cli.start") {
         assertNotPaused();
+        const onStart = group && links ? (opId: string) => links.bindGroupStart(call, args, opId) : undefined;
         const rawCwd = String(args.cwd);
         if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
         const cwd = normalizeCwd(rawCwd);
-        const candidates = resolveDispatchCandidates(defaults?.get() ?? emptyDispatchDefaults(), botId, {
+        const settings = defaults?.get() ?? emptyDispatchDefaults();
+        const lead = args.team === true && args.engine === undefined
+          ? resolveDispatchConfig(settings, botId).team?.find(member => member.role === BOT_TEAM_LEAD_ROLE)
+          : undefined;
+        const candidates = resolveDispatchCandidates(settings, botId, {
+          ...(lead && { engine: lead.engine, model: lead.model, effort: lead.effort }),
           ...(typeof args.deviceId === "string" && args.deviceId.trim() ? { deviceId: args.deviceId.trim() } : {}),
           ...(args.engine !== undefined ? { engine: args.engine as CliEngine } : {}),
           ...(typeof args.model === "string" ? { model: args.model.trim() } : {}),
@@ -209,12 +246,13 @@ export function cliToolExecutor(
           }
           const engine = cand.engine;
           const deviceId = cand.deviceId;
+          if (args.team === true) checkTeam(deviceId, engine);
           if (cand.effort && !isCliEffort(engine, cand.effort)) {
             reasons.push(`${engine} 不支持思考强度：${cand.effort}`);
             continue;
           }
           const device = knownDevices.find((entry) => entry.id === deviceId);
-          if (device && device.online === false) {
+          if (device && device.online === false && !device.wakeable) {
             reasons.push(`${device.name || deviceId} 当前离线`);
             continue;
           }
@@ -229,6 +267,7 @@ export function cliToolExecutor(
             permissions: DISPATCH_PERMISSIONS,
           };
           const fallbackMeta = cand.isFallback && reasons[0] ? { usedFallback: true, fallbackReason: reasons[0] } : {};
+          if (group) links?.checkScope(call, args);
           try {
             hub.requireFeature(deviceId, "permissions");
             if (args.worktree === true) {
@@ -238,12 +277,12 @@ export function cliToolExecutor(
               const requestId = cliWorktreeRequestId(cand.isFallback ? `${baseReqId}-fb` : baseReqId);
               const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
               store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}), ...launch, ...fallbackMeta });
-              const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, launch, baseBranch);
+              const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, launch, baseBranch, undefined, onStart);
               links?.recordBotActivity(call, started.key);
               return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), branch, ...fallbackMeta };
             }
             store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, ...launch, ...fallbackMeta });
-            const started = await hub.start(actor, deviceId, engine, cwd, undefined, launch);
+            const started = await hub.start(actor, deviceId, engine, cwd, undefined, launch, false, undefined, undefined, onStart);
             links?.recordBotActivity(call, started.key);
             return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), ...fallbackMeta };
           } catch (error) {
@@ -284,14 +323,15 @@ export function cliToolExecutor(
       const assertCanSend = () => {
         assertNotPaused();
         if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
-        if (links?.hasHeldApprovalFor(key)) {
-          throw new Error("该会话有待你审核的权限审批请求，请先调用 cli.approve 处理后再继续");
+        if (links) {
+          links.assertNotWaiting(key, action === "cli.send" && typeof args.title === "string" && !!args.title.trim());
+          return;
         }
         if (hub.session(key)?.state === "waiting" || hub.requests(key, { includeHidden: true }).length) {
           throw new Error(WAITING_SESSION_ERROR);
         }
       };
-      const deviceId = parseCliKey(key)!.deviceId;
+      const { deviceId, engine } = parseCliKey(key)!;
       const prepareCliMedia = async (
         rawText: string,
         rawAttachmentIds: unknown,
@@ -303,6 +343,10 @@ export function cliToolExecutor(
           return "";
         });
         const explicitIds = rawAttachmentIds !== undefined ? normalizeCliAttachmentIds(rawAttachmentIds) : undefined;
+        if (group) {
+          if (existingCliIds.size || explicitIds?.length) throw new Error("群派活不能引用私聊或待办附件");
+          return { privateBody: rawText, attached: [], hasCliMedia: false };
+        }
         if (!media) {
           if (explicitIds?.length) throw new Error("当前环境不支持向 NexAgent 传递媒体附件");
           return { privateBody: rawText, attached: [], hasCliMedia: existingCliIds.size > 0 };
@@ -454,6 +498,7 @@ export function cliToolExecutor(
           await guard?.wait(key, { shouldAbort: isTaskStopped });
           assertCanSend();
           preparedMedia = await prepareCliMedia(String(args.text), args.attachmentIds, false);
+          assertCanSend();
           labelBotBody(preparedMedia.privateBody);
         }
         const reviewArgs = preparedMedia && preparedMedia.privateBody !== args.text
@@ -473,6 +518,14 @@ export function cliToolExecutor(
           : reviewed;
       }
       if (action === "cli.send") {
+        const roster = args.team === true
+          ? resolveDispatchConfig(defaults?.get() ?? emptyDispatchDefaults(), botId).team ?? []
+          : args.team === undefined ? undefined : validateDispatchTeam(args.team);
+        const workers = roster?.filter(member => member.role !== BOT_TEAM_LEAD_ROLE);
+        const checkLead = () => {
+          if (workers) checkTeam(deviceId, engine, workers, key);
+        };
+        checkLead();
         assertCanSend();
         const body = String(args.text);
         await guard?.wait(key, { shouldAbort: isTaskStopped });
@@ -487,27 +540,35 @@ export function cliToolExecutor(
         }
         const isDispatch = typeof args.title === "string" && Boolean(args.title.trim());
         const preparedMedia = await prepareCliMedia(body, args.attachmentIds, isDispatch);
+        // Device capabilities, worker identity and settings may change during the input guard or media reads.
+        checkLead();
+        assertCanSend();
+        const instructions = workers ? teamInstructions(workers) : "";
         let privateBody = preparedMedia.privateBody;
-        if (isDispatch && store.get) {
-          const channelCtx = resolveNativeChannelContext(
-            { get: (sql, ...params) => store.get!(sql, ...params) },
-            {
-              taskId: typeof call.task_id === "string" ? call.task_id : null,
-              conversationId: typeof call.conversation_id === "string" ? call.conversation_id : null,
-            },
-          );
+        if (isDispatch) {
+          const channelCtx = resolveNativeChannelContext(store, {
+            taskId: typeof call.task_id === "string" ? call.task_id : null,
+            conversationId: typeof call.conversation_id === "string" ? call.conversation_id : null,
+          });
           if (channelCtx && !privateBody.includes(channelCtx.chatId) && !privateBody.includes("来源通道：")) {
             const candidate = `${privateBody.trimEnd()}\n\n${formatNativeChannelHint(channelCtx)}`;
             const ticketHeadroom = preparedMedia.hasCliMedia ? MAX_CLI_ATTACHMENTS * 200 : 0;
             // Keep the optional channel pointer only when it fits inside MAX_SEND_TEXT (leaving headroom for signed media tickets).
             try {
-              if (utf8ByteLength(labelBotBody(candidate)) + ticketHeadroom <= MAX_SEND_TEXT) {
+              if (utf8ByteLength(labelBotBody(candidate + instructions)) + ticketHeadroom <= MAX_SEND_TEXT) {
                 privateBody = candidate;
               }
             } catch {
               // Skip the optional hint if the prompt is already near MAX_SEND_TEXT.
             }
           }
+        }
+        privateBody += instructions;
+        let shotsDir = !links ? undefined : !isDispatch ? links.shotsDir(key, botId) : wantsShots(args.screens, String(args.title), body) ? newShotsDir() : undefined;
+        if (shotsDir) {
+          const asked = askForShots(privateBody, isDispatch ? shotsRequest(shotsDir) : shotsReminder(shotsDir));
+          if (asked === privateBody) shotsDir = undefined;
+          privateBody = asked;
         }
         labelBotBody(privateBody);
         const auditSend = () => {
@@ -530,7 +591,9 @@ export function cliToolExecutor(
               return deliverBody(privateBody, preparedMedia.hasCliMedia);
             },
             gitBase,
+            shotsDir,
           );
+          if (sent.queued) auditSend();
           return preparedMedia.attached.length ? { ...sent, attachedImages: preparedMedia.attached.length } : sent;
         }
         auditSend();

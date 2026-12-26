@@ -1,8 +1,9 @@
+import { documentBlocks, fence, type Passage } from "../../shared/library-content.ts";
+export { documentBlocks, type Passage } from "../../shared/library-content.ts";
 import type { LibraryBlock, LibraryCover, LibrarySource, MemoryLibraryItem } from "../../shared/memory-library.ts";
 import type { LibraryMaterial } from "./memory-library.ts";
 import { hash } from "./store.ts";
 
-export type Passage = Omit<LibraryBlock, "id">;
 export interface ChapterInput {
   id: string;
   title: string;
@@ -37,7 +38,7 @@ const projectTitle = (m: LibraryMaterial) => m.item.origin === "nexagent" ? m.it
 const boundaryOf = ({ item, botId }: LibraryMaterial) => item.scope === "restricted" ? item.id : item.scope === "bot" ? `bot:${botId}` : "workspace";
 
 // Cover selection is decorative. A keyword match here must never merge materials or affect access.
-function coverFor(title: string, key: string): LibraryCover {
+export function coverFor(title: string, key: string): LibraryCover {
   if (/关于我|个人偏好/.test(title)) return "me";
   if (/nexbot|nexagent|nex_bot/i.test(title)) return "nex";
   if (/投资|财报|金融|市场|研究/.test(title)) return "invest";
@@ -49,56 +50,37 @@ function coverFor(title: string, key: string): LibraryCover {
   return other[parseInt(key.slice(0, 4), 16) % other.length];
 }
 
-const bullet = /^\s*[-*+]\s+(.*)/;
-const ordered = /^\s*\d+[.)、]\s+(.*)/;
-const cells = (line: string) => line.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
-const fence = /^\s*(`{3,}|~{3,})/;
-
-/** Parse only the block vocabulary both clients support. Embedded HTML and links remain literal text. */
-export function documentBlocks(content: string, sourceIds: string[]): Passage[] {
-  const lines = content.replace(/\r\n?/g, "\n").split("\n"), out: Passage[] = [];
-  const isTable = (i: number) => lines[i].includes("|") && !!lines[i + 1]?.includes("|") && cells(lines[i + 1]).every(c => /^:?-{3,}:?$/.test(c));
-  const add = (kind: Passage["kind"], text: string, rows?: string[][]) => {
-    if (text.trim() || rows?.length) out.push({ kind, text, sourceIds: kind === "heading" ? [] : sourceIds, ...(rows ? { rows } : {}) });
-  };
-  for (let i = 0; i < lines.length;) {
-    const line = lines[i], opening = fence.exec(line)?.[1];
-    if (!line.trim()) { i++; continue; }
-    if (opening) {
-      const start = ++i;
-      while (i < lines.length && !lines[i].trimStart().startsWith(opening)) i++;
-      const language = line.trim().slice(opening.length).trim().toLowerCase();
-      add(language === "template" || language === "模板" ? "template" : "code", lines.slice(start, i).join("\n"));
-      i++;
-    } else if (/^#{1,6}\s+/.test(line)) {
-      add("heading", line.replace(/^#{1,6}\s+/, "").trim()); i++;
-    } else if (isTable(i)) {
-      const rows = [cells(line)]; i += 2;
-      while (i < lines.length && lines[i].includes("|") && cells(lines[i]).length === rows[0].length) rows.push(cells(lines[i++]));
-      add("table", "", rows);
-    } else if (bullet.test(line) || ordered.test(line)) {
-      const pattern = bullet.test(line) ? bullet : ordered;
-      const entries: string[] = [];
-      while (i < lines.length && pattern.test(lines[i])) entries.push(lines[i++].replace(pattern, "$1"));
-      const checks = entries.every(entry => /^\[ \]\s+/.test(entry));
-      add(checks ? "checklist" : pattern === bullet ? "list" : "ordered", "", entries.map(entry => [checks ? entry.slice(3).trim() : entry]));
-    } else if (line.startsWith(">")) {
-      const entries: string[] = [];
-      while (i < lines.length && lines[i].startsWith(">")) entries.push(lines[i++].replace(/^>\s?/, ""));
-      const value = entries.join("\n");
-      add(/^\[!(?:NOTE|IMPORTANT|TIP)\]/i.test(value) ? "callout" : "quote", value.replace(/^\[!(?:NOTE|IMPORTANT|TIP)\]\s*/i, ""));
-    } else {
-      const start = i++;
-      while (i < lines.length && lines[i].trim() && !/^(?:#{1,6}\s|>)/.test(lines[i]) && !fence.test(lines[i]) &&
-        !bullet.test(lines[i]) && !ordered.test(lines[i]) && !isTable(i)) i++;
-      add("paragraph", lines.slice(start, i).join("\n").trim());
-    }
-  }
-  if (out.length && out.every(block => block.kind === "heading")) return [{ kind: "paragraph", text: content, sourceIds }];
-  return out;
+export function blockText(block: Passage) { return [block.text, ...(block.rows?.flat() ?? [])].join(" ").trim(); }
+const readable = (str: string) => str.replace(/\*\*|`/g, "");
+function semantic(block: Passage) {
+  if (block.kind === "code" || block.kind === "template") return block.text;
+  return readable(blockText(block)).normalize("NFKC").replace(/\s+/g, " ").replace(/[。；，]+$/u, "");
 }
 
-function documentSections(item: MemoryLibraryItem) {
+export function identify(chapter: string, paragraphs: Passage[]): LibraryBlock[] {
+  const counts = new Map<string, number>();
+  return paragraphs.map(block => {
+    const key = semantic(block), occurrence = counts.get(key) ?? 0;
+    counts.set(key, occurrence + 1);
+    return { ...block, id: anchor(chapter, key, occurrence) };
+  });
+}
+
+export function chapterRevision(input: ChapterInput) {
+  return revisionFor(input.id, input.material.item.scope, input.paragraphs);
+}
+
+export function revisionFor(id: string, scope: MemoryLibraryItem["scope"], paragraphs: Passage[]) {
+  return anchor(id, scope, paragraphs.map(block => semantic(block)));
+}
+
+/** What reading state refers to for one page of a book: the chapter, the revision of its text, its blocks. */
+export function pageAnchors(bookId: string, documentId: string, scope: MemoryLibraryItem["scope"], content: string) {
+  const chapter = anchor("wiki-page", bookId, documentId), passages = documentBlocks(content, []);
+  return { chapter, revision: revisionFor(chapter, scope, passages), blocks: identify(chapter, passages).map(block => block.id) };
+}
+
+function documentSections(item: Pick<MemoryLibraryItem, "title" | "content">) {
   const lines = item.content.replace(/\r\n?/g, "\n").split("\n");
   const headings: { at: number; depth: number; title: string }[] = [];
   let open = "";
@@ -116,6 +98,15 @@ function documentSections(item: MemoryLibraryItem) {
     return text || at >= 0 ? [{ title, text: text || title }] : [];
   });
   return sections.length ? sections : [{ title: "正文", text: item.content }];
+}
+
+export function documentParts(item: Pick<MemoryLibraryItem, "id" | "title" | "content">) {
+  const occurrence = new Map<string, number>();
+  return documentSections(item).map(section => {
+    const key = normalized(section.title), index = occurrence.get(key) ?? 0;
+    occurrence.set(key, index + 1);
+    return { id: anchor(item.id, key, index), section };
+  });
 }
 
 function source(material: LibraryMaterial, chapterId: string, content = material.item.content, part = ""): LibrarySource {
@@ -187,11 +178,8 @@ function chaptersFor(material: LibraryMaterial, title: string): ChapterInput[] {
     if (grouped.length) return grouped;
   }
   if (item.kind === "document") {
-    const occurrence = new Map<string, number>();
-    return documentSections(item).map((section, idx) => {
-      const key = normalized(section.title), index = occurrence.get(key) ?? 0;
-      occurrence.set(key, index + 1);
-      const id = anchor(item.id, key, index), ref = source(material, id, section.text, id);
+    return documentParts(item).map(({ id, section }, idx) => {
+      const ref = source(material, id, section.text, id);
       return {
         ...chapter(material, section.title, id, [ref], documentBlocks(section.text, [ref.id])),
         ...(material.documentId && idx === 0

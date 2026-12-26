@@ -154,3 +154,30 @@ it("stores a request in the user's words, without the wrappers teams and harness
   record({ type: "user_message", message: "# Files mentioned by the user:\n\n## a.png: /tmp/a.png\n\n## My request for Codex:\n把按钮改成蓝色\n" }, 1);
   expect(record({ type: "task_complete", turn_id: "c" }, 2)[0]).toMatchObject({ turnId: "c", prompt: "把按钮改成蓝色" });
 });
+
+it("keeps a Claude turn open during retrying api_error records and closes only on terminal api_error", () => {
+  const state = emptyLedger();
+  let offset = 0;
+  const add = (fields: Record<string, unknown>) => consumeRecord(state, "claude", {
+    timestamp: new Date(1700000000000 + offset * 1000).toISOString(), uuid: "id-" + offset, ...fields,
+  }, offset++);
+  expect(add({ type: "user", message: { content: "fix ios perf" } })).toEqual([]);
+  expect(add({ type: "system", subtype: "api_error", retryAttempt: 1, maxRetries: 10, retryInMs: 500, error: { status: 529 } })).toEqual([]);
+  expect(state.open).not.toBeNull();
+  const terminal = add({ type: "system", subtype: "api_error", retryAttempt: 10, maxRetries: 10, error: { status: 529 } });
+  expect(terminal).toHaveLength(1);
+  expect(terminal[0]).toMatchObject({ prompt: "fix ios perf", outcome: "error" });
+  expect(state.open).toBeNull();
+});
+
+it("closes a Claude assistant API failure with or without a prompt, excluding retries and sidechains", () => {
+  const state = emptyLedger();
+  const error = { type: "assistant", uuid: "failure", timestamp: 1700000000001, isApiErrorMessage: true, error: "authentication_failed" };
+  const add = (fields: Record<string, unknown>) => consumeRecord(state, "claude", { ...error, ...fields }, 20);
+  expect(add({})).toMatchObject([{ turnId: "failure", outcome: "error", reply: "模型服务的密钥无效或没有权限" }]);
+  consumeRecord(state, "claude", { type: "user", timestamp: 1700000000002, uuid: "u", message: { content: "修复" } }, 40);
+  expect(add({ isSidechain: true })).toEqual([]);
+  expect(add({ retryAttempt: 1, maxRetries: 2 })).toEqual([]);
+  expect(add({ retryAttempt: 2, maxRetries: 2 })).toMatchObject([{ prompt: "修复", outcome: "error" }]);
+  expect(state.open).toBeNull();
+});

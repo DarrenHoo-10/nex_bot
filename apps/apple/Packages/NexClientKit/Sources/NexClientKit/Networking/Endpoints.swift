@@ -5,7 +5,11 @@ import Foundation
 /// Avatar choice for `bots/appearance`.
 public enum AppearanceChoice: Sendable, Hashable, Encodable {
     case plush(PlushAvatar)
+    /// A paired external bot (`{"kind":"external","id":"grok"|"muse"|"dot"}`); only Core sets it.
+    case external(String)
     case custom(String)
+
+    public static let externalIDs: Set<String> = ["grok", "muse", "dot"]
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
@@ -13,6 +17,9 @@ public enum AppearanceChoice: Sendable, Hashable, Encodable {
         case .plush(let avatar):
             try c.encode("plush", forKey: .init("kind"))
             try c.encode(avatar.rawValue, forKey: .init("id"))
+        case .external(let id):
+            try c.encode("external", forKey: .init("kind"))
+            try c.encode(id, forKey: .init("id"))
         case .custom(let id):
             try c.encode("custom", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
         }
@@ -138,30 +145,21 @@ public struct ModelSettings: Sendable, Hashable, Encodable {
 
 // MARK: - Responses
 
-/// Owner's read-only snapshot, including saved items when long-term memory is disabled.
-public struct MemoryLibrary: Decodable, Sendable {
-    public enum Kind: String, Decodable, Sendable { case core, topic, fact, experience, document }
-    public enum Origin: String, Decodable, Sendable { case core, summary, user, assistant, tool, conversation, nexagent, manual }
-    public enum Scope: String, Decodable, Sendable { case workspace, bot, restricted }
+public enum MemoryLibrary {
+    public enum Origin: String, Decodable, Sendable {
+        case core, summary, user, assistant, tool, conversation, nexagent, manual
 
-    public struct Evidence: Decodable, Sendable {
-        public let content, assistant: String
-        public let origin: Origin
-        public let updatedAt: Double
+        public init(from decoder: Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .conversation
+        }
     }
-    public struct Item: Decodable, Sendable, Identifiable {
-        public let id, title, content: String
-        public let preview: String?
-        public let kind: Kind
-        public let updatedAt: Double
-        public let origin: Origin
-        public let scope: Scope
-        public let assistants: [String]
-        public let evidence: [Evidence]
-        public let pending: Bool?
+    public enum Scope: String, Decodable, Sendable {
+        case workspace, bot, restricted
+
+        public init(from decoder: Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .restricted
+        }
     }
-    public let enabled: Bool
-    public let items: [Item]
 }
 
 /// `memory/recall` result.
@@ -248,7 +246,7 @@ public struct MemoryDocumentDetail: Decodable, Sendable, Equatable, Identifiable
     public let previous: MemoryDocumentSnapshot?
 
     public var isShared: Bool { scope == "workspace" }
-    public var scopeLabel: String { isShared ? "所有 Agent 共享" : "仅当前 Agent" }
+    public var scopeLabel: String { isShared ? "所有助手共享" : "仅当前助手" }
     public var updatedDate: Date? { updatedAt > 0 ? Date(timeIntervalSince1970: updatedAt / 1000) : nil }
 
     public var asMemory: Memory {
@@ -277,9 +275,9 @@ public struct ForgetPreview: RowBacked {
     /// Bot ids affected.
     public var bots: [String] { list("bots") }
     public var revision: String { row.string("revision") ?? "" }
-    /// The confirmation detail of the web dialog; `botNames` maps ids to names (missing ones show 已归档 Agent).
+    /// The confirmation detail of the web dialog; `botNames` maps ids to names (missing ones show 已归档助手).
     public func confirmationDetail(botNames: [String: String]) -> String {
-        let names = bots.map { botNames[$0] ?? "已归档 Agent" }
+        let names = bots.map { botNames[$0] ?? "已归档助手" }
         var parts: [String]
         if workspaceMemories.isEmpty && kbBooks.isEmpty {
             parts = ["\(documents.count) 条记忆"]
@@ -290,7 +288,7 @@ public struct ForgetPreview: RowBacked {
             if !kbBooks.isEmpty { parts.append("\(kbBooks.count) 本知识库") }
         }
         parts.append("\(messages.count) 条消息")
-        return "将清理 \(parts.joined(separator: "、"))，并停止及清理 \(tasks.count) 项相关工作。受影响的 Agent：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
+        return "将清理 \(parts.joined(separator: "、"))，并停止及清理 \(tasks.count) 项相关工作。受影响的助手：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
     }
 }
 
@@ -406,6 +404,8 @@ struct RoutineToggleBody: Encodable { let id: String; let version: Int; let enab
 struct RoutineRunBody: Encodable { let id: String; let clientId: String }
 struct RoutineDeleteBody: Encodable { let id: String; let version: Int }
 struct JobInputBody: Encodable { let jobId: String; let text: String; let clientId: String; var taskId: String?; var version: Int? }
+struct JobSplitBody: Encodable { let splitId: String }
+struct JobKeepBody: Encodable { let jobId: String; let name: String; let appearance: AppearanceChoice }
 struct JobIDBody: Encodable { let jobId: String; var taskId: String?; var version: Int? }
 struct JobArchiveBody: Encodable, Sendable {
     struct Target: Encodable, Sendable { let id: String; let taskId: String; let version: Int }
@@ -501,6 +501,9 @@ extension CoreClient {
     public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
         try await post("/api/user/avatar", body: avatar)
     }
+    public func updateUserNickname(_ nickname: String) async throws -> UserProfile {
+        try await post("/api/user/nickname", body: ["nickname": nickname], as: UserProfile.self)
+    }
     /// Maximum byte size accepted by `POST /api/bots/avatars` (10 MiB).
     public static let botAvatarMaxBytes = 10 * 1024 * 1024
     /// Matches Core's `CUSTOM_AVATAR_ID_PATTERN` (`/^[A-Za-z0-9_-]{8,64}$/`).
@@ -573,6 +576,14 @@ extension CoreClient {
         try await post("/api/jobs/stop", body: JobIDBody(jobId: jobID,
             taskId: expected?.archiveVersion == nil ? nil : expected?.taskID, version: expected?.archiveVersion))
     }
+    /// `POST /api/jobs/split/stop`: stops the parts still running; finished ones keep their result.
+    public func stopSplit(id: String) async throws { try await post("/api/jobs/split/stop", body: JobSplitBody(splitId: id)) }
+    /// `POST /api/jobs/keep`: makes a lasting assistant of a finished helper. Returns its id.
+    public func keepJob(jobID: String, name: String, appearance: AppearanceChoice) async throws -> String {
+        try await post("/api/jobs/keep", body: JobKeepBody(jobId: jobID, name: name, appearance: appearance), as: IDResult.self).id
+    }
+    /// `GET /api/jobs/visual`.
+    public func jobVisual(id: String) async throws -> JobVisual { try await get("/api/jobs/visual", query: [("id", id)]) }
     /// `POST /api/agents/stop-all`: the main chat and every open job of the assistant.
     public func stopAll(botID: String) async throws { try await post("/api/agents/stop-all", body: TopicBody(botId: botID)) }
     /// `GET /api/jobs/detail`.
@@ -748,7 +759,6 @@ extension CoreClient {
     }
 
     // Memory
-    public func memoryLibrary() async throws -> MemoryLibrary { try await get("/api/memory/library") }
     public func memoryDocument(id: String, fromVersion: Int? = nil) async throws -> MemoryDocumentDetail {
         var query: [(String, String)] = [("id", id)]
         if let fromVersion { query.append(("fromVersion", String(fromVersion))) }

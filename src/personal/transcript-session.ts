@@ -98,7 +98,8 @@ function sameRecordRow(a: RecordRow, b: RecordRow): boolean {
     a.updated_at !== b.updated_at ||
     a.input_status !== b.input_status ||
     a.job_state !== b.job_state ||
-    a.task_id !== b.task_id
+    a.task_id !== b.task_id ||
+    JSON.stringify(a.split) !== JSON.stringify(b.split)
   ) {
     return false;
   }
@@ -174,6 +175,7 @@ interface ClipboardFileItem {
   kind: string;
   type: string;
   getAsFile(): File | null;
+  webkitGetAsEntry?: () => { isDirectory?: boolean } | null;
 }
 
 /** Image files from a paste. Text-only clipboards return an empty list. */
@@ -214,6 +216,71 @@ function inferImageMime(name: string): string {
 function inferVideoMime(name: string): string {
   const match = /\.([a-z0-9]+)$/i.exec(name.trim());
   return match ? (VIDEO_EXT_MIME[match[1]!.toLowerCase()] ?? "") : "";
+}
+
+/** All pasted files (images, videos, documents, archives, etc.), skipping directories. Text-only clipboards return an empty list. */
+export function filesFromClipboard(clipboardData: { items?: ArrayLike<ClipboardFileItem> | null; files?: ArrayLike<File> | null } | null): File[] {
+  if (!clipboardData) return [];
+  const items = clipboardData.items;
+  if (items?.length) {
+    const fromItems: File[] = [];
+    let sawDirectory = false;
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      if (item.kind !== "file") continue;
+      if (item.webkitGetAsEntry?.()?.isDirectory) {
+        sawDirectory = true;
+        continue;
+      }
+      const file = item.getAsFile();
+      if (!file) continue;
+      fromItems.push(namedClipboardFile(file, item.type));
+    }
+    if (fromItems.length || sawDirectory) return fromItems;
+  }
+  const files = clipboardData.files;
+  if (!files?.length) return [];
+  const pasted: File[] = [];
+  for (let index = 0; index < files.length; index += 1) {
+    pasted.push(namedClipboardFile(files[index], files[index].type));
+  }
+  return pasted;
+}
+
+const CLIPBOARD_MIME_EXT: Record<string, string> = {
+  "application/pdf": "pdf",
+  "text/plain": "txt",
+  "text/markdown": "md",
+  "text/csv": "csv",
+  "text/html": "html",
+  "application/json": "json",
+  "application/xml": "xml",
+  "text/xml": "xml",
+  "application/zip": "zip",
+  "application/x-zip-compressed": "zip",
+  "application/vnd.rar": "rar",
+  "application/x-7z-compressed": "7z",
+  "application/x-tar": "tar",
+  "application/gzip": "gz",
+  "application/x-bzip2": "bz2",
+  "application/x-xz": "xz",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-powerpoint": "ppt",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+};
+
+function namedClipboardFile(file: File, itemType: string): File {
+  const media = namedMediaFile(file, itemType);
+  if (media) return media;
+  const rawMime = file.type || itemType || "";
+  const normalized = rawMime.split(";", 1)[0]!.trim().toLowerCase();
+  const ext = normalized ? CLIPBOARD_MIME_EXT[normalized] : undefined;
+  const name = file.name.trim() || (ext ? `粘贴的文件.${ext}` : "粘贴的文件");
+  if (file.name === name && file.type === rawMime) return file;
+  return new File([file], name, { type: rawMime, lastModified: file.lastModified });
 }
 
 /** Image or video files from a paste. Text-only clipboards return an empty list. */

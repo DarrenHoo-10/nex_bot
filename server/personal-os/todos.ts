@@ -10,7 +10,7 @@ import {
   type Row,
 } from "./store.ts";
 import type { AgentModule } from "./agents.ts";
-import { formatNativeChannelHint, resolveNativeChannelContext } from "./channel-tasks.ts";
+import { formatNativeChannelHint, propagateNativeChannelContext, resolveNativeChannelContext } from "./channel-tasks.ts";
 import { ChatFiles } from "./chat-files.ts";
 import type { JobModule } from "./jobs.ts";
 import type {
@@ -177,11 +177,15 @@ export class TodoModule {
     }
     // Belt-and-suspenders for multi-message Feishu turns (e.g. user sends an image then asks to save a todo).
     if (!candidates.length && call.conversation_id) {
-      const isFeishuConv = !!this.store.get(
-        "SELECT 1 FROM personal_feishu_messages WHERE conversation_id=? LIMIT 1",
-        call.conversation_id,
+      const isFeishuTurn = Boolean(
+        call.task_id && this.store.get("SELECT 1 FROM personal_feishu_messages WHERE task_id=? LIMIT 1", call.task_id),
+      ) || Boolean(
+        this.store.get(
+          "SELECT 1 FROM agent_topics WHERE conversation_id=? AND json_valid(source_context) AND json_extract(source_context,'$.channel')='feishu' LIMIT 1",
+          call.conversation_id,
+        ),
       );
-      if (isFeishuConv) {
+      if (isFeishuTurn) {
         const recentUsers = this.store.all(
           "SELECT content FROM visible_agent_messages WHERE conversation_id=? AND role='user' AND created_at>=? ORDER BY seq DESC LIMIT 5",
           call.conversation_id,
@@ -370,6 +374,15 @@ export class TodoModule {
           action: args.status === "done" ? "complete" : "reopen" }, this.store.session) as TodoItem;
       }
       this.store.insert("todo_tool_receipts", { call_id: call.id, argument_hash: call.argument_hash, todo_id: item.id });
+      propagateNativeChannelContext(
+        this.store,
+        {
+          taskId: typeof call.task_id === "string" ? call.task_id : null,
+          conversationId: typeof call.conversation_id === "string" ? call.conversation_id : null,
+          attachmentIds: item.attachments?.map((a) => a.id),
+        },
+        { todoId: item.id },
+      );
       return { saved: true, item };
     });
   }
@@ -410,7 +423,7 @@ export class TodoModule {
         this.store.workspace,
       )
     )
-      throw new Error("请选择可用的 Agent");
+      throw new Error("请选择可用的助手");
     if (
       !Array.isArray(data.steps) ||
       data.steps.length > 50 ||
@@ -498,6 +511,9 @@ export class TodoModule {
       }
       this.store.audit("todo.save", "todo", todoId, {});
     });
+    if (attachmentIds?.length) {
+      propagateNativeChannelContext(this.store, { attachmentIds }, { todoId });
+    }
     this.agents.runtime.changed();
     return this.get(todoId);
   }
@@ -521,7 +537,7 @@ export class TodoModule {
         }
         const row = this.checked(data);
         if (!["todo", "review"].includes(String(row.status)) || !row.bot_id)
-          throw new TodoConflict("请选择 Agent，并确认待办尚未完成");
+          throw new TodoConflict("请选择助手，并确认待办尚未完成");
         const feedback = optionalText(data.feedback, 2000);
         const todo = this.get(todoId);
         const previous = todo.result;

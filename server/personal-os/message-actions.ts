@@ -1,5 +1,6 @@
 import type { AgentModule } from './agents.ts';
 import { bindForwardFiles, checkForwardQuota, linkedFiles, prepareForwardFiles, type ForwardPart } from './forward-files.ts';
+import { withdrawShots } from './cli-agents/dispatch-shots.ts';
 import { canonical, hash, id, now, text, type CoreStore, type Row } from './store.ts';
 import { vectorCache } from './vector-cache.ts';
 
@@ -7,7 +8,7 @@ type Scope = { botId: string; groupId?: never } | { botId?: never; groupId: stri
 type Input = Record<string, unknown>;
 
 export class MessageActions {
-  constructor(private store: CoreStore, private agents: AgentModule) {}
+  constructor(private store: CoreStore, private agents: AgentModule, private onGroupDelete?: (group: string, rows: Row[]) => void) {}
 
   destinations() {
     return this.store.all(`SELECT b.id botId,b.name,NULL conversationId,NULL groupId FROM bots b
@@ -43,8 +44,13 @@ export class MessageActions {
     const jobId = id(), time = now(), selection = JSON.stringify(fresh.map(row => row.id));
     if (scope.groupId) {
       this.store.run("UPDATE group_messages SET deleted_at=? WHERE id IN (SELECT value FROM json_each(?))",time,selection);
+      this.onGroupDelete?.(scope.groupId, fresh);
     } else {
       this.store.run("UPDATE agent_messages SET deleted_at=? WHERE id IN (SELECT value FROM json_each(?))",time,selection);
+      for (const row of fresh) {
+        const dispatch = /^cli-dispatch-start:(.+)$/.exec(String(row.source_key ?? ''))?.[1];
+        if (dispatch) withdrawShots(this.store, 'id=?', dispatch);
+      }
     }
     this.store.insert('message_deletion_jobs', { id:jobId,bot_id:scope.botId ?? null,group_id:scope.groupId ?? null,message_ids:selection,created_at:time });
     vectorCache(this.store).invalidate();

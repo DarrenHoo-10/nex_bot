@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import NexClientKit
 
 // 新建会话 as a page, not a sheet: Hero mark + message box with three tabs in a row above it (the folder, the CLI,
@@ -372,7 +373,8 @@ struct AgentNewSessionPage: View {
     #endif
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
-    @State private var accountByKey: [String: String] = [:]
+    /// The account last picked for each computer and CLI.
+    @State private var accountByKey = savedCliAccounts()
     @State private var managingAccounts = false
     @State private var managingAuthAccountId: String? = nil
     @State private var dir: AgentDirChoice?
@@ -440,6 +442,11 @@ struct AgentNewSessionPage: View {
     @State private var files: [CliFileUpload] = []
     @State private var imageError = ""
     #if os(iOS)
+    @State private var showPhotoTray = false
+    #else
+    @State private var showImageImporter = false
+    #endif
+    #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     #endif
     #if os(iOS)
@@ -482,13 +489,18 @@ struct AgentNewSessionPage: View {
     }
     private var accountError: String? {
         guard accountUnauth, let acc = activeAccount else { return nil }
+        if acc.api != nil { return "\(agentName(engine))「\(acc.name)」\(acc.statusDetail ?? "配置不可用")" }
         let suffix = acc.status == .unauth ? "未登录" : acc.status == .missing ? "目录缺失" : "配置冲突"
         return "\(agentName(engine))「\(acc.name)」\(suffix)"
     }
     private var supportsAccounts: Bool {
         device?.cliAgents?.features.contains("accounts") == true
     }
-    private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
+    private var engines: [CliEngine] {
+        let known = startable.filter { device?.cliAgents?.engines.contains($0) == true }
+        if device?.online == false && device?.wakeable == true { return known.isEmpty ? startable : known }
+        return known.filter { CliSessions.deviceBlocker(device, engine: $0) == nil }
+    }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
     private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
     private func isReprobable(status: String?) -> Bool {
@@ -659,13 +671,14 @@ struct AgentNewSessionPage: View {
             effort = ""
         } else if engine == .pi || engine == .agy || engine == .zcode {
             if !nextModel.isEmpty {
-                let preferred = effort.isEmpty ? (activeCatalog.currentEffort ?? "high") : effort
+                let catalogDefault = activeCatalog.currentEffort?.isEmpty == false ? activeCatalog.currentEffort : nil
+                let preferred = effort.isEmpty ? (catalogDefault ?? "high") : effort
                 effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: preferred) ?? nextOffered.first ?? ""
             } else if !effort.isEmpty && !nextOffered.contains(effort) {
                 effort = ""
             }
         } else if !effort.isEmpty && !nextOffered.contains(effort) {
-            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: activeCatalog.currentEffort ?? "high") ?? ""
+            effort = CliLaunches.resolveEffort(engine: engine, offered: nextOffered, preferred: effort) ?? ""
         }
     }
     private var effortLevels: [String] {
@@ -753,6 +766,7 @@ struct AgentNewSessionPage: View {
                     card: card,
                     surface: .nexAgent,
                     onShowInInput: { expandPastedCardToInput(card) },
+                    onRemove: { removePastedCard(card) },
                     onClose: { previewingPastedCard = nil }
                 )
                 .frame(width: 360)
@@ -912,7 +926,7 @@ struct AgentNewSessionPage: View {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
                     } else if accountUnauth, let acc = activeAccount, supportsAccounts {
-                        Button("前往登录") {
+                        Button(acc.api != nil ? "编辑配置" : "前往登录") {
                             managingAuthAccountId = acc.id
                             managingAccounts = true
                         }
@@ -1094,8 +1108,11 @@ struct AgentNewSessionPage: View {
 
     private func setUp() {
         guard deviceId.isEmpty else { return }
-        let preferred = target.deviceId.flatMap { model.device($0) }
-            ?? model.devices.first { CliSessions.deviceBlocker($0) == nil }
+        let initial = target.deviceId.flatMap { model.device($0) }
+        let usable = model.devices.filter { $0.online && CliSessions.deviceBlocker($0) == nil }
+        let preferred = usable.first { $0.id == target.deviceId } ?? usable.first
+            ?? initial.flatMap { $0.wakeable ? $0 : nil }
+            ?? model.devices.first { $0.wakeable }
             ?? model.devices.first { $0.online }
             ?? model.devices.first
         guard let preferred else { return }
@@ -1124,7 +1141,7 @@ struct AgentNewSessionPage: View {
         selectedBranch = ""
         baseBranch = ""
         dirtyAction = nil
-        guard let dir, !dir.create else { return }
+        guard deviceOnline, let dir, !dir.create else { return }
         let listing = try? await model.dirs(deviceId: deviceId, path: dir.path)
         guard !Task.isCancelled else { return }
         if listing?.git == true { git = true }
@@ -1170,7 +1187,7 @@ struct AgentNewSessionPage: View {
     }
 
     private var accountStatusColor: Color? {
-        activeAccount.flatMap { cliAccountStatusLabel($0.status)?.color }
+        activeAccount.flatMap { cliAccountStatusLabel($0)?.color }
     }
 
     private var desktopBranchLabel: String {
@@ -1242,6 +1259,8 @@ struct AgentNewSessionPage: View {
                     chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
                 }
                 accountByKey["\(deviceId)\n\(engine.rawValue)"] = acc.id
+                // The default is not a pick: a later change of default should reach the next form too.
+                saveCliAccount(acc.isDefault ? nil : acc.id, deviceId: deviceId, engine: engine)
                 picker = nil
             },
             onManageAccounts: {
@@ -1280,7 +1299,7 @@ struct AgentNewSessionPage: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(device?.online != true || device?.cliAgents == nil)
+                .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
                 .accessibilityLabel("运行工具")
                 .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
                     harnessPickerPopover(width: 296)
@@ -1460,7 +1479,7 @@ struct AgentNewSessionPage: View {
                 AgentEngineIcon(engine: engine, tone: .idle, size: 28, showStatusDot: false)
             }
             .buttonStyle(.plain)
-            .disabled(device?.online != true || device?.cliAgents == nil)
+            .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
             .accessibilityLabel("切换运行工具")
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1475,7 +1494,7 @@ struct AgentNewSessionPage: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(device?.online != true || device?.cliAgents == nil)
+                    .disabled(device?.wakeable != true && (device?.online != true || device?.cliAgents == nil))
                     .layoutPriority(2)
                     .accessibilityLabel("运行工具")
                     .popover(isPresented: presenting(.engine), arrowEdge: .bottom) {
@@ -1512,7 +1531,7 @@ struct AgentNewSessionPage: View {
                             Image(systemName: restricted ? "exclamationmark.shield" : "checkmark.shield")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(restricted ? Theme.approval : Theme.nexAgentMuted)
-                                .frame(width: 24, height: 22)
+                                .frame(width: 24, height: 22).hitSlop()
                                 .background(
                                     restricted ? Theme.approvalSoft : (picker == .permissions ? Theme.nexAgentInk.opacity(0.07) : Color.clear),
                                     in: btnShape
@@ -1850,13 +1869,13 @@ struct AgentNewSessionPage: View {
                             editingNamedText = item.name
                         } label: {
                             Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain).help("重命名")
 
                         Button { Task { await removeNamed(item) } } label: {
                             Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
                     }
@@ -2101,11 +2120,7 @@ struct AgentNewSessionPage: View {
     }
 
     private var pastedCardStyle: PastedTextCardStyle {
-        #if os(iOS)
-        .minimal
-        #else
-        .detailed
-        #endif
+        .compact
     }
 
     private func box(canStart: Bool) -> some View {
@@ -2115,6 +2130,7 @@ struct AgentNewSessionPage: View {
         let capRadius: CGFloat = 18
         #endif
         return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             if usesIntegratedTopCap {
                 desktopContextCap
                     .padding(.horizontal, 12)
@@ -2259,14 +2275,18 @@ struct AgentNewSessionPage: View {
                         .accessibilityValue(modelPickerNote)
                     }
                     #else
-                    // model beside the add button, as on Web, Windows and Android; phones show the name only
+                    // model and effort beside the add button, as on Web, Windows, Android and Mac
                     let regular = horizontalSizeClass == .regular
                     Button { picker = .model } label: {
                         HStack(spacing: 4) {
                             Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
                                 .foregroundStyle(canChoose ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.45))
-                            if canChoose && regular && !effortLevels.isEmpty && !selectedEffort.isEmpty {
-                                Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                            if canChoose && !effortLevels.isEmpty && !selectedEffort.isEmpty {
+                                Text(CliLaunches.effortLabel(selectedEffort))
+                                    .font(Theme.font(12.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(1)
                             }
                             if canChoose {
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
@@ -2302,6 +2322,37 @@ struct AgentNewSessionPage: View {
                     .accessibilityValue(!canChoose ? modelPickerNote : (effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))"))
                     #endif
                     Spacer(minLength: 0)
+                    Button {
+                        #if os(iOS)
+                        picker = nil
+                        if !showPhotoTray { focused = false }
+                        withAnimation(.easeOut(duration: 0.16)) { showPhotoTray.toggle() }
+                        #else
+                        showImageImporter = true
+                        #endif
+                    } label: {
+                        #if os(iOS)
+                        Image(systemName: "photo")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(showPhotoTray ? Theme.brand : Theme.nexAgentMuted)
+                            .frame(width: 34, height: 34).hitSlop()
+                            .background(
+                                showPhotoTray ? Theme.brand.opacity(0.12) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        #else
+                        Image(systemName: "photo")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .frame(width: 32, height: 32)
+                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        #endif
+                    }
+                    .chatPress(.icon)
+                    .disabled(blocker != nil)
+                    .help("选择图片")
+                    .accessibilityLabel("选择图片")
                     if let client {
                         DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start,
                                         onInsert: markProgrammaticMessageInsert) { imageError = $0 }
@@ -2322,6 +2373,46 @@ struct AgentNewSessionPage: View {
             .padding(14)
         }
         .messageComposerSurface(focused: focused, dictation: dictation)
+        #if os(iOS)
+        .onChange(of: focused) { _, isFocused in
+            if isFocused { showPhotoTray = false }
+        }
+        #else
+        .fileImporter(
+            isPresented: $showImageImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .failure(let cause):
+                imageError = cause.localizedDescription
+            case .success(let urls):
+                AgentComposerAdd.importImages(urls, to: &images, error: &imageError)
+            }
+        }
+        #endif
+        #if os(iOS)
+        if showPhotoTray {
+            InlinePhotoTray(
+                maxCount: max(0, ChatAttachment.maxCount - images.count),
+                disabled: blocker != nil,
+                onConfirm: { picked in
+                    for photo in picked {
+                        guard images.count < ChatAttachment.maxCount else {
+                            imageError = "最多添加 5 张图片"
+                            break
+                        }
+                        images.append(.init(name: photo.name, data: photo.data))
+                    }
+                },
+                onError: { imageError = $0 },
+                onClose: { showPhotoTray = false }
+            )
+            .padding(.top, 6)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+        #endif
+        }
     }
 
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(activeCatalog.models, id: id) }
@@ -2690,25 +2781,19 @@ struct AgentMacModelPopover: View {
             }
 
             if pickingAccount && showAccountSwitcher {
-                let accountStack = VStack(alignment: .leading, spacing: 2) {
-                    ForEach(accounts) { acc in
-                        CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
-                            pickingAccount = false
-                            onDismiss()
-                            onSwitchAccount?(acc)
+                PopoverAdaptiveScroll(maxHeight: 280) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(accounts) { acc in
+                            CliAccountOptionRow(account: acc, selected: activeAccount?.id == acc.id) {
+                                pickingAccount = false
+                                onDismiss()
+                                onSwitchAccount?(acc)
+                            }
                         }
                     }
+                    .padding(.horizontal, 2)
+                    .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
                 }
-                .padding(.horizontal, 2)
-                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-                ViewThatFits(in: .vertical) {
-                    accountStack.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { accountStack }
-                        .scrollBounceBehavior(.basedOnSize)
-                        .frame(height: 280)
-                }
-                .frame(maxHeight: 280)
 
                 if let onManageAccounts {
                     Divider()
@@ -2722,7 +2807,7 @@ struct AgentMacModelPopover: View {
                         HStack(spacing: 6) {
                             Image(systemName: "key")
                                 .font(.system(size: 12, weight: .medium))
-                            Text("管理账号…")
+                            Text("管理账号与 API…")
                                 .font(Theme.font(12.5, weight: .medium))
                             Spacer(minLength: 0)
                         }
@@ -3098,7 +3183,7 @@ struct AgentComposerModelOptions: View {
                         HStack(spacing: 7) {
                             Image(systemName: "key")
                                 .font(.system(size: 12.5, weight: .medium))
-                            Text("管理账号…")
+                            Text("管理账号与 API…")
                                 .font(Theme.font(13, weight: .medium))
                             Spacer(minLength: 0)
                         }
@@ -3305,16 +3390,11 @@ struct AgentComposerModelOptions: View {
     }
 
     @ViewBuilder private func adaptiveList<Content: View>(_ content: Content) -> some View {
-        let eagerStack = VStack(alignment: .leading, spacing: 2) { content }
-            .padding(.horizontal, 6)
         if isPopover {
-            ViewThatFits(in: .vertical) {
-                eagerStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { eagerStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 320)
+            PopoverAdaptiveScroll(maxHeight: 320) {
+                VStack(alignment: .leading, spacing: 2) { content }
+                    .padding(.horizontal, 6)
             }
-            .frame(maxHeight: 320)
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) { content }
@@ -3527,7 +3607,7 @@ struct AgentDirectoryBrowser: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentMuted)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 28, height: 28).hitSlop()
                             .background(Theme.nexAgentInset, in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -3566,7 +3646,7 @@ struct AgentDirectoryBrowser: View {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(current.isEmpty ? Theme.nexAgentMuted.opacity(0.45) : Theme.nexAgentInk)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 28, height: 28).hitSlop()
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain).disabled(current.isEmpty).accessibilityLabel("上一级")
@@ -3646,7 +3726,7 @@ struct AgentDirectoryBrowser: View {
                 }
                 Spacer(minLength: 4)
                 Button(missing ? "新建并使用" : "使用此目录") { choose(AgentDirChoice(path: current, create: missing)) }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(current.isEmpty)
+                    .primaryProminentButton().disabled(current.isEmpty)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -3670,13 +3750,13 @@ struct AgentDirectoryBrowser: View {
                 HStack(spacing: 6) {
                     ForEach(model.devices) { d in
                         Button { deviceId = d.id; go("") } label: {
-                            Label(d.name + (d.online ? "" : "（离线）"), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
+                            Label(d.name + (d.online ? "" : (d.wakeable ? "（休眠）" : "（离线）")), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
                                 .foregroundStyle(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                 .padding(.horizontal, 10).padding(.vertical, 5)
                                 .background(d.id == deviceId ? Theme.nexAgentSoft : .clear, in: Capsule())
                                 .overlay(Capsule().strokeBorder(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentBorder))
                         }
-                        .buttonStyle(.plain).disabled(!d.online)
+                        .buttonStyle(.plain).disabled(!d.online && !d.wakeable)
                     }
                 }
             }
@@ -3756,7 +3836,7 @@ struct AgentDirectoryBrowser: View {
                     .font(.system(size: 13))
                     .foregroundStyle(icon.accent ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                     #if os(iOS)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
                     #else
                     .frame(width: 28, height: 28)
                     #endif
@@ -3773,7 +3853,7 @@ struct AgentDirectoryBrowser: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(row.name).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                         if recent, let parent = CliPaths.parent(row.path) {
-                            Text(parent).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
+                            Text(parent).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
                         }
                     }
                     Spacer(minLength: 4)

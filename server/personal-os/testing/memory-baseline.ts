@@ -52,7 +52,7 @@ export async function baselineSnapshot(inspect?: (app: App, bot: string) => void
         const found = await app.runtime.memory.retrieval.retrieve(bot, query);
         const candidates = found.candidates.map((item) => ({ kind: item.kind, ref: item.ref, title: item.title, text: item.text, tokens: item.tokens, score: rounded(item.score), sources: item.sources }));
         candidates.sort((a, b) => b.score - a.score || a.kind.localeCompare(b.kind) || a.title.localeCompare(b.title) || a.text.localeCompare(b.text));
-        result.push({ query, candidates, reranked: found.reranked, vector: found.vector, budget: found.budget, degraded: found.degraded });
+        result.push({ query, candidates, reranked: found.reranked, vector: found.vector, degraded: found.degraded });
       }
       return result;
     };

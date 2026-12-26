@@ -282,6 +282,7 @@ struct IOSComposerTextView: UIViewRepresentable {
     var onEscape: (() -> Bool)? = nil
     var onPasteLongText: ((String) -> Bool)? = nil
     var onPasteImage: ((Data, String) -> Void)? = nil
+    var onPasteFiles: (([NSItemProvider]) -> Void)? = nil
 
     private struct LayoutMetrics {
         let font: UIFont
@@ -338,6 +339,7 @@ struct IOSComposerTextView: UIViewRepresentable {
         view.onEscape = onEscape
         view.onPasteLongText = onPasteLongText
         view.onPasteImage = onPasteImage
+        view.onPasteFiles = onPasteFiles
         view.delegate = context.coordinator
         view.text = text
         view.setPlaceholder(prompt, font: m.font)
@@ -409,6 +411,7 @@ struct IOSComposerTextView: UIViewRepresentable {
         view.onEscape = onEscape
         view.onPasteLongText = onPasteLongText
         view.onPasteImage = onPasteImage
+        view.onPasteFiles = onPasteFiles
 
         // Apply only external SwiftUI mutations (restore, clear, dictation, skill insert, card expand).
         // Skip echoes of user edits so cursor, undo stack, and IME marked text stay untouched.
@@ -567,6 +570,7 @@ struct IOSComposerTextView: UIViewRepresentable {
             uiView.onEscape = nil
             uiView.onPasteLongText = nil
             uiView.onPasteImage = nil
+            uiView.onPasteFiles = nil
             if parent.input.responder === uiView {
                 parent.input.responder = nil
             }
@@ -639,6 +643,7 @@ final class ComposerUITextView: UITextView {
     var onEscape: (() -> Bool)?
     var onPasteLongText: ((String) -> Bool)?
     var onPasteImage: ((Data, String) -> Void)?
+    var onPasteFiles: (([NSItemProvider]) -> Void)?
 
     private let placeholderLabel = UILabel()
     private var cachedHeight: (width: CGFloat, min: CGFloat, max: CGFloat, height: CGFloat, scrollable: Bool)?
@@ -753,7 +758,9 @@ final class ComposerUITextView: UITextView {
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(UIResponderStandardEditActions.paste(_:)),
-           isEditable, onPasteImage != nil, pasteboard.hasImages {
+           isEditable,
+           (onPasteImage != nil && pasteboard.hasImages)
+               || (onPasteFiles != nil && Self.hasMediaOrFile(in: pasteboard)) {
             return true
         }
         return super.canPerformAction(action, withSender: sender)
@@ -778,6 +785,15 @@ final class ComposerUITextView: UITextView {
     private func handlePaste(allowImage: Bool) -> Bool {
         guard isEditable else { return false }
         let board = pasteboard
+        if let onPasteFiles {
+            let fileURLProviders = board.itemProviders.filter {
+                $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            }
+            if !fileURLProviders.isEmpty {
+                onPasteFiles(fileURLProviders)
+                return true
+            }
+        }
         if allowImage, let onPasteImage, board.hasImages, !board.hasStrings {
             if let jpeg = board.data(forPasteboardType: UTType.jpeg.identifier), !jpeg.isEmpty {
                 onPasteImage(jpeg, "粘贴的图片.jpg")
@@ -793,6 +809,13 @@ final class ComposerUITextView: UITextView {
             }
             return false
         }
+        if let onPasteFiles, !board.hasStrings {
+            let fileProviders = Self.nonStringFileProviders(in: board)
+            if !fileProviders.isEmpty {
+                onPasteFiles(fileProviders)
+                return true
+            }
+        }
         guard let onPasteLongText else { return false }
         guard !Self.hasMediaOrFile(in: board) else { return false }
         // Only intercept a single plain-text paste; short pastes and multi-item clipboards keep UIKit behavior.
@@ -805,12 +828,45 @@ final class ComposerUITextView: UITextView {
         return onPasteLongText(text)
     }
 
+    private static func isNonTextFileType(_ type: UTType) -> Bool {
+        if type.conforms(to: .plainText)
+            || type.conforms(to: .utf8PlainText)
+            || type.conforms(to: .rtf)
+            || type.conforms(to: .rtfd)
+            || type.conforms(to: .html)
+            || type.conforms(to: .url)
+            || type.conforms(to: .text) {
+            return false
+        }
+        return type.conforms(to: .movie)
+            || type.conforms(to: .video)
+            || type.conforms(to: .pdf)
+            || type.conforms(to: .archive)
+            || type.conforms(to: .image)
+            || (type.conforms(to: .data) && type != .data && type != .item && type != .content)
+    }
+
+    private static func nonStringFileProviders(in board: UIPasteboard) -> [NSItemProvider] {
+        board.itemProviders.filter { provider in
+            provider.registeredTypeIdentifiers.contains { identifier in
+                guard let type = UTType(identifier) else { return false }
+                return isNonTextFileType(type)
+            }
+        }
+    }
+
     private static func hasMediaOrFile(in board: UIPasteboard) -> Bool {
         if board.hasImages { return true }
         for provider in board.itemProviders {
             for identifier in provider.registeredTypeIdentifiers {
                 guard let type = UTType(identifier) else { continue }
-                if type.conforms(to: .image) || type.conforms(to: .movie) || type.conforms(to: .video) || type.conforms(to: .fileURL) {
+                if type.conforms(to: .image)
+                    || type.conforms(to: .movie)
+                    || type.conforms(to: .video)
+                    || type.conforms(to: .fileURL)
+                    || type.conforms(to: .pdf)
+                    || type.conforms(to: .archive)
+                    || (!board.hasStrings && isNonTextFileType(type)) {
                     return true
                 }
             }
@@ -1392,34 +1448,29 @@ extension View {
 #endif
 
 extension View {
-    func messageComposerSurface(focused: Bool, dictation: DictationController, flat: Bool = false) -> some View {
-        modifier(MessageComposerSurface(focused: focused, flat: flat, dictation: dictation))
+    func messageComposerSurface(focused: Bool, dictation: DictationController) -> some View {
+        modifier(MessageComposerSurface(focused: focused, dictation: dictation))
     }
 }
 
 private struct MessageComposerSurface: ViewModifier {
     let focused: Bool
-    let flat: Bool
     @ObservedObject var dictation: DictationController
-    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        #if os(iOS)
-        let radius: CGFloat = flat ? 19 : ToneRadius.xl
-        #else
-        let radius: CGFloat = 18
-        #endif
+        let radius: CGFloat = 16
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let dark = scheme == .dark
         content
             .background(Theme.card, in: shape)
-            .overlay(
-                shape.strokeBorder(Theme.borderStrong, lineWidth: dark ? 0.75 : 1)
+            .overlay {
+                if focused {
+                    shape.inset(by: -2).strokeBorder(Theme.brandRing, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+                shape.strokeBorder(focused ? Theme.brand : Theme.borderStrong, lineWidth: 1)
                     .allowsHitTesting(false)
-            )
+            }
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: radius)
-            .shadow(color: flat ? .clear : Theme.shadowInk.opacity(dark ? 0.44 : 0.06), radius: dark ? 14 : 10, y: dark ? 6 : 4)
-            .shadow(color: flat ? .clear : Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
     }
 }
 
@@ -1441,8 +1492,7 @@ struct ComposerAddIcon: View {
     }
 }
 
-/// Three-state morphing send/stop button matching `src/personal/composer.css` (32pt macOS / 34pt iOS, 10pt radius):
-/// disabled (quiet grey), ready (ink + upward arrow), stop (ink + rounded square).
+/// Send and stop share the primary button, with an inset fill while disabled.
 struct ComposerSendButton: View {
     enum Mode: Equatable { case disabled, ready, stop }
     let mode: Mode
@@ -1451,7 +1501,7 @@ struct ComposerSendButton: View {
     var size: CGFloat? = nil
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
 
     private var dimension: CGFloat {
         if let size { return size }
@@ -1472,31 +1522,28 @@ struct ComposerSendButton: View {
         let active = mode != .disabled
         Button(action: action) {
             ZStack {
-                shape.fill(active ? Theme.ink : Theme.ink.opacity(scheme == .dark ? 0.09 : 0.06))
-                if active && scheme != .dark {
-                    shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                }
+                shape.fill(active ? (hovering ? Theme.primaryHover : Theme.primary) : Theme.inset)
                 Group {
                     if mode == .stop {
                         RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(Theme.onInk)
+                            .fill(Theme.primaryForeground)
                             .frame(width: dimension * 0.31, height: dimension * 0.31)
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                     } else {
                         Image(systemName: "arrow.up")
                             .font(.system(size: dimension * 0.42, weight: .semibold))
-                            .foregroundStyle(active ? Theme.onInk : Theme.muted.opacity(0.68))
+                            .foregroundStyle(active ? Theme.primaryForeground : Theme.muted)
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                     }
                 }
             }
             .frame(width: dimension, height: dimension)
-            .shadow(color: active ? Theme.shadowInk.opacity(scheme == .dark ? 0.32 : 0.12) : .clear, radius: 1.5, y: 1)
             .contentShape(shape)
             .chatHitTarget()
             .animation(reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.22, 1.08, 0.36, 1, duration: 0.26), value: mode)
         }
         .buttonStyle(TonePressStyle(.icon))
+        .onHover { hovering = $0 }
         .disabled(mode == .disabled)
         .help(helpText ?? resolvedLabel)
         .accessibilityLabel(resolvedLabel)
@@ -1513,7 +1560,7 @@ struct ComposerContextIndicator: View {
         HStack(spacing: 4) {
             ZStack {
                 if let share = fraction {
-                    Circle().stroke(Theme.nexAgentBorder, lineWidth: 2.2)
+                    Circle().stroke(Theme.progressTrack, lineWidth: 2.2)
                     Circle().trim(from: 0, to: min(1, max(0.04, share)))
                         .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
@@ -1581,6 +1628,135 @@ struct ComposerModelTriggerLabel: View {
         .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: highlighted)
         .contentShape(shape)
         .onHover { hovering = $0 }
+    }
+}
+#endif
+
+/// Multi-line plain text editor that hides its placeholder as soon as IME marked text begins.
+struct MultilinePlaceholderEditor: View {
+    let placeholder: String
+    @Binding var text: String
+    var fontSize: CGFloat = 13.5
+    var placeholderColor: Color = Theme.muted.opacity(0.65)
+    var horizontalInset: CGFloat = 14
+    var verticalInset: CGFloat = 11
+    var accessibilityLabelText: String? = nil
+    @State private var composing = false
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty && !composing {
+                Text(placeholder)
+                    .font(Theme.font(fontSize))
+                    .foregroundStyle(placeholderColor)
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.vertical, verticalInset)
+                    .allowsHitTesting(false)
+            }
+            #if os(macOS)
+            MacPlainTextEditor(
+                text: $text,
+                font: AppFonts.platformFont(fontSize),
+                horizontalInset: horizontalInset,
+                verticalInset: verticalInset,
+                accessibilityLabel: accessibilityLabelText ?? placeholder,
+                onComposing: { composing = $0 }
+            )
+            #else
+            TextEditor(text: $text)
+                .font(Theme.font(fontSize))
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, max(0, horizontalInset - 4))
+                .padding(.vertical, max(0, verticalInset - 5))
+                .accessibilityLabel(accessibilityLabelText ?? placeholder)
+            #endif
+        }
+    }
+}
+
+#if os(macOS)
+private struct MacPlainTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    var font: NSFont
+    var horizontalInset: CGFloat
+    var verticalInset: CGFloat
+    var accessibilityLabel: String
+    var onComposing: (Bool) -> Void
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.focusRingType = .none
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let editor = MacPlainNSTextView()
+        editor.isRichText = false
+        editor.drawsBackground = false
+        editor.focusRingType = .none
+        editor.allowsUndo = true
+        editor.font = font
+        editor.textColor = .labelColor
+        editor.insertionPointColor = .labelColor
+        editor.isVerticallyResizable = true
+        editor.isHorizontallyResizable = false
+        editor.autoresizingMask = [.width]
+        editor.textContainer?.widthTracksTextView = true
+        editor.textContainer?.lineFragmentPadding = 0
+        editor.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        editor.textContainerInset = NSSize(width: horizontalInset, height: verticalInset)
+        editor.setAccessibilityLabel(accessibilityLabel)
+        editor.delegate = context.coordinator
+        editor.onComposing = onComposing
+        editor.string = text
+        scroll.documentView = editor
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let editor = scroll.documentView as? MacPlainNSTextView else { return }
+        if editor.font != font { editor.font = font }
+        let targetInset = NSSize(width: horizontalInset, height: verticalInset)
+        if editor.textContainerInset != targetInset { editor.textContainerInset = targetInset }
+        editor.setAccessibilityLabel(accessibilityLabel)
+        editor.onComposing = onComposing
+        if editor.string != text && !editor.hasMarkedText() {
+            editor.string = text
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: MacPlainTextEditor
+        init(parent: MacPlainTextEditor) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let editor = notification.object as? NSTextView else { return }
+            parent.onComposing(editor.hasMarkedText())
+            if !editor.hasMarkedText() {
+                parent.text = editor.string
+            }
+        }
+    }
+}
+
+private final class MacPlainNSTextView: NSTextView {
+    var onComposing: (Bool) -> Void = { _ in }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onComposing(hasMarkedText())
+    }
+
+    override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        super.insertText(insertString, replacementRange: replacementRange)
+        onComposing(hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onComposing(false)
     }
 }
 #endif

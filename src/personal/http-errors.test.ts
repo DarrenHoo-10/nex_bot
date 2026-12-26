@@ -14,7 +14,7 @@ describe("errors people see", () => {
   it("never shows a parser's or browser's wording", () => {
     expect(userErrorText(new SyntaxError("Failed to execute 'json' on 'Response': Unexpected token '<', \"<html>\n<h\"... is not valid JSON"), "读取失败")).toBe("读取失败");
     expect(userErrorText(new TypeError("Failed to fetch"))).toBe("网络连接失败，请检查网络后重试");
-    expect(userErrorText(new Error("请先停止并核对该 Agent 的未结束工作"))).toBe("请先停止并核对该 Agent 的未结束工作");
+    expect(userErrorText(new Error("请先停止并核对该助手的未结束工作"))).toBe("请先停止并核对该助手的未结束工作");
   });
 
   it("classifies nested service errors and hides unfamiliar backend details", () => {

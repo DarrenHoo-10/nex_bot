@@ -98,6 +98,9 @@ describe("pending send placement and settling", () => {
     expect(hasNewAgentItem(withOlderPrepended, known)).toBe(false);
     expect(settlePending([{ text: "更早的消息", known }], withOlderPrepended)).toHaveLength(1);
 
+    // The terminal lost a line break: still the same message, not a second bubble.
+    expect(settlePending([{ text: "第一行\n第二行", known }], [...withOlderPrepended, userItem("u9", t0 + 31_000, "第一行第二行")])).toHaveLength(0);
+
     const withRewrittenOlder = [
       userItem("u1", t0, "上一条"),
       assistantItem("a1", t0 + 5_000, "上一条回复"),
@@ -312,6 +315,38 @@ describe("groupItems", () => {
   it("keeps notices with their level", () => {
     expect(groupItems([{ kind: "notice", id: "x", ts: 1, level: "error", text: "出错了" }])[0]).toMatchObject({ kind: "notice", level: "error", text: "出错了" });
   });
+
+  it("folds consecutive identical error notices and hides recovered errors into details", () => {
+    const folded = groupItems([
+      userItem("u1", 1, "查一下"),
+      { kind: "notice", id: "e1", ts: 2, level: "error", text: "Connection error." },
+      { kind: "notice", id: "e2", ts: 3, level: "error", text: "ECONNRESET: Connection error." },
+      { kind: "notice", id: "e3", ts: 4, level: "error", text: "任务未能完成，请稍后再试。" },
+      { kind: "notice", id: "e4", ts: 5, level: "error", text: "任务未能完成，请稍后再试。" },
+    ]);
+    expect(folded).toEqual([
+      { kind: "user", id: "u1", item: userItem("u1", 1, "查一下") },
+      { kind: "notice", id: "e1", level: "error", text: "模型调用失败：连接不上模型服务（×2）", failure: true },
+      { kind: "notice", id: "e3", level: "error", text: "任务未能完成，请稍后再试。（×2）" },
+    ]);
+
+    const legacy = conversationTurns([
+      userItem("u1", 1, "优化性能"),
+      { kind: "notice", id: "e1", ts: 2, level: "error", text: "任务未能完成，请稍后再试。" },
+      { kind: "notice", id: "e2", ts: 3, level: "error", text: "任务未能完成，请稍后再试。" },
+      toolItem("t1", 4),
+      assistantItem("a1", 5, "已完成优化"),
+    ], false);
+    expect(legacy[0].blocks.map((block) => block.id)).toEqual(["u1", "a1"]);
+    expect(legacy[0].legacyDetails?.map((item) => item.id)).toEqual(["e1", "e2", "t1"]);
+
+    const oldCoreEnded = conversationTurns([
+      { ...userItem("u1", 1, "优化性能"), turnId: "t1", turnInfo: { state: "ended", startedAt: 1, endedAt: 1000, hasDetails: true, revision: "r1" } },
+      { kind: "notice", id: "e1", ts: 2, level: "error", text: "任务未能完成，请稍后再试。", turnId: "t1" },
+      { kind: "notice", id: "e2", ts: 3, level: "error", text: "任务未能完成，请稍后再试。", turnId: "t1" },
+    ], false);
+    expect(oldCoreEnded[0].blocks.map((block) => block.id)).toEqual(["u1"]);
+  });
 });
 
 describe("conversation projection", () => {
@@ -492,5 +527,49 @@ describe("canonical (epoch, seq, removeIds) reducers", () => {
     expect(rewound.epoch).toBe(2);
     expect(ids(rewound.items)).toEqual(["u1"]);
     expect(rewound.more).toBe(false);
+  });
+
+  it("ignores incomplete empty snapshots on reconnect while allowing higher-epoch resets", () => {
+    const info = { state: "ended" as const, startedAt: 10, endedAt: 20, hasDetails: false, revision: "r1" };
+    const projected = {
+      epoch: 2,
+      view: "conversation" as const,
+      more: false,
+      items: [
+        { ...seqUser("u1", 10, 1000), turnId: "t1", turnInfo: info },
+        { ...seqAssistant("a1", 20, 2000), turnId: "t1" },
+      ],
+    };
+
+    // Empty projected snapshot at same epoch or unknown epoch (0) must not wipe visible items.
+    expect(applyTranscriptSnapshot(projected, { epoch: 2, view: "conversation", more: false, items: [] })).toBe(projected);
+    expect(applyTranscriptSnapshot(projected, { epoch: 0, view: "conversation", more: false, items: [] })).toBe(projected);
+    // Empty non-projected snapshot at same epoch must not wipe projected conversation either.
+    expect(applyTranscriptSnapshot(projected, { epoch: 2, more: false, items: [] })).toBe(projected);
+    // Strictly higher epoch empty snapshot is an authoritative rewind/reset and replaces cleanly.
+    expect(applyTranscriptSnapshot(projected, { epoch: 3, view: "conversation", more: false, items: [] })).toEqual({
+      epoch: 3,
+      view: "conversation",
+      more: false,
+      items: [],
+    });
+
+    // Empty snapshot at epoch 0 on raw transcript also refuses to clear existing items.
+    const raw = { epoch: 0, more: false, items: [seqUser("u1", 10, 1000)] };
+    expect(applyTranscriptSnapshot(raw, { epoch: 0, more: false, items: [] })).toBe(raw);
+    expect(applyTranscriptSnapshot(raw, { epoch: 1, more: false, items: [] })).toBe(raw);
+
+    // Delayed strictly-older projected snapshot must not drop newer live turns.
+    const newer = {
+      ...projected,
+      items: [...projected.items, { ...seqUser("u2", 30, 3000), turnId: "t2", turnInfo: info }],
+    };
+    const delayedOlder = {
+      epoch: 2,
+      view: "conversation" as const,
+      more: true,
+      items: [{ ...seqUser("u0", 1, 500), turnId: "t0", turnInfo: info }],
+    };
+    expect(applyTranscriptSnapshot(newer, delayedOlder)).toBe(newer);
   });
 });

@@ -13,6 +13,15 @@ public struct ConnectionDefaults: Sendable, Equatable {
     public var name: String
     /// A saved login exists and can be resumed.
     public var hasSavedLogin: Bool
+    /// True when silent Keychain startup hit `-25308` (locked) and must retry on screen unlock (S2.20).
+    public var keychainLocked: Bool
+
+    public init(origin: String, name: String, hasSavedLogin: Bool, keychainLocked: Bool = false) {
+        self.origin = origin
+        self.name = name
+        self.hasSavedLogin = hasSavedLogin
+        self.keychainLocked = keychainLocked
+    }
 }
 
 /// Discover, login, resume and logout, with the same rules as the Electron shell.
@@ -22,6 +31,8 @@ public actor LoginService {
     private let defaultOrigin: CoreOrigin
     private let overrideOrigin: CoreOrigin?
     private var saved: StoredCredential?
+    private var deferredWriteback: (credential: StoredCredential, serial: Int)?
+    private var mutationSerial = 0
     private var repointed = false
     private var loaded = false
 
@@ -30,13 +41,45 @@ public actor LoginService {
     }
 
     /// Loads the saved login and applies an explicit origin override (which forces identity verification on resume).
-    public func bootstrap(deviceName: String) -> ConnectionDefaults {
-        if !loaded { loaded = true; saved = try? store.load() }
+    /// When `silent == true` (macOS desktop cold start), uses `store.loadSilent()` so locked Keychain (`-25308`)
+    /// never prompts and instead signals `keychainLocked = true` for unlock retry (S2.20).
+    public func bootstrap(deviceName: String, silent: Bool = false) -> ConnectionDefaults {
+        var keychainLocked = false
+        if !loaded {
+            if silent {
+                switch store.loadSilent() {
+                case .found(let disk):
+                    loaded = true
+                    if let existing = saved {
+                        saved = existing.version >= disk.version ? existing : disk
+                    } else {
+                        saved = disk
+                    }
+                case .temporarilyUnavailable:
+                    keychainLocked = true
+                case .notFound, .aclMismatch, .corrupt:
+                    loaded = true
+                }
+            } else {
+                loaded = true
+                let disk = try? store.load()
+                if let existing = saved, let disk {
+                    saved = existing.version >= disk.version ? existing : disk
+                } else if saved == nil {
+                    saved = disk
+                }
+            }
+        }
         if var s = saved, let o = overrideOrigin, s.origin != o.string {
             s.origin = o.string; saved = s; repointed = true
             try? store.save(s)
         }
-        return ConnectionDefaults(origin: saved?.origin ?? overrideOrigin?.string ?? defaultOrigin.string, name: saved?.name.nonEmpty ?? deviceName, hasSavedLogin: saved != nil)
+        return ConnectionDefaults(
+            origin: saved?.origin ?? overrideOrigin?.string ?? defaultOrigin.string,
+            name: saved?.name.nonEmpty ?? deviceName,
+            hasSavedLogin: saved != nil,
+            keychainLocked: keychainLocked
+        )
     }
 
     public var hasSavedLogin: Bool { saved != nil }
@@ -185,33 +228,59 @@ public actor LoginService {
             try? await client(origin, token: granted.token).post("/api/auth/logout", body: EmptyBody())
             throw error
         }
+        // Manual login cancels any stale deferred Keychain writeback and advances mutationSerial (S2.20 / S2.21).
+        deferredWriteback = nil
+        mutationSerial += 1
         saved = credential
+        loaded = true
         return Connection(credential: credential, client: client(origin, token: granted.token))
     }
 
-    /// Resumes the saved login. 401/403/409 delete the credential. A re-pointed or plain-HTTP origin must prove its Core ID first.
+    /// Resumes the saved login. 401/403/409 delete the credential ONLY if no newer authoritative session or
+    /// manual login superseded this resume attempt while `/api/session` was in flight (S2.21).
     public func resume() async throws -> Connection {
         let old = saved
+        let startSerial = mutationSerial
         do {
             let origin = try CoreOrigin(old?.origin ?? defaultOrigin.string)
             if repointed || !origin.isHTTPS {
                 let identity = try await client(origin).identity()
                 try Task.checkCancellation()
+                guard mutationSerial == startSerial else { throw CancellationError() }
                 guard identity.version == 1, !identity.coreId.isEmpty else { throw CoreError(kind: .unsupported, message: "Core 不支持客户端协议 v1") }
                 guard let old, old.coreId == identity.coreId, identity.loginRequired else { throw CoreError.identityChanged("Core 身份已变化，请重新登录") }
             }
             guard let old else { throw CoreError.identityChanged("Core 身份已变化，请重新登录") }
             let check: SessionCheck = try await client(origin).post("/api/session", body: SessionBody(token: old.token))
             try Task.checkCancellation()
+            // Discard late resume response if an authoritative Daemon snapshot or manual login superseded it (S2.21)!
+            guard mutationSerial == startSerial else { throw CancellationError() }
             guard check.authenticated, check.coreId == old.coreId else { throw CoreError.identityChanged("Core 身份或登录状态不匹配") }
             var credential = old
             if let e = check.expiresAt { credential.expiresAt = e }
             return Connection(credential: credential, client: client(origin, token: old.token))
         } catch {
             let wrapped = CoreError.wrap(error)
-            if wrapped.invalidatesCredential { forget() }
+            if wrapped.isCancellation { throw wrapped }
+            // Never forget a newer authoritative session or manual login due to a late 401 from an older attempt (S2.21)!
+            if wrapped.invalidatesCredential && mutationSerial == startSerial {
+                if let current = saved, let old, (!current.sameIdentity(as: old) || current.version > old.version) {
+                    throw CancellationError()
+                }
+                forget()
+            }
             throw wrapped
         }
+    }
+
+    /// The saved login as a ready connection, without a request. Core checks the token on every call, so the first sync
+    /// proves it just as ``resume()`` would. Nil when only ``resume()`` is safe or useful: a repointed or plain-HTTP origin
+    /// must show its identity before it sees the token, and an expired record needs Core's current expiry.
+    public func savedConnection(now: Date = Date()) -> Connection? {
+        guard !repointed, let saved, !saved.token.isEmpty, !saved.coreId.isEmpty,
+              saved.expiresAt > now.timeIntervalSince1970 * 1000,
+              let origin = try? CoreOrigin(saved.origin), origin.isHTTPS else { return nil }
+        return Connection(credential: saved, client: client(origin, token: saved.token))
     }
 
     /// Stores a refreshed session (`/api/auth/refresh`) in place of the saved one: new token, session id and expiry,
@@ -223,9 +292,59 @@ public actor LoginService {
         credential.token = granted.token
         if !granted.sessionId.isEmpty { credential.sessionId = granted.sessionId }
         credential.expiresAt = granted.expiresAt
+        mutationSerial += 1
         saved = credential
         try store.save(credential)
         return credential
+    }
+
+    /// Applies an authoritative session pushed by the background Daemon (R05 / P1-03 / S2.20 / S2.21).
+    /// Monotonic by `(loginGeneration, tokenVersion)`. If Keychain is temporarily locked (`-25308`),
+    /// queues an identity- and serial-bound deferred writeback rather than dropping the login or prompting.
+    @discardableResult
+    public func applyAuthoritativeSession(_ updated: StoredCredential) -> Bool {
+        if let current = saved, current.version > updated.version {
+            return false
+        }
+        mutationSerial += 1
+        let mySerial = mutationSerial
+        saved = updated
+        loaded = true
+        do {
+            let written = try store.saveIfGenerationMatches(updated, expectedGeneration: updated.loginGeneration ?? 0)
+            if written { deferredWriteback = nil }
+            return true
+        } catch let err as KeychainError where err.status == errSecInteractionNotAllowed {
+            deferredWriteback = (credential: updated, serial: mySerial)
+            return true
+        } catch {
+            // Keep newer in-memory session even if Keychain write fails transiently.
+            return true
+        }
+    }
+
+    /// Flushes a deferred Keychain writeback after screen unlock ONLY if identity, serial, generation and version still match (S2.20).
+    @discardableResult
+    public func flushDeferredWriteback() -> Bool {
+        guard let pending = deferredWriteback else { return false }
+        guard pending.serial == mutationSerial,
+              let current = saved,
+              current.sameIdentity(as: pending.credential),
+              current.version == pending.credential.version
+        else {
+            deferredWriteback = nil
+            return false
+        }
+        do {
+            let written = try store.saveIfGenerationMatches(
+                pending.credential,
+                expectedGeneration: pending.credential.loginGeneration ?? 0
+            )
+            if written { deferredWriteback = nil }
+            return written
+        } catch {
+            return false
+        }
     }
 
     /// Best-effort server logout, then deletes the credential.
@@ -238,6 +357,8 @@ public actor LoginService {
 
     /// Deletes the saved credential without contacting Core.
     public func forget() {
+        mutationSerial += 1
+        deferredWriteback = nil
         try? store.delete()
         saved = nil
     }

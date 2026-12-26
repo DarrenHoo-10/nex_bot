@@ -1,3 +1,4 @@
+import { decisionColumns } from "./dispatch-decision.ts";
 import { publicModelFailure } from "../model-errors.ts";
 // Read-only task overview ("任务总览") for the Agent area: aggregates waiting-on-user items
 // (pending requests, dispatch decisions, unseen errors), Bot dispatches (`bot_cli_dispatches`)
@@ -84,7 +85,7 @@ function parseStringArray(raw: unknown): string[] {
   }
 }
 
-function decryptText(store: CoreStore, raw: unknown): string | undefined {
+export function decryptBoardText(store: CoreStore, raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw) return undefined;
   try {
     const text = store.decrypt(raw).trim();
@@ -95,8 +96,8 @@ function decryptText(store: CoreStore, raw: unknown): string | undefined {
 }
 
 /** Extracts the concise summary from `cli_team_tasks.result` (encrypted JSON `StoredTaskResult`, or encrypted plain text). */
-function extractResultSummary(store: CoreStore, raw: unknown): string | undefined {
-  const plain = decryptText(store, raw);
+export function extractResultSummary(store: CoreStore, raw: unknown): string | undefined {
+  const plain = decryptBoardText(store, raw);
   if (!plain) return undefined;
   try {
     const parsed: unknown = JSON.parse(plain);
@@ -223,10 +224,21 @@ function blockedTaskNote(
   return "前置任务未完成";
 }
 
+/** The collaboration list uses the same dispatch fields without the board's legacy time-overlap fallback. */
+export function dispatchOverview(row: Row) {
+  const status = row.answer_pending ? "running" : row.status as CliBoardDispatchStatus;
+  return {
+    id: String(row.id), botId: String(row.bot_id), sessionKey: String(row.session_key) as CliSessionKey,
+    title: String(row.title), status, reworkCount: Number(row.rework_count ?? 0),
+    ...(status === "needs_user" && typeof row.question === "string" && row.question.trim() ? { question: row.question } : {}),
+    createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
+  };
+}
+
 function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
   const rows = store.all(
     `SELECT d.id, d.bot_id, b.name AS bot_name, d.session_key, d.title, d.done_when_json, d.checks_json,
-            d.status, d.rework_count, d.question, d.created_at, d.updated_at,
+            d.status, d.rework_count, d.question, ${decisionColumns}, d.created_at, d.updated_at,
             (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(d.team_runs_json)) AS team_ids,
             CASE WHEN d.team_runs_json IS NULL THEN (SELECT r.id FROM cli_team_runs r
              WHERE r.lead_key = d.session_key
@@ -257,27 +269,15 @@ function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
   );
 
   return rows.map((row) => {
-    const status = String(row.status) as CliBoardDispatchStatus;
-    const question = status === "needs_user" && typeof row.question === "string" && row.question.trim().length > 0
-      ? row.question
-      : undefined;
     const teamRunIds = parseStringArray(row.team_ids);
     const teamRunId = teamRunIds.at(-1) ?? (typeof row.legacy_run_id === "string" ? row.legacy_run_id : undefined);
     return {
-      id: String(row.id),
-      botId: String(row.bot_id),
+      ...dispatchOverview(row),
       botName: String(row.bot_name),
-      sessionKey: String(row.session_key) as CliSessionKey,
-      title: String(row.title),
-      status,
-      reworkCount: Number(row.rework_count ?? 0),
       doneWhen: parseStringArray(row.done_when_json),
       checks: parseDispatchChecks(JSON.parse(String(row.checks_json))),
       ...(teamRunIds.length ? { teamRunIds } : {}),
-      ...(question !== undefined ? { question } : {}),
       ...(teamRunId !== undefined ? { teamRunId } : {}),
-      createdAt: Number(row.created_at),
-      updatedAt: Number(row.updated_at),
     };
   });
 }
@@ -392,7 +392,7 @@ function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
     const runId = String(row.id);
     const link = teamDispatchLink(store, runId);
     const heldCount = Number(row.held_count ?? 0);
-    const summary = decryptText(store, row.summary);
+    const summary = decryptBoardText(store, row.summary);
     return {
       id: runId,
       ...link,
@@ -463,15 +463,14 @@ function waitingItemFromRequest(req: CliRequestView, sessionTitle: string): CliB
   };
 }
 
-function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources): CliBoardWaitingItem[] {
-  if (typeof sources.hub?.visibleSessions !== "function" || typeof sources.hub?.requests !== "function") {
-    return [];
-  }
-
+/** Snapshot requests once. A session waiting only for a hidden approval needs no user decision. */
+export function boardUserActions(store: CoreStore, hub: Pick<CliAgentHub, "requests">, sessions: CliSessionView[], at: number) {
   const activeWorkbench = new Map<string, { title: string; archived: boolean }>();
   const deletedWorkbench = new Set<string>();
   for (const row of store.all(
-    "SELECT session_key, title, archived, deleted_at FROM cli_agent_workbench WHERE session_key IS NOT NULL ORDER BY updated_at DESC, rowid DESC",
+    `SELECT session_key, title, archived, deleted_at FROM cli_agent_workbench
+     WHERE session_key IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC, rowid DESC`,
+    JSON.stringify(sessions.map(session => session.key)),
   )) {
     const key = String(row.session_key);
     if (row.deleted_at !== null && row.deleted_at !== undefined) {
@@ -486,6 +485,27 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
     }
   }
 
+  const eligible = new Map<CliSessionKey, { session: CliSessionView; title: string }>();
+  for (const session of sessions) {
+    if (!session.online || session.hidden || session.archived) continue;
+    const wb = activeWorkbench.get(session.key);
+    if (wb?.archived) continue;
+    if (!wb && deletedWorkbench.has(session.key)) continue;
+    const wbTitle = wb?.title ? summarizeUserMessage(wb.title).trim() : "";
+    eligible.set(session.key, { session, title: wbTitle });
+  }
+  const requests = eligible.size ? hub.requests().filter(req =>
+    eligible.has(req.key) && (!Number.isFinite(req.expiresAt) || req.expiresAt > at)) : [];
+  const allPending = new Set(eligible.size ? hub.requests(undefined, { includeHidden: true }).map(req => req.key) : []);
+  const waitingWithoutCard = (session: CliSessionView) => session.state === "waiting" && !allPending.has(session.key);
+  return { eligible, requests, waitingWithoutCard };
+}
+
+function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources): CliBoardWaitingItem[] {
+  if (typeof sources.hub?.visibleSessions !== "function" || typeof sources.hub?.requests !== "function") {
+    return [];
+  }
+
   const workerTitles = new Map<string, string>();
   for (const row of store.all(
     "SELECT session_key, title FROM cli_team_workers WHERE session_key IS NOT NULL ORDER BY created_at DESC, rowid DESC",
@@ -495,36 +515,29 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
     if (title && !workerTitles.has(key)) workerTitles.set(key, title);
   }
 
-  const eligible = new Map<CliSessionKey, { session: CliSessionView; title: string }>();
-  for (const session of sources.hub.visibleSessions()) {
-    if (!session.online || session.hidden || session.archived) continue;
-    const wb = activeWorkbench.get(session.key);
-    if (wb?.archived) continue;
-    if (!wb && deletedWorkbench.has(session.key)) continue;
-    const wbTitle = wb?.title ? summarizeUserMessage(wb.title).trim() : "";
+  const { eligible, requests, waitingWithoutCard } = boardUserActions(store, sources.hub, sources.hub.visibleSessions(), at);
+  for (const entry of eligible.values()) {
+    const { session, title: wbTitle } = entry;
     const workerTitle = workerTitles.get(session.key) ?? "";
     const ownTitle = summarizeUserMessage(session.title).trim();
-    const title = wbTitle || workerTitle || ownTitle || `${ENGINE_LABEL[session.engine]} 会话`;
-    eligible.set(session.key, { session, title });
+    entry.title = wbTitle || workerTitle || ownTitle || `${ENGINE_LABEL[session.engine]} 会话`;
   }
   if (!eligible.size) return [];
 
   const items: CliBoardWaitingItem[] = [];
-  for (const req of sources.hub.requests()) {
+  for (const req of requests) {
     const entry = eligible.get(req.key);
     if (!entry) continue;
-    if (Number.isFinite(req.expiresAt) && req.expiresAt <= at) continue;
     items.push(waitingItemFromRequest(req, entry.title));
   }
 
-  const allPending = new Set(sources.hub.requests(undefined, { includeHidden: true }).map(req => req.key));
   const attention = sources.attention?.snapshot();
   if (attention) {
     for (const view of attention.sessions) {
       const entry = eligible.get(view.key);
       if (!entry) continue;
       if (view.phase === "needs_you") {
-        if (allPending.has(view.key) || entry.session.state !== "waiting") continue;
+        if (!waitingWithoutCard(entry.session)) continue;
         items.push({
           id: `waiting:${view.key}`,
           sessionKey: view.key,
@@ -544,6 +557,8 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
           text: clipNote(dispatch.question, BOARD_WAITING_TEXT_MAX) ?? clipNote(dispatch.title, BOARD_WAITING_TEXT_MAX) ?? "待你决定",
           since: view.since,
           dispatchId: dispatch.id,
+          ...(dispatch.questionId && { questionId: dispatch.questionId }),
+          ...(dispatch.options && { options: dispatch.options }),
         });
       } else if (view.phase === "error") {
         items.push({

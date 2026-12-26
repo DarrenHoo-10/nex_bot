@@ -20,7 +20,7 @@ struct NewAgentAvatarField: View {
         } label: {
             HStack {
                 if let appearance { AgentAvatar(appearance: appearance, size: 32) }
-                else { Image(systemName: "person.crop.circle").frame(width: 32, height: 32) }
+                else { Image(systemName: "person.crop.circle").frame(width: 32, height: 32).hitSlop() }
                 Text("选择头像")
             }
         }
@@ -92,7 +92,7 @@ struct AvatarTile<Art: View>: View {
             .overlay(alignment: .topTrailing) {
                 if selected {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 16))
-                        .foregroundStyle(.white, Theme.identityAccent).padding(6)
+                        .foregroundStyle(Theme.primaryForeground, Theme.primary).padding(6)
                 }
             }
             .contentShape(Rectangle())
@@ -320,7 +320,7 @@ struct RoleAvatarPreview: View {
                     do { try await Task.sleep(for: .milliseconds(920)); jumping = false }
                     catch { /* A new interaction took over. */ }
                 }
-            case .custom:
+            case .external, .custom:
                 AgentAvatar(appearance: choice, state: state, size: 104, animated: animated)
             }
             Text(name).font(.headline).lineLimit(1)

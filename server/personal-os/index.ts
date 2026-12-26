@@ -10,9 +10,11 @@ const THEME_BOOT_CSP_HASH = `'sha256-${createHash("sha256").update(THEME_BOOT_SC
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
-import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
+import { createReadStream } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { CoreStore, connectionEndpoint, text, optionalText, id, type Row } from "./store.ts";
+import { acceptedCodings, AssetEncodings, encodeJson, isCompressibleAsset } from "./http-compression.ts";
+import { CoreStore, NicknameRateLimitError, connectionEndpoint, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
@@ -21,6 +23,7 @@ import { DeviceGateway, normalizeMachineId } from "./devices.ts";
 import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts";
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
+import { openDispatchForTeamRun, UNCLAIMED_TEAM_RUN } from "./cli-agents/team-links.ts";
 import { CliSecretService } from "./cli-agents/secrets.ts";
 import { CliTodoService } from "./cli-agents/todos.ts";
 import { CliMemoryKbService } from "./cli-agents/memory-kb.ts";
@@ -37,6 +40,7 @@ import {
 import { compressImagePreview } from "./image-preview.ts";
 import { skillList } from "./skills.ts";
 import { CLI_OSS_MEDIA_TYPE } from "../../shared/cli-oss.ts";
+import { isCollectorErrorCode } from "../../shared/cli-stats.ts";
 import { CliImages } from "./cli-agents/images.ts";
 import { cliImageId, isVideoMime, videoExtensionForMime } from "../../shared/cli-images.ts";
 import { customAvatarId } from "../../shared/personal-appearance.ts";
@@ -45,6 +49,9 @@ import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
+import { DispatchStatusReader } from "./cli-agents/dispatch-status.ts";
+import { decideDispatch, watchDispatchAnswers } from "./cli-agents/dispatch-decision.ts";
+import { readBotCollaborations } from "./cli-agents/bot-collaborations.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { AutoApproval } from "./auto-approval.ts";
 import { CliNextStepService } from "./cli-agents/next-step.ts";
@@ -60,8 +67,11 @@ import { MessageActions } from "./message-actions.ts";
 import { AgentModule, isScreenImage } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
+import { KnowledgeReminders } from "./knowledge-reminders.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
-import { NexAgentMemory, projectOf } from "./nexagent-memory.ts";
+import { followAlias, namedProject, projectOf, projectResolver } from "./matter-projects.ts";
+import { findMemories } from "./memory-find.ts";
+import { NexAgentMemory } from "./nexagent-memory.ts";
 import { bankFailing, bridgeFromEnvironment, projectKnowledge } from "./hindsight-bridge.ts";
 import { JobModule } from "./jobs.ts";
 import { DeviceLeases } from "./device-leases.ts";
@@ -73,6 +83,7 @@ import { ClientSync } from "./sync.ts";
 import { directory } from "./policy.ts";
 import { taskPlans } from "./task-plans.ts";
 import { ConnectorModule } from "./connectors.ts";
+import { MemoryOrganizer } from "./memory-organizer.ts";
 import { FeishuModule, feishuScanPrefix, feishuScanToken, type FeishuModuleOptions } from "./feishu/module.ts";
 import { sdkRegisterApp, wsTransportFactory } from "./feishu/transport.ts";
 import { GOOGLE_CALLBACK, type GmailConfiguration } from "./gmail-provider.ts";
@@ -86,14 +97,17 @@ import { CLI_ATTACH_MAX_BYTES, parseCliKey } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
+import { documentShares, opensDocument, setDocumentShare, shareLabel } from "./memory-shares.ts";
 import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, isApprovalRememberDisabled, revokeApprovalRule } from "./approval-rules.ts";
 import { notificationText } from "./notification-preview.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
+import { ExternalBotModule } from "./external-bots.ts";
+import { ExternalBotEcosystem } from "./external-bot-ecosystem.ts";
+import { isExternalBotPlatform } from "../../shared/external-bots.ts";
 import type { RetrievalDefaults } from "./retrieval-config.ts";
 import { GroupChats } from "./groups.ts";
-import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
 import type { ApnsProvider } from "./apns.ts";
@@ -108,7 +122,7 @@ export interface AppOptions {
   dictationGlobalLimit?: DictationConcurrencyLimit;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; hostComputer?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -129,7 +143,7 @@ export async function createPersonalApp(options: AppOptions) {
   store.isInternal = initialIsInternal;
   store.restrictPrivateNetwork = !initialIsInternal && baseRestrictPrivateNetwork;
   store.allowedPrivateModelHosts = allowedPrivateModelHosts;
-  const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
+  const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store, options.publicCoreId);
   const rawStock = options.stock ?? stockConnectionFromEnv();
   const stockConfig = rawStock && options.isAdmin === false ? { ...rawStock, managedAppId: undefined } : rawStock;
   const sharedFeishuAppId = options.sharedFeishuAppId ?? rawStock?.managedAppId ?? (process.env.NEX_CORE_STOCK_FEISHU_APP_ID?.trim() || undefined);
@@ -249,8 +263,8 @@ export async function createPersonalApp(options: AppOptions) {
   }
 
   const agents = new AgentModule(store, runtime);
-  const messageActions = new MessageActions(store,agents);
-  const groups = new GroupChats(store, runtime, changed, options.groupJudge, runtimeId => runtime.projection.clear(runtimeId));
+  const groups = new GroupChats(store, runtime, changed, runtimeId => runtime.projection.clear(runtimeId));
+  const messageActions = new MessageActions(store, agents, (group, rows) => groups.messagesDeleted(group, rows));
   runtime.groupPrompt = taskId => groups.prompt(taskId);
   runtime.groupScope = (taskId, action, args) => groups.checkToolScope(taskId, action, args);
   const privateResult = runtime.onResult;
@@ -284,32 +298,40 @@ export async function createPersonalApp(options: AppOptions) {
   // Memory health: a condition that needs the owner becomes a todo in their inbox, raised again only after it cleared.
   const health = new MemoryHealth(store, (alert) => todos.notice(alert.title, alert.detail));
   runtime.memory.personal.health = health;
-  // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
-  const nexagentMemory = new NexAgentMemory(store, runtime.memory);
-  runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const bookshelf = new MemoryBookshelf(runtime.memory);
+  const reminders = new KnowledgeReminders(store, bookshelf, agents);
+  if (push) push.allowReminder = (botId, source) => reminders.canNotify(botId, source);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
+  runtime.memory.personal.composeWorkspace = (botIds, signal) => bookshelf.composer.processWorkspace(botIds, signal);
   // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
   // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
   const bridge = options.isAdmin === false ? undefined : bridgeFromEnvironment();
-  runtime.projectMemory = async (project, query) => {
-    const localProjectKey = normalizeProjectKey(project, { fromPath: true });
+  runtime.projectMemory = async (project, query, context) => {
+    const normalized = normalizeProjectKey(project, { fromPath: true });
+    const named = namedProject(store, project);
+    const localProjectKey = named?.exists ? named.key : (normalized ? followAlias(store, normalized) : null);
     if (localProjectKey) {
-      const native = await runtime.memory.unified.recall(query, {
-        projectKey: localProjectKey,
-        projectOnly: true,
-        includeKb: false,
-        limit: 8,
-      });
-      if (native.hits.length) {
-        return native.hits.map((h) => {
-          const raw = h.title ? `${h.title}：${h.content}` : h.content;
-          return {
-            text: raw.length > 500 ? `${raw.slice(0, 499)}…` : raw,
-            type: h.kind,
-            when: h.updatedAt ? new Date(h.updatedAt).toISOString().slice(0, 10) : undefined,
-          };
-        });
+      const found = await findMemories(
+        { store, retrieval: runtime.memory.retrieval, personal: runtime.memory.personal },
+        {
+          kind: "bot",
+          botId: context?.botId ?? "",
+          audience: "private",
+          taskId: context?.taskId,
+          projectKey: localProjectKey,
+          projectOnly: true,
+        },
+        query,
+      );
+      if (found.hits.length) {
+        return found.hits.map((h) => ({
+          ref: h.ref,
+          title: h.title,
+          text: h.conclusion ? `${h.title}：${h.conclusion}` : h.title,
+          type: h.subKind,
+          when: h.date,
+          source: h.source,
+        }));
       }
     }
     if (bridge) return await projectKnowledge(bridge, project, query);
@@ -364,8 +386,17 @@ export async function createPersonalApp(options: AppOptions) {
   let requestRouter: ((request: IncomingMessage, response: ServerResponse) => Promise<boolean>) | undefined;
   const server = createServer((request, response) => { void (async () => { if (!await requestRouter?.(request, response)) await route(request, response); })().catch((error: unknown) => {
     if (response.headersSent) { response.end(); return; }
-    json(response, error instanceof IdentityError || error instanceof TodoConflict ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}) });
+    if (error instanceof NicknameRateLimitError) {
+      json(response, error.status, { error: error.message, code: error.code, quota: error.quota });
+      return;
+    }
+    const identityCode = error instanceof IdentityError ? (error.code ?? (error.status === 503 ? "identity_unavailable" : undefined)) : undefined;
+    json(response, error instanceof IdentityError || error instanceof TodoConflict || error instanceof VaultError ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(identityCode ? { code: identityCode } : {}), ...(error instanceof VaultError && error.code ? { code: error.code } : {}) });
   }); });
+  // Keep idle HTTP/1.1 connections open longer than reverse-proxy keepalive pools (e.g. nginx 60s)
+  // so reused upstream sockets do not race with Node's default 5s keepAliveTimeout and cause 502s.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   const revokeClient = async (sessionId: string) => {
     if (identity) return identity.revoke(sessionId); // onSessionLost also unbinds the phone.
@@ -374,38 +405,155 @@ export async function createPersonalApp(options: AppOptions) {
   };
   gateway.leases = leases;
   gateway.vault = vault;
+  gateway.updates = updates;
   gateway.externalChannel = runtime.externalChannel;
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
   const { pingMs, pongTimeoutMs, reauthMs, listBatchMs, attentionDebounceMs, inputGuard, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
-  cliHub.notificationText = (value, question) => notificationText(vault, value, question);
+  cliHub.notificationText = (value, question, options) => notificationText(vault, value, question, options);
   gateway.cli = cliHub;
   const cliInputGuard = new CliInputGuard(inputGuard);
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
+  const externalBots = new ExternalBotModule(store, agents, gateway, changed, groups);
+  const externalEcosystem = new ExternalBotEcosystem(store, externalBots, agents, gateway, groups, files, runtime.memory, todos, cliHub, changed, vault, () => runtime.allowPrivateWebFetch);
+  externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
+  agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
+  runtime.delegateExternal = (req) => externalBots.delegateFromAssistant(req);
+  const organizer = new MemoryOrganizer({
+    chosen: () => runtime.memory.personal.globalSettings().organizerBotId as string | null ?? undefined,
+    reachable: botId => externalBots.reachable(botId),
+    wake: (botId, chatId) => externalBots.wakeForTask(botId, chatId),
+    report: (botId, taskId, details) => store.audit('memory.organizer.task', 'external_bot', botId, { taskId, ...details }),
+  });
+  runtime.memory.personal.organizer = externalBots.tasks = organizer;
+  lifecycle.onExternalDeleted = (botId, deviceId) => {
+    organizer.release(botId);
+    groups.schedule();
+    externalBots.notifySignal(botId);
+    if (deviceId) externalBots.forgetDevice(deviceId);
+  };
+  gateway.wakeInfo = deviceId => externalBots.deviceWakeInfo(deviceId);
+  gateway.onWakeDevice = (deviceId, waitOnlineMs) => externalBots.wakeDevice(deviceId, { waitOnlineMs });
+  cliHub.wakeableDevicesProvider = () => externalBots.wakeableDevices();
+  cliHub.onWakeDevice = gateway.onWakeDevice;
+  groups.onExternalDelivery = (botId, groupId, preview) => externalBots.notifyGroupActivity(botId, groupId, preview);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
-  cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
+  cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => {
+    const aux = runtime.memory.personal.auxiliaryModel(botId);
+    return { connectionId: aux.connectionId, model: aux.model, ...(aux.fallback ? { fallback: aux.fallback } : {}) };
+  }));
   // The work Agents hand to Agent sessions (bot-links.ts).
   let notifyAttention: (() => void) | undefined;
+  // Attention normally publishes only badge-count changes. A report, follow-up or replaced card
+  // can leave those counts unchanged. Coalesce these events into the existing SSE sync.revision.
+  // Tool-by-tool activity is left to the open card's own polling: every client reloads its state on a revision.
+  let collaborationTimer: NodeJS.Timeout | undefined;
+  const collaborationChanged = () => {
+    if (closing || collaborationTimer) return;
+    collaborationTimer = setTimeout(() => {
+      collaborationTimer = undefined;
+      if (!closing) changed();
+    }, 1000);
+    collaborationTimer.unref();
+  };
+  cliHub.onTeam(message => {
+    if (message.type === "cli.team" && (message.run?.dispatchId || message.runs?.some(run => run.dispatchId))) collaborationChanged();
+  });
+  const memberChanged = (key: string) => {
+    if (closing || collaborationTimer) return;
+    if (store.get(`SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND status IN ('running','reviewing','needs_user')
+      UNION ALL SELECT 1 FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+      JOIN bot_cli_dispatches d ON d.session_key=r.lead_key
+      WHERE w.session_key=? AND d.status IN ('running','reviewing','needs_user')
+        AND EXISTS (SELECT 1 FROM json_each(d.team_runs_json) j WHERE json_extract(j.value,'$.id')=r.id)
+      LIMIT 1`, key, key)) collaborationChanged();
+  };
+  cliHub.onRequests(message => {
+    if (message.type === "requests" || message.type === "request.resolved") memberChanged(message.key);
+  });
   const botLinks = new BotLinks(store, cliHub, {
     inputGuard: cliInputGuard,
+    groupResult: row => groups.queueDispatch(row),
+    withdrawGroupResult: dispatchId => groups.withdrawResult(dispatchId),
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
+    storeImage: (deviceId, bytes) => cliImages.upload(deviceId, options.publicOrigin ?? "", bytes),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
-    changed: (scope) => { notifyAttention?.(); if (scope !== "dispatch") changed(); },
+    changed: (scope) => { notifyAttention?.(); if (scope === "dispatch") collaborationChanged(); else changed(); },
   });
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
   cliSupervisor.onActionChange = notifyAttention;
-  gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
-  agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
+  gateway.onDeviceRevoked = (deviceId) => {
+    externalBots.forgetDevice(deviceId);
+    store.run("UPDATE external_bots SET linked_device_id=NULL WHERE linked_device_id=?", deviceId);
+    botLinks.retireDevice(deviceId);
+  };
+  agents.onArchive = (botId) => { groups.retireLead(botId); botLinks.retire(botId); cliAttention.notify(); };
   const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
+  async function stopDispatchSessions(actor: string, dispatch: { session_key?: unknown; team_runs_json?: unknown }, excludeRunId?: string) {
+    const key = String(dispatch.session_key);
+    const runIds = new Set<string>();
+    if (dispatch.team_runs_json == null) {
+      for (const row of store.all(
+        `SELECT r.id FROM cli_team_runs r WHERE r.lead_key=? AND r.status IN ('active','paused') AND ${UNCLAIMED_TEAM_RUN}`,
+        key,
+      )) runIds.add(String(row.id));
+    } else {
+      try {
+        const parsed = JSON.parse(String(dispatch.team_runs_json)) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (entry && typeof entry === "object" && typeof (entry as { id?: unknown }).id === "string") {
+              runIds.add((entry as { id: string }).id);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed legacy metadata; still try to interrupt the lead session below.
+      }
+    }
+    if (excludeRunId) runIds.delete(excludeRunId);
+    for (const runId of runIds) {
+      try {
+        await cliTeams.cancelRun(actor, runId);
+      } catch (error) {
+        if (!(error instanceof CliOpError) || error.code !== "not_found") {
+          console.warn("Failed to cancel linked team run while stopping dispatch:", error instanceof Error ? error.message : error);
+        }
+      }
+    }
+    const lead = cliHub.session(key);
+    if (lead?.online && (lead.state === "running" || lead.state === "waiting") &&
+        !store.get("SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND status='running'", key)) {
+      try {
+        await cliHub.interrupt(actor, key);
+      } catch (error) {
+        console.warn("Failed to interrupt lead session while stopping dispatch:", error instanceof Error ? error.message : error);
+      }
+    }
+  }
+  groups.onStopDispatch = row => {
+    if (!botLinks.cancelDispatch({ id: row.id }).cancelled) return;
+    // Only send device commands after the enclosing group mutation commits.
+    setImmediate(() => {
+      if (closing || store.get("SELECT 1 FROM bot_cli_dispatches WHERE id=? AND status!='cancelled'", row.id)) return;
+      void stopDispatchSessions(store.session, row).catch(() => {
+        if (!closing) store.audit("group.dispatch.interrupt_failed", "dispatch", String(row.id), {});
+      });
+    });
+  };
+  lifecycle.onRetire = botId => groups.retireLead(botId);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
   push?.observe(cliHub, cliAttention);
   push?.observeBots(() => botActivityItems(store, vault));
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
+  // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
+  const nexagentMemory = new NexAgentMemory(store, runtime.memory, undefined, cliHub);
+  runtime.memory.personal.external = async (signal) => await nexagentMemory.tick(signal);
   const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
   const cliNextStep = new CliNextStepService(cliHub, store);
   const autoApproval = new AutoApproval(store, cliHub, runtime, vault, callId => push?.approval(callId));
@@ -440,6 +588,16 @@ export async function createPersonalApp(options: AppOptions) {
           vault.markWakeupDead(requestId);
           continue;
         }
+        if (store.isExternalBot(targetId)) {
+          try {
+            const delivered = externalBots.deliverSystemNotice(targetId, content, sourceKey);
+            if (delivered) vault.markWakeupDelivered(requestId);
+            else vault.markWakeupDead(requestId);
+          } catch {
+            vault.rescheduleWakeup(requestId, attempts);
+          }
+          continue;
+        }
         const rawConv = row.conversation_id ? String(row.conversation_id) : null;
         const targetConv = rawConv && (
           store.get("SELECT id FROM agent_jobs WHERE conversation_id=? AND bot_id=? AND stopped_at IS NULL", rawConv, targetId) ||
@@ -467,7 +625,7 @@ export async function createPersonalApp(options: AppOptions) {
           continue;
         }
         try {
-          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id));
+          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id), null);
           if (delivered) vault.markWakeupDelivered(requestId);
           else vault.markWakeupDead(requestId);
         } catch {
@@ -528,15 +686,38 @@ export async function createPersonalApp(options: AppOptions) {
       online: Boolean(device.online),
       tokendanceInstallationId: typeof ident?.tokendanceInstallationId === "string" ? ident.tokendanceInstallationId : undefined,
       collectorOwner: rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined,
+      collectorError: isCollectorErrorCode(ident?.collectorError) ? ident.collectorError : undefined,
     };
   });
   gateway.onCollectorBootstrap = async (_deviceId, deviceName) => {
     if (!tokendance.configured) return null;
     const ownerIdentity = resolveOwnerNexIdentity(store);
-    if (!ownerIdentity) return null;
+    if (!ownerIdentity) throw new Error("workspace_unlinked");
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId, attention: cliAttention, inputGuard: cliInputGuard, nextStep: cliNextStep, autoApproval });
+  const cliRoutes = new CliAgentRoutes(cliHub, store, {
+    agents,
+    supervisor: cliSupervisor,
+    workbench: cliWorkbench,
+    images: cliImages,
+    teams: cliTeams,
+    onCancelTeamRun: async (actor, runId, cancelRun) => {
+      const dispatch = openDispatchForTeamRun(store, runId);
+      // End the linked Bot dispatch first so cancelling the team run never feeds a partial/cancelled turn back to the Bot for review.
+      const cancelled = dispatch ? botLinks.cancelDispatch({ id: dispatch.id }).cancelled : false;
+      if (cancelled) cliAttention.flush();
+      const run = await cancelRun();
+      if (cancelled && dispatch) await stopDispatchSessions(actor, dispatch, runId);
+      return run;
+    },
+    tokendance,
+    devices: coreDevices,
+    hostDeviceId: () => gateway.hostDeviceId,
+    attention: cliAttention,
+    inputGuard: cliInputGuard,
+    nextStep: cliNextStep,
+    autoApproval,
+  });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;
@@ -552,11 +733,14 @@ export async function createPersonalApp(options: AppOptions) {
     if (deviceId === gateway.hostDeviceId) return origin;
     return fallback;
   };
+  const dispatchStatus = new DispatchStatusReader(store, cliHub, cliTeams, botLinks,
+    (taskId, session) => runtime.isExternalTask(taskId) || finance.hasSession(session));
+  agents.dispatchSummary = taskId => dispatchStatus.summary(taskId);
   runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults, {
     images: cliImages,
     files,
     imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
-  });
+  }, cliTeams, (taskId, args) => dispatchStatus.read(taskId, args));
   // Model choices are per task. Only changing the transport of a live run can mix credentials or endpoints.
   function protectRunningConnection(connection: Row | undefined, change?: Record<string, unknown>) {
     if (!connection || !store.get("SELECT 1 FROM task_runs WHERE model_connection_id=? AND ended_at IS NULL LIMIT 1", connection.id)) return;
@@ -587,9 +771,18 @@ export async function createPersonalApp(options: AppOptions) {
     },
   });
   gateway.computerPreview = computerPreview;
+  const answerChanged = watchDispatchAnswers(store, () => {
+    if (closing) return;
+    cliAttention.notify();
+    collaborationChanged();
+  });
   const previousOnSettled = runtime.onSettled;
   runtime.onSettled = (taskId) => {
     try { previousOnSettled?.(taskId); } finally {
+      if (store.get("SELECT 1 FROM bot_cli_dispatches WHERE status='needs_user' AND answer_ref IS NOT NULL LIMIT 1")) {
+        answerChanged();
+      }
+      queueMicrotask(() => externalBots.drainDelegations());
       try { computerPreview.onTaskSettled(taskId); } catch { /* never roll back task settlement */ }
     }
   };
@@ -641,12 +834,18 @@ export async function createPersonalApp(options: AppOptions) {
   const linuxCommand = () => { const pairing = gateway.createPairingCode(); return { command: linuxInstallCommand(options.publicOrigin ?? origin, pairing.code), expiresAt: pairing.expiresAt }; };
   runtime.linuxCommand = linuxCommand;
   const node = new DeviceNode(store, changed, options.hostDevice !== false);
+  if (options.hostComputer === false) {
+    node.computer.available = () => false;
+    if (node.config?.computer) node.config.computer = false;
+  }
+  const assetEncodings = new AssetEncodings();
   function json(response: ServerResponse, status: number, value: unknown) {
     if (status >= 400 && value && typeof value === "object" && "error" in value) {
       const control = "code" in value && value.code === "busy" && typeof value.error === "string" && isSwitchSignal(value.error);
       if (!control) value = { ...value, error: publicFailureText(value.error, httpErrorText(status)) };
     }
-    response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); response.end(JSON.stringify(value));
+    const { body, headers } = encodeJson(JSON.stringify(value) ?? "", response.req.headers["accept-encoding"]);
+    response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers }); response.end(body);
   }
   /** The client snapshot. `summary` drops the fields a phone never renders
    * while polling — memory bodies and the finished-work journal — and names
@@ -660,12 +859,18 @@ export async function createPersonalApp(options: AppOptions) {
     const settings = !scoped || page === "settings" || page === "chat-settings" || resources?.split(",").includes("settings");
     const work = !scoped || page === "work" || resources?.split(",").includes("work");
     const jobSnapshot = chat ? jobs.archive.snapshot() : undefined;
-    const base = store.state(view === "full");
+    const base = store.state(view === "full", scoped);
     const stockBotId = finance.connectedAssistantId();
     const tasks = scoped ? (taskStatus ? [
       ...base.tasks.filter(task => task.ended_at == null),
       ...base.tasks.filter(task => task.ended_at != null && task.bot_id === botId && task.origin === "owner").slice(0, 12),
     ] : []) : base.tasks;
+    const apnsRow = options.apns && session.client_name && session.user_id === store.owner
+      ? store.get(
+        "SELECT last_error, retry_after FROM apns_devices WHERE session_id=? AND workspace_id=? AND owner_user_id=? AND bundle_id=? LIMIT 1",
+        String(session.id), store.workspace, store.owner, options.apns.topic,
+      )
+      : undefined;
     return {
       ...base,
       tasks: tasks.map(publicTask),
@@ -686,18 +891,18 @@ export async function createPersonalApp(options: AppOptions) {
       // and their footnote reads its status. Memory is Core's own since the external engine was removed; this keeps those
       // builds as they were. Newer clients ignore it.
       memoryEngine: { provider: "native", status: "not_installed", revision: "native" },
-      bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1,
-        ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+      bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1, notification_report: bot.notification_report === 1,
+        ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), ...externalBots.botMetadata(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
-      approvals: (taskStatus ? base.approvals : []).map((approval) => {
+      approvals: (taskStatus || page === "sessions" ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
         const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[]; rememberDisabled?: boolean };
         const mismatch = snapshot.secretOriginMismatch === true;
         return {
           ...approval,
           review_reason: store.approvalHint("NexBot", String(approval.id)),
-          remember_disabled: snapshot.rememberDisabled === true || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
-          remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
+          remember_disabled: snapshot.rememberDisabled === true || opensDocument(parsedArgs) || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
+          remember_label: shareLabel(store, parsedArgs) ?? approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };
       }),
@@ -712,8 +917,12 @@ export async function createPersonalApp(options: AppOptions) {
       onlineDevices: [...gateway.sockets.keys()],
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
-      ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
-      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), activityItems: botActivityItems(store, vault) } : {}),
+      ...(options.apns && session.client_name && session.user_id === store.owner ? {
+        apnsTopic: options.apns.topic,
+        apnsRegistered: Boolean(apnsRow),
+        ...(apnsRow && (apnsRow.last_error != null || Number(apnsRow.retry_after ?? 0) > Date.now()) ? { apnsDeliveryIssue: true } : {}),
+      } : {}),
+      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar(), userProfile: store.userProfile(), activityItems: botActivityItems(store, vault) } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: options.isAdmin === false ? "" : store.dir,
       runtime: "Pi 1.0.4",
@@ -751,8 +960,8 @@ export async function createPersonalApp(options: AppOptions) {
   /** One budget for every credential exchange: password login and session
    * refresh both spend from it, because both are attempts to turn a secret on
    * the wire into a session. */
-  function throttleLogin(remoteAddress: string) {
-    consumeRateLimit(loginAttempts, remoteAddress, 20, "登录尝试过多，请稍后重试");
+  function throttleLogin(remoteAddress: string, message = "登录尝试过多，请稍后重试") {
+    consumeRateLimit(loginAttempts, remoteAddress, 20, message);
   }
   function throttlePollIp(remoteAddress: string) {
     consumeRateLimit(pollIpAttempts, remoteAddress, 600, "轮询请求过多，请稍后重试");
@@ -942,7 +1151,7 @@ export async function createPersonalApp(options: AppOptions) {
       let connected = false;
       try { await connectors.oauth.callback(url.searchParams); connected = true; } catch { /* Details are available only to the initiating authenticated client. */ }
       response.writeHead(connected ? 200 : 400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gmail · NexBot</title><body style="font:16px system-ui;margin:80px auto;padding:24px;max-width:480px"><h1>${connected ? "Gmail 已连接" : "连接未完成"}</h1><p>请返回 NexBot${connected ? " 选择可使用邮件的 Agent。" : " 查看连接状态并重试。"}</p></body></html>`);
+      response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gmail · NexBot</title><body style="font:16px system-ui;margin:80px auto;padding:24px;max-width:480px"><h1>${connected ? "Gmail 已连接" : "连接未完成"}</h1><p>请返回 NexBot${connected ? " 选择可使用邮件的助手。" : " 查看连接状态并重试。"}</p></body></html>`);
       return;
     }
     if (url.pathname.startsWith("/hooks/github/") && request.method === "POST") {
@@ -1013,6 +1222,284 @@ export async function createPersonalApp(options: AppOptions) {
       response.end(request.method === "HEAD" ? undefined : script);
       return;
     }
+    const connectGuide = /^\/connect\/([a-z0-9-]+)\.md$/.exec(url.pathname);
+    if (connectGuide && (request.method === "GET" || request.method === "HEAD")) {
+      const target = connectGuide[1];
+      if (target === "api") {
+        const doc = externalEcosystem.apiGuideMarkdown(options.publicOrigin ?? requestOrigin);
+        response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" });
+        response.end(request.method === "HEAD" ? undefined : doc);
+        return;
+      }
+      if (!isExternalBotPlatform(target)) { json(response, 404, { error: "Not found" }); return; }
+      const doc = externalBots.guideMarkdown(target, options.publicOrigin ?? requestOrigin);
+      response.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" });
+      response.end(request.method === "HEAD" ? undefined : doc);
+      return;
+    }
+    if (url.pathname === "/api/devices/hold-status" && request.method === "GET") {
+      const devToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
+      const deviceId = gateway.authenticateDeviceToken(devToken);
+      if (!deviceId) { json(response, 401, { error: "Unauthorized" }); return; }
+      const leaseId = url.searchParams.get("lease") ?? undefined;
+      json(response, 200, externalBots.holdStatusForDevice(deviceId, leaseId, Number(url.searchParams.get("startedAt")), Number(url.searchParams.get("seq"))));
+      return;
+    }
+    if (url.pathname.startsWith("/api/ext/v1/")) {
+      response.setHeader("Cache-Control", "no-store");
+      if (url.pathname === "/api/ext/v1/pair" && request.method === "POST") {
+        throttleLogin(remoteAddress);
+        const data = await body(request);
+        json(response, 200, externalBots.pair(data, options.publicOrigin ?? requestOrigin));
+        return;
+      }
+      if (url.pathname === "/api/ext/v1/signal" && request.method === "GET") {
+        const rawKey = request.headers["x-nexbot-signal-key"];
+        const signalKey = typeof rawKey === "string" ? rawKey.trim() : "";
+        if (!signalKey || !externalBots.ownsSignalKey(signalKey)) throw new IdentityError(401, "无效的信号密钥");
+        const waitParam = Number(url.searchParams.get("wait") ?? 0);
+        const waitSec = Number.isFinite(waitParam) ? waitParam : 0;
+        const after = url.searchParams.get("after") ?? "";
+        const ac = new AbortController();
+        const abort = () => ac.abort();
+        request.once("close", abort);
+        try {
+          const result = await externalBots.pollSignal(signalKey, { waitSec, after, signal: ac.signal });
+          if (!response.writableEnded) json(response, 200, result);
+        } finally {
+          request.off("close", abort);
+        }
+        return;
+      }
+      const extToken = /^Bearer (nbext_[A-Za-z0-9_-]+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
+      if (!extToken || !externalBots.ownsToken(extToken)) throw new IdentityError(401, "无效的外部 Bot 令牌");
+      const skipBody = url.pathname === "/api/ext/v1/wake/signing-secret"
+        || url.pathname.endsWith("/interrupt")
+        || url.pathname.endsWith("/reveal")
+        || (request.method === "DELETE" && (url.searchParams.has("expectedVersion") || url.searchParams.has("version")));
+      const input = mutating && !skipBody ? await body(request) : {};
+      const ext = externalBots.authenticateToken(extToken);
+      const ac = new AbortController();
+      const abort = () => ac.abort();
+      const seg = (raw: string) => {
+        try { return decodeURIComponent(raw); }
+        catch { throw new IdentityError(400, "路径参数无效"); }
+      };
+      request.once("close", abort);
+      try {
+        if (url.pathname === "/api/ext/v1/me" && request.method === "GET") { json(response, 200, externalBots.me(ext)); return; }
+        if (url.pathname === "/api/ext/v1/me" && request.method === "PATCH") { json(response, 200, externalBots.updateMe(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/wake/signing-secret" && request.method === "POST") { json(response, 200, externalBots.rotateSigningSecret(ext)); return; }
+        if (url.pathname === "/api/ext/v1/wake" && request.method === "PUT") { json(response, 200, await externalBots.setWake(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/device/link" && request.method === "POST") { json(response, 200, externalBots.linkDevice(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/checkin" && request.method === "PUT") { json(response, 200, externalBots.setCheckin(ext, input)); return; }
+        if (url.pathname === "/api/ext/v1/inbox" && request.method === "GET") { json(response, 200, externalBots.inbox(ext)); return; }
+        const chatMatch = /^\/api\/ext\/v1\/chats\/([^/]+)\/messages$/.exec(url.pathname);
+        if (chatMatch) {
+          const chatId = seg(chatMatch[1]!);
+          if (request.method === "GET") {
+            const limit = Number(url.searchParams.get("limit") ?? 30);
+            json(response, 200, externalBots.readMessages(ext, chatId, Number.isFinite(limit) ? limit : 30));
+            return;
+          }
+          if (request.method === "POST") {
+            json(response, 200, externalBots.sendMessage(ext, chatId, input));
+            return;
+          }
+        }
+        // Full Nex ecosystem endpoints (bots, groups, attachments, unified memory, wiki KB, todos, devices, NexAgent CLI, MCP)
+        if (url.pathname === "/api/ext/v1/attachments" && request.method === "POST") {
+          json(response, 200, await externalEcosystem.uploadAttachment(ext, input));
+          return;
+        }
+        const extAttReadMatch = /^\/api\/ext\/v1\/attachments\/([^/]+)\/read$/.exec(url.pathname);
+        if (extAttReadMatch && request.method === "GET") {
+          json(response, 200, await externalEcosystem.readAttachment(seg(extAttReadMatch[1]!)));
+          return;
+        }
+        const extAttMatch = /^\/api\/ext\/v1\/attachments\/([^/]+)$/.exec(url.pathname);
+        if (extAttMatch && request.method === "GET") {
+          const file = await externalEcosystem.downloadAttachment(seg(extAttMatch[1]!));
+          response.writeHead(200, {
+            "Content-Type": file.mime || "application/octet-stream",
+            "Content-Length": file.bytes.length,
+            "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+          });
+          response.end(file.bytes);
+          return;
+        }
+        const extGrpFilesMatch = /^\/api\/ext\/v1\/groups\/([^/]+)\/files$/.exec(url.pathname);
+        if (extGrpFilesMatch && request.method === "POST") {
+          json(response, 200, externalEcosystem.uploadGroupFile(ext, seg(extGrpFilesMatch[1]!), input));
+          return;
+        }
+        const extGrpFileReadMatch = /^\/api\/ext\/v1\/groups\/([^/]+)\/files\/([^/]+)\/read$/.exec(url.pathname);
+        if (extGrpFileReadMatch && request.method === "GET") {
+          json(response, 200, await externalEcosystem.readGroupFile(ext, seg(extGrpFileReadMatch[1]!), seg(extGrpFileReadMatch[2]!)));
+          return;
+        }
+        const extGrpFileMatch = /^\/api\/ext\/v1\/groups\/([^/]+)\/files\/([^/]+)$/.exec(url.pathname);
+        if (extGrpFileMatch && request.method === "GET") {
+          const file = await externalEcosystem.downloadGroupFile(ext, seg(extGrpFileMatch[1]!), seg(extGrpFileMatch[2]!));
+          response.writeHead(200, {
+            "Content-Type": file.mime || "application/octet-stream",
+            "Content-Length": file.bytes.length,
+            "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+          });
+          response.end(file.bytes);
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/mcp" && request.method === "POST") {
+          const reply = await externalEcosystem.handleMcp(ext, input, ac.signal);
+          if (response.writableEnded) return;
+          if (reply === null) { response.writeHead(202); response.end(); return; }
+          json(response, 200, reply);
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/bots" && request.method === "GET") { json(response, 200, externalEcosystem.listBots(ext)); return; }
+        const botMsgMatch = /^\/api\/ext\/v1\/bots\/([^/]+)\/message$/.exec(url.pathname);
+        if (botMsgMatch && request.method === "POST") {
+          const result = await externalEcosystem.sendBotMessage(ext, seg(botMsgMatch[1]!), input, ac.signal);
+          if (!response.writableEnded) json(response, 200, result);
+          return;
+        }
+        const taskMatch = /^\/api\/ext\/v1\/tasks\/([^/]+)$/.exec(url.pathname);
+        if (taskMatch && request.method === "GET") { json(response, 200, externalEcosystem.getTask(seg(taskMatch[1]!))); return; }
+        if (url.pathname === "/api/ext/v1/groups" && request.method === "GET") { json(response, 200, externalEcosystem.listGroups(ext)); return; }
+        if (url.pathname === "/api/ext/v1/memory/recall" && request.method === "GET") {
+          const q = url.searchParams.get("q") ?? "";
+          const result = await externalEcosystem.recallMemory(q, {
+            project: url.searchParams.get("project") ?? undefined,
+            includeKb: url.searchParams.get("includeKb") === "1" || url.searchParams.get("includeKb") === "true",
+            limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            signal: ac.signal,
+          });
+          if (!response.writableEnded) json(response, 200, result);
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/memory") {
+          if (request.method === "GET") {
+            json(response, 200, externalEcosystem.listMemory({
+              scope: url.searchParams.get("scope") ?? undefined,
+              project: url.searchParams.get("project") ?? undefined,
+              kind: url.searchParams.get("kind") ?? undefined,
+              limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            }));
+            return;
+          }
+          if (request.method === "POST") { json(response, 200, await externalEcosystem.createMemory(ext, input)); return; }
+        }
+        const memMatch = /^\/api\/ext\/v1\/memory\/([^/]+)$/.exec(url.pathname);
+        if (memMatch) {
+          const memId = seg(memMatch[1]!);
+          if (request.method === "GET") { json(response, 200, externalEcosystem.getMemory(memId)); return; }
+          if (request.method === "PATCH") { json(response, 200, await externalEcosystem.updateMemory(ext, memId, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/kb/books") {
+          if (request.method === "GET") { json(response, 200, externalEcosystem.listKbBooks(url.searchParams.get("q") ?? undefined)); return; }
+          if (request.method === "POST") { json(response, 200, await externalEcosystem.createKbBook(ext, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/kb/search" && request.method === "GET") {
+          const result = await externalEcosystem.searchKb(url.searchParams.get("q") ?? "", {
+            book: url.searchParams.get("book") ?? undefined,
+            limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+            signal: ac.signal,
+          });
+          if (!response.writableEnded) json(response, 200, result);
+          return;
+        }
+        const kbTocMatch = /^\/api\/ext\/v1\/kb\/books\/([^/]+)\/toc$/.exec(url.pathname);
+        if (kbTocMatch && request.method === "GET") { json(response, 200, externalEcosystem.getKbToc(seg(kbTocMatch[1]!))); return; }
+        const kbPagesMatch = /^\/api\/ext\/v1\/kb\/books\/([^/]+)\/pages$/.exec(url.pathname);
+        if (kbPagesMatch && request.method === "POST") {
+          json(response, 200, await externalEcosystem.createKbPage(ext, seg(kbPagesMatch[1]!), input));
+          return;
+        }
+        const kbPageMatch = /^\/api\/ext\/v1\/kb\/books\/([^/]+)\/pages\/([^/]+)$/.exec(url.pathname);
+        if (kbPageMatch) {
+          const bookRef = seg(kbPageMatch[1]!);
+          const pageRef = seg(kbPageMatch[2]!);
+          if (request.method === "GET") { json(response, 200, externalEcosystem.readKbPage(bookRef, pageRef)); return; }
+          if (request.method === "PATCH") { json(response, 200, await externalEcosystem.updateKbPage(ext, bookRef, pageRef, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/todos") {
+          if (request.method === "GET") { json(response, 200, externalEcosystem.listTodos(url.searchParams.get("status") ?? undefined)); return; }
+          if (request.method === "POST") { json(response, 200, externalEcosystem.createTodo(ext, input)); return; }
+        }
+        const todoMatch = /^\/api\/ext\/v1\/todos\/([^/]+)$/.exec(url.pathname);
+        if (todoMatch) {
+          const todoId = seg(todoMatch[1]!);
+          if (request.method === "GET") { json(response, 200, externalEcosystem.getTodo(todoId)); return; }
+          if (request.method === "PATCH") { json(response, 200, externalEcosystem.updateTodo(ext, todoId, input)); return; }
+        }
+        if (url.pathname === "/api/ext/v1/devices" && request.method === "GET") { json(response, 200, externalEcosystem.listDevices()); return; }
+        if (url.pathname === "/api/ext/v1/cli/sessions" && request.method === "GET") {
+          json(response, 200, externalEcosystem.listCliSessions(url.searchParams.get("deviceId") ?? undefined));
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/cli/sessions/start" && request.method === "POST") {
+          json(response, 200, await externalEcosystem.startCliSession(ext, input));
+          return;
+        }
+        const cliSendMatch = /^\/api\/ext\/v1\/cli\/sessions\/([^/]+)\/send$/.exec(url.pathname);
+        if (cliSendMatch && request.method === "POST") {
+          json(response, 200, await externalEcosystem.sendCliSession(ext, seg(cliSendMatch[1]!), input));
+          return;
+        }
+        const cliIntMatch = /^\/api\/ext\/v1\/cli\/sessions\/([^/]+)\/interrupt$/.exec(url.pathname);
+        if (cliIntMatch && request.method === "POST") {
+          json(response, 200, await externalEcosystem.interruptCliSession(ext, seg(cliIntMatch[1]!)));
+          return;
+        }
+        const cliReadMatch = /^\/api\/ext\/v1\/cli\/sessions\/([^/]+)$/.exec(url.pathname);
+        if (cliReadMatch && request.method === "GET") {
+          json(response, 200, await externalEcosystem.readCliSession(ext, seg(cliReadMatch[1]!), url.searchParams.get("before") ?? undefined));
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/secrets" && request.method === "GET") {
+          json(response, 200, externalEcosystem.listSecrets(url.searchParams.get("q") ?? undefined));
+          return;
+        }
+        if (url.pathname === "/api/ext/v1/secrets/request" && request.method === "POST") {
+          json(response, 200, externalEcosystem.requestSecret(ext, input));
+          return;
+        }
+        const secretRevealMatch = /^\/api\/ext\/v1\/secrets\/([^/]+)\/reveal$/.exec(url.pathname);
+        if (secretRevealMatch && request.method === "POST") {
+          json(response, 200, externalEcosystem.revealSecret(ext, seg(secretRevealMatch[1]!)));
+          return;
+        }
+        const secretItemMatch = /^\/api\/ext\/v1\/secrets\/([^/]+)$/.exec(url.pathname);
+        if (secretItemMatch) {
+          const secretId = seg(secretItemMatch[1]!);
+          if (request.method === "PATCH") {
+            json(response, 200, externalEcosystem.renameSecret(ext, secretId, input));
+            return;
+          }
+          if (request.method === "DELETE") {
+            const rawVersion = url.searchParams.has("expectedVersion")
+              ? Number(url.searchParams.get("expectedVersion"))
+              : url.searchParams.has("version")
+                ? Number(url.searchParams.get("version"))
+                : input.expectedVersion ?? input.version;
+            json(response, 200, externalEcosystem.deleteSecret(ext, secretId, rawVersion));
+            return;
+          }
+        }
+        if (url.pathname === "/api/ext/v1/web/fetch" && request.method === "POST") {
+          json(response, 200, await externalEcosystem.webFetchWithSecrets(ext, input, ac.signal));
+          return;
+        }
+        json(response, 404, { error: "Not found" });
+      } finally {
+        request.off("close", abort);
+      }
+      return;
+    }
     if (url.pathname === "/api/devices/claim" && request.method === "POST") {
       // A Linux node exchanges the one-time code from the 设备 page for its own device credential.
       if (request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
@@ -1022,6 +1509,14 @@ export async function createPersonalApp(options: AppOptions) {
       const pair = gateway.claimPairingCode(data.code, name, normalizeMachineId(data.machineId));
       if (!pair) { json(response, 404, { error: "配对码无效或已过期，请在 NexBot「设备」里重新生成" }); return; }
       json(response, 200, { ...pair, coreId: clients.coreId() }); return;
+    }
+    const downloadRedirect = /^\/api\/client\/installer\/(windows|mac)\/latest$/.exec(url.pathname);
+    if (downloadRedirect && (request.method === "GET" || request.method === "HEAD")) {
+      const location = await updates.downloadRedirect(downloadRedirect[1]);
+      if (!location) { json(response, 404, { error: "安装包不存在" }); return; }
+      response.writeHead(302, { Location: location, "Cache-Control": "no-store" });
+      response.end();
+      return;
     }
     const installer = /^\/api\/client\/installer\/(android|ios|linux-x64|linux-arm64)\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
     if (installer && request.method === "GET") {
@@ -1059,6 +1554,18 @@ export async function createPersonalApp(options: AppOptions) {
       const login = await identity.respondLogin(data, bootstrap, clientContext);
       if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
+    }
+    if (identity && ["/api/auth/register/code", "/api/auth/register"].includes(url.pathname) && request.method === "POST") {
+      const requestingCode = url.pathname === "/api/auth/register/code";
+      throttleLogin(remoteAddress, requestingCode ? "验证码发送太频繁，请稍后再试" : "注册尝试过多，请稍后重试");
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号注册须使用 HTTPS Core 地址");
+      const data = await body(request);
+      if (requestingCode) {
+        json(response, 202, await identity.requestRegisterCode(data, clientContext));
+        return;
+      }
+      json(response, 201, await identity.register(data, clientContext));
+      return;
     }
     if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
       // Two-tier poll budget: wide exit-IP cap for NATs plus tight per-transaction cap.
@@ -1245,15 +1752,25 @@ export async function createPersonalApp(options: AppOptions) {
         else push.register(String(session.id), data);
         json(response, 200, { enabled: true }); return;
       }
+      if (url.pathname === "/api/external-bots/pair/status" && request.method === "GET") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权查看外部 Bot 状态" }); return; }
+        json(response, 200, externalBots.pairingStatus(url.searchParams.get("code") ?? ""));
+        return;
+      }
       if (url.pathname === "/api/clients" && request.method === "GET") {
         const list = clients.list();
+        const sessions = list.map(({ client_instance_hash: _instanceHash, ...rest }) => rest);
         json(response, 200, {
-          sessions: list,
+          sessions,
           currentSessionId: session.id,
           maxSessions: MAX_ACTIVE_CLIENT_SESSIONS,
           devices: gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads()),
         });
         return;
+      }
+      if (url.pathname === "/api/user/profile" && request.method === "GET") {
+        if (session.user_id !== store.owner) throw new IdentityError(403, "仅本人可查看账号资料");
+        json(response, 200, store.userProfile()); return;
       }
       if (url.pathname === "/api/memory/retrieval" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取记忆检索设置的权限" }); return; }
@@ -1265,9 +1782,25 @@ export async function createPersonalApp(options: AppOptions) {
         const data = request.method === "POST" ? await body(request) : {};
         if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
         const path = url.pathname.slice("/api/memory/library/".length);
+        if (path === "reminders") {
+          if (request.method === "GET") { json(response, 200, reminders.view()); return; }
+          if (request.method !== "POST") throw new IdentityError(405, "请求方法无效");
+          const view = reminders.update(data);
+          changed();
+          json(response, 200, view);
+          return;
+        }
+        if (path === "shares") {
+          if (request.method === "GET") { json(response, 200, documentShares(store, url.searchParams.get("documentId"))); return; }
+          if (request.method !== "POST") throw new IdentityError(405, "请求方法无效");
+          const shares = setDocumentShare(store, data, "app");
+          changed();
+          json(response, 200, shares);
+          return;
+        }
         const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
         if (written !== undefined) { changed(); json(response, 200, written); return; }
-        json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
+        json(response, 200, await bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
       }
       if (url.pathname === "/api/memory/items" || url.pathname.startsWith("/api/memory/items/") || url.pathname === "/api/memory/auto-context") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有管理记忆的权限");
@@ -1316,10 +1849,7 @@ export async function createPersonalApp(options: AppOptions) {
           const normalizedProject = rawExplicitProject
             ? normalizeProjectKey(rawExplicitProject)
             : typeof data.cwd === "string" && data.cwd.trim()
-              ? (() => {
-                  const p = projectOf(data.cwd);
-                  return p === "未知项目" ? null : normalizeProjectKey(p, { fromPath: true });
-                })()
+              ? projectResolver(store)(data.cwd)
               : null;
           if (sourceKind === "session_auto" && data.scope !== "workspace" && !normalizedProject) {
             json(response, 200, { created: false, skipped: "no_project" }); return;
@@ -1355,6 +1885,14 @@ export async function createPersonalApp(options: AppOptions) {
             "owner",
           );
           changed(); json(response, 200, deleted); return;
+        }
+        if (request.method === "POST" && sub === "forget") {
+          const forgotten = runtime.memory.unified.forget(
+            text(data.id, 100),
+            typeof data.expectedVersion === "number" ? data.expectedVersion : undefined,
+            "owner",
+          );
+          changed(); json(response, 200, forgotten); return;
         }
         if (request.method === "POST" && sub === "embed") {
           json(response, 200, await runtime.memory.unified.embedPending(typeof data.limit === "number" ? data.limit : 64)); return;
@@ -1547,10 +2085,21 @@ export async function createPersonalApp(options: AppOptions) {
         return;
       }
       if(url.pathname === "/api/feishu/accounts" && request.method === "GET") {json(response,200,await feishuAccounts?.("list",{}) ?? []);return;}
+      if (url.pathname === "/api/devices/binding" && request.method === "GET") {
+        const deviceId = text(url.searchParams.get("id"), 100);
+        const binding = gateway.bindingStatus(deviceId, { callerSessionId: String(session.id) });
+        json(response, 200, binding ?? { deviceId, status: "not_found", credentialId: null, sessionId: null });
+        return;
+      }
       if (url.pathname === "/api/state") {
         const requested = url.searchParams.get("view");
         const view = requested === "summary" || requested === "workspace" ? requested : "full";
         json(response, 200, stateBody(session, view, requestOrigin, url.searchParams.get("page") ?? "", optionalText(url.searchParams.get("bot"), 100), optionalText(url.searchParams.get("conversationId"), 100), optionalText(url.searchParams.get("resources"), 40))); return;
+      }
+      if (url.pathname === "/api/bots/collaborations" && request.method === "GET") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const botId = optionalText(url.searchParams.get("botId"), 128);
+        json(response, 200, readBotCollaborations(store, cliHub, cliTeams, botId, Date.now(), optionalText(url.searchParams.get("groupId"), 128))); return;
       }
       if (url.pathname === "/api/agents/messages/destinations" && request.method === "GET") {
         if (session.user_id !== store.owner) throw new IdentityError(403, "无权转发聊天记录");
@@ -1637,6 +2186,9 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
+      }
+      if (url.pathname === "/api/jobs/visual" && request.method === "GET") {
+        json(response, 200, jobs.visual(text(url.searchParams.get("id"), 100))); return;
       }
       if (url.pathname === "/api/messages" && request.method === "GET") {
         const conv = text(url.searchParams.get("conversation"), 100);
@@ -1745,6 +2297,14 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
 
+      if (url.pathname === "/api/bots/collaborations/decide" && request.method === "POST") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "只有工作区主人能答复");
+        const result = decideDispatch(store, data, String(session.id), agents, jobs, groups);
+        cliAttention.notify();
+        changed();
+        json(response, 200, result);
+        return;
+      }
       if (url.pathname.startsWith("/api/groups/") && request.method === "POST") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "群聊不属于此账号");
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
@@ -1891,6 +2451,13 @@ export async function createPersonalApp(options: AppOptions) {
         const expected = data.taskId == null ? undefined : { taskId: text(data.taskId,100), version: Number(data.version) };
         json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id), false, expected)); return;
       }
+      if (url.pathname === "/api/jobs/keep") {
+        const kept = jobs.keep({ jobId: data.jobId, name: data.name, appearance: data.appearance });
+        json(response, 200, { id: kept.botId, name: kept.name }); return;
+      }
+      if (url.pathname === "/api/jobs/split/stop") {
+        json(response, 200, jobs.stopSplit(text(data.splitId, 100))); return;
+      }
       if (url.pathname === "/api/jobs/stop") {
         const jobId = text(data.jobId, 100);
         if (data.taskId != null) {
@@ -1981,8 +2548,55 @@ export async function createPersonalApp(options: AppOptions) {
         protectRunningConnection(store.defaultConnection(), data);
         store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return;
       }
+      if (url.pathname === "/api/external-bots/pair/start") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有接入外部 Bot 的权限" }); return; }
+        json(response, 200, externalBots.startPairing(data, options.publicOrigin ?? requestOrigin));
+        return;
+      }
+      if (url.pathname === "/api/external-bots/wake") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权唤醒设备" }); return; }
+        const deviceId = optionalText(data.deviceId, 100);
+        const botId = optionalText(data.botId, 100);
+        if (deviceId) {
+          const waitOnlineMs = typeof data.waitOnlineMs === "number" && Number.isFinite(data.waitOnlineMs) ? Math.min(60_000, Math.max(0, data.waitOnlineMs)) : 0;
+          json(response, 200, await externalBots.wakeDevice(deviceId, { waitOnlineMs, force: true }));
+          return;
+        }
+        if (botId) {
+          json(response, 200, await externalBots.sendWebhook(botId, { mode: "chat", chatId: "dm", botId }));
+          return;
+        }
+        throw new Error("请指定 deviceId 或 botId");
+      }
+      if (url.pathname === "/api/external-bots/sleep") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权休眠设备" }); return; }
+        json(response, 200, externalBots.requestDeviceSleep(text(data.deviceId, 100)));
+        return;
+      }
+      if (url.pathname === "/api/external-bots/remove") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "无权删除外部 Bot" }); return; }
+        const botId = text(data.botId, 100);
+        if (!store.isExternalBot(botId)) throw new IdentityError(404, "外部 Bot 不存在");
+        const { previewId } = lifecycle.preview({ botId, action: "delete" });
+        lifecycle.execute({ requestId: id(), previewId });
+        json(response, 200, { ok: true });
+        return;
+      }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
+      if (url.pathname === "/api/bots/collaborations/stop") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const dispatchId = text(data.id, 128);
+        const dispatch = store.get(
+          "SELECT d.session_key,d.team_runs_json FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id WHERE d.id=? AND b.workspace_id=? AND b.owner_user_id=?",
+          dispatchId, store.workspace, store.owner,
+        );
+        // End the dispatch first, so the turns that stop now never come back to the Bot as a result to review.
+        const { cancelled } = botLinks.cancelDispatch({ id: dispatchId });
+        cliAttention.flush();
+        if (cancelled && dispatch) await stopDispatchSessions(String(session.id), dispatch);
+        json(response, 200, { ok: true, stopped: cancelled }); return;
+      }
       if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
         const result = url.pathname.endsWith("/accept")
@@ -1999,6 +2613,12 @@ export async function createPersonalApp(options: AppOptions) {
         const avatar = store.updateUserAvatar(data);
         changed();
         json(response, 200, avatar); return;
+      }
+      if (url.pathname === "/api/user/nickname") {
+        if (request.method !== "POST" || session.user_id !== store.owner) throw new IdentityError(403, "仅本人可修改账号昵称");
+        const profile = store.updateUserNickname(data);
+        changed();
+        json(response, 200, profile); return;
       }
       if (url.pathname === "/api/bots/avatars") { json(response, 200, store.saveCustomAvatar(data)); return; }
       if (url.pathname === "/api/bots/appearance") { agents.updateAppearance(data); json(response, 200, { ok: true }); return; }
@@ -2065,7 +2685,62 @@ export async function createPersonalApp(options: AppOptions) {
         response.setHeader("Cache-Control", "no-store");
         json(response, 200, gateway.phoneTicket(String(session.id))); return;
       }
-      if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/devices/binding") {
+        const deviceId = text(data.id, 100);
+        const hasToken = Object.prototype.hasOwnProperty.call(data, "deviceToken") && typeof data.deviceToken === "string";
+        const binding = gateway.bindingStatus(deviceId, {
+          ...(hasToken ? { deviceToken: String(data.deviceToken) } : {}),
+          callerSessionId: String(session.id),
+        });
+        json(
+          response,
+          200,
+          binding ?? { deviceId, status: "not_found", credentialId: null, sessionId: null, ...(hasToken ? { tokenMatchesActive: false } : {}) },
+        );
+        return;
+      }
+      if (url.pathname === "/api/devices/revoke") {
+        const deviceId = text(data.id, 100);
+        const hasExpectedCred = Object.prototype.hasOwnProperty.call(data, "expectedCredentialId") && data.expectedCredentialId !== undefined;
+        const hasDeviceToken = Object.prototype.hasOwnProperty.call(data, "deviceToken") && data.deviceToken !== undefined;
+        const selfRevoke = data.selfRevoke === true;
+        const revokeResult = gateway.revoke(deviceId, {
+          ...(hasExpectedCred ? { expectedCredentialId: typeof data.expectedCredentialId === "string" ? data.expectedCredentialId : "" } : {}),
+          ...(hasDeviceToken ? { expectedDeviceToken: typeof data.deviceToken === "string" ? data.deviceToken : "" } : {}),
+          ...(selfRevoke ? { selfRevoke: true } : {}),
+        });
+        json(response, 200, { ok: true, revoked: revokeResult.revoked, ...(revokeResult.reason ? { reason: revokeResult.reason } : {}) });
+        return;
+      }
+      if (url.pathname === "/api/devices/nexbot/status") {
+        const deviceId = optionalText(data.deviceId, 100);
+        if (!deviceId) { json(response, 400, { error: "请指定设备" }); return; }
+        const refresh = data.refresh === true;
+        const activeUpdates = gateway.updates ?? updates;
+        try {
+          const manifest = refresh ? await activeUpdates.manifest({ force: true }) : activeUpdates.cachedManifest();
+          json(response, 200, { nexbot: gateway.deviceNexBotInfo(deviceId, manifest, refresh) });
+        } catch (error) {
+          json(response, 400, { error: error instanceof Error ? error.message : "读取 NexBot 状态失败" });
+        }
+        return;
+      }
+      if (url.pathname === "/api/devices/nexbot/upgrade") {
+        const deviceId = optionalText(data.deviceId, 100);
+        if (!deviceId) { json(response, 400, { error: "请指定设备" }); return; }
+        const activeUpdates = gateway.updates ?? updates;
+        try {
+          const result = await gateway.requestNexBotUpgrade(deviceId, {
+            origin: options.publicOrigin ?? requestOrigin,
+            updates: activeUpdates,
+            ...(data.confirmDefaultProfileFor !== undefined ? { confirmDefaultProfileFor: text(data.confirmDefaultProfileFor, 100) } : {}),
+          });
+          json(response, 200, result);
+        } catch (error) {
+          json(response, 400, { error: error instanceof Error ? error.message : "发起后台升级失败" });
+        }
+        return;
+      }
       if (url.pathname === "/api/devices/rename") {
         const deviceId = optionalText(data.deviceId, 100);
         const sessionId = optionalText(data.sessionId, 100);
@@ -2111,7 +2786,7 @@ export async function createPersonalApp(options: AppOptions) {
         const managed = gateway.managedDevices(list, String(session.id), cliHub.deviceWorkloads());
         let removed = 0;
         for (const item of managed) {
-          if (item.online || item.isCurrent || item.isHost) continue;
+          if (item.online || item.isCurrent || item.isHost || item.wakeable) continue;
           if (item.deviceId) {
             try { gateway.revoke(item.deviceId); } catch { /* ignore */ }
           }
@@ -2139,14 +2814,32 @@ export async function createPersonalApp(options: AppOptions) {
     }
     if (!options.uiDir) { response.writeHead(404); response.end(); return; }
     const root = path.resolve(options.uiDir), file = path.resolve(root, "." + decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname));
-    if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile()) { response.writeHead(404); response.end(); return; }
+    const info = file.startsWith(root + path.sep) ? await stat(file).catch(() => undefined) : undefined;
+    if (!info?.isFile()) { response.writeHead(404); response.end(); return; }
     const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
     // Vite names everything under /assets/ by content hash, so those files can be cached indefinitely; the HTML entry must always revalidate.
     const cacheControl = url.pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable"
       : /^(?:\/companions\/|\/feishu-avatars\/|\/feishu-logo\.png$)/.test(url.pathname) ? "public, max-age=300" : "no-cache";
     const isAppEntry = url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/personal.html";
-    response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream", "Cache-Control": cacheControl, ...(isAppEntry ? { "Referrer-Policy": "same-origin" } : {}) }); response.end(readFileSync(file));
+    let content: Buffer = await readFile(file);
+    const encoding: Record<string, string> = {};
+    if (isCompressibleAsset(file, content.length)) {
+      encoding.Vary = "Accept-Encoding";
+      const accepted = acceptedCodings(request.headers["accept-encoding"]), coding = accepted.has("br") ? "br" : accepted.has("gzip") ? "gzip" : undefined;
+      const encoded = coding && await assetEncodings.encode(file, `${info.mtimeMs}:${info.size}`, coding, content).catch(() => undefined);
+      if (coding && encoded) { content = encoded; encoding["Content-Encoding"] = coding; }
+    }
+    response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream", "Content-Length": content.length, "Cache-Control": cacheControl, ...encoding, ...(isAppEntry ? { "Referrer-Policy": "same-origin" } : {}) }); response.end(content);
   }
+  // Reconcile pre-restart collaboration runs, receipts, dispatches, and queued mail BEFORE
+  // opening the listening socket so reconnecting devices never race with startup recovery.
+  // A process exit after the group transaction but before the device interrupt
+  // must not restart workers of a cancelled collaboration.
+  for (const run of store.all(`SELECT r.id FROM bot_cli_dispatches d JOIN json_each(d.team_runs_json) j
+      JOIN cli_team_runs r ON r.id=json_extract(j.value,'$.id')
+      WHERE d.group_id IS NOT NULL AND d.status='cancelled' AND r.status IN ('active','paused')`))
+    await cliTeams.cancelRun(store.session, String(run.id));
+  cliTeams.recover();
   const listen = (port: number) => new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port, options.host ?? "127.0.0.1", () => { server.off("error", reject); resolve(); }); });
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
@@ -2167,12 +2860,12 @@ export async function createPersonalApp(options: AppOptions) {
     const pair = hostPair && store.get("SELECT id FROM devices WHERE id=? AND status='bound'", hostPair.deviceId) ? hostPair : gateway.pair(os.hostname());
     gateway.hostDeviceId = pair.deviceId;
     store.run("INSERT INTO secrets VALUES('host-node-pair',?) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext", store.encrypt(JSON.stringify(pair)));
-    node.configure({ origin, token: pair.token, root: node.config?.root || os.homedir(), exec: true, computer: node.computer.available() });
+    node.configure({ origin, token: pair.token, root: node.config?.root || os.homedir(), exec: true, computer: options.hostComputer === false ? false : node.computer.available() });
   }
   runtime.memory.personal.start();
   jobs.recover();
   groups.recover();
-  cliTeams.recover();
+  externalBots.drainDelegations();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();
   const archiveJobs = () => {
@@ -2190,6 +2883,20 @@ export async function createPersonalApp(options: AppOptions) {
   void drainVaultWakeups();
   botLinks.recover();
   runtime.scheduleStartupMaintenance();
+  let reminderJob: Promise<void> | undefined;
+  const checkReminders = () => {
+    if (closing || reminderJob) return;
+    reminderJob = reminders.tick(async () => {
+      const allowed = await (runtime.memory.personal.authorize?.() ?? true);
+      return allowed && !closing;
+    }).then(sent => {
+      if (sent && !closing) changed();
+    }).catch(() => { console.warn("Knowledge reminder check will retry"); })
+      .finally(() => { reminderJob = undefined; });
+  };
+  const reminderTimer = setInterval(checkReminders, 5 * 60_000);
+  reminderTimer.unref();
+  checkReminders();
   routines.start();
   monitors.start();
   let archiveJob: Promise<unknown> | undefined;
@@ -2209,9 +2916,11 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, push, runtime, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    clearTimeout(collaborationTimer);
+    closing = true; externalBots.close(); clearInterval(reminderTimer); autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    await reminderJob;
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

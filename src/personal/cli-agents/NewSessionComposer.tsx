@@ -1,13 +1,14 @@
 // A new session, started from the same message box every session has (attachments, goal mode, skills, model):
 // the project, CLI, branch/worktree, and (when supported) permission chips sit in a row above it, and sending
 // starts the session with that message.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, GitBranch, Layers, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { SidebarToggleIcon } from "../components/SidebarToggleIcon";
 import {
   CLI_WORKTREE_NAME_MAX,
   cliPermissionLabel,
   hasCliFeature,
+  isCliEffort,
   cliPermissionModes,
   normalizeWorktreePathKey,
   type CliDeviceView,
@@ -23,9 +24,9 @@ import type { CliStatsCalendarDay } from "../../../shared/cli-stats";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchBranches, probeDevice } from "./api";
-import type { LaunchChoice } from "./CliModelMenu";
+import { useModelCatalog, type LaunchChoice } from "./CliModelMenu";
 import { Composer, type ComposerStarter } from "./Composer";
-import { getNewSessionPermissions, saveNewSessionPermission } from "./composer-additions";
+import { getNewSessionAccounts, getNewSessionPermissions, saveNewSessionAccount, saveNewSessionPermission } from "./composer-additions";
 import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
 import { AccountPicker, HarnessPicker, STARTABLE } from "./HarnessPicker";
 import type { DirectorySource } from "./directory-source";
@@ -50,10 +51,43 @@ function middleTrunc(text: string, limit: number): string {
   return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
 }
 
+interface GitChoice {
+  /** The computer and folder these options were chosen for. */
+  target: string;
+  selectedBranch: string;
+  baseBranch: string;
+  worktreeOn: boolean;
+  worktreeTab: "named" | "new";
+  newWorktreeName: string;
+  newBranch: string;
+  selectedNamedId: string;
+  worktreeBranch: string;
+  worktreeCreateBranch: boolean;
+}
+
+/** Everything chosen in an unsent new-session form, so leaving the form and coming back changes nothing. */
+export interface NewSessionForm {
+  draftKey: CliSessionKey;
+  /** The user changed an option. An untouched form follows the session it is opened from. */
+  touched: boolean;
+  deviceId: string;
+  dir: DirectoryChoice | null;
+  engine: CliEngine;
+  enginePicked: boolean;
+  accountByKey: Record<string, string>;
+  choice: LaunchChoice;
+  permissions: Partial<Record<CliEngine, CliPermissionMode>>;
+  git?: GitChoice;
+}
+
 export interface NewSessionComposerProps {
   devices: readonly CliDeviceView[];
   initialDeviceId?: string;
   initialCwd?: string;
+  /** An unsent form to continue. It wins over the initial computer and folder. */
+  resume?: NewSessionForm;
+  /** Receives the form after every change. */
+  onFormChange?(form: NewSessionForm): void;
   /** recent project roots per computer, newest first */
   recents(deviceId: string): readonly string[];
   source(deviceId: string): DirectorySource;
@@ -71,20 +105,33 @@ export interface NewSessionComposerProps {
   onManageAccounts?(deviceId: string, authAccountId?: string): void;
 }
 
-export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recents, source, onLaunch, onShowDirectory, calendarDays, streakDays, onOpenStatsDate, onInspectPaste, onManageAccounts }: NewSessionComposerProps) {
+export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resume, onFormChange, recents, source, onLaunch, onShowDirectory, calendarDays, streakDays, onOpenStatsDate, onInspectPaste, onManageAccounts }: NewSessionComposerProps) {
   const compact = useCompactComposer();
   const [toolOpen, setToolOpen] = useState(false);
   const cardIconRef = useRef<HTMLButtonElement>(null);
-  const defaultDevice = devices.find((entry) => entry.id === initialDeviceId)
-    ?? devices.find((entry) => !deviceBlocker(entry))
+  // An online, usable computer wins; a sleeping cloud computer is only the fallback.
+  const initial = devices.find((entry) => entry.id === initialDeviceId);
+  const defaultDevice = (initial?.online && !deviceBlocker(initial) ? initial : undefined)
+    ?? devices.find((entry) => entry.online && !deviceBlocker(entry))
+    ?? (initial?.wakeable ? initial : undefined)
+    ?? devices.find((entry) => !entry.online && entry.wakeable)
     ?? devices.find((entry) => entry.online)
     ?? devices[0];
-  const [selectedDeviceId, setDeviceId] = useState(() => defaultDevice?.id ?? "");
+  const [resumed] = useState(() => resume && devices.some((entry) => entry.id === resume.deviceId) ? resume : undefined);
+  const touched = useRef(resumed?.touched ?? false);
+  const [selectedDeviceId, setDeviceId] = useState(() => resumed?.deviceId ?? defaultDevice?.id ?? "");
   const deviceId = selectedDeviceId || defaultDevice?.id || "";
   const device = devices.find((entry) => entry.id === deviceId);
-  const engines = useMemo(() => STARTABLE.filter((engine) => device?.cliAgents?.engines.includes(engine) && !deviceBlocker(device, engine)), [device]);
-  const [engine, setEngine] = useState<CliEngine>(engines[0] ?? "claude");
-  const [accountByKey, setAccountByKey] = useState<Record<string, string>>({});
+  const engines = useMemo(() => {
+    if (!device?.online && device?.wakeable) {
+      // A sleeping computer keeps the engines it reported last time it was online.
+      const known = STARTABLE.filter((engine) => device.cliAgents?.engines.includes(engine));
+      return known.length ? known : [...STARTABLE];
+    }
+    return STARTABLE.filter((engine) => device?.cliAgents?.engines.includes(engine) && !deviceBlocker(device, engine));
+  }, [device]);
+  const [engine, setEngine] = useState<CliEngine>(resumed?.engine ?? engines[0] ?? "claude");
+  const [accountByKey, setAccountByKey] = useState<Record<string, string>>(() => resumed?.accountByKey ?? getNewSessionAccounts());
   const supportsAccounts = !!device?.cliAgents?.features?.includes("accounts");
   const currentEngineAccounts = useMemo(
     () => (supportsAccounts ? engineAccounts(device?.accounts, engine) : []),
@@ -98,15 +145,15 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const showAccountControl = supportsAccounts && !!activeAccount && (currentEngineAccounts.length > 1 || accountUnauth);
   // A computer that can look for its CLIs again keeps a missing CLI the user picked (the form says it is missing and offers 重新检测).
   const missingPickable = !!device?.online && hasCliFeature(device.cliAgents, "probe");
-  const picked = useRef(false);
+  const picked = useRef(resumed?.enginePicked ?? false);
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState("");
   // The draft belongs to this form while the device list and tool capabilities load.
-  const [draftKey] = useState(() => `${deviceId || "none"}:${engine}:new-session` as CliSessionKey);
+  const [draftKey] = useState(() => resume?.draftKey ?? `${deviceId || "none"}:${engine}:new-session` as CliSessionKey);
   const blocker = deviceBlocker(device, engine);
   const recent = useMemo(() => recents(deviceId), [recents, deviceId]);
   const defaultPath = (initialDeviceId && initialDeviceId !== deviceId ? undefined : initialCwd) ?? recent[0];
-  const [dir, setDir] = useState<DirectoryChoice | null>(() => deviceId && defaultPath ? { path: defaultPath, create: false } : null);
+  const [dir, setDir] = useState<DirectoryChoice | null>(() => resumed ? resumed.dir : deviceId && defaultPath ? { path: defaultPath, create: false } : null);
   const [git, setGit] = useState(false);
   const [branchInfo, setBranchInfo] = useState<CliGitBranches | null>(null);
   const [selectedBranch, setSelectedBranch] = useState("");
@@ -122,14 +169,20 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   const [worktreeBranch, setWorktreeBranch] = useState("");
   const [worktreeCreateBranch, setWorktreeCreateBranch] = useState(false);
   const [worktreeDirtyAction, setWorktreeDirtyAction] = useState<"discard" | "keep">();
-  const [choice, setChoice] = useState<LaunchChoice>({ model: "", effort: "" });
+  const [choice, setChoice] = useState<LaunchChoice>(resumed?.choice ?? { model: "", effort: "" });
   // Antigravity's permission choice applies to this form. Other CLIs remember theirs.
-  const [modeOf, setModeOf] = useState<Partial<Record<CliEngine, CliPermissionMode>>>(() => getNewSessionPermissions());
+  const [modeOf, setModeOf] = useState<Partial<Record<CliEngine, CliPermissionMode>>>(() => resumed?.permissions ?? getNewSessionPermissions());
   // a dirty tree refuses the switch until the user says what happens to the changes
   const [dirtyAction, setDirtyAction] = useState<"discard" | "keep">();
 
   const features = device?.cliAgents?.features ?? EMPTY_FEATURES;
   const canPickBranch = features.includes("gitBranch");
+  const readClaudeDefaults = engine === "claude" && !!device?.online && features.includes("models") && features.includes("launchOptions");
+  const { catalog } = useModelCatalog(deviceId, engine, readClaudeDefaults, true, activeAccount?.id);
+  // Keep the device default separate from manual picks. Older executors use high if effort is omitted.
+  const launchChoice = readClaudeDefaults && !choice.effort && isCliEffort(engine, catalog.currentEffort)
+    ? { ...choice, effort: catalog.currentEffort }
+    : choice;
 
   useEffect(() => {
     if (selectedDeviceId || !deviceId) return;
@@ -137,11 +190,35 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     if (defaultPath) setDir((picked) => picked ?? { path: defaultPath, create: false });
   }, [selectedDeviceId, deviceId, defaultPath]);
   useEffect(() => { if (engines.length && !engines.includes(engine) && !(picked.current && missingPickable)) setEngine(engines[0]); }, [engines, engine, missingPickable]);
-  useEffect(() => { setChoice({ model: "", effort: "" }); setProbeError(""); }, [engine, deviceId]);
+  const choiceTarget = useRef(`${deviceId}\n${engine}`);
+  useEffect(() => {
+    const target = `${deviceId}\n${engine}`;
+    if (choiceTarget.current === target) return;
+    choiceTarget.current = target;
+    setChoice({ model: "", effort: "" });
+    setProbeError("");
+  }, [engine, deviceId]);
+
+  // Only options the user changed are kept, defaults are worked out again from the repository. They are recorded
+  // once the folder's branches are known, so the reset below never overwrites them.
+  const gitTarget = `${deviceId}\n${dir?.path ?? ""}`;
+  const gitChoice = useRef<GitChoice | undefined>(resumed?.git);
+  const gitEdited = useRef(resumed?.git?.target);
+  const editGit = <A extends unknown[]>(change: (...args: A) => void) => (...args: A) => {
+    touched.current = true;
+    gitEdited.current = gitTarget;
+    change(...args);
+  };
+  if (branchInfo?.git && gitEdited.current === gitTarget) gitChoice.current = {
+    target: gitTarget, selectedBranch, baseBranch, worktreeOn, worktreeTab, newWorktreeName, newBranch,
+    selectedNamedId, worktreeBranch, worktreeCreateBranch,
+  };
 
   // a worktree or branch switch needs a Git folder that exists
   useEffect(() => {
     let live = true;
+    // Reopening the form or a computer reconnecting reloads the same folder: put the user's options back.
+    const kept = gitChoice.current?.target === gitTarget ? gitChoice.current : undefined;
     const abort = new AbortController();
     setBranchInfo(null);
     setNamedWorktrees([]);
@@ -158,7 +235,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     setDirtyAction(undefined);
     setSelectedBranch("");
     setBaseBranch("");
-    if (!dir || dir.create) return;
+    if (!dir || dir.create || !device?.online) return;
     let listingGit: boolean | null = null;
     source(deviceId).list(dir.path).then((listing) => {
       if (!live) return;
@@ -177,8 +254,24 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           const fallback = info.current && info.branches.includes(info.current) ? info.current : "";
           const preferred = info.branches.includes("main") ? "main" : info.branches.includes("master") ? "master" : fallback;
           const occupied = occupiedBranchLabel(preferred, dir.path, info.worktrees, info.repoRoot, info.namedWorktrees ?? []);
-          setSelectedBranch(info.dirty || occupied ? fallback : preferred);
-          setBaseBranch("");
+          setSelectedBranch(kept && (!kept.selectedBranch || info.branches.includes(kept.selectedBranch)) ? kept.selectedBranch
+            : info.dirty || occupied ? fallback : preferred);
+          setBaseBranch(kept && info.branches.includes(kept.baseBranch) ? kept.baseBranch : "");
+          if (kept) {
+            const named = info.namedWorktrees?.some((entry) => entry.id === kept.selectedNamedId && !entry.stale);
+            const usable = kept.worktreeTab === "new" || named;
+            setNewWorktreeName(kept.newWorktreeName);
+            setNewBranch(kept.newBranch);
+            if (usable) {
+              setWorktreeOn(kept.worktreeOn);
+              setWorktreeTab(kept.worktreeTab);
+            }
+            if (named) {
+              setSelectedNamedId(kept.selectedNamedId);
+              setWorktreeBranch(kept.worktreeBranch);
+              setWorktreeCreateBranch(kept.worktreeCreateBranch);
+            }
+          }
         } else {
           setGit(false);
           setWorktreeOn(false);
@@ -189,7 +282,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       });
     }
     return () => { live = false; abort.abort(); };
-  }, [dir, deviceId, source, canPickBranch]);
+  }, [dir, deviceId, device?.online, source, canPickBranch, gitTarget]);
 
   const activeNamed = useMemo(
     () => sortNamedWorktreesByRecency(namedWorktrees.filter((entry) => !entry.stale)),
@@ -261,9 +354,9 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   // the box below is the session's own message box: it only needs the computer, CLI and folder
   const draft: CliSessionView = useMemo(() => ({
     key: draftKey, deviceId, engine, nativeId: "new-session", configDir: "", cwd: launchCwd,
-    title: "", state: "idle", lastActivityAt: 0, hidden: false, online: !!device?.online,
+    title: "", state: "idle", lastActivityAt: 0, hidden: false, online: !!(device?.online || device?.wakeable),
     ...(activeAccount ? { accountId: activeAccount.id } : {}),
-  }), [draftKey, deviceId, engine, launchCwd, device?.online, activeAccount]);
+  }), [draftKey, deviceId, engine, launchCwd, device?.online, device?.wakeable, activeAccount]);
 
   const start = (message: string, files: File[], preserveWhitespace?: boolean, pasteRanges?: CliPasteRange[]) => {
     if (!dir || !ready) return;
@@ -289,10 +382,19 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               }
             : {})
           : switchingInPlace ? { switchBranch: selectedBranch, ...(dirtySwitch && dirtyAction ? { switchDirty: dirtyAction } : {}) } : {}),
-      choice: features.includes("launchOptions") ? choice : { model: "", effort: "" },
+      choice: features.includes("launchOptions") ? launchChoice : { model: "", effort: "" },
       ...(canChoosePermissions ? { permissions: selectedPermissions } : {}),
     });
   };
+
+  // No dependency list: the form also changes through its branch and worktree controls. A layout effect, so
+  // nothing is reported after the form has been sent.
+  useLayoutEffect(() => {
+    onFormChange?.({
+      draftKey, touched: touched.current, deviceId, dir, engine, enginePicked: picked.current,
+      accountByKey, choice, permissions: modeOf, git: gitChoice.current,
+    });
+  });
 
   const startRef = useRef(start);
   startRef.current = start;
@@ -326,9 +428,10 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
   };
 
   const accountError = accountUnauth && activeAccount
-    ? `${AGENT_LABEL[engine]}「${activeAccount.name}」${activeAccount.status === "unauth" ? "未登录" : activeAccount.status === "missing" ? "目录缺失" : "配置冲突"}`
+    ? `${AGENT_LABEL[engine]}「${activeAccount.name}」${activeAccount.api ? activeAccount.statusDetail ?? "配置不可用" : activeAccount.status === "unauth" ? "未登录" : activeAccount.status === "missing" ? "目录缺失" : "配置冲突"}`
     : null;
   const status = deviceId ? blocker ?? accountError ?? branchError ?? (dir ? null : "先选择工作目录") : "等待电脑连接";
+  const problem = probeError || (deviceId ? blocker ?? accountError ?? branchError : null);
   const reprobable = !!status && status === blocker && canReprobe(device, engine);
   // the computer's new row arrives with the device list; the message, folder and options stay as they are
   const reprobe = async () => {
@@ -337,7 +440,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
     try { await probeDevice(deviceId); } catch (error) { setProbeError(cliErrorText(error, "检测失败")); } finally { setProbing(false); }
   };
   const manageAccountsCb = deviceId && onManageAccounts && supportsAccounts ? () => onManageAccounts(deviceId) : undefined;
-  const toolDisabled = !device?.online || !device.cliAgents;
+  const toolDisabled = !device?.wakeable && (!device?.online || !device.cliAgents);
   const showPathSlash = !!dir && (worktreeOn || !!selectedBranch);
 
   const directoryNode = (
@@ -347,9 +450,9 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       devices={devices}
       disabled={!deviceId}
       deviceId={deviceId}
-      onDevice={(id) => { setDeviceId(id); setDir(null); }}
+      onDevice={(id) => { touched.current = true; setDeviceId(id); setDir(null); }}
       value={dir}
-      onChange={setDir}
+      onChange={(next) => { touched.current = true; setDir(next); }}
       source={source}
       recents={recent}
     />
@@ -363,14 +466,14 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       dirPath={dir?.path ?? ""}
       repoRoot={repoRoot}
       worktreeOn={worktreeOn}
-      onToggleWorktree={toggleWorktree}
-      onSwitchToNewWorktree={switchToNewWorktree}
+      onToggleWorktree={editGit(toggleWorktree)}
+      onSwitchToNewWorktree={editGit(switchToNewWorktree)}
       worktreeTab={worktreeTab}
-      onWorktreeTab={(nextTab) => {
+      onWorktreeTab={editGit((nextTab: "named" | "new") => {
         setWorktreeTab(nextTab);
         if (nextTab === "new" && !newBranch) setNewBranch(randomBranch());
         if (nextTab === "named" && !selectedNamed && activeNamed.length > 0) selectNamed(activeNamed[0]);
-      }}
+      })}
       canUseNamedWorktrees={canUseNamedWorktrees}
       rawWorktrees={rawWorktrees}
       namedWorktrees={namedWorktrees}
@@ -383,28 +486,28 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
         }
       }}
       selectedNamed={selectedNamed}
-      onSelectNamed={selectNamed}
+      onSelectNamed={editGit(selectNamed)}
       newWorktreeName={newWorktreeName}
-      onNewWorktreeName={setNewWorktreeName}
+      onNewWorktreeName={editGit(setNewWorktreeName)}
       newBranch={newBranch}
-      onNewBranch={setNewBranch}
+      onNewBranch={editGit(setNewBranch)}
       branches={branchInfo?.branches ?? []}
       currentBranch={branchInfo?.current}
       dirty={branchInfo?.dirty}
       selectedBranch={selectedBranch}
-      onSelectedBranch={(next) => { setSelectedBranch(next); setDirtyAction(undefined); }}
+      onSelectedBranch={editGit((next: string) => { setSelectedBranch(next); setDirtyAction(undefined); })}
       baseBranch={baseBranch}
-      onBaseBranch={setBaseBranch}
+      onBaseBranch={editGit(setBaseBranch)}
       worktreeBranches={worktreeBranches}
       worktreeCurrentBranch={worktreeCurrentBranch}
       worktreeDirty={worktreeDirty}
       worktreeBranch={worktreeBranch}
       worktreeCreateBranch={worktreeCreateBranch}
-      onWorktreeBranch={(next, opts) => {
+      onWorktreeBranch={editGit((next: string, opts?: { create?: boolean }) => {
         setWorktreeBranch(next);
         setWorktreeCreateBranch(!!opts?.create);
         setWorktreeDirtyAction(undefined);
-      }}
+      })}
       worktreeDirtyAction={worktreeDirtyAction}
       onWorktreeDirtyAction={setWorktreeDirtyAction}
       problem={branchError}
@@ -420,6 +523,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       modes={permissionModes}
       value={selectedPermissions}
       onChange={(mode) => {
+        touched.current = true;
         saveNewSessionPermission(engine, mode);
         setModeOf((current) => ({ ...current, [engine]: mode }));
       }}
@@ -433,7 +537,12 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
       accounts={currentEngineAccounts}
       activeAccount={activeAccount}
       onSelect={(nextAccountId) => {
+        touched.current = true;
+        // Another account can serve other models.
+        if (nextAccountId !== activeAccount.id) setChoice({ model: "", effort: "" });
         setAccountByKey((prev) => ({ ...prev, [`${deviceId}\n${engine}`]: nextAccountId }));
+        // The default is not a pick: a later change of default should reach this form too.
+        saveNewSessionAccount(deviceId, engine, currentEngineAccounts.some((acc) => acc.id === nextAccountId && acc.isDefault) ? undefined : nextAccountId);
       }}
       onManageAccounts={manageAccountsCb}
       disabled={toolDisabled}
@@ -462,7 +571,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
               extraInsideRef={cardIconRef}
               engines={engines}
               value={engine}
-              onChange={(next) => { picked.current = true; setEngine(next); }}
+              onChange={(next) => { touched.current = picked.current = true; setEngine(next); }}
               accounts={device?.accounts}
               accountId={activeAccount?.id}
               accountIdForEngine={(e) => accountByKey[`${deviceId}\n${e}`]}
@@ -489,7 +598,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           appearance="cap"
           engines={engines}
           value={engine}
-          onChange={(next) => { picked.current = true; setEngine(next); }}
+          onChange={(next) => { touched.current = picked.current = true; setEngine(next); }}
           accounts={device?.accounts}
           accountId={activeAccount?.id}
           accountIdForEngine={(e) => accountByKey[`${deviceId}\n${e}`]}
@@ -538,13 +647,13 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
           {compact ? contextBar : null}
           {/* only what needs attention; the folder's full path is on its trigger */}
           {status || probeError ? <div className="na-new-status">
-            <span className="na-new-path" role="alert">{probeError || status}</span>
+            <span className="na-new-path" role={problem ? "alert" : "status"} data-tone={problem ? "danger" : undefined}>{probeError || status}</span>
             {reprobable ? <button type="button" className="na-new-probe" disabled={probing} onClick={() => void reprobe()}>{probing ? "正在检测…" : "重新检测"}</button> : null}
             {!reprobable && accountUnauth && activeAccount && deviceId && onManageAccounts ? (
-              <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>前往登录</button>
+              <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>{activeAccount.api ? "编辑配置" : "前往登录"}</button>
             ) : null}
           </div> : null}
-          <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
+          <Composer key={draft.key} session={draft} features={features} launch={launchChoice} onLaunch={(next) => { touched.current = true; setChoice(next); }}
             header={compact ? undefined : contextBar}
             starter={starter} onSend={NOOP_ASYNC} onInterrupt={NOOP_ASYNC} onInspectPaste={onInspectPaste}/>
         </div>

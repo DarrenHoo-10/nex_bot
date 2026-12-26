@@ -72,20 +72,23 @@ public struct RoutineOccurrence: RowBacked {
     public var routineID: String { row.string("routine_id") ?? "" }
     public var routineVersion: Int { row.int("routine_version") ?? 0 }
     public var scheduledAt: Date? { dateFromMilliseconds(row.double("scheduled_at")) }
-    /// `pending`, `running`, `succeeded`, `failed`, `cancelled` or `skipped`.
+    /// `pending`, `running`, `retrying`, `succeeded`, `failed`, `cancelled` or `skipped`.
     public var status: String { row.string("status") ?? "" }
     public var taskStatus: String? { row.string("task_status") }
     public var displayStatus: String {
-        if status == "skipped" { return status }
+        if status == "skipped" || status == "retrying" { return status }
         return taskStatus.flatMap { $0.isEmpty ? nil : $0 } ?? status
     }
-    public static let activeTaskStatuses: Set<String> = ["queued", "running", "awaiting_approval", "paused", "needs_reconciliation"]
+    public static let activeTaskStatuses: Set<String> = ["queued", "running", "retrying", "awaiting_approval", "paused", "needs_reconciliation"]
     public var statusText: String { ToolLabels.statusText(displayStatus) }
     public var prompt: String { row.string("prompt") ?? "" }
     public var reason: String? { row.string("reason") }
     public var taskKind: RoutineTaskKind? { row.string("task_kind").flatMap(RoutineTaskKind.init(rawValue:)) }
     public var startedAt: Date? { dateFromMilliseconds(row.double("started_at")) }
     public var finishedAt: Date? { dateFromMilliseconds(row.double("finished_at")) }
+    public var attempt: Int { row.int("attempt") ?? 0 }
+    public var maxAttempts: Int { row.int("max_attempts") ?? 5 }
+    public var retryAt: Date? { dateFromMilliseconds(row.double("retry_at")) }
     public var taskID: String? { row.string("task_id") }
     public var botID: String { row.string("bot_id") ?? "" }
     public var name: String { row.string("name") ?? "" }
@@ -101,7 +104,7 @@ public struct RoutineOccurrenceDetail: Decodable, Sendable {
     public let steps: [ToolStep]
     public let streaming: String
     public var status: String {
-        if occurrence.status == "skipped" { return "skipped" }
+        if occurrence.status == "skipped" || occurrence.status == "retrying" { return occurrence.status }
         if let status = task?.status, !status.isEmpty { return status }
         return occurrence.displayStatus
     }
@@ -154,6 +157,13 @@ public struct Job: RowBacked {
     public var canRestore: Bool { row["canRestore"]?.boolValue == true }
     /// True when this job originated inside a silent external group chat (Feishu / WeCom group).
     public var isExternalGroup: Bool { row.bool("externalGroup") ?? (row.int("externalGroup") == 1) }
+    /// Set when this job is one part of a request that was split up.
+    public var splitID: String? { row.string("splitId") }
+    /// Its latest picture, for the split's card.
+    public var visualID: String? { row.string("visualId") }
+    /// The lasting assistant the user made of this helper; it may have been removed since.
+    public var keptBotID: String? { row.string("keptBotId") }
+    public var isFinished: Bool { stage == "done" || stage == "review" }
     public var stageText: String { Job.stageText(stage) }
     public static func stageText(_ stage: String) -> String {
         switch stage {
@@ -170,6 +180,42 @@ public struct Job: RowBacked {
         default: stage
         }
     }
+}
+
+/// One request split into parts that run at the same time (`split` on its message). A single card shows them all.
+public struct JobSplit: Sendable, Hashable, Identifiable {
+    public enum Tone: Sendable { case running, waiting, done, idle }
+    public let id: String
+    public let title: String
+    public let stopped: Bool
+    public let parts: [Job]
+    public init?(row: Row?) {
+        guard let row, let id = row.string("id"), let parts = row["parts"]?.arrayValue else { return nil }
+        self.init(id: id, title: row.string("title") ?? "", stopped: row["stopped"]?.boolValue == true, parts: parts.compactMap(\.objectValue).map(Job.init))
+    }
+    public init(id: String, title: String, stopped: Bool, parts: [Job]) {
+        self.id = id; self.title = title; self.stopped = stopped; self.parts = parts
+    }
+    /// The message holds the parts as of its last load; the workspace's live jobs win.
+    public func live(_ job: (String) -> Job?) -> JobSplit {
+        JobSplit(id: id, title: title, stopped: stopped, parts: parts.map { job($0.id) ?? $0 })
+    }
+    public var state: (label: String, tone: Tone) {
+        let busy = parts.filter(\.isBusy).count, done = parts.filter(\.isFinished).count
+        if parts.contains(where: { $0.stage == "question" || $0.stage == "approval" }) { return ("等你定", .waiting) }
+        if busy > 0 { return ("\(busy) 份在做", .running) }
+        if done == parts.count { return ("做好了", .done) }
+        if done > 0 { return ("做好 \(done) 份", .done) }
+        return (stopped || parts.allSatisfy { $0.stage == "stopped" } ? "停了" : "没做成", .idle)
+    }
+    public var canStop: Bool { !stopped && parts.contains(where: \.isBusy) }
+}
+
+/// `GET /api/jobs/visual`: a self-contained page or the path of a generated image.
+public struct JobVisual: Decodable, Sendable {
+    public let html: String?
+    public let image: String?
+    public var imageID: String? { image?.split(separator: "/").last.map(String.init) }
 }
 
 /// A job's latest report as part of ``Job``.
@@ -363,8 +409,8 @@ public struct Memory: RowBacked {
     public var version: Int { row.int("version") ?? 1 }
     public var updatedAt: Date? { dateFromMilliseconds(row.double("updated_at")) }
     public var content: String { row.string("content") ?? "" }
-    /// 所有 Agent 共享 / 仅当前 Agent.
-    public var scopeLabel: String { isShared ? "所有 Agent 共享" : "仅当前 Agent" }
+    /// 所有助手共享 / 仅当前助手.
+    public var scopeLabel: String { isShared ? "所有助手共享" : "仅当前助手" }
 }
 
 /// `journal[]`: a finished task's record.

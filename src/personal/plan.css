@@ -10,11 +10,11 @@
   overflow: hidden;
   border-radius: 16px;
   background: var(--card);
-  box-shadow: 0 0 0 0.5px var(--border-strong), 0 1px 2px rgba(26, 26, 23, 0.05), 0 12px 32px -10px rgba(26, 26, 23, 0.12);
+  box-shadow: 0 0 0 0.5px var(--border-strong), 0 1px 2px rgba(19, 20, 23, 0.05), 0 12px 32px -10px rgba(19, 20, 23, 0.12);
   color: var(--foreground);
   animation: tone-plan-in 320ms var(--ease-out) both;
 }
-[data-dark="1"] .plan-card { background: #1e1e1c; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 32px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.04); }
+[data-dark="1"] .plan-card { background: #1d1d21; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 32px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.04); }
 @keyframes tone-plan-in { from { opacity: 0; translate: 0 6px; } }
 .plan-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 14px 16px 8px; }
 .plan-head > svg, .plan-head > .plan-mark { flex: none; color: var(--muted-foreground); }
@@ -59,9 +59,9 @@
 .st > * { grid-area: 1 / 1; }
 .st::before { content: ""; position: absolute; inset: 0; border-radius: 50%; transition: transform 320ms var(--ease-tactile), background-color 200ms var(--ease-out), opacity 200ms; }
 .st svg { position: relative; width: 13px; height: 13px; fill: none; stroke: var(--on-done); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
-.st b { position: relative; display: none; color: var(--secondary-foreground); font-size: 11px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
-[data-s="done"] > .st::before { background: var(--done); }
-[data-s="done"] > .st svg { opacity: 1; }
+.st b { position: relative; display: none; color: var(--secondary-foreground); font-size: 12px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
+[data-s="done"] > .st::before { background: var(--brand-soft); }
+[data-s="done"] > .st svg { opacity: 1; stroke: var(--brand); }
 [data-s="done"] > .st svg path { stroke-dasharray: 20; stroke-dashoffset: 20; animation: tone-draw 360ms 120ms var(--ease-out) forwards; }
 [data-s="done"] > .st { animation: tone-pop 380ms var(--ease-tactile) both; }
 .no-draw [data-s="done"] > .st, .no-draw [data-s="done"] > .st svg path { animation: none; stroke-dashoffset: 0; }
@@ -75,8 +75,8 @@
 }
 [data-s="wait"] > .st::before { border: 1.5px solid var(--brand); }
 [data-s="wait"] > .st b { color: var(--brand-ink, var(--brand)); }
-[data-s="fail"] > .st::before { background: var(--destructive, #ce2d32); }
-[data-s="fail"] > .st svg { opacity: 1; stroke: #fff; }
+[data-s="fail"] > .st::before { background: color-mix(in srgb, var(--destructive, #ce2d32) 12%, transparent); }
+[data-s="fail"] > .st svg { opacity: 1; stroke: var(--destructive, #ce2d32); }
 [data-s="stopped"] > .st::before { border: 1.5px solid color-mix(in srgb, var(--muted-foreground) 70%, transparent); }
 [data-s="stopped"] > .st b { width: 7px; height: 7px; border-radius: 1.5px; background: var(--muted-foreground); font-size: 0; }
 :is([data-s="run"], [data-s="wait"], [data-s="stopped"]) > .st b { display: block; }
@@ -114,13 +114,13 @@
   gap: 10px;
   min-height: 44px;
   padding: 0 16px 0 12px;
-  border-radius: 22px;
+  border-radius: 12px;
   background: var(--card);
-  box-shadow: var(--shadow-raised);
+  box-shadow: 0 0 0 1px var(--border);
   font-size: 14px;
   animation: tone-plan-in 300ms var(--ease-out) both;
 }
-[data-dark="1"] .task-row { background: #1e1e1c; }
+[data-dark="1"] .task-row { background: #1d1d21; }
 .task-row > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .task-row > small { flex: 1; color: var(--muted-foreground); font-size: 13px; white-space: nowrap; }
 .task-row-state { color: var(--muted-foreground); font-size: 13px; white-space: nowrap; }
@@ -140,19 +140,19 @@
   min-height: 42px;
   padding: 8px 12px 8px 10px;
   border: 0;
-  border-radius: 14px;
-  background: var(--chat-assistant);
+  border-radius: 12px;
+  background: var(--secondary);
   color: var(--secondary-foreground);
   font: inherit;
   font-size: 14px;
   text-align: left;
   transition: background-color 160ms var(--ease-out);
 }
-.nexbot-plan-ended .plan-summary:hover { background: color-mix(in srgb, var(--chat-assistant) 88%, var(--foreground)); }
-.plan-summary-mark { display: grid; place-items: center; width: 22px; height: 22px; flex: none; border-radius: 50%; background: var(--done); color: var(--on-done); }
-.plan-summary-mark > i { width: 7px; height: 7px; border-radius: 1.5px; background: var(--on-done); }
-[data-status="rejected"] .plan-summary-mark, [data-status="stopped"] .plan-summary-mark { background: color-mix(in srgb, var(--muted-foreground) 70%, transparent); }
-[data-status="failed"] .plan-summary-mark { background: var(--destructive, #ce2d32); color: #fff; }
+.nexbot-plan-ended .plan-summary:hover { background: var(--accent); }
+.plan-summary-mark { display: grid; place-items: center; width: 22px; height: 22px; flex: none; border-radius: 50%; background: var(--brand-soft); color: var(--brand); }
+.plan-summary-mark > i { width: 7px; height: 7px; border-radius: 1.5px; background: currentColor; }
+[data-status="rejected"] .plan-summary-mark, [data-status="stopped"] .plan-summary-mark { background: var(--wash); color: var(--muted-foreground); }
+[data-status="failed"] .plan-summary-mark { background: color-mix(in srgb, var(--destructive, #ce2d32) 12%, transparent); color: var(--destructive, #ce2d32); }
 .plan-summary-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-summary-more { display: inline-flex; align-items: center; gap: 2px; flex: none; color: var(--muted-foreground); font-size: 13px; }
 .plan-summary-more > svg { transition: rotate 200ms var(--ease-out); }

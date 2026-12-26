@@ -117,6 +117,9 @@ data class SyncState(
 @Serializable
 data class CallRetention(val since: Long, val tasks: List<String>)
 
+@Serializable
+data class RemovedMessages(val epoch: Long, val ids: List<String>)
+
 /** The `data` of an SSE `change` frame. */
 @Serializable
 data class SyncEvent(
@@ -127,6 +130,7 @@ data class SyncEvent(
     val reset: Boolean = false,
     val revision: Long? = null,
     val callRetention: CallRetention? = null,
+    val removed: List<RemovedMessages>? = null,
 )
 
 @Serializable
@@ -149,6 +153,10 @@ data class BotRow(
     @SerialName("notification_preview") val notificationPreview: String? = null,
     @SerialName("notification_title") val notificationTitle: String? = null,
     @SerialName("notification_urgent") val notificationUrgent: Boolean? = null,
+    @SerialName("notification_report") val notificationReport: Boolean? = null,
+    @SerialName("notification_report_title") val notificationReportTitle: String? = null,
+    @SerialName("appearance_json") val appearanceJson: String? = null,
+    @SerialName("created_at") val createdAt: Long? = null,
 )
 
 @Serializable

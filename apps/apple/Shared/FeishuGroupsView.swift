@@ -20,7 +20,11 @@ struct FeishuLogo: View {
         }
         .padding(size * 0.13)
         .frame(width: size, height: size)
-        .background(.white, in: RoundedRectangle(cornerRadius: size * 0.22))
+        .background(.white, in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                .strokeBorder(Theme.border)
+        }
         .accessibilityHidden(true)
     }
 }
@@ -247,8 +251,6 @@ private struct FeishuGroupEditor: View {
     @State private var context: String
     @State private var aliasesText: String
     @State private var directThresholdText: String
-    @State private var interactionStyle: String
-    @State private var observeSocial: Bool
     @State private var banterEnabled: Bool
     @State private var banterThresholdText: String
     @State private var jevContextCount: Int
@@ -269,8 +271,6 @@ private struct FeishuGroupEditor: View {
         _context = State(initialValue: group.context)
         _aliasesText = State(initialValue: jev.aliases.joined(separator: ", "))
         _directThresholdText = State(initialValue: String(format: "%.2f", jev.directThreshold))
-        _interactionStyle = State(initialValue: jev.interactionStyle)
-        _observeSocial = State(initialValue: jev.observeSocial)
         _banterEnabled = State(initialValue: jev.banterEnabled)
         _banterThresholdText = State(initialValue: String(format: "%.2f", jev.banterThreshold))
         _jevContextCount = State(initialValue: jev.jevContextCount)
@@ -295,8 +295,6 @@ private struct FeishuGroupEditor: View {
             aliases: splitList(aliasesText),
             directThreshold: min(0.99, max(0.05, direct)),
             banterThreshold: min(1.0, max(0.05, banter)),
-            interactionStyle: interactionStyle,
-            observeSocial: observeSocial,
             banterEnabled: banterEnabled,
             jevContextCount: min(20, max(1, jevContextCount)),
             botContextCount: min(30, max(1, botContextCount)),
@@ -316,11 +314,6 @@ private struct FeishuGroupEditor: View {
         VStack(alignment: .leading, spacing: 0) {
             setting("回复时机", options: FeishuGroup.triggers, selection: $trigger)
             if trigger == "jev" {
-                setting("互动风格", options: [
-                    ("quiet", "安静", "以文字答疑为主，偶尔回应点名"),
-                    ("natural", "自然", "合适时点赞或发表情包"),
-                    ("lively", "活跃", "更常参与群里的轻松互动")
-                ], selection: $interactionStyle)
                 if !group.jevKeyConfigured {
                     Text("未配置 TYPESAFE_API_KEY，当前仅 @ 与回复触发。")
                         .font(.caption).foregroundStyle(Theme.danger).padding(.bottom, 6)
@@ -345,7 +338,6 @@ private struct FeishuGroupEditor: View {
                         Stepper("Jev 上下文条数：\(jevContextCount)", value: $jevContextCount, in: 1...20).font(.caption).disabled(busy)
                         Stepper("助手上下文条数：\(botContextCount)", value: $botContextCount, in: 1...30).font(.caption).disabled(busy)
                         Stepper("短应答字数上限：\(shortAckMaxLen)", value: $shortAckMaxLen, in: 0...10).font(.caption).disabled(busy)
-                        Toggle("仅记录点赞和表情包建议", isOn: $observeSocial).font(.caption).disabled(busy)
                         Toggle("允许插科打诨", isOn: $banterEnabled).font(.caption).disabled(busy)
                         Toggle("只 @ 别人时不插话", isOn: $ignoreMentionOthers).font(.caption).disabled(busy)
                         Toggle("忽略其他机器人", isOn: $ignoreOtherBots).font(.caption).disabled(busy)
@@ -395,7 +387,7 @@ private struct FeishuGroupEditor: View {
                 Spacer()
                 Button("取消", action: cancel).disabled(busy)
                 Button(busy ? "保存中…" : group.claimed ? "保存" : "允许群成员使用") { Task { await save() } }
-                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(busy || !dirty || !canOpen)
+                    .primaryProminentButton().disabled(busy || !dirty || !canOpen)
             }.padding(.top, 8)
         }
         .padding(10)
@@ -407,14 +399,19 @@ private struct FeishuGroupEditor: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline.weight(.medium))
                 if let hint = options.first(where: { $0.id == selection.wrappedValue })?.hint {
-                    Text(hint).font(.caption).foregroundStyle(Theme.muted)
+                    Text(hint).font(Theme.font(12)).foregroundStyle(Theme.muted)
                 }
             }
             Spacer(minLength: 4)
-            Picker(title, selection: selection) {
-                ForEach(options, id: \.id) { option in Text(option.title).tag(option.id) }
-            }
-            .labelsHidden().pickerStyle(.menu).disabled(busy)
+            ToneSelectField(
+                label: title,
+                selection: selection,
+                options: options.map { ToneSelectOption(value: $0.id, title: $0.title, detail: $0.hint) },
+                showsLabel: false,
+                disabled: busy,
+                compact: true
+            )
+            .frame(maxWidth: 156)
         }
         .padding(.vertical, 7)
     }

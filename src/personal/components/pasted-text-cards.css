@@ -1,7 +1,7 @@
 .paste-card-list {
   display: flex;
   flex-wrap: nowrap;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   width: 100%;
   min-width: 0;
@@ -30,14 +30,15 @@
 }
 
 .paste-card {
-  flex: 0 0 auto;
+  flex: 0 0 min(448px, 100%);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 28px;
+  gap: 10px;
+  min-height: 80px;
   min-width: 0;
-  padding: 4px 6px 4px 9px;
-  border-radius: 9px;
+  box-sizing: border-box;
+  padding: 8px 8px 8px 10px;
+  border-radius: 16px;
   border: 1px solid var(--na-line, var(--border, rgba(120, 128, 140, 0.24)));
   background: var(--na-inset, var(--secondary, rgba(120, 128, 140, 0.08)));
   color: var(--na-ink, var(--foreground, inherit));
@@ -47,9 +48,10 @@
 }
 
 .paste-card-main {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 12px;
+  flex: 1 1 auto;
   min-width: 0;
   padding: 0;
   border: 0;
@@ -64,16 +66,47 @@
   text-decoration: underline;
 }
 
+.paste-card-icon-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 56px;
+  width: 56px;
+  height: 56px;
+  border-radius: 13px;
+  background: var(--na-hover, var(--wash, rgba(120, 128, 140, 0.12)));
+}
+
 .paste-card-icon {
   flex: 0 0 auto;
   opacity: 0.72;
+}
+
+.paste-card-copy {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  text-align: left;
 }
 
 .paste-card-preview {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 14px;
+  line-height: 1.25;
   font-weight: 500;
+}
+
+.paste-card-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--na-muted, var(--muted, rgba(80, 84, 92, 0.72)));
+  font-size: 13px;
+  line-height: 1.2;
 }
 
 .paste-card-remove {
@@ -81,11 +114,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   color: inherit;
   opacity: 0.72;
@@ -99,11 +132,11 @@
 
 @media (pointer: coarse) {
   .paste-card {
-    min-height: 32px;
+    min-height: 80px;
   }
   .paste-card-remove {
-    width: 24px;
-    height: 24px;
+    width: 32px;
+    height: 32px;
   }
 }
 

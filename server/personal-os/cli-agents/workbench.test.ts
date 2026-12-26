@@ -75,7 +75,7 @@ interface Device {
   kill(): void;
 }
 
-async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name: string): Promise<Device> {
+async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name: string, features?: readonly string[]): Promise<Device> {
   const pair = (await f.call("devices", { name })).data as { deviceId: string; token: string };
   const origin = f.app.origin.replace("http:", "ws:");
   const ws = new WebSocket(origin + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
@@ -111,7 +111,7 @@ async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name: strin
   const failed = new Promise<never>((_, reject) => ws.on("error", reject));
   ws.on("open", () => ws.send(JSON.stringify({
     type: "hello", policyVersion: 1, read: true, exec: true, computer: false, platform: "macos",
-    identity: { hostname: name, supported: ["device.info"] }, cliAgents: CAP,
+    identity: { hostname: name, supported: ["device.info"] }, cliAgents: features ? { ...CAP, features: [...features] } : CAP,
   })));
   await Promise.race([until(() => device.msgs.find((m) => m.type === "bound"), "bound"), failed]);
   return device;
@@ -122,9 +122,9 @@ let serial = 0;
 const ids = { client: () => "cm-" + ++serial, request: () => "rq-" + ++serial };
 
 /** The workbench routes of one fixture, against one device's session. */
-async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device, nativeId: string, state = "running") {
-  const key = keyOf(device, nativeId);
-  device.sessions([runningWire(nativeId, { state })], { full: true });
+async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device, nativeId: string, state = "running", engine = "claude") {
+  const key = keyOf(device, nativeId, engine);
+  device.sessions([runningWire(nativeId, { state, engine })], { full: true });
   await until(() => f.app.cliHub.list().sessions.some((s) => s.key === key), "session listed");
   return key;
 }
@@ -171,7 +171,7 @@ describe("regenerate a live prompt", () => {
     expect((await f.call("cli-agents/regenerate", input)).data.messageId).toBe(reply.data.messageId);
     const otherClient = { ...input, clientMessageId: ids.client(), requestId: ids.request() };
     expect((await f.call("cli-agents/regenerate", otherClient)).data.code).toBe("turn_changed");
-    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:live", text: input.text, regenerateFrom: "u1" }]);
+    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:live", text: input.text, regenerateFrom: "u1", clientMessageId: input.clientMessageId }]);
     expect(device.ops("interrupt")).toHaveLength(0);
   });
 
@@ -414,6 +414,26 @@ describe("queue delivery", () => {
     expect(hub.cachedPage(key).items).toEqual([previous, expected, sameWords]);
     device.onOp = () => ({ ok: true, result: { items: [sameWords, item], more: false } });
     expect((await hub.items("human", key)).items).toEqual([sameWords, expected]);
+  });
+
+  it("keeps paste boundaries from a computer with a slow clock, and after AGY renames the message", async () => {
+    const f = await fixture();
+    const hub = f.app.cliHub;
+    for (const engine of ["claude", "agy"] as const) {
+      const device = await connectDevice(f, `slow-${engine}`);
+      const key = await sessionOn(f, device, `slow-${engine}`, "idle", engine);
+      const card = "x".repeat(240), text = `看下\n\n${card}`, pasteRanges = [{ start: 4, length: card.length }];
+      expect((await f.call("cli-agents/send", { key, text, clientMessageId: ids.client(), requestId: ids.request(), pasteRanges })).status).toBe(200);
+      const item = { kind: "user", id: "temporary", text, ts: Date.now() - 4_500 };
+      const push = (items: unknown[], removeIds?: string[]) => hub.fromDevice(device.id, { type: "cli.items", ref: `${engine}:slow-${engine}`, items, ...(removeIds ? { removeIds } : {}) });
+      push([item]);
+      expect(hub.cachedPage(key).items).toEqual([{ ...item, pasteRanges }]);
+      if (engine !== "agy") continue;
+      const native = { ...item, id: "agy:12" };
+      push([native], ["temporary"]);
+      push([native]);
+      expect(hub.cachedPage(key).items).toEqual([{ ...native, pasteRanges }]);
+    }
   });
 
   it("queues while a turn runs and dispatches in order after each turn ends", async () => {
@@ -1016,6 +1036,32 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
   });
 
+  it("does not silently send a protected Codex steer at idle; keeps the same queue entry for manual retry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "steer-draft");
+    const key = keyOf(device, "draft", "codex");
+    device.sessions([runningWire("draft", { engine: "codex", state: "running", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    const send = { key, text: "same", clientMessageId: ids.client(), requestId: ids.request(), delivery: "queue" };
+    const { data } = await f.call("cli-agents/send", send);
+    const action = { entryId: data.messageId, expectedVersion: data.version };
+    expect((await f.call("cli-agents/queue/steer", { ...action, expectedTurnId: "stale" })).data.code).toBe("turn_changed");
+    const message = "Codex 输入框可能有草稿";
+    device.onOp = () => ({ ok: false, error: { code: "read_only", message } });
+    const failed = (await f.call("cli-agents/queue/steer", action)).data.entry;
+    expect(failed).toMatchObject({ id: data.messageId, status: "failed", errorMessage: message });
+    device.sessions([runningWire("draft", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    expect((await f.call("cli-agents/send", send)).data.status).toBe("failed");
+    expect(device.ops("send")).toHaveLength(0);
+    expect(device.ops("steer")).toHaveLength(1);
+    device.onOp = () => ({ ok: true, result: { turn: 2, started: true, delivery: "confirmed" } });
+    await f.call("cli-agents/queue/edit", { entryId: failed.id, expectedVersion: failed.version, text: "same" });
+    await f.call("cli-agents/queue/resume", { key });
+    await until(() => device.ops("send").length === 1);
+    expect(device.ops("send")[0].args.clientMessageId).toBe(send.clientMessageId);
+  });
+
   it("keeps an uncertain steer withdrawable across turns without pausing an empty queue", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "steer-unknown");
@@ -1042,6 +1088,74 @@ describe("uncertain outcomes", () => {
     expect(result.data.entry.status).toBe("withdrawn");
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries).toEqual([]);
     expect(device.ops("steer")).toHaveLength(1);
+  });
+
+  it("keeps same-text Codex items separate until the matching steer operation confirms delivery", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "steer-transcript-reconcile");
+    const key = keyOf(device, "sr2", "codex");
+    const ref = "codex:sr2" as const;
+    device.sessions([runningWire("sr2", { engine: "codex", state: "running", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    // Older duplicate message already present in transcript before steer must never reconcile the steer.
+    device.send({ type: "cli.items", ref, items: [{ kind: "user", id: "u-old", ts: Date.now() - 1000, text: "为啥需要单独标签表?" }] });
+    device.onOp = (message) => message.op === "steer" ? { ok: false, error: { code: "unknown" } } : { ok: true, result: { turn: 1, started: false } };
+    const next = await f.call("cli-agents/send", { key, text: "下一条排队", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(next.data.status).toBe("pending");
+    const steered = await f.call("cli-agents/send", { key, text: "为啥需要\n单独标签表?", delivery: "steer", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(steered.data.status).toBe("uncertain");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+
+    // Replaying the pre-existing duplicate must keep the steer uncertain and paused.
+    device.send({ type: "cli.items", ref, reset: true, items: [{ kind: "user", id: "u-old", ts: Date.now() - 1000, text: "为啥需要单独标签表?" }] });
+    await wait(30);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+
+    // A fresh same-text item can be a different question reply. The device's
+    // original operation must confirm delivery before releasing the queue.
+    device.send({ type: "cli.items", ref, items: [{ kind: "user", id: "u-new", ts: Date.now(), text: "为啥需要单独标签表?" }] });
+    await until(() => f.app.cliHub.recentItems(key, 30).some(item => item.id === "u-new"));
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    expect(device.ops("steer")).toHaveLength(1);
+    device.send({ type: "cli.reply", opId: steered.data.operationId, ok: true, result: { accepted: true, delivery: "confirmed" } });
+    await until(() => f.app.cliWorkbench.queueForSessionKey(key)?.paused === false, "steer op receipt");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.map((e) => [e.text, e.status])).toEqual([["下一条排队", "pending"]]);
+
+    // When the turn finishes, the pending entry auto-dispatches.
+    device.sessions([runningWire("sr2", { engine: "codex", state: "idle", sendVia: "terminal" })]);
+    await until(() => device.ops("send").length === 1, "queued message dispatched after idle");
+    expect(device.ops("send")[0].args.text).toBe("下一条排队");
+  });
+
+  it("releases unnumbered awaitingTurnEnd on running -> idle transition even when cli.turn is missed, and retries idle busy dispatches", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "auto-pump-recovery");
+    const key = await sessionOn(f, device, "q-recover", "running");
+    let sendCalls = 0;
+    device.onOp = (message) => {
+      if (message.op !== "send") return { ok: true, result: {} };
+      sendCalls += 1;
+      if (sendCalls === 2) return { ok: false, error: { code: "busy" } };
+      return { ok: true, result: { turn: sendCalls, started: true } };
+    };
+    await f.call("cli-agents/send", { key, text: "第一条", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    await f.call("cli-agents/send", { key, text: "第二条", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+
+    // Turn 1 ends -> 第一条 dispatches (started=true, awaitingTurnEnd set).
+    device.sessions([runningWire("q-recover", { state: "idle" })]);
+    await until(() => device.ops("send").length === 1, "first queued entry dispatched");
+
+    // Stale idle before running must NOT release 第二条.
+    device.sessions([runningWire("q-recover", { state: "idle" })]);
+    await wait(50);
+    expect(device.ops("send")).toHaveLength(1);
+
+    // Session runs then flips back to idle WITHOUT cli.turn -> 第二条 tries, hits busy, then auto-retries while idle.
+    device.sessions([runningWire("q-recover", { state: "running" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "running");
+    device.sessions([runningWire("q-recover", { state: "idle" })]);
+    await until(() => device.ops("send").length === 3, "second queued entry retried and dispatched after busy");
+    expect(device.ops("send").map((op) => op.args.text)).toEqual(["第一条", "第二条", "第二条"]);
   });
 });
 
@@ -1300,5 +1414,173 @@ describe("notes", () => {
     expect(resumed.status).toBe(200);
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
     await until(() => device.ops("send").some((op) => op.args.text === "排队消息"), "queued message sent after human resume");
+  });
+
+  it("carries inherited effort across account handoff only when the device supports launchOptions", async () => {
+    const runCase = async (withLaunchOptions: boolean) => {
+      const f = await fixture();
+      const features = withLaunchOptions ? [...CLI_FEATURES] : CLI_FEATURES.filter((feat) => feat !== "launchOptions");
+      const device = await connectDevice(f, withLaunchOptions ? "handoff-effort-full" : "handoff-effort-legacy", features);
+      device.send({
+        type: "cli.accounts",
+        accounts: [
+          { id: "default:claude", engine: "claude", name: "默认", builtIn: true, isDefault: true, sharedHome: false, continuationKey: "home-a", dirLabel: "", status: "ok" },
+          { id: "work:claude", engine: "claude", name: "工作", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "home-b", dirLabel: "~/.claude-work", status: "ok" },
+        ],
+      });
+      await until(() => f.app.cliHub.list().devices.find((d) => d.id === device.id)?.accounts?.length === 2, "accounts synced");
+      const oldKey = keyOf(device, "h1");
+      const newKey = keyOf(device, "h2");
+      device.onOp = (message) => {
+        if (message.op === "stop_session") return { ok: true, result: { stopped: true } };
+        if (message.op === "read") return { ok: true, result: { items: [], more: false } };
+        if (message.op === "start") {
+          device.sessions([runningWire("h2", { state: "idle", accountId: "work:claude" })]);
+          return { ok: true, result: { ref: "claude:h2", terminal: "hc://h2" } };
+        }
+        if (message.op === "send") return { ok: true, result: { turn: 1, started: true } };
+        return { ok: true, result: {} };
+      };
+      device.sessions([runningWire("h1", { state: "idle", model: "opus", effort: "xhigh", accountId: "default:claude" })], { full: true });
+      await until(() => f.app.cliHub.session(oldKey)?.effort === "xhigh", "session listed with effort");
+
+      const switched = await f.call("cli-agents/sessions/switch-account", { key: oldKey, accountId: "work:claude" });
+      expect(switched.status).toBe(200);
+      expect(switched.data.mode).toBe("handoff");
+
+      const materialized = await f.call("cli-agents/sessions/materialize-handoff", { key: oldKey });
+      expect(materialized.status).toBe(200);
+      expect(materialized.data.key).toBe(newKey);
+      const startArgs = device.ops("start").at(-1)?.args as Record<string, unknown>;
+      // the previous session had no recorded mode
+      expect(startArgs.permissions).toBe("full");
+      if (withLaunchOptions) {
+        expect(startArgs.effort).toBe("xhigh");
+        expect(startArgs.model).toBe("opus");
+      } else {
+        expect(startArgs.effort).toBeUndefined();
+        expect(startArgs.model).toBeUndefined();
+      }
+    };
+    await runCase(true);
+    await runCase(false);
+  });
+
+  it("withdraws pre-upgrade pending team:open outbox entries without affecting user messages (including nex-open request_id) or already-sent entries", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "legacy-open-cleanup");
+    const key = await sessionOn(f, device, "s-open", "idle");
+    const wb = f.app.cliWorkbench.ensureSession(key);
+    const wbId = String(wb.id);
+    const at = Date.now();
+
+    // Seed: (1) already-sent legacy team:open row, (2) pending legacy team:open row,
+    // (3-4) pending user messages whose request IDs happen to have internal-looking prefixes.
+    f.app.store.insert("cli_agent_outbox", {
+      id: "legacy-open-sent",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 1,
+      delivery: "queue",
+      status: "sent",
+      client_message_id: "nex-open:sent-1",
+      request_id: "nex-open:sent-1",
+      body: f.app.store.encrypt(JSON.stringify({ text: "历史已发", actor: "team:open" })),
+      op_id: "op-old-sent",
+      revises_message_id: null,
+      version: 1,
+      created_at: at - 2000,
+      updated_at: at - 2000,
+    });
+    f.app.store.insert("cli_agent_outbox", {
+      id: "legacy-open-pending",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 2,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "nex-open:pending-1",
+      request_id: "nex-open:pending-1",
+      body: f.app.store.encrypt(JSON.stringify({ text: "升级前未发的首条消息", actor: "team:open" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at - 1000,
+      updated_at: at - 1000,
+    });
+    f.app.store.insert("cli_agent_outbox", {
+      id: "user-pending-after-open",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 3,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "user-msg-1",
+      request_id: "team-steer:user-req-1",
+      body: f.app.store.encrypt(JSON.stringify({ text: "用户的正常排队消息", actor: "owner-session" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at,
+      updated_at: at,
+    });
+    f.app.store.insert("cli_agent_outbox", {
+      id: "user-crafted-nex-open-req",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 4,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "nex-open:user-crafted",
+      request_id: "nex-open:user-crafted",
+      body: f.app.store.encrypt(JSON.stringify({ text: "用户自带nex-open前缀的消息", actor: "owner-session" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at + 1,
+      updated_at: at + 1,
+    });
+    f.app.store.run(
+      "INSERT OR REPLACE INTO cli_agent_queue_state(workbench_id,session_key,paused,pause_reason,next_seq,updated_at) VALUES(?,?,0,NULL,5,?)",
+      wbId, key, at,
+    );
+
+    // Pause automation & reboot workbench: legacy `team:open` pending entry is withdrawn on startup;
+    // sent entry stays sent; BOTH real user messages (including the `nex-open:` request_id) stay pending.
+    f.app.cliHub.setAutomationPaused("owner", true);
+    f.app.cliWorkbench.close();
+    const restarted = new CliAgentWorkbench(f.app.cliHub, f.app.store);
+    cleanups.push(() => restarted.close());
+
+    const rowStatus = (entryId: string) => f.app.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", entryId)?.status;
+    expect(rowStatus("legacy-open-sent")).toBe("sent");
+    expect(rowStatus("legacy-open-pending")).toBe("withdrawn");
+    expect(rowStatus("user-pending-after-open")).toBe("pending");
+    expect(rowStatus("user-crafted-nex-open-req")).toBe("pending");
+
+    // Also verify runtime pump guard withdraws a legacy `team:open` entry without sending it, then dispatches BOTH real user messages.
+    f.app.store.insert("cli_agent_outbox", {
+      id: "legacy-open-runtime",
+      workbench_id: wbId,
+      session_key: key,
+      seq: 2,
+      delivery: "queue",
+      status: "pending",
+      client_message_id: "legacy-open-rt",
+      request_id: "other-req-rt",
+      body: f.app.store.encrypt(JSON.stringify({ text: "运行时旧open消息", actor: "team:open" })),
+      op_id: null,
+      revises_message_id: null,
+      version: 1,
+      created_at: at,
+      updated_at: at,
+    });
+    restarted.pump(wbId);
+    await until(() => device.ops("send").some((op) => op.args.text === "用户的正常排队消息"), "first user message sent");
+    expect(rowStatus("legacy-open-runtime")).toBe("withdrawn");
+    // End turn so the second user message (with `nex-open:` request_id) also dispatches normally.
+    device.turn("s-open", 1);
+    await until(() => device.ops("send").some((op) => op.args.text === "用户自带nex-open前缀的消息"), "user nex-open prefixed message sent");
+    expect(device.ops("send").map((op) => op.args.text)).toEqual(["用户的正常排队消息", "用户自带nex-open前缀的消息"]);
   });
 });

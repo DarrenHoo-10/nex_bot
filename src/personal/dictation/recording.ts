@@ -63,6 +63,9 @@ const connectTimeout = 15_000;
 const maxQueuedBytes = DICTATION_SAMPLE_RATE * 2 * (connectTimeout / 1000);
 const maxConnectionAttempts = 3;
 const retryConnectionDelays = [150, 450];
+/** Tracks Android bridge ensureMicrophone instances that already confirmed RECORD_AUDIO so
+ * subsequent presses call getUserMedia synchronously inside the original touch gesture. */
+const grantedMicBridges = new WeakSet<object>();
 
 export class DictationRecording {
   private readonly pressedAt = performance.now();
@@ -107,15 +110,33 @@ export class DictationRecording {
       }, audioStartupTimeout);
       this.permissionPending = true;
       const bridge = dictationBridge();
+      const ensureMic = bridge?.platform === "android" ? bridge.ensureMicrophone : undefined;
       const requestMedia = async () => {
-        if (bridge?.platform === "android" && bridge.ensureMicrophone) {
-          const permission = await bridge.ensureMicrophone();
+        if (ensureMic && !grantedMicBridges.has(ensureMic)) {
+          const permission = await ensureMic();
           if (this.closed) return undefined;
           if (permission === "settings") throw new Error("请在系统设置中允许 NexBot 使用麦克风");
           if (permission !== "granted" && permission !== true) throw new Error("请允许使用麦克风");
+          grantedMicBridges.add(ensureMic);
           this.permissionPending = false;
         }
-        return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+        try {
+          return await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+        } catch (err) {
+          if (ensureMic && grantedMicBridges.has(ensureMic) && err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+            grantedMicBridges.delete(ensureMic);
+            if (this.closed) return undefined;
+            this.permissionPending = true;
+            const permission = await ensureMic();
+            if (this.closed) return undefined;
+            if (permission === "settings") throw new Error("请在系统设置中允许 NexBot 使用麦克风");
+            if (permission !== "granted" && permission !== true) throw new Error("请允许使用麦克风");
+            grantedMicBridges.add(ensureMic);
+            this.permissionPending = false;
+            return await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+          }
+          throw err;
+        }
       };
       const microphone = requestMedia().then(stream => {
         this.permissionPending = false;
@@ -281,7 +302,7 @@ export class DictationRecording {
     try { this.node.port.postMessage("stop"); }
     catch { this.finish("", "麦克风录音中断，请重试"); return; }
     // A stuck audio render thread or a stalled transport must also release the microphone.
-    if (this.ready) this.waitForFinal();
+    if (this.ready || !this.timer) this.waitForFinal();
   }
 
   private waitForFinal() {

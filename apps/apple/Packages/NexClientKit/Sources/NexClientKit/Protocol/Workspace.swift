@@ -12,10 +12,11 @@ extension RowBacked {
 }
 
 public enum BotNotificationKind: String, Sendable {
-    case approval, reply, urgentReply
+    case approval, reply, report, urgentReply, knowledgeReminder
 
     public var requiresReplyOptIn: Bool { self != .approval }
-    public var passive: Bool { self == .reply }
+    public var passive: Bool { self == .knowledgeReminder }
+    public var silentActive: Bool { self == .reply || self == .report }
 }
 
 /// An agent contact (`bots[]` of `/api/state`, merged with the contact summary).
@@ -23,19 +24,57 @@ public struct Bot: RowBacked {
     public let row: Row
     public init(row: Row) { self.row = row }
     public var name: String { row.string("name") ?? id }
+    public var externalPlatform: String? { row.string("external_platform") }
+    public var isExternalBot: Bool { externalPlatform != nil }
+    public var externalLinkedDeviceID: String? {
+        row.string("external_linked_device_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    public var externalWakeStatus: String? { row.string("external_wake_status") }
+    public var externalWakeError: String? {
+        row.string("external_wake_error").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+    public var externalWakeNotice: String? {
+        guard isExternalBot, externalWakeStatus == "failed" else { return nil }
+        if let error = externalWakeError { return "唤醒失败：\(error)" }
+        return "唤醒已失效，请重新绑定"
+    }
+    public var externalSignalLastSeenAt: Double? { row.double("external_signal_last_seen_at") }
+    public var externalCheckinEveryMinutes: Int? { row.int("external_checkin_every_minutes") }
+    public var isExternalSignalLive: Bool {
+        guard let seen = externalSignalLastSeenAt else { return false }
+        return Date().timeIntervalSince1970 * 1000 - seen < 120_000
+    }
     /// Unlike `name`, this is safe to put on the lock screen. Older Cores omit it.
     var notificationTitle: String {
         guard case .string(let value) = row["notification_title"] else { return "助手" }
         let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty ? "助手" : title
     }
+    /// Safe lock-screen title for a job/routine completion report, falling back to `notificationTitle`.
+    var notificationReportTitle: String {
+        if case .string(let value) = row["notification_report_title"] {
+            let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+        }
+        return notificationTitle
+    }
     /// Explicit null excludes internal receipts; missing preview means an older Core.
-    func mobileReply(after prior: Bot) -> (body: String, kind: BotNotificationKind)? {
-        if let seq = row.int("notification_seq"), seq <= (prior.row.int("notification_seq") ?? 0) { return nil }
+    func mobileReply(after prior: Bot?) -> (title: String, body: String, kind: BotNotificationKind, seq: Int?)? {
+        let seq = row.int("notification_seq")
+        if let seq {
+            if seq <= 0 || seq <= (prior?.row.int("notification_seq") ?? 0) { return nil }
+        } else if unreadCount <= (prior?.unreadCount ?? 0) {
+            return nil
+        }
         let preview = row["notification_preview"] ?? .string("")
         guard case .string(let text) = preview else { return nil }
         let urgent = row["notification_urgent"] == .bool(true)
-        return (text.isEmpty ? "发来新消息" : text, urgent ? .urgentReply : .reply)
+        let report = row["notification_report"] == .bool(true)
+        let reminder = row.int("notification_is_knowledge_reminder").map { $0 == 1 } ?? lastMessageIsKnowledgeReminder
+        let kind: BotNotificationKind = urgent ? .urgentReply : report ? .report : reminder ? .knowledgeReminder : .reply
+        let title = report ? notificationReportTitle : notificationTitle
+        let fallback = report ? "查看最新回复" : "发来新消息"
+        return (title, text.isEmpty ? fallback : text, kind, seq)
     }
     public var instructions: String { row.string("instructions") ?? "" }
     /// Highest message seq the owner has read in the main conversation.
@@ -50,6 +89,10 @@ public struct Bot: RowBacked {
     public var lastMessage: String? {
         guard let text = row.string("last_message") else { return nil }
         return FailureText.preview(text, kind: row.string("last_message_kind"))
+    }
+    /// True when `last_message` is a proactive knowledge reminder digest (1/0 or Bool; false on older Cores).
+    public var lastMessageIsKnowledgeReminder: Bool {
+        row.int("last_message_is_knowledge_reminder") == 1 || row.bool("last_message_is_knowledge_reminder") == true
     }
     public var lastMessageAt: Date? { dateFromMilliseconds(row.double("last_message_at")) }
     /// Optimistic-concurrency version of the name and instructions (`bots/update`, `bots/archive`).
@@ -280,9 +323,14 @@ public struct WorkspaceState: Codable, Sendable {
     public var activityItems: [LiveActivityItem]?
     /// Present only when this Core can send iOS alerts.
     public var apnsTopic: String?
+    /// Whether this login session currently has an active APNs device row on Core. Nil on older Cores.
+    public var apnsRegistered: Bool?
+    /// Whether Core recently recorded an APNs delivery error or backoff for this login session. Nil when healthy or on older Cores.
+    public var apnsDeliveryIssue: Bool?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
     public var userAvatar: UserAvatarPreference?
+    public var userProfile: UserProfile?
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
     public var wecom: WecomState?
     public var feishu: FeishuState?
@@ -346,8 +394,11 @@ public struct WorkspaceState: Codable, Sendable {
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
         activityItems = try? c.decodeIfPresent([LiveActivityItem].self, forKey: .init("activityItems"))
         apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
+        apnsRegistered = c.lenient(.init("apnsRegistered"))?.boolValue
+        apnsDeliveryIssue = c.lenient(.init("apnsDeliveryIssue"))?.boolValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         userAvatar = try? c.decodeIfPresent(UserAvatarPreference.self, forKey: .init("userAvatar"))
+        userProfile = try? c.decodeIfPresent(UserProfile.self, forKey: .init("userProfile"))
         wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)
@@ -527,6 +578,11 @@ public struct AgentMessage: RowBacked {
     /// 已交给后台：the main chat handed work to a job.
     public var isJobStart: Bool { jobID != nil && sourceKey.hasPrefix("job-start:") }
     public var isJobReport: Bool { jobID != nil && jobState != nil }
+    /// The request this message split into parts that run at the same time.
+    public var split: JobSplit? { sourceKey.hasPrefix("job-split:") ? JobSplit(row: row["split"]?.objectValue) : nil }
+    /// 已留下：the user kept a helper as a lasting assistant.
+    public var keptBotID: String? { row.string("kept_bot_id") }
+    public var isSplitRow: Bool { sourceKey.hasPrefix("job-split:") && row["split"] != nil }
     /// The NexAgent dispatch linked to this system notice (`cli-dispatch*`).
     public var cliDispatchID: String? { row.string("cli_dispatch_id") }
     public var cliSessionKey: String? { row.string("cli_session_key") }
@@ -704,6 +760,96 @@ public struct DeviceTelemetry: Codable, Sendable, Equatable {
     }
 }
 
+public struct DeviceNexBotUpgradeState: Codable, Sendable, Equatable {
+    public var phase: String
+    public var canRepairDefaultProfile: Bool?
+    public var requestId: String?
+    public var targetVersion: String?
+    public var previousVersion: String?
+    public var progress: Double?
+    public var startedAt: Double?
+    public var updatedAt: Double?
+    public var error: String?
+    public var output: String?
+
+    public init(
+        phase: String,
+        requestId: String? = nil,
+        targetVersion: String? = nil,
+        previousVersion: String? = nil,
+        progress: Double? = nil,
+        startedAt: Double? = nil,
+        updatedAt: Double? = nil,
+        error: String? = nil,
+        output: String? = nil
+    ) {
+        self.phase = phase
+        self.requestId = requestId
+        self.targetVersion = targetVersion
+        self.previousVersion = previousVersion
+        self.progress = progress
+        self.startedAt = startedAt
+        self.updatedAt = updatedAt
+        self.error = error
+        self.output = output
+    }
+
+    public var isActive: Bool {
+        phase == "checking" || phase == "downloading" || phase == "installing" || phase == "restarting"
+    }
+}
+
+public struct DeviceNexBotInfo: Codable, Sendable, Equatable {
+    public var version: String?
+    public var installKind: String?
+    public var updatePlatform: String?
+    public var latestVersion: String?
+    public var updateAvailable: Bool?
+    public var releaseNotes: String?
+    public var publishedAt: String?
+    public var canRemoteUpgrade: Bool?
+    public var cannotUpgradeReason: String?
+    public var serviceUnit: String?
+    public var serviceScope: String?
+    public var runtimeMode: String?
+    public var guiAttached: Bool?
+    public var upgrade: DeviceNexBotUpgradeState?
+
+    public init(
+        version: String? = nil,
+        installKind: String? = nil,
+        updatePlatform: String? = nil,
+        latestVersion: String? = nil,
+        updateAvailable: Bool? = nil,
+        releaseNotes: String? = nil,
+        publishedAt: String? = nil,
+        canRemoteUpgrade: Bool? = nil,
+        cannotUpgradeReason: String? = nil,
+        serviceUnit: String? = nil,
+        serviceScope: String? = nil,
+        runtimeMode: String? = nil,
+        guiAttached: Bool? = nil,
+        upgrade: DeviceNexBotUpgradeState? = nil
+    ) {
+        self.version = version
+        self.installKind = installKind
+        self.updatePlatform = updatePlatform
+        self.latestVersion = latestVersion
+        self.updateAvailable = updateAvailable
+        self.releaseNotes = releaseNotes
+        self.publishedAt = publishedAt
+        self.canRemoteUpgrade = canRemoteUpgrade
+        self.cannotUpgradeReason = cannotUpgradeReason
+        self.serviceUnit = serviceUnit
+        self.serviceScope = serviceScope
+        self.runtimeMode = runtimeMode
+        self.guiAttached = guiAttached
+        self.upgrade = upgrade
+    }
+
+    public var isUpgrading: Bool { upgrade?.isActive == true }
+}
+
 /// Unified computer or companion client entry returned by `GET /api/clients`.
 public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
     public var id: String
@@ -721,6 +867,13 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
     public var activeSessions: Int
     public var engines: [String]
     public var telemetry: DeviceTelemetry?
+    public var nexbot: DeviceNexBotInfo?
+    public var wakeable: Bool
+    public var wakeState: String?
+    public var wakeError: String?
+    public var externalBotId: String?
+    public var externalBotPlatform: String?
+    public var externalBotName: String?
 
     public init(
         id: String,
@@ -737,7 +890,14 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         lastSeenAt: Double? = nil,
         activeSessions: Int = 0,
         engines: [String] = [],
-        telemetry: DeviceTelemetry? = nil
+        telemetry: DeviceTelemetry? = nil,
+        nexbot: DeviceNexBotInfo? = nil,
+        wakeable: Bool = false,
+        wakeState: String? = nil,
+        wakeError: String? = nil,
+        externalBotId: String? = nil,
+        externalBotPlatform: String? = nil,
+        externalBotName: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -754,11 +914,19 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         self.activeSessions = activeSessions
         self.engines = engines
         self.telemetry = telemetry
+        self.nexbot = nexbot
+        self.wakeable = wakeable
+        self.wakeState = wakeState
+        self.wakeError = wakeError
+        self.externalBotId = externalBotId
+        self.externalBotPlatform = externalBotPlatform
+        self.externalBotName = externalBotName
     }
 
     enum CodingKeys: String, CodingKey {
         case id, kind, deviceId, sessionId, name, platform, osLabel, hostname
-        case online, isCurrent, isHost, lastSeenAt, activeSessions, engines, telemetry
+        case online, isCurrent, isHost, lastSeenAt, activeSessions, engines, telemetry, nexbot
+        case wakeable, wakeState, wakeError, externalBotId, externalBotPlatform, externalBotName
     }
 
     public init(from decoder: Decoder) throws {
@@ -778,6 +946,13 @@ public struct ManagedDevice: Codable, Sendable, Equatable, Identifiable {
         activeSessions = (try? c.decodeIfPresent(Int.self, forKey: .activeSessions)) ?? 0
         engines = (try? c.decodeIfPresent([String].self, forKey: .engines)) ?? []
         telemetry = try? c.decodeIfPresent(DeviceTelemetry.self, forKey: .telemetry)
+        nexbot = try? c.decodeIfPresent(DeviceNexBotInfo.self, forKey: .nexbot)
+        wakeable = (try? c.decodeIfPresent(Bool.self, forKey: .wakeable)) ?? false
+        wakeState = try? c.decodeIfPresent(String.self, forKey: .wakeState)
+        wakeError = try? c.decodeIfPresent(String.self, forKey: .wakeError)
+        externalBotId = try? c.decodeIfPresent(String.self, forKey: .externalBotId)
+        externalBotPlatform = try? c.decodeIfPresent(String.self, forKey: .externalBotPlatform)
+        externalBotName = try? c.decodeIfPresent(String.self, forKey: .externalBotName)
     }
 
     public var isComputer: Bool { kind == "computer" }
@@ -862,5 +1037,16 @@ public struct ClientSessionList: Codable, Sendable {
         currentSessionId = c.lenient(.init("currentSessionId"))?.stringValue ?? ""
         devices = try? c.decodeIfPresent([ManagedDevice].self, forKey: .init("devices"))
         maxSessions = c.lenient(.init("maxSessions"))?.intValue
+    }
+}
+
+extension Array where Element == AgentMessage {
+    /// The rows that may stay on screen after a privacy update: withdrawn messages go, expired call details are cleared.
+    public func keeping(from previous: SyncIdentity, to next: SyncIdentity) -> [AgentMessage] {
+        if next.isCallRetention(after: previous) {
+            return map { $0.removingExpiredCallDetails(from: previous, to: next) }
+        }
+        let removed = next.removedMessages(after: previous)
+        return removed.isEmpty ? self : filter { !removed.contains($0.id) }
     }
 }

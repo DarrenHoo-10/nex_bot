@@ -4,6 +4,7 @@ import NexClientKit
 /// Agent area phase 3: Task overview ("任务") showing Bot dispatches and multi-agent collaboration runs,
 /// shared between macOS and iOS.
 struct AgentTaskBoardView: View {
+    @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     let model: CliAgentsModel
     var storageScope: String? = nil
     let onOpenSession: (CliSessionKey) -> Void
@@ -73,9 +74,9 @@ struct AgentTaskBoardView: View {
                 errorRow(error)
             }
             #if os(iOS)
-            if isPhoneLayout, let board = model.board {
+            if isPhoneLayout, model.board != nil || AgentSessionLayout.isPhone {
                 PhoneTaskList(
-                    model: model, board: board, tab: tab, snoozed: snoozedWaiting,
+                    model: model, board: model.board ?? .empty, tab: tab, snoozed: snoozedWaiting,
                     busy: busyWaiting, errors: waitingErrors, accepting: acceptingDispatches,
                     open: onOpenSession, peek: peekAction, snooze: snoozeWaiting, restore: restoreWaiting,
                     answer: answerWaiting, accept: acceptDispatch, cancel: { confirmingCancelDispatch = $0 }
@@ -324,10 +325,8 @@ struct AgentTaskBoardView: View {
                 ? CliBoardWaitingSnooze.visible(board.waiting, snoozed: snoozedWaiting, now: currentLocalMs())
                 : []
             if section.isEmpty && visibleWaiting.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "checklist")
-                        .font(.system(size: 24))
-                        .foregroundStyle(Theme.nexAgentMuted.opacity(0.7))
+                VStack(spacing: 14) {
+                    FeltTaskMark(size: 64)
                     Text(tab == .open ? "没有进行中的任务" : "24 小时内没有结束的任务")
                         .font(Theme.font(13.5))
                         .foregroundStyle(Theme.nexAgentMuted)
@@ -457,7 +456,7 @@ struct AgentTaskBoardView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(expanded ? "收起内容" : "展开内容")
@@ -465,6 +464,11 @@ struct AgentTaskBoardView: View {
 
             if expanded, item.isPermissionRequest, let detail {
                 Text(detail).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            if let question = item.decision, let workspace {
+                CollaborationDecision(question: question, workspace: workspace, answered: { Task { await model.refreshBoard() } })
+                    .id(question.key)
+                    .padding(.leading, 18)
             }
             HStack(spacing: 6) {
                 if item.isPermissionRequest && detail != nil && !expanded {
@@ -490,7 +494,7 @@ struct AgentTaskBoardView: View {
                     waitingActionButton("打开", tone: .neutral) {
                         onOpenSession(item.sessionKey)
                     }
-                } else {
+                } else if item.decision == nil || workspace == nil {
                     waitingActionButton(item.isSecretRequest || item.isPermissionRequest ? "去处理" : "去回复", tone: .neutral) {
                         onOpenSession(item.sessionKey)
                     }
@@ -898,7 +902,7 @@ struct AgentTaskBoardView: View {
                     if task.status == .succeeded {
                         Image(systemName: "checkmark.circle.fill")
                             .symbolRenderingMode(.palette)
-                            .foregroundStyle(Theme.onDone, Theme.done)
+                            .foregroundStyle(Theme.done, Theme.brandSoft)
                     } else {
                         Image(systemName: taskSymbol(task.status))
                             .foregroundStyle(taskColor(task.status))

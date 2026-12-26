@@ -3,7 +3,7 @@
 .connectors-page .connector-icon.is-gmail { background: #fff; }
 .connectors-page .connector-icon.is-github { background: #fff; }
 .connectors-page .connector-icon.is-wecom { background: #fff; overflow: hidden; }
-.connector-icon.is-wecom img { width: 76%; height: 76%; object-fit: contain; }
+.connector-icon.is-wecom img { width: 82%; height: 82%; object-fit: contain; }
 .connector-icon img { width: 44px; height: 44px; object-fit: contain; }
 .connector-navigation { margin-bottom: 30px; }
 .rk-workspace .connector-back { padding: 5px 0; gap: 5px; border: 0; background: transparent; color: var(--muted-foreground); font-size: 13px; }
@@ -25,7 +25,7 @@
 .connector-account { padding: 18px 20px 0; min-width: 0; }
 .connector-account + .connector-account { margin-top: 15px; border-top: 1px solid var(--border); }
 .connector-account-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto 30px; gap: 9px; align-items: center; min-height: 34px; }
-.connector-account-heading > strong { font-size: 14px; font-weight: 450; line-height: 1.6; overflow-wrap: anywhere; }
+.connector-account-heading > strong { font-size: 14px; font-weight: 400; line-height: 1.6; overflow-wrap: anywhere; }
 .connector-account-heading .connection-status { font-size: 12px; }
 .rk-workspace .connector-account-menu { display: grid; place-items: center; padding: 0; width: 30px; height: 30px; border: 0; border-radius: 50%; background: transparent; color: var(--muted-foreground); }
 .rk-workspace .connector-account-menu:hover, .rk-workspace .connector-account-menu[aria-expanded="true"] { background: var(--secondary); color: var(--foreground); }
@@ -55,7 +55,7 @@
 .connector-information dd { margin: 0; color: var(--muted-foreground); }
 .gmail-connect { min-width: 0; }
 .rk-workspace .gmail-connect > button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border-radius: 20px; padding: 9px 16px; white-space: nowrap; font-size: 13px; }
-.rk-workspace .gmail-connect.is-subtle > button { border: 1px solid var(--input); background: var(--secondary); padding: 7px 12px; font-size: 11px; }
+.rk-workspace .gmail-connect.is-subtle > button { border: 1px solid var(--input); background: var(--secondary); padding: 7px 12px; font-size: 12px; }
 .rk-workspace .gmail-connect.is-text > button { padding: 5px 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted-foreground); }
 .rk-workspace .gmail-connect.is-text > button:hover { color: var(--foreground); }
 .gmail-connect .connector-feedback { margin: 12px 0 0; font-size: 12px; overflow-wrap: anywhere; }
@@ -77,7 +77,7 @@
   .connector-account { padding: 14px 15px 0; }
   .connector-account-heading { grid-template-columns: minmax(0, 1fr) auto 26px; gap: 6px; }
   .connector-account-heading > strong { font-size: 13px; }
-  .connector-account-heading .connection-status { font-size: 11px; }
+  .connector-account-heading .connection-status { font-size: 12px; }
   .rk-workspace .connector-account-menu { width: 26px; height: 30px; }
   .connector-account-add { padding: 12px 15px 16px; }
   .connector-account-add.is-empty { padding: 20px 16px; }
@@ -93,7 +93,7 @@
 
 /* GitHub 监视配置。 */
 .connector-monitor-copy { margin: 6px 0 0; color: var(--muted-foreground); font-size: 12px; word-break: break-all; }
-.connector-webhook-note { margin: 12px 0; padding: 12px; background: var(--secondary, #f5f5f4); border-radius: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.connector-webhook-note { margin: 12px 0; padding: 12px; background: var(--secondary, #f4f5f7); border-radius: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
 
 /* Feishu: app list, per-app group settings. */
 .connectors-page .connector-icon.feishu-icon { background: #fff; overflow: hidden; }
@@ -120,7 +120,7 @@
 .feishu-app-copy > strong { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
 .feishu-app-copy > small { display: block; margin-top: 4px; color: var(--muted-foreground); font-size: 12px; overflow-wrap: anywhere; }
 .feishu-app-copy > small.is-error, .feishu-app-note.is-error { color: var(--destructive); }
-.feishu-tag { padding: 1px 7px; border-radius: 9px; background: var(--secondary); color: var(--muted-foreground); font-size: 11px; font-weight: 400; }
+.feishu-tag { padding: 1px 7px; border-radius: 9px; background: var(--secondary); color: var(--muted-foreground); font-size: 12px; font-weight: 400; }
 .rk-workspace .feishu-more { display: grid; place-items: center; flex-shrink: 0; width: 32px; height: 32px; margin: 0 12px 0 4px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted-foreground); }
 .rk-workspace .feishu-more:hover, .rk-workspace .feishu-more[aria-expanded="true"] { background: var(--secondary); color: var(--foreground); }
 .feishu-menu { position: absolute; right: 12px; top: calc(100% - 8px); z-index: 20; min-width: 180px; padding: 6px; border: 1px solid var(--input); border-radius: 12px; background: var(--card); box-shadow: 0 10px 30px rgba(15, 20, 30, .12); }
@@ -131,7 +131,7 @@
 .feishu-app-note code { padding: 1px 6px; border-radius: 5px; background: var(--secondary); font-size: 13px; letter-spacing: 1px; }
 .feishu-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding: 11px 15px; border-radius: 12px; background: var(--secondary); font-size: 13px; }
 .feishu-banner.is-error { color: var(--destructive); }
-.feishu-banner.is-busy { color: #8a5600; }
+.feishu-banner.is-busy { color: var(--warning-ink); }
 .feishu-empty { margin: 0; padding: 26px 20px; text-align: center; font-size: 13px; }
 .feishu-group-avatar { width: 34px; height: 34px; flex-shrink: 0; display: grid; place-items: center; border-radius: 50%; overflow: hidden; background: var(--secondary); color: var(--muted-foreground); }
 .feishu-group-avatar img { width: 100%; height: 100%; object-fit: cover; }
@@ -160,7 +160,7 @@
 .feishu-jev-advanced { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); font-size: 12px; }
 .feishu-jev-advanced > summary { cursor: pointer; font-weight: 500; user-select: none; }
 .feishu-jev-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px 10px; margin-top: 10px; }
-.feishu-jev-grid label { display: flex; flex-direction: column; gap: 4px; color: var(--muted-foreground); font-size: 11px; }
+.feishu-jev-grid label { display: flex; flex-direction: column; gap: 4px; color: var(--muted-foreground); font-size: 12px; }
 .feishu-jev-grid input { padding: 5px 8px; border: 1px solid var(--input); border-radius: 7px; background: var(--background); color: var(--foreground); font: inherit; font-size: 12px; }
 .feishu-jev-toggles { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; }
 .feishu-jev-toggles label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
@@ -169,7 +169,7 @@
 .feishu-stickers-head-actions > span { color: var(--muted-foreground); font-size: 12px; }
 .feishu-sticker-form { padding: 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 10px; }
 .feishu-sticker-upload { display: flex; gap: 12px; align-items: flex-start; }
-.rk-workspace .feishu-sticker-pick { width: 76px; height: 76px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 0; border: 1px dashed var(--input); border-radius: 10px; background: var(--secondary); color: var(--muted-foreground); font-size: 11px; overflow: hidden; }
+.rk-workspace .feishu-sticker-pick { width: 76px; height: 76px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 0; border: 1px dashed var(--input); border-radius: 10px; background: var(--secondary); color: var(--muted-foreground); font-size: 12px; overflow: hidden; }
 .feishu-sticker-pick img { width: 100%; height: 100%; object-fit: cover; }
 .feishu-sticker-fields { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .feishu-stickers-list { display: flex; flex-direction: column; }
@@ -182,7 +182,7 @@
 .feishu-sticker-meta small { display: block; color: var(--muted-foreground); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .feishu-sticker-edit { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .feishu-sticker-row-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.feishu-sticker-count { font-size: 11px; color: var(--muted-foreground); min-width: 18px; text-align: right; margin-right: 4px; }
+.feishu-sticker-count { font-size: 12px; color: var(--muted-foreground); min-width: 18px; text-align: right; margin-right: 4px; }
 .rk-workspace .feishu-sticker-row-actions button { width: 28px; height: 28px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; background: transparent; color: var(--muted-foreground); }
 .rk-workspace .feishu-sticker-row-actions button:hover { background: var(--secondary); color: var(--foreground); }
 .feishu-group-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
@@ -190,7 +190,7 @@
 
 .feishu-app-identity { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
 .feishu-app-identity-copy { flex: 1; min-width: 0; }
-.feishu-app-identity-copy h2 { margin: 0; font-size: 18px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+.feishu-app-identity-copy h2 { margin: 0; font-size: 18px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
 .feishu-app-identifier, .feishu-app-identity-copy > small { display: block; margin-top: 3px; color: var(--muted-foreground); font-size: 12px; overflow-wrap: anywhere; }
 .feishu-app-identity > .feishu-status { flex-shrink: 0; align-self: flex-start; margin-top: 3px; }
 .feishu-receiver { border-top: 1px solid var(--border); }

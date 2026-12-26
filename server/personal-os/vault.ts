@@ -300,8 +300,25 @@ export class Vault {
     );
   }
 
+  private isBotCardRow(row: { message_id?: unknown; requester?: unknown } | undefined | null): boolean {
+    if (!row) return false;
+    return Boolean(row.message_id || String(row.requester ?? "").startsWith("bot:"));
+  }
+
+  private bumpSecretCardHistory(ts = this.now()) {
+    this.store.run("UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1");
+    this.store.run("INSERT INTO sync_events(kind,created_at) VALUES('state',?)", ts);
+  }
+
   private expirePending(ts: number) {
-    this.store.run("UPDATE vault_requests SET status='expired' WHERE status='pending' AND expires_at<=?", ts);
+    const hasBotPending = Boolean(
+      this.store.get(
+        "SELECT 1 FROM vault_requests WHERE status='pending' AND expires_at<=? AND (message_id IS NOT NULL OR requester LIKE 'bot:%') LIMIT 1",
+        ts,
+      ),
+    );
+    const updated = this.store.run("UPDATE vault_requests SET status='expired' WHERE status='pending' AND expires_at<=?", ts);
+    if (hasBotPending && updated.changes > 0) this.bumpSecretCardHistory(ts);
   }
 
   audit(
@@ -424,7 +441,7 @@ export class Vault {
       }
 
       // Supersede older pending fill cards from the same requester for the same scene or item.
-      this.store.run(
+      const superseded = this.store.run(
         "UPDATE vault_requests SET status='superseded', decided_at=? WHERE kind='fill' AND status='pending' AND requester=? AND (lower(scene)=lower(?) OR (? IS NOT NULL AND item_id=?))",
         ts,
         requester,
@@ -432,6 +449,9 @@ export class Vault {
         itemId,
         itemId,
       );
+      if (superseded.changes > 0 && requester.startsWith("bot:")) {
+        this.bumpSecretCardHistory(ts);
+      }
 
       if (input.conversationId) {
         const pendingCount = Number(
@@ -618,6 +638,7 @@ export class Vault {
         ts,
       );
       if (updated.changes !== 1) throw new VaultError(409, "该填写卡片已处理或已失效");
+      if (this.isBotCardRow(req)) this.bumpSecretCardHistory(ts);
 
       const requester = String(req.requester);
       const conversationId = req.conversation_id ? String(req.conversation_id) : null;
@@ -660,7 +681,10 @@ export class Vault {
     });
 
     if (unversionedUpdate || !result) {
-      this.store.run("UPDATE vault_requests SET status='expired' WHERE id=? AND status='pending'", requestId);
+      const expired = this.store.run("UPDATE vault_requests SET status='expired' WHERE id=? AND status='pending'", requestId);
+      if (expired.changes > 0 && this.isBotCardRow(this.store.get("SELECT message_id, requester FROM vault_requests WHERE id=?", requestId))) {
+        this.bumpSecretCardHistory(ts);
+      }
       this.changed();
       throw new VaultError(409, "密钥版本已变化，请重新发起填写");
     }
@@ -690,6 +714,7 @@ export class Vault {
         }
         throw new VaultError(409, "该卡片已处理或已失效");
       }
+      if (this.isBotCardRow(req)) this.bumpSecretCardHistory(ts);
       const kind = String(req.kind) as SecretRequestKind;
       const scene = String(req.scene ?? "");
       const requester = String(req.requester);
@@ -729,7 +754,10 @@ export class Vault {
       };
     });
     if (expiredPending || !result) {
-      this.store.run("UPDATE vault_requests SET status='expired' WHERE id=? AND status='pending' AND expires_at<=?", requestId, ts);
+      const expired = this.store.run("UPDATE vault_requests SET status='expired' WHERE id=? AND status='pending' AND expires_at<=?", requestId, ts);
+      if (expired.changes > 0 && this.isBotCardRow(this.store.get("SELECT message_id, requester FROM vault_requests WHERE id=?", requestId))) {
+        this.bumpSecretCardHistory(ts);
+      }
       this.changed();
       throw new VaultError(409, "该卡片已过期");
     }
@@ -842,6 +870,7 @@ export class Vault {
       const itemId = String(req.item_id);
       const item = this.liveItem(itemId);
       if (!item) throw new VaultError(404, "密钥不存在或已删除");
+      if (this.isBotCardRow(req)) this.bumpSecretCardHistory(ts);
 
       const values = this.decryptValues(itemId, String(item.secret_ref));
       const form = JSON.parse(String(item.form_json)) as SecretForm;
@@ -1022,7 +1051,14 @@ export class Vault {
         version,
       );
       if (updated.changes !== 1) throw new VaultError(409, "密钥版本已变化，请重新查询");
-      this.store.run("UPDATE vault_requests SET status='expired' WHERE item_id=? AND status='pending'", itemId);
+      const hasBotPending = Boolean(
+        this.store.get(
+          "SELECT 1 FROM vault_requests WHERE item_id=? AND status='pending' AND (message_id IS NOT NULL OR requester LIKE 'bot:%') LIMIT 1",
+          itemId,
+        ),
+      );
+      const expiredReqs = this.store.run("UPDATE vault_requests SET status='expired' WHERE item_id=? AND status='pending'", itemId);
+      if (hasBotPending && expiredReqs.changes > 0) this.bumpSecretCardHistory(ts);
       this.audit(itemId, actor, "delete", { toolCallId: toolCallId ?? null, channel: "app" });
       return this.rowToSummary(this.anyItem(itemId)!);
     });
@@ -1067,10 +1103,17 @@ export class Vault {
   purge(currentTime = this.now()): { expiredRequests: number; purgedItems: number } {
     const cutoff = currentTime - SECRET_PURGE_MS;
     const outcome = this.store.transaction(() => {
+      const hasBotPending = Boolean(
+        this.store.get(
+          "SELECT 1 FROM vault_requests WHERE status='pending' AND expires_at<=? AND (message_id IS NOT NULL OR requester LIKE 'bot:%') LIMIT 1",
+          currentTime,
+        ),
+      );
       const expired = this.store.run(
         "UPDATE vault_requests SET status='expired' WHERE status='pending' AND expires_at<=?",
         currentTime,
       ).changes;
+      if (hasBotPending && expired > 0) this.bumpSecretCardHistory(currentTime);
       const stale = this.store.all(
         "SELECT id, secret_ref FROM vault_items WHERE workspace_id=? AND owner_user_id=? AND deleted_at IS NOT NULL AND deleted_at<=?",
         this.store.workspace,

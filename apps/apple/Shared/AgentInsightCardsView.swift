@@ -133,7 +133,7 @@ struct AgentInsightCardsView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(disabled ? Theme.nexAgentMuted.opacity(0.45) : Theme.nexAgentInk)
                 .frame(width: 28, height: 28)
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous)).hitSlop()
         }
         .buttonStyle(.plain)
         .disabled(disabled)

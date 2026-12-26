@@ -1,7 +1,7 @@
 import SwiftUI
 import NexClientKit
 
-// MARK: - 添加 Agent / Agent 身份
+// MARK: - 添加助手 / 助手身份
 
 struct AgentEditorSheet: View {
     let workspace: WorkspaceStore
@@ -20,7 +20,7 @@ struct AgentEditorSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            DialogHeader(title: editing == nil ? "添加 Agent" : "Agent 身份") { dismiss() }
+            DialogHeader(title: editing == nil ? "添加助手" : "助手身份") { dismiss() }
             if editing == nil { NewAgentAvatarField(appearance: $appearance).environment(workspace) }
             VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: "名字")
@@ -29,7 +29,7 @@ struct AgentEditorSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: "补充身份、职责与沟通方式（选填）")
                 DialogTextEditor(placeholder: "补充身份、职责与沟通方式", text: $instructions, height: 124).accessibilityLabel("补充身份、职责与沟通方式（选填）")
-                Text("名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。")
+                Text("名字也是身份的一部分，留空也可以。修改后，其他助手会自动获取最新资料。")
                     .font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
             if let error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
@@ -82,7 +82,7 @@ struct PolicyEditorSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            DialogHeader(title: "\(bot?.name ?? "Agent") 的工具权限") { dismiss() }
+            DialogHeader(title: "\(bot?.name ?? "助手") 的工具权限") { dismiss() }
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], alignment: .leading, spacing: 8) {
                 ForEach(PolicyCatalog.uiOrder) { action in
                     Button {
@@ -145,7 +145,7 @@ struct MemoryEditorSheet: View {
     @State private var busy = false
     @State private var loaded = false
 
-    private var botName: String { workspace.bot(request.botID)?.name ?? "Agent" }
+    private var botName: String { workspace.bot(request.botID)?.name ?? "助手" }
     private var valid: Bool {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -167,7 +167,7 @@ struct MemoryEditorSheet: View {
                     FieldLabel(text: "可见范围")
                     Picker("可见范围", selection: $scope) {
                         Text("仅 \(botName)").tag("bot")
-                        Text("与所有 Agent 共享").tag("workspace")
+                        Text("与所有助手共享").tag("workspace")
                     }
                     .labelsHidden().pickerStyle(.menu).frame(maxWidth: .infinity, alignment: .leading)
                 }

@@ -1,7 +1,8 @@
+import { approvalButton, canHandleApprovalKey, useApprovalKeyGuard } from "../ui/overlay";
 // NexBot's plan card (docs/plans/2026-12-16-tone-ui-redesign.md §4.2): the assistant proposes every
 // step first; once approved, the same card follows the work, then folds into one result line.
 // Plans arrive in state.plans, folded by Core from the plan.propose and plan.update calls.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ListChecks, ShieldCheck, X } from "lucide-react";
 import { api, type NexBotPlanView } from "../api";
 import { useElapsed, formatElapsed } from "../ui/motion";
@@ -31,12 +32,16 @@ function WaitingPlan({ plan, onError }: { plan: NexBotPlanView; onError(message:
     void api("approvals", { id: plan.approvalId, hash: plan.argumentHash, allow })
       .catch((error: unknown) => { setDeciding(undefined); onError(error instanceof Error ? error.message : "操作失败"); });
   };
-  // Esc and Enter answer the card, unless you are typing somewhere.
+  const approve = useRef<HTMLButtonElement>(null);
+  const reject = useRef<HTMLButtonElement>(null);
+  const allowKey = useApprovalKeyGuard();
+  // Esc and Enter answer the card, unless you are typing somewhere or the card is out of sight.
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented || editable(event.target) || document.querySelector('[aria-modal="true"]')) return;
+      if (event.key !== "Enter" && event.key !== "Escape") return;
+      if (event.isComposing || event.defaultPrevented || editable(event.target) || !allowKey(event) || !canHandleApprovalKey(approve.current, event)) return;
       if (event.key === "Enter") { event.preventDefault(); decide(true); }
-      else if (event.key === "Escape") { event.preventDefault(); decide(false); }
+      else if (event.key === "Escape") { event.preventDefault(); reject.current?.focus({ preventScroll: true }); decide(false); }
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
@@ -45,8 +50,8 @@ function WaitingPlan({ plan, onError }: { plan: NexBotPlanView; onError(message:
     <PlanCard className="nexbot-plan" icon={<ListChecks size={17} aria-hidden="true"/>} title={plan.title} status="等你批准" statusTone="attn" steps={stepViews(plan)}
       footer={<>
         <span className="plan-note"><ShieldCheck size={14} aria-hidden="true"/>{plan.note ?? "批准后才会开始执行"}</span>
-        <button type="button" className="plan-secondary" disabled={!!deciding} onClick={() => decide(false)}>{deciding === "reject" ? "正在拒绝…" : "拒绝"}<kbd>Esc</kbd></button>
-        <button type="button" className="primary" disabled={!!deciding} onClick={() => decide(true)}>{deciding === "allow" ? "正在批准…" : "批准"}<kbd>↩</kbd></button>
+        <button ref={reject} type="button" className="plan-secondary" {...approvalButton(!!deciding)} onClick={() => decide(false)}>{deciding === "reject" ? "正在拒绝…" : "拒绝"}<kbd>Esc</kbd></button>
+        <button ref={approve} data-approval-key="" type="button" className="primary" {...approvalButton(!!deciding)} onClick={() => decide(true)}>{deciding === "allow" ? "正在批准…" : "批准"}<kbd>↩</kbd></button>
       </>}/>
   );
 }

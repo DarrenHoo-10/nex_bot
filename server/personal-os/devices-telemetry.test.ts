@@ -1,10 +1,17 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import { inferClientPlatform, parseDeviceTelemetry, type ManagedDeviceView } from "../../shared/device-telemetry.ts";
+import {
+  inferClientPlatform,
+  parseDeviceNexBotReportedInfo,
+  parseDeviceNexBotUpgradeStatus,
+  parseDeviceTelemetry,
+  type ManagedDeviceView,
+} from "../../shared/device-telemetry.ts";
+import { ClientUpdateSource } from "./client-updates.ts";
 import { createPersonalApp } from "./index.ts";
 import { collectHostTelemetry, parseMacosVmStatUsedBytes } from "./node.ts";
 
@@ -327,6 +334,362 @@ describe("managed devices listing, telemetry reporting and offline deletion", ()
     } finally {
       wsA.close();
       wsB.close();
+    }
+  });
+
+  it("unifies relogged desktop sessions by machine_id, preserves custom name, and heals legacy null machine_id", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "nex-devices-unify-"));
+    const key = randomBytes(32);
+    const token = "synthetic-devices-unify-token";
+    const app = await createPersonalApp({ dir: path.join(root, "core"), key, token, memoryRuntime: false, identity: false });
+    fixtures.push({ root, app });
+
+    const ownerHeaders = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    await waitFor(() => app.node.status === "已连接" && Boolean(app.gateway.hostDeviceId));
+
+    const loginClient = async (name: string, rawMachineId: string) => {
+      const inv = await fetch(`${app.origin}/api/clients/invite`, {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ name }),
+      });
+      expect(inv.status).toBe(200);
+      const { code } = await inv.json() as { code: string };
+      const login = await fetch(`${app.origin}/api/client/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, name }),
+      });
+      expect(login.status).toBe(200);
+      const data = await login.json() as { sessionId: string; token: string };
+      const instanceHash = createHash("sha256").update(rawMachineId).digest("hex");
+      app.store.run("UPDATE client_sessions SET client_instance_hash=? WHERE session_id=?", instanceHash, data.sessionId);
+      return { ...data, instanceHash };
+    };
+
+    // 1. Windows computer with custom name "windows" whose old session_id is dead,
+    //    while the same machine has a newer active GUI session "darren-win-1".
+    const winMachineId = "win-machine-id-1234567890";
+    const winDev = app.gateway.pair("windows", "dead-win-session", "windows", winMachineId);
+    const winSess = await loginClient("darren-win-1", winMachineId);
+    const winHeaders = { Authorization: `Bearer ${winSess.token}`, "Content-Type": "application/json" };
+
+    // While computer daemon is offline, the online GUI client must NOT be hidden,
+    // and /api/clients must not expose client_instance_hash in public sessions.
+    const offlineRes = await fetch(`${app.origin}/api/clients`, { headers: winHeaders });
+    expect(offlineRes.status).toBe(200);
+    const offlinePayload = await offlineRes.json() as {
+      sessions: Array<Record<string, unknown>>;
+      devices: ManagedDeviceView[];
+    };
+    expect(offlinePayload.sessions.every((s) => !("client_instance_hash" in s))).toBe(true);
+    expect(offlinePayload.devices.some((d) => d.kind === "computer" && d.deviceId === winDev.deviceId && !d.online)).toBe(true);
+    expect(offlinePayload.devices.some((d) => d.kind === "client" && d.sessionId === winSess.sessionId && d.online && d.isCurrent)).toBe(true);
+
+    // Once the computer connects and sends hello, Core auto-relinks session_id, syncs custom name,
+    // and renders a single computer entry marked isCurrent.
+    const wsWin = new WebSocket(`${app.origin.replace(/^http/, "ws")}/dcp/v1/connect`, {
+      headers: { Authorization: `Bearer ${winDev.token}` },
+    });
+    try {
+      await waitFor(() => wsWin.readyState === WebSocket.OPEN);
+      wsWin.send(JSON.stringify({
+        type: "hello",
+        policyVersion: 1,
+        platform: "windows",
+        machineId: winMachineId,
+        identity: {
+          hostname: "darren-win-1",
+          os: "win32",
+          release: "10.0.26300",
+          architecture: "x64",
+          supported: ["device.info", "device.read", "device.list", "device.exec"],
+        },
+      }));
+      await waitFor(() => {
+        const row = app.store.get("SELECT session_id FROM devices WHERE id=?", winDev.deviceId);
+        return row?.session_id === winSess.sessionId;
+      });
+
+      const onlineRes = await fetch(`${app.origin}/api/clients`, { headers: winHeaders });
+      expect(onlineRes.status).toBe(200);
+      const onlinePayload = await onlineRes.json() as { devices: ManagedDeviceView[] };
+      const winComputers = onlinePayload.devices.filter((d) => d.deviceId === winDev.deviceId);
+      expect(winComputers).toHaveLength(1);
+      expect(winComputers[0]?.kind).toBe("computer");
+      expect(winComputers[0]?.name).toBe("windows");
+      expect(winComputers[0]?.online).toBe(true);
+      expect(winComputers[0]?.isCurrent).toBe(true);
+      expect(winComputers[0]?.sessionId).toBe(winSess.sessionId);
+      expect(onlinePayload.devices.some((d) => d.kind === "client" && d.sessionId === winSess.sessionId)).toBe(false);
+
+      const syncedWinClient = app.store.get("SELECT name FROM client_sessions WHERE session_id=?", winSess.sessionId);
+      expect(syncedWinClient?.name).toBe("windows");
+
+      // Renaming the computer also keeps matching active client_sessions in sync.
+      app.gateway.rename(winDev.deviceId, "my-win-workstation");
+      const renamedWinClient = app.store.get("SELECT name FROM client_sessions WHERE session_id=?", winSess.sessionId);
+      expect(renamedWinClient?.name).toBe("my-win-workstation");
+    } finally {
+      wsWin.close();
+    }
+
+    // 2. Legacy macOS device with machine_id = NULL and dead session_id auto-heals on bindingStatus
+    //    when queried by the active macOS client session, but rejects forged POST with wrong deviceToken.
+    const macMachineId = "mac-machine-id-9876543210";
+    const legacyMac = app.gateway.pair("mac-air", "dead-mac-session", "macos");
+    const macSess = await loginClient("DarrenHoo的MacBook Air", macMachineId);
+    const macHeaders = { Authorization: `Bearer ${macSess.token}`, "Content-Type": "application/json" };
+
+    const badPostRes = await fetch(`${app.origin}/api/devices/binding`, {
+      method: "POST",
+      headers: macHeaders,
+      body: JSON.stringify({ id: legacyMac.deviceId, deviceToken: "wrong-token" }),
+    });
+    expect(badPostRes.status).toBe(200);
+    const badPost = await badPostRes.json() as { tokenMatchesActive?: boolean; sessionId: string | null };
+    expect(badPost.tokenMatchesActive).toBe(false);
+    expect(badPost.sessionId).toBe("dead-mac-session");
+
+    const bindRes = await fetch(`${app.origin}/api/devices/binding?id=${encodeURIComponent(legacyMac.deviceId)}`, {
+      headers: macHeaders,
+    });
+    expect(bindRes.status).toBe(200);
+    const bindData = await bindRes.json() as { status: string; sessionId: string | null };
+    expect(bindData.status).toBe("bound");
+    expect(bindData.sessionId).toBe(macSess.sessionId);
+
+    const healedMac = app.store.get("SELECT session_id, machine_id FROM devices WHERE id=?", legacyMac.deviceId);
+    expect(healedMac?.session_id).toBe(macSess.sessionId);
+    expect(healedMac?.machine_id).toBe(macSess.instanceHash);
+    const syncedMacClient = app.store.get("SELECT name FROM client_sessions WHERE session_id=?", macSess.sessionId);
+    expect(syncedMacClient?.name).toBe("mac-air");
+  });
+
+  it("only forwards a default-profile confirmation for the matching Windows upgrade failure", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "omb-win-update-"));
+    const app = await createPersonalApp({ dir: path.join(root, "core"), key: randomBytes(32), token: "synthetic-update-token", memoryRuntime: false, identity: false });
+    fixtures.push({ root, app });
+    const paired = app.gateway.pair("Windows", undefined, "windows");
+    const ws = new WebSocket(`${app.origin.replace(/^http/, "ws")}/dcp/v1/connect`, {
+      headers: { Authorization: `Bearer ${paired.token}` },
+    });
+    const commands: Array<{ requestId: string; confirmDefaultProfileFor?: string }> = [];
+    ws.on("message", raw => {
+      const command = JSON.parse(raw.toString());
+      if (command.type === "nexbot.upgrade") commands.push(command);
+    });
+    const release = {
+      version: "0.1.5", file: "setup.exe", key: "nexbot/releases/v0.1.5/setup.exe",
+      size: 1024, sha256: "a".repeat(64), tag: "v0.1.5", publishedAt: "2026-01-01T00:00:00Z", notes: "",
+    };
+    const updates = new ClientUpdateSource({
+      manifest: async () => ({ version: 1 as const, tag: release.tag, publishedAt: release.publishedAt, notes: "", platforms: { "windows-setup": release } }),
+      signedUrl: key => `https://mirror.example.test/${key}`,
+    });
+    const request = (confirmDefaultProfileFor?: string) => app.gateway.requestNexBotUpgrade(
+      paired.deviceId, { origin: app.origin, updates, confirmDefaultProfileFor },
+    );
+    try {
+      await waitFor(() => ws.readyState === WebSocket.OPEN);
+      ws.send(JSON.stringify({
+        type: "hello", policyVersion: 1, platform: "windows",
+        nexbot: { version: "0.1.4", installKind: "windows-client", canRemoteUpgrade: true },
+        identity: { hostname: "desktop", os: "win32", release: "10.0", architecture: "x64", supported: ["device.info"] },
+      }));
+      const status = () => app.gateway.deviceNexBotInfo(paired.deviceId);
+      await waitFor(() => status().canRemoteUpgrade === true);
+      const fail = async (requestId: string, error: string, canRepairDefaultProfile = false) => {
+        const base = { type: "nexbot.upgrade.status", requestId, targetVersion: "0.1.5" };
+        ws.send(JSON.stringify({ ...base, phase: "installing" }));
+        ws.send(JSON.stringify({ ...base, phase: "failed", error, canRepairDefaultProfile }));
+        await waitFor(() => status().upgrade?.phase === "failed");
+      };
+      await request();
+      await waitFor(() => commands.length === 1);
+      await fail(commands[0].requestId, "registry_missing_on_used_install");
+      expect(status()).toMatchObject({
+        canRemoteUpgrade: true, upgrade: { targetVersion: "0.1.5", error: expect.stringContaining("立即更新") },
+      });
+      await expect(request(commands[0].requestId)).rejects.toThrow("修复确认已失效");
+      await request();
+      await waitFor(() => commands.length === 2);
+      expect(commands[1].confirmDefaultProfileFor).toBeUndefined();
+      const prior = commands[1].requestId;
+      await fail(prior, "registry_missing_on_used_install", true);
+      expect(status().upgrade?.canRepairDefaultProfile).toBe(true);
+      await expect(request(commands[0].requestId)).rejects.toThrow("修复确认已失效");
+      release.version = "0.1.6";
+      await expect(request(prior)).rejects.toThrow("修复确认已失效");
+      release.version = "0.1.5";
+      await request(prior);
+      await waitFor(() => commands.length === 3);
+      expect(commands[2].confirmDefaultProfileFor).toBe(prior);
+      await expect(request(prior)).rejects.toThrow("修复确认已失效");
+      await fail(commands[2].requestId, "下载更新失败", true);
+      expect(status().upgrade?.error).toBe("下载更新失败");
+      expect(status().upgrade?.canRepairDefaultProfile).toBeUndefined();
+      expect(app.gateway.deviceNexBotInfo(paired.deviceId, undefined, true).upgrade).toBeUndefined();
+    } finally {
+      ws.close();
+    }
+  });
+
+  it("parses NexBot info & upgrade status, dispatches remote background upgrade, and reconciles on reconnect", async () => {
+    expect(parseDeviceNexBotReportedInfo(null)).toBeNull();
+    expect(parseDeviceNexBotReportedInfo({
+      version: "0.1.4",
+      installKind: "linux-node",
+      updatePlatform: "linux-x64",
+      canRemoteUpgrade: true,
+      serviceUnit: "nexbot-node.service",
+      serviceScope: "user",
+      runtimeMode: "service",
+    })).toEqual({
+      version: "0.1.4",
+      installKind: "linux-node",
+      updatePlatform: "linux-x64",
+      canRemoteUpgrade: true,
+      serviceUnit: "nexbot-node.service",
+      serviceScope: "user",
+      runtimeMode: "service",
+    });
+    expect(parseDeviceNexBotUpgradeStatus({
+      phase: "downloading",
+      requestId: "req-1",
+      targetVersion: "0.1.5",
+      progress: 0.4234,
+      updatedAt: 1000,
+    })).toEqual({
+      phase: "downloading",
+      requestId: "req-1",
+      targetVersion: "0.1.5",
+      progress: 0.423,
+      updatedAt: 1000,
+    });
+
+    const root = mkdtempSync(path.join(os.tmpdir(), "omb-dev-nexbot-"));
+    const key = randomBytes(32);
+    const token = "synthetic-nexbot-upgrade-token";
+    const app = await createPersonalApp({ dir: path.join(root, "core"), key, token, memoryRuntime: false, identity: false });
+    fixtures.push({ root, app });
+
+    const manifest = {
+      version: 1 as const,
+      tag: "nexbot-v0.1.5",
+      publishedAt: "2026-12-23T00:00:00Z",
+      notes: "Linux node 0.1.5",
+      platforms: {
+        "linux-x64": {
+          version: "0.1.5",
+          file: "nexbot-node-0.1.5-linux-x64.tar.gz",
+          key: "nexbot/releases/nexbot-v0.1.5/nexbot-node-0.1.5-linux-x64.tar.gz",
+          size: 1024,
+          sha256: "a".repeat(64),
+          tag: "nexbot-v0.1.5",
+          notes: "Linux node 0.1.5",
+          publishedAt: "2026-12-23T00:00:00Z",
+        },
+      },
+    };
+    app.gateway.updates = new ClientUpdateSource({
+      manifest: async () => manifest,
+      signedUrl: (key) => `https://mirror.example.test/${key}`,
+    });
+    await app.gateway.updates.manifest();
+
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    const paired = app.gateway.pair("Linux Build", undefined, "linux");
+    const wsUrl = `${app.origin.replace(/^http/, "ws")}/dcp/v1/connect`;
+    const ws1 = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${paired.token}` } });
+    const received: Array<Record<string, unknown>> = [];
+    ws1.on("message", (raw) => {
+      try { received.push(JSON.parse(raw.toString()) as Record<string, unknown>); } catch { /* ignore */ }
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws1.once("open", () => resolve());
+        ws1.once("error", reject);
+      });
+      ws1.send(JSON.stringify({
+        type: "hello",
+        policyVersion: 1,
+        platform: "linux",
+        nexbot: {
+          version: "0.1.4",
+          installKind: "linux-node",
+          updatePlatform: "linux-x64",
+          canRemoteUpgrade: true,
+          serviceUnit: "nexbot-node.service",
+          serviceScope: "user",
+          runtimeMode: "service",
+        },
+        identity: { hostname: "build-linux", os: "Linux", release: "6.8.0", architecture: "x64", supported: ["device.info", "device.read", "device.list", "device.exec"] },
+      }));
+      await waitFor(() => app.gateway.isDeviceOnline(paired.deviceId));
+
+      const statusRes = await fetch(`${app.origin}/api/devices/nexbot/status`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ deviceId: paired.deviceId, refresh: false }),
+      });
+      expect(statusRes.status).toBe(200);
+      const statusPayload = await statusRes.json() as { nexbot: ManagedDeviceView["nexbot"] };
+      expect(statusPayload.nexbot?.version).toBe("0.1.4");
+      expect(statusPayload.nexbot?.latestVersion).toBe("0.1.5");
+      expect(statusPayload.nexbot?.updateAvailable).toBe(true);
+      expect(statusPayload.nexbot?.canRemoteUpgrade).toBe(true);
+
+      const upRes = await fetch(`${app.origin}/api/devices/nexbot/upgrade`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ deviceId: paired.deviceId }),
+      });
+      expect(upRes.status).toBe(200);
+      await waitFor(() => received.some((m) => m.type === "nexbot.upgrade"));
+      const cmd = received.find((m) => m.type === "nexbot.upgrade")!;
+      const requestId = String(cmd.requestId);
+      expect(cmd.targetVersion).toBe("0.1.5");
+
+      ws1.send(JSON.stringify({ type: "nexbot.upgrade.status", requestId, phase: "downloading", targetVersion: "0.1.5", progress: 0.5 }));
+      ws1.send(JSON.stringify({ type: "nexbot.upgrade.status", requestId, phase: "restarting", targetVersion: "0.1.5", progress: 1 }));
+      await waitFor(() => app.gateway.deviceNexBotInfo(paired.deviceId).upgrade?.phase === "restarting");
+    } finally {
+      ws1.close();
+    }
+
+    // Disconnect while restarting preserves the restarting state until the upgraded device reconnects.
+    await waitFor(() => !app.gateway.isDeviceOnline(paired.deviceId));
+    expect(app.gateway.deviceNexBotInfo(paired.deviceId).upgrade?.phase).toBe("restarting");
+
+    const ws2 = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${paired.token}` } });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws2.once("open", () => resolve());
+        ws2.once("error", reject);
+      });
+      ws2.send(JSON.stringify({
+        type: "hello",
+        policyVersion: 1,
+        platform: "linux",
+        nexbot: {
+          version: "0.1.5",
+          installKind: "linux-node",
+          updatePlatform: "linux-x64",
+          canRemoteUpgrade: true,
+          serviceUnit: "nexbot-node.service",
+          serviceScope: "user",
+          runtimeMode: "service",
+        },
+        identity: { hostname: "build-linux", os: "Linux", release: "6.8.0", architecture: "x64", supported: ["device.info", "device.read", "device.list", "device.exec"] },
+      }));
+      await waitFor(() => app.gateway.isDeviceOnline(paired.deviceId));
+      const finalInfo = app.gateway.deviceNexBotInfo(paired.deviceId);
+      expect(finalInfo.version).toBe("0.1.5");
+      expect(finalInfo.updateAvailable).toBe(false);
+      expect(finalInfo.upgrade?.phase).toBe("succeeded");
+    } finally {
+      ws2.close();
     }
   });
 });

@@ -1,13 +1,15 @@
 import { CoreStore, hash, id, now, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { CORE_MEMORY_TOKENS, CoreMemory, renderCore, type CoreTopic } from './core-memory.ts';
-import { EVERYONE, TopicAccess, residentCandidates, type Role } from './topic-access.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
+import { EVERYONE, TopicAccess, residentCandidates, visibility, type Role } from './topic-access.ts';
 import { embeddingHash, sourceRow, unpackVector, type PoolKind } from './retrieval-index.ts';
 import type { EmbeddingSettings } from './retrieval-config.ts';
 import type { Routing } from './retrieval.ts';
 import type { AssistantMemory } from './assistant-memory.ts';
 import { effectiveDailyBudget, memoryUsage } from './assistant-model.ts';
-import { JOB_FACTS, MERGE_INSTRUCTION, MIGRATION_NAME, TOPIC_BODY_TOKENS, sourceRefs, type Job, type Source } from './topic-memory.ts';
+import { JOB_FACTS, MERGE_INSTRUCTION, MIGRATION_NAME, TOPIC_BODY_TOKENS, mergeFact, sourceRefs, type Job, type Source } from './topic-memory.ts';
+import { RequestDropped } from './memory-organizer.ts';
 import { vectorCache } from './vector-cache.ts';
 
 // The two-level structure of an assistant's topics (docs/plans/user-topics.md sections 4, 8 and 9, phase 1).
@@ -106,6 +108,7 @@ function eraseContainer(store: CoreStore, key: string) {
   store.run('DELETE FROM assistant_topics WHERE topic_id=?', key);
   store.run('DELETE FROM assistant_memories WHERE id=?', key);
   new CoreMemory(store).dropRefs(new Set([`memory:${key}`]));
+  invalidateTaskRecalls(store, [`memory:${key}`]);
 }
 /** A container whose overview may carry what was forgotten: nothing but a pending title until the overview is written again. */
 function blankContainer(store: CoreStore, key: string) {
@@ -115,6 +118,7 @@ function blankContainer(store: CoreStore, key: string) {
   vectorCache(store).invalidate();
   store.run("UPDATE assistant_topics SET summary='',aliases_json='[]',overview_stale=2,indexed_title=NULL,indexed_summary=NULL,indexed_at=NULL WHERE topic_id=?", key);
   store.run('DELETE FROM assistant_topic_moves WHERE topic_id=?', key);
+  invalidateTaskRecalls(store, [`memory:${key}`]);
 }
 /** A topic left its container (it was forgotten or retired): the container's overview is pending, and it is dissolved below two children. */
 function leave(store: CoreStore, key: string, parent: string, forgotten?: Set<string>) {
@@ -176,10 +180,10 @@ export class TopicTree {
   /** The leaves under a container that still rest on their sources, in creation order. */
   children(botId: string, key: string, all = true): Row[] {
     const kids = this.store.all("SELECT m.* FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.parent_id=? AND t.role='leaf' AND m.status='active' ORDER BY m.rowid", key).filter((row) => this.memory.rowValid(botId, row));
-    // Of a user container an assistant sees the children it may read.
+    // Of a user container an assistant sees every child it may read (not only those with an explicit role).
     if (all) return kids;
-    const roles = this.memory.access.roles(botId);
-    return kids.filter((row) => (roles.get(String(row.id)) ?? 'reader') !== 'none');
+    const unreadable = new Set(visibility(this.store, botId)?.unreadable ?? []);
+    return kids.filter((row) => !unreadable.has(String(row.id)));
   }
   /** A container stands while at least two valid leaves are its children (the user's own topic stands always). */
   standing(botId: string, row: Row): boolean { return this.meta(String(row.id))?.special != null || this.children(botId, String(row.id)).length >= DISSOLVE_BELOW; }
@@ -193,7 +197,9 @@ export class TopicTree {
   /** The containers the assistant may see: its own and the user containers it may read. */
   private readableContainers(botId: string): Row[] { return this.containersOf(botId, 'reader'); }
   private containersOf(botId: string, least: 'steward' | 'reader'): Row[] {
-    const ids = [...this.memory.access.roles(botId)].filter(([, role]) => role === 'steward' || (least === 'reader' && role === 'reader')).map(([key]) => key);
+    const ids = least === 'reader'
+      ? this.memory.access.readable(botId)
+      : [...this.memory.access.roles(botId)].filter(([, role]) => role === 'steward').map(([key]) => key);
     return this.store.all("SELECT m.*,t.anchor,t.aliases_json,t.placed_by,t.overview_stale,t.overview_at,t.summary,t.owner,t.special FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.role='container' AND m.status='active' AND ((t.owner='bot' AND t.bot_id=?) OR (t.owner='user' AND t.topic_id IN (SELECT value FROM json_each(?)))) ORDER BY m.rowid", botId, JSON.stringify(ids));
   }
   /** The normalized texts a container is recognized by: anchor, aliases and (unless it awaits a rewrite) its name. */
@@ -277,9 +283,10 @@ export class TopicTree {
     const roles = this.memory.access.roles(botId);
     if (!roles.size) return [];
     return this.store.all("SELECT m.*,t.anchor,t.aliases_json,t.overview_stale FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.owner='user' AND t.parent_id IS NULL AND t.special IS NULL AND m.status='active' ORDER BY m.rowid").flatMap((row): Array<{ row: Row; kind: 'blocked' | 'rival' }> => {
-      const role = roles.get(String(row.id));
-      if (role === undefined) return [];
-      return [{ row, kind: 'rival' as const }];
+      const key = String(row.id);
+      if (!roles.has(key)) return [];
+      if (this.memory.access.canRead(key, botId)) return [{ row, kind: 'rival' as const }];
+      return this.memory.access.pickSteward(key) !== undefined ? [{ row, kind: 'blocked' as const }] : [];
     });
   }
   /**
@@ -367,7 +374,8 @@ export class TopicTree {
   async organize(settings: Row, signal: AbortSignal): Promise<number> {
     const botId = String(settings.bot_id);
     if (!this.topics.migrated(botId)) return 0;
-    if (memoryUsage(this.store, botId) >= effectiveDailyBudget(Number(settings.daily_budget))) return 0;
+    const budgetLimit = effectiveDailyBudget(Number(settings.daily_budget));
+    if (budgetLimit !== null && memoryUsage(this.store, botId) >= budgetLimit) return 0;
     this.memory.check(settings, signal);
     this.store.transaction(() => { this.promote(botId); this.inherit(botId); this.members(botId); this.join(botId); });
     let calls = await this.create(settings, signal);
@@ -585,7 +593,7 @@ export class TopicTree {
     const [keep, drop] = pair, valid = (row: Row) => this.memory.valid(sourceRefs(row), String(row.bot_id));
     const own = this.topics.evidence(String(keep.row.id)).filter(valid), moved = this.topics.evidence(String(drop.row.id)).filter(valid);
     const job: Job = { topic: this.topics.item(keep.row), items: moved.slice(0, JOB_FACTS).map((row) => this.topics.item(row)), user: true };
-    const input = { topic: { id: keep.row.id, title: keep.row.title, summary: this.topics.summary(keep.row), body: keep.row.content }, facts: job.items.map(({ row }) => ({ id: row.id, kind: row.kind, title: row.title, content: row.content })) };
+    const input = { topic: { id: keep.row.id, title: keep.row.title, summary: this.topics.summary(keep.row), body: keep.row.content }, facts: job.items.map(({ row }) => mergeFact(row)) };
     const written = this.topics.parse(await this.memory.call(settings, 'consolidate', MERGE_INSTRUCTION, input, signal), job);
     if (written.length !== 1) throw new Error('合并同名主题应只得到一个主题');
     const body = clipTokens(written[0].body, TOPIC_BODY_TOKENS).trimEnd();
@@ -632,6 +640,9 @@ export class TopicTree {
       const refs = [...new Map([...own, ...moved].flatMap(sourceRefs).map((ref) => [ref.id, ref])).values()];
       this.memory.check(settings, signal, refs);
       if (!this.store.get("SELECT 1 n FROM assistant_memories WHERE id=? AND status='active' AND version=?", keepId, keepRow.version) || !this.store.get("SELECT 1 n FROM assistant_memories WHERE id=? AND status='active' AND version=?", dropId, dropRow.version)) throw new Error('主题已变化');
+      // Who may read or look after the two can have been changed while the model answered; their text does not show it.
+      const { access } = this.memory, same = ([[keepId, keepMeta], [dropId, dropMeta]] as const).every(([key, was]) => { const meta = this.meta(key); return meta?.owner === was.owner && meta?.sensitivity === was.sensitivity; });
+      if (!same || (keepMeta.sensitivity === 'restricted' && !access.sameAccess(keepId, dropId)) || (user && ![keepId, dropId].some((key) => access.stewards(key).includes(botId)))) throw new RequestDropped('主题已变化');
       const row = (key: string) => this.store.get('SELECT * FROM assistant_memories WHERE id=?', key)!;
       const was = { keep: { ...row(keepId), summary: this.topics.summary(keepRow) }, drop: { ...row(dropId), summary: this.topics.summary(dropRow), parent: dropMeta.parent_id }, evidence: moved.map((one) => String(one.id)) };
       const members = this.store.all('SELECT kind,ref_id FROM assistant_topic_members WHERE topic_id=?', dropId), splits = this.store.all('SELECT topic_id FROM assistant_topics WHERE split_from=?', dropId).map((one) => String(one.topic_id));
@@ -877,7 +888,12 @@ export class TopicTree {
    * the assistant it came from may see it, as before, so nothing anyone recalls or carries changes. A container goes with
    * its children when every one of them qualifies; a leaf in an assistant container stays an assistant topic.
    */
+  private readonly cleanPromote = new Map<string, { changes: number; version: unknown }>();
+
   promote(botId: string): number {
+    const changes = this.store.contentChanges, version = this.store.get('PRAGMA data_version')!.data_version;
+    const prev = this.cleanPromote.get(botId);
+    if (prev && prev.changes === changes && prev.version === version) return 0;
     const mostly = (key: string) => {
       const count = this.store.get("SELECT COUNT(*) total,COALESCE(SUM(CASE WHEN f.kind='fact' THEN 1 ELSE 0 END),0) facts FROM assistant_topic_evidence e JOIN assistant_memories f ON f.id=e.memory_id WHERE e.topic_id=?", key)!;
       return Number(count.total) > 0 && Number(count.facts) / Number(count.total) >= PROMOTE_FACT_SHARE;
@@ -897,6 +913,8 @@ export class TopicTree {
       this.memory.access.create(key, botId);
       this.record(botId, key, 'promote', { owner: 'bot', maintainer: before.maintainer ?? null }, { owner: 'user', steward: botId }, 'auto');
     }
+    if (!take.size) this.cleanPromote.set(botId, { changes, version });
+    else this.cleanPromote.delete(botId);
     return take.size;
   }
 
@@ -904,8 +922,8 @@ export class TopicTree {
   private showAccess(botId: string, args: Record<string, unknown>) {
     const access = this.memory.access, row = access.resolve(args.topic), key = String(row.id), role = access.role(key, botId);
     const names = (keys: string[]) => keys.map((bot) => access.name(bot));
-    if (role === 'none') return { topic: row.title, accessible: false, stewards: names(access.stewards(access.top(key))) };
-    return { topic: { id: key, name: row.title }, you: role, resident: Number(row.resident) === 1 || row.special === 'about_me', stewards: names(access.stewards(key)), readers: names(access.readers(key).filter((bot) => !access.stewards(key).includes(bot))), grants: access.rows(key).map((grant) => ({ principal: grant.principal === EVERYONE ? '*' : access.name(String(grant.principal)), role: grant.role })) };
+    if (!access.canRead(key, botId)) return { topic: row.title, accessible: false, stewards: names(access.stewards(access.top(key))) };
+    return { topic: { id: key, name: row.title }, you: role === 'steward' ? 'steward' : 'reader', resident: Number(row.resident) === 1 || row.special === 'about_me', stewards: names(access.stewards(key)), readers: names(access.readers(key).filter((bot) => !access.stewards(key).includes(bot))), grants: access.rows(key).map((grant) => ({ principal: grant.principal === EVERYONE ? '*' : access.name(String(grant.principal)), role: grant.role })) };
   }
 
   private line(role: string, who: string, title: string) {
@@ -936,7 +954,7 @@ export class TopicTree {
   private pruneLines(key: string) {
     const family = new Set([key, ...this.store.all('SELECT topic_id FROM assistant_topics WHERE parent_id=?', key).map((row) => String(row.topic_id))].map((item) => `memory:${item}`));
     for (const bot of this.memory.access.activeBots()) {
-      if (this.memory.access.role(key, bot) !== 'none') continue;
+      if (this.memory.access.canRead(key, bot)) continue;
       this.topics.core.background(bot, (content) => content.topics.some((line) => family.has(line.ref)) ? { about: content.about, topics: content.topics.filter((line) => !family.has(line.ref)) } : content);
     }
   }

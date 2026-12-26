@@ -8,6 +8,7 @@ import com.nexorai.nexbot.core.WorkspaceTransport
 import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
+import com.nexorai.nexbot.ui.CompanionLook
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
@@ -52,8 +53,16 @@ class RepositoryTest {
         private val epoch = AtomicLong(0L)
         private val pendingCleanupLock = Any()
         private var pendingCleanup: Set<String> = emptySet()
+        private val notificationPrefs = mutableMapOf<String, Boolean>()
         @Volatile var failClearCommit = false
         val atomicClearCalls = AtomicInteger(0)
+
+        override fun loadNotificationPreference(scopeKey: String): Boolean? =
+            synchronized(notificationPrefs) { notificationPrefs[scopeKey] }
+
+        override fun saveNotificationPreference(scopeKey: String, enabled: Boolean) {
+            synchronized(notificationPrefs) { notificationPrefs[scopeKey] = enabled }
+        }
 
         override fun webStorageEpoch(): Long = epoch.get()
 
@@ -94,6 +103,11 @@ class RepositoryTest {
     private class RecordingNotifier : Notifier {
         val approvals = CopyOnWriteArrayList<Pair<String, String>>()
         val replies = CopyOnWriteArrayList<ReplyNotice>()
+        val cancelledBots = CopyOnWriteArrayList<String>()
+
+        override fun cancelBot(botId: String) {
+            cancelledBots.add(botId)
+        }
 
         override fun approval(botId: String, botName: String) {
             approvals.add(botId to botName)
@@ -110,6 +124,8 @@ class RepositoryTest {
             eventId: String?,
             preview: String?,
             urgent: Boolean,
+            look: CompanionLook?,
+            report: Boolean,
         ) {
             replies.add(ReplyNotice(botId, botName, preview, urgent))
         }
@@ -227,16 +243,17 @@ class RepositoryTest {
         cursor: Long = 1,
         revision: Long? = null,
         coreId: String = "ws-1",
+        bootId: String = "boot-1",
     ): String {
         val rev = revision?.let { ""","revision":$it""" }.orEmpty()
-        return """{"view":"summary","sync":{"cursor":$cursor$rev,"privacyEpoch":1,"coreId":"$coreId","bootId":"boot-1"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
+        return """{"view":"summary","sync":{"cursor":$cursor$rev,"privacyEpoch":1,"coreId":"$coreId","bootId":"$bootId"},"bots":[${bots.joinToString(",")}],"tasks":[],"approvals":[${approvals.joinToString(",")}],"routines":[],"occurrences":[],"memories":[],"devices":[],"onlineDevices":[],"delegations":[],"journal":[]}"""
     }
 
     private fun bot(id: String, name: String, unread: Int = 0) =
         """{"id":"$id","name":"$name","version":1,"read_seq":0,"unread_count":$unread,"last_message":"hi"}"""
 
-    private fun approval(id: String, hash: String, botId: String = "bot-1") =
-        """{"id":"$id","argument_hash":"$hash","expires_at":0,"tool_name":"device.exec","arguments_json":"{}","authorization_snapshot_json":"{}","bot_id":"$botId","conversation_id":"c1","task_id":"t1","call_id":"call-1"}"""
+    private fun approval(id: String, hash: String, botId: String = "bot-1", externalGroup: Int = 0) =
+        """{"id":"$id","argument_hash":"$hash","external_group":$externalGroup,"expires_at":0,"tool_name":"device.exec","arguments_json":"{}","authorization_snapshot_json":"{}","bot_id":"$botId","conversation_id":"c1","task_id":"t1","call_id":"call-1"}"""
 
     private fun message(id: String, seq: Long, role: String, content: String) =
         """{"id":"$id","bot_id":"bot-1","seq":$seq,"role":"$role","kind":"message","content":"$content"}"""
@@ -662,6 +679,112 @@ class RepositoryTest {
     }
 
     @Test
+    fun `the open bot still announces new approvals once but suppresses ordinary replies`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            val pending = listOf(approval("a1", "h1"))
+            for (unread in 1..2) {
+                val bots = listOf(bot("bot-1", "Ada", unread), bot("bot-2", "Beta", unread))
+                fixture.enqueue(json(stateBody(bots = bots, approvals = pending)))
+                repo.retry()
+                notifier.awaitReplies(unread)
+            }
+            assertEquals(listOf("bot-1" to "NexBot"), notifier.approvals.toList())
+            assertEquals(listOf("bot-2", "bot-2"), notifier.replies.map { it.id })
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `only the open bot loses its notification when its last local approval disappears`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            notifier.cancelledBots.clear() // Opening the conversation clears its previous notification.
+
+            // A third bot's reply comes after approval handling, unlike the state flow update.
+            suspend fun snapshot(unread: Int, vararg pending: String) {
+                val bots = listOf(bot("bot-1", "Ada"), bot("bot-2", "Beta"), bot("bot-3", "Gamma", unread))
+                fixture.enqueue(json(stateBody(bots = bots, approvals = pending.toList())))
+                repo.retry()
+                notifier.awaitReplies(unread)
+            }
+
+            val first = approval("a1", "h1")
+            val second = approval("a2", "h2")
+            val replacement = approval("a3", "h3")
+            val otherBot = approval("a4", "h4", "bot-2")
+            val external = approval("a5", "h5", externalGroup = 1)
+            snapshot(1, first, second, otherBot, external)
+            assertEquals(listOf("bot-1", "bot-2"), notifier.approvals.map { it.first })
+            snapshot(2, second, external)
+            assertTrue(notifier.cancelledBots.isEmpty()) // One remains and bot-2 is not open.
+
+            snapshot(3, replacement, external)
+            assertEquals(listOf("bot-1", "bot-2", "bot-1"), notifier.approvals.map { it.first })
+            assertTrue(notifier.cancelledBots.isEmpty())
+
+            snapshot(4, external)
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+            snapshot(5)
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `turning off notifications does not strand an open bot approval`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            notifier.cancelledBots.clear()
+            val bots = listOf(bot("bot-1", "Ada"))
+            fixture.enqueue(json(stateBody(bots = bots, approvals = listOf(approval("a1", "h1")))))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.approvals.isEmpty()) delay(5) }
+
+            repo.setCliNotificationsEnabled(false)
+            fixture.enqueue(json(stateBody(bots = bots)))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.cancelledBots.isEmpty()) delay(5) }
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `the seed snapshot after a Core restart can retire an open bot approval without replaying it`() = runBlocking {
+        val notifier = RecordingNotifier()
+        val repo = readyRepo(notifier)
+        try {
+            repo.setActiveNotificationTarget(Repository.NotificationTarget.Bot("bot-1"))
+            notifier.cancelledBots.clear()
+            val bots = listOf(bot("bot-1", "Ada"))
+            val pending = listOf(approval("a1", "h1"))
+            fixture.enqueue(json(stateBody(bots = bots, approvals = pending)))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.approvals.isEmpty()) delay(5) }
+
+            // A new boot invalidates the baseline and schedules a second snapshot to seed it.
+            fixture.enqueue(json(stateBody(bots = bots, approvals = pending, bootId = "boot-2")))
+            fixture.enqueue(json(stateBody(bots = bots, bootId = "boot-2")))
+            repo.retry()
+            withTimeout(5_000) { while (notifier.cancelledBots.isEmpty()) delay(5) }
+            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+            assertEquals(listOf("bot-1" to "NexBot"), notifier.approvals.toList())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
     fun `Bot replies propagate Core urgency and only notification titles reach the notifier`() = runBlocking {
         val notifier = RecordingNotifier()
         val repo = readyRepo(notifier)
@@ -683,6 +806,129 @@ class RepositoryTest {
             assertEquals(listOf("bot-3" to "账本", "bot-4" to "NexBot"), notifier.approvals.toList())
         } finally {
             repo.close()
+        }
+    }
+
+    @Test
+    fun `master notification toggle stops bot approvals and replies without replaying missed history and persists per workspace`() = runBlocking {
+        val notifier = RecordingNotifier()
+        store.saved = StoredConnection(
+            origin = origin(),
+            publicCoreId = "core-1",
+            workspaceCoreId = "ws-1",
+            name = "Phone",
+            account = "owner@example.test",
+            token = "tok-1",
+            sessionId = "s1",
+            expiresAt = System.currentTimeMillis() + 3_600_000L,
+        )
+        fixture.enqueue(json(resumeBody()))
+        fixture.enqueue(json(stateBody(bots = listOf("""{"id":"bot-1","name":"助理","unread_count":0,"notification_title":"财务助理"}"""), cursor = 1, revision = 1)))
+        val repo = repository(notifier = notifier)
+        try {
+            repo.start()
+            await(repo) { it.phase == Repository.Phase.Ready && it.connected }
+            assertTrue(repo.cliNotificationsEnabled.value)
+            assertFalse(repo.isNotificationPreferenceExplicit())
+
+            // Turning the master switch OFF blocks both Bot approvals and replies/reports.
+            repo.setCliNotificationsEnabled(false)
+            assertFalse(repo.cliNotificationsEnabled.value)
+            assertTrue(repo.isNotificationPreferenceExplicit())
+            fixture.enqueue(
+                json(
+                    stateBody(
+                        bots = listOf(
+                            """{"id":"bot-1","name":"助理","unread_count":1,"notification_seq":10,"notification_title":"财务助理","notification_preview":"关闭期间的消息","notification_report":true,"notification_report_title":"财务助理 · 月度对账"}""",
+                        ),
+                        approvals = listOf(approval("a-off", "h-off", "bot-1")),
+                        cursor = 2,
+                        revision = 2,
+                    ),
+                ),
+            )
+            repo.retry()
+            await(repo) { it.approvals.any { a -> a.id == "a-off" } }
+            assertTrue(notifier.approvals.isEmpty())
+            assertTrue(notifier.replies.isEmpty())
+
+            // Re-enabling must not replay seq=10, while a newer report seq=11 uses notification_report_title and deduplicates by seq.
+            repo.setCliNotificationsEnabled(true)
+            fixture.enqueue(
+                json(
+                    stateBody(
+                        bots = listOf(
+                            """{"id":"bot-1","name":"助理","unread_count":1,"notification_seq":10,"notification_title":"财务助理","notification_preview":"关闭期间的消息"}""",
+                        ),
+                        cursor = 3,
+                        revision = 3,
+                    ),
+                ),
+            )
+            repo.retry()
+            await(repo) { it.approvals.isEmpty() }
+            assertTrue(notifier.replies.isEmpty())
+
+            fixture.enqueue(
+                json(
+                    stateBody(
+                        bots = listOf(
+                            """{"id":"bot-1","name":"助理","unread_count":1,"notification_seq":11,"notification_title":"财务助理","notification_preview":"18 笔账单核对一致","notification_urgent":false,"notification_report":true,"notification_report_title":"财务助理 · 月度对账"}""",
+                        ),
+                        cursor = 4,
+                        revision = 4,
+                    ),
+                ),
+            )
+            repo.retry()
+            notifier.awaitReplies(1)
+            assertEquals(listOf(ReplyNotice("bot-1", "财务助理 · 月度对账", "18 笔账单核对一致", false)), notifier.replies.toList())
+
+            // Internal receipt (notification_seq=0) and repeated seq=11 do not notify.
+            fixture.enqueue(
+                json(
+                    stateBody(
+                        bots = listOf(
+                            """{"id":"bot-1","name":"助理","unread_count":2,"notification_seq":0,"notification_title":"财务助理"}""",
+                        ),
+                        cursor = 5,
+                        revision = 5,
+                    ),
+                ),
+            )
+            repo.retry()
+            await(repo) { it.bots.firstOrNull()?.unreadCount == 2L }
+            assertEquals(1, notifier.replies.size)
+
+            // Persist OFF and verify restart keeps OFF for ws-1 while a different workspace ws-2 defaults ON.
+            repo.setCliNotificationsEnabled(false)
+        } finally {
+            repo.close()
+        }
+
+        fixture.enqueue(json(resumeBody()))
+        fixture.enqueue(json(stateBody(bots = emptyList(), cursor = 6, revision = 6)))
+        val restarted = repository(notifier = notifier)
+        try {
+            restarted.start()
+            await(restarted) { it.phase == Repository.Phase.Ready && it.connected }
+            assertFalse(restarted.cliNotificationsEnabled.value)
+            assertTrue(restarted.isNotificationPreferenceExplicit())
+        } finally {
+            restarted.close()
+        }
+
+        store.saved = store.saved!!.copy(workspaceCoreId = "ws-2", sessionId = "s2")
+        fixture.enqueue(json("""{"authenticated":true,"protocol":"native-v1","sessionId":"s2","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000}}"""))
+        fixture.enqueue(json(stateBody(bots = emptyList(), coreId = "ws-2", cursor = 1, revision = 1)))
+        val otherWorkspace = repository(notifier = notifier)
+        try {
+            otherWorkspace.start()
+            await(otherWorkspace) { it.phase == Repository.Phase.Ready && it.connected }
+            assertTrue(otherWorkspace.cliNotificationsEnabled.value)
+            assertFalse(otherWorkspace.isNotificationPreferenceExplicit())
+        } finally {
+            otherWorkspace.close()
         }
     }
 

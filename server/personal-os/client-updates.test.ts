@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -156,7 +156,13 @@ describe("client update routes", () => {
     expect((await fetch(`${app.origin}/api/client/installer/android/nexbot-0.2.8-debug.apk`)).status).toBe(404);
     expect((await fetch(`${app.origin}/api/client/installer/windows/NexBot-0.9.9-x64-Client-Portable.exe`)).status).not.toBe(200);
     const downloads = await (await fetch(`${app.origin}/api/client/downloads`)).json() as { windows?: unknown };
-    expect(downloads.windows).toMatchObject({ version: "0.9.9", url: `https://mirror.test/${manifest.platforms.windows.key}?signed` });
+    expect(downloads.windows).toMatchObject({ version: "0.9.9", url: `${app.origin}/api/client/installer/windows/latest` });
+    const redirect = await fetch(`${app.origin}/api/client/installer/windows/latest`, { redirect: "manual" });
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe(`https://mirror.test/${manifest.platforms.windows.key}?signed`);
+    expect(redirect.headers.get("cache-control")).toBe("no-store");
+    expect((await fetch(`${app.origin}/api/client/installer/windows/latest`, { method: "HEAD", redirect: "manual" })).status).toBe(302);
+    expect((await fetch(`${app.origin}/api/client/installer/mac/latest`, { redirect: "manual" })).status).toBe(404);
   });
 });
 
@@ -213,6 +219,8 @@ describe("windows client installer handoff", () => {
     expect(decoded).toContain("if (Get-Process -Id 4242 -ErrorAction SilentlyContinue)");
     expect(decoded).toContain(`Start-Process -FilePath '${downloaded.replace(/'/g, "''")}' -ArgumentList '/S --updated' -WorkingDirectory $env:TEMP -PassThru -ErrorAction Stop`);
     expect(decoded).toContain("$installer.WaitForExit(300000)");
+    expect(decoded).toContain('Write-UpdateLog "handoff started target=0.9.62"');
+    expect(decoded).not.toMatch(/Write-UpdateLog .*installer=|\$_\.Exception\.Message/);
     expect(decoded).toContain("taskkill.exe");
     expect(decoded).toContain("$clientExe = 'D:\\harness\\nexbot\\NexBot Client.exe'");
     expect(decoded).toContain("Start-Process -FilePath $clientExe -ArgumentList");
@@ -457,6 +465,20 @@ describe("windows client update downloads", () => {
       "stray.tmp",
     ]);
     expect(readdirSync(dir).sort()).toEqual(["NexBot-0.9.81-x64-Client-Setup.exe", "folder"]);
+  });
+
+  it("preserves the relaunch marker for the watchdog and prunes it on a later startup", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "nex-client-watchdog-"));
+    roots.push(directory);
+    const log = path.join(directory, "updater.log");
+    writeFileSync(log, "handoff test: client running");
+    const written = statSync(log).mtimeMs;
+    let now = written + 179_000;
+    const updater = new ClientUpdater({ version: "0.9.110", directory, now: () => now });
+    expect(updater.pruneDownloads()).toEqual([]);
+    expect(existsSync(log)).toBe(true);
+    now = written + 181_000;
+    expect(updater.pruneDownloads()).toEqual(["updater.log"]);
   });
 
   it("tolerates a missing downloads folder", () => {

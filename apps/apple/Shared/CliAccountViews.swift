@@ -20,8 +20,12 @@ func cliAccountEngineLabel(_ engine: CliEngine) -> String {
     }
 }
 
-func cliAccountStatusLabel(_ status: CliAccountStatus) -> (text: String, color: Color)? {
-    switch status {
+func cliAccountStatusLabel(_ account: CliAccountView) -> (text: String, color: Color)? {
+    // An API account has nothing to sign in to: its check only says what went wrong.
+    if account.api != nil, account.status != .ok, let detail = account.statusDetail {
+        return (detail, account.status == .conflict ? Theme.danger : Theme.approval)
+    }
+    return switch account.status {
     case .ok: nil
     case .unauth: ("未登录", Theme.approval)
     case .missing: ("目录缺失", Theme.approval)
@@ -51,6 +55,19 @@ func cliAccountProviderLabel(_ raw: String?) -> String? {
 func cliAccountDefaultBadge(_ acc: CliAccountView) -> String? {
     guard acc.isDefault else { return nil }
     return acc.name.trimmingCharacters(in: .whitespacesAndNewlines) == "默认" ? "当前默认" : "默认"
+}
+
+private let savedAccountsKey = "nexagent.new-session.accounts"
+
+/// The account last picked for each computer and CLI, by `<device>\n<engine>`. Absent means the computer's default.
+func savedCliAccounts() -> [String: String] {
+    (UserDefaults.standard.dictionary(forKey: savedAccountsKey) as? [String: String]) ?? [:]
+}
+
+func saveCliAccount(_ id: String?, deviceId: String, engine: CliEngine) {
+    var saved = savedCliAccounts()
+    saved["\(deviceId)\n\(engine.rawValue)"] = id
+    UserDefaults.standard.set(saved, forKey: savedAccountsKey)
 }
 
 func resolveCliAccount(_ accounts: [CliAccountView]?, engine: CliEngine, preferredId: String?) -> CliAccountView? {
@@ -123,8 +140,8 @@ struct CliAccountOptionRow: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         let defaultBadge = cliAccountDefaultBadge(account)
-        let statusBadge = cliAccountStatusLabel(account.status)
-        let hasQuota = account.weekly?.isEmpty == false
+        let statusBadge = cliAccountStatusLabel(account)
+        let hasQuota = account.api != nil || account.weekly?.isEmpty == false
         Button(action: onSelect) {
             HStack(alignment: hasQuota ? .top : .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -153,7 +170,13 @@ struct CliAccountOptionRow: View {
                                 .fixedSize()
                         }
                     }
-                    if hasQuota {
+                    if let api = account.api {
+                        Text(api.summary)
+                            .font(Theme.font(11))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if hasQuota {
                         CliAccountWeeklyQuotaView(weekly: account.weekly, compact: true)
                     }
                 }
@@ -210,22 +233,16 @@ struct AgentHarnessPicker: View {
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
 
-            let listStack = VStack(alignment: .leading, spacing: 2) {
-                ForEach(startable, id: \.self) { e in
-                    engineRow(e)
+            PopoverAdaptiveScroll(maxHeight: 300) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(startable, id: \.self) { e in
+                        engineRow(e)
+                    }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-            ViewThatFits(in: .vertical) {
-                listStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { listStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 300)
-            }
-            .frame(maxHeight: 300)
 
             if supportsAccounts {
                 Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
@@ -236,7 +253,7 @@ struct AgentHarnessPicker: View {
                     HStack(spacing: 7) {
                         Image(systemName: "key")
                             .font(.system(size: 12.5, weight: .medium))
-                        Text("管理账号…")
+                        Text("管理账号与 API…")
                             .font(Theme.font(13, weight: .medium))
                         Spacer(minLength: 0)
                     }
@@ -287,7 +304,7 @@ struct AgentHarnessPicker: View {
         let unavailableReason: String? = installed ? nil : (e == .agy && agyNeedsUpdate ? "需要更新" : missingPickable ? "未安装" : "不可用")
         let disabled = !installed && !missingPickable
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-        let statusBadge = resolved.flatMap { cliAccountStatusLabel($0.status) }
+        let statusBadge = resolved.flatMap { cliAccountStatusLabel($0) }
         let subtitle: (text: String, color: Color)? = {
             if let unavailableReason { return (unavailableReason, Theme.nexAgentMuted) }
             if let statusBadge {
@@ -372,25 +389,19 @@ struct CliAccountSwitchPopover: View {
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
 
-            let listStack = VStack(alignment: .leading, spacing: 2) {
-                ForEach(accounts) { acc in
-                    CliAccountOptionRow(account: acc, selected: activeAccountId == acc.id) {
-                        dismiss()
-                        onSelect(acc)
+            PopoverAdaptiveScroll(maxHeight: 300) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(accounts) { acc in
+                        CliAccountOptionRow(account: acc, selected: activeAccountId == acc.id) {
+                            dismiss()
+                            onSelect(acc)
+                        }
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-            .toneGlideContainer(fill: Theme.nexAgentInset, cornerRadius: ToneRadius.md)
-
-            ViewThatFits(in: .vertical) {
-                listStack.fixedSize(horizontal: false, vertical: true)
-                ScrollView { listStack }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: 300)
-            }
-            .frame(maxHeight: 300)
 
             Divider().overlay(Theme.nexAgentBorder).padding(.horizontal, 10)
             Button {
@@ -400,7 +411,7 @@ struct CliAccountSwitchPopover: View {
                 HStack(spacing: 7) {
                     Image(systemName: "key")
                         .font(.system(size: 12.5, weight: .medium))
-                    Text("管理账号…")
+                    Text("管理账号与 API…")
                         .font(Theme.font(13, weight: .medium))
                     Spacer(minLength: 0)
                 }
@@ -556,6 +567,7 @@ struct CliAccountManagerSheet: View {
         case list
         case form(engine: CliEngine, editing: CliAccountView?)
         case auth(account: CliAccountView)
+        case shell
     }
 
     @State private var accounts: [CliAccountView] = []
@@ -571,6 +583,16 @@ struct CliAccountManagerSheet: View {
     @State private var formConfigDir = ""
     @State private var formMainDir = ""
     @State private var showAdvanced = false
+    @State private var formUsesApi = false
+    @State private var formBaseUrl = ""
+    @State private var formKey = ""
+    @State private var formModel = ""
+    @State private var formTeam = false
+    @State private var support = (api: false, shell: false)
+
+    // Shell alias import
+    @State private var shellImports: [CliShellImport]?
+    @State private var shellPicked: Set<String> = []
 
     // Auth fields
     @State private var codexMethod: CliAuthMethod = .device
@@ -595,6 +617,8 @@ struct CliAccountManagerSheet: View {
             formBody(engine: engine, editing: editing)
         case .auth(let account):
             authBody(account: account)
+        case .shell:
+            shellBody
         }
     }
 
@@ -671,9 +695,10 @@ struct CliAccountManagerSheet: View {
             onSubRouteChange?(!inList)
         }
         .task {
+            if let known = try? await client.cliAccountSupport(deviceId: deviceId) { support = known }
             await refresh(probe: true)
             if let initialAuthAccountId, let found = accounts.first(where: { $0.id == initialAuthAccountId }) {
-                openAuth(found)
+                if found.api != nil { openForm(engine: found.engine, editing: found) } else { openAuth(found) }
             }
         }
         .onChange(of: model?.activeAuthFlows) { _, flows in
@@ -696,8 +721,8 @@ struct CliAccountManagerSheet: View {
         ) { target in
             Button("确认移除", role: .destructive) { Task { await remove(target) } }
             Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。")
+        } message: { target in
+            Text(target.api != nil ? "同时删除这台电脑上保存的 API Key，会话历史保留。" : "仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。")
         }
     }
 
@@ -706,6 +731,7 @@ struct CliAccountManagerSheet: View {
         case .list: "\(deviceName) · 账号"
         case .form(let engine, let editing): editing != nil ? "编辑账号" : "添加 \(cliAccountEngineLabel(engine))"
         case .auth(let account): "登录 \(account.name)"
+        case .shell: "从终端 alias 导入"
         }
     }
 
@@ -713,6 +739,11 @@ struct CliAccountManagerSheet: View {
         List {
             if let error {
                 Text(error).font(.footnote).foregroundStyle(Theme.danger)
+            }
+            if support.shell {
+                Button { Task { await openShell() } } label: {
+                    Label("从终端 alias 导入", systemImage: "terminal")
+                }
             }
             ForEach(cliAccountEngines, id: \.self) { engine in
                 let items = accounts.filter { $0.engine == engine }
@@ -751,24 +782,32 @@ struct CliAccountManagerSheet: View {
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background(Theme.nexAgentSoft, in: Capsule())
                 }
-                if acc.engine == .codex && acc.sharedHome && !acc.builtIn {
+                if acc.api != nil {
+                    Text("API").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Theme.wash, in: Capsule())
+                }
+                if acc.team == true && !acc.isDefault {
+                    Text("协作可用").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Theme.wash, in: Capsule())
+                }
+                if acc.engine == .codex && acc.sharedHome && !acc.builtIn && acc.api == nil {
                     Text("共享会话").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Theme.wash, in: Capsule())
                 }
-                if let st = cliAccountStatusLabel(acc.status) {
+                if let st = cliAccountStatusLabel(acc) {
                     Text(st.text).font(.caption2.weight(.semibold)).foregroundStyle(st.color)
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background(st.color.opacity(0.12), in: Capsule())
                 }
                 Spacer()
-                if acc.status != .ok {
+                if acc.status != .ok && acc.api == nil {
                     Button { openAuth(acc) } label: {
                         Text("登录")
                             .font(Theme.font(11.5, weight: .semibold))
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.primaryForeground)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(Theme.ink, in: Capsule())
+                            .background(Theme.primary, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -776,7 +815,9 @@ struct CliAccountManagerSheet: View {
                     if !acc.isDefault {
                         Button("设为默认") { Task { await setDefault(acc) } }
                     }
-                    Button(acc.status == .ok ? "重新登录" : "登录") { openAuth(acc) }
+                    if acc.api == nil {
+                        Button(acc.status == .ok ? "重新登录" : "登录") { openAuth(acc) }
+                    }
                     Button("编辑") { openForm(engine: acc.engine, editing: acc) }
                     if !acc.builtIn {
                         Button("移除", role: .destructive) { removeTarget = acc }
@@ -788,10 +829,15 @@ struct CliAccountManagerSheet: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             }
-            if let detail = acc.statusDetail ?? (acc.dirLabel.isEmpty ? nil : acc.dirLabel) {
-                Text(detail).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+            if let api = acc.api {
+                Text(api.keyHint.isEmpty ? api.summary : "\(api.summary) · Key …\(api.keyHint)")
+                    .font(.caption).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
+            } else {
+                if let detail = acc.statusDetail ?? (acc.dirLabel.isEmpty ? nil : acc.dirLabel) {
+                    Text(detail).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                }
+                CliAccountWeeklyQuotaView(weekly: acc.weekly)
             }
-            CliAccountWeeklyQuotaView(weekly: acc.weekly)
         }
         .padding(.vertical, 3)
     }
@@ -801,11 +847,36 @@ struct CliAccountManagerSheet: View {
             if let error {
                 Text(error).font(.footnote).foregroundStyle(Theme.danger)
             }
-            TextField("名称", text: $formName, prompt: Text("如：工作、个人"))
-            if engine == .codex && editing?.builtIn != true {
+            if editing == nil && support.api && engine != .agy {
+                Picker("账号类型", selection: $formUsesApi) {
+                    Text("原生登录").tag(false)
+                    Text("API 配置").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            TextField("名称", text: $formName, prompt: Text(formUsesApi ? "如：GLM、公司中转" : "如：工作、个人"))
+            if formUsesApi {
+                TextField("接口地址", text: $formBaseUrl, prompt: Text(engine == .codex ? "https://api.example.com/v1" : "https://api.example.com"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                SecureField("API Key", text: $formKey, prompt: Text(savedKeyPrompt(editing)))
+                TextField("默认模型", text: $formModel, prompt: Text("选填"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+            }
+            if support.api && editing?.isDefault != true {
+                Toggle("允许协作使用", isOn: $formTeam)
+            }
+            if engine == .codex && !formUsesApi && editing?.builtIn != true {
                 Toggle("共享会话历史", isOn: $formSharedHome)
             }
-            if editing?.builtIn != true {
+            if !formUsesApi && editing?.builtIn != true {
                 DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
                     TextField(engine == .codex ? (formSharedHome ? "凭证目录" : "CODEX_HOME") : "配置目录", text: $formConfigDir, prompt: Text("留空自动管理"))
                     if engine == .codex && formSharedHome {
@@ -907,9 +978,124 @@ struct CliAccountManagerSheet: View {
         .formStyle(.grouped)
     }
 
+    private var shellBody: some View {
+        List {
+            if let error {
+                Text(error).font(.footnote).foregroundStyle(Theme.danger)
+            }
+            if let shellImports {
+                if shellImports.isEmpty {
+                    Text("没有找到带接口地址和 Key 的 alias").font(.footnote).foregroundStyle(Theme.muted)
+                }
+                ForEach(shellImports) { entry in
+                    Toggle(isOn: Binding(
+                        get: { entry.added || shellPicked.contains(entry.id) },
+                        set: { if $0 { shellPicked.insert(entry.id) } else { shellPicked.remove(entry.id) } }
+                    )) {
+                        HStack(spacing: 10) {
+                            AgentEngineIcon(engine: entry.engine, tone: .idle, size: 20, showStatusDot: false)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.added ? "\(entry.name) · 已添加" : entry.name).font(.subheadline.weight(.medium))
+                                Text(entry.keyHint.isEmpty ? entry.api.summary : "\(entry.api.summary) · Key …\(entry.keyHint)")
+                                    .font(.caption).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                    }
+                    .disabled(entry.added || busy)
+                }
+                if !shellImports.isEmpty {
+                    Button(busy ? "导入中…" : shellPicked.isEmpty ? "导入" : "导入 \(shellPicked.count) 个") {
+                        Task { await importShell() }
+                    }
+                    .disabled(busy || shellPicked.isEmpty)
+                }
+            } else {
+                Text("正在读取终端配置…").font(.footnote).foregroundStyle(Theme.muted)
+            }
+        }
+    }
+
+    private func openShell() async {
+        error = nil
+        shellImports = nil
+        shellPicked = []
+        route = .shell
+        do {
+            let found = try await client.cliScanShellAccounts(deviceId: deviceId)
+            shellPicked = Set(found.filter { !$0.added }.map(\.id))
+            shellImports = found
+        } catch {
+            shellImports = []
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func importShell() async {
+        busy = true; defer { busy = false }
+        do {
+            let next = try await client.cliImportShellAccounts(deviceId: deviceId, ids: Array(shellPicked))
+            accounts = next
+            onAccountsChange?(next)
+            error = nil
+            route = .list
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func savedKeyPrompt(_ editing: CliAccountView?) -> String {
+        guard let api = editing?.api else { return "sk-..." }
+        return api.keyHint.isEmpty ? "已保存，留空不改" : "已保存 …\(api.keyHint)，留空不改"
+    }
+
+    /// Adds a missing scheme for a bare domain host and drops the request path a copied address ends with; the CLIs add their own.
+    private func tidiedBaseUrl(_ raw: String, engine: CliEngine) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.wholeMatch(of: #/^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}(?::\d+)?(?:\/\S*)?$/#) != nil {
+            value = "https://" + value
+        }
+        value = value.replacing(#/\/(chat\/completions|messages|models)\/?$/#.ignoresCase(), with: "")
+        if engine == .claude { value = value.replacing(#/\/v1\/?$/#.ignoresCase(), with: "") }
+        return value
+    }
+
+    private func apiUrlProblem(_ raw: String) -> String? {
+        guard !raw.isEmpty else { return "请填写接口地址" }
+        guard raw.firstMatch(of: #/[\s&|<>^%!"\r\n]/#) == nil else {
+            return "接口地址包含不支持的字符"
+        }
+        guard let components = URLComponents(string: raw),
+              let url = components.url,
+              let scheme = url.scheme?.lowercased(),
+              let host = (components.host ?? url.host())?.lowercased(),
+              !host.isEmpty else {
+            return "接口地址格式无效，须以 https:// 开头"
+        }
+        let isLocalhost = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        guard scheme == "https" || (scheme == "http" && isLocalhost) else {
+            return "接口地址须以 https:// 开头（本地可用 http://localhost）"
+        }
+        guard components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil,
+              !raw.contains("?"), !raw.contains("#") else {
+            return "接口地址不能包含账号、查询参数或 #"
+        }
+        guard url.absoluteString.firstMatch(of: #/[\s&|<>^%!"\r\n]/#) == nil else {
+            return "接口地址包含不支持的字符"
+        }
+        return nil
+    }
+
     private func openForm(engine: CliEngine, editing: CliAccountView?) {
         error = nil
         formName = editing?.name ?? ""
+        formUsesApi = editing?.api != nil
+        formBaseUrl = editing?.api?.baseUrl ?? ""
+        formKey = ""
+        formModel = editing?.api?.model ?? ""
+        formTeam = editing?.team == true
         formSharedHome = editing?.sharedHome ?? (engine == .codex)
         formConfigDir = ""
         formMainDir = ""
@@ -941,19 +1127,44 @@ struct CliAccountManagerSheet: View {
     }
 
     private func saveForm(engine: CliEngine, editing: CliAccountView?) async {
+        let usesApi = formUsesApi && engine != .agy
+        let key = formKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = formModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if usesApi {
+            formBaseUrl = tidiedBaseUrl(formBaseUrl, engine: engine)
+            if let urlProblem = apiUrlProblem(formBaseUrl) {
+                error = urlProblem
+                return
+            }
+            guard !key.isEmpty || editing?.api != nil else {
+                error = "请填写 API Key"
+                return
+            }
+            if !key.isEmpty && !key.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7e }) {
+                error = "API Key 仅支持英文可见字符，不能包含空白"
+                return
+            }
+            if !model.isEmpty && model.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._:/\-\[\]]{0,199}/#) == nil {
+                error = "默认模型名称格式无效"
+                return
+            }
+        }
         busy = true; defer { busy = false }
         let input = CliAccountUpsertInput(
             id: editing?.id,
             engine: engine,
             name: formName.trimmingCharacters(in: .whitespacesAndNewlines),
-            sharedHome: engine == .codex ? formSharedHome : nil,
+            sharedHome: engine == .codex && !usesApi ? formSharedHome : nil,
             configDir: formConfigDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-            mainDir: engine == .codex ? formMainDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
+            mainDir: engine == .codex ? formMainDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
+            api: usesApi ? CliAccountApiInput(baseUrl: formBaseUrl, key: key.nilIfEmpty, model: model) : nil,
+            team: support.api && editing?.isDefault != true ? formTeam : nil
         )
         do {
             let saved = try await client.cliUpsertAccount(deviceId: deviceId, input: input)
+            formKey = ""
             await refresh(probe: false)
-            if editing == nil && saved.status != .ok { openAuth(saved) } else { route = .list }
+            if editing == nil && saved.api == nil && saved.status != .ok { openAuth(saved) } else { route = .list }
         } catch {
             self.error = error.localizedDescription
         }
@@ -963,6 +1174,7 @@ struct CliAccountManagerSheet: View {
         busy = true; defer { busy = false }
         do {
             try await client.cliSetDefaultAccount(deviceId: deviceId, id: acc.id)
+            saveCliAccount(nil, deviceId: deviceId, engine: acc.engine)
             await refresh(probe: false)
         } catch { self.error = error.localizedDescription }
     }
@@ -1185,6 +1397,7 @@ struct AgentInspectorAccountRow: View {
 }
 
 enum DeviceManageTab: String, CaseIterable, Hashable {
+    case nexbot
     case harnesses
     case accounts
 }
@@ -1201,22 +1414,41 @@ struct DeviceManageSheet: View {
     let client: CoreClient
     let deviceId: String
     let deviceName: String
+    var platform: String = "unknown"
+    var osLabel: String? = nil
+    var online: Bool = true
     var isCurrentDevice: Bool = false
+    var initialNexBot: DeviceNexBotInfo? = nil
     let initialTab: DeviceManageTab
 
     @Environment(\.dismiss) private var dismiss
 
     private enum HarnessNotice: Equatable {
-        case latest
+        case unchanged
+        case installed
         case upgraded(version: String?)
         case error(message: String, output: String?)
     }
 
     @State private var tab: DeviceManageTab
+    @State private var nexbot: DeviceNexBotInfo?
+    @State private var nexbotLoading = false
+    @State private var nexbotError: String?
+    @State private var confirmNexBotUpgrade = false
+    @State private var confirmRepairFor: String?
+    private var repairFor: String? {
+        guard nexbot?.installKind == "windows-client", let up = nexbot?.upgrade,
+              up.phase == "failed", up.canRepairDefaultProfile == true else { return nil }
+        return up.requestId
+    }
+    @State private var nexbotStarting = false
+    @State private var nexbotLogExpanded = false
     @State private var harnesses: [CliHarnessStatus] = []
     @State private var harnessLoaded = false
     @State private var harnessLoading = false
     @State private var harnessError: String?
+    @State private var confirmInstall: CliEngine?
+    @State private var installing: CliEngine?
     @State private var upgrading: Set<CliEngine> = []
     @State private var notices: [CliEngine: HarnessNotice] = [:]
     @State private var expandedLogs: Set<CliEngine> = []
@@ -1227,20 +1459,60 @@ struct DeviceManageSheet: View {
         client: CoreClient,
         deviceId: String,
         deviceName: String,
+        platform: String = "unknown",
+        osLabel: String? = nil,
+        online: Bool = true,
         isCurrentDevice: Bool = false,
+        initialNexBot: DeviceNexBotInfo? = nil,
         initialTab: DeviceManageTab
     ) {
         self.client = client
         self.deviceId = deviceId
         self.deviceName = deviceName
+        self.platform = platform
+        self.osLabel = osLabel
+        self.online = online
         self.isCurrentDevice = isCurrentDevice
+        self.initialNexBot = initialNexBot
         self.initialTab = initialTab
         _tab = State(initialValue: initialTab)
+        _nexbot = State(initialValue: initialNexBot)
     }
 
-    private var anyUpgrading: Bool { !upgrading.isEmpty }
+    private var nexbotUpgrading: Bool { nexbotStarting || nexbot?.isUpgrading == true }
+    private var harnessBusy: Bool { installing != nil || !upgrading.isEmpty }
     private var upgradingWithRunning: Bool {
         harnesses.contains { upgrading.contains($0.engine) && $0.running > 0 }
+    }
+
+    private var installKindLabel: String {
+        switch nexbot?.installKind {
+        case "windows-client": "Windows 客户端"
+        case "mac-app": "macOS 客户端"
+        case "linux-node": "Linux 节点"
+        case "core-host": "Core 主机"
+        default:
+            switch platform {
+            case "windows": "Windows 客户端"
+            case "macos": "macOS 客户端"
+            case "linux": "Linux 节点"
+            default: "NexBot"
+            }
+        }
+    }
+
+    private func runtimeModeLabel(_ info: DeviceNexBotInfo) -> String? {
+        if info.installKind == "core-host" || info.runtimeMode == "core" { return "Core 服务" }
+        if info.serviceScope == "system" { return "systemd (系统服务)" }
+        if info.serviceScope == "user" { return "systemd (用户服务)" }
+        if info.runtimeMode == "daemon" {
+            if info.guiAttached == true { return "后台服务 · 界面已连接" }
+            if info.guiAttached == false { return "仅后台服务运行" }
+            return "后台服务"
+        }
+        if info.runtimeMode == "service" { return "后台服务" }
+        if info.runtimeMode == "app" { return "客户端应用" }
+        return nil
     }
 
     var body: some View {
@@ -1248,6 +1520,7 @@ struct DeviceManageSheet: View {
             VStack(spacing: 0) {
                 if !accountInSub {
                     Picker("", selection: $tab) {
+                        Text("NexBot").tag(DeviceManageTab.nexbot)
                         Text("Harness 管理").tag(DeviceManageTab.harnesses)
                         Text("账号管理").tag(DeviceManageTab.accounts)
                     }
@@ -1257,7 +1530,9 @@ struct DeviceManageSheet: View {
                     .padding(.vertical, 10)
                     Divider()
                 }
-                if tab == .harnesses {
+                if tab == .nexbot {
+                    nexbotView
+                } else if tab == .harnesses {
                     harnessList
                 } else {
                     CliAccountManagerSheet(
@@ -1278,12 +1553,14 @@ struct DeviceManageSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
-                        .disabled(anyUpgrading)
+                        .disabled(harnessBusy)
                 }
                 if !accountInSub {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            if tab == .harnesses {
+                            if tab == .nexbot {
+                                Task { await loadNexBot(refresh: true) }
+                            } else if tab == .harnesses {
                                 Task { await loadHarnesses(refresh: true) }
                             } else {
                                 accountRefreshToken += 1
@@ -1291,7 +1568,10 @@ struct DeviceManageSheet: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
-                        .disabled(tab == .harnesses && (harnessLoading || anyUpgrading))
+                        .disabled(
+                            (tab == .harnesses && (harnessLoading || harnessBusy))
+                            || (tab == .nexbot && (nexbotLoading || nexbotStarting))
+                        )
                     }
                 }
             }
@@ -1299,17 +1579,260 @@ struct DeviceManageSheet: View {
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 480)
         #endif
-        .interactiveDismissDisabled(anyUpgrading)
+        .interactiveDismissDisabled(harnessBusy)
+        .alert(
+            "安装运行工具",
+            isPresented: Binding(get: { confirmInstall != nil }, set: { if !$0 { confirmInstall = nil } }),
+            presenting: confirmInstall
+        ) { engine in
+            Button("取消", role: .cancel) {}
+            Button("确认安装") { Task { await performInstall(engine) } }
+        } message: { engine in
+            Text("在「\(deviceName)」上安装 \(cliAccountEngineLabel(engine))？")
+        }
+        .alert(
+            confirmRepairFor == nil ? "后台升级 NexBot" : "修复安装登记并升级",
+            isPresented: $confirmNexBotUpgrade
+        ) {
+            Button("取消", role: .cancel) {}
+            Button(confirmRepairFor == nil ? "确认升级" : "仅用默认目录，修复并升级") {
+                let confirmed = confirmRepairFor
+                Task { await performNexBotUpgrade(confirmed: confirmed) }
+            }
+        } message: {
+            if confirmRepairFor != nil {
+                Text("「\(deviceName)」上的 NexBot 是否一直只用默认数据目录？如用过 --profile 指定其他目录或不确定，请取消。")
+            } else if let cur = nexbot?.version, !cur.isEmpty, let latest = nexbot?.latestVersion, !latest.isEmpty {
+                Text("在「\(deviceName)」后台将 NexBot 从 \(DevicePresentation.formatNexBotVersion(cur)) 升级至 \(DevicePresentation.formatNexBotVersion(latest))？升级后服务将自动重启，运行中的 Agent 终端不受影响。")
+            } else {
+                Text("在「\(deviceName)」后台升级 NexBot？升级后服务将自动重启，运行中的 Agent 终端不受影响。")
+            }
+        }
         .task {
-            if tab == .harnesses && !harnessLoaded {
+            if tab == .nexbot {
+                await loadNexBot(refresh: false)
+            } else if tab == .harnesses && !harnessLoaded {
                 await loadHarnesses(refresh: false)
+            }
+        }
+        .task(id: "\(tab.rawValue):\(nexbot?.upgrade?.phase ?? "")") {
+            guard tab == .nexbot, nexbot?.isUpgrading == true else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                if Task.isCancelled { break }
+                if let latest = try? await client.deviceNexBotStatus(deviceID: deviceId, refresh: false) {
+                    nexbot = latest
+                    if !latest.isUpgrading { break }
+                }
             }
         }
         .onChange(of: tab) { _, next in
             if next != .accounts { accountInSub = false }
-            if next == .harnesses && !harnessLoaded && !harnessLoading {
+            if next == .nexbot && nexbot == nil && !nexbotLoading {
+                Task { await loadNexBot(refresh: false) }
+            } else if next == .harnesses && !harnessLoaded && !harnessLoading {
                 Task { await loadHarnesses(refresh: false) }
             }
+        }
+    }
+
+    private var nexbotView: some View {
+        List {
+            if let nexbotError {
+                Text(nexbotError)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.danger)
+            }
+            if nexbot == nil && nexbotLoading && nexbotError == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取 NexBot 信息…")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                }
+            } else if let info = nexbot {
+                let up = info.upgrade
+                let phaseText = DevicePresentation.nexBotUpgradePhaseText(info)
+                let versionSummary: String = {
+                    let cur = DevicePresentation.formatNexBotVersion(info.version)
+                    if info.updateAvailable == true, let latest = info.latestVersion, !latest.isEmpty {
+                        return "\(cur) → \(DevicePresentation.formatNexBotVersion(latest))"
+                    }
+                    return cur
+                }()
+
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "shippingbox")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Theme.brand)
+                                .frame(width: 28, height: 28)
+                                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("NexBot")
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Theme.foreground)
+                                    Text(installKindLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Theme.muted)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Theme.wash, in: Capsule())
+                                }
+                                Text(versionSummary)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(Theme.muted)
+                            }
+                            Spacer()
+                            if nexbotUpgrading {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text(phaseText ?? "升级中…")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.muted)
+                                        .monospacedDigit()
+                                }
+                            } else if up?.phase == "succeeded" {
+                                let label = up?.targetVersion.flatMap { $0.isEmpty ? nil : DevicePresentation.formatNexBotVersion($0) }
+                                Label(label.map { "已升级至 \($0)" } ?? "已升级", systemImage: "checkmark")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.success)
+                            } else if info.updateAvailable == false, let v = info.version, !v.isEmpty {
+                                Label("已是最新", systemImage: "checkmark")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.success)
+                            } else if info.canRemoteUpgrade != true {
+                                Text(info.cannotUpgradeReason ?? (online ? "手动更新" : "设备离线"))
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                                    .multilineTextAlignment(.trailing)
+                            } else {
+                                Button(repairFor != nil ? "修复并升级" : up?.phase == "failed" ? "重试升级" : (info.updateAvailable == true ? "后台升级" : "检查并升级")) {
+                                    confirmRepairFor = repairFor
+                                    confirmNexBotUpgrade = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(nexbotLoading)
+                            }
+                        }
+
+                        if up?.phase == "downloading", let progress = up?.progress {
+                            ProgressView(value: max(0, min(1, progress)))
+                                .tint(Theme.brand)
+                        }
+
+                        if up?.phase == "failed", let errMsg = up?.error, !errMsg.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text(errMsg)
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.danger)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    if let output = up?.output, !output.isEmpty {
+                                        Button(nexbotLogExpanded ? "收起日志" : "查看日志") {
+                                            nexbotLogExpanded.toggle()
+                                        }
+                                        .font(.caption2.weight(.semibold))
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(Theme.danger)
+                                    }
+                                }
+                                if nexbotLogExpanded, let output = up?.output, !output.isEmpty {
+                                    Text(output)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Theme.foreground)
+                                        .textSelection(.enabled)
+                                        .padding(8)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                            }
+                            .padding(8)
+                            .background(Theme.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Section {
+                    nexbotFactRow("当前版本", value: DevicePresentation.formatNexBotVersion(info.version), mono: true)
+                    nexbotFactRow(
+                        "最新版本",
+                        value: info.latestVersion.flatMap { !$0.isEmpty ? (info.updateAvailable == false ? "\(DevicePresentation.formatNexBotVersion($0))（已是最新）" : DevicePresentation.formatNexBotVersion($0)) : nil } ?? "—",
+                        mono: true
+                    )
+                    nexbotFactRow("安装类型", value: installKindLabel)
+                    if let mode = runtimeModeLabel(info) {
+                        nexbotFactRow("运行方式", value: mode)
+                    }
+                    if let osLabel, !osLabel.isEmpty {
+                        nexbotFactRow("系统环境", value: osLabel)
+                    }
+                    if let unit = info.serviceUnit, !unit.isEmpty {
+                        nexbotFactRow("服务单元", value: unit, mono: true)
+                    }
+                }
+
+                if info.updateAvailable == true, let notes = info.releaseNotes, !notes.isEmpty {
+                    Section("更新内容") {
+                        Text(notes)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.foreground)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    private func nexbotFactRow(_ title: String, value: String, mono: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title)
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(mono ? .system(.footnote, design: .monospaced) : .footnote)
+                .foregroundStyle(Theme.foreground)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func loadNexBot(refresh: Bool) async {
+        nexbotLoading = true
+        nexbotError = nil
+        defer { nexbotLoading = false }
+        do {
+            nexbot = try await client.deviceNexBotStatus(deviceID: deviceId, refresh: refresh)
+        } catch let err as CoreError {
+            nexbotError = err.message
+        } catch {
+            nexbotError = error.localizedDescription
+        }
+    }
+
+    private func performNexBotUpgrade(confirmed: String?) async {
+        guard !nexbotUpgrading, !nexbotLoading else { return }
+        guard confirmed == repairFor else {
+            nexbotError = "升级状态已变化，请刷新后重试"
+            return
+        }
+        nexbotStarting = true
+        nexbotError = nil
+        nexbotLogExpanded = false
+        defer { nexbotStarting = false }
+        do {
+            let res = try await client.upgradeDeviceNexBot(deviceID: deviceId, confirmDefaultProfileFor: confirmed)
+            if let info = res.nexbot {
+                nexbot = info
+            }
+        } catch let err as CoreError {
+            nexbotError = err.message
+        } catch {
+            nexbotError = error.localizedDescription
         }
     }
 
@@ -1371,10 +1894,29 @@ struct DeviceManageSheet: View {
                         .foregroundStyle(Theme.muted)
                 }
                 Spacer()
-                if !item.installed {
-                    Text("未安装")
+                if installing == item.engine {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("安装中…").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                } else if !item.installed && item.canInstall == true {
+                    let isRetry: Bool = if case .error = notice { true } else { false }
+                    Button { confirmInstall = item.engine } label: {
+                        Label(isRetry ? "重试" : "安装", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(harnessBusy || harnessLoading)
+                } else if !item.installed && item.engine == .zcode, let url = URL(string: "https://zcode.z.ai/cn/docs/install") {
+                    Link("手动安装", destination: url).font(.caption)
+                } else if !item.installed {
+                    Text(item.canInstall == nil ? "请更新设备端" : "手动安装")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
+                } else if case .installed = notice {
+                    Label("已安装", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.success)
                 } else if !item.canUpgrade {
                     Text("手动更新")
                         .font(.caption)
@@ -1386,20 +1928,23 @@ struct DeviceManageSheet: View {
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
                     }
-                } else if case .latest = notice {
-                    Label("已是最新", systemImage: "checkmark")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.success)
+                } else if case .unchanged = notice {
+                    Text("版本未变").font(.caption).foregroundStyle(Theme.muted)
                 } else if case .upgraded(let v) = notice {
                     let label = v.flatMap { $0.isEmpty ? nil : ($0.lowercased().hasPrefix("v") ? $0 : "v\($0)") }
                     Label(label.map { "已升级至 \($0)" } ?? "已升级", systemImage: "checkmark")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.success)
+                } else if item.updateAvailable == false {
+                    Label("已是最新", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.success)
                 } else {
                     let isRetry: Bool = if case .error = notice { true } else { false }
-                    Button(isRetry ? "重试" : "升级") {
+                    Button(isRetry ? "重试" : (item.updateAvailable == true ? "升级" : "检查并升级")) {
                         Task { await performUpgrade(item.engine) }
                     }
+                    .disabled(installing != nil || harnessLoading)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
@@ -1455,27 +2000,47 @@ struct DeviceManageSheet: View {
         }
     }
 
+    private func performInstall(_ engine: CliEngine) async {
+        guard !harnessBusy, !harnessLoading else { return }
+        installing = engine
+        notices.removeValue(forKey: engine)
+        defer { installing = nil }
+        do {
+            let installed = try await client.cliInstallHarness(deviceId: deviceId, engine: engine)
+            harnesses = harnesses.map { $0.engine == engine ? installed : $0 }
+            notices[engine] = .installed
+        } catch {
+            notices[engine] = .error(message: error.localizedDescription, output: nil)
+        }
+    }
+
     private func performUpgrade(_ engine: CliEngine) async {
-        guard !upgrading.contains(engine) else { return }
+        guard installing == nil, !upgrading.contains(engine) else { return }
         upgrading.insert(engine)
         notices.removeValue(forKey: engine)
         defer { upgrading.remove(engine) }
         do {
             let res = try await client.cliUpgradeHarness(deviceId: deviceId, engine: engine)
-            if res.ok {
+            if let version = res.version {
                 harnesses = harnesses.map { item in
                     guard item.engine == engine else { return item }
                     return CliHarnessStatus(
                         engine: item.engine,
                         installed: true,
-                        version: res.version ?? item.version,
+                        version: version,
+                        canInstall: item.canInstall,
                         canUpgrade: item.canUpgrade,
+                        updateAvailable: res.current == true ? false : nil,
                         running: item.running
                     )
                 }
-                notices[engine] = res.upgraded ? .upgraded(version: res.version) : .latest
-            } else {
+            }
+            if !res.ok {
                 notices[engine] = .error(message: res.error ?? "升级失败", output: res.output)
+            } else if res.upgraded, let previous = res.previousVersion, let version = res.version, previous != version {
+                notices[engine] = .upgraded(version: version)
+            } else if res.current != true {
+                notices[engine] = .unchanged
             }
         } catch let err as CoreError {
             notices[engine] = .error(message: err.message, output: nil)

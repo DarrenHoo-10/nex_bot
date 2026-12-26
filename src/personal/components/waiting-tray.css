@@ -1,0 +1,201 @@
+/* Mobile "等你处理" floating tray & transient status line above the bottom switcher.
+   Only active at phone widths (<= 720px). Uses existing theme variables exclusively. */
+
+.waiting-tray,
+.waiting-tray-say {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  /* Spec §4.1: phone Bot list drops selected white box & border, keeping only :active feedback */
+  .rk-workspace .contact-item.is-selected,
+  .rk-workspace[data-dark="1"] .contact-item.is-selected {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  .rk-workspace .contact-item:active {
+    background: var(--sidebar-accent);
+  }
+  .rk-workspace .contact-item-heading strong {
+    font-size: 15px;
+    line-height: 21px;
+    font-weight: 500;
+  }
+  .rk-workspace .contact-item-preview {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .workspace-bottom-dock {
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 24px 14px calc(18px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Extra list bottom clearance only while the tray is shown */
+  .nex-app-shell[data-waiting-tray="1"] .contact-sidebar .contact-groups,
+  .nex-app-shell[data-waiting-tray="1"] .na-stage .cli-app .cli-list {
+    padding-bottom: calc(168px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .waiting-tray {
+    pointer-events: auto;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 14px 10px 12px;
+    border: 0;
+    border-radius: 20px;
+    background: var(--card);
+    color: var(--foreground);
+    box-shadow: var(--floating-shadow);
+    text-align: left;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    animation: waiting-tray-in 280ms cubic-bezier(.2, .9, .3, 1.1) both;
+    transition: transform 120ms ease, opacity 200ms ease;
+  }
+
+  .waiting-tray:active {
+    transform: scale(0.985);
+  }
+
+  .waiting-tray:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+
+  .waiting-tray.is-exiting {
+    opacity: 0;
+    pointer-events: none;
+    animation: none;
+  }
+
+  .waiting-tray[data-disconnected="1"] .waiting-tray-avatar {
+    filter: saturate(0.25);
+  }
+
+  .waiting-tray-avatar {
+    flex: none;
+    width: 38px;
+    height: 38px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .waiting-tray-avatar .workspace-tab-plush {
+    --tab-plush-size: 38px;
+  }
+
+  .waiting-tray-copy {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .waiting-tray-who {
+    display: block;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 400;
+    color: var(--muted-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .waiting-tray-line {
+    display: block;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 500;
+    color: var(--foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .waiting-tray-count {
+    flex: none;
+    min-width: 24px;
+    height: 24px;
+    border-radius: 12px;
+    padding: 0 8px;
+    background: var(--waiting-count-bg);
+    color: var(--warning);
+    font-size: 13px;
+    line-height: 24px;
+    font-weight: 600;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .waiting-tray-say {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--muted-foreground);
+    animation: waiting-say-in 240ms ease both;
+  }
+
+  .waiting-tray-say-btn {
+    min-height: 44px;
+    padding: 0 12px;
+    border: 0;
+    background: transparent;
+    color: var(--muted-foreground);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .waiting-tray-say-btn:active {
+    opacity: 0.7;
+  }
+
+  .waiting-tray-say-text {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 0 12px;
+  }
+}
+
+@keyframes waiting-tray-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes waiting-say-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .waiting-tray {
+    animation-name: waiting-say-in;
+    animation-duration: 200ms;
+    transition: opacity 200ms ease;
+  }
+  .waiting-tray:active {
+    transform: none;
+  }
+}

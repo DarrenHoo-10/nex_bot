@@ -25,7 +25,7 @@ struct MenuBarContent: View {
             let approvals = workspace.approvals
             Text(approvals.isEmpty ? "没有待批准的操作" : "待批准 \(approvals.count) 项")
             ForEach(approvals) { approval in
-                Button("\(workspace.bot(approval.botID)?.name ?? "Agent") · \(approval.title)") {
+                Button("\(workspace.bot(approval.botID)?.name ?? "助手") · \(approval.title)") {
                     if approval.isExternalGroup, let rootID = approval.rootConversationID {
                         let targetBotID = approval.rootBotID
                         ui.openTopic(botID: targetBotID, topicID: rootID)
@@ -38,10 +38,10 @@ struct MenuBarContent: View {
                     show()
                 }
             }
-            if device.state.available && device.state.authorized {
+            if device.state.available {
                 Divider()
                 // Control of this Mac follows the login; there is no pause.
-                Text(device.state.connected ? "本机控制 · 在线" : "本机控制 · 连接中")
+                Text(localControlLabel)
             }
         } else {
             Text("未连接")
@@ -55,7 +55,14 @@ struct MenuBarContent: View {
             }
         }
         Button("打开 NexBot") { show() }
-        Button("退出 NexBot") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        Button("退出 NexBot") { TerminationCoordinator.shared.requestQuit(reason: .userInteractive) }.keyboardShortcut("q")
+    }
+
+    private var localControlLabel: String {
+        if device.state.connected { return "本机控制 · 在线" }
+        if device.state.authorized { return "本机控制 · 连接中" }
+        let status = device.state.status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return status.isEmpty ? "本机控制 · 未连接" : "本机控制 · \(status)"
     }
 
     private func show() {

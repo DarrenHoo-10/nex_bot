@@ -7,7 +7,7 @@
 // bridge is off and the tool says so.
 
 export interface BridgeSettings { baseUrl: string; apiKey: string }
-export interface ProjectMemoryItem { text: string; type: string; when?: string }
+export interface ProjectMemoryItem { text: string; type: string; when?: string; ref?: string; title?: string; source?: string }
 /** What one question to a project bank may take and return. */
 export const BRIDGE_TIMEOUT_MS = 8000;
 export const BRIDGE_ITEMS = 8;

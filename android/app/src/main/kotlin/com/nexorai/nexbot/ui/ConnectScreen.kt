@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -42,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -57,19 +59,23 @@ import com.nexorai.nexbot.sync.Repository
 import kotlinx.coroutines.delay
 
 const val DefaultOrigin = "https://bot.nexorai.com.cn"
+const val RegisterUrl = "$DefaultOrigin/#register"
 
-private const val ModeSms = "sms"
 private const val ModePassword = "password"
+private const val ModeSms = "sms"
 
 /** Browser sign-in this app offers, in button order. Native `apple` belongs to the Apple apps. */
 private val BrowserProviders = listOf("google", "apple")
 
+private val ChinaPhonePrefix = Regex("^\\+86\\s*")
+
+private fun stripChinaPhonePrefix(raw: String): String = raw.replaceFirst(ChinaPhonePrefix, "")
+
 /**
- * The web login card from `doc/ui/login-light.png`: mark, title, the form and
- * one blue button. Core lists the methods: a texted code (first when offered),
- * email and password, and Google/Apple in the system browser. Until Core
- * answers, the password form shows as it always did. The Core address is not a
- * field (the web gets it from the desktop shell); it lives behind the small
+ * The login card shared across web and clients: mark and title side by side,
+ * email first (default) with phone on the right when Core offers both, and
+ * Google/Apple browser sign-in below. Until Core answers, the email and
+ * password form shows as fallback. The Core address lives behind the small
  * footer line so a self-hosted Core is still reachable.
  */
 @Composable
@@ -88,13 +94,19 @@ fun ConnectScreen(
 ) {
     val extra = LocalNexExtra.current
     val uriHandler = LocalUriHandler.current
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val inputShape = RoundedCornerShape(12.dp)
+    val inputBorder = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
+    val inputBackground = if (isDark) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface
+    val tabTrack = if (isDark) extra.sidebar else MaterialTheme.colorScheme.surfaceVariant
+
     val savedAccount = state.connection?.account.orEmpty()
     val savedEmail = '@' in savedAccount
     var origin by rememberSaveable { mutableStateOf(state.connection?.origin?.takeIf { it.isNotBlank() } ?: DefaultOrigin) }
     var account by rememberSaveable { mutableStateOf(if (savedEmail) savedAccount else "") }
     val choice = state.choiceProvider
     var password by remember(origin, choice) { mutableStateOf("") }
-    var phone by rememberSaveable { mutableStateOf(if (savedEmail) "" else savedAccount) }
+    var phone by rememberSaveable { mutableStateOf(if (savedEmail) "" else stripChinaPhonePrefix(savedAccount)) }
     var code by remember(origin, choice) { mutableStateOf("") }
     var chosenMode by rememberSaveable { mutableStateOf<String?>(null) }
     var sending by rememberSaveable { mutableStateOf(false) }
@@ -106,18 +118,13 @@ fun ConnectScreen(
     val methods = if (state.loginMethodsFor == origin) state.loginMethods else emptyList()
     val providers = BrowserProviders.filter { "browser:$it" in methods }
     val hasSms = ModeSms in methods
-    // An unknown, empty or unfamiliar list keeps the password form.
+    // An unknown, empty or unfamiliar list keeps the email and password form.
     val hasPassword = ModePassword in methods || (!hasSms && providers.isEmpty())
-    val hasTypedEmailOrPassword = account.isNotEmpty() || password.isNotEmpty()
-    val hasTypedPhoneOrCode = phone.isNotEmpty() || code.isNotEmpty()
-    val mode = chosenMode?.takeIf { (it == ModeSms && hasSms) || (it == ModePassword && hasPassword) }
-        ?: when {
-            hasTypedEmailOrPassword && hasPassword -> ModePassword
-            hasTypedPhoneOrCode && hasSms -> ModeSms
-            hasSms && !(savedEmail && hasPassword) -> ModeSms
-            else -> ModePassword
-        }
-    val showForm = (mode == ModeSms && hasSms) || (mode == ModePassword && hasPassword)
+    // A remembered phone number pre-fills its tab but doesn't override the email default.
+    val mode = chosenMode?.takeIf { (it == ModePassword && hasPassword) || (it == ModeSms && hasSms) }
+        ?: if (hasPassword) ModePassword else ModeSms
+    val showForm = (mode == ModePassword && hasPassword) || (mode == ModeSms && hasSms)
+    var passwordVisible by remember(origin, choice, mode) { mutableStateOf(false) }
 
     val sms = state.sms
     val codeSent = sms != null && sms.origin == origin && sms.account == phone.trim()
@@ -144,6 +151,10 @@ fun ConnectScreen(
         sending = false
         onVerifyCode(origin, phone, code)
     }
+    val submitPassword = {
+        passwordVisible = false
+        onLogin(origin, account, password)
+    }
 
     Box(
         modifier = Modifier
@@ -167,22 +178,29 @@ fun ConnectScreen(
                 shadowElevation = 8.dp,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(32.dp)) card@{
-                    NexMark(56.dp)
-                    Spacer(Modifier.height(24.dp))
+                Column(modifier = Modifier.padding(horizontal = 24.dp, vertical = 28.dp)) card@{
                     if (choice != null) {
+                        NexMark(40.dp)
+                        Spacer(Modifier.height(20.dp))
                         AccountChoiceForm(
                             choice, phone.trim(), account, state.busy, state.error,
+                            inputShape, inputBorder, inputBackground,
                             onLinkAccount, onRegisterAccount, onCancelChoice,
                         )
                         return@card
                     }
-                    Text(
-                        "登录 NexBot",
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    ) {
+                        NexMark(40.dp)
+                        Text(
+                            "登录 NexBot",
+                            fontSize = 23.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
 
                     if (state.phase == Repository.Phase.Starting) {
                         Spacer(Modifier.height(16.dp))
@@ -199,57 +217,16 @@ fun ConnectScreen(
 
                     val waiting = state.browserLogin
                     if (waiting != null) {
-                        BrowserWait(waiting, onCancelBrowser)
+                        BrowserWait(waiting, inputShape, inputBorder, onCancelBrowser)
                     } else {
-                        if (hasSms && hasPassword) {
-                            Spacer(Modifier.height(22.dp))
-                            ModeTabs(mode, enabled = !state.busy) { chosenMode = it }
+                        if (hasPassword && hasSms) {
+                            Spacer(Modifier.height(21.dp))
+                            ModeTabs(mode, enabled = !state.busy, trackColor = tabTrack) { chosenMode = it }
                         }
                         if (showForm) {
-                            Spacer(Modifier.height(if (hasSms && hasPassword) 18.dp else 26.dp))
+                            Spacer(Modifier.height(if (hasPassword && hasSms) 20.dp else 21.dp))
                         }
-                        if (showForm && mode == ModeSms) {
-                            NexField(
-                                value = phone,
-                                onValueChange = {
-                                    phone = it
-                                    if (chosenMode == null) chosenMode = ModeSms
-                                },
-                                label = "手机号",
-                                placeholder = "输入手机号",
-                                enabled = !state.busy,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            Row(verticalAlignment = Alignment.Bottom) {
-                                Box(Modifier.weight(1f)) {
-                                    NexField(
-                                        value = code,
-                                        onValueChange = { value ->
-                                            code = value.filter { it.isDigit() }.take(6)
-                                            if (chosenMode == null) chosenMode = ModeSms
-                                        },
-                                        label = "验证码",
-                                        placeholder = "6 位验证码",
-                                        enabled = !state.busy,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                                        keyboardActions = KeyboardActions(onDone = { if (canVerify) verifyCode() }),
-                                    )
-                                }
-                                Spacer(Modifier.size(8.dp))
-                                NexOutlineButton(
-                                    text = when {
-                                        state.busy && sending -> "发送中…"
-                                        codeSent && resendIn > 0 -> "$resendIn 秒后重发"
-                                        codeSent -> "重新获取"
-                                        else -> "获取验证码"
-                                    },
-                                    onClick = sendCode,
-                                    enabled = canSend,
-                                    height = 44.dp,
-                                )
-                            }
-                        } else if (showForm) {
+                        if (showForm && mode == ModePassword) {
                             NexField(
                                 value = account,
                                 onValueChange = {
@@ -257,8 +234,11 @@ fun ConnectScreen(
                                     if (chosenMode == null) chosenMode = ModePassword
                                 },
                                 label = "邮箱",
-                                placeholder = "输入你的邮箱",
+                                placeholder = "输入邮箱地址",
                                 enabled = !state.busy,
+                                shape = inputShape,
+                                borderColor = inputBorder,
+                                containerColor = inputBackground,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
                             )
                             Spacer(Modifier.height(14.dp))
@@ -271,80 +251,135 @@ fun ConnectScreen(
                                 label = "密码",
                                 placeholder = "输入密码",
                                 enabled = !state.busy,
-                                password = true,
+                                password = !passwordVisible,
+                                shape = inputShape,
+                                borderColor = inputBorder,
+                                containerColor = inputBackground,
+                                trailing = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .semantics { contentDescription = if (passwordVisible) "隐藏密码" else "显示密码" }
+                                            .clickable(enabled = !state.busy, role = Role.Button) {
+                                                passwordVisible = !passwordVisible
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        EyeGlyph(MaterialTheme.colorScheme.onSurfaceVariant, crossed = passwordVisible)
+                                    }
+                                },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(onDone = { if (canSubmit) onLogin(origin, account, password) }),
+                                keyboardActions = KeyboardActions(onDone = { if (canSubmit) submitPassword() }),
                             )
-                        }
-                        val displayError = state.error ?: if (state.hasPendingCleanupRetry) "退出清理未完成，请重试" else null
-                        displayError?.let { error ->
-                            Spacer(Modifier.height(12.dp))
-                            Text(error, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
-                        }
-                        if (state.hasPendingCleanupRetry) {
-                            Spacer(Modifier.height(10.dp))
-                            NexOutlineButton(
-                                text = "重试清理",
-                                onClick = onRetryCleanup,
-                                enabled = !state.busy,
+                            Spacer(Modifier.height(20.dp))
+                            NexButton(
+                                text = if (state.busy) "正在登录…" else "登录",
+                                onClick = submitPassword,
+                                enabled = canSubmit,
+                                shape = inputShape,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                        }
-                        if (showForm && mode == ModeSms) {
+                        } else if (showForm && mode == ModeSms) {
+                            NexField(
+                                value = phone,
+                                onValueChange = { value ->
+                                    val next = stripChinaPhonePrefix(value)
+                                    if (sms != null && sms.account != next.trim()) code = ""
+                                    phone = next
+                                    if (chosenMode == null) chosenMode = ModeSms
+                                },
+                                label = "手机号",
+                                placeholder = "输入手机号",
+                                enabled = !state.busy,
+                                shape = inputShape,
+                                borderColor = inputBorder,
+                                containerColor = inputBackground,
+                                leading = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(start = 14.dp),
+                                    ) {
+                                        Text(
+                                            "+86",
+                                            fontSize = 15.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Spacer(Modifier.width(12.dp))
+                                        Box(
+                                            Modifier
+                                                .width(1.dp)
+                                                .height(18.dp)
+                                                .background(inputBorder),
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            NexField(
+                                value = code,
+                                onValueChange = { value ->
+                                    code = value.filter { it.isDigit() }.take(6)
+                                    if (chosenMode == null) chosenMode = ModeSms
+                                },
+                                label = "短信验证码",
+                                placeholder = "输入 6 位验证码",
+                                enabled = !state.busy,
+                                shape = inputShape,
+                                borderColor = inputBorder,
+                                containerColor = inputBackground,
+                                trailing = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.height(44.dp),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .width(1.dp)
+                                                .height(18.dp)
+                                                .background(inputBorder),
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxHeight()
+                                                .clickable(enabled = canSend, role = Role.Button, onClick = sendCode)
+                                                .padding(horizontal = 14.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = when {
+                                                    state.busy && sending -> "正在发送…"
+                                                    codeSent && resendIn > 0 -> "$resendIn 秒后重发"
+                                                    codeSent -> "重新获取"
+                                                    else -> "获取验证码"
+                                                },
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (canSend) extra.link else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { if (canVerify) verifyCode() }),
+                            )
                             Spacer(Modifier.height(20.dp))
                             NexButton(
                                 text = if (state.busy && !sending) "正在登录…" else "登录",
                                 onClick = verifyCode,
                                 enabled = canVerify,
+                                shape = inputShape,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            if (hasPassword) {
-                                Spacer(Modifier.height(14.dp))
-                                Box(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        "已有邮箱账号？用邮箱登录",
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier
-                                            .padding(vertical = 2.dp)
-                                            .clickable(enabled = !state.busy) { chosenMode = ModePassword },
-                                    )
-                                }
-                            }
-                        } else if (showForm) {
-                            Spacer(Modifier.height(20.dp))
-                            NexButton(
-                                text = if (state.busy) "正在登录…" else "登录",
-                                onClick = { onLogin(origin, account, password) },
-                                enabled = canSubmit,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(16.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("没有账号？", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(Modifier.size(5.dp))
-                                Text(
-                                    "去注册",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier
-                                        .padding(vertical = 2.dp)
-                                        .clickable { runCatching { uriHandler.openUri("https://user.nexorai.com.cn/register/nexbot") } },
-                                )
-                            }
                         }
                         if (providers.isNotEmpty()) {
-                            Spacer(Modifier.height(20.dp))
                             if (showForm) {
+                                Spacer(Modifier.height(17.dp))
                                 OrDivider()
                                 Spacer(Modifier.height(14.dp))
+                            } else {
+                                Spacer(Modifier.height(21.dp))
                             }
                             providers.forEachIndexed { index, provider ->
                                 if (index > 0) Spacer(Modifier.height(10.dp))
@@ -355,10 +390,47 @@ fun ConnectScreen(
                                         onBrowserLogin(origin, provider)
                                     },
                                     enabled = !state.busy,
+                                    shape = inputShape,
+                                    borderColor = inputBorder,
                                     modifier = Modifier.fillMaxWidth(),
                                     height = 44.dp,
                                 )
                             }
+                        }
+                        val displayError = state.error ?: if (state.hasPendingCleanupRetry) "退出清理未完成，请重试" else null
+                        displayError?.let { error ->
+                            Spacer(Modifier.height(14.dp))
+                            Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (state.hasPendingCleanupRetry) {
+                            Spacer(Modifier.height(10.dp))
+                            NexOutlineButton(
+                                text = "重试清理",
+                                onClick = onRetryCleanup,
+                                enabled = !state.busy,
+                                shape = inputShape,
+                                borderColor = inputBorder,
+                                modifier = Modifier.fillMaxWidth(),
+                                height = 44.dp,
+                            )
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("没有账号？", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "去注册",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = extra.link,
+                                modifier = Modifier
+                                    .clickable { runCatching { uriHandler.openUri(RegisterUrl) } }
+                                    .padding(horizontal = 2.dp, vertical = 4.dp),
+                            )
                         }
                     }
                 }
@@ -370,10 +442,11 @@ fun ConnectScreen(
             ) {
                 Text(
                     "服务器：${originLabel(origin)}",
-                    fontSize = 10.sp,
+                    fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
+                        .weight(1f, fill = false)
                         .semantics { contentDescription = "服务器设置" }
                         .clickable(enabled = !state.busy && state.browserLogin == null && choice == null) {
                             serverDraft = origin
@@ -381,10 +454,10 @@ fun ConnectScreen(
                         }
                         .padding(vertical = 4.dp),
                 )
-                Text("·", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("·", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     "隐私政策",
-                    fontSize = 10.sp,
+                    fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .clickable { runCatching { uriHandler.openUri(privacyUrl(origin)) } }
@@ -404,6 +477,9 @@ fun ConnectScreen(
                     onValueChange = { serverDraft = it },
                     label = "地址",
                     placeholder = DefaultOrigin,
+                    shape = inputShape,
+                    borderColor = inputBorder,
+                    containerColor = inputBackground,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
                 )
             },
@@ -429,6 +505,9 @@ private fun AccountChoiceForm(
     initialEmail: String,
     busy: Boolean,
     error: String?,
+    inputShape: RoundedCornerShape,
+    inputBorder: Color,
+    inputBackground: Color,
     onLink: (String, String) -> Unit,
     onRegister: () -> Unit,
     onCancel: () -> Unit,
@@ -464,12 +543,13 @@ private fun AccountChoiceForm(
         ChoicePage.Link -> {
             NexField(
                 value = email, onValueChange = { email = it }, label = "原账号邮箱", placeholder = "输入原邮箱",
-                enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                enabled = !busy, shape = inputShape, borderColor = inputBorder, containerColor = inputBackground,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
             )
             Spacer(Modifier.height(14.dp))
             NexField(
                 value = password, onValueChange = { password = it }, label = "原账号密码", placeholder = "输入密码",
-                enabled = !busy, password = true,
+                enabled = !busy, password = true, shape = inputShape, borderColor = inputBorder, containerColor = inputBackground,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { link() }),
             )
@@ -485,14 +565,14 @@ private fun AccountChoiceForm(
     }
     Spacer(Modifier.height(20.dp))
     if (page == ChoicePage.Link) {
-        NexButton(if (busy) "正在绑定…" else "登录并绑定", link, Modifier.fillMaxWidth(), enabled = canLink)
+        NexButton(if (busy) "正在绑定…" else "登录并绑定", link, Modifier.fillMaxWidth(), enabled = canLink, shape = inputShape)
         Spacer(Modifier.height(10.dp))
-        NexOutlineButton("返回选择", { page = ChoicePage.Choose }, Modifier.fillMaxWidth(), enabled = !busy, height = 44.dp)
+        NexOutlineButton("返回选择", { page = ChoicePage.Choose }, Modifier.fillMaxWidth(), enabled = !busy, height = 44.dp, shape = inputShape, borderColor = inputBorder)
     } else {
         val confirming = page == ChoicePage.ConfirmRegistration
         NexButton(
             if (confirming) "改为绑定原账号" else "用原邮箱登录并绑定",
-            { page = ChoicePage.Link }, Modifier.fillMaxWidth(), enabled = !busy,
+            { page = ChoicePage.Link }, Modifier.fillMaxWidth(), enabled = !busy, shape = inputShape,
         )
         Spacer(Modifier.height(10.dp))
         NexOutlineButton(
@@ -503,30 +583,30 @@ private fun AccountChoiceForm(
                     onRegister()
                 } else page = ChoicePage.ConfirmRegistration
             },
-            modifier = Modifier.fillMaxWidth(), enabled = !busy, height = 44.dp,
+            modifier = Modifier.fillMaxWidth(), enabled = !busy, height = 44.dp, shape = inputShape, borderColor = inputBorder,
         )
     }
     TextButton(onClick = onCancel, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("取消") }
 }
 
-/** 手机号 | 邮箱, shown only when Core offers both. */
+/** 邮箱 | 手机号, shown only when Core offers both. */
 @Composable
-private fun ModeTabs(mode: String, enabled: Boolean, onSelect: (String) -> Unit) {
+private fun ModeTabs(mode: String, enabled: Boolean, trackColor: Color, onSelect: (String) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(36.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
-            .padding(3.dp),
+            .height(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(trackColor)
+            .padding(4.dp),
     ) {
-        for ((value, label) in listOf(ModeSms to "手机号", ModePassword to "邮箱")) {
+        for ((value, label) in listOf(ModePassword to "邮箱", ModeSms to "手机号")) {
             val active = value == mode
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(9.dp))
                     .background(if (active) MaterialTheme.colorScheme.surface else Color.Transparent)
                     .selectable(selected = active, enabled = enabled, role = Role.Tab, onClick = { onSelect(value) }),
                 contentAlignment = Alignment.Center,
@@ -534,7 +614,7 @@ private fun ModeTabs(mode: String, enabled: Boolean, onSelect: (String) -> Unit)
                 Text(
                     label,
                     fontSize = 13.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -548,9 +628,9 @@ private fun OrDivider() {
         Box(Modifier.weight(1f).height(1.dp).background(MaterialTheme.colorScheme.outline))
         Text(
             "或",
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp),
         )
         Box(Modifier.weight(1f).height(1.dp).background(MaterialTheme.colorScheme.outline))
     }
@@ -558,7 +638,12 @@ private fun OrDivider() {
 
 /** A browser login in progress: the app polls Core until it finishes, fails or is cancelled. */
 @Composable
-private fun BrowserWait(provider: String, onCancel: () -> Unit) {
+private fun BrowserWait(
+    provider: String,
+    inputShape: RoundedCornerShape,
+    inputBorder: Color,
+    onCancel: () -> Unit,
+) {
     Spacer(Modifier.height(26.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp)
@@ -570,7 +655,14 @@ private fun BrowserWait(provider: String, onCancel: () -> Unit) {
         )
     }
     Spacer(Modifier.height(20.dp))
-    NexOutlineButton(text = "取消", onClick = onCancel, modifier = Modifier.fillMaxWidth(), height = 44.dp)
+    NexOutlineButton(
+        text = "取消",
+        onClick = onCancel,
+        modifier = Modifier.fillMaxWidth(),
+        height = 44.dp,
+        shape = inputShape,
+        borderColor = inputBorder,
+    )
 }
 
 private fun providerName(provider: String): String = when (provider) {
@@ -581,9 +673,9 @@ private fun providerName(provider: String): String = when (provider) {
 
 /** Each provider's own wording for its button. */
 private fun browserButtonLabel(provider: String): String = when (provider) {
-    "google" -> "使用 Google 账号登录"
-    "apple" -> "通过 Apple 登录"
-    else -> "使用 ${providerName(provider)} 登录"
+    "google" -> "使用 Google 继续"
+    "apple" -> "使用 Apple 继续"
+    else -> "使用 ${providerName(provider)} 继续"
 }
 
 private fun originLabel(origin: String): String =

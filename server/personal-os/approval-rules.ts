@@ -1,5 +1,6 @@
 import { id, now, text, type CoreStore } from "./store.ts";
 import { Vault } from "./vault.ts";
+import { opensDocument } from "./memory-shares.ts";
 
 const DISPLAY_REF_RE = /\{\{secret:(sec_[a-z2-7]{12})\.([a-z][a-z0-9_]{0,31})\}\}|(?<![a-z0-9_])(sec_[a-z2-7]{12})\.([a-z][a-z0-9_]{0,31})(?![a-z0-9_])/g;
 
@@ -53,7 +54,7 @@ export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof app
   if (options?.secretOriginMismatch) return secretOriginMismatchLabel(options.secretMismatchScenes ?? []);
   if (scope.action === "skill.delete") return `删除自定义技能 · ${scope.target}`;
   if (scope.action === "user.avatar") return "修改你的账号头像";
-  const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
+  const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建助手", "agent.update": "更新助手", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
   if (scope.action.startsWith("cli.")) {
     const device = scope.action === "cli.start" ? scope.target : scope.target.split(":")[0];
     const name = device ? store.get("SELECT name FROM devices WHERE id=?", device)?.name ?? device : "";
@@ -77,7 +78,7 @@ export function matchApprovalRule(
   options?: { secretOriginMismatch?: boolean },
 ): { id: string; scope: ReturnType<typeof approvalRuleScope> } | undefined {
   const scope = approvalRuleScope(args);
-  if (isApprovalRememberDisabled(scope.action, options)) return undefined;
+  if (isApprovalRememberDisabled(scope.action, options) || opensDocument(args)) return undefined;
   const row = store.get(
     "SELECT id FROM agent_approval_rules WHERE bot_id=? AND action=? AND target_id=? AND operation=? AND policy_version=? AND resource_version=?",
     botId, scope.action, scope.target, scope.operation, policyVersion, resourceVersion,
@@ -100,6 +101,7 @@ export function rememberApproval(
   if (action === "plan.propose") {
     throw new Error("计划每次单独确认，不能记住授权");
   }
+  if (opensDocument(args)) throw new Error("开放文档每次单独确认，不能记住授权");
   store.run(`INSERT INTO agent_approval_rules(id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot_id,action,target_id,operation) DO UPDATE SET
     policy_version=excluded.policy_version,resource_version=excluded.resource_version,created_at=excluded.created_at`,
@@ -125,7 +127,7 @@ export function approvalRules(store: CoreStore) {
 }
 
 export function revokeApprovalRule(store: CoreStore, ruleId: string, botId: string) {
-  if (!store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, store.workspace, store.owner)) throw new Error("Agent 不存在");
+  if (!store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, store.workspace, store.owner)) throw new Error("助手不存在");
   store.transaction(() => {
     if (!store.run("DELETE FROM agent_approval_rules WHERE id=? AND bot_id=?", ruleId, botId).changes) throw new Error("授权已不存在，请刷新");
     store.audit("approval.rule.revoke", "bot", botId, { ruleId });

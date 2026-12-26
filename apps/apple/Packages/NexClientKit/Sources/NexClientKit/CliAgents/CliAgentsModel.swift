@@ -7,7 +7,19 @@ public enum CliNotificationKind: Sendable {
 
 /// Shows a local notification. The app supplies the implementation.
 public protocol CliNotifying: AnyObject {
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String)
     @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind)
+    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind)
+}
+
+public extension CliNotifying {
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: .request)
+    }
+
+    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+        notify(title: title, body: body, key: key, kind: kind)
+    }
 }
 
 /// What the Agent section shows: computers, sessions, transcripts, pending requests and the live link. One HTTP snapshot, then
@@ -97,6 +109,11 @@ public final class CliAgentsModel {
     public private(set) var sessions: [CliSession] = [] {
         didSet { syncSessionsDerived() }
     }
+    #if os(macOS)
+    /// The Mac directory never renders context usage or streaming token rates.
+    /// Keep its snapshot stable while those fields change in the live session.
+    public private(set) var macDirectorySessions: [CliSession] = []
+    #endif
     public private(set) var workbench: [CliWorkbenchSession] = []
     public private(set) var workbenchMeta: [CliSessionKey: CliWorkbenchMeta] = [:] {
         didSet { syncWorkbenchDerived() }
@@ -116,6 +133,7 @@ public final class CliAgentsModel {
     public private(set) var attentionNeedsYou: Int?
     public private(set) var attentionUnread = 0
     public private(set) var attentionCountedKeys: Set<CliSessionKey> = []
+    public private(set) var attentionUnreadKeys: Set<CliSessionKey> = []
     public private(set) var publishedWaitingCount = 0
     public private(set) var publishedOpenTaskCount = 0
     public private(set) var publishedPendingCounts: [CliSessionKey: Int] = [:]
@@ -182,6 +200,7 @@ public final class CliAgentsModel {
     public private(set) var workspaceGeneration: Int = 0
     public private(set) var rekeyVersion: Int = 0
     @ObservationIgnored private var rekeyTargets: [CliSessionKey: CliSessionKey] = [:]
+    @ObservationIgnored private var logicalIdentities: [CliSessionKey: CliSessionKey] = [:]
     public private(set) var queueAnchors: [CliSessionKey: [String: QueueAnchor]] = [:] {
         didSet { syncQueueBoxes() }
     }
@@ -200,6 +219,8 @@ public final class CliAgentsModel {
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     @ObservationIgnored private var nextCloseToken = 0
     @ObservationIgnored private var closeTokens: [CliSessionKey: Int] = [:]
+    @ObservationIgnored private var streamSubTasks: [CliSessionKey: (id: UInt64, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var nextStreamSubID: UInt64 = 0
     public private(set) var supervision: CliSupervision?
     /// Workspace-wide automation pause toggle (Bot dispatches, Team deliveries, automatic supervision).
     public private(set) var automationPaused = false
@@ -242,8 +263,13 @@ public final class CliAgentsModel {
     public var onWorkspaceCleared: (@MainActor () -> Void)?
     /// Called when a session is removed/deleted from the workspace so app-level send/draft state drops it.
     public var onSessionDeleted: (@MainActor (_ key: CliSessionKey) -> Void)?
+    /// Parses the newest replies of a stored session off the main thread before they are shown, so opening it does not do
+    /// that inside the push animation. Set by the phone app.
+    @ObservationIgnored public var prepareReplies: (@Sendable ([String]) async -> Void)?
     /// True while the app is in front; notifications are only for when it is not.
     public var isForeground: @MainActor () -> Bool = { true }
+    /// Optional per-session suppression predicate (used on iOS so foreground notifications still surface outside the active session).
+    public var suppressesNotification: (@MainActor (CliSessionKey) -> Bool)?
 
     @ObservationIgnored private let clientProvider: @MainActor () -> CoreClient
     @ObservationIgnored private let defaults: UserDefaults
@@ -255,6 +281,11 @@ public final class CliAgentsModel {
     @ObservationIgnored private var workbenchGeneration = 0
     @ObservationIgnored private var teamGeneration = 0
     @ObservationIgnored private var pauseGeneration = 0
+    @ObservationIgnored private var requestsGeneration = 0
+    @ObservationIgnored private var reconnectLinkGeneration = 0
+    @ObservationIgnored private var reconnectTranscriptTasks: [CliSessionKey: Task<Void, Never>] = [:]
+    @ObservationIgnored private var reconnectQueueTasks: [CliSessionKey: Task<Void, Never>] = [:]
+    @ObservationIgnored var reconnectCatchUpDelay: Duration = .milliseconds(1200)
     @ObservationIgnored private var boardGeneration = 0
     @ObservationIgnored private var boardRequest = 0
     @ObservationIgnored private var boardDebounceTask: Task<Void, Never>?
@@ -267,6 +298,8 @@ public final class CliAgentsModel {
     @ObservationIgnored private var opened = false
     @ObservationIgnored private var previousStates: [CliSessionKey: CliSessionState]?
     @ObservationIgnored private var previousRequestIds: Set<String>?
+    @ObservationIgnored private var notifiedAttentionEvents: Set<String> = []
+    @ObservationIgnored private var notifiedAttentionOrder: [String] = []
     @ObservationIgnored private var subscribed: [CliSessionKey: Int] = [:]
     private static let hotSessionLimit = 20
     private static let directoryCacheKey = "cli-dir"
@@ -322,12 +355,14 @@ public final class CliAgentsModel {
     @ObservationIgnored private var recentDetails: [CliSessionKey: [StoredDetail]] = [:]
     private var openGeneration: [CliSessionKey: UUID] = [:]
     @ObservationIgnored private var pendingSnapshots = Set<CliSessionKey>()
+    @ObservationIgnored private var notificationTranscript: CliSessionKey?
     @ObservationIgnored private var readingFirstPage = Set<CliSessionKey>()
     @ObservationIgnored var contentCache = LocalContentCache.shared
     @ObservationIgnored private let cacheScope: @MainActor () -> String?
     @ObservationIgnored private var authorizedScope: String?
     @ObservationIgnored private var awaitingCacheAuthorization = false
     @ObservationIgnored private var hasServerList = false
+    @ObservationIgnored private var protectedSessions: (scope: String, keys: [CliSessionKey])?
     @ObservationIgnored private var directorySaveTask: Task<Void, Never>?
     @ObservationIgnored private var directorySaveDirty = false
     @ObservationIgnored private var directorySaveScope: String?
@@ -401,6 +436,7 @@ public final class CliAgentsModel {
         let isDefault: Bool
         let status: CliAccountStatus
         let continuationKey: String
+        let api: CliAccountApi?
     }
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogs: [String: (at: Int, catalog: CliModelCatalog)] = [:]
@@ -537,6 +573,15 @@ public final class CliAgentsModel {
 
     private func syncSessionsDerived() {
         rawSessions = sessions
+        #if os(macOS)
+        let directory = sessions.map { session in
+            var row = session
+            row.context = nil
+            row.telemetry = nil
+            return row
+        }
+        if macDirectorySessions != directory { macDirectorySessions = directory }
+        #endif
         rawSessionsByKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { _, latest in latest })
         for (key, box) in sessionBoxes {
             let next = rawSessionsByKey[key]
@@ -681,6 +726,8 @@ public final class CliAgentsModel {
         if attentionUnread != nextUnread { attentionUnread = nextUnread }
         let nextCounted = Set(nextByKey.values.filter(\.counted).map(\.key))
         if attentionCountedKeys != nextCounted { attentionCountedKeys = nextCounted }
+        let nextUnreadKeys = Set(nextByKey.values.filter { $0.phase.isUnreadResult }.map(\.key))
+        if attentionUnreadKeys != nextUnreadKeys { attentionUnreadKeys = nextUnreadKeys }
         for (key, box) in attentionBoxes {
             let next = nextByKey[key]
             if box.value != next { box.value = next }
@@ -789,7 +836,13 @@ public final class CliAgentsModel {
 
     /// Sessions as shown: one that holds a pending request reads as waiting. Sessions being started come first; a started
     /// one keeps its placeholder until its first message is out.
-    public var displaySessions: [CliSession] {
+    public var displaySessions: [CliSession] { displaySessions(from: sessions) }
+
+    #if os(macOS)
+    public var macDirectoryDisplaySessions: [CliSession] { displaySessions(from: macDirectorySessions) }
+    #endif
+
+    private func displaySessions(from sessions: [CliSession]) -> [CliSession] {
         let counts = publishedPendingCounts
         let starting = Set(launches.compactMap(\.target))
         return launches.map(CliLaunches.row) + sessions.filter { !starting.contains($0.key) && pendingRemovals[$0.key] == nil }.map { CliSessions.asked($0, pending: counts[$0.key] ?? 0) }
@@ -908,6 +961,10 @@ public final class CliAgentsModel {
         }
         return current
     }
+    /// Stable view identity shared across launch promotion and session rekeys so SwiftUI keeps the transcript mounted.
+    public func logicalSessionIdentity(for key: CliSessionKey) -> CliSessionKey {
+        logicalIdentities[key] ?? launchedFrom[key] ?? key
+    }
     private func notifySessionRekey(from oldKey: CliSessionKey, to newKey: CliSessionKey) {
         guard oldKey != newKey else { return }
         if rekeyTargets[oldKey] != nil {
@@ -920,6 +977,22 @@ public final class CliAgentsModel {
         }
         let resolvedNew = resolvedRekeyTarget(for: newKey)
         guard oldKey != resolvedNew else { return }
+        let identity = logicalSessionIdentity(for: oldKey)
+        logicalIdentities[oldKey] = identity
+        logicalIdentities[resolvedNew] = identity
+        // Carry existing items into the new key as an unloaded preview (epoch 0) so continuing or rekeying a session
+        // never blanks out the transcript while the new key's authoritative snapshot is on the way.
+        if let prior = transcripts[oldKey], !prior.items.isEmpty, transcripts[resolvedNew]?.items.isEmpty != false {
+            var preview = Transcript()
+            preview.items = prior.items
+            preview.view = prior.view
+            preview.translationEnabled = prior.translationEnabled
+            preview.translationAuto = prior.translationAuto
+            preview.translationVerdicts = prior.translationVerdicts
+            closedTranscripts[resolvedNew] = nil
+            closeTokens[resolvedNew] = nil
+            transcripts[resolvedNew] = preview
+        }
         for (k, v) in rekeyTargets where v == oldKey && k != resolvedNew {
             rekeyTargets[k] = resolvedNew
         }
@@ -987,6 +1060,47 @@ public final class CliAgentsModel {
         keyedBox(in: &transcriptBoxes, key: key, initial: defaultTranscript(for: key)).value
     }
     public var connected: Bool { link == .open }
+    public var tracksWaitingSnapshot = false
+    private var waitingConnection = WaitingConnection()
+    @ObservationIgnored private var waitingRetry: Task<Void, Never>?
+    @ObservationIgnored private var waitingBackground = false
+
+    private func resetWaitingConnection() {
+        waitingRetry?.cancel()
+        waitingRetry = nil
+        waitingConnection.reset()
+    }
+
+    public func setWaitingBackground(_ background: Bool) {
+        guard tracksWaitingSnapshot, waitingBackground != background else { return }
+        waitingBackground = background
+        if background {
+            waitingRetry?.cancel()
+            waitingRetry = nil
+        } else if connected && !waitingReady {
+            retryWaitingSnapshot()
+        }
+    }
+
+    public func retryWaitingSnapshot() {
+        guard tracksWaitingSnapshot, !waitingBackground, !waitingReady else { return }
+        guard connected else { reconnect(); return }
+        scheduleWaitingRetry(after: 0)
+    }
+
+    private func scheduleWaitingRetry(after seconds: Int) {
+        guard !waitingBackground, connected, !waitingReady else { return }
+        waitingRetry?.cancel()
+        let epoch = waitingConnection.epoch
+        waitingRetry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self, !Task.isCancelled, self.authorized, self.connected, !self.waitingBackground,
+                  self.waitingConnection.epoch == epoch, !self.waitingReady else { return }
+            await self.refreshSnapshot()
+        }
+    }
+
+    public var waitingReady: Bool { connected && (tracksWaitingSnapshot ? waitingConnection.ready : loaded) }
     public func isSessionOpen(_ key: CliSessionKey) -> Bool { openGeneration[key] != nil }
 
     // MARK: Lifecycle
@@ -1060,12 +1174,15 @@ public final class CliAgentsModel {
         flushDirtyDirectorySaveBestEffort()
         prefetchFailures.removeAll()
         cancelPrefetch()
+        cancelReconnectCatchUps()
         eventTask?.cancel(); eventTask = nil
         expiryTask?.cancel(); expiryTask = nil
         snapshotRequest += 1
         teamGeneration += 1
+        reconnectLinkGeneration &+= 1
         openGeneration.removeAll()
         pendingSnapshots.removeAll()
+        notificationTranscript = nil
         readingFirstPage.removeAll()
         listBatch = nil
         fragments.removeAll()
@@ -1078,7 +1195,8 @@ public final class CliAgentsModel {
         if let stream { Task { await stream.stop() } }
         stream = nil
         attention = nil
-        clearBoard()
+        resetWaitingConnection()
+        pauseBoardSync()
         link = .idle
     }
 
@@ -1090,11 +1208,13 @@ public final class CliAgentsModel {
     private func clearWorkspace() {
         workspaceGeneration &+= 1
         rekeyTargets.removeAll()
+        logicalIdentities.removeAll()
         rekeyVersion = 0
         sentPreviews.removeAllObjects()
         disconnect()
         closedTranscripts.removeAll()
         closeTokens.removeAll()
+        streamSubTasks.removeAll()
         transcripts.removeAll()
         olderPageCursors.removeAll()
         prefetchedActivity.removeAll()
@@ -1106,6 +1226,7 @@ public final class CliAgentsModel {
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll(); suggestions.removeAll()
         previousRequestIds = nil; previousStates = nil
+        notifiedAttentionEvents.removeAll(); notifiedAttentionOrder.removeAll()
         deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
         attention = nil
@@ -1119,7 +1240,7 @@ public final class CliAgentsModel {
         catalogInflight.removeAll(); catalogs.removeAll()
         deviceCatalogInvalidations.removeAll(); engineCatalogInvalidations.removeAll()
         supervision = nil
-        automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
+        automationPaused = false; automationPauseBusy = false; pauseGeneration = 0; requestsGeneration = 0
         // Existing boxes were notified via property didSets above; drop old account keys cleanly.
         clearBoxMapsAfterReset()
         onWorkspaceCleared?()
@@ -1131,8 +1252,9 @@ public final class CliAgentsModel {
     public func reconnect(force: Bool = false) {
         guard let stream else { start(); return }
         if force {
+            resetWaitingConnection()
             attention = nil
-            clearBoard()
+            pauseBoardSync()
         }
         Task {
             let status = await stream.currentStatus()
@@ -1151,12 +1273,20 @@ public final class CliAgentsModel {
     /// Loads the snapshot over HTTP. Native list is ignored if a newer WS list arrived while in flight,
     /// while the workbench tree uses its own independent generation so WS `list` never drops workbench metadata.
     public func refresh() async {
+        waitingRetry?.cancel()
+        waitingRetry = nil
+        await refreshSnapshot()
+    }
+
+    private func refreshSnapshot() async {
         guard authorized else { return }
         snapshotRequest += 1
-        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration
+        let waitingEpoch = tracksWaitingSnapshot && connected && !waitingConnection.ready ? waitingConnection.beginSnapshot() : nil
+        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration, reqMine = requestsGeneration
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
+            if let waitingEpoch, !connected || waitingEpoch != waitingConnection.epoch { return }
             if pauseMine == pauseGeneration, let paused = snapshot.paused {
                 automationPaused = paused
             }
@@ -1173,18 +1303,36 @@ public final class CliAgentsModel {
                     }
                 }
             }
-            guard mine == generation else { return }
+            if let waitingEpoch {
+                var reconciled = requests
+                waitingConnection.apply(snapshot.requests, epoch: waitingEpoch, to: &reconciled)
+                if requests != reconciled { requests = reconciled }
+                scheduleExpiry()
+                // A delta can supersede the HTTP list without supplying a full
+                // directory. A fragment, in contrast, has a final WS frame.
+                if mine != generation && listBatch == nil && !waitingReady {
+                    let delay = waitingConnection.failedAttempt()
+                    scheduleWaitingRetry(after: delay)
+                }
+            }
+            guard mine == generation, !tracksWaitingSnapshot || listBatch == nil else { return }
             touch()
             if devices != snapshot.devices { devices = snapshot.devices }
             if sessions != snapshot.sessions { sessions = snapshot.sessions }
-            requests.mergePending(snapshot.requests)
+            if waitingEpoch != nil { waitingConnection.finishDirectory() }
+            else if reqMine == requestsGeneration { requests.reconcilePending(snapshot.requests) }
             loaded = true; loadError = nil
             directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
             scheduleExpiry()
         } catch {
-            guard authorized, request == snapshotRequest, mine == generation, !loaded else { return }
+            guard authorized, request == snapshotRequest else { return }
+            if let waitingEpoch, connected, waitingEpoch == waitingConnection.epoch, !waitingReady {
+                let delay = waitingConnection.failedAttempt()
+                scheduleWaitingRetry(after: delay)
+            }
+            guard mine == generation, !loaded else { return }
             loadError = CliErrorText.text(for: error, fallback: "读取失败")
         }
     }
@@ -1312,6 +1460,11 @@ public final class CliAgentsModel {
         }
     }
 
+    private func pauseBoardSync() {
+        boardGeneration &+= 1
+        stopBoardSync()
+    }
+
     private func clearBoard() {
         boardGeneration &+= 1
         stopBoardSync()
@@ -1321,16 +1474,17 @@ public final class CliAgentsModel {
 
     // MARK: Attention
 
-    /// Sends `POST /api/cli-agents/seen { key }` once per `(key, since)` for pending results, replies and errors.
+    /// Sends `POST /api/cli-agents/seen { key, source? }` once per `(key, since)` for pending results, replies and errors.
     /// Rolls back on failure so the next focus / foreground transition retries silently.
     @discardableResult
-    public func markSeenIfNeeded(_ view: CliAttentionView) -> Task<Void, Never>? {
-        guard authorized, !CliLaunches.isLaunchKey(view.key), let token = seenTracker.begin(view) else { return nil }
+    public func markSeenIfNeeded(_ view: CliAttentionView, source: CliSeenSource? = nil) -> Task<Void, Never>? {
+        guard authorized, !CliLaunches.isLaunchKey(view.key),
+              let token = seenTracker.begin(view, source: source ?? .explicit) else { return nil }
         let gen = seenGeneration
         let client = clientProvider()
         return Task { [weak self] in
             do {
-                try await client.markSeen(key: token.key)
+                try await client.markSeen(key: token.key, source: source)
             } catch {
                 guard let self, self.seenGeneration == gen else { return }
                 self.seenTracker.rollback(token)
@@ -1364,10 +1518,7 @@ public final class CliAgentsModel {
         decision: CliDecision,
         answers: [String: String]? = nil
     ) async throws {
-        try await clientProvider().cliAnswer(id: requestId, decision: decision, answers: answers, always: false)
-        touch()
-        requests.markAnswered(sessionKey, requestId, decision, always: false)
-        scheduleExpiry()
+        try await submitAnswer(key: sessionKey, id: requestId, decision: decision, answers: answers, always: false)
         if var current = board {
             current.waiting.removeAll { $0.requestId == requestId }
             board = current
@@ -1378,6 +1529,7 @@ public final class CliAgentsModel {
     // MARK: Selection and subscriptions
 
     public func select(_ key: CliSessionKey?) {
+        if key != notificationTranscript { notificationTranscript = nil }
         guard selectedKey != key else { return }
         selectedKey = key
         // a session still starting has no key that outlives the app
@@ -1404,6 +1556,22 @@ public final class CliAgentsModel {
         if subscribed[key] == 1 { beginSubscription(key) }
     }
 
+    @discardableResult
+    private func enqueueStreamSessionOp(for key: CliSessionKey, _ op: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        let previous = streamSubTasks[key]?.task
+        nextStreamSubID &+= 1
+        let id = nextStreamSubID
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            await op()
+            if let self, self.streamSubTasks[key]?.id == id {
+                self.streamSubTasks[key] = nil
+            }
+        }
+        streamSubTasks[key] = (id, task)
+        return task
+    }
+
     private func beginSubscription(_ key: CliSessionKey) {
         guard let openingStream = stream, authorized else { return }
         let interruptedPrefetch = (prefetchKey == key)
@@ -1411,6 +1579,9 @@ public final class CliAgentsModel {
         let scope = authorizedScope, generation = UUID()
         openGeneration[key] = generation
         pendingSnapshots.insert(key)
+        if notificationTranscript == key {
+            refreshForNotification(key)
+        }
         if interruptedPrefetch { scheduleHotPrefetch() }
         Task {
             let cached = if let scope {
@@ -1421,6 +1592,10 @@ public final class CliAgentsModel {
             if let cursors = cached?.olderCursors, !cursors.isEmpty {
                 olderPageCursors[key, default: []].formUnion(cursors)
             }
+            if let cached, !cached.items.isEmpty, transcripts[key] == nil, let prepareReplies {
+                await prepareReplies(cached.items.reversed().lazy.filter { $0.kind == .assistant }.prefix(12).map(\.text))
+                guard openGeneration[key] == generation, authorized, stream === openingStream else { return }
+            }
             if let cached, !cached.items.isEmpty, transcripts[key] == nil {
                 var preview = Transcript()
                 preview.items = cached.items
@@ -1430,19 +1605,26 @@ public final class CliAgentsModel {
                 transcripts[key] = preview
             }
             let knownMarks = scope == nil ? nil : (cached?.marks.filter { !$0.isEmpty } ?? [])
-            await openingStream.subscribeSession(key, known: knownMarks)
+            await enqueueStreamSessionOp(for: key) {
+                await openingStream.subscribeSession(key, known: knownMarks)
+            }.value
+            guard openGeneration[key] == generation, authorized, stream === openingStream else { return }
             // the session's own updates come over this socket: do not wait out a silently dead one
             await openingStream.checkAlive()
             guard openGeneration[key] == generation, authorized else { return }
             if !connected { Task { await loadRequests(key, generation: generation) } }
             // A warm transcript is readable, but not proof that this subscription received its first page.
-            if cached != nil || transcript(key).loaded { try? await Task.sleep(for: .milliseconds(1200)) }
+            let currentTranscript = transcript(key)
+            if cached != nil || currentTranscript.loaded || !currentTranscript.items.isEmpty { try? await Task.sleep(for: .milliseconds(1200)) }
             if openGeneration[key] == generation, pendingSnapshots.contains(key) { await loadTranscript(key) }
         }
     }
 
     private func discardTranscript(_ key: CliSessionKey, permanentlyDeleted: Bool) {
-        if subscribed.removeValue(forKey: key) != nil, let stream { Task { await stream.unsubscribeSession(key) } }
+        cancelReconnectCatchUp(for: key)
+        if subscribed.removeValue(forKey: key) != nil, let stream {
+            enqueueStreamSessionOp(for: key) { await stream.unsubscribeSession(key) }
+        }
         openGeneration[key] = nil
         pendingSnapshots.remove(key)
         readingFirstPage.remove(key)
@@ -1470,6 +1652,7 @@ public final class CliAgentsModel {
         guard !CliLaunches.isLaunchKey(key) else { return }
         guard let count = subscribed[key] else { return }
         if count <= 1 {
+            cancelReconnectCatchUp(for: key)
             subscribed[key] = nil
             if openGeneration[key] != nil { openGeneration[key] = nil }
             pendingSnapshots.remove(key)
@@ -1548,17 +1731,20 @@ public final class CliAgentsModel {
             fragments[key] = nil
             if telemetries[key] != nil { telemetries[key] = nil }
             if suggestions[key] != nil { suggestions[key] = nil }
-            if let stream { Task { await stream.unsubscribeSession(key) } }
+            if let stream {
+                enqueueStreamSessionOp(for: key) { await stream.unsubscribeSession(key) }
+            }
         } else { subscribed[key] = count - 1 }
     }
 
     private func loadTranscript(_ key: CliSessionKey) async {
         guard authorized, let generation = openGeneration[key], readingFirstPage.insert(key).inserted else { return }
-        defer { if openGeneration[key] == generation { readingFirstPage.remove(key) } }
+        let linkGen = reconnectLinkGeneration
+        defer { if openGeneration[key] == generation, reconnectLinkGeneration == linkGen { readingFirstPage.remove(key) } }
         let settingsVersion = translationVersion
         do {
             let page = try await clientProvider().cliItems(key: key)
-            guard authorized, openGeneration[key] == generation else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen else { return }
             var t = transcript(key)
             guard page.view == nil || page.view == "conversation", (page.epoch ?? t.epoch) >= t.epoch else { return }
             // A reset that arrived while the HTTP read was in flight is newer, even at the same epoch.
@@ -1578,7 +1764,7 @@ public final class CliAgentsModel {
             publishTranscript(t, key: key, savePage: first)
             if t.view == nil { await fillEarlierTurns(key) }
         } catch {
-            guard authorized, openGeneration[key] == generation else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen else { return }
             var t = transcript(key)
             if !t.loaded { t.error = CliErrorText.text(for: error, fallback: "读取失败") }
             transcripts[key] = t
@@ -1586,13 +1772,27 @@ public final class CliAgentsModel {
     }
 
     private func loadRequests(_ key: CliSessionKey, generation: UUID) async {
-        guard authorized, openGeneration[key] == generation, !connected,
+        let linkGen = reconnectLinkGeneration
+        guard authorized, openGeneration[key] == generation, !connected, link != .closed(code: CliAgentStream.unauthorizedCode),
               let list = try? await clientProvider().cliRequests(key: key),
-              authorized, openGeneration[key] == generation, !connected else { return }
+              authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !connected,
+              link != .closed(code: CliAgentStream.unauthorizedCode) else { return }
         touch()
         requests.mergePending(list)
         evaluateNotifications()
         scheduleExpiry()
+    }
+
+    /// The notification may arrive before the pane has subscribed, or on top of a warm pane.
+    public func refreshForNotification(_ key: CliSessionKey) {
+        guard !CliLaunches.isLaunchKey(key), !deletedKeys.contains(key), workbenchMeta[key]?.deleted != true,
+              link != .closed(code: CliAgentStream.unauthorizedCode) else { return }
+        guard authorized, openGeneration[key] != nil else {
+            notificationTranscript = key
+            return
+        }
+        notificationTranscript = nil
+        reloadTranscript(key)
     }
 
     public func reloadTranscript(_ key: CliSessionKey) {
@@ -1610,8 +1810,9 @@ public final class CliAgentsModel {
     /// read can start the same loop, but remains available after the limit.
     private func fillEarlierTurns(_ key: CliSessionKey, manual: Bool = false) async {
         guard let generation = openGeneration[key] else { return }
+        let linkGen = reconnectLinkGeneration
         var requested = manual
-        while authorized, openGeneration[key] == generation, !Task.isCancelled {
+        while authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !Task.isCancelled {
             var t = transcript(key)
             guard t.loaded, t.more, !t.loadingOlder, let before = t.oldestCursor else { return }
             if !requested {
@@ -1626,12 +1827,13 @@ public final class CliAgentsModel {
     }
 
     private func loadOlderPage(_ key: CliSessionKey, transcript current: Transcript, before: String, generation: UUID) async {
+        let linkGen = reconnectLinkGeneration
         var t = current
         t.loadingOlder = true
         t.olderError = nil
         transcripts[key] = t
         defer {
-            if openGeneration[key] == generation {
+            if openGeneration[key] == generation, reconnectLinkGeneration == linkGen {
                 transcripts[key]?.loadingOlder = false
             }
         }
@@ -1641,7 +1843,7 @@ public final class CliAgentsModel {
             let cachedPage = if let scope {
                 await contentCache.load(StoredOlderPage.self, scope: scope, key: cacheKey)
             } else { nil as StoredOlderPage? }
-            guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !Task.isCancelled else { return }
             let cachedValid: Bool
             if let cachedPage {
                 let sameCachedEpoch = t.view == nil ? (cachedPage.epoch == nil || t.epoch == 0 || cachedPage.epoch == t.epoch) : cachedPage.epoch == t.epoch
@@ -1653,7 +1855,7 @@ public final class CliAgentsModel {
             } else {
                 page = try await clientProvider().cliItems(key: key, before: before)
             }
-            guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !Task.isCancelled else { return }
             var next = transcript(key)
             guard next.epoch == t.epoch, next.view == t.view, next.oldestCursor == before else { return }
             let crossSegment = before.hasPrefix("seg:")
@@ -1689,7 +1891,7 @@ public final class CliAgentsModel {
             }
             transcripts[key] = next
         } catch {
-            guard authorized, openGeneration[key] == generation, subscribed[key] != nil, !Task.isCancelled,
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, subscribed[key] != nil, !Task.isCancelled,
                   transcript(key).epoch == t.epoch, transcript(key).view == t.view, transcript(key).oldestCursor == before else { return }
             transcripts[key]?.olderError = CliErrorText.text(for: error, fallback: "更早的记录读取失败")
         }
@@ -1995,8 +2197,15 @@ public final class CliAgentsModel {
                     priorByEntry[entry.id] = nil
                 }
             case "claimed", "sent", "confirmed", "uncertain":
-                guard entry.delivery != "send", entry.delivery != "steer" else { continue }
-                let observedAt = entry.status == "uncertain" ? nil : Self.currentMs()
+                // A direct send only gets an anchor after it waited or failed in the tray. Team mail shows as its recorded card.
+                let wasInTray = anchors[entry.id] != nil || previous.contains {
+                    $0.id == entry.id && ["pending", "failed", "uncertain"].contains($0.status)
+                }
+                guard entry.delivery != "steer",
+                      entry.delivery != "send" || (wasInTray && entry.revisesMessageId == nil
+                        && !entry.text.contains("<!-- nexagent-team:")) else { continue }
+                // Records carry the computer's clock, which can run ahead of this one.
+                let observedAt = entry.status == "uncertain" ? nil : max(Self.currentMs(), currentTranscript.items.last?.ts ?? 0)
                 if var anchor = anchors[entry.id] {
                     anchor.entry = entry
                     if anchor.observedDeliveredAt == nil, let observedAt {
@@ -2055,12 +2264,14 @@ public final class CliAgentsModel {
         let gen = workspaceGeneration
         let scope = cacheScope()
         let revBefore = queueRevision[key] ?? 0
+        let linkGen = reconnectLinkGeneration
         guard let openGen = openGeneration[key],
               let client = activeClient(generation: gen, scope: scope) else { return false }
         do {
             let queue = try await client.cliQueue(key: key)
             guard isWorkspaceCurrent(generation: gen, scope: scope),
                   openGeneration[key] == openGen,
+                  reconnectLinkGeneration == linkGen,
                   queue.sessionKey == key,
                   (queueRevision[key] ?? 0) == revBefore else { return false }
             receiveQueue(queue)
@@ -2073,10 +2284,13 @@ public final class CliAgentsModel {
     public func refreshQueue(_ key: CliSessionKey) {
         guard let generation = openGeneration[key] else { return }
         let previous = queues[key]
+        let revBefore = queueRevision[key] ?? 0
+        let linkGen = reconnectLinkGeneration
         Task {
-            guard authorized, openGeneration[key] == generation,
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen,
                   let snapshot = try? await clientProvider().cliQueue(key: key), snapshot.sessionKey == key,
-                  authorized, openGeneration[key] == generation, queues[key] == previous else { return }
+                  authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen,
+                  (queueRevision[key] ?? 0) == revBefore, queues[key] == previous else { return }
             receiveQueue(snapshot)
         }
     }
@@ -2446,7 +2660,7 @@ public final class CliAgentsModel {
     /// The sub-folders of a folder on a computer ("" for its drives and home folder). An executor without `dirs` lists nothing and
     /// takes a typed path as it is.
     public func dirs(deviceId: String, path: String) async throws -> CliDirListing {
-        guard device(deviceId)?.cliAgents?.features.contains("dirs") == true else {
+        guard let host = device(deviceId), host.wakeable || host.cliAgents?.features.contains("dirs") == true else {
             return CliDirListing(path: path, parent: path.isEmpty ? nil : CliPaths.parent(path), exists: true, entries: [])
         }
         return try await clientProvider().cliDirs(deviceId: deviceId, path: path)
@@ -2496,7 +2710,7 @@ public final class CliAgentsModel {
         guard let previous else { return accountCatalogEngines }
         func fingerprint(_ list: [CliAccountView], engine: CliEngine) -> [AccountCatalogFingerprint] {
             list.filter { $0.engine == engine }
-                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey) }
+                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey, api: $0.api) }
                 .sorted { $0.id < $1.id }
         }
         var changed: Set<CliEngine> = []
@@ -2903,10 +3117,20 @@ public final class CliAgentsModel {
     }
 
     /// Answers a pending request. `selection` holds the chosen labels of a question; `other` holds custom "其他" text; `always` allows such calls for the rest of the session.
-    public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws {
+    @discardableResult public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws -> String? {
         let answers = decision == .allow && request.kind == .question ? CliRequestStore.answers(request.questions ?? [], selection, other: other) : nil
         let forSession = always && decision == .allow && request.offersAlways
-        try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+        return try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+    }
+
+    public func freshWaitingRequest(key: CliSessionKey, id: String, now: Int) -> CliRequest? {
+        guard connected, waitingConnection.updated.contains(key), let session = session(for: key),
+              session.online, !isArchived(session), !isDeleted(session), workbenchMeta(for: key)?.archived != true else { return nil }
+        return requests.pending(key, now: now).first { $0.id == id && $0.view.expiresAt > now }?.view
+    }
+
+    public func permissionRequest(_ key: CliSessionKey, _ id: String) -> CliRequest? {
+        requests.pending(key, now: now).first { $0.id == id && $0.view.kind == .permission && $0.view.expiresAt > now }?.view
     }
 
     public func permissionDetail(_ key: CliSessionKey, _ id: String) -> String? {
@@ -2919,11 +3143,24 @@ public final class CliAgentsModel {
         try await submitAnswer(key: key, id: id, decision: decision, answers: nil, always: false)
     }
 
-    private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws {
-        try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
+    @discardableResult private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws -> String? {
+        let issued = requests.records[key]?.first { $0.id == id }?.view.createdAt
+        let outcome: String?
+        do {
+            outcome = try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
+        } catch {
+            // A late HTTP error must not close a newer reissue received on the socket.
+            if decision == .allow, id.hasPrefix("codex-ask:"), CoreError.wrap(error).code == "unknown",
+               requests.records[key]?.first(where: { $0.id == id })?.view.createdAt == issued {
+                requests.markAnswered(key, id, decision, outcome: "unknown")
+                scheduleExpiry()
+            }
+            throw error
+        }
         touch()
-        requests.markAnswered(key, id, decision, always: always)
+        requests.markAnswered(key, id, decision, always: always, outcome: outcome)
         scheduleExpiry()
+        return outcome
     }
 
     public nonisolated static func answerErrorText(_ error: Error) -> String {
@@ -2963,9 +3200,20 @@ public final class CliAgentsModel {
     // MARK: Notifications
 
     /// The bell. Turning it on is the caller's job after the system permission was granted.
-    public func setNotifications(_ on: Bool) {
+    public func setNotifications(_ on: Bool, persist: Bool = true) {
         notificationsOn = on
-        defaults.set(on ? "1" : "0", forKey: Self.notifyDefault)
+        if persist {
+            defaults.set(on ? "1" : "0", forKey: Self.notifyDefault)
+        }
+    }
+
+    private func rememberAttentionEvent(_ eventID: String) -> Bool {
+        guard notifiedAttentionEvents.insert(eventID).inserted else { return false }
+        notifiedAttentionOrder.append(eventID)
+        if notifiedAttentionOrder.count > 1024 {
+            notifiedAttentionEvents.remove(notifiedAttentionOrder.removeFirst())
+        }
+        return true
     }
 
     /// Fail closed until Core has classified the session, including historical team members.
@@ -2977,6 +3225,10 @@ public final class CliAgentsModel {
         return row
     }
 
+    private func isNotificationSuppressed(for key: CliSessionKey) -> Bool {
+        suppressesNotification?(key) ?? isForeground()
+    }
+
     private func evaluateNotifications() {
         let shown = displaySessions
         let pending = requests.pendingViews(now: now)
@@ -2984,30 +3236,39 @@ public final class CliAgentsModel {
         let newlyWaiting = CliNotify.newlyWaiting(previous: previousStates, sessions: shown)
         previousRequestIds = Set(pending.map(\.id))
         previousStates = CliNotify.states(shown)
-        guard notificationsOn, !isForeground(), let notifier else { return }
+        guard notificationsOn, let notifier else { return }
         var notified = Set<CliSessionKey>()
         for request in newRequests {
+            guard !isNotificationSuppressed(for: request.key) else { continue }
             #if os(iOS)
-            guard mobileRoot(request.key)?.online == true, !notified.contains(request.key) else { continue }
+            guard mobileRoot(request.key)?.online == true, !notified.contains(request.key),
+                  rememberAttentionEvent("card:" + request.id) else { continue }
             let title = CliNotify.mobileTitle(request.mobileTitle)
+            let subtitle = CliNotify.mobileSubtitle(request.mobileSubtitle)
             let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
+            notifier.notifyRequest(title: title, subtitle: subtitle, body: body, key: request.key, id: request.id)
             #else
             let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
             let body = CliNotify.requestBody(request)
-            #endif
             notifier.notify(title: title, body: body, key: request.key, kind: .request)
+            #endif
             notified.insert(request.key)
         }
         for session in newlyWaiting where !notified.contains(session.key) {
+            guard !isNotificationSuppressed(for: session.key) else { continue }
             #if os(iOS)
             guard mobileRoot(session.key) != nil else { continue }
-            let title = CliNotify.mobileTitle(attention(for: session.key)?.mobileTitle)
+            let att = attention(for: session.key)
+            guard att?.workerCards.isEmpty != false else { continue }
+            let title = CliNotify.mobileTitle(att?.mobileTitle)
+            let subtitle = CliNotify.mobileSubtitle(att?.mobileSubtitle)
             let waitingBody = "需要你确认一下"
+            notifier.notify(title: title, subtitle: subtitle, body: waitingBody, key: session.key, kind: .waiting)
             #else
             let title = CliSessions.title(session)
             let waitingBody = "等你处理"
-            #endif
             notifier.notify(title: title, body: waitingBody, key: session.key, kind: .waiting)
+            #endif
         }
     }
 
@@ -3054,27 +3315,108 @@ public final class CliAgentsModel {
         return CliTerminalController(stream: stream, key: key, connected: connected, mode: mode)
     }
 
+    private func cancelReconnectCatchUps() {
+        for task in reconnectTranscriptTasks.values { task.cancel() }
+        reconnectTranscriptTasks.removeAll()
+        for task in reconnectQueueTasks.values { task.cancel() }
+        reconnectQueueTasks.removeAll()
+    }
+
+    private func cancelReconnectCatchUp(for key: CliSessionKey) {
+        reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
+        reconnectQueueTasks.removeValue(forKey: key)?.cancel()
+    }
+
+    private func armReconnectCatchUpForOpenSessions() {
+        for key in subscribed.keys {
+            scheduleTranscriptReconnectCatchUp(for: key)
+            scheduleQueueReconnectCatchUp(for: key)
+        }
+    }
+
+    private func scheduleTranscriptReconnectCatchUp(for key: CliSessionKey) {
+        guard authorized, let generation = openGeneration[key] else { return }
+        pendingSnapshots.insert(key)
+        let linkGen = reconnectLinkGeneration
+        let delay = reconnectCatchUpDelay
+        reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
+        reconnectTranscriptTasks[key] = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.authorized,
+                  self.openGeneration[key] == generation,
+                  self.reconnectLinkGeneration == linkGen else { return }
+            self.reconnectTranscriptTasks.removeValue(forKey: key)
+            if self.pendingSnapshots.contains(key) {
+                await self.loadTranscript(key)
+            }
+        }
+    }
+
+    private func scheduleQueueReconnectCatchUp(for key: CliSessionKey) {
+        guard authorized, let generation = openGeneration[key] else { return }
+        let linkGen = reconnectLinkGeneration
+        let queueRevBefore = queueRevision[key] ?? 0
+        let delay = reconnectCatchUpDelay
+        reconnectQueueTasks.removeValue(forKey: key)?.cancel()
+        reconnectQueueTasks[key] = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.authorized,
+                  self.openGeneration[key] == generation,
+                  self.reconnectLinkGeneration == linkGen else { return }
+            self.reconnectQueueTasks.removeValue(forKey: key)
+            if (self.queueRevision[key] ?? 0) == queueRevBefore {
+                _ = await self.refreshQueueAuthoritative(key)
+            }
+        }
+    }
+
     func handle(_ event: CliAgentStream.Event) {
         switch event {
         case .status(let status):
             fragments.removeAll()
             listBatch = nil
             if status != .open {
+                resetWaitingConnection()
                 attention = nil
                 suggestions.removeAll()
-                clearBoard()
                 cancelPrefetch()
+                cancelReconnectCatchUps()
+                let isUnauthorized: Bool
+                if case .closed(let code) = status, code == CliAgentStream.unauthorizedCode {
+                    isUnauthorized = true
+                    clearBoard()
+                } else {
+                    isUnauthorized = false
+                    pauseBoardSync()
+                }
+                if status == .reconnecting || isUnauthorized {
+                    // Discard pre-disconnect / pre-4401 HTTP reads so late responses cannot overwrite state after reconnect or auth expiry.
+                    snapshotRequest += 1
+                    teamGeneration += 1
+                    requestsGeneration += 1
+                    reconnectLinkGeneration &+= 1
+                    readingFirstPage.removeAll()
+                    for key in subscribed.keys {
+                        queueRevision[key, default: 0] &+= 1
+                        if transcripts[key]?.loadingOlder == true {
+                            transcripts[key]?.loadingOlder = false
+                        }
+                    }
+                }
             }
             link = status
             if status == .open {
                 prefetchFailures.removeAll()
-                // Only HTTP carries deletedKeys. The first connection already has a snapshot in flight.
-                if opened || loadError != nil {
+                // A first HTTP request may have started before this socket opened.
+                if tracksWaitingSnapshot || opened || loadError != nil {
                     let revision = streamRevision
                     Task { [weak self] in
                         guard let self, self.streamRevision == revision, self.connected else { return }
                         await self.refresh()
                     }
+                }
+                if opened {
+                    armReconnectCatchUpForOpenSessions()
                 }
                 if boardVisible, boardPollTask == nil {
                     startBoardSync()
@@ -3113,6 +3455,7 @@ public final class CliAgentsModel {
         switch message {
         case .queue(let queue):
             guard subscribed[queue.sessionKey] != nil else { return }
+            reconnectQueueTasks.removeValue(forKey: queue.sessionKey)?.cancel()
             if queues[queue.sessionKey] != queue {
                 receiveQueue(queue)
             } else {
@@ -3155,13 +3498,24 @@ public final class CliAgentsModel {
             // The selected session may be in a later frame; publishing the first chunk would unmount it.
             if let devices {
                 generation += 1
+                if tracksWaitingSnapshot { waitingConnection.startDirectory() }
                 listBatch = (devices, sessions)
             } else { listBatch?.sessions.append(contentsOf: sessions) }
         case .list(let newDevices, let newSessions):
             listBatch = nil
+            // Guard against an incomplete empty push wiping an already-loaded directory; verify authoritatively over HTTP.
+            if newDevices.isEmpty && newSessions.isEmpty && hasServerList && !sessions.isEmpty {
+                let revision = streamRevision
+                Task { [weak self] in
+                    guard let self, self.streamRevision == revision, self.authorized else { return }
+                    await self.refresh()
+                }
+                return
+            }
             summarySettingsRevision &+= 1
             timelineRevision &+= 1
             generation += 1
+            requestsGeneration += 1
             if devices != newDevices { devices = newDevices }
             if sessions != newSessions { sessions = newSessions }
             if !suggestions.isEmpty {
@@ -3170,8 +3524,10 @@ public final class CliAgentsModel {
                     suggestions[key] = nil
                 }
             }
-            // the requests of every session that has some follow this list
-            requests.dropOpen()
+            // Reconciliation owns removal on phones. A request push or HTTP
+            // response can precede the last directory fragment.
+            if tracksWaitingSnapshot { waitingConnection.finishDirectory() }
+            else { requests.dropOpen() }
             loaded = true; loadError = nil
             directoryDidUpdate(fromServer: true)
             settleLaunches()
@@ -3188,8 +3544,12 @@ public final class CliAgentsModel {
             var indexByKey: [CliSessionKey: Int] = [:]
             indexByKey.reserveCapacity(next.count)
             for (idx, existing) in next.enumerated() { indexByKey[existing.key] = idx }
+            var newlyOnlineOpenKeys: [CliSessionKey] = []
             for session in upserts {
                 if let at = indexByKey[session.key] {
+                    if subscribed[session.key] != nil, !next[at].online, session.online {
+                        newlyOnlineOpenKeys.append(session.key)
+                    }
                     next[at] = session
                 } else {
                     indexByKey[session.key] = next.count
@@ -3209,6 +3569,9 @@ public final class CliAgentsModel {
             directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
+            for key in newlyOnlineOpenKeys {
+                scheduleTranscriptReconnectCatchUp(for: key)
+            }
         case .cachedItems(let key, let items, let more, let snapshot, let epoch, let view, let nextBefore):
             fragments[key] = nil
             guard authorized, let scope = authorizedScope, view == nil || view == "conversation" else { return }
@@ -3241,6 +3604,7 @@ public final class CliAgentsModel {
             let combined = snapshot.compactMap { changed[String($0.dropFirst(65))] ?? cached[$0] }
             guard combined.count == snapshot.count else { reloadTranscript(key); return }
             pendingSnapshots.remove(key)
+            reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
             t.reset(items: combined, more: more, epoch: epoch, view: view, nextBefore: nextBefore)
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
             t.translationAuto = prior?.translationAuto ?? t.translationAuto
@@ -3313,6 +3677,18 @@ public final class CliAgentsModel {
             if let tailView, tailView != view { reloadTranscript(key); return }
             let first = reset && pendingSnapshots.remove(key) != nil
             if reset {
+                reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
+                if let priorTail = cachedTails[key] {
+                    let epochChanged = epoch != nil && (priorTail.epoch ?? 0) > 0 && epoch != priorTail.epoch
+                    let viewChanged = priorTail.view != nil && view != nil && priorTail.view != view
+                    if epochChanged || viewChanged {
+                        cachedTails[key] = nil
+                        Task { [weak self] in
+                            guard let self, self.authorized, self.openGeneration[key] == generation else { return }
+                            await self.stream?.updateSessionKnown(key, known: [])
+                        }
+                    }
+                }
                 t.reset(items: items, more: more ?? false, epoch: epoch, view: view, nextBefore: nextBefore)
             } else {
                 // Never apply a compact delta to a classic tail, a preview or a different incarnation.
@@ -3333,6 +3709,8 @@ public final class CliAgentsModel {
                 }
             }
         case .requests(let key, let list):
+            if tracksWaitingSnapshot { waitingConnection.receivedRequests(for: key) }
+            requestsGeneration += 1
             let before = requests
             requests.setPending(key, list)
             evaluateNotifications()
@@ -3340,12 +3718,14 @@ public final class CliAgentsModel {
                 scheduleBoardRefresh()
             }
         case .requestResolved(let key, let id, let by):
+            if tracksWaitingSnapshot { waitingConnection.receivedResolution(id) }
+            requestsGeneration += 1
             let before = requests
             requests.resolve(key, id, by: by)
             if requests != before {
                 scheduleBoardRefresh()
             }
-        case .attention(let views, let needsYou, let unread):
+        case .attention(let views, let needsYou, let unread, let mobileCompletions):
             let prevSig = Self.boardAttentionSignature(of: attention)
             let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
             #if os(iOS)
@@ -3353,20 +3733,51 @@ public final class CliAgentsModel {
             #endif
             if attention != next { attention = next }
             #if os(iOS)
-            if notificationsOn, !isForeground(), let previous, let notifier {
-                let errorReasonCues = ["未完成", "未能", "出错", "失败", "异常", "中断", "超时", "不足", "无效", "拒绝", "断开", "过期", "受限", "无法"]
+            for view in views where !view.workerCards.isEmpty {
+                for card in view.workerCards {
+                    guard rememberAttentionEvent("card:" + card.id), previous != nil, notificationsOn,
+                          let notifier, mobileRoot(view.key) != nil,
+                          !isNotificationSuppressed(for: view.key) else { continue }
+                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle),
+                                    subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
+                                    body: card.preview, key: view.key, kind: .request)
+                }
+            }
+            if previous == nil {
                 for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
-                    let old = previous.byKey[view.key]
-                    guard old?.phase != view.phase || old?.since != view.since,
-                          let row = mobileRoot(view.key) else { continue }
+                    _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
+                }
+                for view in mobileCompletions where view.phase == .done || view.phase == .error {
+                    _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
+                }
+            }
+            if notificationsOn, let previous, let notifier {
+                let errorReasonCues = ["未完成", "未能", "出错", "失败", "异常", "中断", "超时", "不足", "无效", "拒绝", "断开", "过期", "受限", "无法"]
+                let notifyView: (CliAttentionView, Bool) -> Void = { view, checkPrevious in
+                    let eventID = "\(view.key):\(view.phase.rawValue):\(view.since)"
+                    if checkPrevious {
+                        let old = previous.byKey[view.key]
+                        guard old?.phase != view.phase || old?.since != view.since else { return }
+                    }
+                    guard !view.mobileSilent, let row = self.mobileRoot(view.key),
+                          self.rememberAttentionEvent(eventID),
+                          !self.isNotificationSuppressed(for: row.key) else { return }
                     let text = view.phase == .error ? "运行出错" : view.phase == .asked ? "有个问题等你确认" : "查看最新回复"
                     let detail = view.mobilePreview.map { preview -> String in
                         guard view.phase == .error else { return preview }
                         let hasCue = errorReasonCues.contains { preview.contains($0) }
                         return hasCue ? preview : "出错：" + preview
                     }
-                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle), body: detail ?? text, key: row.key,
+                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle),
+                                    subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
+                                    body: detail ?? text, key: row.key,
                                     kind: view.phase == .done ? .reply : view.phase == .asked ? .question : .error)
+                }
+                for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
+                    notifyView(view, true)
+                }
+                for view in mobileCompletions where view.phase == .done || view.phase == .error {
+                    notifyView(view, false)
                 }
             }
             #endif
@@ -3378,7 +3789,16 @@ public final class CliAgentsModel {
                 pauseGeneration += 1
                 if automationPaused != paused { automationPaused = paused }
             }
-        case .pong, .termOpened, .termSize, .termClosed, .error:
+        case .error(_, let req, let message):
+            if req == nil, let key = message, subscribed[key] != nil, pendingSnapshots.contains(key), let generation = openGeneration[key] {
+                let linkGen = reconnectLinkGeneration
+                Task { [weak self] in
+                    guard let self, self.authorized, self.openGeneration[key] == generation,
+                          self.reconnectLinkGeneration == linkGen else { return }
+                    await self.loadTranscript(key)
+                }
+            }
+        case .pong, .termOpened, .termSize, .termClosed:
             break
         }
     }
@@ -3413,28 +3833,36 @@ public final class CliAgentsModel {
         return Array(cursors)
     }
 
-    private func hotSessions() -> [CliSession] {
-        let eligible = sessions.filter { !$0.archived && !$0.hidden }
-        let sorted = eligible.sorted { lhs, rhs in
+    /// The `limit` most recent sessions that pass, newest first. The directory changes every few seconds on the main
+    /// actor, so keep the best few in one pass instead of sorting all of it.
+    static func mostRecent(_ sessions: [CliSession], limit: Int, where eligible: (CliSession) -> Bool) -> [CliSession] {
+        func newer(_ lhs: CliSession, _ rhs: CliSession) -> Bool {
             if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
             return lhs.key < rhs.key
         }
-        return Array(sorted.prefix(Self.hotSessionLimit))
+        var best: [CliSession] = []
+        best.reserveCapacity(limit + 1)
+        for session in sessions {
+            if best.count == limit, let last = best.last, !newer(session, last) { continue }
+            guard eligible(session) else { continue }
+            best.insert(session, at: best.firstIndex { newer(session, $0) } ?? best.endIndex)
+            if best.count > limit { best.removeLast() }
+        }
+        return best
+    }
+
+    private func hotSessions() -> [CliSession] {
+        Self.mostRecent(sessions, limit: Self.hotSessionLimit) { !$0.archived && !$0.hidden }
     }
 
     private func prefetchHotWindow() -> [CliSession] {
-        let eligible = sessions.filter {
+        Self.mostRecent(sessions, limit: Self.hotSessionLimit) {
             !$0.archived
                 && !$0.hidden
                 && subscribed[$0.key] == nil
                 && !CliLaunches.isLaunchKey($0.key)
                 && $0.state != .running
         }
-        let sorted = eligible.sorted { lhs, rhs in
-            if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
-            return lhs.key < rhs.key
-        }
-        return Array(sorted.prefix(Self.hotSessionLimit))
     }
 
     private func restoreCachedDirectory(scope: String) async {
@@ -3449,7 +3877,10 @@ public final class CliAgentsModel {
     private func directoryDidUpdate(fromServer: Bool) {
         if let scope = authorizedScope {
             let protected = hotSessions().map(\.key)
-            Task { await contentCache.setProtectedSessions(scope: scope, keys: protected) }
+            if protectedSessions?.scope != scope || protectedSessions?.keys != protected {
+                protectedSessions = (scope, protected)
+                Task { if await !contentCache.setProtectedSessions(scope: scope, keys: protected) { protectedSessions = nil } }
+            }
             if fromServer {
                 hasServerList = true
                 if directorySaveDirty, let prevScope = directorySaveScope, prevScope != scope {

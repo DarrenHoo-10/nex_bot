@@ -36,6 +36,7 @@ export interface CliStatsDeviceOption {
   installationStatus?: string;
   online?: boolean;
   collectorOwner?: "tokendance" | "nexbot" | "none";
+  collectorError?: CollectorErrorCode;
   lastSeenAt?: string;
 }
 
@@ -317,3 +318,17 @@ export interface CollectorBootstrapPayload {
 }
 
 export type CollectorOwnerMode = "tokendance" | "nexbot" | "none";
+
+export const COLLECTOR_ERROR_CODES = [
+  "lock_held",
+  "register_conflict",
+  "register_unauthorized",
+  "bootstrap_failed",
+  "crashed",
+] as const;
+
+export type CollectorErrorCode = (typeof COLLECTOR_ERROR_CODES)[number];
+
+export function isCollectorErrorCode(value: unknown): value is CollectorErrorCode {
+  return typeof value === "string" && (COLLECTOR_ERROR_CODES as readonly string[]).includes(value);
+}

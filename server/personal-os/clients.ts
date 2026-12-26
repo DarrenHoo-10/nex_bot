@@ -75,7 +75,7 @@ export class ClientIdentity {
   }
   list() {
     return this.store.all(
-      "SELECT c.session_id,c.name,c.last_seen_at,s.created_at,s.expires_at,s.revoked_at FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id WHERE s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>? ORDER BY s.created_at DESC",
+      "SELECT c.session_id,c.name,c.client_instance_hash,c.last_seen_at,s.created_at,s.expires_at,s.revoked_at FROM client_sessions c JOIN user_sessions s ON s.id=c.session_id WHERE s.workspace_id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>? ORDER BY s.created_at DESC",
       this.store.workspace,
       this.store.owner,
       now(),

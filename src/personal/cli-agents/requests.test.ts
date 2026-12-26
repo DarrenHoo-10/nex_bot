@@ -3,7 +3,7 @@ import { permissionRequest, questionRequest } from "./fixtures";
 import { newRequests, requestBody } from "./notifications";
 import {
   answersComplete, answersFor, cardState, CLOSED_KEEP, CLOSED_SHOW_MS, dismissRequests, dropOpen, EMPTY_STORE, EXPIRY_GRACE_MS, markAnswered, mergePending,
-  nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, questionAnswered, resolveRequest, setPending, shownCards, toggleChoice,
+  nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, questionAnswered, reconcilePending, resolveRequest, setPending, shownCards, toggleChoice,
 } from "./requests";
 import { askedSession, waitingCount } from "./session-model";
 import { session } from "./fixtures";
@@ -21,6 +21,23 @@ describe("pending lists", () => {
       questionRequest({ key, id: "menu", tool: "TerminalPrompt" }),
     ]);
     expect(shownCards(store.get(key)!, NOW).map(r => r.view.id)).toEqual(["approve", "menu", "async"]);
+  });
+
+  it.each([["ok", "delivered"], ["queued", "queued"], ["unknown", "unconfirmed"]])("keeps the async receipt after an earlier close and reconnect: %s", (outcome, expected) => {
+    const key = "dev1:codex:s1";
+    const card = questionRequest({ key, id: "async", tool: "request_user_input_async" });
+    const open = setPending(EMPTY_STORE, key, [card]);
+    const pushed = resolveRequest(open, key, card.id, "nexbot");
+    const answered = markAnswered(pushed, key, card.id, "allow", false, outcome);
+    const records = setPending(answered, key, [card]).get(key)!;
+    expect(records).toHaveLength(1);
+    expect(cardState(records[0], NOW)).toBe(expected);
+    const reissued = { ...card, createdAt: card.createdAt + 1 };
+    for (const fresh of [setPending(answered, key, [reissued]), mergePending(answered, [reissued])]) {
+      expect(fresh.get(key)).toHaveLength(1);
+      expect(cardState(fresh.get(key)![0], NOW)).toBe(outcome === "unknown" ? "pending" : expected);
+    }
+    expect(cardState(markAnswered(resolveRequest(open, key, card.id, "terminal"), key, card.id, "allow", false, outcome).get(key)![0], NOW)).toBe("terminal");
   });
 
   it("replaces the open cards of one session and leaves the others", () => {
@@ -57,6 +74,30 @@ describe("pending lists", () => {
     store = resolveRequest(store, KEY, "a", "timeout");
     const next = dropOpen(store);
     expect(next.get(KEY)?.map((record) => record.view.id)).toEqual(["a"]);
+  });
+
+  it("reconciles open cards across all sessions from an authoritative snapshot while preserving closed receipts and reissues", () => {
+    const key2 = "dev1:codex:s2";
+    const asyncCard = questionRequest({ key: key2, id: "codex-ask:1", tool: "request_user_input_async", createdAt: 1_000 });
+    let store = setPending(EMPTY_STORE, KEY, [req("gone"), req("still"), req("closed-local")]);
+    store = markAnswered(store, KEY, "closed-local", "allow");
+    store = setPending(store, key2, [asyncCard]);
+    store = markAnswered(resolveRequest(store, key2, asyncCard.id, "nexbot"), key2, asyncCard.id, "allow", false, "unknown");
+
+    const reissued = { ...asyncCard, createdAt: asyncCard.createdAt + 10 };
+    const next = reconcilePending(store, [req("still"), req("new-card"), reissued]);
+    expect(next.get(KEY)?.map((record) => [record.view.id, record.closed])).toEqual([
+      ["closed-local", true],
+      ["still", false],
+      ["new-card", false],
+    ]);
+    expect(next.get(key2)).toHaveLength(1);
+    expect(cardState(next.get(key2)![0]!, NOW)).toBe("pending");
+
+    // Confirmed empty authoritative snapshot clears open cards across sessions while retaining closed history.
+    const empty = reconcilePending(next, []);
+    expect(empty.get(KEY)?.map((record) => [record.view.id, record.closed])).toEqual([["closed-local", true]]);
+    expect(empty.has(key2)).toBe(false);
   });
 
   it("keeps only the newest closed cards of a session", () => {

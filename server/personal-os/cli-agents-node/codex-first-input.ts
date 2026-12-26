@@ -9,12 +9,33 @@ import { emptyCodexTitle } from "./codex-title.ts";
 const EMPTY_COMPOSER = /^›(?:\s+(?:Explain this codebase|Summarize recent commits|Implement \{feature\}|Find and fix a bug in @filename|Improve documentation in @filename|Write tests for @filename|Run \/review on my current changes|Use \/skills to list available skills|Ask Codex to do anything|Ask a follow-up question|Message Codex))?$/i;
 const IDLE_STATUS = /^(?:\d{1,3}% (?:context )?left\b|(?:gpt-|o[1-9]\b|codex-)[\w.:-]*(?:\s+[^·]*)?\s+·\s+\S)/i;
 const SESSION_FOOTER = /^  NexAgent .+ · [0-9a-f]{8}$/i;
-const SHORTCUTS = /^(?:← for agents\s*·\s*)?\? for shortcuts$/i;
+// A draft typed during a turn swaps the shortcuts row for the Tab hint; Esc on an idle composer shows the edit hint.
+const SHORTCUTS = /^(?:(?:← for agents\s*·\s*)?\? for shortcuts|tab to queue message|esc again to edit previous message)$/i;
 const WARNING_BADGE = /(?:^|\s+)⚠\s*\d+ warnings?\s*·\s*f2 to view$/i;
 // A numbered list in the last answer is not a picker. A focused option,
 // explicit modal action or an overlay is still a veto even above a stale box.
-const DIALOG = /^\s*›\s*\d+[.)]\s|press enter to (?:continue|confirm)|enter to confirm|enter confirm\s*·\s*esc skip|enter continue\s*·\s*esc back|esc to cancel|esc dismiss & close|do you trust|trust this folder|folder access|agent command center|update available/im;
+const FOCUSED_OPTION = /^\s*›\s*\d+[.)]\s/;
+/** What the transcript prints under a message: a reply, the working row, an interruption, the turn's duration. */
+const TRANSCRIPT_ROW = /^[•■]\s|^ {2}Worked for /;
+const DIALOG = /press enter to (?:continue|confirm)|enter to confirm|enter confirm\s*·\s*esc skip|enter continue\s*·\s*esc back|esc to cancel|esc dismiss & close|do you trust|trust this folder|folder access|agent command center|update available/im;
 const SELECTION = /^\s*(?:text selection|selection mode|selecting text)\b|esc to (?:exit|clear) selection|(?:ctrl\+c|enter) to copy\b/im;
+
+/** The last rows without the tip Codex rotates under a long turn's working row. A tip names keys and screens
+ * ("In the agent command center, use a to …") without any of them being open; it may wrap on a narrow terminal. */
+function bottomRows(lines: string[]): string {
+  let tip = false;
+  return lines.slice(-12).filter((line) => {
+    tip = /^\s*└ Tip: /.test(line) || (tip && /^ {4}\S/.test(line));
+    return !tip;
+  }).join("\n");
+}
+
+/** A person's own message that starts with "1." is painted exactly like a focused option. It is history once the
+ * transcript goes on below it; a real picker replaces the input box and has nothing of the kind underneath. */
+function focusedOption(lines: string[], box: number): boolean {
+  const at = lines.findLastIndex((line) => FOCUSED_OPTION.test(line));
+  return at >= Math.max(0, lines.length - 12) && !(at < box && lines.slice(at + 1, box).some((line) => TRANSCRIPT_ROW.test(line)));
+}
 
 function cellWidth(text: string): number {
   let cells = 0;
@@ -81,15 +102,20 @@ export function inspectCodexComposer(screen: string, cols: number, mode: "idle" 
   const lines = screen.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
   // A chevron inside an indented draft continuation is not a second input box.
   const box = lines.findLastIndex((line) => line.startsWith("›"));
-  const bottom = lines.slice(-12).join("\n");
+  const bottom = bottomRows(lines);
   if (SELECTION.test(bottom)) return { frame: null, reason: "selection" };
-  if (DIALOG.test(bottom) || (box >= 0 && lines.slice(box + 1).some(line => /^\s*\d+[.)]\s/.test(line)))) return { frame: null, reason: "dialog" };
+  if (DIALOG.test(bottom) || focusedOption(lines, box) || (box >= 0 && lines.slice(box + 1).some(line => /^\s*\d+[.)]\s/.test(line)))) return { frame: null, reason: "dialog" };
   if (mode === "idle" && /esc to interrupt/i.test(bottom)) return { frame: null, reason: "working" };
   if (box < 0) return { frame: null, reason: "unrecognized" };
-  if (!EMPTY_COMPOSER.test(lines[box])) return { frame: null, reason: "draft" };
-
-  // A multiline draft can itself start with the placeholder or contain a status line.
+  // A chevron in scrollback without a live footer is not evidence of a draft.
   const status = lines.slice(box + 1);
+  if (!EMPTY_COMPOSER.test(lines[box])) {
+    // Wrapped draft lines precede the footer. Only use its suffix to classify a refusal.
+    for (let i = Math.max(0, status.length - (target ? 22 : 6)); i < status.length; i++) {
+      if (composerFooter(status.slice(i), cols, target)) return { frame: null, reason: "draft" };
+    }
+    return { frame: null, reason: "footer" };
+  }
   if (!composerFooter(status, cols, target)) return { frame: null, reason: "footer" };
   // Hint visibility and the warning count can change while the input stays untouched.
   return { frame: [lines[box], ...status].join("\n") };
@@ -99,28 +125,63 @@ export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | 
   return inspectCodexComposer(screen, cols, mode).frame;
 }
 
-// Only join a physical wrap when the preceding row fills the terminal. Ambiguous
-// cell widths (tabs, combining sequences, emoji) cannot establish a wrap.
-function reachesMargin(row: string, cols: number): boolean {
-  let cells = 2;
-  for (const ch of row.slice(2)) {
+const WIDE = /^[\u3000-\u303e\u3041-\u3096\u30a1-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uff60]$/u;
+
+/** Cells a composer row occupies, or null when it holds something whose width is
+ * ambiguous (tabs, combining sequences, emoji) and cannot establish a wrap. */
+function rowCells(row: string): number | null {
+  let cells = 0;
+  for (const ch of row) {
     if (/^[ -~]$/.test(ch)) cells++;
-    else if (/^[\u3000-\u303e\u3041-\u3096\u30a1-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uff60]$/u.test(ch)) cells += 2;
-    else return false;
+    else if (WIDE.test(ch)) cells += 2;
+    else return null;
   }
-  return cells === cols;
+  return cells;
 }
 
-/** PasteBurst can leave the submitted Enter as a trailing newline. All other
- * user content, including blank lines and indentation, must still be present. */
+/** Whether Codex itself broke the line here. It wraps at a space, after a hyphen or
+ * next to a wide character, keeps the last column free, and only splits a longer run
+ * at the margin. A break with room left for what follows was typed by someone. */
+function softWrapped(previous: string, next: string, spaced: boolean, cols: number): boolean {
+  // Both the prompt mark and a continuation row's indent take two cells.
+  const content = rowCells(previous.slice(2));
+  if (content === null || !next) return false;
+  const used = content + 2;
+  if (used >= cols - 1) return used <= cols;
+  const [first] = next;
+  const wide = WIDE.test(first);
+  if (!spaced && !wide && !previous.endsWith("-") && !WIDE.test(previous.at(-1) ?? "")) return false;
+  // a wide character may take the closing punctuation after it to the next row
+  const token = wide ? /^.[，。！？；：、）】》」』]*/u.exec(next)![0] : /^[^\s-]*-*/.exec(next)![0];
+  return used + (spaced ? 1 : 0) + (rowCells(token) ?? token.length) > cols - 1;
+}
+
+/** A busy terminal can drop a line break out of a multi-line paste, never the text around it. The message still reads
+ * the same, so it goes out (user decision, 2026-12-22). Returns where `kept` ends in `sent`, or null when any other
+ * character differs or a line break was added. */
+function afterKeptText(kept: string, sent: string, from: number): number | null {
+  let at = from;
+  for (const ch of kept) {
+    while (ch !== "\n" && sent[at] === "\n") at++;
+    if (!sent.startsWith(ch, at)) return null;
+    at += ch.length;
+  }
+  return at;
+}
+
+/** PasteBurst can leave the submitted Enter as a trailing newline, and a line break can be lost (see afterKeptText).
+ * All other user content, including indentation, must still be present. */
 export function codexComposerContainsDraft(screen: string, cols: number, text: string, mode: "idle" | "working" = "idle", target?: ComposerTarget): boolean {
   const expected = text.replace(/\r\n/g, "\n").replace(/\n+$/, "");
   if (!expected.trim() || !Number.isInteger(cols) || cols <= 2) return false;
   const lines = screen.trimEnd().split(/\r?\n/);
   const box = lines.findLastIndex((line) => line.startsWith("›"));
   if (box < 0 || !lines[box].startsWith("› ") || EMPTY_COMPOSER.test(lines[box])) return false;
-  const bottom = lines.filter(line => line.trim()).slice(-12).join("\n");
+  const visible = lines.filter(line => line.trim());
+  const bottom = bottomRows(visible);
   if (SELECTION.test(bottom) || DIALOG.test(bottom) || (mode === "idle" && /esc to interrupt/i.test(bottom))) return false;
+  // The draft itself may start with "1."; only an option that is not the text we compare below is a picker.
+  if (!FOCUSED_OPTION.test(lines[box]) && focusedOption(visible, visible.findLastIndex((line) => line.startsWith("›")))) return false;
 
   let end = Math.max(box + 1, lines.length - (target ? 22 : 6));
   while (end < lines.length && !composerFooter(lines.slice(end).map(line => line.trimEnd()), cols, target)) end++;
@@ -132,12 +193,16 @@ export function codexComposerContainsDraft(screen: string, cols: number, text: s
     const row = lines[i];
     if (i > box) {
       if (row && !row.startsWith("  ")) return false;
-      if (expected[offset] === "\n") offset++;
-      else if (row.length <= 2 || !reachesMargin(lines[i - 1], cols)) return false;
+      // The screen carries no trailing spaces, before a real newline or at a wrap.
+      let at = offset;
+      while (expected[at] === " ") at++;
+      if (expected[at] === "\n") offset = at + 1;
+      else if (row.length <= 2 || !softWrapped(lines[i - 1], row.slice(2), at > offset, cols)) return false;
+      else offset = at;
     }
-    const content = row.slice(2);
-    if (!expected.startsWith(content, offset)) return false;
-    offset += content.length;
+    const next = afterKeptText(row.slice(2), expected, offset);
+    if (next === null) return false;
+    offset = next;
   }
   return offset === expected.length;
 }
@@ -145,7 +210,7 @@ export function codexComposerContainsDraft(screen: string, cols: number, text: s
 /** A read-only receipt on the exact rollout discovered for the native id. Hold
  * the same file open across submission: old records, a replacement file, an
  * assistant echo and a terminal draft are not evidence of this send. */
-export async function codexReceipt(file: string | null | undefined, expectedThread?: string) {
+export async function codexReceipt(file: string | null | undefined, expectedThread?: string, expectedTurn?: string) {
   if (!file) return null;
   let handle: FileHandle | undefined;
   try {
@@ -178,7 +243,7 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
         const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
         const end = data.lastIndexOf(10);
         if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
-          const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
+          const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread, expectedTurn);
           if (match === "malformed") {
             malformed = true;
             continue;
@@ -188,6 +253,12 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
             return "turn_changed";
           }
           if (match) {
+            // Ignore replacement files, truncation and gaps that could hide another turn.
+            const current = statSync(file, { throwIfNoEntry: false });
+            if (malformed || !current || current.dev !== dev || current.ino !== ino || current.size < pos) {
+              settled = "turn_changed";
+              return "turn_changed";
+            }
             settled = "confirmed";
             return "confirmed";
           }
@@ -222,7 +293,7 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
   }
 }
 
-function matchesCodexInput(line: string, text: string, thread: string | undefined, steer: boolean): boolean | "turn_changed" | "malformed" {
+function matchesCodexInput(line: string, text: string, thread: string | undefined, steer: boolean, expectedTurn?: string): boolean | "turn_changed" | "malformed" {
   try {
     const { type, payload } = JSON.parse(line);
     if (type !== "event_msg") return false;
@@ -234,6 +305,7 @@ function matchesCodexInput(line: string, text: string, thread: string | undefine
     const item = payload?.item;
     const completed = payload?.type === "item_completed" && item?.type === "UserMessage";
     if (!completed && payload?.type !== "user_message") return false;
+    if (steer && expectedTurn && payload.turn_id && payload.turn_id !== expectedTurn) return "turn_changed";
     let content = completed ? item.content : payload.message;
     if (completed && Array.isArray(content)) {
       const parts: string[] = [];
@@ -244,9 +316,9 @@ function matchesCodexInput(line: string, text: string, thread: string | undefine
       content = parts.join("\n");
     }
     if (typeof content !== "string") return "turn_changed";
-    const received = content.replace(/\r\n/g, "\n");
-    const expected = text.replace(/\r\n/g, "\n");
-    return received === expected || received === `${expected}\n` ? true : "turn_changed";
+    // Codex trims a message when it is submitted, so an answer envelope loses its final newline.
+    const sent = text.replace(/\r\n/g, "\n").trim();
+    return afterKeptText(content.replace(/\r\n/g, "\n").trim(), sent, 0) === sent.length ? true : "turn_changed";
   } catch {
     return "malformed";
   }

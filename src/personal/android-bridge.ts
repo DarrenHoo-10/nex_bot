@@ -199,6 +199,18 @@ export function installAndroidBridge() {
     streamBinary: (...args) => send('streamBinary', args),
     streamClose: (...args) => send('streamClose', args),
   };
+  // Only send the current menu state. Never queue past selections or send selected text.
+  let messageMenuVisible = false;
+  const syncMessageMenu = () => {
+    if (!port) return;
+    try { send("messageMenu", [messageMenuVisible ? "1" : "0"]); } catch { /* Replayed on reattach. */ }
+  };
+  window.addEventListener("nex-android-message-menu", event => {
+    const visible = (event as CustomEvent).detail === true;
+    if (messageMenuVisible === visible) return;
+    messageMenuVisible = visible;
+    syncMessageMenu();
+  });
   window.addEventListener('message', event => {
     if (event.source !== null || event.data !== 'nex-workspace-port' || (event.ports.length !== 1 && event.ports.length !== 2)) return;
     const [next, control] = event.ports;
@@ -219,6 +231,7 @@ export function installAndroidBridge() {
     next.onmessage = (incoming) => {
       if (port === next) dispatchNative(incoming.data);
     };
+    if (messageMenuVisible) syncMessageMenu();
     while (queued.length > 0 && port === next) {
       const item = queued[0];
       try {
@@ -255,12 +268,25 @@ export function installAndroidBridge() {
     }
   });
   let sequence = 0;
-  function call(invoke: (id: string) => void): Promise<Reply> {
+  function call(invoke: (id: string) => void, signal?: AbortSignal | null): Promise<Reply> {
     const id = String(++sequence);
-    return new Promise((resolve, reject) => {
+    const abort = () => {
+      const entry = pending.get(id);
+      if (!entry) return;
+      pending.delete(id);
+      if (!entry.sent) {
+        const index = queued.findIndex(item => item.pendingId === id);
+        if (index >= 0) queued.splice(index, 1);
+      }
+      entry.reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    const result = new Promise<Reply>((resolve, reject) => {
       pending.set(id, { resolve, reject, sent: false });
+      if (signal?.aborted) { abort(); return; }
+      signal?.addEventListener("abort", abort, { once: true });
       try { invoke(id); } catch (error) { pending.delete(id); reject(error); }
     });
+    return signal ? result.finally(() => signal.removeEventListener("abort", abort)) : result;
   }
   host.__nexReply = (id, reply) => {
     const request = pending.get(id); if (!request) return;
@@ -272,7 +298,9 @@ export function installAndroidBridge() {
     const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
     if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) throw new Error("不支持的请求地址");
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    let body = init?.body ?? (input instanceof Request && method !== "GET" ? await input.text() : "");
+    const read = method === "GET" || method === "HEAD";
+    const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+    let body = init?.body ?? (input instanceof Request && !read ? await input.text() : "");
     if (body instanceof Blob && method === "POST" && (url.pathname === "/api/cli-agents/images" || url.pathname === "/api/cli-agents/attach")) {
       const isMedia = url.pathname === "/api/cli-agents/images";
       const isImageOnly = isMedia && body.type.startsWith("image/");
@@ -282,7 +310,7 @@ export function installAndroidBridge() {
       body = toBase64(new Uint8Array(await body.arrayBuffer()));
     }
     if (body && typeof body !== "string") throw new Error("不支持的请求格式");
-    const reply = await call((id) => native.request(id, url.pathname + url.search, method, String(body ?? "")));
+    const reply = await call((id) => native.request(id, url.pathname + url.search, method, String(body ?? "")), read ? signal : undefined);
     if (reply.binary && reply.mime) return new Response(fromBase64(reply.binary), { status: reply.status ?? 200, headers: { "Content-Type": reply.mime } });
     return new Response(reply.body ?? "", { status: reply.status ?? 200, headers: { "Content-Type": "application/json" } });
   };
@@ -372,7 +400,20 @@ export function installAndroidBridge() {
     setActiveView: (view: { kind: "bot"; id: string } | { kind: "cli"; key: string } | { kind: "none" }) => action("activeView", JSON.stringify(view)),
     setCliNotifyPreference: (enabled: boolean) => action("cliNotifyPreference", enabled ? "1" : "0"),
     notificationState: () => action("notificationState"),
+    openNotificationSettings: () => action("openNotificationSettings"),
     ensureMicrophone: () => action("ensureMicrophone") as Promise<string>,
+    recentPhotos: (requestPermission = true) =>
+      action("recentPhotos", JSON.stringify({ requestPermission })) as Promise<{
+        permission: "granted" | "limited" | "denied";
+        items: Array<{ id: string; name: string; mime: string; width: number; height: number; size: number; thumbUrl: string }>;
+      }>,
+    openPhotoSettings: () => action("openPhotoSettings"),
+    readPhotos: (ids: string[], original: boolean) =>
+      action("readPhotos", JSON.stringify({ ids, original })) as Promise<Array<{ name: string; mime: string; base64: string }>>,
+    pickGalleryPhotos: (maxCount: number, original: boolean) =>
+      action("pickGalleryPhotos", JSON.stringify({ maxCount, original })) as Promise<Array<{ name: string; mime: string; base64: string }>>,
+    takePhoto: (original: boolean) =>
+      action("takePhoto", JSON.stringify({ original })) as Promise<Array<{ name: string; mime: string; base64: string }>>,
     phoneState: () => action("phoneState"),
     phoneSettings: () => action("phoneSettings"),
     openCliSocket: (): SocketLike => new NativeStreamSocket(),

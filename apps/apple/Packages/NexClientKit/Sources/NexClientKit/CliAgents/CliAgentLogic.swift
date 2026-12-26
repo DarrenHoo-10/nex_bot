@@ -235,6 +235,93 @@ public enum CliSessions {
 
     public static func hiddenCount(_ sessions: [CliSession]) -> Int { sessions.filter(isArchived).count }
 
+    /// Resolves the visible ancestor lead a team worker attaches to within `byKey`.
+    /// Returns `session` itself when not a worker, when its parent is absent, or when a cycle is detected.
+    public static func workerAnchor(
+        for session: CliSession,
+        in byKey: [CliSessionKey: CliSession],
+        isWorker: (CliSession) -> Bool,
+        parentOf: (CliSession) -> CliSessionKey?
+    ) -> CliSession {
+        guard isWorker(session) else { return session }
+        var cur = session
+        var seen: Set<CliSessionKey> = [session.key]
+        while isWorker(cur), let parentKey = parentOf(cur), let next = byKey[parentKey] {
+            if !seen.insert(next.key).inserted { return session }
+            cur = next
+        }
+        return cur
+    }
+
+    /// Partitions directory sessions into per-device buckets.
+    /// When `crossDevice` is true (all-devices view), a team worker whose lead is visible in `sessions`
+    /// is hosted in its lead's device bucket so it nests under the lead without duplication.
+    /// When `crossDevice` is false (single-device filter) or the lead is not visible, the worker stays
+    /// in its own real device bucket.
+    public static func partitionDirectorySessionsByDevice(
+        deviceIds: [String],
+        sessions: [CliSession],
+        crossDevice: Bool,
+        isWorker: (CliSession) -> Bool,
+        parentOf: (CliSession) -> CliSessionKey?
+    ) -> [String: [CliSession]] {
+        var buckets: [String: [CliSession]] = [:]
+        for id in deviceIds { buckets[id] = [] }
+        let byKey = crossDevice
+            ? Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+            : [:]
+        for session in sessions {
+            let host = crossDevice ? workerAnchor(for: session, in: byKey, isWorker: isWorker, parentOf: parentOf) : session
+            let hostId = buckets[host.deviceId] != nil ? host.deviceId : session.deviceId
+            buckets[hostId, default: []].append(session)
+        }
+        return buckets
+    }
+
+    /// Re-groups a device bucket's sessions into project folders so team workers sit in their anchor lead's project.
+    /// Folder `cwd` and `roots` are derived from the anchor lead, never from a hosted remote worker.
+    public static func directoryProjectFolders(
+        sessions: [CliSession],
+        order: [String],
+        isWorker: (CliSession) -> Bool,
+        parentOf: (CliSession) -> CliSessionKey?
+    ) -> [CliFolderGroup] {
+        let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        var folders: [String: CliFolderGroup] = [:]
+        var folderOrder: [String] = []
+        for s in sessions.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) {
+            let anchor = workerAnchor(for: s, in: byKey, isWorker: isWorker, parentOf: parentOf)
+            let project = projectRoot(anchor)
+            let scratch = project == nil
+            let root = project ?? ""
+            let label = scratch ? scratchLabel : folderLabel(root)
+            let name = scratch ? scratchKey : label.lowercased()
+            if folders[name] == nil {
+                folders[name] = CliFolderGroup(cwd: root, label: label, sessions: [], scratch: scratch)
+                folderOrder.append(name)
+            }
+            if !scratch, folders[name]?.roots.contains(root) == false { folders[name]?.roots.append(root) }
+            folders[name]?.sessions.append(s)
+        }
+        let sorted = folderOrder.compactMap { folders[$0] }.sorted {
+            if $0.scratch != $1.scratch { return !$0.scratch }
+            return ($0.sessions.first?.lastActivityAt ?? 0) > ($1.sessions.first?.lastActivityAt ?? 0)
+        }
+        return orderProjects(sorted, saved: order)
+    }
+
+    /// Session keys owned by `deviceId` in `folder` whose hidden state should flip (never touches hosted remote workers).
+    public static func projectHideKeys(
+        in folder: CliFolderGroup,
+        deviceId: String,
+        hidden: Bool,
+        isArchived: (CliSession) -> Bool
+    ) -> [CliSessionKey] {
+        folder.sessions
+            .filter { $0.deviceId == deviceId && isArchived($0) != hidden }
+            .map(\.key)
+    }
+
     /// Case-insensitive multi-term search matching `matchesTerms` in `session-model.ts`.
     public static func matchesTerms(_ haystack: String, query: String) -> Bool {
         let terms = query.lowercased().split(whereSeparator: \.isWhitespace)
@@ -301,18 +388,22 @@ public enum CliSessions {
         }
     }
 
-    /// Fixed sibling order for Recent view children: never falls back to mutable `lastActivityAt`,
+    /// Fixed order predicate: user `sortOrder ?? createdAt` descending, `createdAt` descending,
+    /// then UTF-16 code-unit order on `key` to match Web identically. Never falls back to mutable `lastActivityAt`.
+    public static func fixedOrderPrecedes(_ a: CliSession, _ b: CliSession) -> Bool {
+        let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
+        let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
+        if sa != sb { return sa > sb }
+        let ca = a.createdAt ?? 0
+        let cb = b.createdAt ?? 0
+        if ca != cb { return ca > cb }
+        return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
+    }
+
+    /// Fixed sibling order for Recent view children and live pinned roots: never falls back to mutable `lastActivityAt`,
     /// breaking ties by UTF-16 code-unit order on `key` to match Web identically.
     public static func orderRecentChildren(_ sessions: [CliSession]) -> [CliSession] {
-        sessions.sorted { a, b in
-            let sa = a.sortOrder ?? Double(a.createdAt ?? 0)
-            let sb = b.sortOrder ?? Double(b.createdAt ?? 0)
-            if sa != sb { return sa > sb }
-            let ca = a.createdAt ?? 0
-            let cb = b.createdAt ?? 0
-            if ca != cb { return ca > cb }
-            return a.key.utf16.lexicographicallyPrecedes(b.key.utf16)
-        }
+        sessions.sorted(by: fixedOrderPrecedes)
     }
 
     /// Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`.
@@ -386,7 +477,8 @@ public enum CliSessions {
 
     /// Why a new session cannot start on this computer, or nil when it can.
     public static func deviceBlocker(_ device: CliDevice?, engine: CliEngine? = nil) -> String? {
-        guard let device, device.online else { return "电脑离线" }
+        guard let device else { return "电脑离线" }
+        if !device.online { return device.wakeable ? nil : "电脑离线" }
         guard let agents = device.cliAgents else { return "未开启 Agent 会话" }
         if engine == .agy { return agents.engines.contains(.agy) ? nil : (agents.agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI") }
         if engine == .pi { return agents.engines.contains(.pi) ? nil : "找不到 Pi" }
@@ -550,6 +642,52 @@ public struct CliSentAnnotation: Sendable, Hashable {
     }
 }
 
+public enum CliRecalledMemoryKind: String, Sendable, Hashable {
+    case decision
+    case rule
+    case lesson
+    case fact
+    case observation
+    case kb
+}
+
+public struct CliRecalledMemoryItem: Sendable, Hashable {
+    public let kind: CliRecalledMemoryKind
+    public let kindLabel: String
+    public let kbSlug: String?
+    public let title: String
+    public let snippet: String
+
+    public init(kind: CliRecalledMemoryKind, kindLabel: String, kbSlug: String? = nil, title: String, snippet: String) {
+        self.kind = kind
+        self.kindLabel = kindLabel
+        self.kbSlug = kbSlug
+        self.title = title
+        self.snippet = snippet
+    }
+}
+
+public struct CliRecalledMemoryContext: Sendable, Hashable {
+    public enum Mode: String, Sendable, Hashable {
+        case recall
+        case index
+    }
+
+    public let mode: Mode
+    public let heading: String
+    public let project: String?
+    public let items: [CliRecalledMemoryItem]
+    public let raw: String
+
+    public init(mode: Mode, heading: String, project: String? = nil, items: [CliRecalledMemoryItem], raw: String) {
+        self.mode = mode
+        self.heading = heading
+        self.project = project
+        self.items = items
+        self.raw = raw
+    }
+}
+
 public enum CliTranscript {
     public static func backgroundTaskTitle(_ item: CliItem) -> String? {
         let name = item.name.lowercased().split(separator: ".").last.map(String.init) ?? ""
@@ -637,18 +775,39 @@ public enum CliTranscript {
                 if visible.isEmpty, let previous = turns.lastIndex(where: { !$0.items.isEmpty }),
                    merge(into: &turns[previous].items) { return }
             }
+            if item.kind == .notice, item.level == .error,
+               let last = visible.last, last.kind == .notice, last.level == .error {
+                let prev = splitErrorRepeat(displayErrorText(last.text))
+                let next = splitErrorRepeat(displayErrorText(item.text))
+                if prev.base == next.base {
+                    visible[visible.count - 1].text = "\(prev.base)（×\(prev.count + next.count)）"
+                    return
+                }
+            }
             visible.append(item)
         }
         func flush(live: Bool = false) {
             guard let first = pending.first else { return }
             defer { pending.removeAll(keepingCapacity: true) }
             if let id = first.turnId, let info = pending.first(where: { $0.turnInfo != nil })?.turnInfo {
+                var recoveredInSegment = info.state == .ended && info.hasDetails
+                var droppedErrors = Set<Int>()
+                for index in pending.indices.reversed() {
+                    let item = pending[index]
+                    if item.kind == .user, !isCommandRecord(item.text), !isInterruptRecord(item.text) {
+                        recoveredInSegment = false
+                    } else if item.kind == .assistant, !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        recoveredInSegment = true
+                    } else if item.kind == .notice, item.level == .error, recoveredInSegment {
+                        droppedErrors.insert(index)
+                    }
+                }
                 var visible: [CliItem] = []
-                for item in pending {
+                for (index, item) in pending.enumerated() {
                     switch item.kind {
                     case .assistant: if item.replyPhase == "commentary" { continue }
                     case .user: if isCommandRecord(item.text) { continue }
-                    case .notice: if item.text.isEmpty || item.taskEnd != nil { continue }
+                    case .notice: if item.text.isEmpty || item.taskEnd != nil || droppedErrors.contains(index) { continue }
                     case .turn, .tool, .thinking: continue
                     }
                     appendVisible(item, to: &visible)
@@ -669,9 +828,30 @@ public enum CliTranscript {
             }
             let failed = tail?.kind == .notice && tail?.level == .error
             let state: CliTurnInfo.State = interrupted ? .aborted : live ? .running : failed ? .failed : .ended
+            var visibleErrorIndices = Set<Int>()
+            do {
+                var recoveredInSegment = false
+                var keptUnrecovered = false
+                for index in pending.indices.reversed() {
+                    let item = pending[index]
+                    if item.kind == .user, !isCommandRecord(item.text), !isInterruptRecord(item.text) {
+                        recoveredInSegment = false
+                        keptUnrecovered = false
+                    } else if item.kind == .tool || item.kind == .thinking ||
+                              (item.kind == .assistant && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                        recoveredInSegment = true
+                    } else if item.kind == .notice, item.level == .error {
+                        if !recoveredInSegment && !keptUnrecovered {
+                            visibleErrorIndices.insert(index)
+                            keptUnrecovered = true
+                        }
+                    }
+                }
+            }
             var provisionalId: String?
             var abortedAssistants: [CliItem] = []
-            for var item in pending {
+            for (index, rawItem) in pending.enumerated() {
+                var item = rawItem
                 switch item.kind {
                 case .turn: continue
                 case .user:
@@ -683,6 +863,7 @@ public enum CliTranscript {
                 case .notice:
                     guard !item.text.isEmpty, item.taskEnd == nil else { continue }
                     if item.level == .info && !CliCompact.isNotice(item.text) { details.append(item); continue }
+                    if item.level == .error && !visibleErrorIndices.contains(index) { details.append(item); continue }
                 case .assistant:
                     if item.replyPhase != "final", item.replyPhase != "artifact" {
                         let nonEmpty = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1047,19 +1228,34 @@ public enum CliTranscript {
         if let epoch, state.epoch > 0, epoch > state.epoch {
             return SyncState(epoch: epoch, items: page, more: more)
         }
+        if page.isEmpty {
+            if !state.items.isEmpty {
+                return SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+            }
+            return SyncState(epoch: nextEpoch, items: state.items, more: more)
+        }
         // Projected snapshots replace *whole turns*, including the old provisional tail or
         // placeholder even when its seq lies outside the new page's visible interval.
         if let anchor = page.first?.turnId {
-            if more, let at = state.items.firstIndex(where: { $0.turnId == anchor }), at > 0 {
-                return SyncState(epoch: nextEpoch, items: Array(state.items[..<at]) + page, more: state.more)
+            let sameFeed = state.items.first?.turnId != nil && (state.epoch == 0 || nextEpoch == state.epoch)
+            let at = sameFeed ? state.items.firstIndex(where: { $0.turnId == anchor }) : nil
+            var merged = if let at, at > 0 { Array(state.items[..<at]) + page } else { page }
+            if sameFeed, let bounds = seqBounds(page) {
+                let covered = Set(page.compactMap(\.turnId))
+                // A delayed same-epoch refresh must not hide a newer live turn. A shorter
+                // reset for the *same* turn must still retract tentative text.
+                let after = state.items.filter { item in
+                    guard (item.seq ?? 0) > bounds.max else { return false }
+                    if let turnId = item.turnId, covered.contains(turnId) { return false }
+                    return true
+                }
+                if !after.isEmpty && after.count == state.items.count {
+                    return nextEpoch == state.epoch ? state : SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+                }
+                merged.append(contentsOf: after)
             }
-            return SyncState(epoch: nextEpoch, items: page, more: more)
-        }
-        if page.isEmpty {
-            if state.items.first?.turnId != nil { return SyncState(epoch: nextEpoch, items: [], more: more) }
-            return state.items.isEmpty
-                ? SyncState(epoch: nextEpoch, items: state.items, more: more)
-                : SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+            let nextMore = (at ?? 0) > 0 ? state.more : more
+            return SyncState(epoch: nextEpoch, items: merged, more: nextMore)
         }
         if let pageBounds = seqBounds(page) {
             guard let existingBounds = seqBounds(state.items) else {
@@ -1145,8 +1341,20 @@ public enum CliTranscript {
                     if item.text.count > lastText.count { blocks[blocks.count - 1] = .notice(id: id, level: .info, text: item.text) }
                     continue
                 }
-                if item.level == .error, let reason = modelFailureReason(item.text) { blocks.append(.notice(id: item.id, level: .error, text: "模型调用失败：" + reason)) }
-                else { blocks.append(.notice(id: item.id, level: item.level, text: item.text)) }
+                if item.level == .error {
+                    let text = displayErrorText(item.text)
+                    if case .notice(let id, .error, let lastText)? = blocks.last {
+                        let prev = splitErrorRepeat(lastText)
+                        let next = splitErrorRepeat(text)
+                        if prev.base == next.base {
+                            blocks[blocks.count - 1] = .notice(id: id, level: .error, text: "\(prev.base)（×\(prev.count + next.count)）")
+                            continue
+                        }
+                    }
+                    blocks.append(.notice(id: item.id, level: .error, text: text))
+                } else {
+                    blocks.append(.notice(id: item.id, level: item.level, text: item.text))
+                }
             case .turn: if item.phase == .aborted { blocks.append(.notice(id: item.id, level: .info, text: "已中断")) }
             }
         }
@@ -1180,6 +1388,156 @@ public enum CliTranscript {
     private static let replyMarkerRegex = try! NSRegularExpression(pattern: #"(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)"#, options: .caseInsensitive)
     private static let quoteChipMarkerRegex = try! NSRegularExpression(pattern: #"@\[Quote(?::|\])"#, options: .caseInsensitive)
     private static let commandRecordRegex = try! NSRegularExpression(pattern: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#)
+    private static let leadingMemoryContextRegex = try! NSRegularExpression(pattern: #"^\s*<nexbot-memory-context\b[^>]*>([\s\S]*?)(?:</nexbot-memory-context>\s*|$)"#)
+    private static let escapedMemoryCloseRegex = try! NSRegularExpression(pattern: #"<\\/nexbot-memory-context"#, options: .caseInsensitive)
+    private static let memoryHeadingRegex = try! NSRegularExpression(pattern: #"^#{1,3}\s*NexBot\s+(自动召回记忆|项目记忆摘要)(?:[（(]([^）)]+)[）)])?\s*$"#)
+    private static let memoryBulletRegex = try! NSRegularExpression(pattern: #"^-\s*\[([^\]]+)\]\s*(.+)$"#)
+    private static let memoryMarkdownHeadingRegex = try! NSRegularExpression(pattern: #"^#{1,3}\s*"#)
+    private static let memorySpacesRegex = try! NSRegularExpression(pattern: #"\s+"#)
+    private static let memoryTrailingPunctRegex = try! NSRegularExpression(pattern: #"[。！!.?？]+$"#)
+
+    private static let memoryKindLabels: [CliRecalledMemoryKind: String] = [
+        .decision: "决策",
+        .rule: "规范",
+        .lesson: "经验",
+        .fact: "事实",
+        .observation: "观察",
+    ]
+
+    private static func comparableMemoryText(_ text: String) -> String {
+        let collapsed = memorySpacesRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text),
+            withTemplate: " "
+        )
+        return memoryTrailingPunctRegex.stringByReplacingMatches(
+            in: collapsed,
+            range: NSRange(collapsed.startIndex..., in: collapsed),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Extracts an automatically prepended `<nexbot-memory-context>` envelope from a user prompt
+    /// (same rule as `parseLeadingMemoryContext` in `shared/cli-agents.ts`).
+    public static func parseLeadingMemoryContext(_ raw: String) -> (text: String, memory: CliRecalledMemoryContext?) {
+        guard !raw.isEmpty, raw.contains("<nexbot-memory-context") else {
+            return (raw, nil)
+        }
+        let base = unwrapPastedContent(raw)
+        let normalized = base.contains("\r")
+            ? base.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : base
+        guard let match = leadingMemoryContextRegex.firstMatch(
+            in: normalized,
+            range: NSRange(normalized.startIndex..., in: normalized)
+        ),
+        let fullRange = Range(match.range(at: 0), in: normalized),
+        let innerRange = Range(match.range(at: 1), in: normalized) else {
+            return (raw, nil)
+        }
+
+        let rawBlock = String(normalized[fullRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawInner = String(normalized[innerRange])
+        let inner = escapedMemoryCloseRegex.stringByReplacingMatches(
+            in: rawInner,
+            range: NSRange(rawInner.startIndex..., in: rawInner),
+            withTemplate: "</nexbot-memory-context"
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        var rest = String(normalized[fullRange.upperBound...])
+        while rest.first == "\n" { rest.removeFirst() }
+        guard !inner.isEmpty else {
+            return (rest, nil)
+        }
+
+        var mode: CliRecalledMemoryContext.Mode = .recall
+        var heading = "自动召回记忆"
+        var project: String? = nil
+        var items: [CliRecalledMemoryItem] = []
+
+        for rawLine in inner.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lineRange = NSRange(line.startIndex..., in: line)
+            if let headMatch = memoryHeadingRegex.firstMatch(in: line, range: lineRange),
+               let headRange = Range(headMatch.range(at: 1), in: line) {
+                heading = String(line[headRange])
+                mode = heading.contains("摘要") ? .index : .recall
+                if headMatch.range(at: 2).location != NSNotFound,
+                   let projRange = Range(headMatch.range(at: 2), in: line) {
+                    let parsedProject = String(line[projRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    project = parsedProject.isEmpty ? nil : parsedProject
+                }
+                continue
+            }
+            if let bullet = memoryBulletRegex.firstMatch(in: line, range: lineRange),
+               let tagRange = Range(bullet.range(at: 1), in: line),
+               let bodyRange = Range(bullet.range(at: 2), in: line) {
+                let rawTag = String(line[tagRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let body = String(line[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                var kind: CliRecalledMemoryKind = .fact
+                var kindLabel = rawTag
+                var kbSlug: String? = nil
+                if rawTag.hasPrefix("知识库:") {
+                    kind = .kb
+                    kindLabel = "知识库"
+                    let slug = String(rawTag.dropFirst("知识库:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    kbSlug = slug.isEmpty ? nil : slug
+                } else if let parsedKind = CliRecalledMemoryKind(rawValue: rawTag.lowercased()),
+                          let label = memoryKindLabels[parsedKind] {
+                    kind = parsedKind
+                    kindLabel = label
+                }
+
+                var title = body
+                var snippet = ""
+                var matchedExactRepeat = false
+                let charCount = body.count
+                if charCount >= 3 && charCount % 2 == 1 {
+                    let mid = body.index(body.startIndex, offsetBy: charCount / 2)
+                    if body[mid] == "：" {
+                        let left = body[..<mid].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let right = body[body.index(after: mid)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if left == right {
+                            title = left
+                            matchedExactRepeat = true
+                        }
+                    }
+                }
+                if !matchedExactRepeat, let sep = body.firstIndex(of: "："), sep > body.startIndex {
+                    title = body[..<sep].trimmingCharacters(in: .whitespacesAndNewlines)
+                    snippet = body[body.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if !snippet.isEmpty && comparableMemoryText(snippet) == comparableMemoryText(title) {
+                    snippet = ""
+                }
+                items.append(CliRecalledMemoryItem(
+                    kind: kind,
+                    kindLabel: kindLabel,
+                    kbSlug: kbSlug,
+                    title: title,
+                    snippet: snippet
+                ))
+            } else if memoryMarkdownHeadingRegex.firstMatch(in: line, range: lineRange) == nil {
+                items.append(CliRecalledMemoryItem(
+                    kind: .fact,
+                    kindLabel: "记忆",
+                    kbSlug: nil,
+                    title: line,
+                    snippet: ""
+                ))
+            }
+        }
+
+        guard !items.isEmpty else {
+            return (rest, nil)
+        }
+        return (rest, CliRecalledMemoryContext(mode: mode, heading: heading, project: project, items: items, raw: rawBlock))
+    }
+
+    /// Removes any leading `<nexbot-memory-context>` block from a user message.
+    public static func stripLeadingMemoryContext(_ raw: String) -> String {
+        parseLeadingMemoryContext(raw).text
+    }
 
     public static func hasUserQuoteMarkup(_ text: String) -> Bool {
         if text.contains("<!--"),
@@ -1370,10 +1728,10 @@ public enum CliTranscript {
         return (textChunks.joined(separator: "\n\n"), annotations)
     }
 
-    /// Clean preview of a user message for session titles and timelines: unwraps `<pasted_content>` and prefers
-    /// the user's own reply text over quote/reply markup (same rule as the web client).
+    /// Clean preview of a user message for session titles and timelines: unwraps `<pasted_content>`, strips
+    /// `<nexbot-memory-context>`, and prefers the user's own reply text over quote/reply markup (same rule as the web client).
     public static func summarizeUserMessage(_ text: String) -> String {
-        let unwrapped = unwrapPastedContent(text)
+        let unwrapped = stripLeadingMemoryContext(unwrapPastedContent(text))
         let parsedAnn = parseSentAnnotations(unwrapped)
         let source = parsedAnn.annotations.isEmpty ? unwrapped : parsedAnn.text
         if source.isEmpty {
@@ -1510,21 +1868,40 @@ public enum CliTranscript {
         return commandRecordRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
+    private static func displayErrorText(_ raw: String) -> String {
+        if let reason = modelFailureReason(raw) { return "模型调用失败：" + reason }
+        return raw
+    }
+
+    private static func splitErrorRepeat(_ text: String) -> (base: String, count: Int) {
+        guard text.hasSuffix("）"),
+              let open = text.range(of: "（×", options: .backwards) else { return (text, 1) }
+        let digits = text[open.upperBound..<text.index(before: text.endIndex)]
+        guard let count = Int(digits), count >= 2 else { return (text, 1) }
+        return (String(text[..<open.lowerBound]), count)
+    }
+
     /// Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …"); nil for any other notice.
     /// The provider's raw wording is never shown (same rule as the web client).
     public static func modelFailureReason(_ text: String) -> String? {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
         func has(_ pattern: String) -> Bool { raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
-        guard has(#"^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b"#) else { return nil }
+        let apiPrefixed = has(#"^(api error|api_error)\b|request rejected|overloaded_error|rate_limit_error|authentication_error|invalid_request_error|\bHTTP (4|5)\d\d\b"#)
+        let bareTransportOrServer = !raw.hasPrefix("{") && has(#"\b(?:connection (?:error|reset|closed|lost|refused|timed out)|fetch failed|premature close|stream disconnected|socket hang up|terminated|internal server error|bad gateway|service unavailable|gateway timeout|too many requests|rate[\s_-]?limit(?:ed| exceeded)?|request timed out|timed out|overloaded|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b"#)
+        guard apiPrefixed || bareTransportOrServer else { return nil }
         var status = 0
         if let match = raw.range(of: #"\b[1-5]\d\d\b"#, options: .regularExpression) { status = Int(raw[match]) ?? 0 }
         if has("credit|quota|usage limit|billing|balance|insufficient|余额|额度") { return "模型服务的额度已用完" }
         if status == 429 || has("rate.?limit|too many requests") { return "模型服务请求太频繁，被限流了" }
+        // Anthropic's answer to an address it does not serve, before it looks at any key.
+        if status == 403 && has("request not allowed") { return "模型服务拒绝了当前网络，请检查代理" }
         if status == 401 || status == 403 || has("authentication|api key|unauthori[sz]ed|forbidden|permission") { return "模型服务的密钥无效或没有权限" }
         if has("context|too long|maximum.*tokens|prompt is too long") { return "对话内容超出了模型的上下文长度" }
         if status == 404 || has("model.*not.*(found|exist|available)") { return "找不到这个模型，请换一个模型" }
-        if status == 529 || status >= 500 || has("overloaded|unavailable|internal server") { return "模型服务暂时不可用" }
-        if has("timeout|timed out|ECONN|ENOTFOUND|network|fetch failed|socket") { return "连接不上模型服务" }
+        if status == 408 || status == 504 || has("gateway timeout|request timed out|timed out|ETIMEDOUT") { return "模型服务响应超时" }
+        if status == 529 || status >= 500 || has("overloaded|unavailable|internal server|bad gateway") { return "模型服务暂时不可用" }
+        if has(#"timeout|ECONN|ENOTFOUND|EAI_AGAIN|EPIPE|network|fetch failed|socket|connection (?:error|reset|closed|lost|refused)|premature close|stream disconnected|\bterminated\b"#) { return "连接不上模型服务" }
         return "模型服务返回了错误"
     }
 
@@ -1546,6 +1923,7 @@ public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     public var closed: Bool
     /// What this app answered, when it was this app.
     public var decision: CliDecision?
+    public var outcome: String?
     /// Allowed for the rest of the session.
     public var always: Bool
     public var by: CliResolvedBy?
@@ -1559,7 +1937,7 @@ public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     }
 }
 
-public enum CliCardState: String, Sendable { case pending, allowed, always, denied, answered, terminal, gone, expired
+public enum CliCardState: String, Sendable { case pending, allowed, always, denied, answered, delivered, queued, unconfirmed, terminal, gone, expired
     public var text: String {
         switch self {
         case .pending: "等你处理"
@@ -1567,6 +1945,9 @@ public enum CliCardState: String, Sendable { case pending, allowed, always, deni
         case .always: "本会话已允许"
         case .denied: "已拒绝"
         case .answered: "已处理"
+        case .delivered: "回答已送达"
+        case .queued: "回答已入队，待送达"
+        case .unconfirmed: "回答送达待确认"
         case .terminal: "已在终端处理"
         case .gone: "会话已结束"
         case .expired: "已过期"
@@ -1599,9 +1980,18 @@ public struct CliRequestStore: Sendable, Equatable {
         if records[key] != finalList { records[key] = finalList }
     }
 
-    /// `requests` of a session is its whole pending list: it replaces the open cards. A card this app closed stays closed.
+    // Core reissues a refused answer with the same ID and expiry but a newer creation time.
+    private func reissued(_ record: CliRequestRecord, _ view: CliRequest) -> Bool {
+        record.by == .nexbot && (record.decision == nil || record.outcome == "unknown") &&
+            view.tool == "request_user_input_async" && record.view.tool == view.tool &&
+            record.id == view.id && record.view.key == view.key && view.createdAt > record.view.createdAt
+    }
+
+    /// Replace the open cards. A previously closed card requires an explicit reissue.
     public mutating func setPending(_ key: CliSessionKey, _ views: [CliRequest]) {
-        let closed = (records[key] ?? []).filter(\.closed)
+        let closed = (records[key] ?? []).filter { record in
+            record.closed && !views.contains { reissued(record, $0) }
+        }
         let seen = Set(closed.map(\.id))
         let open = views.filter { !seen.contains($0.id) && $0.key == key }.map { CliRequestRecord(view: $0) }
         put(key, closed + open)
@@ -1610,9 +2000,20 @@ public struct CliRequestStore: Sendable, Equatable {
     /// Adds the pending requests of an HTTP answer. Never removes: a push may have arrived on the way.
     public mutating func mergePending(_ views: [CliRequest]) {
         for view in views {
-            let current = records[view.key] ?? []
+            let current = (records[view.key] ?? []).filter { !reissued($0, view) }
             if current.contains(where: { $0.id == view.id }) { continue }
             put(view.key, current + [CliRequestRecord(view: view)])
+        }
+    }
+
+    /// Replaces every session's open cards with an authoritative full HTTP pending snapshot while
+    /// preserving closed/answered cards and reissue tracking. Callers only invoke this when no newer
+    /// stream request event arrived while the HTTP snapshot was in flight.
+    public mutating func reconcilePending(_ views: [CliRequest]) {
+        let byKey = Dictionary(grouping: views, by: \.key)
+        let keys = Set(records.keys).union(byKey.keys)
+        for key in keys {
+            setPending(key, byKey[key] ?? [])
         }
     }
 
@@ -1623,9 +2024,13 @@ public struct CliRequestStore: Sendable, Equatable {
         if next != records { records = next }
     }
 
-    private mutating func close(_ key: CliSessionKey, _ id: String, by: CliResolvedBy?, decision: CliDecision?, always: Bool = false) {
-        guard let list = records[key], let at = list.firstIndex(where: { $0.id == id && !$0.closed }) else { return }
+    private mutating func close(_ key: CliSessionKey, _ id: String, by: CliResolvedBy?, decision: CliDecision?, always: Bool = false, outcome: String? = nil) {
+        // The HTTP receipt may follow the socket close. Preserve terminal and timeout resolutions.
+        guard let list = records[key], let at = list.firstIndex(where: {
+            $0.id == id && (!$0.closed || (outcome != nil && $0.by == .nexbot && $0.decision == nil))
+        }) else { return }
         var record = list[at]
+        record.outcome = outcome
         record.closed = true; record.by = by; record.decision = decision; record.always = always && decision == .allow
         record.closedAt = Int(Date().timeIntervalSince1970 * 1000)
         var rest = list; rest.remove(at: at)
@@ -1637,8 +2042,8 @@ public struct CliRequestStore: Sendable, Equatable {
         close(key, id, by: by, decision: nil)
     }
 
-    public mutating func markAnswered(_ key: CliSessionKey, _ id: String, _ decision: CliDecision, always: Bool = false) {
-        close(key, id, by: .nexbot, decision: decision, always: always)
+    public mutating func markAnswered(_ key: CliSessionKey, _ id: String, _ decision: CliDecision, always: Bool = false, outcome: String? = nil) {
+        close(key, id, by: .nexbot, decision: decision, always: always, outcome: outcome)
     }
 
     /// Hides lapsed cards once the user retries, dismisses them, or sends another message.
@@ -1676,6 +2081,9 @@ public struct CliRequestStore: Sendable, Equatable {
         case .gone?: return .gone
         case .timeout?: return .expired
         default:
+            if record.view.tool == "request_user_input_async", record.decision == .allow {
+                return record.outcome == "ok" ? .delivered : record.outcome == "queued" ? .queued : .unconfirmed
+            }
             if record.decision == .deny { return .denied }
             if record.decision == .allow { return record.view.kind == .question ? .answered : record.always ? .always : .allowed }
             return .answered
@@ -1805,6 +2213,12 @@ public enum CliNotify {
     public static func mobileTitle(_ value: String?) -> String {
         guard let title = value?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return "Agent 会话" }
         return title
+    }
+
+    /// Lock-screen device subtitle must come from Core's sanitized projection; omit when unavailable.
+    public static func mobileSubtitle(_ value: String?) -> String? {
+        guard let subtitle = value?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty else { return nil }
+        return subtitle
     }
 
     /// Sessions waiting now that were not before. Nothing on the first list (`previous` nil).

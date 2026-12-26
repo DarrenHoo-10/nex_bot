@@ -18,7 +18,7 @@ import { EffortChoices } from "../components/EffortChoices";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchModels } from "./api";
-import { AccountWeeklyQuota, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
+import { AccountUsage, accountDefaultLabel, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 /** The model and reasoning effort a session runs with; empty strings leave the CLI's own default. */
 export interface LaunchChoice { model: string; effort: string }
@@ -174,7 +174,9 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
   const dynamicCatalog = engine === "agy" || engine === "zcode" || engine === "pi";
   const levelsFor = (model: string) => models.find((row) => row.id === (model || fallback))?.efforts ?? [];
   const levels = dynamicCatalog ? levelsFor(choice.model) : CLI_REASONING_LEVELS;
-  const selectedEffort = dynamicCatalog ? resolveCliEffort(engine, levels, choice.effort || catalog.currentEffort) ?? ""
+  const preferredDynamicEffort = choice.effort || catalog.currentEffort;
+  const selectedEffort = dynamicCatalog
+    ? (preferredDynamicEffort || !existingSession ? resolveCliEffort(engine, levels, preferredDynamicEffort) ?? "" : "")
     : existingSession && !choice.effort ? "" : cliReasoningChoice(choice.effort);
   const commitLevel = (next: string) => {
     if (!disabled && next !== choice.effort) onChange({ ...choice, effort: next });
@@ -185,7 +187,12 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
     const pickedRow = models.find((row) => row.id === model);
     if (pickedRow?.provider?.trim()) setPickedProvider(pickedRow.provider.trim());
     else if (!model) setPickedProvider("");
-    onChange({ model, effort: dynamicCatalog ? resolveCliEffort(engine, levelsFor(model), selectedEffort) ?? "" : selectedEffort });
+    onChange({
+      model,
+      effort: dynamicCatalog
+        ? (selectedEffort ? resolveCliEffort(engine, levelsFor(model), selectedEffort) ?? "" : "")
+        : selectedEffort,
+    });
   };
 
   const showDefaultRow = !query && !(dynamicCatalog && running) && (!activeGroup || activeGroup.id === defaultProviderId);
@@ -262,7 +269,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
             {list.map((acc) => {
               const selected = activeAcc?.id === acc.id;
               const defaultTag = accountDefaultLabel(acc);
-              const st = accountStatusMeta(acc.status);
+              const st = accountStatusMeta(acc);
               return (
                 <button
                   key={acc.id}
@@ -282,7 +289,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
                       {defaultTag ? <span className="na-acc-tag" data-tone="accent">{defaultTag}</span> : null}
                       {st ? <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span> : null}
                     </span>
-                    <AccountWeeklyQuota weekly={acc.weekly} compact/>
+                    <AccountUsage account={acc} compact/>
                   </span>
                   {selected ? <Check size={15} className="model-menu-check"/> : null}
                 </button>
@@ -292,7 +299,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
           {onManageAccounts ? (
             <button type="button" className="na-acc-manage-btn" onClick={() => { setOpen(false); onManageAccounts(); }}>
               <Settings2 size={13}/>
-              <span>管理账号…</span>
+              <span>管理账号与 API…</span>
             </button>
           ) : null}
         </>

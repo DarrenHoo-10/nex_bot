@@ -1,8 +1,8 @@
 import { userErrorText } from "../../lib/http-errors";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ComponentProps } from "react";
-import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
-import { parseSentAnnotations, splitCliPastes, unwrapPastedContent } from "../../../shared/cli-agents";
+import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, RotateCcw, Trash2, X, type LucideIcon } from "lucide-react";
+import { CLI_ERROR_TEXT, isCliErrorCode, parseSentAnnotations, splitCliPastes, stripLeadingMemoryContext, unwrapPastedContent } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { extractRestoredAttachments, type RestoredAttachment } from "./composer-additions";
 import { UserMessageContent } from "./UserMessageContent";
@@ -12,8 +12,10 @@ import "./QueuedMessage.css";
 export interface QueuedMessageProps {
   entry: CliQueueEntry;
   engine: string;
+  online?: boolean;
   steerLabel?: string;
   onSteer?(id: string, version: number): Promise<unknown>;
+  onRetry?(id: string, version: number, text: string): Promise<unknown>;
   onEdit?(id: string, version: number, text: string): Promise<unknown>;
   onWithdraw?(id: string, version: number): Promise<unknown>;
   onOpenInSide?(entry: CliQueueEntry): Promise<unknown>;
@@ -31,18 +33,19 @@ export interface QueueTrayProps {
   onDismissError?(): void;
   onResume?(): Promise<unknown>;
   onSteer?(id: string, version: number): Promise<unknown>;
+  onRetry?(id: string, version: number, text: string): Promise<unknown>;
   onEdit?(id: string, version: number, text: string): Promise<unknown>;
   onWithdraw?(id: string, version: number): Promise<unknown>;
   onOpenInSide?(entry: CliQueueEntry): Promise<unknown>;
 }
 
 const statusLabels = {
-  pending: "排队中", claimed: "投递中", uncertain: "待确认", failed: "发送失败",
-  sent: "已投递", confirmed: "已投递", withdrawn: "已撤销",
+  pending: "排队中", claimed: "已发送", uncertain: "发送失败", failed: "发送失败",
+  sent: "已发送", confirmed: "已发送", withdrawn: "已撤销",
 } satisfies Record<CliQueueEntry["status"], string>;
 
 const queuePauseReasons: Record<string, string> = {
-  stopped: "（已停止）", uncertain: "（结果待确认）", failed: "（有失败条目）", device_offline: "（电脑离线）",
+  stopped: "（已停止）", uncertain: "（有失败条目）", failed: "（有失败条目）", device_offline: "（电脑离线）",
 };
 
 /** Queue arrow icon matching the docked composer tray design. */
@@ -60,7 +63,7 @@ function QueueIcon({ size = 15 }: { size?: number }) {
 /** Single-line readable summary of a queued message (unwrapping pasted cards, annotations, and media URLs). */
 export function queuePreviewText(raw: string, pasteRanges?: CliQueueEntry["pasteRanges"]): string {
   const { text, pastes } = splitCliPastes(raw, pasteRanges);
-  const unwrapped = unwrapPastedContent(text);
+  const unwrapped = stripLeadingMemoryContext(unwrapPastedContent(text));
   const { text: mediaText, images } = parseMessageMedia(unwrapped, true);
   const caption = images.length ? mediaText : unwrapped;
   const { text: bodyText, annotations } = caption ? parseSentAnnotations(caption) : { text: "", annotations: [] };
@@ -85,7 +88,7 @@ function Action({ icon: Icon, label, type = "button", ...props }: ComponentProps
 }
 
 /**
- * Delivered handoff bubble inside the transcript (shown only after an entry has been dispatched
+ * Handoff bubble inside the transcript (shown once Core has taken an entry
  * and before the CLI's native user record arrives, with no queue mutation controls).
  */
 export function QueuedMessage({ entry }: QueuedMessageProps) {
@@ -111,6 +114,7 @@ export function QueueTray({
   onDismissError,
   onResume,
   onSteer,
+  onRetry,
   onEdit,
   onWithdraw,
   onOpenInSide,
@@ -137,8 +141,10 @@ export function QueueTray({
               key={entry.clientMessageId ?? entry.id}
               entry={entry}
               engine={engine}
+              online={online}
               steerLabel={steerLabel}
               onSteer={onSteer}
+              onRetry={onRetry}
               onEdit={onEdit}
               onWithdraw={onWithdraw}
               onOpenInSide={onOpenInSide}
@@ -168,8 +174,10 @@ function composeDraftText(draft: QueueDraft): string {
 function QueueTrayRow({
   entry,
   engine,
+  online = true,
   steerLabel,
   onSteer,
+  onRetry,
   onEdit,
   onWithdraw,
   onOpenInSide,
@@ -204,12 +212,17 @@ function QueueTrayRow({
   const withdrawable = mutable || (entry.version > 0 && conflictVersion !== entry.version && entry.status === "uncertain");
   const stale = !busy && draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
-  const statusDetail = entry.status === "failed" && entry.errorCode === "read_only" && (engine === "codex" || entry.errorMessage)
-    ? userErrorText(entry.errorMessage, engine === "codex" ? "Codex 未就绪，请检查终端" : statusLabel)
+  const standardError = isCliErrorCode(entry.errorCode) && entry.errorCode !== "unknown" ? CLI_ERROR_TEXT[entry.errorCode] : undefined;
+  const statusDetail = entry.status === "failed"
+    ? (engine === "codex" && entry.errorCode === "read_only"
+      ? userErrorText(entry.errorMessage, "Codex 未就绪，请检查终端")
+      : entry.errorMessage
+        ? userErrorText(entry.errorMessage, standardError ?? "发送失败")
+        : standardError)
     : undefined;
   const terminal = entry.status === "sent" || entry.status === "confirmed" || entry.status === "withdrawn";
   const optimistic = entry.version === 0 && entry.status === "pending";
-  const showMenu = (mutable || optimistic) && Boolean(onEdit || onOpenInSide || onWithdraw);
+  const showMenu = (mutable || optimistic) && Boolean(onRetry || onEdit || onOpenInSide || onWithdraw);
   const showActions = !terminal && (mutable || optimistic || (withdrawable && Boolean(onWithdraw)));
 
   useEffect(() => {
@@ -284,8 +297,7 @@ function QueueTrayRow({
 
   const preview = queuePreviewText(entry.text, entry.pasteRanges);
   const draftText = draft ? composeDraftText(draft) : "";
-  const showStatusBadge = entry.status !== "pending" && !terminal;
-  const warning = entry.status === "uncertain" || entry.status === "failed";
+  const failed = entry.status === "uncertain" || entry.status === "failed";
 
   return (
     <div className="na-queue-message" ref={rowRef} tabIndex={-1} data-status={entry.status} data-testid={entry.version === 0 ? "cli-user-echo" : undefined}>
@@ -355,13 +367,26 @@ function QueueTrayRow({
         <div className="na-queue-row" aria-busy={busy}>
           <span className="na-queue-row-icon"><QueueIcon size={15} /></span>
           <span className="na-queue-row-text" title={preview}>{preview}</span>
-          {showStatusBadge ? (
-            <output className="na-queue-status" data-warning={warning ? "1" : undefined} title={statusDetail}>
+          {failed ? (
+            <output className="na-queue-status" data-warning="1" title={statusDetail}>
               {statusDetail ?? statusLabel}
             </output>
           ) : null}
           {showActions ? (
             <div className="na-queue-row-actions" data-pending={optimistic ? "1" : undefined}>
+              {entry.status === "failed" && onRetry ? (
+                <button
+                  type="button"
+                  className="na-queue-retry"
+                  disabled={busy || !mutable || !online}
+                  title="重试发送"
+                  aria-label="重试发送"
+                  onClick={() => void run(() => onRetry(entry.id, entry.version, entry.text))}
+                >
+                  <RotateCcw size={13.5} strokeWidth={1.85} aria-hidden="true" />
+                  <span>重试</span>
+                </button>
+              ) : null}
               {entry.status === "pending" && steerLabel && onSteer ? (
                 <button
                   type="button"
@@ -416,6 +441,20 @@ function QueueTrayRow({
           aria-label="排队消息操作"
           style={menuStyle}
         >
+          {entry.status === "failed" && onRetry ? (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!online}
+              onClick={() => {
+                setMenuOpen(false);
+                void run(() => onRetry(entry.id, entry.version, entry.text));
+              }}
+            >
+              <RotateCcw size={14.5} strokeWidth={1.8} aria-hidden="true" />
+              <span>重试发送</span>
+            </button>
+          ) : null}
           {onEdit ? (
             <button
               type="button"

@@ -3,7 +3,15 @@ import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 
 const activePopover = new WeakMap<Document, () => void>();
 
-function positionFullContent(el: HTMLElement, anchor: DOMRect, align: "start" | "end") {
+type Alignment = "start" | "center" | "end";
+
+function alignedLeft(anchor: DOMRect, width: number, align: Alignment) {
+  if (align === "end") return anchor.right - width;
+  if (align === "center") return anchor.left + (anchor.width - width) / 2;
+  return anchor.left;
+}
+
+function positionFullContent(el: HTMLElement, anchor: DOMRect, align: Alignment) {
   // Follow keyboard insets; while a browser is pinch-zoomed, keep the layout viewport.
   const visual = window.visualViewport;
   const viewport = visual && visual.scale <= 1 ? visual : null;
@@ -21,7 +29,7 @@ function positionFullContent(el: HTMLElement, anchor: DOMRect, align: "start" | 
   const above = anchor.top - 6 - panelHeight;
   const below = anchor.bottom + 6;
   const preferredTop = above >= top || below + panelHeight > top + height ? above : below;
-  const preferredLeft = align === "end" ? anchor.right - panelWidth : anchor.left;
+  const preferredLeft = alignedLeft(anchor, panelWidth, align);
   el.style.left = `${Math.max(left, Math.min(preferredLeft, left + width - panelWidth))}px`;
   el.style.top = `${Math.max(top, Math.min(preferredTop, top + height - panelHeight))}px`;
 }
@@ -30,7 +38,7 @@ function positionFullContent(el: HTMLElement, anchor: DOMRect, align: "start" | 
  * Shows one anchored popover per document, next to its anchor and within the viewport.
  * Opening another popover or activating something outside the panel and its triggers calls `close`.
  */
-export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement | null>, anchor: () => HTMLElement | null | undefined, inside: () => readonly (Node | null | undefined)[], close: () => void, width: number | "content" | { minWidth: "anchor"; maxHeight: number } = 320, align: "start" | "end" = "start", focusPanel = false, layout: "anchored" | "sheet" | "full-content" = "anchored"): void {
+export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement | null>, anchor: () => HTMLElement | null | undefined, inside: () => readonly (Node | null | undefined)[], close: () => void, width: number | "content" | { minWidth?: "anchor"; maxHeight: number; followVisualViewport?: boolean } = 320, align: Alignment = "start", focusPanel = false, layout: "anchored" | "sheet" | "full-content" = "anchored"): void {
   const latest = useRef({ anchor, inside, close });
   latest.current = { anchor, inside, close };
   useLayoutEffect(() => {
@@ -39,11 +47,12 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
     const dismiss = () => latest.current.close();
     activePopover.get(doc)?.();
     activePopover.set(doc, dismiss);
+    const followVisualViewport = layout === "full-content" || (typeof width === "object" && Boolean(width.followVisualViewport));
     const clearInline = () => {
-      if (typeof width === "object") el.style.minWidth = "";
+      if (typeof width === "object" && width.minWidth === "anchor") el.style.minWidth = "";
       el.style.width = ""; el.style.maxHeight = ""; el.style.left = ""; el.style.top = "";
     };
-    el.showPopover();
+    el.showPopover?.();
     if (focusPanel && !shouldPreserveKeyboard(doc)) el.focus({ preventScroll: true });
     let observer: ResizeObserver | null = null;
     let onResize: (() => void) | null = null;
@@ -53,15 +62,19 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       const position = () => {
         const box = latest.current.anchor()?.getBoundingClientRect(); if (!box) return;
         if (typeof width === "number") el.style.width = `${Math.min(width, innerWidth - 24)}px`;
-        if (typeof width === "object") el.style.minWidth = `${Math.min(box.width, innerWidth - 24)}px`;
+        if (typeof width === "object" && width.minWidth === "anchor") el.style.minWidth = `${Math.min(box.width, innerWidth - 24)}px`;
         if (layout === "full-content") {
           positionFullContent(el, box, align);
           return;
         }
         const cap = typeof width === "object" ? width.maxHeight : Infinity;
-        const below = innerHeight - box.bottom - 12, above = box.top - 12, down = below >= Math.min(el.scrollHeight, 420, cap) || below >= above;
+        const visual = followVisualViewport ? window.visualViewport : null;
+        const viewportHeight = visual && visual.scale <= 1 && visual.height > 0
+          ? Math.min(innerHeight, visual.offsetTop + visual.height)
+          : innerHeight;
+        const below = viewportHeight - box.bottom - 12, above = box.top - 12, down = below >= Math.min(el.scrollHeight, 420, cap) || below >= above;
         el.style.maxHeight = `${Math.min(cap, Math.max(120, down ? below : above))}px`;
-        const left = align === "end" ? box.right - el.offsetWidth : box.left;
+        const left = alignedLeft(box, el.offsetWidth, align);
         el.style.left = `${Math.max(12, Math.min(left, innerWidth - el.offsetWidth - 12))}px`;
         el.style.top = `${down ? box.bottom + 6 : Math.max(8, box.top - el.offsetHeight - 6)}px`;
       };
@@ -72,7 +85,7 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
         const trigger = latest.current.anchor();
         if (trigger) observer.observe(trigger);
       }
-      if (layout === "full-content") {
+      if (followVisualViewport) {
         window.visualViewport?.addEventListener("resize", position);
         window.visualViewport?.addEventListener("scroll", position);
       }
@@ -96,21 +109,33 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       }
       if (!el.contains(target) && !latest.current.inside().some((node) => node?.contains(target))) dismiss();
     };
+    // Focus often stays on the trigger, where the panel's own key handler never hears Escape.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const active = doc.activeElement;
+      dismiss();
+      // Leave the caret alone when the user is still typing in the field the panel belongs to.
+      if (!active || active === doc.body || el.contains(active)) latest.current.anchor()?.focus({ preventScroll: true });
+    };
     doc.addEventListener("pointerdown", outside, true);
     doc.addEventListener("click", outside, true);
+    doc.addEventListener("keydown", onKeyDown);
     return () => {
       if (activePopover.get(doc) === dismiss) activePopover.delete(doc);
       observer?.disconnect();
       if (onResize) window.removeEventListener("resize", onResize);
-      if (layout === "full-content" && onResize) {
+      if (followVisualViewport && onResize) {
         window.visualViewport?.removeEventListener("resize", onResize);
         window.visualViewport?.removeEventListener("scroll", onResize);
-        el.style.overflowY = "";
       }
+      if (layout === "full-content" && onResize) el.style.overflowY = "";
       doc.removeEventListener("pointerdown", outside, true);
       doc.removeEventListener("click", outside, true);
+      doc.removeEventListener("keydown", onKeyDown);
       clearInline();
-      if (el.isConnected) el.hidePopover();
+      if (el.isConnected) el.hidePopover?.();
     };
   }, [open, panel, width, align, focusPanel, layout]);
 }

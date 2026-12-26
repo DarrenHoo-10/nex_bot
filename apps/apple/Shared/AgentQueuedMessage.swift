@@ -4,7 +4,7 @@ import NexClientKit
 /// A local submission and its outbox snapshot share one SwiftUI identity.
 struct AgentQueuedMessage: Identifiable {
     let id: String
-    let at: Int
+    var at: Int
     let text: String
     let pasteRanges: [CliPasteRange]?
     let entry: CliQueuedEntry?
@@ -33,7 +33,7 @@ struct AgentQueuedMessage: Identifiable {
     /// Single-line readable summary for the docked queue tray row.
     static func previewText(_ raw: String, pasteRanges: [CliPasteRange]? = nil) -> String {
         let split = CliPasteRange.split(raw, ranges: pasteRanges)
-        let unwrapped = CliTranscript.unwrapPastedContent(split.text)
+        let unwrapped = CliTranscript.stripLeadingMemoryContext(CliTranscript.unwrapPastedContent(split.text))
         var cleaned = unwrapped.replacingOccurrences(
             of: #"!\[[^\]]*\]\([^)]+\)"#,
             with: "[图片]",
@@ -111,17 +111,19 @@ struct AgentQueueTray: View {
     @Binding var queueError: String
     let steerLabel: String?
     let onSteer: (CliQueuedEntry) -> Void
+    let onRetry: (CliQueuedEntry) -> Void
     let onSaveEdit: () -> Void
     let onWithdraw: (CliQueuedEntry) -> Void
     let onOpenInSide: ((CliQueuedEntry) -> Void)?
     let onResume: () -> Void
 
     @FocusState private var editFocused: Bool
+    @State private var listHeight: CGFloat = 0
 
     private var pauseLabel: String {
         switch queue?.pauseReason {
         case "stopped": "队列已暂停（已停止）"
-        case "uncertain": "队列已暂停（结果待确认）"
+        case "uncertain": "队列已暂停（有失败条目）"
         case "failed": "队列已暂停（有失败条目）"
         case "device_offline": "队列已暂停（电脑离线）"
         default: "队列已暂停"
@@ -164,14 +166,25 @@ struct AgentQueueTray: View {
             }
 
             if !messages.isEmpty {
+                let maxListHeight: CGFloat = 168
+                let resolvedHeight = listHeight > 0
+                    ? min(listHeight, maxListHeight)
+                    : min(maxListHeight, CGFloat(messages.count) * 38)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(messages) { message in
                             trayRow(message)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { next in
+                        guard next > 0 else { return }
+                        if abs(listHeight - next) > 0.5 { listHeight = next }
+                    }
                 }
-                .frame(maxHeight: 156)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: resolvedHeight)
+                .onDisappear { listHeight = 0 }
             }
         }
         .padding(.horizontal, 8)
@@ -267,7 +280,7 @@ struct AgentQueueTray: View {
                 }
 
                 if stale {
-                    Text(status == "sent" || status == "confirmed" ? "已投递，草稿仍可复制" : "状态已更新，草稿仍可复制")
+                    Text(status == "sent" || status == "confirmed" ? "已发送，草稿仍可复制" : "状态已更新，草稿仍可复制")
                         .font(.caption2)
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
@@ -315,10 +328,31 @@ struct AgentQueueTray: View {
                             Capsule().fill(badge.warning ? Theme.approval.opacity(0.14) : Theme.nexAgentInset)
                         )
                         .lineLimit(1)
+                        .help(badge.text)
                 }
 
                 if (writable || withdrawable) && !revisionActive, let current {
                     HStack(spacing: 2) {
+                        if writable && current.status == "failed" {
+                            Button {
+                                onRetry(current)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Text("重试")
+                                        .font(Theme.font(12.5, weight: .medium))
+                                }
+                                .foregroundStyle(Theme.nexAgentAccent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .contentShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sending || !online)
+                            .help("重试发送")
+                        }
+
                         if writable && current.status == "pending", let steerLabel {
                             Button {
                                 onSteer(current)
@@ -346,7 +380,7 @@ struct AgentQueueTray: View {
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
+                                .contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .disabled(sending)
@@ -355,6 +389,14 @@ struct AgentQueueTray: View {
 
                         if writable {
                             Menu {
+                                if current.status == "failed" {
+                                    Button {
+                                        onRetry(current)
+                                    } label: {
+                                        Label("重试发送", systemImage: "arrow.clockwise")
+                                    }
+                                    .disabled(!online)
+                                }
                                 Button {
                                     editing = current
                                     editedText = AgentQueuedMessage.splitAttachments(message.text).body
@@ -378,7 +420,7 @@ struct AgentQueueTray: View {
                                 Image(systemName: "ellipsis")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentMuted)
-                                    .frame(width: 28, height: 28)
+                                    .frame(width: 28, height: 28).hitSlop()
                                     .background(Theme.nexAgentInset.opacity(0.85), in: Circle())
                             }
                             .menuStyle(.borderlessButton)
@@ -398,15 +440,10 @@ struct AgentQueueTray: View {
 
     private func statusBadge(status: String?, entry: CliQueuedEntry?) -> (text: String, warning: Bool)? {
         switch status {
-        case "claimed":
-            return ("投递中", false)
         case "uncertain":
-            return ("待确认", true)
-        case "failed":
-            if entry?.errorCode == "read_only", codex || entry?.errorMessage != nil {
-                return (FailureText.message(entry?.errorMessage ?? "", fallback: codex ? "Codex 未就绪" : "发送失败"), true)
-            }
             return ("发送失败", true)
+        case "failed":
+            return (entry?.failureBadgeText(codex: codex) ?? "发送失败", true)
         default:
             return nil
         }
@@ -417,7 +454,7 @@ struct AgentQueueTray: View {
             Image(systemName: symbol)
                 .font(.system(size: 13.5, weight: .medium))
                 .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .buttonStyle(.plain)
         .foregroundStyle(Theme.nexAgentMuted)

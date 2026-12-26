@@ -30,11 +30,14 @@ private struct ConnectedWorkspace: View {
         self.model = model
         self.workspace = workspace
         let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope })
+        agents.tracksWaitingSnapshot = AgentSessionLayout.isPhone
+        agents.setNotifications(false, persist: false)
         _agents = State(initialValue: agents)
         _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))
     }
 
     private var chatVisible: Bool {
+        guard nav.groupTarget == nil else { return false }
         if case .file? = nav.path.last { return false }
         return nav.rootTab == .bot && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
     }
@@ -48,6 +51,7 @@ private struct ConnectedWorkspace: View {
 
     var body: some View {
         lifecycleBoundContacts
+            .background { CollaborationFollower(workspace: workspace) }
             .background {
                 if activityReady && model.workspace === workspace {
                     AgentActivityObserver(workspace: workspace, agents: agents, session: model.credential?.sessionId)
@@ -93,8 +97,17 @@ private struct ConnectedWorkspace: View {
     private var lifecycleBoundContacts: some View {
         sceneBoundContacts
             .onChange(of: model.credential?.token, initial: false, handleTokenChange)
+            .onChange(of: model.credential?.sessionId) { _, _ in syncPush() }
             .onAppear(perform: configureLifecycle)
             .onChange(of: workspace.state?.sync.bootId) { _, _ in syncPush() }
+            .onChange(of: workspace.state?.sync.coreId) { _, _ in syncPush() }
+            .onChange(of: workspace.state?.apnsTopic) { _, _ in syncPush() }
+            .onChange(of: workspace.state?.apnsRegistered) { _, _ in syncPush() }
+            .onChange(of: workspace.state?.apnsDeliveryIssue) { _, _ in syncPush() }
+            .onChange(of: workspace.connection) { previous, next in
+                syncPush(reconnected: previous != .connected && next == .connected)
+            }
+            .onChange(of: workspace.bots.map(\.id)) { _, _ in syncPush() }
             .onDisappear {
                 if model.workspace !== workspace {
                     agents.stop()
@@ -110,7 +123,7 @@ private struct ConnectedWorkspace: View {
     private var sceneBoundContacts: some View {
         agentStreamBoundContacts
             .onChange(of: scenePhase, initial: false, handleScenePhaseChange)
-            .onChange(of: agents.notificationsOn, initial: false, handleNotificationsChange)
+            .onChange(of: RemoteNotifications.shared.effectiveCliEnabled, initial: true, handleNotificationsChange)
             .onChange(of: liveActivity, initial: false, handleLiveActivityChange)
     }
 
@@ -129,12 +142,14 @@ private struct ConnectedWorkspace: View {
     }
 
     private func handleScenePhaseChange(_ previous: ScenePhase, _ next: ScenePhase) {
-        if next == .active { RemoteNotifications.shared.refreshAuthorization() }
+        if next == .active {
+            RemoteNotifications.shared.handleForegroundResume(fromBackground: previous == .background)
+        }
         syncAgentStream(reconnect: previous == .background && next == .active)
     }
 
     private func handleNotificationsChange(_: Bool, _ on: Bool) {
-        RemoteNotifications.shared.setCliEnabled(on)
+        agents.setNotifications(on, persist: false)
         syncAgentStream()
     }
 
@@ -173,11 +188,17 @@ private struct ConnectedWorkspace: View {
         }
     }
 
-    private func syncPush() {
-        guard model.workspace === workspace, workspace.state != nil,
+    private func syncPush(reconnected: Bool = false) {
+        guard model.workspace === workspace,
               AgentNotifier.shared.connectedWorkspace === workspace, let session = model.credential?.sessionId else { return }
         AgentNotifier.shared.ready(session: session)
-        RemoteNotifications.shared.connect(workspace, cliEnabled: agents.notificationsOn, liveActivityEnabled: liveActivity)
+        RemoteNotifications.shared.connect(
+            workspace,
+            sessionID: session,
+            liveActivityEnabled: liveActivity,
+            reconnected: reconnected
+        )
+        agents.setNotifications(RemoteNotifications.shared.effectiveCliEnabled, persist: false)
     }
 
     private func configureLifecycle() {
@@ -189,6 +210,10 @@ private struct ConnectedWorkspace: View {
             notifier.disconnect()
         }
         notifier.connectedWorkspace = workspace
+        workspace.prepareMessages = { messages in
+            await ReplyPresentation.prepare(messages.reversed().lazy.filter { !$0.isFromUser }.map(\.content))
+        }
+        agents.prepareReplies = { await ReplyPresentation.prepareMarkdown($0) }
         // Only mount the observer after retiring the previous workspace's activity.
         activityReady = true
         agents.installNotifier()
@@ -214,21 +239,66 @@ private struct ConnectedWorkspace: View {
             preferences.selectedAgentID = botID
             workspace.select(botID)
         }
-        AgentNotifier.shared.activeBotID = { nav.rootTab != .bot || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
+        AgentNotifier.shared.activeBotID = {
+            guard nav.groupTarget == nil, !nav.showMenu, nav.rootTab == .bot else { return nil }
+            let activeID: String?
+            if nav.isSplit {
+                if nav.path.isEmpty {
+                    activeID = preferences.selectedAgentID.flatMap { id in workspace.bots.contains(where: { $0.id == id }) ? id : nil }
+                        ?? workspace.selectedBotID.flatMap { workspace.bot($0)?.id }
+                        ?? workspace.bots.first?.id
+                } else if case .chat(let id)? = nav.path.last {
+                    activeID = id
+                } else {
+                    activeID = nil
+                }
+            } else if case .chat(let id)? = nav.path.last {
+                activeID = id
+            } else {
+                activeID = nil
+            }
+            guard let activeID else { return nil }
+            // Finance bot's root view without an open topic is a topic list, not an active conversation.
+            if activeID == workspace.financeBotID && nav.openTopics[activeID] == nil {
+                return nil
+            }
+            return activeID
+        }
+        AgentNotifier.shared.currentNotificationPreference = {
+            RemoteNotifications.shared.hasLoadedPreference ? RemoteNotifications.shared.preference : nil
+        }
+        AgentNotifier.shared.onOpenWaiting = { target in
+            guard model.workspace === workspace, UIDevice.current.userInterfaceIdiom == .phone else { return false }
+            nav.groupTarget = nil
+            nav.showMenu = false
+            nav.inbox.current = nil
+            nav.inbox.boardOpen = nil
+            agents.start()
+            nav.inbox.notification = target
+            return true
+        }
         AgentNotifier.shared.onOpenBot = { botID in
             guard model.workspace === workspace else { return }
+            nav.inbox.notification = nil
+            nav.inbox.current = nil
+            nav.inbox.boardOpen = nil
+            nav.groupTarget = nil
             nav.selectTab(.bot, target: botID)
             if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
             guard model.workspace === workspace else { return }
+            nav.inbox.notification = nil
+            nav.inbox.current = nil
+            nav.inbox.boardOpen = nil
+            nav.groupTarget = nil
             agents.start()
             nav.selectTab(.agent, target: key)
+            if agents.selectedKey == key { agents.refreshForNotification(key) }
         }
         workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
             guard let workspace, model?.workspace === workspace else { return }
-            let push = RemoteNotifications.shared
-            if kind.requiresReplyOptIn && !push.replyBotIDs.contains(botID) { return }
+            guard RemoteNotifications.shared.allowsLocalBotNotification(botID: botID, kind: kind) else { return }
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
         Task {
@@ -236,6 +306,7 @@ private struct ConnectedWorkspace: View {
             guard ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_AUTOLOGIN_ACCOUNT"] == nil else { return }
             #endif
             _ = await AgentNotifier.requestAuthorization()
+            RemoteNotifications.shared.refreshAuthorization()
             syncPush()
         }
         syncPush()

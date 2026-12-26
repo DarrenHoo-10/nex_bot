@@ -2,7 +2,7 @@ import { isSwitchSignal } from "../../../shared/public-errors";
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
-import { api, desktop } from "../api";
+import { api, desktop, getSessionAuthVersion, reportSuspectedAuthFailure } from "../api";
 import { cliRequestTimeoutMs } from "../../../shared/cli-request-timeouts.mjs";
 export { cliRequestTimeoutMs };
 import {
@@ -14,7 +14,9 @@ import {
   isCliErrorCode,
   parseCliAccountView,
   parseCliAccountViews,
+  parseCliShellImports,
   parseCliAuthFlowView,
+  parseCliHarnessStatus,
   parseCliHarnessStatuses,
   parseCliHarnessUpgradeResult,
   parseCliKey,
@@ -37,6 +39,7 @@ import {
   parseCliSessionView,
   type CliAccountUpsertInput,
   type CliAccountView,
+  type CliShellImport,
   type CliAuthFlowView,
   type CliAuthStartInput,
   type CliAuthSubmitInput,
@@ -92,7 +95,7 @@ import type {
 
 import { httpErrorText, readJson, userErrorText } from "../../lib/http-errors";
 
-export function markSeen(target: { key: CliSessionKey } | { all: true }) {
+export function markSeen(target: { key: CliSessionKey; source?: import("../../../shared/cli-agents").CliSeenSource } | { all: true }) {
   return call<{ ok: true }>("/seen", target);
 }
 
@@ -170,6 +173,7 @@ export function cliErrorText(error: unknown, fallback = "操作失败"): string 
 /** A caller can cancel any request. The deadline covers response headers and the entire body. */
 async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
+  const reqVersion = getSessionAuthVersion();
   const controller = new AbortController();
   const cancel = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", cancel, { once: true });
@@ -211,7 +215,7 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
   }
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event("nex-session-check"));
+    if (response.status === 401) reportSuspectedAuthFailure(reqVersion);
     if (response.status === 402) window.dispatchEvent(new CustomEvent("nex-subscription-required", { detail: record }));
     const code = isCliErrorCode(record.code) ? record.code : undefined;
     const control = code === "busy" && typeof record.error === "string" && isSwitchSignal(record.error);
@@ -241,6 +245,7 @@ export interface CliSnapshot {
   sessions: CliSessionView[];
   requests: CliRequestView[];
   workbench: CliWorkbenchSession[];
+  deletedKeys?: CliSessionKey[];
   teams?: CliTeamRunView[];
   paused?: boolean;
 }
@@ -250,7 +255,11 @@ export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> 
   const devices = (Array.isArray(data.devices) ? data.devices : []).map(parseCliDeviceView).filter((row): row is CliDeviceView => row !== null);
   const sessions = (Array.isArray(data.sessions) ? data.sessions : []).map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
   const requests = (Array.isArray(data.requests) ? data.requests : []).map(parseCliRequestView).filter((row): row is CliRequestView => row !== null);
+  const deletedKeys = Array.isArray(data.deletedKeys)
+    ? data.deletedKeys.filter((row): row is CliSessionKey => typeof row === "string" && parseCliKey(row) !== null)
+    : undefined;
   return { devices, sessions, requests, workbench: parseWorkbenchRows(data.workbench),
+    ...(deletedKeys ? { deletedKeys } : {}),
     ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}),
     ...(typeof data.paused === "boolean" ? { paused: data.paused } : {}) };
 }
@@ -528,6 +537,25 @@ export async function fetchAccounts(deviceId: string, signal?: AbortSignal): Pro
   return parseCliAccountViews(data.accounts) ?? [];
 }
 
+/** What this computer's NexBot can do besides sign-ins; an older one can do neither. */
+export async function fetchAccountSupport(deviceId: string): Promise<{ api: boolean; shell: boolean }> {
+  const data = await call<{ api?: unknown; shell?: unknown }>(`/accounts?deviceId=${encodeURIComponent(deviceId)}`, undefined, "GET");
+  return { api: data.api === true, shell: data.shell === true };
+}
+
+export async function scanShellAccounts(deviceId: string): Promise<CliShellImport[]> {
+  const data = await call<{ imports?: unknown }>("/accounts/shell-scan", { deviceId });
+  const parsed = parseCliShellImports(data.imports);
+  if (!parsed) throw new CliApiError("终端配置格式不对");
+  return parsed;
+}
+
+export async function importShellAccounts(deviceId: string, ids: readonly string[]): Promise<CliAccountView[]> {
+  const data = await call<{ accounts?: unknown }>("/accounts/shell-import", { deviceId, ids });
+  forgetModels(deviceId);
+  return parseCliAccountViews(data.accounts) ?? [];
+}
+
 export async function upsertAccount(deviceId: string, input: CliAccountUpsertInput): Promise<CliAccountView> {
   const data = await call<{ account?: unknown }>("/accounts/upsert", { deviceId, ...input });
   const parsed = parseCliAccountView(data.account);
@@ -555,7 +583,16 @@ export async function probeAccounts(deviceId: string, id?: string, includeQuota 
 
 export async function fetchHarnessStatus(deviceId: string, refresh = false): Promise<CliHarnessStatus[]> {
   const data = await call<{ harnesses?: unknown }>("/harnesses/status", { deviceId, ...(refresh ? { refresh: true } : {}) });
+  if (refresh) forgetModels(deviceId);
   return parseCliHarnessStatuses(data.harnesses) ?? [];
+}
+
+export async function installHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessStatus> {
+  const data = await call<unknown>("/harnesses/install", { deviceId, engine });
+  const harness = parseCliHarnessStatus(data);
+  if (!harness?.installed || harness.engine !== engine) throw new CliApiError("安装结果格式不对");
+  forgetModels(deviceId);
+  return harness;
 }
 
 export async function upgradeHarness(deviceId: string, engine: CliEngine): Promise<CliHarnessUpgradeResult> {
@@ -715,7 +752,15 @@ export async function uploadAttachment(key: CliSessionKey, file: File): Promise<
 /** `delivery` and `waiting` come only from a session outside nex_bot's terminals; the
  * workbench contract answers with the outbox entry instead. */
 export interface SendResult { turn: number; started?: boolean; delivery?: CliDelivery; waiting?: boolean; nativeQueued?: boolean; held?: boolean }
-export interface WorkbenchSendResult { messageId: string; operationId?: string; status: string; version: number; queued: boolean }
+export interface WorkbenchSendResult {
+  messageId: string;
+  operationId?: string;
+  status: string;
+  version: number;
+  queued: boolean;
+  errorCode?: CliErrorCode;
+  errorMessage?: string;
+}
 export type SendOutcome = SendResult & Partial<WorkbenchSendResult>;
 
 export interface SendOptions {
@@ -740,7 +785,7 @@ export interface SendRetry {
 
 export class UncertainSendError extends CliApiError {
   constructor(status: number, readonly retry?: SendRetry) {
-    super("发送结果待确认", "unknown", status, "发送结果待确认");
+    super("发送失败，请重试", "unknown", status, "发送失败，请重试");
   }
 }
 
@@ -779,6 +824,8 @@ export async function sendMessage(key: CliSessionKey, text: string, options: Sen
     ...(typeof data.version === "number" ? { version: data.version } : {}),
     ...(data.queued === true ? { queued: true } : {}),
     ...(typeof data.operationId === "string" ? { operationId: data.operationId } : {}),
+    ...(isCliErrorCode(data.errorCode) ? { errorCode: data.errorCode } : {}),
+    ...(typeof data.errorMessage === "string" && data.errorMessage.trim() ? { errorMessage: data.errorMessage } : {}),
   };
 }
 
@@ -825,6 +872,7 @@ export interface CliWorkbenchSession {
   kind: "main" | "fork" | "side" | "worker";
   title: string;
   archived: boolean;
+  deleted?: boolean;
   version: number;
   activeAccountId?: string;
   segmentCount?: number;
@@ -1124,6 +1172,11 @@ export async function saveGlobalDispatchDefaults(config: CliDispatchConfig | nul
 export async function saveBotDispatchDefaults(botId: string, config: CliDispatchConfig | null): Promise<CliDispatchDefaults> {
   const data = await call<unknown>("/dispatch-defaults", { botId, config }, "PUT");
   return parseDispatchDefaults(data);
+}
+
+/** Changes only the roles; the Bot's device and Harness stay as they are. */
+export async function saveBotTeam(botId: string, team: NonNullable<CliDispatchConfig["team"]>): Promise<CliDispatchDefaults> {
+  return parseDispatchDefaults(await call<unknown>("/dispatch-defaults", { botId, config: { team } }, "PUT"));
 }
 
 // ---------------------------------------------------------------------------

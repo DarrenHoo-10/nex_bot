@@ -5,8 +5,8 @@
    Plan: docs/plans/2026-12-16-tone-ui-redesign.md §3. Components: src/personal/ui/motion.tsx
    ============================================================================ */
 
-:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #1a1a17; --on-done: #fdfdfc; --lens: rgba(255, 255, 255, 0.62); }
-:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #3dd68c; --on-done: #111110; --lens: rgba(255, 255, 255, 0.05); }
+:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #19191d; --on-done: #fcfdff; --lens: rgba(255, 255, 255, 0.62); }
+:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #3dd68c; --on-done: #101014; --lens: rgba(255, 255, 255, 0.05); }
 @property --comet { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
 
 /* ---------- Segmented control: recessed trough, one raised thumb that stretches across ---------- */
@@ -32,7 +32,7 @@
   pointer-events: none;
   transition: opacity 160ms var(--ease-out);
 }
-[data-dark="1"] .seg > .seg-thumb { background: #2a2a27; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05); }
+[data-dark="1"] .seg > .seg-thumb { background: #29292d; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05); }
 .seg > button {
   position: relative;
   display: inline-flex;
@@ -59,7 +59,15 @@
 .rk-workspace .workspace-brand.side-switch { gap: 5px; padding: 0; }
 .rk-workspace .workspace-brand.side-switch > .icon-button { width: 34px; height: 34px; flex-basis: 34px; }
 .rk-workspace .side-switch .mode-switch { flex: 1; min-width: 0; }
-.rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 42px; padding: 0 6px; gap: 6px; font-size: 15px; }
+.rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 42px; padding: 0 6px; gap: 6px; font-size: 15px; overflow: hidden; }
+.rk-workspace .mode-switch > button > span:not(.mode-badge) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container sidebar (max-width: 280px) {
+  .rk-workspace .workspace-brand.side-switch { gap: 3px; }
+  .rk-workspace .workspace-brand.side-switch > .icon-button { width: 30px; height: 30px; flex-basis: 30px; }
+  .rk-workspace .mode-switch:not(.is-compact) > button { height: 38px; padding: 0 4px; gap: 4px; font-size: 13.5px; }
+  .rk-workspace .mode-switch:not(.is-compact) .workspace-tab-plush { --tab-plush-size: 22px; }
+  .rk-workspace .mode-switch:not(.is-compact) .mode-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: 12px; }
+}
 .rk-workspace .mode-switch > button[aria-pressed="true"] { font-weight: 600; }
 .mode-switch > button[aria-pressed="true"] .workspace-tab-plush { transform: scale(1.06); }
 .mode-switch > button[aria-pressed="false"] .workspace-tab-plush { opacity: 0.8; filter: saturate(0.84); }
@@ -72,11 +80,11 @@
   border-radius: 999px;
   background: var(--brand);
   color: #fff;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-[data-dark="1"] .mode-badge { color: #111110; }
+[data-dark="1"] .mode-badge { color: #101014; }
 .rk-workspace .mode-switch.is-compact > button { width: 34px; height: 34px; padding: 0; }
 .rk-workspace .mode-switch.is-compact .mode-badge {
   position: absolute;
@@ -106,7 +114,7 @@
   flex: 1;
   min-width: 0;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   padding: 6px 8px;
   border: 0;
   border-radius: 12px;
@@ -114,10 +122,32 @@
   color: var(--foreground);
   text-align: left;
 }
-.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"] { background: var(--wash); }
-.rk-workspace .workspace-account-copy { display: grid; min-width: 0; }
-.rk-workspace .workspace-account-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
-.rk-workspace .workspace-account-copy small { color: var(--muted-foreground); font-size: 12px; }
+.rk-workspace .workspace-account-name.is-editing { background: var(--wash); }
+.rk-workspace .workspace-account-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: box-shadow 140ms var(--ease-out);
+}
+.rk-workspace .workspace-account-avatar:hover,
+.rk-workspace .workspace-account-avatar[aria-expanded="true"] {
+  background: transparent;
+  box-shadow: 0 0 0 4px var(--wash);
+}
+.rk-workspace .workspace-account-avatar:focus-visible {
+  outline: 2px solid var(--ring, var(--brand));
+  outline-offset: 2px;
+}
+.rk-workspace .workspace-account-copy { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; flex: 1; min-width: 0; }
+.rk-workspace .workspace-account-copy strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
+.rk-workspace .workspace-account-copy strong.is-editable { padding: 2px 5px; }
+.rk-workspace .workspace-account-copy small { max-width: 100%; padding-inline: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: 12px; }
 .rk-workspace .workspace-account .account-avatar { width: 28px; height: 28px; flex: 0 0 28px; font-size: 12px; font-weight: 600; }
 .rk-workspace .workspace-account-settings { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }
 .rk-workspace .workspace-account-settings[aria-current="page"] { background: var(--wash); color: var(--foreground); }
@@ -151,8 +181,9 @@
 .acct-menu .acct-head .acct-avatar-btn { padding: 0; border: 0; cursor: pointer; transition: opacity 140ms var(--ease-out); }
 .acct-menu .acct-head .acct-avatar-btn:hover { opacity: 0.85; }
 .acct-menu .acct-head .acct-avatar-btn:focus-visible { outline: 2px solid var(--ring, var(--brand)); outline-offset: 2px; }
-.acct-menu .acct-head strong { display: block; font-weight: 600; }
-.acct-menu .acct-head span { color: var(--muted-foreground); font-size: 13px; }
+.acct-menu .acct-head .acct-head-copy { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; flex: 1; }
+.acct-menu .acct-head strong { display: block; max-width: 100%; color: var(--foreground); font-size: 14px; font-weight: 600; }
+.acct-menu .acct-head .acct-head-copy > span:not(.nickname-display) { color: var(--muted-foreground); font-size: 13px; }
 .acct-menu > button {
   display: flex;
   align-items: center;
@@ -177,7 +208,7 @@
 .acct-menu .acct-mode .seg > button { height: 26px; padding: 0 9px; font-size: 12px; }
 .acct-menu .acct-confirm { display: flex; align-items: center; gap: 6px; min-height: 40px; padding: 2px 4px 2px 10px; font-size: 13px; color: var(--muted-foreground); }
 .acct-menu .acct-confirm span { flex: 1; }
-.acct-menu .acct-confirm .danger { height: 30px; padding: 0 12px; border: 0; border-radius: 9px; background: var(--destructive, #ce2d32); color: #fff; font-weight: 500; }
+.acct-menu .acct-confirm .danger { height: 30px; padding: 0 12px; border: 0; border-radius: 9px; background: var(--destructive, #ce2d32); color: var(--destructive-foreground, #fff); font-weight: 500; }
 .rk-workspace .me-menu-appearance { cursor: default; }
 .rk-workspace .me-menu-appearance .seg > button { height: 26px; padding: 0 9px; font-size: 12px; }
 
@@ -191,7 +222,7 @@
   z-index: -1;
   border-radius: 12px;
   background: var(--lens);
-  box-shadow: 0 0 0 0.5px rgba(26, 26, 23, 0.06);
+  box-shadow: 0 0 0 0.5px rgba(19, 20, 23, 0.06);
   opacity: 0;
   pointer-events: none;
   transition: transform 220ms var(--ease-out), width 220ms var(--ease-out), height 220ms var(--ease-out), opacity 160ms var(--ease-out);

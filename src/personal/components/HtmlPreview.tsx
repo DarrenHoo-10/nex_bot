@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateActio
 import { createPortal } from 'react-dom';
 import { HTML_PREVIEW_LIMIT, previewHeight } from '../../../shared/html-preview';
 
-function PreviewFrame({ source, onStatus, fill = false }: { source: string; onStatus?: Dispatch<SetStateAction<string>>; fill?: boolean }) {
+export function PreviewFrame({ source, onStatus, fill = false, label }: { source: string; onStatus?: Dispatch<SetStateAction<string>>; fill?: boolean; label?: string }) {
   const [height, setHeight] = useState(240);
   const iframe = useRef<HTMLIFrameElement>(null);
   const id = useMemo(() => crypto.randomUUID(), [source]);
@@ -22,7 +22,7 @@ function PreviewFrame({ source, onStatus, fill = false }: { source: string; onSt
     window.addEventListener('message', receive);
     return () => { clearTimeout(timer); window.removeEventListener('message', receive); };
   }, [id, onStatus]);
-  return <iframe key={id} ref={iframe} title="HTML 交互预览" src="/html-preview.html" sandbox="allow-scripts" referrerPolicy="no-referrer" allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'" style={fill ? undefined : { height }} onLoad={() => iframe.current?.contentWindow?.postMessage({ channel: 'nex-html-init', id, source }, '*')}/>;
+  return <iframe key={id} ref={iframe} {...(label === undefined ? { title: "HTML 交互预览" } : { "aria-label": label })} src="/html-preview.html" sandbox="allow-scripts" referrerPolicy="no-referrer" allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'" style={fill ? undefined : { height }} onLoad={() => iframe.current?.contentWindow?.postMessage({ channel: 'nex-html-init', id, source }, '*')}/>;
 }
 
 export function HtmlPreview({ source, pending, complete }: { source: string; pending: boolean; complete: boolean }) {

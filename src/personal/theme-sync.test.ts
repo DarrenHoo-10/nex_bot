@@ -138,7 +138,7 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
     expect(themeCss).toContain(':root[data-dark="0"],');
     expect(themeCss).toContain(':root[data-dark="1"],');
     expect(themeCss).toMatch(/:root\[data-dark="0"\],[\s\S]*?--na-paper:\s*#ffffff;/);
-    expect(themeCss).toMatch(/:root\[data-dark="1"\],[\s\S]*?--na-paper:\s*#1e1e1c;/);
+    expect(themeCss).toMatch(/:root\[data-dark="1"\],[\s\S]*?--na-paper:\s*#1d1d21;/);
     expect(rakazoCss).toContain(':root[data-dark="0"],\n.rk-workspace[data-dark="0"]');
     expect(rakazoCss).toContain(':root[data-dark="1"],\n.rk-workspace[data-dark="1"]');
   });
@@ -156,8 +156,8 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
     expect(homeCss).toContain(':root[data-dark="1"] .home,');
     expect(homeCss).toContain(':root[data-dark="1"] .home-splash');
 
-    expect(themeCss).toContain("--on-solid: #fdfdfc;");
-    expect(themeCss).toContain("--on-solid: #111110;");
+    expect(themeCss).toContain("--on-solid: #fcfdff;");
+    expect(themeCss).toContain("--on-solid: #101014;");
     expect(requestModalCss).toMatch(/\.na-request-minimized-cta\s*\{[^}]*background:\s*var\(--na-accent-solid\);[^}]*color:\s*var\(--on-solid\);/);
 
     expect(dictationCss).not.toContain("caret-color: #18181b;");
@@ -183,5 +183,53 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
       expect(androidLayer).toContain(selector);
     }
     expect(themeCss).not.toMatch(/html\[data-platform="android"\]\s+\.rk-workspace\s+\.scroll-pill\s*\{[^}]*background:/);
+  });
+
+  it("preserves dual-state switch contrast and dark-mode semantic tokens across settings controls", () => {
+    const switchTsx = read("./ui/Switch.tsx");
+    const buttonTsx = read("./ui/Button.tsx");
+    const settingsCss = read("./settings.css");
+    const providerSettingsCss = read("./provider-settings.css");
+    const themeCss = read("./theme.css");
+    const toneCss = read("./tone.css");
+    const devicesCss = read("./devices.css");
+    const motionCss = read("./motion.css");
+    const cliAccountsCss = read("./cli-agents/cli-accounts.css");
+    const electronStyleCss = read("../../electron/client/style.css");
+    const panelsTsx = read("./panels.tsx");
+    const todoSurfacesTsx = read("./todo/TodoSurfaces.tsx");
+
+    expect(switchTsx).toContain("after:bg-white");
+    expect(switchTsx).toContain("peer-checked:bg-[var(--primary)]");
+    expect(switchTsx).toContain("peer-checked:after:bg-[var(--primary-foreground)]");
+    expect(switchTsx).not.toContain("after:bg-[var(--on-solid)]");
+
+    expect(buttonTsx).toContain("bg-[var(--primary)] text-[var(--primary-foreground)]");
+    expect(buttonTsx).not.toContain("rgba(30,64,175");
+
+    expect(settingsCss).toMatch(/\.preferences-toggle input::after\s*\{[^}]*background:\s*#fff;/);
+    expect(settingsCss).toMatch(/\.preferences-toggle input:checked::after\s*\{[^}]*background:\s*var\(--primary-foreground/);
+    expect(read("./KnowledgeReminders.tsx")).toContain('<Switch aria-label="主动提醒"');
+    expect(settingsCss).not.toContain("var(--on-solid)");
+
+    expect(providerSettingsCss).toMatch(/\.provider-switch span::after\s*\{[^}]*background:\s*#fff;/);
+    expect(providerSettingsCss).toMatch(/\.provider-switch input:checked \+ span::after\s*\{[^}]*background:\s*var\(--primary-foreground/);
+    expect(providerSettingsCss).not.toContain("var(--on-solid)");
+
+    expect(themeCss).toMatch(/\.device-switch input\[type="checkbox"\]::after\s*\{[^}]*background:\s*#ffffff;/);
+    expect(themeCss).toMatch(/\.device-switch input\[type="checkbox"\]:checked::after\s*\{[^}]*background:\s*var\(--primary-foreground\);/);
+    expect(themeCss).toMatch(/\.account-logout-modal button\.danger\s*\{[^}]*background:\s*var\(--destructive\);[^}]*color:\s*var\(--destructive-foreground\);/);
+    expect(themeCss).not.toContain('.account-logout-modal[data-dark="1"] button.danger');
+    expect(themeCss).toMatch(/\.na-dir-menu \.na-dir-devices button\[data-offline="true"\]\s*\{/);
+
+    expect(electronStyleCss).toContain(".account-logout-modal button.danger { background: var(--destructive, #dc2626); border-color: transparent; color: var(--destructive-foreground, #fff); }");
+    expect(electronStyleCss).toContain('.account-logout-modal[data-dark="1"] button:not(.primary):not(.danger)');
+
+    expect(cliAccountsCss).toMatch(/\.na-acc-btn\.is-primary\s*\{[^}]*color:\s*var\(--primary-foreground/);
+    expect(motionCss).toMatch(/\.acct-menu \.acct-confirm \.danger\s*\{[^}]*color:\s*var\(--destructive-foreground/);
+    expect(devicesCss).toMatch(/\.nb-dev-acc-badge\s*\{[^}]*background:\s*color-mix\(in srgb,\s*var\(--warning[^)]*\)[^}]*color:\s*var\(--warning-ink/);
+    expect(toneCss).toMatch(/\.preferences-panel-general \.pref-row-todo \.todo-preference input\s*\{[^}]*width:\s*38px;[^}]*height:\s*22px;/);
+    expect(panelsTsx).toContain("<DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh} asSwitch/>");
+    expect(todoSurfacesTsx).toContain('role={asSwitch ? "switch" : undefined}');
   });
 });

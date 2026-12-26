@@ -22,7 +22,7 @@ struct ContactsList: View {
     @State private var focusSearchOnOpen = false
     @State private var searchKeyboard = ConversationSearchKeyboard()
     @State private var searchArrows = SearchArrowKeyMonitor()
-    @State private var groupTarget: NativeGroupTarget?
+    @Environment(MacGroupPresentation.self) private var groupPresentation
     @State private var pendingCreatedGroupID: String?
     // Retain the last computed directory across mode switches without keeping its UI active.
     @State private var agentDirectory = AgentSessionList.DirectoryCache()
@@ -57,7 +57,9 @@ struct ContactsList: View {
             if ui.agentsVisible {
                 if collapsed {
                     agentDockList
+                        .transition(.opacity.combined(with: .offset(x: -8)))
                     dockAgentAdd
+                        .transition(.opacity.combined(with: .offset(x: -8)))
                 } else {
                     let canViewTimeline = false
                     AgentSessionList(
@@ -73,12 +75,13 @@ struct ContactsList: View {
                         shortcutsEnabled: ui.agentComposing == nil,
                         directoryCache: agentDirectory
                     )
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .offset(x: -8)))
                 }
             } else {
                 if !collapsed {
                     macBotToolbar
                         .disabled(workspace.state == nil)
+                        .transition(.opacity.combined(with: .offset(x: -8)))
                 }
 
                 if workspace.state == nil {
@@ -87,7 +90,7 @@ struct ContactsList: View {
                         if !collapsed { Text(workspace.notice ?? "正在连接…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if searching {
-                    NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupTarget = $0 }
+                    NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupPresentation.target = $0 }
                     ConversationSearchResults(workspace: workspace, query: trimmedQuery, keyboard: searchKeyboard)
                         .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
                 } else {
@@ -95,14 +98,14 @@ struct ContactsList: View {
                     let firstID = Bot.firstCreatedID(in: workspace.bots)
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupTarget = $0 }
+                            NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupPresentation.target = $0 }
                             section("置顶", g.pinned, firstID: firstID, showHeader: true)
-                            section("我的 Agent", g.rest, firstID: firstID, showHeader: false)
+                            section("我的助手", g.rest, firstID: firstID, showHeader: false)
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
                                 VStack(spacing: 8) {
-                                    Text("你的 Agent 会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                                    Text("你的助手会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
                                     Button { AgentUI.shared.createAgent() } label: {
-                                        Text("创建第一个 Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
+                                        Text("创建第一个助手").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -113,8 +116,11 @@ struct ContactsList: View {
                     }
                     .scrollIndicators(.never)
                     .padding(.horizontal, collapsed ? -8 : 0)
-                    .transition(.opacity)
-                    if collapsed { dockAdd }
+                    .transition(.opacity.combined(with: .offset(x: -8)))
+                    if collapsed {
+                        dockAdd
+                            .transition(.opacity.combined(with: .offset(x: -8)))
+                    }
                 }
             }
             if !(ui.agentsVisible && collapsed) {
@@ -128,11 +134,11 @@ struct ContactsList: View {
             agentDirectory = AgentSessionList.DirectoryCache()
         }
         .modifier(AgentSheetsHost(workspace: workspace))
-        .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(item: Bindable(groupPresentation).target) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: Bindable(AgentUI.shared).showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
-                groupTarget = NativeGroupTarget(id: id)
+                groupPresentation.target = NativeGroupTarget(id: id)
             }
         }) {
             CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
@@ -179,6 +185,7 @@ struct ContactsList: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 10)
             .padding(.bottom, 4)
+            .transition(.opacity.combined(with: .offset(x: -6)))
         } else {
             HStack(spacing: 4) {
                 RailToggleButton(
@@ -211,6 +218,7 @@ struct ContactsList: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 56)
+            .transition(.opacity.combined(with: .offset(x: -8)))
         }
     }
 
@@ -258,10 +266,14 @@ struct ContactsList: View {
                 .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                 .buttonStyle(.plain)
             } else {
-                macBotPill(title: "待办", symbol: "checklist", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                macBotShortcut(title: "待办", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                    FeltTaskMark(size: 20, tone: .bot)
+                } action: {
                     ui.page = .todos
                 }
-                macBotPill(title: "知识库", symbol: "books.vertical", count: 0, attention: false, active: ui.page == .library) {
+                macBotShortcut(title: "知识库", count: 0, attention: false, active: ui.page == .library) {
+                    FeltLibraryMark(size: 23)
+                } action: {
                     ui.page = .library
                 }
                 Spacer(minLength: 4)
@@ -279,23 +291,24 @@ struct ContactsList: View {
         .padding(.vertical, 2)
     }
 
-    private func macBotPill(title: String, symbol: String, count: Int, attention: Bool, active: Bool, action: @escaping () -> Void) -> some View {
+    private func macBotShortcut<Icon: View>(
+        title: String,
+        count: Int,
+        attention: Bool,
+        active: Bool,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
-                Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
-                if count > 0 {
-                    Text(count > 99 ? "99+" : "\(count)")
-                        .font(Theme.font(10.5, weight: .semibold)).monospacedDigit()
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .foregroundStyle(attention ? Theme.approval : Theme.muted)
-                        .background((attention ? Theme.approval.opacity(0.16) : Theme.foreground.opacity(0.08)), in: Capsule())
-                }
+                icon().font(.system(size: 16)).foregroundStyle(Theme.muted)
+                Text(title).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                TodoCountBadge(count: count, attention: attention)
                 Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 9).frame(height: 28)
-            .background(active ? Theme.foreground.opacity(0.11) : Theme.foreground.opacity(0.06), in: Capsule())
-            .contentShape(Capsule())
+            .background(active ? Theme.sidebarAccent : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -370,7 +383,7 @@ struct ContactsList: View {
     // MARK: Bottom account row
 
     private var accountRow: some View {
-        let userName = workspace.account?.displayName ?? "NexorAI 账号"
+        let userName = resolvedNickname(workspace)
         let connected = workspace.connection == .connected
         return HStack(spacing: 4) {
             WorkspaceAccountTrigger(
@@ -382,7 +395,7 @@ struct ContactsList: View {
             ) {
                 ui.accountMenuOpen.toggle()
             }
-            .popover(isPresented: Bindable(ui).accountMenuOpen, arrowEdge: collapsed ? .trailing : .top) {
+            .popover(isPresented: Bindable(ui).accountMenuOpen, arrowEdge: collapsed ? .trailing : .bottom) {
                 AccountMenu(
                     userName: userName,
                     workspace: workspace,
@@ -417,13 +430,14 @@ struct ContactsList: View {
             ForEach(bots) { bot in
                 let selected = ui.page == .conversation && workspace.selectedBotID == bot.id
                 let appearance = AgentAppearance.of(bot, firstID: firstID)
-                Button {
+                let select = {
                     ui.closeTopic(botID: bot.id)
                     ui.page = .conversation
                     preferences.selectedAgentID = bot.id
                     workspace.showLatest(botID: bot.id)
                     workspace.select(bot.id)
-                } label: {
+                }
+                Button(action: select) {
                     if collapsed {
                         DockRow(bot: bot, appearance: appearance, state: workspace.companionState(bot.id), selected: selected)
                     } else {
@@ -433,9 +447,17 @@ struct ContactsList: View {
                     }
                 }
                 .buttonStyle(TonePressStyle(.row))
+                .overlay(alignment: .leading) {
+                    if !collapsed, bot.isExternalBot {
+                        ExternalBotListAvatarButton(workspace: workspace, bot: bot) { ui.openSettings(.devices) }
+                    }
+                }
                 .help(collapsed ? bot.name : "")
                 .accessibilityLabel(bot.name)
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                if !collapsed {
+                    CollaborationJobs(workspace: workspace, scope: .bot(bot.id), select: select)
+                }
             }
         }
     }
@@ -592,7 +614,7 @@ private struct SidebarModeSwitch: View {
             .contentShape(Capsule())
             .overlay(alignment: .topTrailing) {
                 if count > 0 {
-                    badge(count)
+                    badge(count, waiting: mode == .agent)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
@@ -604,21 +626,21 @@ private struct SidebarModeSwitch: View {
         .help(mode.rawValue)
     }
 
-    @ViewBuilder private func badge(_ count: Int) -> some View {
+    @ViewBuilder private func badge(_ count: Int, waiting: Bool) -> some View {
         if compact {
-            Circle().fill(Theme.brand)
+            Circle().fill(waiting ? Theme.approval : Theme.brand)
                 .frame(width: 8, height: 8)
                 .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
                 .offset(x: -4, y: 4)
         } else {
             Text(count > 99 ? "99+" : "\(count)")
                 .font(Theme.font(10, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Theme.onInk)
+                .foregroundStyle(waiting ? Theme.approval : Theme.primaryForeground)
                 .padding(.horizontal, 4)
                 .frame(minWidth: 15, minHeight: 15)
                 .fixedSize()
-                .background(Theme.brand, in: Capsule())
-                .overlay(Capsule().stroke(Theme.sidebar, lineWidth: 1))
+                .background(waiting ? .clear : Theme.primary, in: Capsule())
+                .overlay(Capsule().stroke(waiting ? .clear : Theme.sidebar, lineWidth: 1))
                 .offset(y: -4)
         }
     }
@@ -685,39 +707,45 @@ private struct WorkspaceAccountTrigger: View {
     let compact: Bool
     let expanded: Bool
     let action: () -> Void
-    @State private var hovering = false
+    @State private var hoveringAvatar = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-        Button(action: action) {
-            HStack(spacing: 10) {
+        HStack(spacing: 6) {
+            Button(action: action) {
                 UserAvatar(workspace: workspace, size: 28, connected: connected)
-                if !compact {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(userName)
-                            .font(Theme.font(14, weight: .medium))
-                            .foregroundStyle(Theme.foreground)
-                            .lineLimit(1)
-                        if !connected {
-                            Text("正在重新连接…")
-                                .font(Theme.font(12))
-                                .foregroundStyle(Theme.muted)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
+                    .padding(3)
+                    .background(hoveringAvatar || expanded ? Theme.wash : .clear, in: Circle())
+                    .contentShape(Circle())
             }
-            .padding(.horizontal, compact ? 6 : 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
-            .background(hovering || expanded ? Theme.wash : .clear, in: shape)
-            .contentShape(shape)
+            .buttonStyle(.plain)
+            .onHover { hoveringAvatar = $0 }
+            .help(compact ? userName : "账号菜单")
+            .accessibilityLabel("\(userName)，账号菜单")
+            if !compact {
+                VStack(alignment: .leading, spacing: 1) {
+                    EditableNicknameView(
+                        workspace: workspace,
+                        font: Theme.font(14, weight: .medium),
+                        compact: true,
+                        tapCount: 1,
+                        dismissEditing: expanded,
+                        onStartEditing: { if expanded { action() } }
+                    )
+                    if !connected {
+                        Text("正在重新连接…")
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                }
+                .layoutPriority(1)
+                Spacer(minLength: 0)
+            }
         }
-        .buttonStyle(TonePressStyle(.row))
-        .onHover { hovering = $0 }
-        .help(compact ? userName : "")
-        .accessibilityLabel("\(userName)，账号菜单")
+        .padding(.horizontal, compact ? 3 : 5)
+        .padding(.vertical, 3)
+        .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -865,12 +893,26 @@ private struct RailIconButton: View {
     }
 }
 
-/// A new search starts when the text changes or the account's history generation does (Core restarted, privacy reset).
+private struct ExternalBotListAvatarButton: View {
+    let workspace: WorkspaceStore
+    let bot: Bot
+    let onOpenDevices: () -> Void
+
+    var body: some View {
+        ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: onOpenDevices) {
+            Color.clear.frame(width: 48, height: 48).contentShape(Rectangle())
+        }
+        .padding(.leading, 4)
+        .help(bot.externalLinkedDeviceID != nil ? "唤醒或管理云电脑" : "查看连接状态")
+    }
+}
+
+/// A new search starts when the text changes or the account's Core does (another Core or a restart).
 private struct SearchIdentity: Hashable {
     let query: String
-    let coreID: String?, bootID: String?, privacyEpoch: Int?
+    let coreID: String?, bootID: String?
     init(query: String, sync: SyncIdentity?) {
-        self.query = query; coreID = sync?.coreId; bootID = sync?.bootId; privacyEpoch = sync?.privacyEpoch
+        self.query = query; coreID = sync?.coreId; bootID = sync?.bootId
     }
 }
 
@@ -894,7 +936,7 @@ struct ContactRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(bot.name)
-                        .font(Theme.font(14, weight: selected ? .semibold : .medium))
+                        .font(Theme.font(14, weight: .medium))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -917,18 +959,21 @@ struct ContactRow: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    if !phrase.isEmpty {
-                        Text(phrase).font(Theme.font(13)).foregroundStyle(Theme.foreground).lineLimit(1)
+                    let work = workspace.collaborationLine(.bot(bot.id))
+                    if let work {
+                        Text(work).font(Theme.font(12.5)).foregroundStyle(Theme.approval).lineLimit(1)
+                    } else if !phrase.isEmpty && workspace.collaborations.open(.bot(bot.id)).isEmpty {
+                        Text(phrase).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                     } else {
-                        Text(Self.preview(bot)).font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(1)
+                        Text(Self.preview(bot)).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
                             .font(Theme.font(11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.onInk)
+                            .foregroundStyle(Theme.primaryForeground)
                             .frame(minWidth: 18, minHeight: 18).padding(.horizontal, bot.unreadCount > 9 ? 5 : 0)
-                            .background(Theme.brand, in: Capsule())
+                            .background(Theme.primary, in: Capsule())
                             .accessibilityLabel("\(bot.unreadCount) 条未读")
                     }
                 }
@@ -937,7 +982,7 @@ struct ContactRow: View {
         .padding(.horizontal, 8).padding(.vertical, 8)
         .background {
             if selected {
-                shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+                shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
             }
         }
         .contentShape(shape)
@@ -983,7 +1028,7 @@ struct DockRow: View {
             .padding(5)
             .background {
                 if selected {
-                    shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+                    shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
                 }
             }
             .overlay(alignment: .topTrailing) {

@@ -27,6 +27,7 @@ public final class ConversationStore {
     public private(set) var hasStreamingReplies = false
     /// Optimistic user messages currently in flight so sends appear immediately in the transcript.
     public private(set) var optimisticMessages: [OptimisticMessage] = []
+    var hasAcceptedOptimisticMessages: Bool { optimisticMessages.contains(where: \.accepted) }
     /// More history exists before ``messages``.first; call ``loadOlder()``.
     public private(set) var hasOlder = false
     public private(set) var isLoadingOlder = false
@@ -49,6 +50,8 @@ public final class ConversationStore {
     /// Structured delivery status for the latest send (distinguishing notSent, uncertain, and acceptedSyncFailed).
     public private(set) var sendStatus: ConversationSendStatus?
     public private(set) var isSending = false
+    /// True while waiting for an external bot (e.g. Grok Bot / Muse) to reply after a recent user message.
+    public private(set) var isWaitingExternalReply = false
     /// Workspace serial when Core accepted the latest send. The typing row stays until a later snapshot is published.
     @ObservationIgnored var sendAcceptedSerial: Int?
     /// Changes at send initiation, even when a fast request finishes in the same UI update.
@@ -74,16 +77,33 @@ public final class ConversationStore {
     @ObservationIgnored var loadedSync: SyncIdentity?
     @ObservationIgnored private(set) var refreshFrom: Int?
 
-    func expireCallDetails(from previous: SyncIdentity, to next: SyncIdentity) {
+    /// Kept through a privacy update and not read again yet.
+    @ObservationIgnored private(set) var unverified = false
+
+    func applyPrivacyUpdate(from previous: SyncIdentity, to next: SyncIdentity) {
         generation += 1
         isLoadingOlder = false
-        let clean = messages.map { $0.removingExpiredCallDetails(from: previous, to: next) }
-        if let index = messages.indices.first(where: { messages[$0] != clean[$0] }) {
-            refreshFrom = min(refreshFrom ?? Int.max, messages[index].seq)
-            messages = clean
+        let clean = messages.keeping(from: previous, to: next)
+        if next.isCallRetention(after: previous) {
+            if let index = messages.indices.first(where: { messages[$0] != clean[$0] }) {
+                refreshFrom = min(refreshFrom ?? Int.max, messages[index].seq)
+                messages = clean
+            }
+        } else if let first = messages.first?.seq {
+            unverified = true
+            // Any row may have changed, so the whole window is read again behind the current one.
+            refreshFrom = min(refreshFrom ?? Int.max, first)
+            if clean.count < messages.count {
+                messages = clean
+                // A short window that lost rows is filled from the latest page instead.
+                if hasOlder && clean.count < 100 { loadedSync = nil }
+            }
         }
         loadedSync?.privacyEpoch = next.privacyEpoch
     }
+
+    /// The quiet reload never arrived, so content that may have been withdrawn leaves the screen.
+    func dropUnverified() { if unverified { reset(keepAcceptedOptimistic: true) } }
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var readPosition = 0
     @ObservationIgnored var pendingUnreadReadSeq: Int?
@@ -96,6 +116,10 @@ public final class ConversationStore {
     @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
     @ObservationIgnored private var lastDeltaFlushAt: Date = .distantPast
     @ObservationIgnored private var uploads: [String: Task<ChatAttachment, Error>] = [:]
+    @ObservationIgnored private var lastExternalSend: (sourceKey: String, sentAt: Date)?
+    @ObservationIgnored private var externalWaitTask: Task<Void, Never>?
+    @ObservationIgnored private var externalWaitDeadline: Date?
+    private static let externalReplyWaitSeconds: TimeInterval = 180
 
     init(botID: String, workspace: WorkspaceStore) { self.botID = botID; self.workspace = workspace }
 
@@ -195,13 +219,22 @@ public final class ConversationStore {
         messages = history
         isLoaded = true
         if let hasOlder { self.hasOlder = hasOlder }
+        syncExternalReplyWait()
     }
 
-    func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil) {
+    func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil, preserveExistingIfEmpty: Bool = false) {
         flushPendingDeltasNow()
-        if messages != history { messages = history }
-        loadedSync = sync
-        refreshFrom = nil
+        let preservedHistory = preserveExistingIfEmpty && history.isEmpty && !messages.isEmpty
+        let effectiveHistory = preservedHistory ? messages : history
+        if !preservedHistory {
+            if messages != history { messages = history }
+            loadedSync = sync
+            refreshFrom = nil
+            unverified = false
+        }
+        // When `preservedHistory` is true, intentionally keep the prior `loadedSync` and `refreshFrom`
+        // (do not advance the completed sync baseline on an unexpected empty snapshot) so a follow-up
+        // refresh retries fetching the missing history.
         if !isLoaded { isLoaded = true }
         if let nextTopics, topics != nextTopics { topics = nextTopics }
         if (pendingUnreadReadSeq != nil || pendingUnreadTopicCount > 0), focusedMessageID == nil {
@@ -230,20 +263,21 @@ public final class ConversationStore {
         } else {
             awaitingFreshUnread = false
         }
-        let nextStreaming = remainingReplies(streaming, history: history)
+        let nextStreaming = remainingReplies(streaming, history: effectiveHistory)
         if self.streaming != nextStreaming { self.streaming = nextStreaming }
         deltaLengths = Dictionary(uniqueKeysWithValues: nextStreaming.map { ($0.taskId, $0.text.utf16.count) })
         if !optimisticMessages.isEmpty {
-            let committedKeys = Set(history.compactMap { $0.row.string("source_key") })
+            let committedKeys = Set(effectiveHistory.compactMap { $0.row.string("source_key") })
             optimisticMessages.removeAll { item in
                 !item.sourceKey.isEmpty && committedKeys.contains(item.sourceKey)
             }
         }
-        if case .acceptedSyncFailed = sendStatus {
+        if !preservedHistory, case .acceptedSyncFailed = sendStatus {
             sendStatus = nil
             sendError = nil
         }
-        if let hasOlder, self.hasOlder != hasOlder { self.hasOlder = hasOlder }
+        if !preservedHistory, let hasOlder, self.hasOlder != hasOlder { self.hasOlder = hasOlder }
+        syncExternalReplyWait()
     }
 
     private func remainingReplies(_ streaming: [StreamingText], history: [AgentMessage]) -> [StreamingText] {
@@ -317,21 +351,76 @@ public final class ConversationStore {
         if streaming != next { streaming = next }
     }
 
+    func syncExternalReplyWait() {
+        guard let bot = workspace.bot(botID),
+              bot.isExternalBot,
+              bot.externalWakeStatus != "failed",
+              bot.externalWakeStatus != "disabled",
+              workspace.connection == .connected,
+              focusedMessageID == nil,
+              !hasStreamingReplies else {
+            clearExternalReplyWait()
+            return
+        }
+        let now = Date()
+        let deadline: Date?
+        if let latestOptimistic = optimisticMessages.last {
+            deadline = latestOptimistic.createdAt.addingTimeInterval(Self.externalReplyWaitSeconds)
+        } else if let lastTurn = messages.last(where: { $0.role == "user" || $0.role == "assistant" || $0.kind == "error" }),
+                  lastTurn.role == "user" {
+            if let sent = lastExternalSend, sent.sourceKey == lastTurn.sourceKey {
+                deadline = sent.sentAt.addingTimeInterval(Self.externalReplyWaitSeconds)
+            } else if let createdAt = lastTurn.createdAt {
+                deadline = createdAt.addingTimeInterval(Self.externalReplyWaitSeconds)
+            } else {
+                deadline = nil
+            }
+        } else {
+            deadline = nil
+        }
+        guard let deadline, deadline > now else {
+            clearExternalReplyWait()
+            return
+        }
+        if !isWaitingExternalReply { isWaitingExternalReply = true }
+        if externalWaitDeadline != deadline || externalWaitTask == nil {
+            externalWaitTask?.cancel()
+            externalWaitDeadline = deadline
+            let remaining = deadline.timeIntervalSince(now)
+            externalWaitTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(remaining + 0.05))
+                guard !Task.isCancelled else { return }
+                self?.externalWaitTask = nil
+                self?.externalWaitDeadline = nil
+                self?.syncExternalReplyWait()
+            }
+        }
+    }
+
+    private func clearExternalReplyWait() {
+        externalWaitTask?.cancel()
+        externalWaitTask = nil
+        externalWaitDeadline = nil
+        if isWaitingExternalReply { isWaitingExternalReply = false }
+    }
+
     func finishSending() {
         isSending = false
         sendAcceptedSerial = nil
+        syncExternalReplyWait()
     }
 
     func reset(keepAcceptedOptimistic: Bool = false) {
         generation += 1
         deltaFlushTask?.cancel()
         deltaFlushTask = nil
+        clearExternalReplyWait()
         pendingDeltas.removeAll()
         deltaLengths.removeAll()
         lastDeltaFlushAt = .distantPast
         messages = []; topics = []; streaming = []; hasOlder = false; isLoadingOlder = false; isLoaded = false
         optimisticMessages = keepAcceptedOptimistic ? optimisticMessages.filter(\.accepted) : []
-        loadedSync = nil; refreshFrom = nil; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
+        loadedSync = nil; refreshFrom = nil; unverified = false; readPosition = 0; pendingUnreadReadSeq = nil; pendingUnreadTopicCount = 0; unreadAnchorID = nil; unreadTopicAnchorID = nil; awaitingFreshUnread = false
     }
 
     func discardDraft() {
@@ -420,7 +509,12 @@ public final class ConversationStore {
             guard gen == generation else { return }
             let validSync = cached != nil ? feed.sync.sameDurableStore(as: sync) : feed.sync.sameGeneration(as: sync)
             guard validSync else {
-                if cached == nil, workspace.pendingGeneration == nil { workspace.observeGeneration(feed.sync) }
+                let reference = workspace.pendingGeneration ?? workspace.sync
+                let isStale = feed.sync.isOlder(than: sync)
+                    || reference.map { feed.sync.isOlder(than: $0) } == true
+                if cached == nil, workspace.pendingGeneration == nil, !isStale {
+                    workspace.observeGeneration(feed.sync)
+                }
                 await workspace.refresh()
                 return
             }
@@ -463,9 +557,13 @@ public final class ConversationStore {
         }
         do {
             try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids, ask: ask)
+            if workspace.bot(botID)?.isExternalBot == true {
+                lastExternalSend = (sourceKey: "agent-input:\(botID):\(clientID)", sentAt: Date())
+            }
             if let index = optimisticMessages.firstIndex(where: { $0.id == clientID }) {
                 optimisticMessages[index].accepted = true
             }
+            syncExternalReplyWait()
             pending = nil
             attachments.removeAll { $0.attachment.map { ids.contains($0.id) } ?? false }
             if ask == nil && override == nil && draft == submittedDraft { draft = "" }

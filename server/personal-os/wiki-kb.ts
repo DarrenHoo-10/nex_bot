@@ -1,3 +1,5 @@
+import { pageResolver, titleSlug } from "../../shared/library-content.ts";
+import { anchor, coverFor, documentBlocks, documentParts, pageAnchors, revisionFor } from "./memory-library-content.ts";
 // LLM Wiki Knowledge Base service: manages multi-page books (`kb_books`),
 // wiki pages (`memory_documents` linked via `book_id` + `page_slug`), automatic
 // `[[page]]` cross-link extraction (`kb_links`) with backlinks & broken-link audits,
@@ -7,9 +9,12 @@ import type { LibraryCover } from "../../shared/memory-library.ts";
 import { looksSecret } from "../../shared/secrets.ts";
 import { embedTexts } from "./embeddings.ts";
 import { IdentityError } from "./identity-provider.ts";
+import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { rerankDocuments } from "./rerank.ts";
 import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, documentVisibleSql, dropVectors, indexBody, matchExpression, queryTerms, storeVector, unpackVector } from "./retrieval-index.ts";
+import { dropDocumentChunksTx, embedSingleDocumentChunks, searchDocumentChunks, syncDocumentChunksTx } from "./document-chunks.ts";
+import { defaultAccessLevelForDocument, parseDocumentAccessLevel, type DocumentAccessLevel } from "./document-access.ts";
 import { RRF_K, RERANK_DOC_TOKENS, RERANK_THRESHOLD, VECTOR_ONLY_MIN_SIMILARITY } from "./retrieval.ts";
 import { hash, id, now, text, type CoreStore, type Row } from "./store.ts";
 import { clipTokens } from "./token-estimate.ts";
@@ -112,20 +117,12 @@ function assertNoKbSecretFields(fields: Array<[string, string | undefined | null
   }
 }
 
-const VALID_COVERS = new Set<LibraryCover>(["me", "nex", "invest", "work", "tech", "travel", "read", "notes"]);
+export const VALID_COVERS = new Set<LibraryCover>(["me", "nex", "invest", "work", "tech", "travel", "read", "notes"]);
 const FENCE_RE = /^\s*(`{3,}|~{3,})/;
 const WIKI_LINK_RE = /\[\[([^[\]\r\n]+)\]\]/g;
 
 export function slugify(raw: string, fallbackPrefix = "item"): string {
-  const normalized = raw
-    .normalize("NFKC")
-    .trim()
-    .toLowerCase()
-    .replace(/[\s/\\]+/g, "-")
-    .replace(/[^\p{L}\p{N}_-]+/gu, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 64);
+  const normalized = titleSlug(raw);
   return normalized || `${fallbackPrefix}-${hash(raw).slice(0, 8)}`;
 }
 
@@ -194,6 +191,13 @@ function isNexAgentDecisionDoc(doc: Row): boolean {
   return false;
 }
 
+function resolvePageId(pages: Row[]) {
+  const resolve = pageResolver(pages.map(p => ({
+    id: String(p.id), documentId: String(p.id), pageSlug: p.page_slug ? String(p.page_slug) : undefined, title: String(p.title),
+  })));
+  return (target: string) => resolve(target)?.documentId;
+}
+
 /** Rebuilds persistent `kb_links` edges for all active pages in `bookId` inside an existing transaction. */
 export function refreshBookLinksTx(store: CoreStore, bookId: string): void {
   const pages = store.all(
@@ -203,27 +207,7 @@ export function refreshBookLinksTx(store: CoreStore, bookId: string): void {
     bookId,
   );
   const book = store.get("SELECT index_document_id FROM kb_books WHERE id=?", bookId);
-  const byId = new Map<string, string>();
-  const bySlug = new Map<string, string>();
-  const titleCounts = new Map<string, number>();
-  const byTitle = new Map<string, string>();
-  for (const p of pages) {
-    const pid = String(p.id);
-    byId.set(pid, pid);
-    if (p.page_slug) bySlug.set(String(p.page_slug).toLowerCase(), pid);
-    const t = String(p.title).trim().toLowerCase();
-    titleCounts.set(t, (titleCounts.get(t) ?? 0) + 1);
-    byTitle.set(t, pid);
-  }
-  const resolveTarget = (target: string): string | undefined => {
-    const clean = target.trim();
-    if (byId.has(clean)) return byId.get(clean);
-    const lower = clean.toLowerCase();
-    if (bySlug.has(lower)) return bySlug.get(lower);
-    if (titleCounts.get(lower) === 1) return byTitle.get(lower);
-    return undefined;
-  };
-
+  const resolveTarget = resolvePageId(pages);
   store.run("DELETE FROM kb_links WHERE book_id=?", bookId);
   for (const p of pages) {
     const fromId = String(p.id);
@@ -325,7 +309,15 @@ export class WikiKnowledgeService {
   }
 
   /** Creates a new explicit Wiki book container + initial index page atomically in one transaction. */
-  async createBook(input: {
+  async createBook(input: Parameters<WikiKnowledgeService["createBookSync"]>[0]) {
+    const result = this.createBookSync(input);
+    const { id, version, title, content } = result.indexPage;
+    const embedding = this.embedDocument(id, version, title, content).catch(() => {});
+    if (input.syncEmbed) await embedding;
+    return result;
+  }
+
+  createBookSync(input: {
     title: string;
     slug?: string;
     description?: string;
@@ -335,7 +327,7 @@ export class WikiKnowledgeService {
     indexContent?: string;
     actor?: string;
     syncEmbed?: boolean;
-  }): Promise<{ book: KbBookSummary; indexPage: KbPageDetail; warnings: string[] }> {
+  }): { book: KbBookSummary; indexPage: KbPageDetail; warnings: string[] } {
     assertNoKbSecretFields([
       ["知识库书名", input.title],
       ["知识库标识", input.slug],
@@ -343,14 +335,14 @@ export class WikiKnowledgeService {
       ["索引页正文", input.indexContent],
     ]);
     const title = text(input.title, 200);
-    const slug = slugify(input.slug?.trim() || title, "book");
+    let slug = slugify(input.slug?.trim() || title, "book");
     const description = typeof input.description === "string" ? input.description.trim().slice(0, 500) : "";
     const scope = input.scope === "bot" ? "bot" : "workspace";
     const botId = this.validateScopeBotId(scope, input.botId);
     const cover = input.cover && VALID_COVERS.has(input.cover) ? input.cover : null;
     const actor = input.actor?.trim() || "owner";
     const indexTitle = title.length <= 194 ? `${title} · 总览` : title;
-    const rawIndexContent = input.indexContent?.trim() ? input.indexContent : `# ${title}\n\n${description || "索引页。"}`;
+    const rawIndexContent = input.indexContent?.trim() ? input.indexContent : "# " + title;
     const indexContent = text(rawIndexContent, MEMORY_DOC_MAX_CHARS);
     const indexSummary = (description || `${title} 索引页`).slice(0, 300);
     const ts = now();
@@ -366,7 +358,12 @@ export class WikiKnowledgeService {
         this.store.owner,
         slug,
       );
-      if (conflict) throw new Error(`知识库标识「${slug}」已存在`);
+      if (conflict && input.slug?.trim()) throw new Error(`知识库标识「${slug}」已存在`);
+      if (this.hasActiveBookTitle(title)) throw new Error(`知识库「${title}」已存在`);
+      if (conflict) {
+        // A renamed book keeps its slug; its former title must stay usable.
+        slug = this.allocateUniqueBookSlug(slug);
+      }
 
       this.store.insert("kb_books", {
         id: bookId,
@@ -383,6 +380,13 @@ export class WikiKnowledgeService {
         created_at: ts,
         updated_at: ts,
       });
+      const accessLevel = defaultAccessLevelForDocument({
+        id: docId,
+        title: indexTitle,
+        content: indexContent,
+        bookCover: cover,
+        sourceJson,
+      });
       this.store.insert("memory_documents", {
         id: docId,
         ...this.store.scope(),
@@ -392,6 +396,7 @@ export class WikiKnowledgeService {
         storage_key: `memory/${docId}`,
         content_hash: contentHash,
         source_json: sourceJson,
+        access_level: accessLevel,
         status: "active",
         created_at: ts,
         updated_at: ts,
@@ -409,6 +414,7 @@ export class WikiKnowledgeService {
       this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
       this.store.run("INSERT INTO memory_search(document_id, title, content) VALUES (?, ?, ?)", docId, indexTitle, indexContent);
       dropVectors(this.store, "document", docId);
+      syncDocumentChunksTx(this.store, docId, indexContent, ts);
       this.store.insert("memory_document_versions", {
         document_id: docId,
         version: 1,
@@ -422,12 +428,6 @@ export class WikiKnowledgeService {
       return broken;
     });
 
-    if (input.syncEmbed === true) {
-      await this.embedDocument(docId, 1, indexTitle, indexContent).catch(() => {});
-    } else {
-      void this.embedDocument(docId, 1, indexTitle, indexContent).catch(() => {});
-    }
-
     const warnings = this.buildPageWarnings(indexContent, "index", brokenLinks);
     const indexPage = this.readByDocumentId(docId);
     const book = this.listBooks().find((b) => b.id === bookId)!;
@@ -435,7 +435,15 @@ export class WikiKnowledgeService {
   }
 
   /** Creates a Wiki page inside an existing book (promoting legacy docs or creating a book atomically). */
-  async createPage(input: {
+  async createPage(input: Parameters<WikiKnowledgeService["createPageSync"]>[0]) {
+    const result = this.createPageSync(input);
+    const { id, version, title, content } = result.page;
+    const embedding = this.embedDocument(id, version, title, content).catch(() => {});
+    if (input.syncEmbed) await embedding;
+    return result;
+  }
+
+  createPageSync(input: {
     book: string;
     targetKind?: "book" | "legacy_doc";
     autoCreateBook?: boolean;
@@ -448,9 +456,10 @@ export class WikiKnowledgeService {
     scope?: "workspace" | "bot";
     requiredScope?: "workspace" | "bot";
     botId?: string | null;
+    accessLevel?: DocumentAccessLevel;
     actor?: string;
     syncEmbed?: boolean;
-  }): Promise<{ page: KbPageDetail; book: KbBookSummary } & KbMutationWarning> {
+  }): { page: KbPageDetail; book: KbBookSummary } & KbMutationWarning {
     assertNoKbSecretFields([
       ["页面标题", input.title],
       ["页面标识", input.slug],
@@ -459,7 +468,7 @@ export class WikiKnowledgeService {
     ]);
     const content = text(input.content, MEMORY_DOC_MAX_CHARS);
     const pageTitle = text(input.title, 200);
-    const pageSlug = slugify(input.slug?.trim() || (input.isIndex ? "index" : pageTitle), "page");
+    let pageSlug = slugify(input.slug?.trim() || (input.isIndex ? "index" : pageTitle), "page");
     const summary = typeof input.summary === "string" ? input.summary.trim().slice(0, 300) : "";
     const actor = input.actor?.trim() || "owner";
     const requestedScope = input.scope === "bot" ? "bot" : "workspace";
@@ -535,12 +544,23 @@ export class WikiKnowledgeService {
         }
       }
 
-      const dup = this.store.get(
+      const taken = (slug: string) => this.store.get(
         "SELECT id FROM memory_documents WHERE book_id=? AND page_slug=? AND status='active'",
-        bookRow.id,
-        pageSlug,
+        bookRow!.id,
+        slug,
       );
-      if (dup) throw new Error(`知识库「${bookRow.title}」中已存在页面「${pageSlug}」，请使用 update 更新`);
+      const dup = taken(pageSlug);
+      if (dup && (input.slug?.trim() || input.isIndex)) {
+        throw new Error(`知识库「${bookRow.title}」中已存在页面「${pageSlug}」，请使用 update 更新`);
+      }
+      if (this.hasActivePageTitle(String(bookRow.id), pageTitle)) {
+        throw new Error(`知识库「${bookRow.title}」中已存在同名页面「${pageTitle}」，请使用 update 更新`);
+      }
+      if (dup) {
+        // As with books: a renamed page keeps its slug.
+        const base = pageSlug.slice(0, 58);
+        for (let suffix = 2; taken(pageSlug); suffix++) pageSlug = `${base}-${suffix}`;
+      }
 
       const nextOrder =
         typeof input.order === "number" && Number.isFinite(input.order)
@@ -554,6 +574,15 @@ export class WikiKnowledgeService {
                 )?.n ?? 10,
               );
 
+      const explicitLevel = input.accessLevel !== undefined ? parseDocumentAccessLevel(input.accessLevel) : undefined;
+      const accessLevel = explicitLevel ?? defaultAccessLevelForDocument({
+        id: docId,
+        title: pageTitle,
+        content,
+        bookCover: bookRow.cover ? String(bookRow.cover) : null,
+        isMatter: actor === "nexagent-matters",
+        sourceJson,
+      });
       this.store.insert("memory_documents", {
         id: docId,
         ...this.store.scope(),
@@ -563,6 +592,7 @@ export class WikiKnowledgeService {
         storage_key: `memory/${docId}`,
         content_hash: contentHash,
         source_json: sourceJson,
+        access_level: accessLevel,
         status: "active",
         created_at: ts,
         updated_at: ts,
@@ -580,6 +610,7 @@ export class WikiKnowledgeService {
       this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
       this.store.run("INSERT INTO memory_search(document_id, title, content) VALUES (?, ?, ?)", docId, pageTitle, content);
       dropVectors(this.store, "document", docId);
+      syncDocumentChunksTx(this.store, docId, content, ts);
       this.store.insert("memory_document_versions", {
         document_id: docId,
         version: 1,
@@ -605,20 +636,37 @@ export class WikiKnowledgeService {
       return { bookId: String(bookRow.id), brokenLinks: broken };
     });
 
-    if (input.syncEmbed === true) {
-      await this.embedDocument(docId, 1, pageTitle, content).catch(() => {});
-    } else {
-      void this.embedDocument(docId, 1, pageTitle, content).catch(() => {});
-    }
-
     const warnings = this.buildPageWarnings(content, pageSlug, brokenLinks);
     const page = this.readByDocumentId(docId);
     const book = this.listBooks().find((b) => b.id === bookId)!;
     return { page, book, warnings };
   }
 
-  /** Updates an existing KB page (rewriting source_json so private edits never inherit group-chat visibility). */
-  async updatePage(input: {
+  /** Book edits share the index page version, transaction and indexing pipeline. */
+  async updateBook(input: {
+    book: string; title?: string; cover?: LibraryCover; content?: string; expectedVersion?: number;
+  }) {
+    const book = this.findWikiBookById(input.book);
+    if (!book?.index_document_id) throw new IdentityError(409, "知识库已变化，请刷新后重试");
+    if (input.cover !== undefined && !VALID_COVERS.has(input.cover)) throw new IdentityError(400, "封面无效");
+    const title = input.title === undefined ? String(book.title) : text(input.title, 200);
+    return this.updatePage({
+      book: String(book.id), targetKind: "book", page: String(book.index_document_id),
+      expectedVersion: input.expectedVersion, content: input.content?.trim() === "" ? "# " + title : input.content,
+      // A cover that was only derived from the title must not change with it.
+      bookUpdate: { title, cover: input.cover ?? (book.cover ? undefined : coverFor(String(book.title), String(book.id))) },
+    });
+  }
+
+  async updatePage(input: Parameters<WikiKnowledgeService["updatePageSync"]>[0]) {
+    const result = this.updatePageSync(input);
+    const { id, version, title, content } = result.page;
+    const embedding = this.embedDocument(id, version, title, content).catch(() => {});
+    if (input.syncEmbed) await embedding;
+    return result;
+  }
+
+  updatePageSync(input: {
     book: string;
     targetKind?: "book" | "legacy_doc";
     page?: string;
@@ -627,11 +675,14 @@ export class WikiKnowledgeService {
     summary?: string;
     order?: number;
     expectedVersion?: number;
+    preserveWhitespace?: boolean;
+    bookUpdate?: { title: string; cover?: LibraryCover };
     requiredScope?: "workspace" | "bot";
     actor?: string;
     syncEmbed?: boolean;
-  }): Promise<{ page: KbPageDetail } & KbMutationWarning> {
+  }): { page: KbPageDetail } & KbMutationWarning {
     assertNoKbSecretFields([
+      ["知识库书名", input.bookUpdate?.title],
       ["页面标题", input.title],
       ["页面摘要", input.summary],
       ["知识库正文", input.content],
@@ -645,13 +696,32 @@ export class WikiKnowledgeService {
       throw new Error("当前入口仅允许修改工作区共享知识库（scope=workspace）");
     }
     const oldContent = String(resolved.doc.content ?? "");
-    const nextContent = input.content !== undefined ? text(input.content, MEMORY_DOC_MAX_CHARS) : oldContent;
-    const nextTitle = input.title !== undefined ? text(input.title, 200) : String(resolved.doc.title);
+    let nextContent = oldContent;
+    if (input.content !== undefined) {
+      const trimmed = text(input.content, MEMORY_DOC_MAX_CHARS);
+      nextContent = input.preserveWhitespace ? input.content : trimmed;
+    }
+    const edit = input.bookUpdate;
+    if (edit?.cover !== undefined && !VALID_COVERS.has(edit.cover)) {
+      throw new IdentityError(400, "封面无效");
+    }
+    const oldBookTitle = resolved.bookRow ? String(resolved.bookRow.title) : "";
+    const oldDocTitle = String(resolved.doc.title);
+    if (edit && input.content === undefined && oldContent === "# " + oldBookTitle) {
+      nextContent = "# " + edit.title;
+    }
+    const syncOverviewTitle = !!edit && oldDocTitle === oldBookTitle + " · 总览";
+    const syncPlainBookTitle = !!edit && oldDocTitle === oldBookTitle;
+    const nextTitle = syncOverviewTitle
+      ? (edit.title.length <= 194 ? edit.title + " · 总览" : edit.title)
+      : syncPlainBookTitle
+        ? edit.title
+        : input.title !== undefined ? text(input.title, 200) : oldDocTitle;
     const nextSummary = input.summary !== undefined ? input.summary.trim().slice(0, 300) : String(resolved.doc.summary ?? "");
     const nextOrder = input.order !== undefined && Number.isFinite(input.order) ? Math.round(input.order) : Number(resolved.doc.page_order ?? 0);
     const currentVersion = Number(resolved.doc.version);
     if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
-      throw new Error(`页面版本已变化（当前 v${currentVersion}，请先读取后再更新）`);
+      throw new IdentityError(409, `页面版本已变化（当前 v${currentVersion}，请先读取后再更新）`);
     }
 
     const ts = now();
@@ -663,6 +733,16 @@ export class WikiKnowledgeService {
     const nextSourceJson = JSON.stringify({ actor, callId: null, kind: "wiki" });
 
     const brokenLinks = this.store.transaction(() => {
+      if (resolved.bookRow) {
+        if (edit && edit.title.trim().toLowerCase() !== oldBookTitle.trim().toLowerCase() &&
+            this.hasActiveBookTitle(edit.title, String(resolved.bookRow.id))) {
+          throw new IdentityError(400, `知识库「${edit.title}」已存在`);
+        }
+        if (!edit && input.title !== undefined && nextTitle.trim().toLowerCase() !== oldDocTitle.trim().toLowerCase() &&
+            this.hasActivePageTitle(String(resolved.bookRow.id), nextTitle, docId)) {
+          throw new IdentityError(400, `知识库「${resolved.bookRow.title}」中已存在同名页面「${nextTitle}」`);
+        }
+      }
       const upd = this.store.run(
         `UPDATE memory_documents
          SET title=?, content_hash=?, source_json=?, summary=?, page_order=?, updated_at=?, version=?
@@ -677,7 +757,7 @@ export class WikiKnowledgeService {
         docId,
         currentVersion,
       );
-      if (upd.changes !== 1) throw new Error("页面版本冲突，请重试");
+      if (upd.changes !== 1) throw new IdentityError(409, "页面版本冲突，请重试");
       this.store.run(
         "INSERT INTO memory_content(document_id, content) VALUES (?, ?) ON CONFLICT(document_id) DO UPDATE SET content=excluded.content",
         docId,
@@ -686,6 +766,7 @@ export class WikiKnowledgeService {
       this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
       this.store.run("INSERT INTO memory_search(document_id, title, content) VALUES (?, ?, ?)", docId, nextTitle, nextContent);
       dropVectors(this.store, "document", docId);
+      syncDocumentChunksTx(this.store, docId, nextContent, ts);
       this.store.insert("memory_document_versions", {
         document_id: docId,
         version: nextVersion,
@@ -695,7 +776,17 @@ export class WikiKnowledgeService {
       });
       let broken: Array<{ fromSlug: string; target: string }> = [];
       if (resolved.bookRow) {
-        this.store.run("UPDATE kb_books SET updated_at=?, version=version+1 WHERE id=?", ts, resolved.bookRow.id);
+        if (edit) {
+          const result = this.store.run(
+            `UPDATE kb_books SET title=?, cover=COALESCE(?,cover), updated_at=?, version=version+1
+             WHERE id=? AND index_document_id=? AND status='active'`,
+            edit.title, edit.cover ?? null, ts, resolved.bookRow.id, docId,
+          );
+          if (!result.changes) throw new IdentityError(409, "知识库已变化，请刷新后重试");
+          this.store.audit("kb.book.update", "kb_book", String(resolved.bookRow.id), { actor, documentId: docId });
+        } else {
+          this.store.run("UPDATE kb_books SET updated_at=?, version=version+1 WHERE id=?", ts, resolved.bookRow.id);
+        }
         broken = this.refreshBookLinks(String(resolved.bookRow.id));
       }
       this.store.audit("kb.page.update", "memory", docId, {
@@ -705,12 +796,6 @@ export class WikiKnowledgeService {
       });
       return broken;
     });
-
-    if (input.syncEmbed === true) {
-      await this.embedDocument(docId, nextVersion, nextTitle, nextContent).catch(() => {});
-    } else {
-      void this.embedDocument(docId, nextVersion, nextTitle, nextContent).catch(() => {});
-    }
 
     const pageSlug = String(resolved.doc.page_slug ?? slugify(nextTitle, "page"));
     const warnings = this.buildPageWarnings(nextContent, pageSlug, brokenLinks);
@@ -740,7 +825,7 @@ export class WikiKnowledgeService {
             this.store.owner,
           );
           if (!bookRow || Number(bookRow.version) !== expectedSnapshot.version) {
-            throw new Error("审批期间知识库已发生变化，已中止删除，请重新发起确认");
+            throw new IdentityError(409, "审批期间知识库已发生变化，已中止删除，请重新发起确认");
           }
           if (requiredScope && (bookRow.scope === "bot" ? "bot" : "workspace") !== requiredScope) {
             throw new Error("当前入口仅允许删除工作区共享知识库（scope=workspace）");
@@ -757,7 +842,7 @@ export class WikiKnowledgeService {
             .map((p) => String(p.id));
           const expectedPages = [...(expectedSnapshot.pageIds ?? [])].sort();
           if (activePages.length !== expectedPages.length || activePages.some((pid, i) => pid !== expectedPages[i])) {
-            throw new Error("审批期间知识库页面清单已变化，已中止删除，请重新发起确认");
+            throw new IdentityError(409, "审批期间知识库页面清单已变化，已中止删除，请重新发起确认");
           }
           for (const docId of activePages) {
             this.softDeleteDocTx(docId, ts);
@@ -778,14 +863,14 @@ export class WikiKnowledgeService {
           this.store.owner,
         );
         if (!docRow || Number(docRow.version) !== expectedSnapshot.version) {
-          throw new Error("审批期间页面版本已发生变化，已中止删除，请重新发起确认");
+          throw new IdentityError(409, "审批期间页面版本已发生变化，已中止删除，请重新发起确认");
         }
         if (requiredScope && (docRow.scope === "bot" ? "bot" : "workspace") !== requiredScope) {
           throw new Error("当前入口仅允许删除工作区共享知识库（scope=workspace）");
         }
         const liveBookId = docRow.book_id ? String(docRow.book_id) : null;
         if (liveBookId !== expectedSnapshot.bookId) {
-          throw new Error("审批期间文档结构已发生变化（例如已升级为多页知识库），已中止删除，请重新发起确认");
+          throw new IdentityError(409, "审批期间文档结构已发生变化（例如已升级为多页知识库），已中止删除，请重新发起确认");
         }
         const upd = this.store.run(
           "UPDATE memory_documents SET status='deleted', version=version+1, updated_at=? WHERE id=? AND version=? AND status='active'",
@@ -793,7 +878,7 @@ export class WikiKnowledgeService {
           docRow.id,
           expectedSnapshot.version,
         );
-        if (upd.changes !== 1) throw new Error("页面版本冲突，请重试");
+        if (upd.changes !== 1) throw new IdentityError(409, "页面版本冲突，请重试");
         this.cleanupDeletedDocArtifactsTx(String(docRow.id));
         const bookDeleted = liveBookId ? this.syncBookAfterDocumentChange(liveBookId, String(docRow.id), true, ts) : true;
         this.store.audit("kb.page.delete", "memory", String(docRow.id), {
@@ -816,7 +901,7 @@ export class WikiKnowledgeService {
           throw new Error("当前入口仅允许删除工作区共享知识库（scope=workspace）");
         }
         if (expectedVersion !== undefined && Number(liveBook.version) !== expectedVersion) {
-          throw new Error(`知识库版本已变化（当前 v${liveBook.version}）`);
+          throw new IdentityError(409, `知识库版本已变化（当前 v${liveBook.version}）`);
         }
         const hiddenPending = this.store.get(
           `SELECT COUNT(*) AS n FROM memory_documents d WHERE d.book_id=? AND d.status='active' AND NOT (${DOC_VISIBLE_SQL})`,
@@ -847,7 +932,7 @@ export class WikiKnowledgeService {
     const docId = String(resolved.doc.id);
     const currentVersion = Number(resolved.doc.version);
     if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
-      throw new Error(`页面版本已变化（当前 v${currentVersion}）`);
+      throw new IdentityError(409, `页面版本已变化（当前 v${currentVersion}）`);
     }
     return this.store.transaction(() => {
       const res = this.store.run(
@@ -856,7 +941,7 @@ export class WikiKnowledgeService {
         docId,
         currentVersion,
       );
-      if (res.changes !== 1) throw new Error("页面版本冲突，请重试");
+      if (res.changes !== 1) throw new IdentityError(409, "页面版本冲突，请重试");
       this.cleanupDeletedDocArtifactsTx(docId);
       const bookDeleted = resolved.bookRow ? this.syncBookAfterDocumentChange(String(resolved.bookRow.id), docId, true, ts) : true;
       this.store.audit("kb.page.delete", "memory", docId, {
@@ -1090,6 +1175,7 @@ export class WikiKnowledgeService {
     const bm25Rows = this.lexicalDocRows(terms, filterSql, filterArgs, 40);
     const degraded: string[] = [];
     let vectorUsed = false;
+    let queryVec: Float32Array | undefined;
     const vectorRanked: Array<{ row: Row; similarity: number }> = [];
     const embeddingCfg = this.retrievalConfig.embedding();
     if (embeddingCfg) {
@@ -1097,6 +1183,7 @@ export class WikiKnowledgeService {
         const { vectors } = await embedTexts(embeddingCfg, [cleanQuery], signal);
         const qVec = vectors[0];
         if (qVec) {
+          queryVec = qVec;
           vectorUsed = true;
           const stored = this.store.all(
             `SELECT v.ref_id, v.vector, v.content_hash AS v_hash
@@ -1198,10 +1285,25 @@ export class WikiKnowledgeService {
     };
 
     let candidates = revalidateDocs([...fused.values()].sort((a, b) => b.score - a.score).slice(0, 20));
+    const bestChunkByDoc = new Map<string, ReturnType<typeof searchDocumentChunks>[number]>();
+    if (candidates.length) {
+      const chunkHits = searchDocumentChunks(
+        this.store,
+        candidates.map(({ row }) => ({ id: String(row.id), content: String(row.content ?? "") })),
+        cleanQuery,
+        { queryVector: queryVec, model: embeddingCfg?.model, maxPerDoc: 1 },
+      );
+      for (const ch of chunkHits) {
+        if (!bestChunkByDoc.has(ch.documentId)) bestChunkByDoc.set(ch.documentId, ch);
+      }
+    }
     let reranked = false;
     if (rerankCfg && candidates.length > 0) {
       try {
-        const docs = candidates.map(({ row }) => clipTokens(`${row.title}\n${row.content}`, RERANK_DOC_TOKENS));
+        const docs = candidates.map(({ row }) => {
+          const hit = bestChunkByDoc.get(String(row.id));
+          return clipTokens(hit ? `${row.title}\n${hit.headingPath ? `${hit.headingPath}\n` : ""}${hit.content}` : `${row.title}\n${row.content}`, RERANK_DOC_TOKENS);
+        });
         const { scores } = await rerankDocuments(rerankCfg, cleanQuery, docs, signal);
         reranked = true;
         candidates = revalidateDocs(
@@ -1225,20 +1327,23 @@ export class WikiKnowledgeService {
       );
     }
 
-    const hits: KbSearchHit[] = candidates.slice(0, topK).map(({ row, score, stages }) => ({
-      bookId: String(row.book_id ?? row.id),
-      bookSlug: String(row.book_slug ?? slugify(String(row.title), "doc")),
-      bookTitle: String(row.book_title ?? row.title),
-      documentId: String(row.id),
-      pageSlug: String(row.page_slug ?? slugify(String(row.title), "page")),
-      pageTitle: String(row.title),
-      summary: String(row.summary ?? ""),
-      snippet: makeSnippet(String(row.content ?? ""), cleanQuery),
-      score: Number(score.toFixed(4)),
-      stages: [...stages],
-      version: Number(row.version ?? 1),
-      updatedAt: Number(row.updated_at ?? 0),
-    }));
+    const hits: KbSearchHit[] = candidates.slice(0, topK).map(({ row, score, stages }) => {
+      const chunkHit = bestChunkByDoc.get(String(row.id));
+      return {
+        bookId: String(row.book_id ?? row.id),
+        bookSlug: String(row.book_slug ?? slugify(String(row.title), "doc")),
+        bookTitle: String(row.book_title ?? row.title),
+        documentId: String(row.id),
+        pageSlug: String(row.page_slug ?? slugify(String(row.title), "page")),
+        pageTitle: String(row.title),
+        summary: String(row.summary ?? ""),
+        snippet: chunkHit ? chunkHit.content : makeSnippet(String(row.content ?? ""), cleanQuery),
+        score: Number(score.toFixed(4)),
+        stages: [...stages],
+        version: Number(row.version ?? 1),
+        updatedAt: Number(row.updated_at ?? 0),
+      };
+    });
 
     return { hits, vector: vectorUsed, reranked, degraded };
   }
@@ -1305,6 +1410,25 @@ export class WikiKnowledgeService {
     return candidate;
   }
 
+  private hasActiveBookTitle(title: string, excludeBookId?: string): boolean {
+    const target = title.trim().toLowerCase();
+    const rows = this.store.all(
+      "SELECT id, title FROM kb_books WHERE workspace_id=? AND owner_user_id=? AND status='active'",
+      this.store.workspace,
+      this.store.owner,
+    );
+    return rows.some((row) => String(row.id) !== excludeBookId && String(row.title).trim().toLowerCase() === target);
+  }
+
+  private hasActivePageTitle(bookId: string, title: string, excludeDocId?: string): boolean {
+    const target = title.trim().toLowerCase();
+    const rows = this.store.all(
+      "SELECT id, title FROM memory_documents WHERE book_id=? AND status='active'",
+      bookId,
+    );
+    return rows.some((row) => String(row.id) !== excludeDocId && String(row.title).trim().toLowerCase() === target);
+  }
+
   private allocateUniqueBookSlug(baseSlug: string): string {
     let candidate = baseSlug;
     let suffix = 2;
@@ -1324,9 +1448,11 @@ export class WikiKnowledgeService {
   private cleanupDeletedDocArtifactsTx(docId: string): void {
     this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
     dropVectors(this.store, "document", docId);
+    dropDocumentChunksTx(this.store, docId);
     this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", docId);
     this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", docId);
     retractWorkspaceMemoriesTx(this.store, findDocMirrorMemoryIds(this.store, docId), "delete");
+    invalidateTaskRecalls(this.store, [`memory:${docId}`]);
   }
 
   private softDeleteDocTx(docId: string, ts: number): void {
@@ -1443,7 +1569,33 @@ export class WikiKnowledgeService {
       bookId,
       doc.id,
     );
+    this.moveReadingTx(doc, bookId);
     return this.store.get("SELECT * FROM kb_books WHERE id=?", bookId)!;
+  }
+
+  private moveReadingTx(doc: Row, bookId: string) {
+    const item = { id: "document:" + doc.id, title: String(doc.title), content: String(doc.content) };
+    const scope = doc.scope === "bot" ? "bot" : "workspace";
+    const oldBook = anchor("book", scope === "bot" ? "bot:" + doc.bot_id : scope, item.id);
+    const rows = this.store.all("SELECT * FROM library_reading WHERE book_id=?", oldBook);
+    if (!rows.length) return;
+    const revisions = new Map(rows.map(row => [row.chapter_id, row.seen_revision]));
+    const seen = documentParts(item).every(({ id, section }) =>
+      revisions.get(id) === revisionFor(id, scope, documentBlocks(section.text, [])));
+    const { chapter, revision, blocks } = pageAnchors(bookId, String(doc.id), scope, item.content);
+    const openedTimes = rows
+      .filter(row => row.opened_at !== null && row.opened_at !== undefined)
+      .map(row => Number(row.opened_at))
+      .filter(Number.isFinite);
+    const openedAt = openedTimes.length ? Math.max(...openedTimes) : null;
+    const positionBlock = openedAt !== null ? (blocks[0] ?? null) : null;
+    const positionOffset = positionBlock !== null ? 0 : null;
+    this.store.run("DELETE FROM library_reading WHERE book_id=?", oldBook);
+    this.store.run(
+      "INSERT INTO library_reading(chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at) VALUES(?,?,?,?,?,?,?,?)",
+      chapter, bookId, rows.some(row => row.saved) ? 1 : 0, seen ? revision : null,
+      seen ? JSON.stringify(blocks) : null, positionBlock, positionOffset, openedAt,
+    );
   }
 
   private resolvePage(bookRef: string, pageRef?: string, targetKind?: "book" | "legacy_doc"): { bookRow?: Row; doc: Row } {
@@ -1496,29 +1648,6 @@ export class WikiKnowledgeService {
     throw new Error(`知识库「${wikiBook.title}」中未找到页面「${pageRef}」`);
   }
 
-  private buildPageLookup(pages: Row[]) {
-    const byId = new Map<string, string>();
-    const bySlug = new Map<string, string>();
-    const titleCounts = new Map<string, number>();
-    const byTitle = new Map<string, string>();
-    for (const p of pages) {
-      const pid = String(p.id);
-      byId.set(pid, pid);
-      if (p.page_slug) bySlug.set(String(p.page_slug).toLowerCase(), pid);
-      const t = String(p.title).trim().toLowerCase();
-      titleCounts.set(t, (titleCounts.get(t) ?? 0) + 1);
-      byTitle.set(t, pid);
-    }
-    return (target: string): string | undefined => {
-      const clean = target.trim();
-      if (byId.has(clean)) return byId.get(clean);
-      const lower = clean.toLowerCase();
-      if (bySlug.has(lower)) return bySlug.get(lower);
-      if (titleCounts.get(lower) === 1) return byTitle.get(lower);
-      return undefined;
-    };
-  }
-
   private refreshBookLinks(bookId: string): Array<{ fromSlug: string; target: string }> {
     // Maintain persistent graph edges across all active pages (including pages temporarily hidden by a pending
     // chat-deletion review, so deciding "keep" preserves their links). Read/TOC queries apply DOC_VISIBLE_SQL.
@@ -1533,7 +1662,7 @@ export class WikiKnowledgeService {
        WHERE d.book_id=? AND d.status='active' AND ${DOC_VISIBLE_SQL}`,
       bookId,
     );
-    const resolveTarget = this.buildPageLookup(pages);
+    const resolveTarget = resolvePageId(pages);
     const broken: Array<{ fromSlug: string; target: string }> = [];
     for (const p of pages) {
       const fromSlug = String(p.page_slug ?? slugify(String(p.title), "page"));
@@ -1583,6 +1712,7 @@ export class WikiKnowledgeService {
       // Write through shared storeVector so vectorCache(store) is invalidated for all assistants.
       storeVector(this.store, { kind: "document", refId: docId, hash: digest }, cfg.model, vec, now());
     });
+    await embedSingleDocumentChunks(this.store, this.retrievalConfig, docId, expectedVersion).catch(() => {});
   }
 
   private lexicalDocRows(

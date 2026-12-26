@@ -1,10 +1,15 @@
 @preconcurrency import AVFoundation
+import Foundation
 import NexClientKit
 
 /// The engine delivers tap buffers serially. Convert and copy them before returning to AVFoundation.
 private final class TapEncoder: @unchecked Sendable {
+    /// Keep each WebSocket binary frame comfortably below Core's 32 KiB limit (8,192 Int16 frames = 16 KiB).
+    private static let maxFramesPerChunk = 8_192
+
     let converter: AVAudioConverter
     let output: AVAudioFormat
+    let monoFormat: AVAudioFormat?
     let sink: AsyncThrowingStream<Data, Error>.Continuation
     let level: @Sendable (Double) -> Void
     private var reportedFirstLevel = false
@@ -13,13 +18,27 @@ private final class TapEncoder: @unchecked Sendable {
 
     init?(input: AVAudioFormat, sink: AsyncThrowingStream<Data, Error>.Continuation, level: @escaping @Sendable (Double) -> Void) {
         guard let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: DictationProtocol.sampleRate,
-                                         channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: input, to: output) else { return nil }
+                                         channels: 1, interleaved: false) else { return nil }
+        let converterInput: AVAudioFormat
+        let monoFormat: AVAudioFormat?
+        if !input.isInterleaved && input.commonFormat == .pcmFormatFloat32 && input.channelCount > 1,
+           let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: input.sampleRate, channels: 1, interleaved: false) {
+            converterInput = mono
+            monoFormat = mono
+        } else {
+            converterInput = input
+            monoFormat = nil
+        }
+        guard let converter = AVAudioConverter(from: converterInput, to: output) else { return nil }
         self.output = output
+        self.monoFormat = monoFormat
         self.converter = converter
         self.sink = sink
         self.level = level
         converter.primeMethod = .none
+        if monoFormat == nil && input.channelCount > 1 {
+            converter.downmix = true
+        }
     }
 
     private final class Input: @unchecked Sendable {
@@ -34,21 +53,63 @@ private final class TapEncoder: @unchecked Sendable {
         }
     }
 
+    private func downmixToMono(_ buffer: AVAudioPCMBuffer, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frames = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        guard frames > 0, channels > 0,
+              let src = buffer.floatChannelData,
+              let mono = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength),
+              let dst = mono.floatChannelData?[0] else { return nil }
+        mono.frameLength = buffer.frameLength
+        if channels == 2 {
+            let left = src[0]
+            let right = src[1]
+            for index in 0..<frames {
+                dst[index] = 0.5 * (left[index] + right[index])
+            }
+        } else {
+            var peak: Float = 0
+            for index in 0..<frames {
+                var sum: Float = 0
+                for channel in 0..<channels { sum += src[channel][index] }
+                dst[index] = sum
+                let mag = abs(sum)
+                if mag > peak { peak = mag }
+            }
+            if peak > 1.0 {
+                let scale = 1.0 / peak
+                for index in 0..<frames { dst[index] *= scale }
+            }
+        }
+        return mono
+    }
+
     func encode(_ buffer: AVAudioPCMBuffer) {
-        let capacity = ceil(Double(buffer.frameLength) * output.sampleRate / buffer.format.sampleRate) + 16
+        guard buffer.frameLength > 0 else { return }
+        let inputBuffer: AVAudioPCMBuffer
+        if let monoFormat, buffer.format.channelCount > 1, !buffer.format.isInterleaved, buffer.format.commonFormat == .pcmFormatFloat32 {
+            guard let mono = downmixToMono(buffer, format: monoFormat) else {
+                sink.finish(throwing: URLError(.cannotDecodeContentData)); return
+            }
+            inputBuffer = mono
+        } else {
+            inputBuffer = buffer
+        }
+        let capacity = ceil(Double(inputBuffer.frameLength) * output.sampleRate / inputBuffer.format.sampleRate) + 16
         guard let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(capacity)) else {
             sink.finish(throwing: URLError(.cannotDecodeContentData)); return
         }
-        let source = Input(buffer)
+        let source = Input(inputBuffer)
         var error: NSError?
         let status = converter.convert(to: converted, error: &error) { _, status in source.take(status) }
         guard status != .error else { sink.finish(throwing: error ?? URLError(.cannotDecodeContentData) as NSError); return }
         guard converted.frameLength > 0, let channel = converted.int16ChannelData?[0] else { return }
-        for index in 0..<Int(converted.frameLength) {
+        let totalFrames = Int(converted.frameLength)
+        for index in 0..<totalFrames {
             let sample = Double(channel[index]) / 32768
             energy += sample * sample
         }
-        samplesSinceLevel += Int(converted.frameLength)
+        samplesSinceLevel += totalFrames
         if !reportedFirstLevel || samplesSinceLevel >= Int(output.sampleRate / 10) {
             reportedFirstLevel = true
             let rms = sqrt(energy / Double(samplesSinceLevel))
@@ -56,25 +117,72 @@ private final class TapEncoder: @unchecked Sendable {
             samplesSinceLevel = 0
             energy = 0
         }
-        let pcm = Data(bytes: channel, count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
-        if case .dropped = sink.yield(pcm) { sink.finish(throwing: URLError(.dataLengthExceedsMaximum)) }
+        var offset = 0
+        while offset < totalFrames {
+            let count = min(Self.maxFramesPerChunk, totalFrames - offset)
+            let pcm = Data(bytes: channel.advanced(by: offset), count: count * MemoryLayout<Int16>.size)
+            if case .dropped = sink.yield(pcm) {
+                sink.finish(throwing: URLError(.dataLengthExceedsMaximum))
+                return
+            }
+            offset += count
+        }
     }
 
     // Construct the AVFoundation callback outside the main actor. It runs on the audio thread.
-    func install(on node: AVAudioInputNode, format: AVAudioFormat) {
+    func install(on node: AVAudioInputNode, format: AVAudioFormat?) {
         node.installTap(onBus: 0, bufferSize: 2048, format: format) { [self] buffer, _ in encode(buffer) }
     }
 }
 
-@MainActor
-final class DictationMicrophone {
+/// Manages `AVAudioEngine` off the main thread so macOS CoreAudio HAL activation never stalls click/hold tracking.
+final class DictationMicrophone: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "cn.nexorai.nexbot.dictation.audio", qos: .userInitiated)
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
     private var engine: AVAudioEngine?
     private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
     #if os(iOS)
     private var priorSession: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
     #endif
 
-    func start(level: @escaping @Sendable (Double) -> Void) throws -> AsyncThrowingStream<Data, Error> {
+    private func nextGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    private func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == token
+    }
+
+    @MainActor
+    func start(level: @escaping @Sendable (Double) -> Void) async throws -> AsyncThrowingStream<Data, Error> {
+        let token = nextGeneration()
+        let (stream, sink) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(512))
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                self.startOnQueue(token: token, sink: sink, level: level, done: done)
+            }
+        }
+        return stream
+    }
+
+    private func startOnQueue(
+        token: UInt64,
+        sink: AsyncThrowingStream<Data, Error>.Continuation,
+        level: @escaping @Sendable (Double) -> Void,
+        done: CheckedContinuation<Void, Error>
+    ) {
+        teardownOnQueue()
+        guard isCurrent(token) else {
+            sink.finish()
+            done.resume(throwing: CancellationError())
+            return
+        }
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
@@ -82,24 +190,52 @@ final class DictationMicrophone {
             try session.setCategory(.record, mode: .default)
             try session.setActive(true)
             #endif
+            guard isCurrent(token) else {
+                sink.finish()
+                teardownOnQueue()
+                done.resume(throwing: CancellationError())
+                return
+            }
             let engine = AVAudioEngine()
             let node = engine.inputNode
-            let input = node.outputFormat(forBus: 0)
-            // Keep the beginning of the utterance during the bounded recognition handshake.
-            let (stream, sink) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(512))
-            guard input.sampleRate > 0, input.channelCount > 0, let encoder = TapEncoder(input: input, sink: sink, level: level) else {
+            var outputFormat = node.outputFormat(forBus: 0)
+            if outputFormat.sampleRate <= 0 || outputFormat.channelCount == 0 {
+                engine.prepare()
+                outputFormat = node.outputFormat(forBus: 0)
+            }
+            let hasValidOutput = outputFormat.sampleRate > 0 && outputFormat.channelCount > 0
+            let input = hasValidOutput ? outputFormat : node.inputFormat(forBus: 0)
+            let tapFormat: AVAudioFormat? = hasValidOutput ? outputFormat : nil
+            guard input.sampleRate > 0, input.channelCount > 0,
+                  let encoder = TapEncoder(input: input, sink: sink, level: level) else {
                 throw URLError(.cannotDecodeContentData)
             }
-            encoder.install(on: node, format: input)
+            encoder.install(on: node, format: tapFormat)
             self.engine = engine
             continuation = sink
             engine.prepare()
             try engine.start()
-            return stream
-        } catch { stop(); throw error }
+            guard isCurrent(token) else {
+                teardownOnQueue()
+                done.resume(throwing: CancellationError())
+                return
+            }
+            done.resume(returning: ())
+        } catch {
+            sink.finish()
+            teardownOnQueue()
+            done.resume(throwing: error)
+        }
     }
 
     func stop() {
+        _ = nextGeneration()
+        queue.async { [self] in
+            self.teardownOnQueue()
+        }
+    }
+
+    private func teardownOnQueue() {
         if let engine {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)

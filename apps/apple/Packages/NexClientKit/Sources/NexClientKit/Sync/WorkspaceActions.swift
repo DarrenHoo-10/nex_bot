@@ -38,7 +38,7 @@ extension WorkspaceStore {
     }
 
     private func currentBot(_ id: String) throws -> Bot {
-        guard let b = bot(id) else { throw missing("Agent 不存在") }
+        guard let b = bot(id) else { throw missing("助手不存在") }
         return b
     }
     private func currentRoutine(_ id: String) throws -> Routine {
@@ -72,6 +72,12 @@ extension WorkspaceStore {
     }
     public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
         try await act { try await client.updateUserAvatar(avatar) }
+    }
+    @discardableResult
+    public func updateUserNickname(_ nickname: String) async throws -> UserProfile {
+        let profile = try await act(refresh: false) { try await client.updateUserNickname(nickname) }
+        applyUserProfile(profile)
+        return profile
     }
     /// Uploads a custom avatar image (up to 10 MiB) and caches its bytes locally.
     public func uploadBotAvatar(data: Data) async throws -> String {
@@ -167,9 +173,11 @@ extension WorkspaceStore {
         }
         let cachedRows = cached?.sync.sameDurableStore(as: expected) == true ? cached?.messages ?? [] : []
         let memory = before == nil ? cachedTopicMessages(botID: botID, topicID: conversationID) : []
-        var messages = memory.isEmpty ? cachedRows : memory
+        let reread = before == nil ? staleTopicStart(botID: botID, topicID: conversationID) : nil
+        var messages = reread != nil ? [] : memory.isEmpty ? cachedRows : memory
         let watermark = at ?? messages.last?.row.int("created_at") ?? expected.at
-        let after = before == nil && (cached != nil || !messages.isEmpty) ? (messages.last?.seq ?? 0) : nil
+        let after = reread.map { max(0, $0 - 1) }
+            ?? (before == nil && (cached != nil || !messages.isEmpty) ? (messages.last?.seq ?? 0) : nil)
         var feed = try await client.topicFeed(botID: botID, conversationID: conversationID, before: before, after: after, at: watermark)
         let hasOlder = after == nil ? feed.hasOlder : cached?.hasOlder
         while true {
@@ -182,9 +190,10 @@ extension WorkspaceStore {
         feed.messages = messages
         feed.hasOlder = hasOlder
         if let scope {
-            let page = Feed(messages: Array(messages.suffix(200)), sync: feed.sync, hasOlder: messages.count > 200 || (hasOlder ?? false))
+            let page = Feed(messages: Array(messages.suffix(200)), sync: feed.sync, hasOlder: messages.count > 200 || (hasOlder ?? (reread != nil)))
             Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: key) }
         }
+        if reread != nil { didRereadTopic(messages, botID: botID, topicID: conversationID) }
         didSyncTopic(botID: botID, conversationID: conversationID)
         return feed
     }
@@ -244,6 +253,13 @@ extension WorkspaceStore {
     /// Stops a background job for good (its running round is cancelled; it takes no more input).
     public func stopJob(_ jobID: String) async throws { try await act { try await client.stopJob(jobID: jobID) } }
     public func stopJob(_ job: Job) async throws { try await act { try await client.stopJob(jobID: job.id, expected: job) } }
+    public func stopSplit(_ split: JobSplit) async throws { try await act { try await client.stopSplit(id: split.id) } }
+    public func keepHelper(_ job: Job, name: String, appearance: AppearanceChoice) async throws -> String {
+        let id = try await act { try await client.keepJob(jobID: job.id, name: name, appearance: appearance) }
+        if !ended, bot(id) == nil, !Task.isCancelled { await refresh() }
+        return id
+    }
+    public func jobVisual(id: String) async throws -> JobVisual { try await act(refresh: false) { try await client.jobVisual(id: id) } }
     public func jobHistory(botID: String, offset: Int) async throws -> JobHistoryPage {
         try await act(refresh: false) {
             try await client.get("/api/jobs/history", query: [("botId", botID), ("offset", String(offset))])
@@ -467,10 +483,9 @@ extension WorkspaceStore {
 
     // MARK: Memory
 
-    public func memoryLibrary() async throws -> MemoryLibrary {
-        try await act(refresh: false) { try await client.memoryLibrary() }
+    public func collectedMemories() async throws -> CollectedMemories {
+        try await act(refresh: false) { try await client.collectedMemories() }
     }
-
     // Library changes never invalidate the conversation feed or start a workspace reload.
     public func memoryShelf() async throws -> MemoryShelf {
         try await act(refresh: false) { try await client.memoryShelf() }
@@ -492,6 +507,15 @@ extension WorkspaceStore {
     }
     public func setLibraryComposition(enabled: Bool) async throws {
         try await act(refresh: false) { try await client.setLibraryComposition(enabled: enabled) }
+    }
+    public func knowledgeReminders() async throws -> KnowledgeRemindersView {
+        try await act(refresh: false) { try await client.knowledgeReminders() }
+    }
+    public func saveKnowledgeReminders(_ options: KnowledgeReminderOptions) async throws -> KnowledgeRemindersView {
+        try await act(refresh: false) { try await client.saveKnowledgeReminders(options) }
+    }
+    public func actOnKnowledgeReminder(version: Int, key: String, action: KnowledgeReminderAction) async throws -> KnowledgeRemindersView {
+        try await act(refresh: false) { try await client.actOnKnowledgeReminder(version: version, key: key, action: action) }
     }
 
     /// Adds (`existing == nil`) or edits a memory. For an existing one the scope cannot change and its version is echoed.
@@ -555,17 +579,17 @@ extension WorkspaceStore {
     // MARK: Export
 
     /// The share text of the loaded conversation: `[M/D HH:mm] sender: content` entries joined by blank lines.
-    /// Senders: 我 / 系统 / peer name or 同伴 Agent / bot name or Agent. Nil when no messages are loaded.
+    /// Senders: 我 / 系统 / peer name or 同伴助手 / bot name or Agent. Nil when no messages are loaded.
     public func exportTranscript(botID: String, timeZone: TimeZone = .current) -> String? {
         let messages = conversation(for: botID).messages
         guard !messages.isEmpty else { return nil }
-        let botName = bot(botID)?.name ?? "Agent"
+        let botName = bot(botID)?.name ?? "助手"
         return messages.map { m in
             let sender: String
             switch m.role {
             case "user": sender = "我"
             case "system": sender = "系统"
-            case "peer": sender = (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴 Agent"
+            case "peer": sender = (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴助手"
             default: sender = botName
             }
             let time = m.createdAt.map { TimeFormat.formatTime($0, timeZone: timeZone) } ?? ""
@@ -598,7 +622,7 @@ extension WorkspaceStore {
         catch { throw report(error) }
         let content = rows.map { m in
             let time = m.createdAt.map { TimeFormat.formatTime($0, timeZone: timeZone) } ?? ""
-            return "### \(senderLabel(m, botName: botName ?? "Agent")) · \(time)\n\n\(m.content)"
+            return "### \(senderLabel(m, botName: botName ?? "助手")) · \(time)\n\n\(m.content)"
         }.joined(separator: "\n\n---\n\n")
         let safe = (botName ?? "").map { "\\/:*?\"<>|".contains($0) ? "_" : String($0) }.joined()
         return ("\(safe.isEmpty ? "NexBot" : safe)-对话.md", content)
@@ -608,7 +632,7 @@ extension WorkspaceStore {
         switch m.role {
         case "user": "我"
         case "system": "系统"
-        case "peer": (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴 Agent"
+        case "peer": (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴助手"
         default: botName
         }
     }
@@ -620,7 +644,7 @@ extension WorkspaceStore {
     /// Sets the assistant's choice for new tasks. An empty model follows the provider default.
     /// Core checks the connection and model selection version, not whether a task is running.
     public func setAgentModel(botID: String, model: String) async throws {
-        guard let b = bot(botID) else { throw CoreError(kind: .unsupported, message: "Agent 不存在") }
+        guard let b = bot(botID) else { throw CoreError(kind: .unsupported, message: "助手不存在") }
         guard let config = state?.config else { throw CoreError(kind: .unsupported, message: "请先配置模型连接") }
         do { try await client.updateModel(id: botID, model: model, provider: config.providerID, endpoint: config.endpoint, version: b.modelSelectionVersion) }
         catch { await refresh(); throw report(error) }
@@ -655,9 +679,9 @@ extension WorkspaceStore {
         do { return try await client.memorySummary() } catch { throw report(error) }
     }
     /// Saves the unified memory switch and, when given, the memory model (`""` follows the account default model) and
-    /// the backup model (`""` removes it). `version` is the ``MemorySummary/version`` the caller last saw.
-    public func saveMemorySettings(enabled: Bool, model: String? = nil, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, version: Int) async throws -> MemorySummary {
-        do { return try await client.saveMemorySettings(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, version: version) } catch { throw report(error) }
+    /// the backup model or the organizing bot (`""` removes it). `version` is the ``MemorySummary/version`` the caller last saw.
+    public func saveMemorySettings(enabled: Bool, model: String? = nil, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, version: Int) async throws -> MemorySummary {
+        do { return try await client.saveMemorySettings(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId, version: version) } catch { throw report(error) }
     }
 }
 

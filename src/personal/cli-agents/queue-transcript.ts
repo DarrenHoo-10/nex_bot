@@ -1,50 +1,64 @@
 import { useMemo, useState } from "react";
-import type { CliItem } from "../../../shared/cli-agents";
+import { parseCliKey, type CliItem } from "../../../shared/cli-agents";
 import type { CliQueueEntry } from "./api";
 import { plainPendingText } from "./transcript";
-import { isVisibleQueueEntry } from "./use-queue";
+import { isOutgoingQueueEntry, isVisibleQueueEntry } from "./use-queue";
 
 const empty: readonly CliQueueEntry[] = [];
 
+/** A handed-over message and the last recorded item at that moment, which it follows until its own record arrives. */
+type HandedEntry = CliQueueEntry & { afterId?: string };
+
 /**
- * Track only delivered (`sent` / `confirmed`) handoff entries in the transcript so a newly
- * dispatched queued message stays visible until the CLI appends its native user record.
- * Active entries (`pending` / `claimed` / `uncertain` / `failed`) are rendered in the docked
- * `QueueTray` directly above the composer instead.
+ * Track handed-over entries (`claimed` / `sent` / `confirmed`) in the transcript so a message
+ * leaving the queue stays visible until the CLI appends its native user record.
+ * Waiting and failed entries are rendered in the docked `QueueTray` directly above the
+ * composer instead.
  */
 interface TrackedQueueState {
   key: string;
   snapshot: readonly CliQueueEntry[];
-  /** Active entries observed so far, kept to detect claimed -> disappeared handoffs. */
+  /** Entries in the tray, kept to detect handoffs that skip `claimed`. */
   active: readonly CliQueueEntry[];
-  /** Delivered entries waiting for their native user echo in the transcript. */
-  delivered: readonly CliQueueEntry[];
+  /** Handed-over entries waiting for their native user echo in the transcript. */
+  delivered: readonly HandedEntry[];
 }
 
 function advanceDelivered(
   previousActive: readonly CliQueueEntry[],
-  previousDelivered: readonly CliQueueEntry[],
+  previousDelivered: readonly HandedEntry[],
   snapshot: readonly CliQueueEntry[],
-): { active: readonly CliQueueEntry[]; delivered: readonly CliQueueEntry[] } {
+  afterId?: string,
+): { active: readonly CliQueueEntry[]; delivered: readonly HandedEntry[] } {
   const byId = new Map<string, CliQueueEntry>();
   for (const entry of snapshot) {
     byId.set(entry.id, entry);
     if (entry.clientMessageId) byId.set(entry.clientMessageId, entry);
   }
   const active = snapshot.filter(isVisibleQueueEntry);
-  const deliveredMap = new Map<string, CliQueueEntry>();
-  for (const row of previousDelivered) deliveredMap.set(row.id, row);
+  const deliveredMap = new Map<string, HandedEntry>();
+  for (const row of previousDelivered) {
+    const current = byId.get(row.id);
+    // Failed, or put back by a busy device: the tray shows it again.
+    if (current && (isVisibleQueueEntry(current) || current.status === "withdrawn")) continue;
+    deliveredMap.set(row.id, row);
+  }
+  for (const entry of snapshot) {
+    if (isOutgoingQueueEntry(entry) && !deliveredMap.has(entry.id)) deliveredMap.set(entry.id, { ...entry, afterId });
+  }
   for (const before of previousActive) {
     const current = byId.get(before.id) ?? (before.clientMessageId ? byId.get(before.clientMessageId) : undefined);
-    if (current && isVisibleQueueEntry(current)) continue;
-    if (current?.status === "sent" || current?.status === "confirmed") {
-      deliveredMap.set(current.id, current);
-    } else if (!current && (before.status === "claimed" || before.status === "sent" || before.status === "confirmed")) {
-      deliveredMap.set(before.id, before.status === "confirmed" ? before : { ...before, status: "confirmed" });
-    }
+    if (current?.status === "sent" || current?.status === "confirmed") deliveredMap.set(current.id, current);
   }
   const delivered = [...deliveredMap.values()].sort((a, b) => a.seq - b.seq);
   return { active, delivered };
+}
+
+function lastRecordedId(items: readonly CliItem[]): string | undefined {
+  for (let index = items.length - 1; index >= 0; index--) {
+    const { id } = items[index];
+    if (!id.startsWith("pending:") && !id.startsWith("guide:")) return id;
+  }
 }
 
 export function useQueueTranscript(
@@ -53,18 +67,20 @@ export function useQueueTranscript(
   items: readonly CliItem[],
   guided: ReadonlySet<string>,
 ) {
-  const snapshot = entries ?? empty;
+  // Codex projects async answers as plain user records. A matching label or a
+  // missing claim cannot link them to an outbox row. The tray still tracks IDs.
+  const snapshot = parseCliKey(key)?.engine === "codex" ? empty : entries ?? empty;
   const [tracked, setTracked] = useState<TrackedQueueState>(() => ({
     key,
     snapshot,
-    active: snapshot.filter(isVisibleQueueEntry),
-    delivered: [],
+    ...advanceDelivered([], [], snapshot, lastRecordedId(items)),
   }));
   if (tracked.key !== key || tracked.snapshot !== snapshot) {
     const next = advanceDelivered(
       tracked.key === key ? tracked.active : [],
       tracked.key === key ? tracked.delivered : [],
       snapshot,
+      lastRecordedId(items),
     );
     setTracked({ key, snapshot, ...next });
   }
@@ -74,16 +90,19 @@ export function useQueueTranscript(
     if (!tracked.delivered.length) return { bubbles, timeline: items };
     const matched = new Set<string>();
     const replaced = new Set<string>();
-    const users = items.flatMap(item =>
+    const users = items.flatMap((item, at) =>
       item.kind === "user" && !item.id.startsWith("pending:") && !item.id.startsWith("guide:")
-        ? [{ item, text: plainPendingText(item.text) }] : [],
+        ? [{ item, at, text: plainPendingText(item.text) }] : [],
     );
     for (const entry of tracked.delivered) {
       if (guided.has(entry.id)) continue;
       const id = `outbox:${entry.clientMessageId ?? entry.id}`;
       let recorded: CliItem | undefined;
       const text = plainPendingText(entry.text);
-      const record = users.find(({ item, text: body }) => item.ts >= entry.createdAt && body === text && !matched.has(item.id));
+      const after = entry.afterId ? items.findIndex(item => item.id === entry.afterId) : -1;
+      // The computer's clock can run behind Core's, so a record below the handover point counts whatever its time.
+      const record = users.find(({ item, at, text: body }) =>
+        (item.ts >= entry.createdAt || (after >= 0 && at > after)) && body === text && !matched.has(item.id));
       if (record) {
         matched.add(record.item.id);
         if (record.item.turnId) continue;
@@ -91,8 +110,11 @@ export function useQueueTranscript(
         recorded = record.item;
       }
       if (!recorded) bubbles.set(id, entry);
-      let index = entry.createdAt ? 0 : items.length;
-      while (index < items.length && items[index].ts <= entry.createdAt) index++;
+      let index = after + 1;
+      if (after < 0) {
+        index = entry.createdAt ? 0 : items.length;
+        while (index < items.length && items[index].ts <= entry.createdAt) index++;
+      }
       const group = inserts.get(index) ?? [];
       group.push(recorded ?? { kind: "user", id, text: "", queued: true, ts: entry.createdAt });
       inserts.set(index, group);

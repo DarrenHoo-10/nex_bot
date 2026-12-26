@@ -64,6 +64,23 @@ struct ComposerTextEditorChecks {
         editor.pasteboard.setString(longText, forType: .string)
         editor.paste(nil)
         precondition(longPasted == [longText] && editor.string == "existing", "A plain-text paste > 200 chars triggers onPasteLongText without mutating existing text")
-        print("ComposerTextEditor: 8 checks passed")
+        var pastedFiles: [URL] = []
+        editor.onPasteFiles = { pastedFiles.append(contentsOf: $0) }
+        let pdfFile = FileManager.default.temporaryDirectory.appendingPathComponent("nexbot-check-\(UUID().uuidString).pdf")
+        try! Data([0x25, 0x50, 0x44, 0x46]).write(to: pdfFile)
+        defer { try? FileManager.default.removeItem(at: pdfFile) }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nexbot-dir-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        editor.pasteboard.clearContents()
+        editor.pasteboard.writeObjects([pdfFile as NSURL, tempDir as NSURL])
+        editor.paste(nil)
+        precondition(pastedFiles == [pdfFile], "Copied non-media files go through onPasteFiles while directories are skipped")
+        editor.pasteboard.clearContents()
+        editor.pasteboard.setData(Data([0x25, 0x50, 0x44, 0x46]), forType: .pdf)
+        editor.paste(nil)
+        precondition(pasted.count == 3 && pasted[2].1.hasSuffix(".pdf") && pasted[2].0 == Data([0x25, 0x50, 0x44, 0x46]),
+                     "Raw clipboard PDF data without text attaches as a PDF file")
+        print("ComposerTextEditor: 10 checks passed")
     }
 }

@@ -96,7 +96,7 @@ enum CodeBlockColors {
         if renderPlain {
             var attr = AttributedString(line)
             attr.font = .system(size: size, design: .monospaced)
-            attr.foregroundColor = onAccent ? .white : Theme.foreground
+            attr.foregroundColor = onAccent ? Theme.onUserBubble : Theme.foreground
             built = attr
         } else {
             built = attributedTokens(CodeSyntax.tokenize(line, language: language), size: size, mark: nil)
@@ -396,7 +396,7 @@ struct CodeBlockView: View {
         #if os(macOS)
         let isLong = totalLines > Self.previewLineLimit
         let isExpanded = isLong && activeLimit > Self.previewLineLimit
-        let actionInk = onAccent ? Theme.onUserBubble : Theme.brandInk
+        let actionInk = Theme.brandInk
         #endif
 
         VStack(alignment: .leading, spacing: 0) {
@@ -639,6 +639,9 @@ struct DiffBlockView: View {
     #endif
 
     let file: DiffFile
+    #if os(iOS)
+    var scrollsVertically = true
+    #endif
     var note: String? = nil
     var fontSize: CGFloat = 13.5
     #if os(macOS)
@@ -748,7 +751,7 @@ struct DiffBlockView: View {
         let isLong = totalVisible > Self.previewRowLimit
         let canCollapse = (isLong && activeLimit > Self.previewRowLimit) || !activeOpened.isEmpty
         #else
-        let isLong = visibleRowCount > 18
+        let isLong = scrollsVertically && visibleRowCount > 18
         #endif
 
         VStack(alignment: .leading, spacing: 0) {

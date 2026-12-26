@@ -557,9 +557,9 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseInk = platformColor(ink)
-        let linkColor = platformColor(onAccent ? Theme.onUserBubble : Theme.brandInk)
-        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.16) : Theme.wash)
-        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.18) : Theme.brandSoft)
+        let linkColor = platformColor(Theme.brandInk)
+        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.wash)
+        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.12) : Theme.brandSoft)
         appendInlines(
             nodes,
             to: result,
@@ -680,10 +680,19 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
         let result = NSMutableAttributedString()
         let baseInk = platformColor(ink)
         let markerColor = platformColor(onAccent ? ink.opacity(0.78) : Theme.muted)
-        let linkColor = platformColor(onAccent ? Theme.onUserBubble : Theme.brandInk)
-        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.16) : Theme.wash)
-        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.18) : Theme.brandSoft)
+        let linkColor = platformColor(Theme.brandInk)
+        let codeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.wash)
+        let fileCodeBg = platformColor(onAccent ? Theme.onUserBubble.opacity(0.12) : Theme.brandSoft)
         let blockGap: CGFloat = inList ? fontSize * 0.42 : fontSize * 0.72
+
+        func appendParagraphBreak() {
+            guard result.length > 0 else { return }
+            let tail = result.attributes(at: result.length - 1, effectiveRange: nil)
+            var attrs: [NSAttributedString.Key: Any] = [:]
+            if let font = tail[.font] { attrs[.font] = font }
+            if let style = tail[.paragraphStyle] { attrs[.paragraphStyle] = style }
+            result.append(NSAttributedString(string: "\n", attributes: attrs))
+        }
 
         func appendProseBlock(
             _ block: ChatBlock,
@@ -694,7 +703,7 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
         ) {
             switch block {
             case .paragraph(let content):
-                if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
+                appendParagraphBreak()
                 let start = result.length
                 appendInlines(
                     content, to: result, size: fontSize, bold: false, boldWeight: .semibold, italic: false,
@@ -709,7 +718,7 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
                 applyParagraphStyle(style, to: result, from: start)
 
             case .literal(let text):
-                if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
+                appendParagraphBreak()
                 let start = result.length
                 result.append(NSAttributedString(
                     string: text,
@@ -741,7 +750,7 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
                     default: fontSize * 0.85
                     }
                 }
-                if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
+                appendParagraphBreak()
                 let start = result.length
                 appendInlines(
                     content, to: result, size: headingSize, bold: true, boldWeight: .semibold, italic: false,
@@ -794,7 +803,7 @@ struct AgentCoordinateHostBridge: UIViewRepresentable {
                             continue
                         }
 
-                        if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
+                        appendParagraphBreak()
                         let start = result.length
                         if childIdx == 0 {
                             result.append(NSAttributedString(
@@ -1025,7 +1034,7 @@ private struct AgentPinLayout: Identifiable, Equatable {
 }
 
 /// Scratch TextKit 1 measurer for `sizeThatFits` so SwiftUI layout queries never mutate live text view state.
-@MainActor private enum AgentTextMeasurer {
+@MainActor enum AgentTextMeasurer {
     private static let storage = NSTextStorage()
     private static let layoutManager: NSLayoutManager = {
         let lm = NSLayoutManager()
@@ -1039,8 +1048,22 @@ private struct AgentPinLayout: Identifiable, Equatable {
         return tc
     }()
 
+    private static func measuredHeight(used: CGRect) -> CGFloat {
+        var maxY = max(used.height, used.maxY)
+        let extra = layoutManager.extraLineFragmentRect
+        if extra.height > 0 {
+            maxY = max(maxY, extra.maxY)
+        }
+        return max(1, ceil(maxY))
+    }
+
     static func measure(_ attributed: NSAttributedString, proposedWidth: CGFloat?, hug: Bool) -> CGSize {
-        guard attributed.length > 0 else { return CGSize(width: 0, height: 1) }
+        guard attributed.length > 0 else {
+            if !hug, let width = proposedWidth, width.isFinite, width > 1 {
+                return CGSize(width: width, height: 1)
+            }
+            return CGSize(width: 0, height: 1)
+        }
         storage.setAttributedString(attributed)
         if hug {
             container.size = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -1051,20 +1074,20 @@ private struct AgentPinLayout: Identifiable, Equatable {
                 container.size = CGSize(width: maxW, height: CGFloat.greatestFiniteMagnitude)
                 layoutManager.ensureLayout(for: container)
                 let wrapped = layoutManager.usedRect(for: container)
-                return CGSize(width: maxW, height: max(1, ceil(max(wrapped.height, wrapped.maxY))))
+                return CGSize(width: maxW, height: measuredHeight(used: wrapped))
             }
-            return CGSize(width: max(1, natW), height: max(1, ceil(max(natural.height, natural.maxY))))
+            return CGSize(width: max(1, natW), height: measuredHeight(used: natural))
         }
         if let width = proposedWidth, width.isFinite, width > 1 {
             container.size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
             layoutManager.ensureLayout(for: container)
             let used = layoutManager.usedRect(for: container)
-            return CGSize(width: width, height: max(1, ceil(max(used.height, used.maxY))))
+            return CGSize(width: width, height: measuredHeight(used: used))
         }
         container.size = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
-        return CGSize(width: max(1, ceil(used.width)), height: max(1, ceil(max(used.height, used.maxY))))
+        return CGSize(width: max(1, ceil(used.width)), height: measuredHeight(used: used))
     }
 }
 
@@ -1630,6 +1653,9 @@ private final class SelectableMessageUITextView: UITextView {
     var onDidLayout: (() -> Void)?
 
     override func layoutSubviews() {
+        if bounds.width > 1, abs(textContainer.size.width - bounds.width) > 0.25 {
+            textContainer.size = CGSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
+        }
         super.layoutSubviews()
         onDidLayout?()
     }
@@ -1668,6 +1694,7 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
         view.isScrollEnabled = false
         view.backgroundColor = .clear
         view.textContainerInset = .zero
+        view.contentInsetAdjustmentBehavior = .never
         view.dataDetectorTypes = []
         view.linkTextAttributes = [:]
         view.adjustsFontForContentSizeCategory = false
@@ -1780,6 +1807,9 @@ private struct AgentSelectableTextRepresentable: UIViewRepresentable {
             sizes.removeAll(keepingCapacity: true)
 
             view.textStorage.setAttributedString(display)
+            if view.bounds.width > 1 {
+                view.textContainer.size = CGSize(width: view.bounds.width, height: CGFloat.greatestFiniteMagnitude)
+            }
             view.invalidateIntrinsicContentSize()
             if preservedSelection.length > 0, NSMaxRange(preservedSelection) <= display.length {
                 view.selectedRange = preservedSelection
@@ -1986,6 +2016,7 @@ struct AgentSelectionFloatingOverlay: View {
     var onDeleteNote: ((String) -> Void)?
     var onOpenSide: ((String) -> Void)?
     var onQuote: ((_ messageID: String, _ text: String) -> Void)?
+    var bottomSafeInset: CGFloat = 0
 
     @FocusState private var noteFieldFocused: Bool
     @State private var menuSize: CGSize = .zero
@@ -1996,7 +2027,7 @@ struct AgentSelectionFloatingOverlay: View {
     var body: some View {
         GeometryReader { geo in
             let containerW = geo.size.width
-            let containerH = geo.size.height
+            let containerH = max(0, geo.size.height - bottomSafeInset)
 
             ZStack(alignment: .topLeading) {
                 if let editing = coordinator.editingNote {
@@ -2192,8 +2223,8 @@ struct AgentSelectionFloatingOverlay: View {
             Button(action: commitSave) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .bold))
-                    .foregroundStyle(canSave ? Theme.onInk : Theme.nexAgentMuted)
-                    .frame(width: 30, height: 30)
+                    .foregroundStyle(canSave ? Theme.primaryForeground : Theme.nexAgentMuted)
+                    .frame(width: 30, height: 30).hitSlop()
                     .background(canSave ? Theme.nexAgentSolid : Theme.nexAgentInset, in: Circle())
             }
             .buttonStyle(.plain)
@@ -2295,7 +2326,7 @@ private struct AgentSelectionDeleteButton: View {
                 .foregroundStyle(hovered ? Theme.danger : Theme.nexAgentMuted)
                 .frame(width: 30, height: 30)
                 .background(hovered ? Theme.danger.opacity(0.10) : .clear, in: Circle())
-                .contentShape(Circle())
+                .contentShape(Circle()).hitSlop()
         }
         .buttonStyle(.plain)
         .accessibilityLabel("删除注释")

@@ -17,14 +17,15 @@ public enum FailureText {
 
     public static func message(_ value: String, fallback: String = "任务未能完成，请稍后再试。") -> String {
         let text = String(value.prefix(4096)).trimmingCharacters(in: .whitespacesAndNewlines)
-        if matches(text, #"service_unavailable_error|overloaded|server (?:is )?busy|temporarily unavailable|\b529\b"#) { return "模型服务暂时繁忙，请稍后再试。" }
+        if matches(text, #"service_unavailable_error|overloaded|server (?:is )?busy|temporarily unavailable|internal server error|bad gateway|service unavailable|\b529\b"#) { return "模型服务暂时繁忙，请稍后再试。" }
         if matches(text, #"insufficient_quota|usage limit reached|insufficient[_ ](?:balance|credits)|billing_error|credit balance is too low"#) { return "模型服务额度不足，请检查账户余额或更换模型。" }
         if matches(text, #"rate[_ -]?limit|too many requests|\b429\b"#) { return "请求太频繁，请稍后再试。" }
         if matches(text, #"context_length_exceeded|context window exceeded|prompt is too long|maximum context length"#) { return "内容超出模型上下文长度，请缩短内容后重试。" }
         if matches(text, #"authentication_error|invalid[_ ]api[_ ]key|permission_error|incorrect api key"#) { return "模型服务鉴权失败，请检查密钥和模型权限。" }
         if matches(text, #"模型服务返回 404|model_not_found|model .*does not exist"#) { return "找不到模型，请检查模型名称和服务地址。" }
-        if matches(text, #"模型服务连接超时|timeout|timed out|ETIMEDOUT|\b(?:408|504)\b"#) { return "服务响应超时，请稍后重试" }
-        if matches(text, #"^模型服务(?:连接失败|域名解析失败|TLS |服务拒绝连接|连接被服务端中断|请求端口)|\b5\d\d\b\s*:?\s*\{|ECONN(?:RESET|REFUSED)|ENOTFOUND|socket hang up"#) { return "模型连接异常" }
+        if matches(text, #"模型服务连接超时|gateway timeout|timeout|timed out|ETIMEDOUT|\b(?:408|504)\b"#) { return "服务响应超时，请稍后重试" }
+        if matches(text, #"^模型服务(?:连接失败|域名解析失败|TLS |服务拒绝连接|连接被服务端中断|请求端口)|\b5\d\d\b\s*:?\s*\{|ECONN(?:RESET|REFUSED|ABORTED)|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|connection (?:error|reset|closed|lost|refused)|premature close|stream disconnected|fetch failed|\bterminated\b"#) { return "模型连接异常" }
+        if matches(text, #"failed to fetch|networkerror|network request failed|load failed"#) { return "网络连接失败，请检查网络后重试" }
         if text == "[已遗忘]" { return text }
         guard !technical(text), matches(text, #"[\u3400-\u9fff]"#),
               !matches(text, #"^(?:\d{3}\b|(?:api )?error\b|data:)"#) else { return fallback }

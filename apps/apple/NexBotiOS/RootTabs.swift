@@ -62,7 +62,7 @@ struct PhoneWorkspaceSwitch: View {
                 }
                 .overlay(alignment: .topTrailing) {
                     if count > 0 && !selected {
-                        Circle().fill(Theme.danger).frame(width: 8, height: 8)
+                        Circle().fill(tab == .agent ? Theme.approval : Theme.brand).frame(width: 8, height: 8)
                             .overlay(Circle().stroke(Theme.secondary, lineWidth: 1.5))
                             .offset(x: 1)
                     }
@@ -135,10 +135,10 @@ struct RootSidebarModeSwitch: View {
                 if count > 0 {
                     Text(badgeText(count))
                         .font(Theme.font(11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Theme.onInk)
+                        .foregroundStyle(mode == .agent ? Theme.approval : Theme.primaryForeground)
                         .frame(minWidth: 18, minHeight: 18)
                         .padding(.horizontal, count > 9 ? 5 : 0)
-                        .background(Theme.brand, in: Capsule())
+                        .background(mode == .agent ? .clear : Theme.primary, in: Capsule())
                 }
             }
             .padding(.horizontal, 8)
@@ -152,4 +152,47 @@ struct RootSidebarModeSwitch: View {
 private func rootTabAccessibilityLabel(_ tab: Navigation.RootTab, badge: Int) -> String {
     guard badge > 0 else { return tab.rawValue }
     return "\(tab.rawValue)，\(badge) 项待处理"
+}
+
+/// The menu is a sibling of the chat's hit targets. No dimming view intercepts
+/// the first tap on a message or the composer, and the transcript stays in place.
+struct PhoneAssistantMenu: ViewModifier {
+    let workspace: WorkspaceStore
+    let botID: String
+    let nav: Navigation?
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .simultaneousGesture(TapGesture().onEnded { isPresented = false },
+                                 including: isPresented ? .all : .subviews)
+            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { _ in
+                if isPresented { isPresented = false }
+            }, including: isPresented ? .all : .subviews)
+            .overlay(alignment: .top) {
+                if let nav, isPresented {
+                    GeometryReader { proxy in
+                        let count = workspace.bots.count
+                        let rows = count > 6 ? 5 : max(1, count)
+                        let height = CGFloat(rows) * 48 + (count > 6 ? 62 : 8)
+                        let width: CGFloat = count > 6 ? 248 : 200
+                        AssistantSwitcher(workspace: workspace, selectedID: botID, compact: true) { id in
+                            isPresented = false
+                            if id != botID { nav.openChat(id) }
+                        }
+                        .frame(width: min(width, max(0, proxy.size.width - 24)),
+                               height: min(height, max(0, proxy.size.height - 16)))
+                        .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 16))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.border).allowsHitTesting(false) }
+                        .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+                        .accessibilityAction(.escape) { isPresented = false }
+                        .padding(.top, 5)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .onDisappear { isPresented = false }
+            .onChange(of: botID) { isPresented = false }
+    }
 }

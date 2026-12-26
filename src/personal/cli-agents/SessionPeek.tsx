@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { Network, Pin, X } from "lucide-react";
 import {
   isInterruptRecord,
+  stripLeadingMemoryContext,
   summarizeUserMessage,
   unwrapPastedContent,
   type CliItem,
@@ -75,7 +76,7 @@ export function extractPeekMessages(items: readonly CliItem[]): PeekMessages {
     const item = items[i]!;
     if (lastUser === null && item.kind === "user") {
       if (!isInterruptRecord(item.text) && !parseTeamCard(item.text)) {
-        const unwrapped = unwrapPastedContent(item.text);
+        const unwrapped = stripLeadingMemoryContext(unwrapPastedContent(item.text));
         const media = parseMessageMedia(unwrapped, true);
         const raw = summarizeUserMessage(media.images.length ? media.text : unwrapped);
         const line = raw.replace(/\s+/g, " ").trim()
@@ -301,15 +302,18 @@ export function SessionPeek({
 
   // Dismiss on Escape or clicking outside (ignoring the anchor so re-trigger toggles cleanly).
   useEffect(() => {
+    // Android back may dispatch Escape or click a close button in a dialog above this peek.
+    const abovePeek = (target: EventTarget | null) => target instanceof Element &&
+      target.closest("dialog[open], [popover], .nb-select-trigger[aria-expanded=true], .modal-backdrop, .na-acc-backdrop, .image-lightbox, .html-preview-overlay");
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented || abovePeek(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
       close(true);
     };
     const onOutside = (event: Event) => {
       const target = event.target as Node | null;
-      if (!target) return;
+      if (!target || abovePeek(target)) return;
       if (panelRef.current?.contains(target)) return;
       if (anchor?.contains(target)) return;
       if (event.type === "click" && closedByPointerDown.current) {

@@ -30,12 +30,12 @@ struct ConversationActionButtonStyle: ButtonStyle {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         let pressed = configuration.isPressed && enabled
         let background: Color = switch tone {
-        case .ink: Theme.ink
+        case .ink: Theme.primary
         case .light: pressed ? Theme.wash : .clear
         case .dark: pressed ? Theme.wash : .clear
         }
         let foreground: Color = switch tone {
-        case .ink: Theme.onInk
+        case .ink: Theme.primaryForeground
         case .light: Theme.foreground
         case .dark: pressed ? Theme.foreground : Theme.muted
         }

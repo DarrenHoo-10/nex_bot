@@ -14,7 +14,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(
 
 // A restored fake terminal and an isolated rollout. No real CLI, daemon,
 // user configuration, personal hooks or external service.
-async function fixture(labelled: boolean, codexInputReadyMs = 600) {
+async function fixture(labelled: boolean, codexInputReadyMs = 600, codexReceiptMs = 100) {
   const root = mkdtempSync(path.join(os.tmpdir(), "cli-codex-fallback-"));
   const home = path.join(root, "codex");
   const day = new Date().toISOString().slice(0, 10).split("-");
@@ -22,22 +22,18 @@ async function fixture(labelled: boolean, codexInputReadyMs = 600) {
   mkdirSync(folder, { recursive: true });
   const file = path.join(folder, `rollout-${day.join("-")}T00-00-00-${id}.jsonl`);
   writeFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), type: "session_meta", payload: { id, cwd: root, source: "cli", cli_version: "0.177.3" } }) + "\n");
-  const record = (message: string) => appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "user_message", thread_id: id, message } }) + "\n");
+  const event = (payload: object) => appendFileSync(file, JSON.stringify({ type: "event_msg", payload }) + "\n");
+  const record = (message: string) => event({ type: "user_message", thread_id: id, message });
   const hc = new FakeHc();
-  const { address } = await hc.run({ cwd: root, argv: [path.join(root, "codex.exe"), "resume", id], labels: {
-    nexbot: "1", "nexbot.engine": "codex", "nexbot.native": id, "nexbot.codex-home": home, "nexbot.codex-version": "0.177.3",
-    ...(labelled ? { "nexbot.codex-first-input": "1" } : {}),
-  } });
-  const terminal = hc.terminals.get(address)!;
-  terminal.screen = empty;
-  terminal.status = { state: "idle", app: "codex" };
-  const fallback = vi.fn(async () => false);
+  if (labelled) hc.onRun = terminal => { terminal.labels["nexbot.codex-first-input"] = "1"; };
+  const fallback = vi.fn(async (_target: unknown, _check: () => Promise<number>) => false);
   const bridge = new CliAgentBridge({
     dir: root, hc, binary: null, homedir: root, claudeDirs: [path.join(root, "claude")], codexHomes: [home],
     env: { CODEX_HOME: home, ANTIGRAVITY_CLI_CONFIG_DIR: path.join(root, "agy") },
-    pluginDir: null, screenPromptMs: 0, hibernate: false, resolveCli: async () => null,
+    pluginDir: null, screenPromptMs: 0, hibernate: false, resolveCli: async () => path.join(root, "codex.exe"),
+    cliVersion: async () => "codex-cli 0.177.3", codexHasNoDaemonFlag: async () => true,
     discovery: { codex: { writer: () => "no" }, coalesceMs: 0 }, codexDaemon: { detect: async () => false },
-    managedCodexQueue: fallback, codexQueueEmpty: async () => false, codexInputReadyMs, codexReceiptMs: 100,
+    managedCodexQueue: fallback, codexQueueEmpty: async () => false, codexInputReadyMs, codexReceiptMs,
     systemProxy: async () => ({}), endProcess: async pid => hc.killPid(pid),
   });
   cleanups.push(async () => { await bridge.detach(); rmSync(root, { recursive: true, force: true }); });
@@ -45,18 +41,28 @@ async function fixture(labelled: boolean, codexInputReadyMs = 600) {
   await bridge.prepare();
   bridge.setScope("https://core.test", "fixture");
   bridge.link({ json(message) { if (message.type === "cli.reply") replies.push(message); return true; }, binary: () => true });
+  // A scanned terminal cannot accept input. Use the actual launch path to establish ownership.
+  await vi.waitFor(() => expect(bridge.sessions().some(row => row.nativeId === id)).toBe(true));
+  bridge.handle({ type: "cli.op", opId: "resume", op: "continue", args: { ref: `codex:${id}` }, deadlineMs: 10_000 });
+  await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 3000 });
+  const resumed = replies.shift()!;
+  expect(resumed.ok).toBe(true);
+  const address = (resumed.result as { terminal: string }).terminal;
+  const terminal = hc.terminals.get(address)!;
+  terminal.screen = empty;
+  terminal.status = { state: "idle", app: "codex" };
   await vi.waitFor(() => expect(bridge.sessions().some(row => row.terminal === address)).toBe(true), { timeout: 3000 });
   const call = async (opId: string, text: string, clientMessageId?: string) => {
     bridge.handle({ type: "cli.op", opId, op: "send", args: { ref: `codex:${id}`, text, ...(clientMessageId ? { clientMessageId } : {}) }, deadlineMs: 10_000 });
-    await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 3000 });
-    return replies.shift()!;
+    await vi.waitFor(() => expect(replies.some(reply => reply.opId === opId)).toBe(true), { timeout: 3000 });
+    return replies.splice(replies.findIndex(reply => reply.opId === opId), 1)[0]!;
   };
   const interrupt = async (opId: string) => {
     bridge.handle({ type: "cli.op", opId, op: "interrupt", args: { ref: `codex:${id}` }, deadlineMs: 10_000 });
     await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 3000 });
     return replies.shift()!;
   };
-  return { hc, terminal, call, interrupt, record, fallback, bridge };
+  return { hc, terminal, call, interrupt, record, event, replies, fallback, bridge };
 }
 
 describe("managed Codex terminal fallback", () => {
@@ -119,18 +125,13 @@ describe("managed Codex terminal fallback", () => {
     expect(terminal.sent).toEqual([{ terminal: terminal.address, text: "review task", if: "idle" }]);
   });
 
-  it("sends once when Codex is idle but the terminal screen is still repainting", async () => {
-    const { hc, terminal, call, record } = await fixture(true);
-    const guarded = hc.sendGuarded.bind(hc);
-    hc.sendGuarded = async (params, options) => {
-      const result = await guarded(params, options);
-      record(params.text);
-      return result;
-    };
+  it("refuses incomplete frames without pasting or pressing Enter", async () => {
+    const { hc, terminal, call } = await fixture(true);
     const read = hc.read.bind(hc);
     hc.read = async address => ({ ...(await read(address)), complete: false });
-    expect(await call("refreshing", "send while repainting")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
-    expect(terminal.sent).toHaveLength(1);
+    expect(await call("refreshing", "send while repainting")).toMatchObject({ ok: false, error: { code: "read_only" } });
+    expect(terminal.sent).toHaveLength(0);
+    expect(terminal.pressed).toHaveLength(0);
   });
 
   it("replays the durable client receipt instead of pasting a duplicate after a lost op reply", async () => {
@@ -141,13 +142,19 @@ describe("managed Codex terminal fallback", () => {
       record(params.text);
       return result;
     };
-    const first = await call("first-op", "same client message", "client-message-1");
+    const [first, simultaneous] = await Promise.all([
+      call("first-op", "same client message", "client-message-1"),
+      call("parallel-op", "same client message", "client-message-1"),
+    ]);
+    expect(first).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
+    expect(simultaneous).toEqual({ ...first, opId: "parallel-op" });
     const retry = await call("retry-op", "same client message", "client-message-1");
-    expect(retry).toEqual(first);
+    expect(retry).toEqual({ ...first, opId: "retry-op" });
+    expect(await call("wrong-op", "different", "client-message-1")).toMatchObject({ ok: false, error: { code: "conflict" } });
     expect(terminal.sent).toHaveLength(1);
   });
 
-  it("continues after an acknowledged interrupt when the queue probe cannot confirm empty", async () => {
+  it("keeps a follow-up unsent after interruption when the native queue still has work", async () => {
     const { hc, terminal, call, interrupt, record } = await fixture(true);
     const guarded = hc.sendGuarded.bind(hc);
     hc.sendGuarded = async (params, options) => {
@@ -158,7 +165,96 @@ describe("managed Codex terminal fallback", () => {
 
     expect(await call("initial", "first")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
     expect(await interrupt("stop")).toMatchObject({ ok: true, result: { outcome: "interrupted" } });
+    expect(await call("follow-up", "continue")).toMatchObject({ ok: false, error: { code: "read_only" } });
+    expect(terminal.sent.map((entry) => entry.text)).toEqual(["first"]);
+  });
+
+  it("presses Enter again when a single-line message stays in the input box after Stop", async () => {
+    const { hc, terminal, call, interrupt, record } = await fixture(true, 600, 2000);
+    expect(await interrupt("stop")).toMatchObject({ ok: true });
+    terminal.turn = 3;
+    hc.onSend = (_terminal, params) => { terminal.screen = `› ${params.text}\n  ? for shortcuts`; };
+    hc.onKeys = () => { terminal.screen = empty; record("continue here"); };
+    expect(await call("follow-up", "continue here")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
+    expect(terminal.sent).toHaveLength(1);
+    expect(terminal.pressed).toEqual(["enter"]);
+  });
+
+  it("retries a send that herdr-core refused before typing while Codex was leaving the stopped turn", async () => {
+    const { hc, terminal, call, interrupt, record } = await fixture(true, 3000);
+    expect(await interrupt("stop")).toMatchObject({ ok: true });
+    const guarded = hc.sendGuarded.bind(hc);
+    let attempts = 0;
+    hc.sendGuarded = async (params, options) => {
+      if (++attempts === 1) {
+        await options?.beforeSend?.();
+        throw new HcError("status_mismatch", "the terminal is working", "nothing was typed");
+      }
+      const result = await guarded(params, options);
+      record(params.text);
+      return result;
+    };
     expect(await call("follow-up", "continue")).toMatchObject({ ok: true, result: { delivery: "confirmed" } });
-    expect(terminal.sent.map((entry) => entry.text)).toEqual(["first", "continue"]);
+    expect(attempts).toBe(2);
+    expect(terminal.sent).toHaveLength(1);
+  });
+
+  it("does not press Esc for a Stop that arrives after the turn ended", async () => {
+    const { terminal, interrupt, record, event } = await fixture(true);
+    event({ type: "task_started", turn_id: "one" });
+    record("first");
+    event({ type: "task_complete", turn_id: "one" });
+    expect(await interrupt("late-stop")).toMatchObject({ ok: true, result: { outcome: "stopped" } });
+    expect(terminal.interrupts).toBe(0);
+  });
+
+  it("waits for a message in Codex's own queue to start before it reports a Stop", async () => {
+    const { terminal, call, event, record, replies, bridge, fallback } = await fixture(true);
+    fallback.mockImplementation(async (_target, check) => { await check(); return true; });
+    event({ type: "task_started", turn_id: "one" });
+    event({ type: "task_complete", turn_id: "one" });
+    expect(await call("queued", "go on")).toMatchObject({ ok: true, result: { nativeQueued: true } });
+    bridge.handle({ type: "cli.op", opId: "stop", op: "interrupt", args: { ref: `codex:${id}` }, deadlineMs: 10_000 });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(replies).toEqual([]);
+    expect(terminal.interrupts).toBe(0);
+    event({ type: "task_started", turn_id: "two" });
+    record("go on");
+    await vi.waitFor(() => expect(replies.find(reply => reply.opId === "stop")).toMatchObject({ ok: true, result: { outcome: "interrupted" } }), { timeout: 3000 });
+    expect(terminal.interrupts).toBe(1);
+  });
+
+  it("does not claim a Stop for a queued message that never started", async () => {
+    const { terminal, call, event, replies, bridge, fallback } = await fixture(true);
+    fallback.mockImplementation(async (_target, check) => { await check(); return true; });
+    event({ type: "task_started", turn_id: "one" });
+    event({ type: "task_complete", turn_id: "one" });
+    await call("queued", "go on");
+    bridge.handle({ type: "cli.op", opId: "stop", op: "interrupt", args: { ref: `codex:${id}` }, deadlineMs: 2500 });
+    await vi.waitFor(() => expect(replies.find(reply => reply.opId === "stop")).toMatchObject({ ok: false, error: { code: "busy" } }), { timeout: 3000 });
+    expect(terminal.interrupts).toBe(0);
+  });
+
+  it("still presses Esc when Stop cuts into a send the transcript does not show yet", async () => {
+    const { hc, terminal, event, replies, bridge } = await fixture(true, 3000);
+    event({ type: "task_started", turn_id: "one" });
+    event({ type: "task_complete", turn_id: "one" });
+    const guarded = hc.sendGuarded.bind(hc);
+    let typed = false;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    hc.sendGuarded = async (params, options) => {
+      const result = await guarded(params, options);
+      typed = true;
+      await held;
+      return result;
+    };
+    const ref = `codex:${id}` as const;
+    bridge.handle({ type: "cli.op", opId: "sending", op: "send", args: { ref, text: "go on" }, deadlineMs: 10_000 });
+    await vi.waitFor(() => expect(typed).toBe(true), { timeout: 3000 });
+    bridge.handle({ type: "cli.op", opId: "stop", op: "interrupt", args: { ref }, deadlineMs: 10_000 });
+    release();
+    await vi.waitFor(() => expect(replies.find(reply => reply.opId === "stop")).toMatchObject({ ok: true, result: { outcome: "interrupted" } }), { timeout: 3000 });
+    expect(terminal.interrupts).toBe(1);
   });
 });

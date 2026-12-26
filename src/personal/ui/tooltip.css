@@ -21,7 +21,7 @@
   animation: nb-tooltip-in 120ms ease-out;
 }
 .nb-tooltip[data-dark="1"] {
-  --nb-tooltip-bg: #f2f2ef;
+  --nb-tooltip-bg: #f1f2f4;
   --nb-tooltip-fg: #0d0d0d;
 }
 @keyframes nb-tooltip-in {

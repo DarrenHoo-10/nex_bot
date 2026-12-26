@@ -1,6 +1,6 @@
 import { userErrorText } from "../../lib/http-errors";
 import { copyText } from "../../lib/copy-text";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowUp, Copy, MessageSquarePlus, MessageSquareText, Trash2 } from "lucide-react";
 import type { Note } from "./WorkbenchReview";
@@ -41,6 +41,44 @@ function samePins(a: readonly PinLayout[], b: readonly PinLayout[]): boolean {
 const SHARED_HIGHLIGHT_NAME = "na-annotation";
 const sharedHighlightRanges = new Map<string, Range[]>();
 
+const selectionHandlers = new WeakMap<Element, () => void>();
+let selectionListenerCount = 0;
+let selectionFrame = 0;
+
+function onDocumentSelectionChange(): void {
+  if (selectionFrame) cancelAnimationFrame(selectionFrame);
+  selectionFrame = requestAnimationFrame(() => {
+    selectionFrame = 0;
+    const selection = document.getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
+    const startNode = range.startContainer;
+    const element = startNode instanceof Element ? startNode : startNode.parentElement;
+    const host = element?.closest("[data-na-annotated-content]");
+    if (!host || !host.contains(range.endContainer)) return;
+    selectionHandlers.get(host)?.();
+  });
+}
+
+function registerSelectionHandler(el: Element, handler: () => void): () => void {
+  selectionHandlers.set(el, handler);
+  if (selectionListenerCount === 0) {
+    document.addEventListener("selectionchange", onDocumentSelectionChange);
+  }
+  selectionListenerCount += 1;
+  return () => {
+    selectionHandlers.delete(el);
+    selectionListenerCount = Math.max(0, selectionListenerCount - 1);
+    if (selectionListenerCount === 0) {
+      if (selectionFrame) {
+        cancelAnimationFrame(selectionFrame);
+        selectionFrame = 0;
+      }
+      document.removeEventListener("selectionchange", onDocumentSelectionChange);
+    }
+  };
+}
+
 function syncSharedHighlight(ownerKey: string, ranges: Range[]): void {
   if (!globalThis.CSS?.highlights || typeof Highlight === "undefined") return;
   if (ranges.length) sharedHighlightRanges.set(ownerKey, ranges);
@@ -57,7 +95,7 @@ function syncSharedHighlight(ownerKey: string, ranges: Range[]): void {
   else CSS.highlights.delete(SHARED_HIGHLIGHT_NAME);
 }
 
-export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onSide?(quote: string, message: string): Promise<void>; id: string; notes: Note[]; onNotes(next: Note[]): void; children: ReactNode }) {
+export function AnnotatedMessage({ id, notes, onNotes, onSide, disabled = false, children }: { onSide?(quote: string, message: string): Promise<void>; id: string; notes: Note[]; onNotes(next: Note[]): void; disabled?: boolean; children: ReactNode }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const [edit, setEdit] = useState<EditState | null>(null);
@@ -65,11 +103,20 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [pins, setPins] = useState<PinLayout[]>([]);
+  const draggingRef = useRef(false);
+  const lastPointerTypeRef = useRef("");
+  const writingRef = useRef(false);
+  writingRef.current = Boolean(edit?.writing);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  useEffect(() => {
+    if (disabled) setEdit(null);
+  }, [disabled]);
   const own = useMemo(() => notes.filter((n) => n.message === id), [notes, id]);
   const indexById = useMemo(() => (own.length ? new Map(notes.map((n, index) => [n.id, index + 1])) : null), [notes, own.length]);
   const draftNote = edit?.writing && edit.note.message === id && !own.some((n) => n.id === edit.note.id) ? edit.note : null;
   const highlightOwner = useId();
-  const hasActiveNotes = own.length > 0 || draftNote !== null;
+  const hasActiveNotes = !disabled && (own.length > 0 || draftNote !== null);
 
   useEffect(() => {
     if (!hasActiveNotes) {
@@ -145,6 +192,7 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
   }, [hasActiveNotes, highlightOwner, id, own, draftNote, indexById, notes.length]);
 
   function select() {
+    if (disabledRef.current) return;
     const s = getSelection();
     const el = content.current;
     if (!el || !s?.rangeCount || s.isCollapsed) return;
@@ -179,6 +227,14 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
   }
 
   const editor = useRef<HTMLDivElement>(null);
+  const menuVisible = !disabled && edit?.writing === false;
+  useLayoutEffect(() => {
+    if (!menuVisible || document.documentElement.dataset.platform !== "android") return;
+    const notify = (visible: boolean) => window.dispatchEvent(new CustomEvent("nex-android-message-menu", { detail: visible }));
+    notify(true);
+    return () => { notify(false); };
+  }, [menuVisible]);
+
   useEffect(() => {
     if (!edit) return;
     const outside = (event: Event) => {
@@ -200,17 +256,25 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       if (
         !content.current?.contains(range.startContainer)
         || !content.current.contains(range.endContainer)
-        || range.toString() !== edit.note.quote
       ) {
         setEdit(null);
+        return;
+      }
+      if (range.toString() !== edit.note.quote) {
+        if (draggingRef.current) setEdit(null);
+        else selectRef.current();
       }
     };
+    const dismissMenu = () => setEdit(null);
+    const scrollHost = rootRef.current?.closest(".transcript, .cli-transcript");
     document.addEventListener("keydown", escape);
     document.addEventListener("pointerdown", outside, true);
     // The selection menu opens on mouseup, just before the same gesture's click.
     if (edit.writing) document.addEventListener("click", outside, true);
     else {
       document.addEventListener("selectionchange", selectionChanged);
+      scrollHost?.addEventListener("scroll", dismissMenu, { passive: true });
+      window.addEventListener("resize", dismissMenu);
       selectionChanged();
     }
     return () => {
@@ -218,6 +282,8 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("click", outside, true);
       document.removeEventListener("selectionchange", selectionChanged);
+      scrollHost?.removeEventListener("scroll", dismissMenu);
+      window.removeEventListener("resize", dismissMenu);
     };
   }, [edit]);
 
@@ -284,9 +350,37 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
   const dragCleanup = useRef<(() => void) | null>(null);
   const selectRef = useRef(select);
   selectRef.current = select;
+  const startDrag = () => {
+    dragCleanup.current?.();
+    draggingRef.current = true;
+    setEdit((current) => (current && !current.writing ? null : current));
+    const finish = () => {
+      dragCleanup.current?.();
+      dragCleanup.current = null;
+      draggingRef.current = false;
+      selectRef.current();
+    };
+    window.addEventListener("mouseup", finish, { once: true });
+    window.addEventListener("pointerup", finish, { once: true });
+    window.addEventListener("pointercancel", finish, { once: true });
+    dragCleanup.current = () => {
+      window.removeEventListener("mouseup", finish);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  };
+  useEffect(() => {
+    const el = content.current;
+    if (!el || disabled) return;
+    return registerSelectionHandler(el, () => {
+      if (disabledRef.current || draggingRef.current || writingRef.current) return;
+      selectRef.current();
+    });
+  }, [disabled]);
   useEffect(() => () => {
     dragCleanup.current?.();
     dragCleanup.current = null;
+    draggingRef.current = false;
   }, []);
 
   const isExistingNote = edit ? own.some((n) => n.id === edit.note.id) : false;
@@ -295,22 +389,24 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
     <div ref={rootRef} className="na-annotated">
       <div
         ref={content}
+        data-na-annotated-content="1"
+        onPointerDown={(event) => {
+          lastPointerTypeRef.current = event.pointerType;
+          if (disabled || event.button !== 0 || event.pointerType === "touch") return;
+          startDrag();
+        }}
         onMouseDown={(event) => {
-          if (event.button !== 0) return;
-          dragCleanup.current?.();
-          const finish = () => {
-            dragCleanup.current = null;
-            selectRef.current();
-          };
-          window.addEventListener("mouseup", finish, { once: true });
-          dragCleanup.current = () => window.removeEventListener("mouseup", finish);
+          if (disabled || event.button !== 0 || lastPointerTypeRef.current === "touch" || draggingRef.current) return;
+          startDrag();
         }}
         onMouseUp={() => {
           dragCleanup.current?.();
           dragCleanup.current = null;
+          draggingRef.current = false;
           select();
         }}
         onContextMenu={(e) => {
+          if (disabled) return;
           const selection = getSelection();
           if (selection && selection.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).toString().trim()) {
             e.preventDefault();
@@ -320,7 +416,7 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       >
         {children}
       </div>
-      {pins.map((pin) => (
+      {!disabled && pins.map((pin) => (
         <button
           key={pin.note.id}
           type="button"

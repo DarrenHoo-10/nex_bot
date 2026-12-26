@@ -17,6 +17,7 @@ struct SettingsDevicesPane: View {
     @State private var localPending = false
     @State private var computerPending = false
     @State private var pendingDeleteID: String?
+    @State private var pendingWakeID: String?
     @State private var nodeError: String?
     @State private var listError = false
     @State private var actionError: String?
@@ -25,9 +26,19 @@ struct SettingsDevicesPane: View {
     private var state: WorkspaceState? { workspace.state }
     private var local: LocalDeviceState { device.state }
     private var devices: [ManagedDevice] { displayedDevices }
-    private var onlineCount: Int { devices.count }
+    private var onlineCount: Int { devices.filter(\.online).count }
+    private var sleepingCount: Int { devices.filter { !$0.online && $0.wakeable }.count }
     private var activeAgentCount: Int {
         devices.filter(\.isComputer).reduce(0) { $0 + $1.activeSessions }
+    }
+    private var localStatusMessage: String? {
+        guard local.available && !local.connected else { return nil }
+        let text = local.status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+    private var localStatusIsTransient: Bool {
+        guard let text = localStatusMessage else { return true }
+        return text == "正在连接此电脑" || text == "正在重新连接后台服务" || text == "等待系统解锁后连接" || text == "更新交接进行中，暂缓重连"
     }
 
     var body: some View {
@@ -39,6 +50,7 @@ struct SettingsDevicesPane: View {
                         if loaded && !listError && !devices.isEmpty {
                             DeviceSummaryBar(
                                 onlineCount: onlineCount,
+                                sleepingCount: sleepingCount,
                                 activeAgentCount: activeAgentCount
                             )
                         }
@@ -48,19 +60,27 @@ struct SettingsDevicesPane: View {
                         permissionBanner
                     }
 
+                    if device.canManageLaunchAgent {
+                        launchAgentRow
+                    }
+
                     if !devices.isEmpty {
                         DevicesUnifiedList(
                             devices: devices,
                             localDeviceID: local.deviceID,
                             hostDeviceID: state?.hostDeviceID,
                             pendingDeleteID: pendingDeleteID,
+                            pendingWakeID: pendingWakeID,
                             onDelete: { deleteTarget = $0 },
+                            onManageNexBot: { manageTarget = DeviceManageTarget(device: $0, tab: .nexbot) },
                             onManageHarnesses: { manageTarget = DeviceManageTarget(device: $0, tab: .harnesses) },
                             onManageAccounts: { manageTarget = DeviceManageTarget(device: $0, tab: .accounts) },
                             onRename: { target in
                                 renameDraft = target.name
                                 renameTarget = target
-                            }
+                            },
+                            onWake: { performWake($0) },
+                            onSleep: { performSleep($0) }
                         )
                     }
 
@@ -68,6 +88,12 @@ struct SettingsDevicesPane: View {
                         if !loaded { Text("正在加载…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
                         else if !listError && devices.isEmpty { Text("暂无在线设备").font(Theme.font(12)).foregroundStyle(Theme.muted) }
                         if listError { Text("设备列表加载失败").font(Theme.font(12)).foregroundStyle(Theme.danger) }
+                        if let localStatusMessage {
+                            Text(localStatusMessage)
+                                .font(Theme.font(12))
+                                .foregroundStyle(localStatusIsTransient ? Theme.muted : Theme.danger)
+                                .textSelection(.enabled)
+                        }
                         if let actionError { Text(actionError).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
                         ForEach(local.unknownCalls) { localUnknownCard($0) }
                         ForEach(state?.node?.unknownCalls ?? []) { unknownCallCard($0) }
@@ -87,7 +113,11 @@ struct SettingsDevicesPane: View {
                     client: workspace.client,
                     deviceId: did,
                     deviceName: target.device.name,
+                    platform: target.device.platform,
+                    osLabel: target.device.osLabel,
+                    online: target.device.online,
                     isCurrentDevice: target.device.isCurrent || (!local.deviceID.isEmpty && did == local.deviceID),
+                    initialNexBot: target.device.nexbot,
                     initialTab: target.tab
                 )
             }
@@ -151,6 +181,44 @@ struct SettingsDevicesPane: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: macOS Login Autostart (Stage 3 / R12: canonical default profile only, concise copy)
+
+    private var launchAgentRow: some View {
+        let status = device.launchAgentStatus
+        return HStack(spacing: 10) {
+            Text("登录时启动后台")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.foreground)
+            Text(status.label)
+                .font(.system(size: 12))
+                .foregroundStyle(status == .requiresApproval ? Theme.approval : Theme.muted)
+            Spacer()
+            switch status {
+            case .enabled:
+                MBButton(title: "关闭") {
+                    actionError = nil
+                    do { try device.disableLaunchAgent() } catch { actionError = mbFallbackMessage(error) }
+                }
+            case .requiresApproval:
+                MBButton(title: "打开登录项设置") { device.openLoginItemsSettings() }
+                MBButton(title: "关闭") {
+                    actionError = nil
+                    do { try device.disableLaunchAgent() } catch { actionError = mbFallbackMessage(error) }
+                }
+            case .notRegistered:
+                MBButton(title: "开启") {
+                    actionError = nil
+                    do { try device.enableLaunchAgent() } catch { actionError = mbFallbackMessage(error) }
+                }
+            case .notFound:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: Unknown calls
@@ -233,6 +301,7 @@ struct SettingsDevicesPane: View {
     private func poll() async {
         while !Task.isCancelled {
             device.refreshPermissions()
+            device.refreshLaunchAgentStatus()
             do { try await workspace.loadSessions(); listError = false; syncDevices() }
             catch { listError = true }
             loaded = true
@@ -261,6 +330,35 @@ struct SettingsDevicesPane: View {
         Task {
             do {
                 try await workspace.renameDevice(target, name: trimmed)
+                syncDevices()
+            } catch {
+                actionError = mbFallbackMessage(error)
+            }
+        }
+    }
+
+    private func performWake(_ target: ManagedDevice) {
+        pendingWakeID = target.id
+        actionError = nil
+        Task {
+            defer { pendingWakeID = nil }
+            do {
+                try await workspace.wakeDevice(target)
+                syncDevices()
+            } catch {
+                syncDevices()
+                actionError = mbFallbackMessage(error)
+            }
+        }
+    }
+
+    private func performSleep(_ target: ManagedDevice) {
+        pendingWakeID = target.id
+        actionError = nil
+        Task {
+            defer { pendingWakeID = nil }
+            do {
+                try await workspace.sleepDevice(target)
                 syncDevices()
             } catch {
                 actionError = mbFallbackMessage(error)

@@ -9,6 +9,9 @@ import { FeishuCard, FeishuLogo, feishuStatusText } from "./FeishuCard";
 import { FeishuAppDetail, type FeishuGroupCache } from "./FeishuAppDetail";
 import { GmailConnect } from "./GmailConnect";
 import { GithubConnect } from "./GithubConnect";
+import { addBackStep } from "./android-back";
+import { onScreen } from "./ui/overlay";
+import { useModalFocus } from "./ui/modal-layer";
 import { FormSegmented } from "./ui/motion";
 const DELIVERY_OPTIONS = [{ value: "notify", label: "通知", title: "通知（直达话题）" }, { value: "task", label: "任务", title: "任务（助手处理）" }] as const;
 const TRANSPORT_OPTIONS = [{ value: "http", label: "Streamable HTTP" }, { value: "sse", label: "SSE" }] as const;
@@ -48,6 +51,7 @@ function connectionStatus(item: ConnectorView) {
 const ConnectorIcon = ({ gmail = false, github = false }: { gmail?: boolean; github?: boolean }) => <span className={`connector-icon ${gmail ? "is-gmail" : github ? "is-github" : ""}`} aria-hidden="true">{gmail ? <img src={gmailIcon} alt="" width="48" height="48"/> : github ? <img src={githubMark} alt="" width="48" height="48"/> : <Plug size={24}/>}</span>;
 
 type CatalogStatus = { label: string; tone?: "ready" | "error" };
+type CatalogFilter = "all" | "connected" | "mcp";
 
 function accountCatalogStatus(accounts: ConnectorView[], available = true): CatalogStatus {
   if (!available) return { label: "暂不可用" };
@@ -81,34 +85,65 @@ function feishuCatalogStatus(feishu?: FeishuState): CatalogStatus {
   return connected === enabled.length ? { label: "已连接", tone: "ready" } : { label: "部分已连接" };
 }
 
-function CatalogState({ label, tone }: CatalogStatus) {
-  return <span className={`connector-catalog-state ${tone ? "is-" + tone : ""}`}>{label}</span>;
+function CatalogPill({ label, tone }: CatalogStatus) {
+  return <span className={`connector-pill ${tone ? "is-" + tone : ""}`}>{label}</span>;
 }
 
-function CatalogApp({ id, name, icon, description, status, count, open, children }: {
-  id: string; name: string; icon: ReactNode; description: string; status: CatalogStatus;
-  count?: string; open(): void; children?: ReactNode;
-}) {
-  return <div className="connector-catalog-item">
-    <button type="button" className="connector-app-open" data-connector={id} onClick={open}>
-      {icon}
-      <strong className="connector-app-name">{name}</strong>
-      <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
-      <span className="connector-app-description" title={description}>{description}</span>
-      {!children && <span className="connector-app-meta"><CatalogState {...status}/>{count && <span>{count}</span>}</span>}
+interface BuiltinAppRow {
+  id: "gmail" | "github" | "wecom" | "feishu";
+  name: string;
+  description: string;
+  icon: ReactNode;
+  status: CatalogStatus;
+  count?: string;
+  connected: boolean;
+  action?: ReactNode;
+  open(): void;
+}
+
+function CatalogRow({ item }: { item: BuiltinAppRow }) {
+  const pillLabel = item.status.tone === "ready" && item.count ? item.count : item.status.label;
+  if (item.connected) {
+    return <div className="connector-row">
+      <button type="button" className="connector-row-main" data-connector={item.id} onClick={item.open}>
+        <span className="connector-row-icon">
+          {item.icon}
+          <i className={`connector-live-dot ${item.status.tone ? "is-" + item.status.tone : "is-muted"}`} aria-hidden="true"/>
+        </span>
+        <span className="connector-row-copy">
+          <strong className="connector-row-name">{item.name}</strong>
+          <span className="connector-row-desc" title={item.description}>{item.description}</span>
+        </span>
+        <span className="connector-row-end">
+          <CatalogPill label={pillLabel} tone={item.status.tone}/>
+          <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
+        </span>
+      </button>
+    </div>;
+  }
+  return <div className="connector-row is-available">
+    <button type="button" className="connector-row-main" data-connector={item.id} onClick={item.open}>
+      <span className="connector-row-icon">{item.icon}</span>
+      <span className="connector-row-copy">
+        <strong className="connector-row-name">{item.name}</strong>
+        <span className="connector-row-desc" title={item.description}>{item.description}</span>
+      </span>
     </button>
-    {children}
+    <div className="connector-row-action">
+      {item.action ?? <button type="button" className="connector-connect-pill" onClick={item.open}>连接</button>}
+    </div>
   </div>;
 }
 
 export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Promise<void> }) {
-  const groupsCache = useMemo<FeishuGroupCache>(() => new Map(), [state.sync.coreId, state.sync.bootId, state.sync.privacyEpoch]);
+  const groupsCache = useMemo<FeishuGroupCache>(() => new Map(), [state.sync.coreId, state.sync.bootId]);
   const [view, setView] = useState<"catalog" | "gmail" | "github" | "mcp" | "feishu" | "wecom">(() => typeof location !== "undefined" && new URLSearchParams(location.search).get("settings") === "feishu" ? "feishu" : "catalog");
   const [feishuAppId, setFeishuAppId] = useState("");
   const [editing, setEditing] = useState<ConnectorView | "new" | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [managedAccount, setManagedAccount] = useState("");
   const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<CatalogFilter>("all");
   const searchInput = useRef<HTMLInputElement>(null);
   const clearSearch = () => { setSearch(""); searchInput.current?.focus(); };
   const [busy, setBusy] = useState("");
@@ -121,20 +156,19 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const page = useRef<HTMLDivElement>(null);
   const returnTo = useRef("gmail");
   const previousView = useRef(view);
-  useEffect(() => {
-    const back = (event: Event) => {
-      if (!editing && !confirmRemove && !managedAccount && view === "catalog") return;
-      event.stopImmediatePropagation();
-      if (busy) return;
-      if (editing) setEditing(null);
-      else if (confirmRemove) setConfirmRemove("");
-      else if (managedAccount) setManagedAccount("");
-      else if (feishuAppId) setFeishuAppId("");
-      else { setView("catalog"); setError(""); setNotice(""); }
-    };
-    window.addEventListener("nex-android-back", back, true);
-    return () => window.removeEventListener("nex-android-back", back, true);
-  }, [editing, confirmRemove, managedAccount, feishuAppId, view, busy]);
+  useEffect(() => addBackStep(() => {
+    if (!onScreen(page.current)) return false;
+    if (!editing && !monitorEditor && !webhookNote && !confirmRemove && !managedAccount && view === "catalog") return false;
+    if (busy) return true;
+    if (editing) setEditing(null);
+    else if (monitorEditor) setMonitorEditor(null);
+    else if (webhookNote) setWebhookNote("");
+    else if (confirmRemove) setConfirmRemove("");
+    else if (managedAccount) setManagedAccount("");
+    else if (feishuAppId) setFeishuAppId("");
+    else { setView("catalog"); setError(""); setNotice(""); }
+    return true;
+  }), [editing, monitorEditor, webhookNote, confirmRemove, managedAccount, feishuAppId, view, busy]);
   useEffect(() => {
     if (previousView.current === view) return;
     previousView.current = view;
@@ -144,19 +178,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
     target?.focus({ preventScroll: true });
     page.current?.scrollIntoView({ block: "start" });
   }, [view]);
-  useEffect(() => {
-    if (!editing) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const trap = (event: KeyboardEvent) => {
-      if (event.key !== "Tab") return;
-      const controls = [...(modal.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)') ?? [])];
-      const first = controls[0], last = controls.at(-1);
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
-    };
-    document.addEventListener("keydown", trap);
-    return () => { document.removeEventListener("keydown", trap); if (previous?.isConnected) previous.focus(); };
-  }, [editing]);
+  useModalFocus(editing ? "mcp" : monitorEditor ? "monitor" : webhookNote ? "webhook" : false, modal);
   // Gmail 与 GitHub 各自成组；其余全部是通用 MCP 连接器。
   const accounts = (state.connectors ?? []).filter((item) => item.provider === "gmail");
   const githubAccounts = (state.connectors ?? []).filter((item) => item.provider === "github");
@@ -189,6 +211,59 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   };
   const connected = async (id: string) => { setSelectedId(id); setConfirmRemove(""); await refresh(); setNotice("Gmail 已连接"); };
   const githubConnected = async (id: string) => { setSelectedId(id); setConfirmRemove(""); await refresh(); setNotice("GitHub 已连接"); };
+  const allBuiltinApps: BuiltinAppRow[] = [
+    {
+      id: "gmail", name: "Gmail", icon: <ConnectorIcon gmail/>, description: "搜索和读取邮件",
+      status: accountCatalogStatus(accounts, gmailAvailable),
+      count: accounts.length ? `${accounts.length} 个账户` : undefined,
+      connected: accounts.length > 0,
+      action: !accounts.length && gmailAvailable
+        ? <GmailConnect available={!busy} label="连接" variant="subtle" connected={connected}/>
+        : !accounts.length && !gmailAvailable ? <CatalogPill label="暂不可用"/> : undefined,
+      open: () => openDetail("gmail"),
+    },
+    {
+      id: "github", name: "GitHub", icon: <ConnectorIcon github/>, description: "仓库、PR、CI 与 Issue",
+      status: accountCatalogStatus(githubAccounts),
+      count: githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined,
+      connected: githubAccounts.length > 0,
+      action: !githubAccounts.length && githubAvailable
+        ? <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>
+        : undefined,
+      open: () => openDetail("github"),
+    },
+    ...(state.wecom ? [{
+      id: "wecom" as const, name: "企业微信", icon: <WecomIcon/>, description: wecomNames || "接收和回复企业微信消息",
+      status: { label: wecomLabel, tone: (wecomLabel === "已连接" ? "ready" : wecomLabel === "连接异常" ? "error" : undefined) as CatalogStatus["tone"] },
+      count: wecomApps.length ? `${wecomApps.length} 个机器人` : undefined,
+      connected: wecomApps.length > 0,
+      open: () => openDetail("wecom"),
+    }] : []),
+    {
+      id: "feishu", name: "飞书", icon: <FeishuLogo/>, description: feishuNames || "接收和回复飞书消息",
+      status: feishuCatalogStatus(state.feishu),
+      count: feishuApps.length ? `${feishuApps.length} 个应用` : undefined,
+      connected: feishuApps.length > 0,
+      open: () => openDetail("feishu"),
+    },
+  ];
+  const visibleBuiltinIds = new Set([
+    ...(showGmail ? ["gmail"] : []),
+    ...(showGithub ? ["github"] : []),
+    ...(showWecom ? ["wecom"] : []),
+    ...(showFeishu ? ["feishu"] : []),
+  ]);
+  const matchedBuiltinApps = allBuiltinApps.filter((item) => visibleBuiltinIds.has(item.id));
+  const connectedBuiltinApps = matchedBuiltinApps.filter((item) => item.connected);
+  const availableBuiltinApps = matchedBuiltinApps.filter((item) => !item.connected);
+  const totalCount = allBuiltinApps.length + connections.length;
+  const connectedCount = allBuiltinApps.filter((item) => item.connected).length + connections.filter(ready).length;
+  const mcpCount = connections.length;
+  const showConnectedGroup = filter !== "mcp" && connectedBuiltinApps.length > 0;
+  const showAvailableGroup = filter === "all" && availableBuiltinApps.length > 0;
+  const filteredMcpConnections = filter === "connected" ? otherConnections.filter(ready) : otherConnections;
+  const showMcpGroup = filter === "mcp" ? (!query || filteredMcpConnections.length > 0) : filteredMcpConnections.length > 0;
+  const hasVisibleCatalogItems = showConnectedGroup || showAvailableGroup || filteredMcpConnections.length > 0;
   const action = async (key: string, operation: () => Promise<unknown>, success?: string) => {
     setBusy(key); setError(""); setNotice("");
     try { const result = await operation() as { warning?: string } | undefined; await refresh(); if (result?.warning || success) setNotice(result?.warning ?? success ?? ""); }
@@ -246,44 +321,79 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
     {view === "catalog" && <section className="connector-catalog" aria-labelledby="connector-directory-title">
       <div className="connector-catalog-heading">
         <h1 id="connector-directory-title">连接器</h1>
+        <button type="button" className="primary connector-add-btn" onClick={() => { setEditing("new"); setError(""); }}><Plus size={15} aria-hidden="true"/>添加连接器</button>
+      </div>
+      <div className="connector-catalog-controls">
         <div className="connector-search" role="search">
           <Search size={16} aria-hidden="true"/>
           <input ref={searchInput} type="search" aria-label="搜索连接器" placeholder="搜索连接器" value={search} onChange={(event) => setSearch(event.target.value)}/>
           {search && <button type="button" onClick={clearSearch} aria-label="清除搜索"><X size={15}/></button>}
         </div>
-        <button type="button" className="primary" onClick={() => { setEditing("new"); setError(""); }}><Plus size={16} aria-hidden="true"/>添加连接器</button>
+        <div className="connector-filter-pills" role="tablist" aria-label="筛选连接器">
+          {([
+            ["all", "全部", totalCount],
+            ["connected", "已连接", connectedCount],
+            ["mcp", "自定义 MCP", mcpCount],
+          ] as const).map(([key, label, count]) => (
+            <button key={key} type="button" role="tab" aria-selected={filter === key}
+              className={`connector-filter-pill ${filter === key ? "is-active" : ""}`}
+              onClick={() => setFilter(key)}>
+              {label}<span className="connector-filter-count">{count}</span>
+            </button>
+          ))}
+        </div>
       </div>
-      {(showGmail || showGithub || showFeishu || showWecom) && <section className="connector-directory-section" aria-labelledby="connector-apps-heading">
-        <h2 id="connector-apps-heading">应用</h2>
-        <div className="connector-app-grid">
-          {showGmail && <CatalogApp id="gmail" name="Gmail" icon={<ConnectorIcon gmail/>} description="搜索和读取邮件"
-            status={accountCatalogStatus(accounts, gmailAvailable)} count={accounts.length ? `${accounts.length} 个账户` : undefined} open={() => openDetail("gmail")}>
-            {!accounts.length && gmailAvailable && <GmailConnect available={!busy} label="连接" variant="subtle" connected={connected}/>}
-          </CatalogApp>}
-          {showGithub && <CatalogApp id="github" name="GitHub" icon={<ConnectorIcon github/>} description="仓库、PR、CI 与 Issue"
-            status={accountCatalogStatus(githubAccounts)} count={githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined} open={() => openDetail("github")}>
-            {!githubAccounts.length && githubAvailable && <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>}
-          </CatalogApp>}
-          {showWecom && <CatalogApp id="wecom" name="企业微信" icon={<WecomIcon/>} description={wecomNames || "接收和回复企业微信消息"}
-            status={{ label: wecomLabel, tone: wecomLabel === "已连接" ? "ready" : wecomLabel === "连接异常" ? "error" : undefined }}
-            count={wecomApps.length ? `${wecomApps.length} 个机器人` : undefined} open={() => openDetail("wecom")}/>}
-          {showFeishu && <CatalogApp id="feishu" name="飞书" icon={<FeishuLogo/>} description={feishuNames || "接收和回复飞书消息"}
-            status={feishuCatalogStatus(state.feishu)} count={feishuApps.length ? `${feishuApps.length} 个应用` : undefined} open={() => openDetail("feishu")}/>}
+      {showConnectedGroup && <section className="connector-directory-section" aria-labelledby="connector-connected-heading">
+        <div className="connector-section-head">
+          <h2 id="connector-connected-heading">已连接<span>{connectedBuiltinApps.length}</span></h2>
+        </div>
+        <div className="connector-group-card">
+          {connectedBuiltinApps.map((item) => <CatalogRow key={item.id} item={item}/>)}
         </div>
       </section>}
-      {otherConnections.length > 0 && <section className="connector-directory-section" aria-labelledby="connector-mcp-heading">
-        <h2 id="connector-mcp-heading">自定义 MCP</h2>
-        <div className="connector-mcp-list">
-          {otherConnections.map((item) => <button type="button" className="connector-mcp-row" data-connector={item.id} key={item.id} onClick={() => openDetail("mcp", item.id)}>
-            <ConnectorIcon/>
-            <span className="connector-mcp-copy"><strong>{item.name}</strong><span>{item.transport === "sse" ? "SSE" : "Streamable HTTP"}{item.checkedAt ? ` · ${item.tools.length} 个工具` : ""}</span></span>
-            <CatalogState label={connectionStatus(item)} tone={ready(item) ? "ready" : item.enabled && item.error ? "error" : undefined}/>
-            <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
-          </button>)}
+      {showAvailableGroup && <section className="connector-directory-section" aria-labelledby="connector-apps-heading">
+        <div className="connector-section-head">
+          <h2 id="connector-apps-heading">{connectedBuiltinApps.length > 0 ? "可连接" : "应用"}<span>{availableBuiltinApps.length}</span></h2>
+        </div>
+        <div className="connector-group-card">
+          {availableBuiltinApps.map((item) => <CatalogRow key={item.id} item={item}/>)}
         </div>
       </section>}
-      {!showGmail && !showGithub && !showFeishu && !showWecom && !otherConnections.length && <div className="connector-no-results">
+      {showMcpGroup && <section className="connector-directory-section" aria-labelledby="connector-mcp-heading">
+        <div className="connector-section-head">
+          <h2 id="connector-mcp-heading">自定义 MCP<span>{filteredMcpConnections.length}</span></h2>
+          {filter !== "connected" && <button type="button" className="connector-section-add" onClick={() => { setEditing("new"); setError(""); }}><Plus size={13} aria-hidden="true"/>添加</button>}
+        </div>
+        {filteredMcpConnections.length > 0 ? <div className="connector-group-card">
+          {filteredMcpConnections.map((item) => {
+            const tone = ready(item) ? "ready" : item.enabled && item.error ? "error" : undefined;
+            return <div className="connector-row" key={item.id}>
+              <button type="button" className="connector-row-main" data-connector={item.id} onClick={() => openDetail("mcp", item.id)}>
+                <span className="connector-row-icon">
+                  <ConnectorIcon/>
+                  <i className={`connector-live-dot ${tone ? "is-" + tone : "is-muted"}`} aria-hidden="true"/>
+                </span>
+                <span className="connector-row-copy">
+                  <strong className="connector-row-name">{item.name}</strong>
+                  <span className="connector-row-desc">{item.transport === "sse" ? "SSE" : "Streamable HTTP"}{item.checkedAt ? ` · ${item.tools.length} 个工具` : ""}</span>
+                </span>
+                <span className="connector-row-end">
+                  <CatalogPill label={connectionStatus(item)} tone={tone}/>
+                  <ChevronRight className="connector-entry-arrow" size={16} aria-hidden="true"/>
+                </span>
+              </button>
+            </div>;
+          })}
+        </div> : <button type="button" className="connector-mcp-empty" onClick={() => { setEditing("new"); setError(""); }}>
+          <Plus size={16} aria-hidden="true"/>
+          <span><strong>添加自定义 MCP 连接器</strong><small>支持 Streamable HTTP 或 SSE 服务</small></span>
+        </button>}
+      </section>}
+      {!hasVisibleCatalogItems && query && <div className="connector-no-results">
         <Search size={24} aria-hidden="true"/><p role="status">没有匹配的连接器</p><button type="button" className="text-button" onClick={clearSearch}>清除搜索</button>
+      </div>}
+      {!hasVisibleCatalogItems && !query && filter === "connected" && <div className="connector-no-results">
+        <Plug size={24} aria-hidden="true"/><p role="status">暂无已连接的连接器</p><button type="button" className="text-button" onClick={() => setFilter("all")}>查看全部</button>
       </div>}
     </section>}
     {view === "gmail" && <section className="connector-detail connector-profile" aria-label="Gmail 连接器详情">
@@ -336,8 +446,8 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
       {selected.error && <p className="connector-feedback is-error">{selected.error}</p>}
       <div className="detail-section-title"><h3>工具目录</h3><span>{selected.tools.length}</span></div><div className="connector-tools">{selected.tools.map((tool) => <details key={tool.name}><summary><span><strong>{tool.name}</strong><small>{tool.description || "服务未提供工具说明"}</small></span><ChevronRight size={15}/></summary><pre>{JSON.stringify(tool.inputSchema, null, 2)}</pre></details>)}{!selected.tools.length && <p className="empty-small">测试连接后，工具会显示在这里。</p>}</div>
     </section>}
-    {webhookNote && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape") setWebhookNote(""); }}><section className="modal connector-modal" role="dialog" aria-modal="true" aria-labelledby="webhook-title"><div className="modal-heading"><h2 id="webhook-title">把 Webhook 配置到 GitHub</h2><button className="icon-button" aria-label="关闭" onClick={() => setWebhookNote("")}><X size={18}/></button></div><p className="muted">在仓库（或组织）Settings → Webhooks 中添加，Content type 选 application/json，事件按需勾选。</p><pre className="connector-webhook-note">{webhookNote}</pre><div className="actions"><button className="primary" onClick={() => setWebhookNote("")}>知道了</button></div></section></div>}
-    {monitorEditor && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setMonitorEditor(null); }}><section ref={modal} className="modal connector-modal" role="dialog" aria-modal="true" aria-labelledby="monitor-title"><div className="modal-heading"><h2 id="monitor-title">{monitorEditor.existing ? "编辑监视" : "添加监视"}</h2><button className="icon-button" disabled={!!busy} aria-label="关闭监视编辑" onClick={() => setMonitorEditor(null)}><X size={18}/></button></div>{error && <p role="alert" className="connector-feedback is-error">{error}</p>}<form onSubmit={monitorSave}>
+    {webhookNote && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape") setWebhookNote(""); }}><section ref={modal} className="modal connector-modal" tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="webhook-title"><div className="modal-heading"><h2 id="webhook-title">把 Webhook 配置到 GitHub</h2><button className="icon-button" aria-label="关闭" onClick={() => setWebhookNote("")}><X size={18}/></button></div><p className="muted">在仓库（或组织）Settings → Webhooks 中添加，Content type 选 application/json，事件按需勾选。</p><pre className="connector-webhook-note">{webhookNote}</pre><div className="actions"><button className="primary" onClick={() => setWebhookNote("")}>知道了</button></div></section></div>}
+    {monitorEditor && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setMonitorEditor(null); }}><section ref={modal} className="modal connector-modal" tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="monitor-title"><div className="modal-heading"><h2 id="monitor-title">{monitorEditor.existing ? "编辑监视" : "添加监视"}</h2><button className="icon-button" disabled={!!busy} aria-label="关闭监视编辑" onClick={() => setMonitorEditor(null)}><X size={18}/></button></div>{error && <p role="alert" className="connector-feedback is-error">{error}</p>}<form onSubmit={monitorSave}>
       <label className="field">名称<input name="name" autoFocus required maxLength={80} defaultValue={monitorEditor.existing?.name ?? "GitHub 监视"}/></label>
       <label className="field">仓库（每行一个 owner/name）<textarea name="repos" required rows={3} defaultValue={(monitorEditor.existing?.repos ?? []).join("\n")} placeholder={"owner/repo"}/></label>
       <label className="field">CI 提醒范围<Select name="ciMode" defaultValue={monitorEditor.existing?.ciMode ?? "mine"} options={[
@@ -356,6 +466,6 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
       {!monitorEditor.existing && <label className="check-field"><input name="webhook" type="checkbox"/>同时生成 Webhook（实时推送，在仓库 Settings 里配置）</label>}
       {monitorEditor.existing?.webhookConfigured && <label className="check-field"><input name="regenerate" type="checkbox"/>重新生成 Webhook 密钥</label>}
       <div className="actions"><button className="primary" disabled={!!busy}>{busy === "monitor-save" ? "保存中…" : "保存监视"}</button><button type="button" disabled={!!busy} onClick={() => setMonitorEditor(null)}>取消</button></div></form></section></div>}
-    {editing && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setEditing(null); }}><section ref={modal} className="modal connector-modal" role="dialog" aria-modal="true" aria-labelledby="connector-title"><div className="modal-heading"><h2 id="connector-title">{editing === "new" ? "添加连接器" : "编辑连接器"}</h2><button className="icon-button" disabled={!!busy} aria-label="关闭连接器编辑" onClick={() => setEditing(null)}><X size={18}/></button></div>{error && <p role="alert" className="connector-feedback is-error">{error}</p>}<form onSubmit={save}><label className="field">名称<input name="name" autoFocus required maxLength={80} defaultValue={editing === "new" ? "" : editing.name} placeholder="例如：团队知识库"/></label><label className="field">MCP 服务地址<input name="url" type="url" required defaultValue={editing === "new" ? "" : editing.url} placeholder="https://example.com/mcp"/></label><div className="field"><span>传输方式</span><FormSegmented className="field-seg" name="transport" label="传输方式" defaultValue={editing === "new" ? "http" : editing.transport} options={TRANSPORT_OPTIONS}/></div><label className="field">Bearer Token（选填）<input name="token" type="password" autoComplete="new-password" placeholder={editing !== "new" && editing.hasToken ? "留空保留原令牌；更换地址时需重新填写" : "服务无需认证时留空"}/></label>{editing !== "new" && editing.hasToken && <label className="check-field"><input name="clearToken" type="checkbox"/>清除已保存的令牌</label>}<p className="muted">地址由后端 Core 访问。本机地址指后端所在的电脑。</p><div className="actions"><button className="primary" disabled={!!busy}>{busy === "save" ? "保存中…" : "保存连接器"}</button><button type="button" disabled={!!busy} onClick={() => setEditing(null)}>取消</button></div></form></section></div>}
+    {editing && <div className="modal-backdrop" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setEditing(null); }}><section ref={modal} className="modal connector-modal" tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="connector-title"><div className="modal-heading"><h2 id="connector-title">{editing === "new" ? "添加连接器" : "编辑连接器"}</h2><button className="icon-button" disabled={!!busy} aria-label="关闭连接器编辑" onClick={() => setEditing(null)}><X size={18}/></button></div>{error && <p role="alert" className="connector-feedback is-error">{error}</p>}<form onSubmit={save}><label className="field">名称<input name="name" autoFocus required maxLength={80} defaultValue={editing === "new" ? "" : editing.name} placeholder="例如：团队知识库"/></label><label className="field">MCP 服务地址<input name="url" type="url" required defaultValue={editing === "new" ? "" : editing.url} placeholder="https://example.com/mcp"/></label><div className="field"><span>传输方式</span><FormSegmented className="field-seg" name="transport" label="传输方式" defaultValue={editing === "new" ? "http" : editing.transport} options={TRANSPORT_OPTIONS}/></div><label className="field">Bearer Token（选填）<input name="token" type="password" autoComplete="new-password" placeholder={editing !== "new" && editing.hasToken ? "留空保留原令牌；更换地址时需重新填写" : "服务无需认证时留空"}/></label>{editing !== "new" && editing.hasToken && <label className="check-field"><input name="clearToken" type="checkbox"/>清除已保存的令牌</label>}<p className="muted">地址由后端 Core 访问。本机地址指后端所在的电脑。</p><div className="actions"><button className="primary" disabled={!!busy}>{busy === "save" ? "保存中…" : "保存连接器"}</button><button type="button" disabled={!!busy} onClick={() => setEditing(null)}>取消</button></div></form></section></div>}
   </div>;
 }

@@ -242,7 +242,28 @@ describe("claude: assistant records", () => {
 describe("claude: system, attachment, sidechain, metadata, ignored", () => {
   it("maps api_error, compact_boundary and local_command to notices", () => {
     const error = claude({ type: "system", subtype: "api_error", uuid: "s1", timestamp: TS, error: { status: 500, error: { error: { message: "boom" } } } });
-    expect(error.items).toEqual([{ kind: "notice", id: "s1", ts: MS, level: "error", text: "boom" }]);
+    expect(error.items).toEqual([{ kind: "notice", id: "s1", ts: MS, level: "error", text: "HTTP 500: boom" }]);
+    const transport = claude({
+      type: "system",
+      subtype: "api_error",
+      uuid: "s1b",
+      timestamp: TS,
+      retryAttempt: 10,
+      maxRetries: 10,
+      error: { message: "Connection error.", cause: { code: "ECONNRESET" } },
+    });
+    expect(transport.items).toEqual([{ kind: "notice", id: "s1b", ts: MS, level: "error", text: "ECONNRESET: Connection error." }]);
+    const retrying = claude({
+      type: "system",
+      subtype: "api_error",
+      uuid: "s1r",
+      timestamp: TS,
+      retryAttempt: 2,
+      maxRetries: 10,
+      retryInMs: 1000,
+      error: { status: 529, error: { type: "error", error: { type: "overloaded_error", message: "Overloaded" } } },
+    });
+    expect(retrying.items).toEqual([{ kind: "notice", id: "s1r", ts: MS, level: "info", text: "模型请求重试中（2/10）：模型服务暂时不可用" }]);
     const boundary = claude({ type: "system", subtype: "compact_boundary", uuid: "s2", timestamp: TS });
     expect(boundary.items).toEqual([{ kind: "notice", id: "s2", ts: MS, level: "info", text: "上下文已压缩" }]);
     const local = claude({ type: "system", subtype: "local_command", uuid: "s3", timestamp: TS, content: "<local-command-stdout>Set model to opus</local-command-stdout>" });
@@ -505,9 +526,11 @@ describe("codex: response_item fallback", () => {
 });
 
 describe("codex: turns, compaction, rows, unknown", () => {
-  it("maps task_started, task_complete and turn_aborted to turn items", () => {
+  it("maps task_started, turn_started, task_complete, turn_complete and turn_aborted to turn items", () => {
     expect(codex(line("event_msg", { type: "task_started", turn_id: "t1" })).items).toEqual([{ kind: "turn", id: "t1:started", ts: MS, phase: "started" }]);
+    expect(codex(line("event_msg", { type: "turn_started", turn_id: "t1b" })).items).toEqual([{ kind: "turn", id: "t1b:started", ts: MS, phase: "started" }]);
     expect(codex(line("event_msg", { type: "task_complete", turn_id: "t1" })).items).toEqual([{ kind: "turn", id: "t1:ended", ts: MS, phase: "ended" }]);
+    expect(codex(line("event_msg", { type: "turn_complete", turn_id: "t1b" })).items).toEqual([{ kind: "turn", id: "t1b:ended", ts: MS, phase: "ended" }]);
     expect(codex(line("event_msg", { type: "turn_aborted", turn_id: "t2", reason: "interrupted" })).items).toEqual([{ kind: "turn", id: "t2:aborted", ts: MS, phase: "aborted" }]);
     expect(codex(line("event_msg", { type: "task_started" })).items[0].id).toBe("seg:42");
   });

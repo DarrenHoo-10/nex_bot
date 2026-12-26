@@ -1,7 +1,7 @@
 import type { CliAttentionView } from "../../shared/cli-agents.ts";
 import type { ApnsProvider } from "./apns.ts";
 import { publicModelFailure } from "./model-errors.ts";
-import { clipPreview, formatApprovalLine, formatErrorLine, notificationText, stripReportHeading } from "./notification-preview.ts";
+import { clipPreview, formatApprovalLine, formatBotTitle, formatErrorLine, notificationText, stripReportHeading } from "./notification-preview.ts";
 import { hash, isExternalGroupConversationSql, now, type CoreStore, type Row } from "./store.ts";
 import type { Vault } from "./vault.ts";
 
@@ -17,6 +17,7 @@ export type LiveActivityItem = {
   since: number;
   source: ActivitySource;
   botId?: string;
+  team?: { total: number; done: number };
 };
 
 export type ActivityRow = {
@@ -27,9 +28,11 @@ export type ActivityRow = {
   since: number;
   source?: ActivitySource;
   botId?: string;
+  team?: { total: number; done: number };
 };
 
 export type ActivityState = {
+  theme?: "light" | "dark";
   items: ActivityRow[];
   working: number;
   unread: number;
@@ -47,18 +50,6 @@ const ENDING_UNREAD_MS = 180_000;
 const DEFAULT_DONE_REPORT_MAX_AGE_MS = 12 * 3600_000;
 const DEFAULT_ALERT_REPORT_MAX_AGE_MS = 24 * 3600_000;
 const MAX_APNS_BYTES = 4000;
-
-function safeLabel(clean: (value: string) => string, raw: unknown, limit: number, fallback = "") {
-  const value = typeof raw === "string" ? clean(raw) : "";
-  return value ? clipPreview(value, limit) : fallback;
-}
-
-function formatBotTitle(clean: (value: string) => string, botNameRaw: unknown, subjectRaw?: unknown) {
-  const botName = safeLabel(clean, botNameRaw, 18, "助手");
-  const subject = safeLabel(clean, subjectRaw, 28);
-  if (!subject || subject === botName) return botName;
-  return clipPreview(`${botName} · ${subject}`, 48);
-}
 
 /**
  * Generates sanitized, deduplicated Bot items eligible for the unified iOS Live Activity.
@@ -208,7 +199,7 @@ export function botActivityItems(
     } else {
       phase = "done";
       rank = 20;
-      preview = clean(String(row.summary ?? "")) || "查看最新回复";
+      preview = notificationText(vault, String(row.summary ?? ""), false, { skipHollow: true }) || "查看最新回复";
     }
     items.push({
       key: `bot:${botId}:report:${row.message_id}`,
@@ -257,7 +248,7 @@ export function botActivityItems(
     const body = stripReportHeading(content);
     const preview = isError
       ? formatErrorLine(clean(body), "运行出错")
-      : clean(body) || "查看最新回复";
+      : notificationText(vault, body, false, { skipHollow: true }) || "查看最新回复";
     items.push({
       key: `bot:${botId}:report:${row.message_id}`,
       phase: isError ? "error" : "done",
@@ -286,6 +277,7 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
       preview: v.mobilePreview || "",
       since: v.since,
       source: "agent",
+      team: v.mobileTeam,
     });
   }
   for (const b of botItems) {
@@ -309,6 +301,7 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
     preview: v.phase === "working" ? "" : v.preview,
     source: v.source,
     ...(v.botId ? { botId: v.botId } : {}),
+    ...(v.team ? { team: v.team } : {}),
   }));
   const top = candidates[0];
   return {
@@ -321,6 +314,12 @@ export function activityState(views: CliAttentionView[], botItems: LiveActivityI
     ...(top ? { source: top.source } : {}),
     ...(top?.botId ? { botId: top.botId } : {}),
   };
+}
+
+function deviceState(device: Row, views: CliAttentionView[], bots: LiveActivityItem[]) {
+  const state = activityState(views, bots);
+  if (device.appearance === "light" || device.appearance === "dark") state.theme = device.appearance;
+  return state;
 }
 
 function buildPayload(state: ActivityState, timestamp: number, end: boolean) {
@@ -350,12 +349,6 @@ function buildPayload(state: ActivityState, timestamp: number, end: boolean) {
 }
 
 type EndingEntry = { timer: NodeJS.Timeout; expired: boolean; fingerprint: string };
-type Fallback = { key: string; since?: number; send: () => Promise<void> };
-
-// Device and activity tokens can both rotate during the batching window.
-function registrationKey(device: Row) {
-  return JSON.stringify([device.session_id, device.device_id, device.environment, device.bundle_id]);
-}
 
 // A Live Activity token has a separate lifetime from the device token. Failure
 // must never disable ordinary APNs alerts, particularly approvals.
@@ -367,7 +360,6 @@ export class LiveActivities {
   private dirty = new Set<string>();
   private closed = false;
   private hasActiveDevices = false;
-  private fallbacks = new Map<string, Fallback[]>();
   snapshot?: () => CliAttentionView[];
   botSnapshot?: () => LiveActivityItem[];
 
@@ -378,7 +370,6 @@ export class LiveActivities {
 
   close() {
     this.closed = true;
-    this.fallbacks.clear();
     clearTimeout(this.timer);
     this.timer = undefined;
     for (const entry of this.ending.values()) clearTimeout(entry.timer);
@@ -389,7 +380,7 @@ export class LiveActivities {
     if (this.closed) { this.hasActiveDevices = false; return; }
     this.hasActiveDevices = Boolean(this.store.get(
       `SELECT 1 FROM apns_devices WHERE workspace_id=? AND owner_user_id=?
-       AND bundle_id=? AND activity_token IS NOT NULL AND (cli_enabled=1 OR activity_bot_enabled=1) LIMIT 1`,
+       AND bundle_id=? AND activity_token IS NOT NULL AND (activity_cli_enabled=1 OR activity_bot_enabled=1) LIMIT 1`,
       this.store.workspace, this.store.owner, this.provider.topic,
     ));
     if (!this.hasActiveDevices) {
@@ -407,17 +398,6 @@ export class LiveActivities {
     } else {
       this.refreshHasActiveDevices();
     }
-  }
-
-  // A registration is not proof of delivery. If the activity was dismissed or
-  // its update fails, still put the final reply in Notification Center.
-  onFailure(device: Row, fallback: Fallback) {
-    const id = registrationKey(device);
-    const pending = this.fallbacks.get(id) ?? [];
-    pending.push(fallback);
-    this.fallbacks.set(id, pending);
-    this.hasActiveDevices = true;
-    this.changed();
   }
 
   changed() {
@@ -461,19 +441,13 @@ export class LiveActivities {
     if (this.closed || (!this.snapshot && !this.botSnapshot)) return;
     const devices = this.store.all(
       `SELECT * FROM apns_devices WHERE workspace_id=? AND owner_user_id=?
-       AND bundle_id=? AND activity_token IS NOT NULL AND (cli_enabled=1 OR activity_bot_enabled=1)`,
+       AND bundle_id=? AND activity_token IS NOT NULL AND (activity_cli_enabled=1 OR activity_bot_enabled=1)`,
       this.store.workspace, this.store.owner, this.provider.topic,
     );
     this.hasActiveDevices = devices.length > 0;
     const hashes = new Set(devices.map(d => String(d.activity_hash)));
     for (const key of this.sent.keys()) if (!hashes.has(key)) this.sent.delete(key);
     for (const key of this.ending.keys()) if (!hashes.has(key)) this.clearEnding(key);
-    const registrations = new Set(devices.map(registrationKey));
-    for (const [key, pending] of this.fallbacks) {
-      if (registrations.has(key)) continue;
-      this.fallbacks.delete(key);
-      void Promise.allSettled(pending.map(p => p.send()));
-    }
 
     let agentViews: CliAttentionView[] | undefined;
     let botItems: LiveActivityItem[] | undefined;
@@ -485,11 +459,8 @@ export class LiveActivities {
         this.dirty.add(id);
         continue;
       }
-      const key = registrationKey(device);
-      const pending = this.fallbacks.get(key);
-      this.fallbacks.delete(key);
-      const state = activityState(
-        device.cli_enabled ? (agentViews ??= this.snapshot?.() ?? []) : [],
+      const state = deviceState(device,
+        device.activity_cli_enabled ? (agentViews ??= this.snapshot?.() ?? []) : [],
         device.activity_bot_enabled ? (botItems ??= this.botSnapshot?.() ?? []) : [],
       );
       const fingerprint = JSON.stringify(state);
@@ -499,11 +470,6 @@ export class LiveActivities {
         this.sending.delete(id);
         if (this.closed) return;
         if (!displayed) this.sent.delete(id);
-        if (pending) {
-          const missed = pending.filter(p => !displayed?.some(row => row.key === p.key && row.phase === "done"
-            && (p.since === undefined || p.since === row.since)));
-          void Promise.allSettled(missed.map(p => p.send()));
-        }
         if (this.dirty.delete(id)) this.flush(id);
       });
     }
@@ -514,12 +480,12 @@ export class LiveActivities {
     const previous = this.sent.get(id);
     if (!end && previous?.fingerprint === fingerprint) return previous.items;
     const binding = [device.token_hash, device.session_id, device.updated_at, id];
-    const where = "token_hash=? AND session_id=? AND updated_at=? AND activity_hash=? AND (cli_enabled=1 OR activity_bot_enabled=1)";
+    const where = "token_hash=? AND session_id=? AND updated_at=? AND activity_hash=? AND (activity_cli_enabled=1 OR activity_bot_enabled=1)";
     const bound = () => this.store.get("SELECT 1 FROM apns_devices WHERE " + where, ...binding);
     if (!await this.authorize(String(device.session_id)) || this.closed || !bound()) return;
     if (end) {
       // A new report can arrive while authorization is in flight, before the next batched flush.
-      const current = activityState(device.cli_enabled ? this.snapshot?.() ?? [] : [],
+      const current = deviceState(device, device.activity_cli_enabled ? this.snapshot?.() ?? [] : [],
         device.activity_bot_enabled ? this.botSnapshot?.() ?? [] : []);
       if (JSON.stringify(current) !== fingerprint) {
         this.dirty.add(id);

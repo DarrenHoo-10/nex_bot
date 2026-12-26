@@ -13,7 +13,7 @@ import { readFileSync, statSync } from "node:fs";
 import { appendFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
+import { BlockList, isIPv4, type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
@@ -71,6 +71,11 @@ interface SessionRoute {
   port: number;
   /** When the session was last launched through this relay. */
   at: number;
+  /** Actual `--settings` file written for this Claude route (may live in an API account's folder). */
+  settingsFile?: string;
+  /** Where this Claude session's own settings are, for the proxy they name. */
+  claudeConfigDir?: string;
+  cwd?: string;
 }
 
 /** A session's CLI keeps the loopback address it was launched with for its whole life, and its herdr-core
@@ -78,6 +83,7 @@ interface SessionRoute {
  * same address again instead of a fresh random one that no running session knows. */
 interface RelayState {
   version: 1;
+  scopeKey?: string;
   port?: number;
   routes: Record<string, SessionRoute>;
 }
@@ -87,6 +93,9 @@ const ROUTE_TTL_MS = 30 * 24 * 3_600_000;
 const MAX_ROUTES = 500;
 /** A restart retries the saved port while the previous process may still hold it, then takes another one. */
 const REBIND_DELAYS_MS = [0, 250, 500, 1000, 2000, 3000];
+/** macOS says nothing when the system proxy changes, so a reading is only trusted this long. */
+const MAC_PROXY_TTL_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 15_000;
 /** Quiet ports tried before settling for one the system hands out. */
 const QUIET_PORT_TRIES = 12;
 
@@ -130,13 +139,31 @@ export interface StreamObserverOptions {
   /** Saves the port and the session routes here so a restart serves the same address. Without it both
    * live only as long as this object. */
   stateFile?: string;
+  /** Authenticated scopeKey binding this relay state; mismatched/unowned relay.json files are ignored (P1.07). */
+  scopeKey?: string;
   /** Pauses before each try of the saved port (tests shorten them). */
   rebindDelaysMs?: readonly number[];
   /** The system's dynamic and reserved port ranges, which a new port avoids (tests pass their own). */
   portRanges?: () => Promise<SystemPortRanges>;
+  /** Override the system-proxy lookup (the bridge applies its network setting; tests inject changes, R09). */
+  resolveSystemProxy?: () => Promise<Record<string, string>>;
+  /** Sets both limits on an upstream that stays silent: until it is connected (default 15 s) and until it starts to
+   * answer. The second has no default short of an hour: Anthropic sends its headers with the first token, which a long
+   * prompt can delay past any short limit, and the CLI gives up by itself. */
+  upstreamTimeoutMs?: number;
   disabled?: boolean;
   onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   log?: (level: "debug" | "warn", message: string) => void;
+}
+
+export interface ObserverLaunchContext {
+  claudeConfigDir?: string;
+  cwd?: string;
+  extraSettingsEnv?: Record<string, string>;
+  /** The endpoint of an API account, which wins over every settings file. */
+  anthropicBaseUrl?: string;
+  /** Where the `--settings` file goes. An API account keeps the ones holding its key in its own folder. */
+  settingsDir?: string;
 }
 
 export interface StreamObserverLaunch {
@@ -144,6 +171,17 @@ export interface StreamObserverLaunch {
   argv: string[];
   /** The relay port the CLI is pointed at; absent when it talks to its upstream directly. */
   port?: number;
+}
+
+export interface StreamObserverEndpointStatus {
+  enabled: boolean;
+  listening: boolean;
+  expectedPort: number | null;
+  actualPort: number | null;
+  expectedAddress: string | null;
+  actualAddress: string | null;
+  reclaimed: boolean;
+  hasPersistedRoutes: boolean;
 }
 
 function estimateChunkTokens(text: string): number {
@@ -239,12 +277,8 @@ function appendNoProxy(existing: string | undefined): string {
 
 const MAX_CLAUDE_SETTINGS_BYTES = 2 * 1024 * 1024;
 
-/** Reads Claude Code's effective `env.ANTHROPIC_BASE_URL` and `env.NO_PROXY` from
- * project/user settings.json in Claude's precedence order (local > project > user). */
-export function readClaudeSettingsEnv(
-  configDir: string,
-  cwd?: string,
-): { anthropicBaseUrl?: string; noProxy?: string } {
+/** The `env` of every settings.json Claude Code reads for a session, strongest first (local > project > user). */
+function claudeSettingsEnvs(configDir: string, cwd?: string): Record<string, unknown>[] {
   const candidates: string[] = [];
   if (cwd?.trim()) {
     candidates.push(path.join(cwd, ".claude", "settings.local.json"));
@@ -253,35 +287,86 @@ export function readClaudeSettingsEnv(
   if (configDir.trim()) {
     candidates.push(path.join(configDir, "settings.json"));
   }
-
-  let anthropicBaseUrl: string | undefined;
-  let noProxy: string | undefined;
+  const envs: Record<string, unknown>[] = [];
   for (const file of candidates) {
-    if (anthropicBaseUrl && noProxy) break;
     try {
       const stat = statSync(file);
       if (!stat.isFile() || stat.size > MAX_CLAUDE_SETTINGS_BYTES) continue;
       const parsed = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       const env = (parsed as Record<string, unknown>).env;
-      if (!env || typeof env !== "object" || Array.isArray(env)) continue;
-      const rec = env as Record<string, unknown>;
-      if (!anthropicBaseUrl && typeof rec.ANTHROPIC_BASE_URL === "string" && rec.ANTHROPIC_BASE_URL.trim()) {
-        anthropicBaseUrl = rec.ANTHROPIC_BASE_URL.trim();
-      }
-      if (!noProxy) {
-        const np = typeof rec.NO_PROXY === "string" && rec.NO_PROXY.trim()
-          ? rec.NO_PROXY.trim()
-          : typeof rec.no_proxy === "string" && rec.no_proxy.trim()
-            ? rec.no_proxy.trim()
-            : undefined;
-        if (np) noProxy = np;
-      }
+      if (env && typeof env === "object" && !Array.isArray(env)) envs.push(env as Record<string, unknown>);
     } catch {
       // Missing or unreadable settings file is normal.
     }
   }
+  return envs;
+}
+
+/** Reads Claude Code's effective `env.ANTHROPIC_BASE_URL` and `env.NO_PROXY` from
+ * project/user settings.json in Claude's precedence order (local > project > user). */
+export function readClaudeSettingsEnv(
+  configDir: string,
+  cwd?: string,
+): { anthropicBaseUrl?: string; noProxy?: string } {
+  let anthropicBaseUrl: string | undefined;
+  let noProxy: string | undefined;
+  for (const env of claudeSettingsEnvs(configDir, cwd)) {
+    if (!anthropicBaseUrl && typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim()) {
+      anthropicBaseUrl = env.ANTHROPIC_BASE_URL.trim();
+    }
+    if (!noProxy) {
+      noProxy = [env.NO_PROXY, env.no_proxy].find((value): value is string => typeof value === "string" && value.trim() !== "")?.trim();
+    }
+  }
   return { anthropicBaseUrl, noProxy };
+}
+
+type ProxyVars = Partial<Record<"HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY", string>>;
+
+/** The proxy variables in effect, each from the first source that names it. An empty value counts: it turns one off. */
+function effectiveProxyVars(sources: readonly Record<string, unknown>[]): ProxyVars {
+  const vars: ProxyVars = {};
+  for (const source of sources) {
+    const own: ProxyVars = {};
+    for (const [key, value] of Object.entries(source)) {
+      const name = key.toUpperCase();
+      if (typeof value !== "string" || !/^(?:HTTPS?|ALL|NO)_PROXY$/.test(name)) continue;
+      // The two spellings of one source can differ; one that is set wins over an empty one.
+      own[name as keyof ProxyVars] ||= value.trim();
+    }
+    Object.assign(vars, { ...own, ...vars });
+  }
+  return vars;
+}
+
+function parseProxyUrl(raw: string | undefined): URL | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether NO_PROXY names this host: `*`, a host, a domain with its subdomains, `host:port` or an IPv4 block. */
+export function bypassesProxy(target: URL, noProxy: string | undefined): boolean {
+  const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const port = target.port || (target.protocol === "https:" ? "443" : "80");
+  return (noProxy ?? "").toLowerCase().split(/[\s,]+/).filter(Boolean).some((entry) => {
+    if (entry === "*") return true;
+    const block = /^([\d.]+)\/(\d{1,2})$/.exec(entry);
+    if (block) {
+      if (!isIPv4(host) || !isIPv4(block[1]) || Number(block[2]) > 32) return false;
+      const list = new BlockList();
+      list.addSubnet(block[1], Number(block[2]), "ipv4");
+      return list.check(host, "ipv4");
+    }
+    const [, name, only] = /^(?:\*?\.)?(.*?)(?::(\d+))?$/.exec(entry)!;
+    if (entry === host) return true;
+    return name !== "" && (!only || only === port) && (host === name || host.endsWith(`.${name}`));
+  });
 }
 
 function isSessionRoute(value: unknown): value is SessionRoute {
@@ -290,7 +375,8 @@ function isSessionRoute(value: unknown): value is SessionRoute {
   return typeof route.ref === "string" && route.ref.startsWith(`${String(route.engine)}:`) &&
     (route.engine === "claude" || route.engine === "codex") && typeof route.nativeId === "string" &&
     typeof route.anthropicUpstream === "string" && typeof route.openaiUpstream === "string" &&
-    Number.isInteger(route.port) && Number.isFinite(route.at);
+    Number.isInteger(route.port) && Number.isFinite(route.at) &&
+    [route.settingsFile, route.claudeConfigDir, route.cwd].every((value) => value === undefined || typeof value === "string");
 }
 
 function sanitizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -318,7 +404,7 @@ function openConnectTunnel(
   proxyUrl: URL,
   targetHost: string,
   targetPort: number,
-  timeoutMs = 15_000,
+  timeoutMs: number,
 ): Promise<tls.TLSSocket> {
   return new Promise((resolve, reject) => {
     const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === "https:" ? 443 : 80);
@@ -344,8 +430,10 @@ function openConnectTunnel(
         return;
       }
       const tlsSocket = tls.connect({ socket, servername: targetHost });
-      tlsSocket.once("error", (err) => reject(err));
-      resolve(tlsSocket);
+      const deadline = setTimeout(() => tlsSocket.destroy(new Error("TLS handshake through the proxy timed out")), timeoutMs);
+      tlsSocket.once("close", () => { clearTimeout(deadline); reject(new Error("proxy closed the tunnel")); });
+      tlsSocket.once("error", reject);
+      tlsSocket.once("secureConnect", () => { clearTimeout(deadline); resolve(tlsSocket); });
     });
     connectReq.on("timeout", () => {
       connectReq.destroy(new Error("proxy CONNECT timed out"));
@@ -579,8 +667,12 @@ export class StreamObserver {
   private readonly metricsDir: string;
   private readonly settingsDir: string;
   private readonly stateFile?: string;
+  private readonly scopeKey?: string;
   private readonly rebindDelaysMs: readonly number[];
   private readonly portRanges: () => Promise<SystemPortRanges>;
+  private readonly resolveSystemProxy: () => Promise<Record<string, string>>;
+  private readonly connectTimeoutMs: number;
+  private readonly responseTimeoutMs: number;
   private readonly disabled: boolean;
   private readonly onTelemetry?: (ref: CliSessionRef, telemetry: CliSessionTelemetry) => void;
   private readonly log?: (level: "debug" | "warn", message: string) => void;
@@ -589,9 +681,13 @@ export class StreamObserver {
   private port: number | null = null;
   /** The port saved by an earlier run, tried first so running sessions keep reaching this relay. */
   private savedPort: number | null = null;
+  /** Original port loaded from `relay.json` at startup (never overwritten by fallback bind, R09). */
+  private initialSavedPort: number | null = null;
   private starting: Promise<number | null> | null = null;
   private closed = false;
   private proxyEnvPromise: Promise<Record<string, string>> | null = null;
+  private proxyCacheEpoch = 0;
+  private proxyReadAt = 0;
   private saving: Promise<void> = Promise.resolve();
 
   private readonly routesByToken = new Map<string, SessionRoute>();
@@ -607,8 +703,12 @@ export class StreamObserver {
     this.metricsDir = options.metricsDir ?? path.join(this.homedir, ".nexbot", "stream-metrics");
     this.settingsDir = options.settingsDir ?? path.join(this.metricsDir, ".claude-settings");
     this.stateFile = options.stateFile;
+    this.scopeKey = options.scopeKey;
     this.rebindDelaysMs = options.rebindDelaysMs ?? REBIND_DELAYS_MS;
     this.portRanges = options.portRanges ?? (() => systemPortRanges(this.platform));
+    this.resolveSystemProxy = options.resolveSystemProxy ?? (() => agyProxyEnvironment(this.platform, this.env));
+    this.connectTimeoutMs = options.upstreamTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    this.responseTimeoutMs = options.upstreamTimeoutMs ?? MAX_DURATION_MS;
     this.disabled = options.disabled === true || envLookup(this.env, "NEX_DISABLE_STREAM_OBSERVER", this.platform) === "1";
     this.onTelemetry = options.onTelemetry;
     this.log = options.log;
@@ -620,10 +720,52 @@ export class StreamObserver {
     return !this.disabled;
   }
 
+  /** Effective directory where finalized timing metrics are appended. */
+  getMetricsDir(): string {
+    return this.metricsDir;
+  }
+
+  /** Invalidates cached system proxy settings so subsequent NEW requests re-read the OS proxy (R09).
+   * Never disturbs already-connected in-flight upstream requests or SSE streams. */
+  invalidateProxyCache(): void {
+    this.proxyCacheEpoch += 1;
+    this.proxyEnvPromise = null;
+  }
+
   /** Starts serving now (on the saved port when it can) instead of at the first launch: sessions that
    * outlived the previous client are already calling it. Resolves to the port, or null without a relay. */
   listen(): Promise<number | null> {
     return this.ensurePort();
+  }
+
+  /** Reports whether this observer reclaimed its persisted `relay.json` endpoint for surviving terminals (R09). */
+  endpointStatus(): StreamObserverEndpointStatus {
+    if (this.disabled) {
+      return {
+        enabled: false,
+        listening: false,
+        expectedPort: null,
+        actualPort: null,
+        expectedAddress: null,
+        actualAddress: null,
+        reclaimed: true,
+        hasPersistedRoutes: false,
+      };
+    }
+    const listening = this.server !== null && this.port !== null && !this.closed;
+    const expectedPort = this.initialSavedPort;
+    const actualPort = listening ? this.port : null;
+    const reclaimed = expectedPort !== null ? listening && actualPort === expectedPort : listening;
+    return {
+      enabled: true,
+      listening,
+      expectedPort,
+      actualPort,
+      expectedAddress: expectedPort !== null ? `http://127.0.0.1:${expectedPort}` : null,
+      actualAddress: actualPort !== null ? `http://127.0.0.1:${actualPort}` : null,
+      reclaimed,
+      hasPersistedRoutes: this.routesByToken.size > 0,
+    };
   }
 
   /** Whether a CLI launched for `ref` against `port` still reaches its upstream through this relay. */
@@ -632,6 +774,29 @@ export class StreamObserver {
     if (this.port === null) return this.starting ? "pending" : "stale";
     const token = this.tokenByRef.get(ref);
     return this.port === port && token !== undefined && this.routesByToken.has(token) ? "ok" : "stale";
+  }
+
+  /** Returns the Claude `--settings` file recorded for `ref`, if any. */
+  settingsFileFor(ref: CliSessionRef): string | undefined {
+    const token = this.tokenByRef.get(ref);
+    if (!token) return undefined;
+    const route = this.routesByToken.get(token);
+    if (!route || route.engine !== "claude") return undefined;
+    return this.routeSettingsFile(token, route);
+  }
+
+  private routeSettingsFile(token: string, route: SessionRoute): string {
+    if (route.settingsFile && path.basename(route.settingsFile) === `claude-${token}.json`) {
+      return route.settingsFile;
+    }
+    return path.join(this.settingsDir, `claude-${token}.json`);
+  }
+
+  private sameFilePath(a: string, b: string): boolean {
+    if (this.platform === "win32") {
+      return path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase();
+    }
+    return path.resolve(a) === path.resolve(b);
   }
 
   private async ensurePort(): Promise<number | null> {
@@ -721,22 +886,31 @@ export class StreamObserver {
       return; // first run, or unreadable: start empty
     }
     if (!state || typeof state !== "object" || state.version !== 1) return;
-    if (Number.isInteger(state.port) && (state.port as number) > 0 && (state.port as number) < 65536) this.savedPort = state.port as number;
+    if (this.scopeKey && state.scopeKey !== this.scopeKey) {
+      this.log?.("warn", "ignored stream observer relay state belonging to a different or unverified scope");
+      return;
+    }
+    if (Number.isInteger(state.port) && (state.port as number) > 0 && (state.port as number) < 65536) {
+      this.savedPort = state.port as number;
+      this.initialSavedPort = state.port as number;
+    }
     const cutoff = Date.now() - ROUTE_TTL_MS;
     const routes = Object.entries(state.routes && typeof state.routes === "object" ? state.routes : {})
       .filter(([token, route]) => /^[a-f0-9]+$/.test(token) && isSessionRoute(route))
       .sort((a, b) => b[1].at - a[1].at);
-    const forgotten: string[] = [];
+    const forgotten: Array<[string, SessionRoute]> = [];
     for (const [index, [token, route]] of routes.entries()) {
       if (route.at < cutoff || index >= MAX_ROUTES || this.tokenByRef.has(route.ref)) {
-        forgotten.push(token);
+        forgotten.push([token, route]);
         continue;
       }
       this.routesByToken.set(token, route);
       this.tokenByRef.set(route.ref, token);
     }
     if (forgotten.length) {
-      void Promise.allSettled(forgotten.map((token) => rm(path.join(this.settingsDir, `claude-${token}.json`), { force: true })));
+      this.saving = this.saving.then(async () => {
+        await Promise.allSettled(forgotten.map(([token, route]) => rm(this.routeSettingsFile(token, route), { force: true })));
+      });
       this.saveState();
     }
   }
@@ -747,6 +921,7 @@ export class StreamObserver {
     if (!file || this.disabled) return;
     const state: RelayState = {
       version: 1,
+      ...(this.scopeKey ? { scopeKey: this.scopeKey } : {}),
       ...(this.savedPort !== null ? { port: this.savedPort } : {}),
       routes: Object.fromEntries(this.routesByToken),
     };
@@ -771,7 +946,7 @@ export class StreamObserver {
     engine: CliEngine,
     nativeId: string,
     childEnv: NodeJS.ProcessEnv,
-    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+    context?: ObserverLaunchContext,
   ): Promise<StreamObserverLaunch> {
     if (this.disabled || this.closed) return { env: {}, argv: [] };
     if (engine !== "claude" && engine !== "codex") return { env: {}, argv: [] };
@@ -787,32 +962,26 @@ export class StreamObserver {
     if (!port) return { env: {}, argv: [] };
 
     const ref = `${engine}:${nativeId}` as CliSessionRef;
-    let token = this.tokenByRef.get(ref);
-    if (!token) {
-      token = randomBytes(12).toString("hex");
-      this.tokenByRef.set(ref, token);
-    }
+    const existingToken = this.tokenByRef.get(ref);
+    const previousRoute = existingToken ? this.routesByToken.get(existingToken) : undefined;
+    const previousSettingsFile = existingToken && previousRoute?.engine === "claude"
+      ? this.routeSettingsFile(existingToken, previousRoute)
+      : undefined;
+    const token = existingToken ?? randomBytes(12).toString("hex");
 
-    const claudeSettings =
-      engine === "claude"
-        ? readClaudeSettingsEnv(
-            context?.claudeConfigDir?.trim() ||
-              envLookup(childEnv, "CLAUDE_CONFIG_DIR", this.platform)?.trim() ||
-              path.join(this.homedir, ".claude"),
-            context?.cwd,
-          )
-        : {};
+    const claudeConfigDir = context?.claudeConfigDir?.trim() ||
+      envLookup(childEnv, "CLAUDE_CONFIG_DIR", this.platform)?.trim() ||
+      path.join(this.homedir, ".claude");
+    const claudeSettings = engine === "claude" ? readClaudeSettingsEnv(claudeConfigDir, context?.cwd) : {};
 
     const anthropicUpstream = sanitizeBaseUrl(
-      claudeSettings.anthropicBaseUrl || envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
+      context?.anthropicBaseUrl || claudeSettings.anthropicBaseUrl || envLookup(childEnv, "ANTHROPIC_BASE_URL", this.platform),
       DEFAULT_ANTHROPIC_UPSTREAM,
     );
     const openaiUpstream = sanitizeBaseUrl(
       envLookup(childEnv, "OPENAI_BASE_URL", this.platform),
       DEFAULT_OPENAI_UPSTREAM,
     );
-    this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream, port, at: Date.now() });
-    this.saveState();
 
     const existingNoProxy =
       claudeSettings.noProxy ??
@@ -829,17 +998,43 @@ export class StreamObserver {
       };
       const settingsEnv: Record<string, string> = { ...context?.extraSettingsEnv, ...env };
       const argv: string[] = [];
+      let settingsFile: string | undefined;
       try {
-        await mkdir(this.settingsDir, { recursive: true, mode: 0o700 });
-        const settingsFile = path.join(this.settingsDir, `claude-${token}.json`);
-        await writeFile(settingsFile, JSON.stringify({ env: settingsEnv }), { encoding: "utf8", mode: 0o600 });
-        this.createdSettingsFiles.add(settingsFile);
-        argv.push("--settings", settingsFile);
+        const settingsDir = context?.settingsDir ?? this.settingsDir;
+        await mkdir(settingsDir, { recursive: true, mode: 0o700 });
+        const targetFile = path.join(settingsDir, `claude-${token}.json`);
+        await writeFile(targetFile, JSON.stringify({ env: settingsEnv }), { encoding: "utf8", mode: 0o600 });
+        settingsFile = targetFile;
+        this.createdSettingsFiles.add(targetFile);
+        argv.push("--settings", targetFile);
       } catch (err) {
+        // Without its settings file an API account would quietly run on the signed-in one.
+        if (context?.anthropicBaseUrl) throw err;
         this.log?.("debug", `stream observer claude settings write failed: ${String(err)}`);
       }
+      if (previousSettingsFile && (!settingsFile || !this.sameFilePath(previousSettingsFile, settingsFile))) {
+        this.createdSettingsFiles.delete(previousSettingsFile);
+        await rm(previousSettingsFile, { force: true }).catch(() => undefined);
+      }
+      this.tokenByRef.set(ref, token);
+      this.routesByToken.set(token, {
+        ref,
+        engine,
+        nativeId,
+        anthropicUpstream,
+        openaiUpstream,
+        port,
+        at: Date.now(),
+        ...(settingsFile ? { settingsFile } : {}),
+        claudeConfigDir,
+        ...(context?.cwd ? { cwd: context.cwd } : {}),
+      });
+      this.saveState();
       return { env, argv, port };
     }
+    this.tokenByRef.set(ref, token);
+    this.routesByToken.set(token, { ref, engine, nativeId, anthropicUpstream, openaiUpstream, port, at: Date.now() });
+    this.saveState();
     return {
       env: {
         OPENAI_BASE_URL: `http://127.0.0.1:${port}/s/${token}/openai`,
@@ -856,7 +1051,7 @@ export class StreamObserver {
     engine: CliEngine,
     nativeId: string,
     childEnv: NodeJS.ProcessEnv,
-    context?: { claudeConfigDir?: string; cwd?: string; extraSettingsEnv?: Record<string, string> },
+    context?: ObserverLaunchContext,
   ): Promise<Record<string, string>> {
     return (await this.sessionLaunchFor(engine, nativeId, childEnv, context)).env;
   }
@@ -1047,27 +1242,38 @@ export class StreamObserver {
     if (snap) this.onTelemetry?.(ref, snap);
   }
 
-  private async resolveUpstreamProxy(targetUrl: URL): Promise<URL | null> {
+  private async systemProxy(): Promise<Record<string, string>> {
+    if (this.platform !== "win32" && this.platform !== "darwin") return {};
+    if (this.platform === "darwin" && Date.now() - this.proxyReadAt > MAC_PROXY_TTL_MS) this.invalidateProxyCache();
+    const epoch = this.proxyCacheEpoch;
+    let pending = this.proxyEnvPromise;
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => this.resolveSystemProxy())
+        .catch(() => ({}));
+      this.proxyReadAt = Date.now();
+      if (this.proxyCacheEpoch === epoch) this.proxyEnvPromise = pending;
+    }
+    const proxy = await pending;
+    if (this.proxyCacheEpoch !== epoch && this.proxyEnvPromise === pending) this.proxyEnvPromise = null;
+    return proxy;
+  }
+
+  /** The proxy this session's CLI would use without the relay. Its request reaches us over loopback, so whatever it was
+   * told is lost unless read here, in the CLI's own order: the system proxy a launch passes with `--settings`, then its
+   * settings files, then the environment. */
+  private async resolveUpstreamProxy(targetUrl: URL, route: SessionRoute): Promise<URL | null> {
     if (isLoopbackHost(targetUrl.hostname)) return null;
-    const isHttps = targetUrl.protocol === "https:";
-    const direct =
-      envLookup(this.env, isHttps ? "HTTPS_PROXY" : "HTTP_PROXY", this.platform) ??
-      envLookup(this.env, isHttps ? "https_proxy" : "http_proxy", this.platform) ??
-      envLookup(this.env, "ALL_PROXY", this.platform) ??
-      envLookup(this.env, "all_proxy", this.platform);
-    let raw = direct?.trim();
-    if (!raw && this.platform === "win32") {
-      this.proxyEnvPromise ??= agyProxyEnvironment(this.platform, this.env).catch(() => ({}));
-      const winProxy = await this.proxyEnvPromise;
-      raw = (isHttps ? winProxy.HTTPS_PROXY : winProxy.HTTP_PROXY) ?? winProxy.HTTPS_PROXY ?? winProxy.HTTP_PROXY;
-    }
-    if (!raw) return null;
-    try {
-      const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
-      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
-    } catch {
-      return null;
-    }
+    const vars = effectiveProxyVars([
+      await this.systemProxy(),
+      ...(route.engine === "claude" ? claudeSettingsEnvs(route.claudeConfigDir ?? path.join(this.homedir, ".claude"), route.cwd) : []),
+      this.env,
+    ]);
+    if (bypassesProxy(targetUrl, vars.NO_PROXY)) return null;
+    const named = targetUrl.protocol === "https:"
+      ? [vars.HTTPS_PROXY, vars.ALL_PROXY, vars.HTTP_PROXY]
+      : [vars.HTTP_PROXY, vars.ALL_PROXY];
+    return named.map(parseProxyUrl).find((proxy) => proxy !== null) ?? null;
   }
 
   private async handleRequest(clientReq: IncomingMessage, clientRes: ServerResponse): Promise<void> {
@@ -1103,19 +1309,19 @@ export class StreamObserver {
 
     let upstreamReq: http.ClientRequest;
     try {
-      const proxyUrl = await this.resolveUpstreamProxy(targetUrl);
+      const proxyUrl = await this.resolveUpstreamProxy(targetUrl, route);
       const isHttps = targetUrl.protocol === "https:";
       const targetPort = Number(targetUrl.port) || (isHttps ? 443 : 80);
 
       if (isHttps && proxyUrl) {
-        const tlsSocket = await openConnectTunnel(proxyUrl, targetUrl.hostname, targetPort);
+        const tlsSocket = await openConnectTunnel(proxyUrl, targetUrl.hostname, targetPort, this.connectTimeoutMs);
         upstreamReq = https.request({
           hostname: targetUrl.hostname,
           port: targetPort,
           path: `${targetUrl.pathname}${targetUrl.search}`,
           method: clientReq.method,
           headers: forwardHeaders,
-          agent: false,
+          // No `agent`, not even `false`: Node then makes its own and connects directly, past the tunnel.
           createConnection: () => tlsSocket,
         });
       } else if (!isHttps && proxyUrl) {
@@ -1143,13 +1349,17 @@ export class StreamObserver {
         });
       }
     } catch (err) {
+      this.invalidateProxyCache();
       this.log?.("debug", `stream observer upstream connect error: ${String(err)}`);
       if (!clientRes.headersSent) clientRes.writeHead(502);
       clientRes.end();
       return;
     }
 
+    let gotResponse = false;
     const onResponse = (upstreamRes: IncomingMessage) => {
+      gotResponse = true;
+      upstreamReq.setTimeout(0);
       if (clientRes.destroyed) {
         upstreamRes.destroy();
         return;
@@ -1173,9 +1383,17 @@ export class StreamObserver {
 
       const streamId = Symbol();
       const tap = createSseTap(
-        (liveTps, ttftMs) => this.updateLive(route.ref, streamId, liveTps, ttftMs),
-        () => this.clearStreaming(route.ref, streamId),
+        (liveTps, ttftMs) => {
+          if (this.closed) return;
+          this.updateLive(route.ref, streamId, liveTps, ttftMs);
+        },
+        () => {
+          if (this.closed) return;
+          this.clearStreaming(route.ref, streamId);
+        },
         (sample) => {
+          // Guard in-flight SSE responses against emitting telemetry or appending metrics after close/scope switch (P1.11).
+          if (this.closed) return;
           const tps = sample.outputTokens / (sample.decodeDurationMs / 1000);
           if (tps >= MIN_TPS && tps <= MAX_TPS) {
             this.recordFinalSample(route.ref, tps, sample.ttftMs);
@@ -1229,8 +1447,25 @@ export class StreamObserver {
       upstreamRes.on("aborted", abort);
     };
 
+    const connecting = setTimeout(() => upstreamReq.destroy(new Error("upstream connect timed out")), this.connectTimeoutMs);
+    upstreamReq.once("socket", (socket) => {
+      // A tunnel and a kept-alive socket are connected already.
+      if (!socket.connecting) clearTimeout(connecting);
+      else socket.once(targetUrl.protocol === "https:" ? "secureConnect" : "connect", () => clearTimeout(connecting));
+    });
+    upstreamReq.once("close", () => clearTimeout(connecting));
+    // The CLI gave up or was stopped before the first word.
+    clientRes.once("close", () => { if (!clientRes.writableEnded) upstreamReq.destroy(); });
+
+    upstreamReq.setTimeout(this.responseTimeoutMs, () => {
+      if (!gotResponse) {
+        this.invalidateProxyCache();
+        upstreamReq.destroy(new Error("upstream request timed out"));
+      }
+    });
     upstreamReq.on("response", onResponse);
     upstreamReq.on("error", (err) => {
+      if (!gotResponse) this.invalidateProxyCache();
       this.log?.("debug", `stream observer upstream request error: ${String(err)}`);
       if (!clientRes.headersSent) clientRes.writeHead(502);
       if (!clientRes.writableEnded) clientRes.end();
@@ -1252,8 +1487,10 @@ export class StreamObserver {
     ttftMs?: number;
     accuracy: "exact" | "derived";
   }): Promise<void> {
+    if (this.closed) return;
     const fileName = harnessFileFor(entry.engine);
     if (!fileName) return;
+    const targetMetricsDir = this.metricsDir;
     const record = {
       id: randomUUID(),
       ts: Date.now(),
@@ -1265,11 +1502,14 @@ export class StreamObserver {
       duration_ms: Math.round(entry.durationMs),
       ...(entry.ttftMs !== undefined ? { ttft_ms: Math.round(entry.ttftMs) } : {}),
       accuracy: entry.accuracy,
+      ...(this.scopeKey ? { scope_key: this.scopeKey } : {}),
     };
     try {
-      await mkdir(this.metricsDir, { recursive: true });
-      const file = path.join(this.metricsDir, fileName);
+      if (this.closed) return;
+      await mkdir(targetMetricsDir, { recursive: true });
+      const file = path.join(targetMetricsDir, fileName);
       await rotateMetricsFile(file);
+      if (this.closed) return;
       await appendFile(file, `${JSON.stringify(record)}\n`, "utf8");
     } catch {
       // Never disrupt active sessions if local metrics disk write fails.

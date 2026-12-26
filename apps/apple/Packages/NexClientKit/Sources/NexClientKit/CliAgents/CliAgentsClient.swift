@@ -160,9 +160,31 @@ public struct CliDispatchTarget: Codable, Sendable, Equatable {
     }
 }
 
+/// Who a Bot puts on one part of the work when it takes several Agents.
+public struct CliTeamRole: Codable, Sendable, Equatable, Identifiable {
+    public var role: String
+    public var engine: CliEngine
+    public var model: String
+    public var effort: String
+    public var id: String { role }
+
+    public init(role: String, engine: CliEngine, model: String = "", effort: String = "") {
+        self.role = role
+        self.engine = engine
+        self.model = model
+        self.effort = effort
+    }
+
+    public static let limit = 6
+    public static let engines: [CliEngine] = [.claude, .codex, .agy, .pi]
+    public static let usual = [CliTeamRole(role: "把关", engine: .claude), .init(role: "实现", engine: .agy), .init(role: "审查", engine: .codex)]
+}
+
 public struct CliDispatchConfig: Codable, Sendable, Equatable {
     public var primary: CliDispatchTarget
     public var fallback: CliDispatchTarget?
+    /// Read only here: Core keeps the roles when a saved config leaves them out. `saveBotTeam` changes them.
+    public var team: [CliTeamRole] = []
 
     public init(primary: CliDispatchTarget = .empty, fallback: CliDispatchTarget? = nil) {
         self.primary = primary
@@ -172,10 +194,11 @@ public struct CliDispatchConfig: Codable, Sendable, Equatable {
     public static let empty = CliDispatchConfig()
     public var isEmpty: Bool { primary.isEmpty && (fallback?.isEmpty ?? true) }
 
-    enum CodingKeys: String, CodingKey { case primary, fallback }
+    enum CodingKeys: String, CodingKey { case primary, fallback, team }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        team = (try? c.decodeIfPresent([CliTeamRole].self, forKey: .team)) ?? []
         if c.contains(.primary) || c.contains(.fallback) {
             primary = (try? c.decodeIfPresent(CliDispatchTarget.self, forKey: .primary)) ?? .empty
             let rawFb = try? c.decodeIfPresent(CliDispatchTarget.self, forKey: .fallback)
@@ -281,6 +304,16 @@ extension CoreClient {
         return try await send(request(Self.cliBase + "/dispatch-defaults", query: [], body: JSONEncoder().encode(Body(botId: botID, config: config)), method: "PUT"), as: CliDispatchDefaults.self)
     }
 
+    /// Changes only the roles; the Bot's device and Harness stay as they are.
+    public func saveBotTeam(botID: String, team: [CliTeamRole]) async throws -> CliDispatchDefaults {
+        struct Body: Encodable {
+            struct Config: Encodable { let team: [CliTeamRole] }
+            let botId: String
+            let config: Config
+        }
+        return try await send(request(Self.cliBase + "/dispatch-defaults", query: [], body: JSONEncoder().encode(Body(botId: botID, config: .init(team: team))), method: "PUT"), as: CliDispatchDefaults.self)
+    }
+
     public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int, summary: Bool = false) async throws -> CliTranslationSettings {
         struct Body: Encodable {
             let selection: CliTranslationSelection?
@@ -384,13 +417,13 @@ extension CoreClient {
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
                                 permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom,
                                 forkAt: forkFrom != nil ? forkAt : nil)
-        let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 60), as: CliKeyResult.self)
+        let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 90), as: CliKeyResult.self)
         return r.key
     }
 
     /// `GET /api/cli-agents/dirs`: the sub-folders of an absolute folder on the computer; "" lists its drives and home folder.
     public func cliDirs(deviceId: String, path: String) async throws -> CliDirListing {
-        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)])
+        try await get(Self.cliBase + "/dirs", query: [("deviceId", deviceId), ("path", path)], timeout: 90)
     }
 
     /// `POST /api/cli-agents/probe`: the computer looks for its CLIs again (one installed since it connected shows up).
@@ -443,14 +476,38 @@ extension CoreClient {
         return r.accounts?.values ?? []
     }
 
+    /// What this computer's NexBot can do besides sign-ins; an older one can do neither.
+    public func cliAccountSupport(deviceId: String) async throws -> (api: Bool, shell: Bool) {
+        struct Response: Decodable, Sendable { let api: Bool?; let shell: Bool? }
+        let r: Response = try await get(Self.cliBase + "/accounts", query: [("deviceId", deviceId)])
+        return (r.api == true, r.shell == true)
+    }
+
+    /// Endpoint and key pairs in the computer's shell aliases, without the keys.
+    public func cliScanShellAccounts(deviceId: String) async throws -> [CliShellImport] {
+        struct Body: Encodable { let deviceId: String }
+        struct Response: Decodable, Sendable { let imports: LossyList<CliShellImport>? }
+        let r: Response = try await post(Self.cliBase + "/accounts/shell-scan", body: Body(deviceId: deviceId), timeout: 30)
+        return r.imports?.values ?? []
+    }
+
+    public func cliImportShellAccounts(deviceId: String, ids: [String]) async throws -> [CliAccountView] {
+        struct Body: Encodable { let deviceId: String; let ids: [String] }
+        struct Response: Decodable, Sendable { let accounts: LossyList<CliAccountView>? }
+        let r: Response = try await post(Self.cliBase + "/accounts/shell-import", body: Body(deviceId: deviceId, ids: ids), timeout: 45)
+        return r.accounts?.values ?? []
+    }
+
     public func cliUpsertAccount(deviceId: String, input: CliAccountUpsertInput) async throws -> CliAccountView {
         struct Body: Encodable {
             let deviceId: String; let id: String?; let engine: String; let name: String
             let sharedHome: Bool?; let configDir: String?; let mainDir: String?
+            let api: CliAccountApiInput?; let team: Bool?
         }
         struct Response: Decodable, Sendable { let account: CliAccountView }
         let body = Body(deviceId: deviceId, id: input.id, engine: input.engine.rawValue, name: input.name,
-                        sharedHome: input.sharedHome, configDir: input.configDir, mainDir: input.mainDir)
+                        sharedHome: input.sharedHome, configDir: input.configDir, mainDir: input.mainDir,
+                        api: input.api, team: input.team)
         let r: Response = try await post(Self.cliBase + "/accounts/upsert", body: body)
         return r.account
     }
@@ -479,6 +536,13 @@ extension CoreClient {
         struct Response: Decodable, Sendable { let harnesses: [CliHarnessStatus] }
         let r: Response = try await post(Self.cliBase + "/harnesses/status", body: Body(deviceId: deviceId, refresh: refresh), timeout: 25)
         return r.harnesses
+    }
+
+    public func cliInstallHarness(deviceId: String, engine: CliEngine) async throws -> CliHarnessStatus {
+        struct Body: Encodable { let deviceId: String; let engine: String }
+        let item: CliHarnessStatus = try await post(Self.cliBase + "/harnesses/install", body: Body(deviceId: deviceId, engine: engine.rawValue), timeout: 330)
+        guard item.installed, item.engine == engine else { throw CoreError(kind: .decoding, message: "安装结果格式不对") }
+        return item
     }
 
     public func cliUpgradeHarness(deviceId: String, engine: CliEngine) async throws -> CliHarnessUpgradeResult {
@@ -535,7 +599,7 @@ extension CoreClient {
     }
 
     public func cliContinueDetailed(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) async throws -> CliContinueResult {
-        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 60)
+        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 90)
     }
 
     /// A handoff can start a new process before sending. Recover a lost acknowledgement
@@ -553,7 +617,7 @@ extension CoreClient {
             }
             try Task.checkCancellation()
             // A transport timeout (including HTTP 408) is not a definitive 4xx rejection.
-            throw CoreError(kind: .network, message: "发送结果待确认", code: "unknown", urlErrorCode: failure.urlErrorCode)
+            throw CoreError(kind: .network, message: "发送失败，请重试", code: "unknown", urlErrorCode: failure.urlErrorCode)
         }
     }
 
@@ -624,7 +688,7 @@ extension CoreClient {
             if result.status == "withdrawn" { throw CoreError(kind: .http, message: "本轮已结束", code: "turn_changed") }
             if result.status == "failed" { throw CoreError(kind: .http, message: "重新生成失败") }
             guard result.status == "sent" || result.status == "confirmed", result.held != true, result.delivery != "unconfirmed" else {
-                throw CoreError(kind: .http, message: result.held == true ? CliSendResult.heldNote : "投递结果待确认", code: "unknown")
+                throw CoreError(kind: .http, message: result.held == true ? CliSendResult.heldNote : "发送失败", code: "unknown")
             }
             return result
         }
@@ -658,16 +722,42 @@ extension CoreClient {
         return try await postCliMessage("/send", body: body)
     }
 
-    /// Returns the delivery notice when Core cannot confirm immediate steering.
+    /// Keep the receipt and error code for in-chat steering. Only an explicit turn
+    /// refusal may cause a second send. A timeout might have already delivered it.
+    public func cliInterject(key: CliSessionKey, text: String, working: Bool, id: String) async throws -> String? {
+        guard text.utf8.count <= Self.cliMaxSendBytes else { throw CoreError(kind: .http, message: "内容太长") }
+        let refused = ["busy", "turn_changed", "conflict"]
+        var queued = false
+        let result: CliSendResult
+        do {
+            let body = CliSendBody(key: key, text: text, delivery: working ? "steer" : "send", clientMessageId: id, requestId: id)
+            let receipt = try await postCliMessage("/send", body: body)
+            if let code = receipt.errorCode, refused.contains(code) {
+                throw CoreError(kind: .http, message: "无法插话", code: code)
+            }
+            result = receipt
+        } catch let error as CoreError where refused.contains(error.code ?? "") {
+            queued = true
+            let queuedID = id + "-queue"
+            result = try await cliEnqueue(key: key, text: text, clientMessageId: queuedID, requestId: queuedID)
+        }
+        guard result.errorCode == nil, result.dispatched || result.enqueued else {
+            throw CoreError(kind: .http, message: result.failureMessage ?? (result.status == "uncertain" ? "送达状态未知" : "没有发出去"))
+        }
+        if result.held == true { return CliSendResult.heldNote }
+        return queued || result.delivery == "queue" || result.enqueued || result.nativeQueued == true ? "这一轮结束后送达" : nil
+    }
+
+    /// Returns a notice when the message did not join the running turn.
     public func cliSteer(key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
         let body = CliSendBody(key: key, text: text, delivery: "steer", clientMessageId: UUID().uuidString, requestId: UUID().uuidString, questionId: questionId, interruptWaiting: interruptWaiting ? true : nil)
         let route = questionId != nil || interruptWaiting ? "/steer-waiting" : "/send"
         let result: CliSendResult = try await postCliMessage(route, body: body)
         switch result.status {
         case "failed": return "引导失败，消息已保留"
-        case "uncertain": return "引导结果待确认"
-        case "pending": return "引导暂未送达，已排队"
-        default: return result.delivery == "unconfirmed" ? "已发送，未确认" : nil
+        case "uncertain": return "引导失败"
+        case "pending": return "已排队"
+        default: return nil
         }
     }
 
@@ -1054,11 +1144,12 @@ extension CoreClient {
     /// A question answer maps the question text to the chosen labels joined by ", ".
     /// A request that was answered elsewhere or expired fails with code `not_found`.
     /// `always` (with allow) also allows such calls for the rest of the session, for a request that offers it.
-    public func cliAnswer(id: String, decision: CliDecision, answers: [String: String]? = nil, always: Bool = false) async throws {
+    @discardableResult public func cliAnswer(id: String, decision: CliDecision, answers: [String: String]? = nil, always: Bool = false) async throws -> String? {
         let body = CliAnswerBody(id: id, decision: decision, answers: decision == .allow ? answers : nil,
                                  always: always && decision == .allow ? true : nil)
         let timeout: TimeInterval = decision == .discuss || decision == .skip ? 90 : 15
-        let _: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: body, timeout: timeout)
+        let receipt: CliOutcomeResult = try await post(Self.cliBase + "/answer", body: body, timeout: timeout)
+        return receipt.outcome
     }
 
     /// Hands the session's record over to an assistant. Returns where it landed.
@@ -1195,14 +1286,18 @@ public struct CliHarnessStatus: Codable, Sendable, Equatable, Identifiable {
     public let engine: CliEngine
     public let installed: Bool
     public let version: String?
+    public let canInstall: Bool?
     public let canUpgrade: Bool
+    public let updateAvailable: Bool?
     public let running: Int
 
-    public init(engine: CliEngine, installed: Bool, version: String? = nil, canUpgrade: Bool, running: Int) {
+    public init(engine: CliEngine, installed: Bool, version: String? = nil, canInstall: Bool? = nil, canUpgrade: Bool, updateAvailable: Bool? = nil, running: Int) {
         self.engine = engine
         self.installed = installed
         self.version = version
+        self.canInstall = canInstall
         self.canUpgrade = canUpgrade
+        self.updateAvailable = updateAvailable
         self.running = running
     }
 }
@@ -1211,6 +1306,7 @@ public struct CliHarnessUpgradeResult: Codable, Sendable, Equatable {
     public let engine: CliEngine
     public let ok: Bool
     public let upgraded: Bool
+    public let current: Bool?
     public let previousVersion: String?
     public let version: String?
     public let error: String?
@@ -1220,6 +1316,7 @@ public struct CliHarnessUpgradeResult: Codable, Sendable, Equatable {
         engine: CliEngine,
         ok: Bool,
         upgraded: Bool,
+        current: Bool? = nil,
         previousVersion: String? = nil,
         version: String? = nil,
         error: String? = nil,
@@ -1228,6 +1325,7 @@ public struct CliHarnessUpgradeResult: Codable, Sendable, Equatable {
         self.engine = engine
         self.ok = ok
         self.upgraded = upgraded
+        self.current = current
         self.previousVersion = previousVersion
         self.version = version
         self.error = error

@@ -5,6 +5,7 @@ import NexClientKit
 struct ConversationView: View {
     let workspace: WorkspaceStore
     let botID: String
+    let collaboration: CollaborationPresentation
     var showsInspectorToggle = true
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
@@ -50,6 +51,7 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             header
             if let banner = modelBanner { noModelBanner(banner) }
+            if let wakeNotice = bot?.externalWakeNotice { externalWakeBanner(wakeNotice) }
             if let topicID = openTopicID {
                 FinanceTopicsView(
                     workspace: workspace,
@@ -66,12 +68,17 @@ struct ConversationView: View {
                     conversation: conv,
                     bot: bot,
                     isActive: isMainChatActive,
+                    hasPendingApprovals: !pendingApprovals.isEmpty,
                     messageSelection: $messageSelection,
                     scrollPillVisible: $scrollPillVisible,
                     onOpenImage: { imagePreview = $0 },
                     onOpenVideo: { videoPreview = $0 },
                     onOpenTopic: { ui.openTopic(botID: botID, topicID: $0) }
                 )
+                if messageSelection == nil {
+                    CollaborationDock(workspace: workspace, conversation: conv)
+                        .frame(maxWidth: Theme.readingWidth).padding(.horizontal, 10)
+                }
                 VStack(spacing: 10) {
                     if let task = activeComputerTask, let deviceID = task.computerDeviceId {
                         let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
@@ -95,7 +102,11 @@ struct ConversationView: View {
                             workspace: workspace,
                             approval: approval,
                             jobTitle: jobTitle,
-                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id
+                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id,
+                            onDiscuss: {
+                                guard workspace.selectedBotID == botID, ui.page == .conversation, openTopicID == nil else { return }
+                                ui.composerFocusTick += 1
+                            }
                         )
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
@@ -110,6 +121,7 @@ struct ConversationView: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .modifier(CollaborationHost(workspace: workspace, conversation: conv, presentation: collaboration))
         .overlay { if dropTargeted { dropHighlight } }
         .onChange(of: botID) {
             messageSelection = nil
@@ -120,6 +132,7 @@ struct ConversationView: View {
             memoryBaseline = memorySignatures
         }
         .onChange(of: openTopicID) {
+            collaboration.close()
             messageSelection = nil
             scrollPillVisible = false
         }
@@ -136,7 +149,10 @@ struct ConversationView: View {
         .onChange(of: isMainChatActive, initial: true) { conv.isActive = isMainChatActive }
         .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
         .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
-        .onDisappear { conv.isActive = false }
+        .onDisappear {
+            conv.isActive = false
+            if collaboration.target?.item.scope == .bot(botID) { collaboration.close() }
+        }
         .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
         .sheet(item: $memoryDetail) { target in
             MemoryUpdateDetailView(
@@ -226,7 +242,7 @@ struct ConversationView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(TonePressStyle(.button))
-            .help("切换助手").accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
+            .help("切换助手").accessibilityLabel("\(bot?.name ?? "助手")，切换助手")
             .popover(isPresented: $switchingAssistant, arrowEdge: .bottom) {
                 AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                     switchingAssistant = false
@@ -260,6 +276,17 @@ struct ConversationView: View {
         .padding(.bottom, 8)
     }
 
+    private func externalWakeBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
+            Text(text).font(Theme.font(12)).foregroundStyle(Theme.foreground).lineLimit(2)
+            Spacer()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.bottom, 8)
+    }
+
     // MARK: Approval and task lines
 
     private func waitingLine(_ peerID: String) -> some View {
@@ -285,11 +312,11 @@ struct NoAgentsWelcome: View {
     var body: some View {
         VStack(spacing: 14) {
             BrandMark(size: 64)
-            Text("创建你的第一个 Agent").font(Theme.font(22, weight: .semibold))
+            Text("创建你的第一个助手").font(Theme.font(22, weight: .semibold))
             Button { AgentUI.shared.createAgent() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    Text("创建 Agent").font(Theme.font(13, weight: .semibold))
+                    Text("创建助手").font(Theme.font(13, weight: .semibold))
                 }
                 .foregroundStyle(Theme.primaryForeground).padding(.horizontal, 18).frame(height: 38)
                 .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).contentShape(Rectangle())
@@ -307,6 +334,7 @@ private struct MessageList: View {
     let conversation: ConversationStore
     let bot: Bot?
     let isActive: Bool
+    let hasPendingApprovals: Bool
     @Binding var messageSelection: Set<String>?
     @Binding var scrollPillVisible: Bool
     @State private var actionMessageID: String?
@@ -414,6 +442,9 @@ private struct MessageList: View {
         let showsScrollPill = (!atBottom && !items.isEmpty) || focusedID != nil
         let botPlans = workspace.state?.plans(botID: botID) ?? []
         let livePlans = livePlans(from: botPlans)
+        let primaryPlanID = hasPendingApprovals ? nil : livePlans.first {
+            $0.status == .waiting && $0.approvalID != nil && $0.argumentHash != nil
+        }?.id
         let tasks = visibleTasks()
         let latestUserJobSeq: [String: Int] = conversation.messages.reduce(into: [:]) { result, message in
             guard message.isFromUser, let jobID = message.jobID else { return }
@@ -538,7 +569,7 @@ private struct MessageList: View {
                                                     .padding(-4).allowsHitTesting(false)
                                             }
                                         }
-                                        .chatSelectable(message.id, selection: $messageSelection)
+                                        .modifier(OptionalChatSelectable(enabled: message.secretCard == nil, id: message.id, selection: $messageSelection))
                                         .padding(.top, joined ? 4 : 14)
                                 }
                                 .id(item.id)
@@ -597,7 +628,8 @@ private struct MessageList: View {
                             },
                             onStop: {
                                 try await workspace.cancelTask(plan.taskID)
-                            }
+                            },
+                            isKeyboardPrimary: plan.id == primaryPlanID
                         )
                         .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
                     }
@@ -659,11 +691,15 @@ private struct MessageList: View {
                     welcome
                 }
             }
-            .modifier(ChatTextSelection(scope: botID, selectingMessages: messageSelection != nil) { id, text in
-                guard let message = conversation.messages.first(where: { $0.id == id }) else { return }
+            .modifier(ChatTextSelection(
+                scope: botID,
+                selectingMessages: messageSelection != nil,
+                notes: Binding(
+                    get: { AgentUI.shared.notes[botID] ?? [] },
+                    set: { AgentUI.shared.notes[botID] = $0.isEmpty ? nil : $0 }
+                )
+            ) {
                 actionMessageID = nil
-                conversation.replyJob = nil
-                AgentUI.shared.quotes[botID] = QuoteDraft(author: senderLabel(message, bot: bot, workspace: workspace), text: text, isSelection: true)
                 ui.composerFocusTick += 1
             })
             .overlay(alignment: .bottomTrailing) {
@@ -735,6 +771,12 @@ private struct MessageList: View {
                     proxy.scrollTo(hit.scrollID, anchor: .center)
                 }
             }
+            .modifier(CollaborationJump { id in
+                atBottom = false
+                expandHold = false
+                scrollCoalescer.cancel()
+                proxy.scrollTo(id, anchor: .center)
+            })
             .onChange(of: showsScrollPill, initial: true) { _, next in
                 if scrollPillVisible != next { scrollPillVisible = next }
             }
@@ -1088,11 +1130,20 @@ private struct AssistantFrame<Content: View>: View {
     var avatarLift: CGFloat = 22
     var state: CompanionState = .idle
     @ViewBuilder let content: () -> Content
+    @Environment(UIState.self) private var ui
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if showAvatar, let bot {
-                AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26).padding(.bottom, avatarLift)
+                if bot.isExternalBot {
+                    ExternalBotDeviceMenu(workspace: workspace, botID: bot.id, onOpenDevices: { ui.openSettings(.devices) }) {
+                        AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26)
+                    }
+                    .help(bot.externalLinkedDeviceID != nil ? "唤醒或管理云电脑" : "查看连接状态")
+                    .padding(.bottom, avatarLift)
+                } else {
+                    AgentAvatar(appearance: workspace.appearance(bot), state: state, size: 26).padding(.bottom, avatarLift)
+                }
             } else {
                 Color.clear.frame(width: 26, height: 1)
             }
@@ -1139,12 +1190,23 @@ private struct MessageRow: View {
     }
 
     @ViewBuilder private var messageBody: some View {
-        if message.isJobStart {
+        if let split = message.split {
+            JobSplitCard(split: split, workspace: workspace, appearance: bot.map { workspace.appearance($0) } ?? .plush(.blue),
+                         actions: JobSplitActions(details: { AgentUI.shared.job = JobSheetItem(id: $0) }, reply: replyTo, quote: { text in
+                             AgentUI.shared.quotes[botID] = QuoteDraft(author: bot?.name ?? "助手", text: text)
+                             ui.composerFocusTick += 1
+                         }, openBot: { ui.closeTopic(botID: $0); workspace.select($0) }))
+        } else if let kept = message.keptBotID.flatMap({ workspace.bot($0) }) {
+            KeptBotCard(kept: kept, from: bot.map { workspace.appearance($0) } ?? .plush(.blue), to: workspace.appearance(kept), at: message.createdAt) {
+                ui.closeTopic(botID: kept.id); workspace.select(kept.id)
+            }
+        } else if message.isJobStart {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isCliDispatch {
-            CliDispatchMarkerView(message: message) {
-                if let key = message.cliSessionKey { AgentNotifier.shared.onOpenCliSession?(key) }
-            }
+            BotDispatchRow(message: message, workspace: workspace, reply: { item in
+                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "助手", text: item.quoteText)
+                ui.composerFocusTick += 1
+            }, open: { AgentNotifier.shared.onOpenCliSession?($0) })
         } else if message.isJobReport {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1168,9 +1230,12 @@ private struct MessageRow: View {
         } else if let secretCard = message.secretCard {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {
-                    SecretCardPanel(card: secretCard, client: workspace.client) {
-                        Task { await workspace.refresh() }
-                    }
+                    SecretCardPanel(
+                        card: secretCard,
+                        client: workspace.client,
+                        onChanged: { Task { await workspace.refresh() } },
+                        onOpenVault: { ui.openSecretsVault($0) }
+                    )
                     meta
                 }
             }
@@ -1182,6 +1247,9 @@ private struct MessageRow: View {
                 } else {
                     Text(message.content).font(Theme.font(12)).foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity).textSelection(.enabled)
+                    if message.sourceKey.hasPrefix("knowledge-reminder:"), message.content != "[已遗忘]" {
+                        KnowledgeReminderLink(workspace: workspace)
+                    }
                 }
             }
         } else if message.isFromUser {
@@ -1231,13 +1299,15 @@ private struct MessageRow: View {
 
     private var userRow: some View {
         let parsed = AttachmentLink.parse(message.content)
+        let parsedAnn = CliTranscript.parseSentAnnotations(parsed.body)
+        let bodyText = parsedAnn.annotations.isEmpty ? parsed.body : parsedAnn.text
         let media = parsed.links.filter(\.isMedia), files = parsed.links.filter { !$0.isMedia }
         return VStack(alignment: .trailing, spacing: 6) {
             if message.jobID != nil {
                 Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(Theme.font(11)).foregroundStyle(Theme.muted)
             }
-            if !parsed.body.isEmpty {
-                ChatMarkdown(source: parsed.body, hug: true)
+            if !bodyText.isEmpty {
+                ChatMarkdown(source: bodyText, hug: true)
                     .equatable()
                     .environment(\.agentAnnotationMessageID, message.id)
                     .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
@@ -1250,6 +1320,9 @@ private struct MessageRow: View {
             }
             ForEach(files) { link in
                 AttachmentCard(link: link, conversation: workspace.conversation(for: botID))
+            }
+            if !parsedAnn.annotations.isEmpty {
+                ChatSentAnnotationsPill(annotations: parsedAnn.annotations)
             }
             if actionsVisible { meta }
         }
@@ -1267,7 +1340,7 @@ private struct MessageRow: View {
             if message.role == "peer" {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 22) }
-                    Text("\(peer?.name ?? "Agent") · \(message.kind == "request" ? "发来任务" : "返回结果")").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted)
+                    Text("\(peer?.name ?? "助手") · \(message.kind == "request" ? "发来任务" : "返回结果")").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted)
                 }
                 .padding(.leading, 4)
             }
@@ -1431,12 +1504,12 @@ private struct MessageRow: View {
             Button { if let peer { ui.closeTopic(botID: peer.id); workspace.select(peer.id) } } label: {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 20) }
-                    Text(peer?.name ?? "Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground)
+                    Text(peer?.name ?? "助手").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Theme.wash, in: Capsule()).contentShape(Capsule())
             }
-            .buttonStyle(.plain).disabled(peer == nil).accessibilityLabel("打开 \(peer?.name ?? "Agent") 的消息")
+            .buttonStyle(.plain).disabled(peer == nil).accessibilityLabel("打开 \(peer?.name ?? "助手") 的消息")
             if let at = message.createdAt {
                 Text(TimeFormat.formatTime(at)).font(Theme.font(10)).foregroundStyle(Theme.muted)
                     .help(at.formatted(date: .numeric, time: .standard))
@@ -1448,10 +1521,10 @@ private struct MessageRow: View {
     private var repliedCard: some View {
         AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
+                Text(bot?.name ?? "助手").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
                 FoldedReply(
                     content: message.content,
-                    recipient: peer?.name ?? "Agent",
+                    recipient: peer?.name ?? "助手",
                     pending: false,
                     handoffTaskID: message.role == "assistant" ? message.taskID : nil
                 )
@@ -1521,8 +1594,8 @@ private struct StreamingReply: View {
             if link != nil {
                 AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, avatarLift: 0, state: bot.map { workspace.companionState($0.id) } ?? .idle) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
-                        FoldedReply(content: stream.text, recipient: peer?.name ?? "Agent", pending: true, handoffTaskID: stream.taskId)
+                        Text(bot?.name ?? "助手").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
+                        FoldedReply(content: stream.text, recipient: peer?.name ?? "助手", pending: true, handoffTaskID: stream.taskId)
                     }
                 }
             } else {
@@ -1565,11 +1638,16 @@ private struct TypingDots: View {
 @MainActor private func isBotProcessing(
     workspace: WorkspaceStore,
     conversation: ConversationStore,
+    bot: Bot?,
     livePlans: [NexBotPlan],
     tasks: [AgentTask]
 ) -> Bool {
-    workspace.connection == .connected && !conversation.hasStreamingReplies && livePlans.isEmpty
-        && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
+    let externalWaiting = bot?.isExternalBot == true
+        && bot?.externalWakeStatus != "failed"
+        && bot?.externalWakeStatus != "disabled"
+        && conversation.isWaitingExternalReply
+    return workspace.connection == .connected && !conversation.hasStreamingReplies && livePlans.isEmpty
+        && (conversation.isSending || externalWaiting || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
 }
 
 private struct BotScrollAnchorModifier: ViewModifier {
@@ -1702,10 +1780,10 @@ private struct BotProcessingRow: View {
     let tasks: [AgentTask]
 
     var body: some View {
-        if isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+        if isBotProcessing(workspace: workspace, conversation: conversation, bot: bot, livePlans: livePlans, tasks: tasks) {
             NexBotThinkingRow(
                 bot: bot, bots: workspace.bots,
-                phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
+                phrase: tasks.isEmpty ? (conversation.isSending ? "正在发送…" : "等待回复…") : ToolLabels.taskPhrase(tasks.first)
             )
             .padding(.top, 14)
         }
@@ -1727,7 +1805,7 @@ private struct BotEmptyOverlay<Welcome: View>: View {
             }
         } else if conversation.timelineIsEmpty && conversation.optimisticMessages.isEmpty
                     && !conversation.hasStreamingReplies && livePlans.isEmpty
-                    && !isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks) {
+                    && !isBotProcessing(workspace: workspace, conversation: conversation, bot: workspace.bot(conversation.botID), livePlans: livePlans, tasks: tasks) {
             welcome()
         }
     }
@@ -1766,7 +1844,7 @@ private struct BotFollowObserver: ViewModifier {
             approvalCount: workspace.approvals.count,
             livePlansKey: livePlansKey,
             activeTaskID: tasks.first?.id ?? "",
-            processing: isBotProcessing(workspace: workspace, conversation: conversation, livePlans: livePlans, tasks: tasks)
+            processing: isBotProcessing(workspace: workspace, conversation: conversation, bot: workspace.bot(conversation.botID), livePlans: livePlans, tasks: tasks)
         )
         content
             .onChange(of: trigger) { onTailChange() }

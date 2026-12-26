@@ -8,6 +8,34 @@ import { ScreenPromptError, ScreenPrompts, TERMINAL_PROMPT_TOOL, parsePromptScre
 const RULE = "─".repeat(120);
 const DOTS = "╌".repeat(120);
 
+const CLAUDE_THEME = [
+  "Welcome to Claude Code",
+  "Choose the text style that looks best with your terminal:",
+  "To change this later, run /theme",
+  "❯ 1. Auto (match terminal)",
+  "  2. Dark mode",
+  "  3. Light mode",
+  "  4. Dark mode (colorblind-friendly)",
+  "  5. Light mode (colorblind-friendly)",
+  "  6. Dark mode (ANSI colors only)",
+  "  7. Light mode (ANSI colors only)",
+  "Press Enter to continue…",
+].join("\n");
+
+const CLAUDE_THEME_UNNUMBERED = [
+  "Welcome to Claude Code",
+  "Choose the text style that looks best with your terminal:",
+  "To change this later, run /theme",
+  "❯ ✔ Auto (match terminal)",
+  "  Dark mode",
+  "  Light mode",
+  "  Dark mode (colorblind-friendly)",
+  "  Light mode (colorblind-friendly)",
+  "  Dark mode (ANSI colors only)",
+  "  Light mode (ANSI colors only)",
+  "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting",
+].join("\n");
+
 const CLAUDE_READ = [
   "● I'll read the file.",
   RULE,
@@ -82,6 +110,42 @@ const CODEX_QUESTION_LAST = [
 ].join("\n");
 
 describe("parsePromptScreen", () => {
+  it("recognizes Claude's first-run theme picker as an answerable choice", () => {
+    const prompt = parsePromptScreen(CLAUDE_THEME)!;
+    expect(prompt).toMatchObject({
+      mode: "choice",
+      question: "Choose the text style that looks best with your terminal:",
+    });
+    expect(prompt.options.map((option) => option.label)).toEqual([
+      "Auto (match terminal)",
+      "Dark mode",
+      "Light mode",
+      "Dark mode (colorblind-friendly)",
+      "Light mode (colorblind-friendly)",
+      "Dark mode (ANSI colors only)",
+      "Light mode (ANSI colors only)",
+    ]);
+    expect(prompt.options[0]!.keys).toEqual(["enter"]);
+    expect(prompt.options[1]!.keys).toEqual(["down", "enter"]);
+    expect(promptQuestionCard(prompt, "claude").questions[0]?.options.map((option) => option.label)).toEqual(prompt.options.map((option) => option.label));
+  });
+
+  it("recognizes Claude 2.1.353's unnumbered theme picker and extended footer", () => {
+    const prompt = parsePromptScreen(CLAUDE_THEME_UNNUMBERED)!;
+    expect(prompt).toMatchObject({ mode: "choice", question: "Choose the text style that looks best with your terminal:" });
+    expect(prompt.options.map((option) => option.label)).toEqual([
+      "Auto (match terminal)",
+      "Dark mode",
+      "Light mode",
+      "Dark mode (colorblind-friendly)",
+      "Light mode (colorblind-friendly)",
+      "Dark mode (ANSI colors only)",
+      "Light mode (ANSI colors only)",
+    ]);
+    expect(prompt.options[0]!.keys).toEqual(["enter"]);
+    expect(prompt.options[1]!.keys).toEqual(["down", "enter"]);
+  });
+
   it("reads Claude's Read dialog: the call, its argument and the session option", () => {
     const prompt = parsePromptScreen(CLAUDE_READ)!;
     expect(prompt).toMatchObject({ title: "Read file", question: "Do you want to proceed?" });
@@ -581,5 +645,79 @@ describe("ScreenPrompts", () => {
     await r.prompts.scan();
     expect(r.pressed).toEqual([]);
     expect(r.requests()[0]).toMatchObject({ kind: "question", tool: TERMINAL_PROMPT_TOOL, summary: "Change effort level?" });
+  });
+
+  it("never re-inserts a failed approval card or stale unsent/cooldown state after clear() across scope switch (R4.04 / R5.04)", async () => {
+    const ref = "claude:01a24e52-9c92-77b1-8231-310183ef07aa" as CliSessionRef;
+    const ref2 = "claude:01a24e52-9c92-77b1-8231-310183ef07ab" as CliSessionRef;
+    let clock = 10_000;
+    let linked = true;
+    const emitted: DeviceCliMessage[] = [];
+    let failPress!: (err: Error) => void;
+    const pressGate = new Promise<void>((_, reject) => { failPress = reject; });
+    let pressEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => { pressEntered = resolve; });
+    const termA = { ref, engine: "claude" as const, address: "t-a", launchId: "launch-a", scopeKey: "scope-a", hcGeneration: 1 };
+    const termA2 = { ref: ref2, engine: "claude" as const, address: "t-a2", launchId: "launch-a2", scopeKey: "scope-a", hcGeneration: 1 };
+    let liveTerms = [termA, termA2];
+
+    const prompts = new ScreenPrompts({
+      terminals: () => liveTerms,
+      reported: () => false,
+      maybeWaiting: async () => true,
+      read: async () => CLAUDE_READ,
+      press: async () => {
+        pressEntered();
+        await pressGate;
+      },
+      emit: (m) => {
+        if (!linked) return false;
+        emitted.push(m);
+        return true;
+      },
+      linked: () => linked,
+      now: () => clock,
+      graceMs: () => 0,
+    });
+
+    await prompts.scan();
+    const cards = emitted.filter((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request");
+    expect(cards).toHaveLength(2);
+    const card = cards.find((c) => c.ref === ref)!;
+    const card2 = cards.find((c) => c.ref === ref2)!;
+    expect(prompts.owns(card.id)).toBe(true);
+    expect(prompts.owns(card2.id)).toBe(true);
+
+    // Queue a REAL unsent cli.request.resolved by closing card2 via noteAnswered while unlinked (R5.04),
+    // and hang answer() on card1 inside press()
+    emitted.length = 0;
+    linked = false;
+    prompts.noteAnswered(ref2, 2500);
+    expect(prompts.owns(card2.id)).toBe(false);
+    expect(emitted).toEqual([]); // delivery failed because linked=false -> queued in unsent!
+    linked = true;
+    const answerPromise = prompts.answer({ id: card.id, decision: "allow" });
+    await enteredPromise;
+
+    // Scope switches -> bridge calls clear() and replaces terminals
+    liveTerms = [];
+    prompts.clear();
+
+    // Now the stale press() rejects
+    failPress(new Error("scope changed"));
+    await expect(answerPromise).rejects.toThrow("scope changed");
+
+    // Old card must NOT be re-inserted, and relink() must emit ZERO old requests and ZERO stale unsent resolves
+    expect(prompts.owns(card.id)).toBe(false);
+    expect(prompts.openCount).toBe(0);
+    emitted.length = 0;
+    prompts.relink();
+    expect(emitted).toEqual([]);
+
+    // Cooldown from the cleared scope was also cleared
+    clock += 100;
+    liveTerms = [{ ref: ref2, engine: "claude", address: "t-b", launchId: "launch-b", scopeKey: "scope-b", hcGeneration: 2 }];
+    await prompts.scan();
+    expect(emitted.filter((m) => m.type === "cli.request")).toHaveLength(1);
   });
 });

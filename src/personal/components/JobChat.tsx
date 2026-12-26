@@ -2,6 +2,7 @@ import { FailureNotice } from "./FailureNotice";
 import { useJobManagement } from "./JobPanel";
 import type { JobCardActions } from "./JobReportCard";
 import { DictationButton } from "../dictation/DictationButton";
+import { useComposerAutosize } from "../cli-agents/composer-autosize";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronLeft } from "lucide-react";
@@ -194,12 +195,7 @@ export function JobChat({ id, botName, avatar, back, renderContent, botId, actio
     if (sendPinNonce > 0) scroll.pinToBottom("auto");
   }, [sendPinNonce, scroll.pinToBottom]);
 
-  useLayoutEffect(() => {
-    const el = field.current;
-    if (!el) return;
-    el.style.height = "auto";
-    if (el.scrollHeight > 0) el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
-  }, [draft]);
+  useComposerAutosize(field, draft, id, "parent");
 
   const send = async (event: FormEvent) => {
     event.preventDefault();

@@ -125,13 +125,11 @@
 !macroend
 
 !macro NEXBOT_KILL_IN_INSTDIR
+  # Kill ONLY processes whose verified executable path resides inside $INSTDIR.
+  # Never fall back to `taskkill /F /T /IM` by process name (R02 / §4.1).
   System::Call 'kernel32::SetEnvironmentVariable(t "NEXBOT_INSTDIR", t "$INSTDIR")'
   nsExec::Exec /TIMEOUT=10000 `"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=[IO.Path]::GetFullPath($$env:NEXBOT_INSTDIR).TrimEnd('\')+'\'; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.Name -ne '${UNINSTALL_FILENAME}' -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $R9
-  ${If} $R9 != 0
-    nsExec::Exec /TIMEOUT=10000 `"$CmdPath" /C taskkill /F /T /IM "${APP_EXECUTABLE_FILENAME}" /FI "USERNAME eq %USERNAME%"`
-    Pop $R9
-  ${EndIf}
 !macroend
 
 !ifndef BUILD_UNINSTALLER
@@ -156,6 +154,45 @@
   Push $R1
   Push $R2
   Push $R9
+
+  !ifdef BUILD_UNINSTALLER
+    # Real uninstall (not an in-place update): stop the headless background Daemon and verify cleanup
+    # via authenticated `uninstall_stop` even when the GUI is already closed, and remove login autostart (R02 / §4.1).
+    ${IfNot} ${isUpdated}
+      ${If} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+        nsExec::Exec /TIMEOUT=30000 `"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --uninstall-stop`
+        Pop $R9
+        ${If} $R9 != 0
+          ${IfNot} ${Silent}
+            MessageBox MB_OK|MB_ICONEXCLAMATION "NexBot background service could not be confirmed stopped (code $R9). Close active tasks and retry uninstall." /SD IDOK
+          ${EndIf}
+          SetErrorLevel 2
+          Quit
+        ${EndIf}
+      ${Else}
+        # Fail closed if the uninstall-stop entry binary is missing while ANY default profile,
+        # install-scope profile registry, staged runtime, or legacy profile data exists (S2.23).
+        StrCpy $R2 0
+        ${If} ${FileExists} "$APPDATA\NexBotClient\*.*"
+          StrCpy $R2 1
+        ${ElseIf} ${FileExists} "$LOCALAPPDATA\NexBotClient\install-profiles\*.*"
+          StrCpy $R2 1
+        ${ElseIf} ${FileExists} "$LOCALAPPDATA\NexBotClient\runtime\*.*"
+          StrCpy $R2 1
+        ${ElseIf} ${FileExists} "$APPDATA\nexbot\*.*"
+          StrCpy $R2 1
+        ${EndIf}
+        ${If} $R2 == 1
+          ${IfNot} ${Silent}
+            MessageBox MB_OK|MB_ICONEXCLAMATION "NexBot executable is missing; background service cleanup could not be verified. Stop active tasks and retry uninstall." /SD IDOK
+          ${EndIf}
+          SetErrorLevel 2
+          Quit
+        ${EndIf}
+      ${EndIf}
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NexBot"
+    ${EndIf}
+  !endif
 
   !insertmacro NEXBOT_FIND_IN_INSTDIR $R0
   ${If} $R0 == 0

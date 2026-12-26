@@ -11,7 +11,7 @@
 .document-nav button:hover:not(:disabled) { background: var(--doc-inset); }
 .document-page { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; user-select: text; padding: 18px; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
 .document-page p, .document-page h3 { margin: 0 0 .75em; white-space: pre-wrap; }
-.document-page h3, .document-preview[data-kind="slides"] p:first-child { font-weight: 650; font-size: 1.25em; }
+.document-page h3, .document-preview[data-kind="slides"] p:first-child { font-weight: 600; font-size: 1.25em; }
 .document-page img { display: block; max-width: 100%; margin: 12px auto; }
 .document-preview[data-kind="pdf"] .document-page { padding: 8px; background: var(--doc-inset); }
 .document-page canvas { max-width: none; margin: 0 auto; display: block; height: auto; background: #fff; }
