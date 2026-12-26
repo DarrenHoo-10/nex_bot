@@ -273,26 +273,40 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     let bots = tx.memory_due(OWNER).await?;
     tx.commit().await?;
     let mut allowed = Vec::new();
-    for bot in &bots {
-        if config
-            .ports
-            .allowed(&mut store.read(ctx).await?, bot)
-            .await?
-        {
-            allowed.push(bot.clone());
-        }
-    }
     let mut windows = std::collections::HashMap::new();
-    for bot in &allowed {
-        if let Some(pair) = store.read(ctx).await?.dedupe_window(OWNER, bot).await? {
-            windows.insert(bot.clone(), pair);
+    for bot in &bots {
+        let mut read = store.read(ctx).await?;
+        match config.ports.allowed(&mut read, bot).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+            Err(_) => {
+                eprintln!("memory.due: permission check deferred");
+                continue;
+            }
         }
+        match read.dedupe_window(OWNER, bot).await {
+            Ok(Some(pair)) => {
+                windows.insert(bot.clone(), pair);
+            }
+            Ok(None) => {}
+            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+            Err(_) => {
+                eprintln!("memory.due: candidate read deferred");
+                continue;
+            }
+        }
+        allowed.push(bot.clone());
     }
     let mut tx = store.write(ctx, fence).await?;
     let moved = tx
-        .memory_batch(OWNER, &*config.ports, &allowed, &windows)
+        .memory_batch(OWNER, &*config.ports, &bots, &allowed, &windows)
         .await?;
+    let full = tx.batch_full();
     tx.commit().await?;
+    if full {
+        return Ok(Some(Instant::now()));
+    }
     let deadline = Instant::now() + Duration::from_secs(15);
     let embeddings = async {
         let providers = tokio::time::timeout_at(deadline, async {

@@ -118,13 +118,12 @@ impl PgWrite {
                 .fetch_all(self.connection())
                 .await
                 .map_err(db_error)?;
-            let consumed = versions.len() as i64;
-            let next = if Some(consumed) == limit {
-                versions.last().map(|r| r.0)
-            } else {
-                None
-            };
+            let mut consumed = 0;
+            let mut last = after_version;
             for (v, old) in versions {
+                if limit.is_some() && self.batch_full() {
+                    return Ok((consumed, Some(last)));
+                }
                 let clean = scrub_decisions(&old, &removed, &keep);
                 if clean != old {
                     exec!(
@@ -136,8 +135,10 @@ impl PgWrite {
                         hash(&clean)
                     );
                 }
+                consumed += 1;
+                last = v;
             }
-            return Ok((consumed, next));
+            return Ok((consumed, (Some(consumed) == limit).then_some(last)));
         }
         Ok((0, None))
     }
