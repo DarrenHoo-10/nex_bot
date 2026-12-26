@@ -13,9 +13,15 @@ fn set_cookie(mut r: Response, value: &str) -> Result<Response> {
     Ok(r)
 }
 impl Gateway {
-    fn cookie(&self, response: Response, token: &str, expires: i64) -> Result<Response> {
+    fn cookie(
+        &self,
+        response: Response,
+        token: &str,
+        expires: i64,
+        origin: &str,
+    ) -> Result<Response> {
         let age = ((expires - now()) / 1000).max(1);
-        let secure = if self.origin.starts_with("https:") {
+        let secure = if origin.starts_with("https:") {
             "; Secure"
         } else {
             ""
@@ -25,8 +31,8 @@ impl Gateway {
             &format!("nex={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}{secure}"),
         )
     }
-    pub(super) fn logged_in(&self, login: Login) -> Result<Response> {
-        self.cookie(reply(200, &login), &login.token, login.expires_at)
+    pub(super) fn logged_in(&self, login: Login, origin: &str) -> Result<Response> {
+        self.cookie(reply(200, &login), &login.token, login.expires_at, origin)
     }
     async fn status(
         &self,
@@ -67,6 +73,7 @@ impl Gateway {
         s: Active,
         upstream: Upstream,
         old: &str,
+        origin: &str,
         call: &Call,
     ) -> Result<Response> {
         let at = now();
@@ -88,14 +95,17 @@ impl Gateway {
             next
         };
         self.protected_commit(tx).await?;
-        self.logged_in(Login {
-            token: next,
-            session_id: s.session.id,
-            expires_at: expires,
-            core_id: self.core_id.clone(),
-            protocol: "native-v1".into(),
-            version: 1,
-        })
+        self.logged_in(
+            Login {
+                token: next,
+                session_id: s.session.id,
+                expires_at: expires,
+                core_id: self.core_id.clone(),
+                protocol: "native-v1".into(),
+                version: 1,
+            },
+            origin,
+        )
     }
     async fn revoke(
         &self,
@@ -169,7 +179,7 @@ impl Gateway {
         data: &Value,
         s: &Active,
         u: &Upstream,
-        ip: Option<IpAddr>,
+        client: ClientRequest<'_>,
         call: &Call,
     ) -> Result<Response> {
         let payload = match path {
@@ -188,7 +198,7 @@ impl Gateway {
                         text(&data["phone"], 32).map_err(|_| error(400, "请输入有效的手机号"))?;
                     json!({"provider":p,"password":pass,"phone":phone})
                 } else {
-                    json!({"provider":p,"password":pass,"redirectUri":format!("{}/api/auth/callback",self.origin),"appReturn":data["appReturn"]==true})
+                    json!({"provider":p,"password":pass,"redirectUri":format!("{}/api/auth/callback",client.origin),"appReturn":data["appReturn"]==true})
                 }
             }
             "/api/account/link/poll" | "/api/account/link/confirm" => {
@@ -212,7 +222,7 @@ impl Gateway {
                 &route,
                 &s.session.id,
                 call,
-                self.provider.action(&route, &payload, Some(u), ip),
+                self.provider.action(&route, &payload, Some(u), client.ip),
             )
             .await?;
         if let Some(mail) = out["email"].as_str().filter(|s| email(s)) {
@@ -312,7 +322,16 @@ pub(super) async fn handle(
     let ip = peer.ip;
     let path = req.uri().path().to_string();
     let path = path.as_str();
-    let remote = !peer.private && !peer.loopback && !g.origin.starts_with("https:");
+    let origin = req
+        .extensions()
+        .get::<crate::domains::public_assets::RequestOrigin>()
+        .map_or(&g.origin, |s| &s.0);
+    let origin = origin.clone();
+    let client = ClientRequest {
+        ip,
+        origin: &origin,
+    };
+    let remote = !peer.private && !peer.loopback && !origin.starts_with("https:");
     let logout = matches!(path, "/api/auth/logout" | "/api/client/logout");
     let mut bootstrap = None;
     if peer.loopback
@@ -394,7 +413,7 @@ pub(super) async fn handle(
         return Ok(if reg {
             g.register(path, &data, ip, &call).await?
         } else {
-            g.login(path, data, config, ip, bootstrap.as_deref(), &call)
+            g.login(path, data, config, client, bootstrap.as_deref(), &call)
                 .await?
         });
     }
@@ -426,7 +445,7 @@ pub(super) async fn handle(
                         "expiresAt":s.expires
                     }),
                 );
-                return Ok(g.cookie(response, token, s.expires)?);
+                return Ok(g.cookie(response, token, s.expires, &origin)?);
             }
             r @ Resolved::Old(_) => {
                 let mut out = Request::from_parts(parts, Body::from(data.raw));
@@ -527,7 +546,7 @@ pub(super) async fn handle(
     }
     Ok(match path {
         "/api/auth/status" => g.status(false, Some(s), false).await?,
-        "/api/auth/refresh" => g.refresh(s, *u, &old, &call).await?,
+        "/api/auth/refresh" => g.refresh(s, *u, &old, &origin, &call).await?,
         "/api/user/profile" => reply(200, g.read().await?.identity_profile().await?),
         "/api/clients" => {
             let clients = g.read().await?.identity_clients().await?;
@@ -558,7 +577,7 @@ pub(super) async fn handle(
                     tx.commit().await?;
                     reply(200, profile)
                 }
-                _ => g.account(path, &data, &s, &u, ip, &call).await?,
+                _ => g.account(path, &data, &s, &u, client, &call).await?,
             }
         }
     })

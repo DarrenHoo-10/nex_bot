@@ -428,7 +428,8 @@ impl ProviderClient {
             other => other?,
         };
         if status == 202 && matches!(path, EXCHANGE | SMS_LOGIN | APPLE) {
-            let c: Choice = serde_json::from_value(v.clone()).map_err(|_| bad())?;
+            let c: Choice = serde_json::from_value(v.clone())
+                .map_err(|_| error(502, "用户中心返回了无效的验证结果"))?;
             if v["status"] != "choose_account"
                 || !word(&c.ticket, 43, 43)
                 || !matches!(c.provider.as_str(), "google" | "apple" | "phone")
@@ -527,6 +528,117 @@ impl ProviderClient {
                 Ok(json!({"status":"linked"}))
             }
             _ => Err(error(502, "无效的绑定结果")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_failure_codes_and_public_wording() {
+        for (path, status, code, expected, wording) in [
+            (CODE, 400, "", 400, "请输入有效的邮箱地址"),
+            (
+                REGISTER,
+                400,
+                "",
+                400,
+                "请检查填写的注册信息，密码至少 8 个字符",
+            ),
+            (REGISTER, 401, "", 401, "邮箱验证码错误或已过期"),
+            (REGISTER, 409, "", 409, "该邮箱已注册，请直接登录"),
+            (
+                REGISTER,
+                403,
+                "invalid_invite",
+                409,
+                "请前往用户中心使用邀请码注册",
+            ),
+            (CODE, 429, "", 429, "验证码发送太频繁，请稍后再试"),
+            (
+                CODE,
+                503,
+                "email_unavailable",
+                503,
+                "邮件暂时无法发送，请稍后重试",
+            ),
+            (
+                SMS,
+                400,
+                "unsupported_phone_region",
+                400,
+                "目前仅支持中国大陆手机号",
+            ),
+            (SMS_LOGIN, 401, "", 401, "验证码错误或已过期"),
+            (
+                SMS,
+                503,
+                "sms_unavailable",
+                503,
+                "短信暂时无法发送，请稍后重试",
+            ),
+            (EXCHANGE, 401, "", 401, "登录已失效，请重新登录"),
+            (EXCHANGE, 403, "", 503, "该登录方式暂未开放"),
+            (APPLE, 400, "", 401, "Apple 登录失败，请重试"),
+            (APPLE, 409, "", 409, "该邮箱已注册，请先用原来的方式登录"),
+            (
+                APPLE,
+                503,
+                "apple_login_unavailable",
+                503,
+                "Apple 登录暂未开放",
+            ),
+            (CHOICE, 401, "", 400, "原邮箱或密码不正确"),
+            (CHOICE, 410, "authorization_cancelled", 410, "已取消授权"),
+            (
+                "/v1/nexbot/account/link/start",
+                401,
+                "wrong_password",
+                400,
+                "当前账号密码不正确",
+            ),
+            (
+                "/v1/nexbot/account/link/poll",
+                410,
+                "",
+                410,
+                "验证已过期，请重试",
+            ),
+            (
+                "/v1/nexbot/account/link/confirm",
+                401,
+                "wrong_code",
+                400,
+                "验证码错误或已过期",
+            ),
+            (
+                "/v1/nexbot/account/methods",
+                403,
+                "client_attestation_required",
+                503,
+                "服务认证配置异常，请稍后重试",
+            ),
+            (
+                DELETE,
+                403,
+                "admin_cannot_delete",
+                403,
+                "管理员账号不能注销",
+            ),
+            (DELETE, 429, "", 429, "请求过于频繁，请稍后重试"),
+            (PASSWORD, 401, "", 401, "邮箱或密码不正确，或登录已失效"),
+            (PASSWORD, 429, "", 429, "登录尝试过多，请稍后重试"),
+        ] {
+            let response = failure(path, status, code).public();
+            assert_eq!(response.status, expected);
+            assert_eq!(response.message, wording);
+            if expected == 503 {
+                assert_eq!(response.code, Some("identity_unavailable"))
+            }
+            if code == "invalid_invite" {
+                assert_eq!(response.code, Some("invite_required"))
+            }
         }
     }
 }

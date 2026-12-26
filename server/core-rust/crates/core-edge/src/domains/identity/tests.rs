@@ -1127,3 +1127,95 @@ async fn upload_sse_and_websocket_cross_gateway() {
     })
     .await
 }
+
+#[tokio::test]
+async fn validation_order_and_terminal_state_messages() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        for (path, data, status, expected) in [
+            (
+                "/api/auth/respond",
+                json!({"transactionId":"bad","bindingToken":"bad"}),
+                400,
+                "请输入有效内容（长度超出限制或为空）",
+            ),
+            (
+                "/api/clients/invite",
+                json!({}),
+                410,
+                "请在其他设备使用同一账号登录",
+            ),
+            (
+                "/api/clients/revoke",
+                json!({"sessionId":"bad"}),
+                404,
+                "客户端会话不存在",
+            ),
+            (
+                "/api/user/nickname",
+                json!({"nickname":" "}),
+                400,
+                "昵称不能为空",
+            ),
+            ("/api/user/avatar", json!({}), 400, "请选择有效的头像"),
+            (
+                "/api/account/link/start",
+                json!({"provider":"bad"}),
+                400,
+                "请选择绑定方式",
+            ),
+            (
+                "/api/account/link/confirm",
+                json!({}),
+                410,
+                "验证已失效，请重试",
+            ),
+            (
+                "/api/account/link/poll",
+                json!({}),
+                410,
+                "验证已失效，请重试",
+            ),
+        ] {
+            let (_, v) = run(&f.public, req(path, "synthetic", Some(data)), status).await;
+            assert_eq!(v["error"], expected);
+        }
+        for (state, status, message) in [
+            ("expired", 410, "登录已过期，请重新登录"),
+            ("consumed", 401, "登录事务已使用，请重新登录"),
+            ("denied", 401, "登录未完成，请重试"),
+        ] {
+            let (_, p) = run(
+                &f.public,
+                req(
+                    "/api/auth/start",
+                    "",
+                    Some(json!({"method":"browser","provider":"google"})),
+                ),
+                200,
+            )
+            .await;
+            let mut tx = f.g.write(&call()).await.unwrap();
+            let id = p["transactionId"].as_str().unwrap();
+            tx.close_login(id).await.unwrap();
+            if state == "consumed" {
+                tx.consume_login(id).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+            if state == "expired" {
+                // The isolated fixture writes under G's role, with the same writer guard.
+                let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+                db.seed(
+                    &f.g.store,
+                    &f.g.ctx,
+                    &fence,
+                    "UPDATE control.login_transactions SET status='expired' WHERE status='denied'",
+                )
+                .await;
+            }
+            let (_, body) = run(&f.public, req("/api/auth/poll", "", Some(p)), status).await;
+            assert_eq!(body["error"], message);
+        }
+    })
+    .await
+}

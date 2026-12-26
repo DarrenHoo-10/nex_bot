@@ -55,6 +55,11 @@ pub struct Peer {
     pub loopback: bool,
     pub private: bool,
 }
+#[derive(Clone, Copy)]
+struct ClientRequest<'a> {
+    ip: Option<IpAddr>,
+    origin: &'a str,
+}
 pub struct Bindings {
     pub devices: Arc<dyn Devices>,
     pub legacy: Arc<dyn LegacyAccounts>,
@@ -74,6 +79,7 @@ pub struct Gateway {
     security: Security,
     checked: Mutex<HashMap<String, (u64, i64, std::time::Instant)>>,
     budgets: Mutex<HashMap<String, (i64, usize)>>,
+    choices: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 impl Gateway {
     pub fn new(
@@ -108,6 +114,7 @@ impl Gateway {
             bindings,
             checked: Mutex::default(),
             budgets: Mutex::default(),
+            choices: Mutex::default(),
         })
     }
     pub fn install(

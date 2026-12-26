@@ -96,9 +96,10 @@ impl Gateway {
         &self,
         data: Value,
         config: Provider,
-        ip: Option<IpAddr>,
+        client: ClientRequest<'_>,
         call: &Call,
     ) -> Result<Response> {
+        let ip = client.ip;
         let method = data["method"]
             .as_str()
             .filter(|s| matches!(*s, "apple" | "browser" | "sms"))
@@ -147,7 +148,7 @@ impl Gateway {
                 }
                 let state = token()?;
                 let verifier = token()?;
-                let redirect = format!("{}/api/auth/callback", self.origin);
+                let redirect = format!("{}/api/auth/callback", client.origin);
                 secret.account = name.into();
                 secret.provider = Some(name.into());
                 secret.verifier = Some(verifier.clone());
@@ -243,6 +244,7 @@ impl Gateway {
         &self,
         p: PendingLogin,
         u: Upstream,
+        origin: &str,
         bootstrap: Option<&str>,
         call: &Call,
     ) -> Result<Response> {
@@ -347,7 +349,7 @@ impl Gateway {
         } else {
             return Err(CoreError::Forbidden);
         };
-        self.logged_in(login)
+        self.logged_in(login, origin)
     }
     async fn close(&self, id: &str, call: &Call) -> Result<()> {
         let mut tx = self.write(call).await?;
@@ -360,16 +362,22 @@ impl Gateway {
         path: &str,
         data: Value,
         config: Provider,
-        ip: Option<IpAddr>,
+        client: ClientRequest<'_>,
         bootstrap: Option<&str>,
         call: &Call,
     ) -> Result<Response> {
+        let ip = client.ip;
         if path.ends_with("/start") {
-            return self.start(data, config, ip, call).await;
+            return self.start(data, config, client, call).await;
         }
         let id = text(&data["transactionId"], 100)?;
         let binding = text(&data["bindingToken"], 100)?;
         let poll = path.ends_with("/poll");
+        let step = if poll {
+            None
+        } else {
+            Some(text(&data["stepId"], 100)?)
+        };
         if poll {
             self.budget(format!("txn:{}", hash(id)), 60, "轮询请求过多，请稍后重试")
                 .await?
@@ -415,7 +423,7 @@ impl Gateway {
                 s.display_name = user.display;
                 s.email = user.email.or(s.email);
                 s.is_internal = user.is_internal;
-                self.finish(p, s, None, call).await
+                self.finish(p, s, client.origin, None, call).await
             }
             .await;
             return match result {
@@ -423,7 +431,7 @@ impl Gateway {
                 ok => ok,
             };
         }
-        if p.step != text(&data["stepId"], 100)? {
+        if step != Some(p.step.as_str()) {
             return Err(invalid_challenge());
         }
         let (route, payload) = match p.kind.as_str() {
@@ -439,6 +447,26 @@ impl Gateway {
             ),
             _ => return Err(error(400, "该登录事务不接受这个步骤")),
         };
+        // A choice can be retried after a definite refusal, but cannot be
+        // submitted twice while the first credential exchange is in flight.
+        let lock = if route == CHOICE {
+            let mut pending = self.choices.lock().await;
+            pending.retain(|_, v| v.strong_count() > 0);
+            let lock = pending
+                .get(id)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_else(|| Arc::new(Mutex::new(())));
+            pending.insert(id.to_owned(), Arc::downgrade(&lock));
+            Some(lock)
+        } else {
+            None
+        };
+        let _guard = lock
+            .map(|m| {
+                m.try_lock_owned()
+                    .map_err(|_| error(429, "正在处理账号选择，请稍候"))
+            })
+            .transpose()?;
         let retryable = matches!(route, SMS_LOGIN | CHOICE);
         if retryable {
             if route == SMS_LOGIN && p.attempts >= 5 {
@@ -477,7 +505,7 @@ impl Gateway {
                         .filter(|v| email(v))
                         .map(str::to_owned)
                 }
-                self.finish(p, u, bootstrap, call).await
+                self.finish(p, u, client.origin, bootstrap, call).await
             }
         }
     }
