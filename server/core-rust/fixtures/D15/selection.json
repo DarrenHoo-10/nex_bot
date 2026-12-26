@@ -1,0 +1,1142 @@
+[
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": null,
+    "expected": {
+      "connectionId": "second",
+      "model": "other",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://second.example"
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "second",
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": null,
+    "expected": {
+      "connectionId": "second",
+      "model": "chosen",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://second.example"
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "second",
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": null,
+    "expected": {
+      "connectionId": "second",
+      "model": "chosen",
+      "reasoning": "low",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://second.example"
+    }
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "second",
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "low",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "gone",
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "gone",
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "gone",
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "low",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "disabled",
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": "disabled",
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "low",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": null,
+    "saved": null,
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": null,
+    "saved": "off",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "high",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": null,
+    "expected": {
+      "connectionId": "default",
+      "model": "main",
+      "reasoning": "high",
+      "provider": "openai",
+      "endpoint": "https://main.example",
+      "botDefault": true
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "off",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden"
+    },
+    "expected": "此模型未在本人连接中启用"
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "reasoning": "max"
+    },
+    "expected": {
+      "connectionId": "default",
+      "model": "chat",
+      "reasoning": "max",
+      "provider": "openai",
+      "endpoint": "https://main.example"
+    }
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": {
+      "connectionId": "gone"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": {
+      "connectionId": "disabled"
+    },
+    "expected": "单轮模型连接不可用"
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": {
+      "model": "chat",
+      "provider": "anthropic"
+    },
+    "expected": "单轮模型连接已变化"
+  },
+  {
+    "assigned": null,
+    "saved": "low",
+    "input": {
+      "connectionId": "second",
+      "model": "hidden",
+      "botDefault": true
+    },
+    "expected": {
+      "connectionId": "second",
+      "model": "hidden",
+      "provider": "openai",
+      "endpoint": "https://second.example",
+      "reasoning": "low",
+      "botDefault": true
+    }
+  }
+]
