@@ -443,6 +443,64 @@ describe("ended and unauthorized handling", () => {
     expect(closedAfterFinished.reason).toBe("finished");
   });
 
+  it("scrubs sensitive metadata and resets stopping flags on auth_pending while remaining reconnectable", () => {
+    const rich = createComputerPreviewState({
+      taskId: "t1",
+      linkPhase: "open",
+      viewerStatus: "live",
+      deviceId: "dev-1",
+      deviceName: "Office PC",
+      devicePlatform: "windows",
+      app: "Edge",
+      title: "Sensitive Tab",
+      steps: [{ callId: "c1", text: "输入机密信息", status: "running", at: 1_000 }],
+      hasFrame: true,
+      lastFrameSeq: 12,
+      frameWidth: 1280,
+      frameHeight: 720,
+      lastActivityAt: 1_000,
+      lastCapturedAt: 1_000,
+      isStopping: true,
+      stopAccepted: true,
+      pointerMark: { x: 0.4, y: 0.6, callId: "c1", receivedAt: 1_000 },
+    });
+
+    const pending = reduceComputerPreviewState(rich, { type: "auth_pending", now: 2_000 });
+    expect(pending.linkPhase).toBe("reconnecting");
+    expect(pending.viewerStatus).toBeUndefined();
+    expect(pending.reason).toBeUndefined();
+    expect(pending.deviceId).toBeUndefined();
+    expect(pending.deviceName).toBeUndefined();
+    expect(pending.devicePlatform).toBeUndefined();
+    expect(pending.app).toBeUndefined();
+    expect(pending.title).toBeUndefined();
+    expect(pending.steps).toEqual([]);
+    expect(pending.hasFrame).toBe(false);
+    expect(pending.lastFrameSeq).toBeUndefined();
+    expect(pending.isStopping).toBe(false);
+    expect(pending.stopAccepted).toBe(false);
+    expect(pending.pointerMark).toBeUndefined();
+
+    // Reconnecting after authority confirms valid repopulates live state cleanly.
+    const resumed = reduceComputerPreviewState(pending, {
+      type: "message",
+      message: {
+        type: "state",
+        taskId: "t1",
+        status: "live",
+        deviceId: "dev-1",
+        deviceName: "Office PC",
+        devicePlatform: "windows",
+        app: "Edge",
+      },
+      now: 3_000,
+    });
+    expect(resumed.viewerStatus).toBe("live");
+    expect(resumed.deviceName).toBe("Office PC");
+    expect(resumed.isStopping).toBe(false);
+    expect(resumed.stopAccepted).toBe(false);
+  });
+
   it("clears media on privacy pause and 1013 reconnecting, preserves window_hidden, and tracks stopAccepted", () => {
     let state = createComputerPreviewState({
       taskId: "t1",

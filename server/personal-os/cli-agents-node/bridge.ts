@@ -6664,14 +6664,57 @@ export class CliAgentBridge {
       });
     }
 
-    for (const [address, meta] of candidates.entries()) {
+    const STOP_ALL_CONCURRENCY = 8;
+    const runBoundedConcurrency = async <T>(
+      items: readonly T[],
+      worker: (item: T) => Promise<void>,
+      onError: (item: T, error: unknown) => void,
+    ): Promise<void> => {
+      if (items.length === 0) return;
+      const limit = Math.max(1, Math.min(STOP_ALL_CONCURRENCY, items.length));
+      let cursor = 0;
+      const runners = Array.from({ length: limit }, async () => {
+        for (;;) {
+          const index = cursor++;
+          if (index >= items.length) return;
+          const item = items[index]!;
+          try {
+            await worker(item);
+          } catch (error) {
+            onError(item, error);
+          }
+        }
+      });
+      await Promise.all(runners);
+    };
+
+    // Group candidates sharing the same `meta.ref` into one sequential bucket to preserve per-ref
+    // mutual exclusion while stopping independent terminals in parallel (bounded concurrency 8).
+    const candidateBuckets: Array<Array<[string, { launchId: string | null; ref?: string }]>> = [];
+    const bucketsByRef = new Map<string, Array<[string, { launchId: string | null; ref?: string }]>>();
+    for (const entry of candidates.entries()) {
+      const ref = entry[1].ref;
+      if (ref) {
+        let bucket = bucketsByRef.get(ref);
+        if (!bucket) {
+          bucket = [];
+          bucketsByRef.set(ref, bucket);
+          candidateBuckets.push(bucket);
+        }
+        bucket.push(entry);
+      } else {
+        candidateBuckets.push([entry]);
+      }
+    }
+
+    const stopCandidate = async ([address, meta]: [string, { launchId: string | null; ref?: string }]): Promise<void> => {
       if (!targetHc || !hcUsable || !stillSameScope()) {
         result.unverified.push({
           launchId: meta.launchId ?? address,
           address,
           detail: stillSameScope() ? "herdr-core unavailable" : "scope switched during cleanup",
         });
-        continue;
+        return;
       }
       const stopOne = async () => {
         if (!stillSameScope()) {
@@ -6727,80 +6770,117 @@ export class CliAgentBridge {
           result.failed.push({ address, detail: ended.detail ?? "stop failed", ...(meta.launchId ? { launchId: meta.launchId } : {}) });
         }
       };
-      if (meta.ref && stillSameScope()) {
-        // Wait boundedly for an active exclusive session op on THIS scope epoch instead of bypassing mutual exclusion (P1.03).
-        const busyKey = this.scopeRefKey(meta.ref, targetScopeEpoch);
-        if (this.busyRefs.has(busyKey)) {
-          const busyWait = this.busyPromises.get(busyKey);
-          if (busyWait) await Promise.race([busyWait, sleep(2500)]);
-        }
-        // Re-verify scope epoch immediately after waiting on busyWait (P1.03 / S2.03).
-        // NEVER fabricate a `launchId` from `meta.ref` for scanned terminals lacking `launchId`!
-        if (!stillSameScope()) {
-          result.unverified.push({
-            launchId: meta.launchId ?? "",
-            address,
-            detail: `scope switched while waiting for busy session (${meta.ref}) during cleanup`,
-          });
-          continue;
-        }
-        if (this.busyRefs.has(busyKey)) {
-          result.unverified.push({
-            launchId: meta.launchId ?? "",
-            address,
-            detail: `session (${meta.ref}) remained busy during cleanup; refused to bypass exclusive lock`,
-          });
-          continue;
-        }
-        try {
-          await this.exclusive(meta.ref, stopOne, true, targetScopeEpoch);
-        } catch (error) {
-          if (error instanceof OpFailure && error.code === "busy") {
+      try {
+        if (meta.ref && stillSameScope()) {
+          // Wait boundedly for an active exclusive session op on THIS scope epoch instead of bypassing mutual exclusion (P1.03).
+          const busyKey = this.scopeRefKey(meta.ref, targetScopeEpoch);
+          if (this.busyRefs.has(busyKey)) {
+            const busyWait = this.busyPromises.get(busyKey);
+            if (busyWait) await Promise.race([busyWait, sleep(2500)]);
+          }
+          // Re-verify scope epoch immediately after waiting on busyWait (P1.03 / S2.03).
+          // NEVER fabricate a `launchId` from `meta.ref` for scanned terminals lacking `launchId`!
+          if (!stillSameScope()) {
             result.unverified.push({
               launchId: meta.launchId ?? "",
               address,
-              detail: `session (${meta.ref}) became busy during cleanup`,
+              detail: `scope switched while waiting for busy session (${meta.ref}) during cleanup`,
             });
-          } else {
-            throw error;
+            return;
           }
+          if (this.busyRefs.has(busyKey)) {
+            result.unverified.push({
+              launchId: meta.launchId ?? "",
+              address,
+              detail: `session (${meta.ref}) remained busy during cleanup; refused to bypass exclusive lock`,
+            });
+            return;
+          }
+          try {
+            await this.exclusive(meta.ref, stopOne, true, targetScopeEpoch);
+          } catch (error) {
+            if (error instanceof OpFailure && error.code === "busy") {
+              result.unverified.push({
+                launchId: meta.launchId ?? "",
+                address,
+                detail: `session (${meta.ref}) became busy during cleanup`,
+              });
+            } else {
+              throw error;
+            }
+          }
+        } else if (!stillSameScope()) {
+          result.unverified.push({
+            launchId: meta.launchId ?? "",
+            address,
+            detail: "scope switched during cleanup",
+          });
+        } else {
+          await stopOne();
         }
-      } else if (!stillSameScope()) {
-        result.unverified.push({
-          launchId: meta.launchId ?? "",
+      } catch (error) {
+        result.failed.push({
           address,
-          detail: "scope switched during cleanup",
+          detail: error instanceof Error ? error.message : String(error),
+          ...(meta.launchId ? { launchId: meta.launchId } : {}),
         });
-      } else {
-        await stopOne();
       }
-    }
+    };
+
+    await runBoundedConcurrency(
+      candidateBuckets,
+      async (bucket) => {
+        for (const entry of bucket) {
+          await stopCandidate(entry);
+        }
+      },
+      (bucket, error) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        for (const [address, meta] of bucket) {
+          result.failed.push({
+            address,
+            detail,
+            ...(meta.launchId ? { launchId: meta.launchId } : {}),
+          });
+        }
+      },
+    );
 
     // Independently verify (read-only, never signalling live address) every superseded open launch at a reused address (P1.01).
-    for (const oldProv of supersededOpenProvenances) {
-      if (oldProv.originSource !== "launched") continue;
-      if (!stillSameScope()) {
-        result.unverified.push({
-          launchId: oldProv.launchId,
-          address: oldProv.address,
-          detail: "scope switched during cleanup before superseded launch tree could be verified",
-        });
-        continue;
-      }
-      const treeState = await this.confirmVanishedTreeExited(oldProv.pid, oldProv.processCreateTime);
-      if (treeState === "exited") {
-        if (!this.store.isClosed && oldProv.address) {
-          this.store.endTerminal(oldProv.address, undefined, { launchId: oldProv.launchId, scopeKey: targetScopeKey });
+    await runBoundedConcurrency(
+      supersededOpenProvenances,
+      async (oldProv) => {
+        if (oldProv.originSource !== "launched") return;
+        if (!stillSameScope()) {
+          result.unverified.push({
+            launchId: oldProv.launchId,
+            address: oldProv.address,
+            detail: "scope switched during cleanup before superseded launch tree could be verified",
+          });
+          return;
         }
-        if (oldProv.address) result.alreadyExited.push(oldProv.address);
-      } else {
+        const treeState = await this.confirmVanishedTreeExited(oldProv.pid, oldProv.processCreateTime);
+        if (treeState === "exited") {
+          if (!this.store.isClosed && oldProv.address) {
+            this.store.endTerminal(oldProv.address, undefined, { launchId: oldProv.launchId, scopeKey: targetScopeKey });
+          }
+          if (oldProv.address) result.alreadyExited.push(oldProv.address);
+        } else {
+          result.unverified.push({
+            launchId: oldProv.launchId,
+            address: oldProv.address,
+            detail: "earlier launch at reused address still has unverified descendants or process group",
+          });
+        }
+      },
+      (oldProv, error) => {
         result.unverified.push({
           launchId: oldProv.launchId,
           address: oldProv.address,
-          detail: "earlier launch at reused address still has unverified descendants or process group",
+          detail: `superseded launch verification failed: ${error instanceof Error ? error.message : String(error)}`,
         });
-      }
-    }
+      },
+    );
 
     // Only close shared AGY/ZCode/Pi runtimes if scope did NOT switch to another account during cleanup (P1.03 / S2.03).
     let runtimesUnverified = false;
@@ -6829,46 +6909,57 @@ export class CliAgentBridge {
 
     // Verify & stop any crash-persisted AGY/ZCode child processes recorded in `cli-agents.db` (S2.07).
     // NEVER signal a bare PID without verified `processCreateTime`; unverified descendants stay `unverified`.
-    for (const rtProv of runtimeProvenances) {
-      if (rtProv.originSource !== "launched") continue;
-      if (!stillSameScope()) {
-        runtimesUnverified = true;
-        result.unverified.push({
-          launchId: rtProv.launchId,
-          address: rtProv.address,
-          detail: "scope switched during cleanup before runtime process verification",
-        });
-        continue;
-      }
-      if (!rtProv.pid || !rtProv.processCreateTime) {
-        runtimesUnverified = true;
-        result.unverified.push({
-          launchId: rtProv.launchId,
-          address: rtProv.address,
-          detail: "persisted runtime process lacks verified PID/createTime; refused bare-PID kill",
-        });
-        continue;
-      }
-      const outcome = await endVerifiedProcessTreeWithOutcome(rtProv.pid, {
-        platform: this.platform,
-        expectedCreateTime: rtProv.processCreateTime,
-        readProcessCreateTime: this.options.readProcessCreateTime,
-        shouldAbort: () => !stillSameScope(),
-      });
-      if (outcome === "stopped") {
-        if (!this.store.isClosed && rtProv.address) {
-          this.store.endTerminal(rtProv.address, undefined, { launchId: rtProv.launchId, scopeKey: targetScopeKey });
+    await runBoundedConcurrency(
+      runtimeProvenances,
+      async (rtProv) => {
+        if (rtProv.originSource !== "launched") return;
+        if (!stillSameScope()) {
+          runtimesUnverified = true;
+          result.unverified.push({
+            launchId: rtProv.launchId,
+            address: rtProv.address,
+            detail: "scope switched during cleanup before runtime process verification",
+          });
+          return;
         }
-        if (rtProv.address) result.stopped.push(rtProv.address);
-      } else {
+        if (!rtProv.pid || !rtProv.processCreateTime) {
+          runtimesUnverified = true;
+          result.unverified.push({
+            launchId: rtProv.launchId,
+            address: rtProv.address,
+            detail: "persisted runtime process lacks verified PID/createTime; refused bare-PID kill",
+          });
+          return;
+        }
+        const outcome = await endVerifiedProcessTreeWithOutcome(rtProv.pid, {
+          platform: this.platform,
+          expectedCreateTime: rtProv.processCreateTime,
+          readProcessCreateTime: this.options.readProcessCreateTime,
+          shouldAbort: () => !stillSameScope(),
+        });
+        if (outcome === "stopped") {
+          if (!this.store.isClosed && rtProv.address) {
+            this.store.endTerminal(rtProv.address, undefined, { launchId: rtProv.launchId, scopeKey: targetScopeKey });
+          }
+          if (rtProv.address) result.stopped.push(rtProv.address);
+        } else {
+          runtimesUnverified = true;
+          result.unverified.push({
+            launchId: rtProv.launchId,
+            address: rtProv.address,
+            detail: outcome === "aborted" ? "runtime process stop aborted on scope switch" : "persisted runtime process tree could not be verified exited",
+          });
+        }
+      },
+      (rtProv, error) => {
         runtimesUnverified = true;
         result.unverified.push({
           launchId: rtProv.launchId,
           address: rtProv.address,
-          detail: outcome === "aborted" ? "runtime process stop aborted on scope switch" : "persisted runtime process tree could not be verified exited",
+          detail: `persisted runtime verification failed: ${error instanceof Error ? error.message : String(error)}`,
         });
-      }
-    }
+      },
+    );
     result.runtimesStatus = runtimesUnverified ? "unverified" : "verified";
     return result;
   }

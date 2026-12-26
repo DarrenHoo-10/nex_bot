@@ -14,7 +14,7 @@
 //   and headless `--uninstall-stop` inspect every profile under this installation (S2.23 / S2.24).
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -397,6 +397,25 @@ export function createAuthoritativeSessionApplier({
  * - `handleDisconnect()` re-verifies `disconnectEpoch === getLoginEpoch()` and identity BOTH before AND after
  *   awaiting `/api/auth/logout` right before `clearStorageData()` so a concurrent login B is NEVER wiped!
  */
+function matchesClearSessionTargetStrict(target, expectedIdentity) {
+  if (!target || typeof target !== "object") return false;
+  if (!expectedIdentity) return target.mode === "all";
+  if (target.mode !== "matching") return false;
+  const expectedOrigin = expectedIdentity.origin || undefined;
+  const expectedCoreId = expectedIdentity.coreId || undefined;
+  const expectedSessionId = expectedIdentity.sessionId || undefined;
+  const expectedGen =
+    typeof expectedIdentity.loginGeneration === "number" ? expectedIdentity.loginGeneration : undefined;
+  const expectedVer =
+    typeof expectedIdentity.tokenVersion === "number" ? expectedIdentity.tokenVersion : undefined;
+  if ((target.origin || undefined) !== expectedOrigin) return false;
+  if ((target.coreId || undefined) !== expectedCoreId) return false;
+  if ((target.sessionId || undefined) !== expectedSessionId) return false;
+  if (target.loginGeneration !== expectedGen) return false;
+  if (target.tokenVersion !== expectedVer) return false;
+  return true;
+}
+
 export function createWindowsLogoutCoordinator({
   getDaemon,
   getLegacyDevice = () => undefined,
@@ -458,7 +477,7 @@ export function createWindowsLogoutCoordinator({
             }
           : undefined;
       if (daemon) {
-        const res = await daemon.logout(30_000, expectedIdentity ? { expectedIdentity } : {});
+        const res = await daemon.logout(60_000, expectedIdentity ? { expectedIdentity } : {});
         if (res?.skipped) {
           if (res.session?.token && res.session.origin) {
             await applyAuthoritativeSession(res.session, { broadcast: true }).catch(() => {});
@@ -555,7 +574,7 @@ export function createWindowsLogoutCoordinator({
         }
         let stopRes;
         try {
-          stopRes = await daemon.stopAllAndVerify(10_000, { clearSession: true, expectedIdentity });
+          stopRes = await daemon.stopAllAndVerify(60_000, { clearSession: true, expectedIdentity });
         } catch {
           return { kept: true, reason: "stop_ipc_error" };
         }
@@ -563,10 +582,50 @@ export function createWindowsLogoutCoordinator({
           if (stopRes?.session?.token && stopRes.session.origin) {
             await applyAuthoritativeSession(stopRes.session, { broadcast: true }).catch(() => {});
           }
-          return { kept: true, reason: stopRes?.skipped ? "use_newer_token" : "stop_unconfirmed" };
+          const isNewerSession =
+            Boolean(stopRes?.skipped) &&
+            (stopRes.reason === "session_mismatch" ||
+              stopRes.session?.state === "active" ||
+              isSuperseded(expectedIdentity, forgetEpoch));
+          return {
+            kept: true,
+            reason: isNewerSession ? "use_newer_token" : (stopRes?.reason || "stop_unconfirmed"),
+          };
         }
         if (!stopRes.verified) {
-          return { kept: true, reason: "stop_unverified" };
+          const hasUnverifiedSessionClear =
+            Array.isArray(stopRes.unverifiedTargets) &&
+            stopRes.unverifiedTargets.some((item) => item && typeof item === "object" && item.kind === "session_clear");
+          const receipt = stopRes.ledger?.clearedSessionReceipt;
+          const stopSessionNewer =
+            Boolean(stopRes.session) &&
+            typeof expectedIdentity.loginGeneration === "number" &&
+            typeof stopRes.session.loginGeneration === "number" &&
+            (stopRes.session.loginGeneration > expectedIdentity.loginGeneration ||
+              (stopRes.session.loginGeneration === expectedIdentity.loginGeneration &&
+                typeof expectedIdentity.tokenVersion === "number" &&
+                typeof stopRes.session.tokenVersion === "number" &&
+                stopRes.session.tokenVersion > expectedIdentity.tokenVersion));
+          if (stopSessionNewer || isSuperseded(expectedIdentity, forgetEpoch)) {
+            return { kept: true, reason: "use_newer_token" };
+          }
+          const sessionClearedForTarget =
+            stopRes.stage === "cleanup_partial_unknown" &&
+            !hasUnverifiedSessionClear &&
+            stopRes.session?.state !== "active" &&
+            receipt != null &&
+            receipt.commandSeq === stopRes.commandSeq &&
+            matchesClearSessionTargetStrict(receipt.target, expectedIdentity);
+          if (!sessionClearedForTarget) {
+            return { kept: true, reason: "stop_unverified" };
+          }
+          // Session was confirmed invalidated AND its persisted credential was cleared for this exact identity/version,
+          // while non-session process(es) remain unverified in desired-state.json for subsequent cleanup retry.
+          // Exit the dead workspace and clear GUI cookies without marking process cleanup verified.
+          bumpLoginEpoch();
+          resetFloat?.();
+          await clearCredentialsAndResetWindow();
+          return { kept: false, reason: "session_cleared_cleanup_unverified" };
         }
         if (isSuperseded(expectedIdentity, forgetEpoch)) {
           return { kept: true, reason: "use_newer_token" };
@@ -596,7 +655,7 @@ export function createWindowsLogoutCoordinator({
             }
           : undefined;
       if (daemon) {
-        const res = await daemon.logout(30_000, expectedIdentity ? { expectedIdentity } : {});
+        const res = await daemon.logout(60_000, expectedIdentity ? { expectedIdentity } : {});
         if (res?.skipped) {
           if (res.session?.token && res.session.origin) {
             await applyAuthoritativeSession(res.session, { broadcast: true }).catch(() => {});
@@ -1464,6 +1523,131 @@ export function windowsDaemonPaths(runtimeDir) {
   };
 }
 
+export const STOPPED_RESUME_NETWORK_ERROR = "网络暂不可用，点击重新连接或稍后重试";
+
+/**
+ * Attempts to resume a `stopped` Daemon that still holds an unexpired persisted `session.bin`.
+ * Separates confirmed invalidation (`session_invalidated` / `no_valid_session`) from transient
+ * network/proxy/IPC errors (`session_verify_failed` or thrown errors) so the GUI preserves
+ * one-click retry (`canRetry`) instead of silently treating the user as logged out.
+ */
+export async function attemptStoppedDaemonStartupResume(
+  daemon,
+  { interactive = true, autoRelaunch = false, expectedCommandSeq } = {},
+) {
+  const snapBefore = daemon?.sessionSnapshot?.();
+  const hintFromSnap = (s) => {
+    if (!s || typeof s !== "object") return undefined;
+    const hint = {
+      ...(typeof s.origin === "string" && s.origin ? { origin: s.origin } : {}),
+      ...(typeof s.name === "string" && s.name ? { name: s.name } : {}),
+    };
+    return Object.keys(hint).length > 0 ? hint : undefined;
+  };
+  let resumed;
+  try {
+    resumed = await daemon.resumeActive({
+      interactive,
+      autoRelaunch,
+      ...(typeof expectedCommandSeq === "number" ? { expectedCommandSeq } : {}),
+    });
+  } catch {
+    const snapAfter = daemon?.sessionSnapshot?.() ?? snapBefore;
+    const canRetry = Boolean(
+      (snapAfter?.state === "stopped" && snapAfter.hasPersistedSession) ||
+      (snapBefore?.state === "stopped" && snapBefore.hasPersistedSession),
+    );
+    return {
+      status: "retryable",
+      canRetry,
+      reason: "ipc_or_network_error",
+      error: STOPPED_RESUME_NETWORK_ERROR,
+      hint: hintFromSnap(snapAfter) ?? hintFromSnap(snapBefore),
+    };
+  }
+  if (resumed?.resumed && resumed.session?.state === "active") {
+    return { status: "resumed", canRetry: false, session: resumed.session };
+  }
+  const latestSnap =
+    (resumed?.session && typeof resumed.session === "object" ? resumed.session : null) ??
+    daemon?.sessionSnapshot?.() ??
+    snapBefore;
+  if (latestSnap?.state === "active" && latestSnap.token && latestSnap.origin) {
+    return { status: "resumed", canRetry: false, session: latestSnap };
+  }
+  const reason = typeof resumed?.reason === "string" ? resumed.reason : "";
+  if (reason === "session_invalidated" || reason === "no_valid_session") {
+    return {
+      status: "invalidated",
+      canRetry: false,
+      reason,
+      error: reason === "session_invalidated" ? "登录已失效，请重新登录" : "",
+    };
+  }
+  const canRetry = Boolean(latestSnap?.state === "stopped" && latestSnap.hasPersistedSession);
+  return {
+    status: "retryable",
+    canRetry,
+    reason: reason || "session_verify_failed",
+    error: STOPPED_RESUME_NETWORK_ERROR,
+    hint: hintFromSnap(latestSnap) ?? hintFromSnap(snapBefore),
+  };
+}
+
+export const DAEMON_LOG_MAX_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Opens `<profileDir>/daemon/daemon.log` (`0o600`, append) with single-backup 2 MB rotation
+ * (`daemon.log` -> `daemon.log.1`). Refuses symlinks and returns `null` on any error so callers
+ * gracefully fall back to `stdio: "ignore"` without ever blocking Daemon startup.
+ */
+export function openDaemonLogFd(profileDir, maxBytes = DAEMON_LOG_MAX_BYTES) {
+  if (!profileDir || typeof profileDir !== "string") return null;
+  try {
+    const resolvedProfile = path.resolve(profileDir);
+    try {
+      if (lstatSync(resolvedProfile).isSymbolicLink()) return null;
+    } catch (err) {
+      if (err?.code !== "ENOENT") return null;
+    }
+    const daemonDir = path.join(resolvedProfile, "daemon");
+    try {
+      const dirStat = lstatSync(daemonDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+    } catch (err) {
+      if (err?.code !== "ENOENT") return null;
+      mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
+    }
+    const logPath = path.join(daemonDir, "daemon.log");
+    const rotatedPath = path.join(daemonDir, "daemon.log.1");
+    let needRotate = false;
+    try {
+      const logStat = lstatSync(logPath);
+      if (logStat.isSymbolicLink() || !logStat.isFile()) return null;
+      needRotate = logStat.size > maxBytes;
+    } catch (err) {
+      if (err?.code !== "ENOENT") return null;
+    }
+    if (needRotate) {
+      try {
+        const rotStat = lstatSync(rotatedPath);
+        if (rotStat.isSymbolicLink() || !rotStat.isFile()) return null;
+      } catch (err) {
+        if (err?.code !== "ENOENT") return null;
+      }
+      try {
+        renameSync(logPath, rotatedPath);
+      } catch {
+        try { unlinkSync(rotatedPath); } catch { /* ignore */ }
+        try { renameSync(logPath, rotatedPath); } catch { /* keep appending if rotation fails */ }
+      }
+    }
+    return openSync(logPath, "a", 0o600);
+  } catch {
+    return null;
+  }
+}
+
 // Keep the daemon's identity, signature policy and working directory identical across restarts.
 export function spawnClientDaemon({
   runtime, profileDir, profileName, endpoint, machineId, appVersion, guiExecutable,
@@ -1483,20 +1667,28 @@ export function spawnClientDaemon({
     ...(cleanupOnly ? ["--cleanup-only"] : autoRelaunch ? ["--auto-relaunch"] : []),
     ...(requireCodeSignature ? ["--require-signature"] : []),
   ];
-  // Spawn with cwd strictly OUTSIDE `$INSTDIR` (use os.tmpdir()) so NSIS updates never hit directory locks (§4.1).
-  const child = spawnImpl(runtime.nodePath, args, {
-    cwd: os.tmpdir(),
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: {
-      ...process.env,
-      ...(runtime.nodePath === process.execPath ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-      ...(fixtureMode ? { NEXBOT_FIXTURE: "1" } : {}),
-    },
-  });
-  child.unref?.();
-  return child;
+  const logFd = openDaemonLogFd(profileDir);
+  try {
+    // Spawn with cwd strictly OUTSIDE `$INSTDIR` (use os.tmpdir()) so NSIS updates never hit directory locks (§4.1).
+    const child = spawnImpl(runtime.nodePath, args, {
+      cwd: os.tmpdir(),
+      detached: true,
+      stdio: logFd !== null ? ["ignore", logFd, logFd] : "ignore",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1",
+        ...(runtime.nodePath === process.execPath ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+        ...(fixtureMode ? { NEXBOT_FIXTURE: "1" } : {}),
+      },
+    });
+    child.unref?.();
+    return child;
+  } finally {
+    if (logFd !== null) {
+      try { closeSync(logFd); } catch { /* ignore */ }
+    }
+  }
 }
 
 /** Backwards-compatible alias delegating to the trusted main-bundle verifier (S2.25). */
@@ -2071,7 +2263,7 @@ export class ClientDaemonController {
    * `(origin, coreId, sessionId, loginGeneration, tokenVersion, expectedCommandSeq)` across reconnect,
    * live IPC, and offline `control.lock` fallback so a late logout for A can NEVER revoke or stop B (S2.18 / S2.19)!
    */
-  async logout(timeoutMs = 30_000, { expectedIdentity } = {}) {
+  async logout(timeoutMs = 60_000, { expectedIdentity } = {}) {
     const capturedIdentity = expectedIdentity
       ? {
           ...expectedIdentity,
@@ -2107,7 +2299,10 @@ export class ClientDaemonController {
         session: this.sessionSnapshot(),
       };
     }
+    let seqBeforeIpc;
     if (cli) {
+      const preRes = this.tryReadDesiredStateSafe();
+      seqBeforeIpc = preRes.ok ? preRes.ledger.commandSeq : undefined;
       try {
         const res = await cli.call(
           "logout",
@@ -2123,7 +2318,7 @@ export class ClientDaemonController {
         }
         return res;
       } catch {
-        // Fall through to control.lock stop intent if IPC dropped mid-logout (F01 / S2.19).
+        // IPC dropped or timed out while Daemon may already be executing this logout seq.
       }
     }
     const stopCondition = capturedIdentity
@@ -2135,18 +2330,39 @@ export class ClientDaemonController {
           tokenVersion: typeof capturedIdentity.tokenVersion === "number" ? capturedIdentity.tokenVersion : 0,
         }
       : null;
-    const offline = await this.submitOfflineStopAndWait("logged_out", "gui_logout_offline", timeoutMs, {
-      ...(typeof capturedIdentity?.loginGeneration === "number"
-        ? { maxLoginGeneration: capturedIdentity.loginGeneration }
-        : {}),
-      ...(typeof capturedIdentity?.tokenVersion === "number"
-        ? { maxTokenVersion: capturedIdentity.tokenVersion }
-        : {}),
-      ...(typeof capturedIdentity?.expectedCommandSeq === "number"
-        ? { expectedCommandSeq: capturedIdentity.expectedCommandSeq }
-        : {}),
-      stopCondition,
-    });
+    let offline;
+    if (cli) {
+      const lock = await this.locks.inspectRuntimeLock().catch(() => ({ active: false }));
+      const inFlight = this.findMatchingInFlightStopLedger(this.tryReadDesiredStateSafe(), seqBeforeIpc, {
+        expectedIdentity: capturedIdentity,
+        targetState: "logged_out",
+        lockActive: Boolean(lock?.active),
+      });
+      if (inFlight) {
+        offline = await this.waitForStopCleanup(inFlight.commandSeq, {
+          timeoutMs,
+          isConditional: stopCondition !== null || typeof capturedIdentity?.loginGeneration === "number",
+          condGen: stopCondition?.loginGeneration ?? capturedIdentity?.loginGeneration,
+          condVer: stopCondition?.tokenVersion ?? capturedIdentity?.tokenVersion,
+          fallbackLedger: inFlight,
+          requireLockRelease: false,
+        });
+      }
+    }
+    if (!offline) {
+      offline = await this.submitOfflineStopAndWait("logged_out", "gui_logout_offline", timeoutMs, {
+        ...(typeof capturedIdentity?.loginGeneration === "number"
+          ? { maxLoginGeneration: capturedIdentity.loginGeneration }
+          : {}),
+        ...(typeof capturedIdentity?.tokenVersion === "number"
+          ? { maxTokenVersion: capturedIdentity.tokenVersion }
+          : {}),
+        ...(typeof capturedIdentity?.expectedCommandSeq === "number"
+          ? { expectedCommandSeq: capturedIdentity.expectedCommandSeq }
+          : {}),
+        stopCondition,
+      });
+    }
     if (offline?.skipped) {
       return offline;
     }
@@ -2198,13 +2414,73 @@ export class ClientDaemonController {
     };
   }
 
+  tryReadDesiredStateSafe() {
+    return typeof this.locks.tryReadDesiredState === "function"
+      ? this.locks.tryReadDesiredState()
+      : { ok: true, ledger: this.locks.readDesiredState() };
+  }
+
+  matchesClearSessionTarget(target, expectedIdentity) {
+    return matchesClearSessionTargetStrict(target, expectedIdentity);
+  }
+
+  /**
+   * Detects when the Daemon already received and persisted our stop intent (or completed a matching stop
+   * right before the IPC reply dropped), so we wait on/adopt THAT `commandSeq` instead of blindly bumping
+   * `commandSeq` via `submitStopIntent` and triggering a redundant second scan or false `stop_preempted`.
+   * For `clearSession: true`, requires exact identity/version proof on either `clearSessionTarget` (in-flight)
+   * or `clearedSessionReceipt` (verified completion or settled credential clear during `partial_unknown`) —
+   * never confusing an ordinary tray stop with a session clear.
+   */
+  findMatchingInFlightStopLedger(
+    ledgerRes,
+    seqBeforeIpc,
+    { clearSession = false, expectedIdentity, targetState, lockActive = false } = {},
+  ) {
+    if (!ledgerRes?.ok || !ledgerRes.ledger) return null;
+    const ledger = ledgerRes.ledger;
+    if (!this.mod.isStopDesired(ledger)) return null;
+    const seqAdvanced = typeof seqBeforeIpc === "number" && ledger.commandSeq > seqBeforeIpc;
+    const cleanupActive = ledger.desiredState === "stopping" || ledger.cleanupOutcome === "in_progress";
+    if (!seqAdvanced && !(lockActive && cleanupActive)) return null;
+    if (
+      targetState === "logged_out" &&
+      ledger.targetStopState !== "logged_out" &&
+      ledger.desiredState !== "logged_out"
+    ) {
+      return null;
+    }
+    if (clearSession) {
+      const inFlightClearMatches = this.matchesClearSessionTarget(ledger.clearSessionTarget, expectedIdentity);
+      const receiptClearMatches =
+        ledger.clearedSessionReceipt?.commandSeq === ledger.commandSeq &&
+        this.matchesClearSessionTarget(ledger.clearedSessionReceipt.target, expectedIdentity) &&
+        (ledger.cleanupOutcome === "partial_unknown" ||
+          (ledger.cleanupOutcome === "verified" && ledger.cleanupCompletedSeq >= ledger.commandSeq));
+      if (!inFlightClearMatches && !receiptClearMatches) {
+        return null;
+      }
+    }
+    if (expectedIdentity && typeof expectedIdentity.loginGeneration === "number") {
+      if (ledger.loginGeneration > expectedIdentity.loginGeneration) return null;
+      if (
+        ledger.loginGeneration === expectedIdentity.loginGeneration &&
+        typeof expectedIdentity.tokenVersion === "number" &&
+        (ledger.tokenVersion ?? 0) > expectedIdentity.tokenVersion
+      ) {
+        return null;
+      }
+    }
+    return ledger;
+  }
+
   /**
    * Stops Daemon AND all NexBot-launched Agent tasks in this scope, verifying cleanup (F01 / S2.18 / S2.09).
    * Closes the current IPC connection WITHOUT setting permanent `detached = true`, so same-process
    * re-login or retry after partial cleanup failure continues to work cleanly!
    * When `expectedIdentity` is provided (auth-invalidation stop), refuses stopping a newer/different session!
    */
-  async stopAllAndVerify(timeoutMs = 20_000, { clearSession = false, expectedIdentity } = {}) {
+  async stopAllAndVerify(timeoutMs = 60_000, { clearSession = false, expectedIdentity } = {}) {
     const cli = await this.ensureConnected({ spawnIfNeeded: false });
     if (this.isLiveSessionMismatchedOrNewer(expectedIdentity)) {
       return {
@@ -2217,7 +2493,10 @@ export class ClientDaemonController {
         session: this.sessionSnapshot(),
       };
     }
+    let seqBeforeIpc;
     if (cli) {
+      const preRes = this.tryReadDesiredStateSafe();
+      seqBeforeIpc = preRes.ok ? preRes.ledger.commandSeq : undefined;
       try {
         const res = await cli.call(
           "stop_all",
@@ -2231,7 +2510,32 @@ export class ClientDaemonController {
         this.closeConnection();
         return res;
       } catch {
-        // IPC dropped or timed out while daemon may still hold runtime.lock -> submit via control.lock (F01).
+        // IPC dropped or timed out while daemon may still be executing cleanup for our commandSeq.
+      }
+    }
+    // Check whether the live/just-exited Daemon already recorded and is executing our stop intent
+    // BEFORE incrementing `commandSeq` via `submitOfflineStopAndWait` (avoids superseded second scan & split-brain).
+    if (cli) {
+      const lock = await this.locks.inspectRuntimeLock().catch(() => ({ active: false }));
+      const inFlight = this.findMatchingInFlightStopLedger(this.tryReadDesiredStateSafe(), seqBeforeIpc, {
+        clearSession,
+        expectedIdentity,
+        targetState: "stopped_by_user",
+        lockActive: Boolean(lock?.active),
+      });
+      if (inFlight) {
+        const waited = await this.waitForStopCleanup(inFlight.commandSeq, {
+          timeoutMs,
+          isConditional: Boolean(expectedIdentity),
+          condGen: expectedIdentity?.loginGeneration,
+          condVer: expectedIdentity?.tokenVersion,
+          fallbackLedger: inFlight,
+          requireLockRelease: true,
+        });
+        if (!waited?.skipped) {
+          this.closeConnection();
+        }
+        return waited;
       }
     }
     // Offline F01 path: pass conditional identity/version/seq AND `stopCondition` directly INTO `control.lock` `submitStopIntent`
@@ -2280,44 +2584,22 @@ export class ClientDaemonController {
     return offlineRes;
   }
 
-  async submitOfflineStopAndWait(
-    targetState,
-    reason,
-    timeoutMs = 20_000,
-    { maxLoginGeneration, maxTokenVersion, expectedCommandSeq, clearSessionTarget, stopCondition = null } = {},
+  async waitForStopCleanup(
+    targetSeq,
+    {
+      timeoutMs = 60_000,
+      isConditional = false,
+      condGen,
+      condVer,
+      fallbackLedger,
+      requireLockRelease = true,
+    } = {},
   ) {
-    const submitted = await this.locks.submitStopIntent({
-      targetState,
-      reason,
-      ...(typeof maxLoginGeneration === "number" ? { maxLoginGeneration } : {}),
-      ...(typeof maxTokenVersion === "number" ? { maxTokenVersion } : {}),
-      ...(typeof expectedCommandSeq === "number" ? { expectedCommandSeq } : {}),
-      ...(clearSessionTarget ? { clearSessionTarget } : {}),
-      stopCondition,
-    });
-    if (submitted.skipped) {
-      return {
-        stage: "skipped_session_mismatch",
-        verified: false,
-        skipped: true,
-        reason: submitted.reason ?? "session_mismatch",
-        commandSeq: submitted.ledger.commandSeq,
-        unverifiedTargets: [],
-        ledger: submitted.ledger,
-      };
-    }
-    const targetSeq = submitted.ledger.commandSeq;
-    const isConditional = stopCondition !== null || typeof maxLoginGeneration === "number";
-    const condGen = stopCondition?.loginGeneration ?? maxLoginGeneration;
-    const condVer = stopCondition?.tokenVersion ?? maxTokenVersion;
     const deadline = Date.now() + timeoutMs;
     let cleanupSpawned = false;
 
     while (Date.now() < deadline) {
-      const ledgerRes =
-        typeof this.locks.tryReadDesiredState === "function"
-          ? this.locks.tryReadDesiredState()
-          : { ok: true, ledger: this.locks.readDesiredState() };
+      const ledgerRes = this.tryReadDesiredStateSafe();
       if (!ledgerRes.ok) {
         return {
           stage: "cleanup_partial_unknown",
@@ -2351,6 +2633,9 @@ export class ClientDaemonController {
         }
       }
       if (ledger.cleanupCompletedSeq >= targetSeq && ledger.cleanupOutcome === "verified") {
+        if (!requireLockRelease) {
+          return { stage: "cleanup_verified", verified: true, commandSeq: targetSeq, unverifiedTargets: [], ledger };
+        }
         const lock = await this.locks.inspectRuntimeLock();
         if (!lock.active) {
           return { stage: "cleanup_verified", verified: true, commandSeq: targetSeq, unverifiedTargets: [], ledger };
@@ -2374,18 +2659,51 @@ export class ClientDaemonController {
       await sleep(200);
     }
 
-    const finalRes =
-      typeof this.locks.tryReadDesiredState === "function"
-        ? this.locks.tryReadDesiredState()
-        : { ok: true, ledger: this.locks.readDesiredState() };
-    const finalLedger = finalRes.ok ? finalRes.ledger : submitted.ledger;
+    const finalRes = this.tryReadDesiredStateSafe();
+    const finalLedger = finalRes.ok ? finalRes.ledger : fallbackLedger;
     return {
-      stage: finalLedger.cleanupOutcome === "in_progress" ? "cleanup_in_progress" : "stop_recorded",
+      stage: finalLedger?.cleanupOutcome === "in_progress" ? "cleanup_in_progress" : "stop_recorded",
       verified: false,
       commandSeq: targetSeq,
-      unverifiedTargets: finalLedger.unverifiedTargets,
+      unverifiedTargets: finalLedger?.unverifiedTargets ?? [],
       ledger: finalLedger,
     };
+  }
+
+  async submitOfflineStopAndWait(
+    targetState,
+    reason,
+    timeoutMs = 60_000,
+    { maxLoginGeneration, maxTokenVersion, expectedCommandSeq, clearSessionTarget, stopCondition = null } = {},
+  ) {
+    const submitted = await this.locks.submitStopIntent({
+      targetState,
+      reason,
+      ...(typeof maxLoginGeneration === "number" ? { maxLoginGeneration } : {}),
+      ...(typeof maxTokenVersion === "number" ? { maxTokenVersion } : {}),
+      ...(typeof expectedCommandSeq === "number" ? { expectedCommandSeq } : {}),
+      ...(clearSessionTarget ? { clearSessionTarget } : {}),
+      stopCondition,
+    });
+    if (submitted.skipped) {
+      return {
+        stage: "skipped_session_mismatch",
+        verified: false,
+        skipped: true,
+        reason: submitted.reason ?? "session_mismatch",
+        commandSeq: submitted.ledger.commandSeq,
+        unverifiedTargets: [],
+        ledger: submitted.ledger,
+      };
+    }
+    return this.waitForStopCleanup(submitted.ledger.commandSeq, {
+      timeoutMs,
+      isConditional: stopCondition !== null || typeof maxLoginGeneration === "number",
+      condGen: stopCondition?.loginGeneration ?? maxLoginGeneration,
+      condVer: stopCondition?.tokenVersion ?? maxTokenVersion,
+      fallbackLedger: submitted.ledger,
+      requireLockRelease: true,
+    });
   }
 
   /** Closes the current IPC connection while keeping the controller reconnectable (S2.18). */
@@ -2415,7 +2733,7 @@ export async function runUninstallStopHeadless({
   runtime,
   fixtureMode = false,
   requireCodeSignature = false,
-  timeoutMs = 25_000,
+  timeoutMs = 60_000,
   platform = process.platform,
 }) {
   const controller = new ClientDaemonController({
@@ -2456,6 +2774,7 @@ export async function runUninstallStopHeadless({
   }
 
   if (lockBefore.active) {
+    const seqBeforeIpc = ledgerBefore.commandSeq;
     try {
       // Strictly narrow IPC tier to `uninstall_stop` and NEVER subscribe to or read session credentials (R11).
       const cli = new daemonModule.DaemonIpcClient({
@@ -2481,6 +2800,18 @@ export async function runUninstallStopHeadless({
         cli.close();
       }
     } catch {
+      const lock = await controller.locks.inspectRuntimeLock().catch(() => ({ active: false }));
+      const inFlight = controller.findMatchingInFlightStopLedger(controller.tryReadDesiredStateSafe(), seqBeforeIpc, {
+        targetState: "stopped_by_user",
+        lockActive: Boolean(lock?.active),
+      });
+      if (inFlight) {
+        return controller.waitForStopCleanup(inFlight.commandSeq, {
+          timeoutMs,
+          fallbackLedger: inFlight,
+          requireLockRelease: true,
+        });
+      }
       // Fall through to control.lock offline stop path (F01).
     }
   }

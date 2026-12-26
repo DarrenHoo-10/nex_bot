@@ -70,6 +70,7 @@ export type ComputerPreviewAction =
       now: number;
     }
   | { type: "frame_cleared" }
+  | { type: "auth_pending"; now: number }
   | { type: "activity"; now: number }
   | { type: "stopping"; stopping: boolean; accepted?: boolean }
   | { type: "clear_pointer_mark"; callId?: string };
@@ -354,6 +355,35 @@ export function reduceComputerPreviewState(
         frameWidth: undefined,
         frameHeight: undefined,
         pointerMark: undefined,
+      };
+    }
+
+    case "auth_pending": {
+      if (state.viewerStatus === "ended" && state.reason !== "session_lost") {
+        return state;
+      }
+      return {
+        ...state,
+        linkPhase: "reconnecting",
+        closeCode: undefined,
+        viewerStatus: undefined,
+        reason: undefined,
+        deviceId: undefined,
+        deviceName: undefined,
+        devicePlatform: undefined,
+        app: undefined,
+        title: undefined,
+        steps: [],
+        hasFrame: false,
+        lastFrameSeq: undefined,
+        frameWidth: undefined,
+        frameHeight: undefined,
+        lastActivityAt: undefined,
+        lastCapturedAt: undefined,
+        isStopping: false,
+        stopAccepted: false,
+        pointerMark: undefined,
+        awaitingResync: false,
       };
     }
 

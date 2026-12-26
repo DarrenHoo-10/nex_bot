@@ -23,6 +23,7 @@ vi.mock("./api", async (importOriginal) => ({
 }));
 vi.mock("./local-content-cache", () => ({ clearLocalCache: vi.fn(), purgeLocalCache: vi.fn(async () => {}) }));
 import { AccountDeletion, LoginGate } from "./auth";
+import { resetSessionAuthVersion } from "./api";
 import { AccountMethods } from "./AccountMethods";
 import { LoginMethods, shownLoginMethods, type LoginSession } from "./LoginMethods";
 import { DEFAULT_PRIVACY_URL, DEFAULT_TERMS_URL, privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
@@ -37,6 +38,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
   history.replaceState(null, "", "/");
   fixture.desktop = undefined;
+  resetSessionAuthVersion();
   fixture.api.mockReset();
   finish.mockClear();
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
@@ -1216,4 +1218,167 @@ it("shows Core's refusal for the owner account and stays signed in", async () =>
   expect(host.querySelector("dialog.account-logout-modal .login-error")?.textContent).toBe("这是这台 NexBot 的主账号，不能在这里注销");
   expect(forgetLogin).not.toHaveBeenCalled();
   expect(button("注销账号")).toBeDefined();
+});
+
+it("consults desktop.checkSessionAuth on auth/status HTTP 403/401 and keeps workspace mounted when authority reports valid or network_error", async () => {
+  const checkSessionAuth = vi.fn();
+  const forgetLogin = vi.fn<() => Promise<{ kept?: boolean; reason?: string }>>(async () => ({ kept: false }));
+  fixture.desktop = { mode: "client", platform: "win32", checkSessionAuth, forgetLogin };
+  const authed = {
+    authenticated: true,
+    initialized: true,
+    coreId: "core-1",
+    sessionId: "session-1",
+    account: { displayName: "林舟", needsNickname: false },
+  };
+  let statusHandler: () => unknown = () => authed;
+  core({ "auth/status": () => statusHandler() });
+
+  let rotatedEvents = 0;
+  let expiredEvents = 0;
+  const onRotated = () => { rotatedEvents += 1; };
+  const onExpired = () => { expiredEvents += 1; };
+  window.addEventListener("nex-session-rotated", onRotated);
+  window.addEventListener("nex-session-expired", onExpired);
+  try {
+    await renderGate(createElement("div", { className: "workspace-marker" }, "工作台内容"));
+    expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+
+    // 1. Transient HTTP 403 from proxy/WAF -> consults checkSessionAuth -> valid -> retries GET auth/status and stays mounted.
+    let failOnce403 = true;
+    statusHandler = () => {
+      if (failOnce403) {
+        failOnce403 = false;
+        throw failure("Forbidden", 403);
+      }
+      return authed;
+    };
+    checkSessionAuth.mockResolvedValueOnce({ action: "valid", session: { loginGeneration: 1, tokenVersion: 1 } });
+    await act(async () => { window.dispatchEvent(new Event("nex-session-check")); });
+    expect(checkSessionAuth).toHaveBeenCalledTimes(1);
+    expect(forgetLogin).not.toHaveBeenCalled();
+    expect(rotatedEvents).toBeGreaterThanOrEqual(1);
+    expect(expiredEvents).toBe(0);
+    expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+
+    // 2. HTTP 401 -> checkSessionAuth returns network_error -> keeps workspace mounted and surfaces retry prompt.
+    statusHandler = () => { throw failure("Unauthorized", 401); };
+    checkSessionAuth.mockResolvedValueOnce({ action: "network_error" });
+    await act(async () => { window.dispatchEvent(new Event("nex-session-check")); });
+    expect(checkSessionAuth).toHaveBeenCalledTimes(2);
+    expect(forgetLogin).not.toHaveBeenCalled();
+    expect(expiredEvents).toBe(0);
+    expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+    expect(host.querySelector(".boot [role='alert']")?.textContent).toBe("网络暂不可用，请重试");
+
+    // 3. Retry check hits HTTP 403 -> authority returns use_newer_token -> retried GET auth/status still fails transiently -> stays mounted with visible transient banner!
+    statusHandler = () => { throw failure("Forbidden", 403); };
+    checkSessionAuth.mockResolvedValueOnce({ action: "use_newer_token", session: { loginGeneration: 1, tokenVersion: 2 } });
+    await click(button("重新检查"));
+    expect(checkSessionAuth).toHaveBeenCalledTimes(3);
+    expect(forgetLogin).not.toHaveBeenCalled();
+    expect(expiredEvents).toBe(0);
+    expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+    expect(host.querySelector(".boot")).toBeNull();
+    expect((host.querySelector(".workspace-marker")?.parentElement as HTMLElement | null)?.style.display).toBe("contents");
+    expect(host.querySelector(".auth-transient-banner")?.textContent).toContain("登录状态同步中，请稍后重试");
+
+    // 4. Confirmed invalidated by checkSessionAuth, but forgetLogin keeps session -> stays mounted without nex-session-expired.
+    statusHandler = () => { throw failure("Unauthorized", 401); };
+    checkSessionAuth.mockResolvedValueOnce({ action: "invalidated" });
+    forgetLogin.mockResolvedValueOnce({ kept: true, reason: "network_error" });
+    await act(async () => { window.dispatchEvent(new Event("nex-session-check")); });
+    expect(checkSessionAuth).toHaveBeenCalledTimes(4);
+    expect(forgetLogin).toHaveBeenCalledTimes(1);
+    expect(expiredEvents).toBe(0);
+    expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+
+    // 5. Confirmed invalidated by both checkSessionAuth and forgetLogin -> tears down workspace and emits nex-session-expired.
+    checkSessionAuth.mockResolvedValueOnce({ action: "invalidated" });
+    forgetLogin.mockResolvedValueOnce({ kept: false });
+    await act(async () => { window.dispatchEvent(new Event("nex-session-check")); });
+    expect(checkSessionAuth).toHaveBeenCalledTimes(5);
+    expect(forgetLogin).toHaveBeenCalledTimes(2);
+    expect(expiredEvents).toBe(1);
+    expect(host.querySelector(".workspace-marker")).toBeNull();
+  } finally {
+    window.removeEventListener("nex-session-rotated", onRotated);
+    window.removeEventListener("nex-session-expired", onExpired);
+  }
+});
+
+it("treats HTTP 403 on auth/status as transient in plain browsers while still clearing login on HTTP 401", async () => {
+  fixture.desktop = undefined;
+  let statusHandler: () => unknown = () => ({
+    authenticated: true,
+    initialized: true,
+    coreId: "core-1",
+    sessionId: "session-1",
+    account: { displayName: "林舟", needsNickname: false },
+  });
+  core({
+    "client/identity": () => ({ loginMethods: ["password"] }),
+    "auth/status": () => statusHandler(),
+  });
+
+  await renderGate(createElement("div", { className: "workspace-marker" }, "工作台内容"));
+  expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+
+  // Proxy/WAF 403 must not evict an authenticated plain-browser workspace.
+  statusHandler = () => { throw failure("Forbidden", 403); };
+  await act(async () => { window.dispatchEvent(new Event("nex-session-check")); });
+  expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+
+  // Genuine HTTP 401 still clears authenticated state and returns to login.
+  statusHandler = () => { throw failure("Unauthorized", 401); };
+  await click(button("重新检查"));
+  expect(host.querySelector(".workspace-marker")).toBeNull();
+});
+
+it("displays a visible non-blocking transient banner on background/foreground refresh errors and clears it on recovery", async () => {
+  vi.useFakeTimers();
+  const checkSessionAuth = vi.fn();
+  const forgetLogin = vi.fn<() => Promise<{ kept?: boolean; reason?: string }>>(async () => ({ kept: false }));
+  fixture.desktop = { mode: "client", platform: "win32", checkSessionAuth, forgetLogin };
+  const authed = {
+    authenticated: true,
+    initialized: true,
+    coreId: "core-bg",
+    sessionId: "session-bg",
+    account: { displayName: "林舟", needsNickname: false },
+  };
+  let statusHandler: () => unknown = () => authed;
+  core({ "auth/status": () => statusHandler() });
+
+  await renderGate(createElement("div", { className: "workspace-marker" }, "工作台内容"));
+  expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
+  expect(host.querySelector(".auth-transient-banner")).toBeNull();
+
+  // Trigger a normal foreground/background refresh (denied=false) after FOREGROUND_CHECK_MIN_INTERVAL.
+  statusHandler = () => { throw failure("Forbidden", 403); };
+  checkSessionAuth.mockResolvedValueOnce({ action: "network_error" });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(checkSessionAuth).toHaveBeenCalledTimes(1);
+  expect(forgetLogin).not.toHaveBeenCalled();
+  expect(host.querySelector(".boot")).toBeNull();
+  expect((host.querySelector(".workspace-marker")?.parentElement as HTMLElement | null)?.style.display).toBe("contents");
+  expect(host.querySelector(".auth-transient-banner")?.textContent).toContain("网络暂不可用，请重试");
+
+  // Retrying via the banner button when authority says valid but retried GET still fails shows sync copy visibly.
+  checkSessionAuth.mockResolvedValueOnce({ action: "valid", session: { loginGeneration: 1, tokenVersion: 1 } });
+  await click(button("重新检查"));
+  expect(checkSessionAuth).toHaveBeenCalledTimes(2);
+  expect(host.querySelector(".boot")).toBeNull();
+  expect((host.querySelector(".workspace-marker")?.parentElement as HTMLElement | null)?.style.display).toBe("contents");
+  expect(host.querySelector(".auth-transient-banner")?.textContent).toContain("登录状态同步中，请稍后重试");
+
+  // Once connectivity recovers, clicking retry clears the transient banner cleanly.
+  statusHandler = () => authed;
+  await click(button("重新检查"));
+  expect(host.querySelector(".auth-transient-banner")).toBeNull();
+  expect(host.querySelector(".workspace-marker")?.textContent).toBe("工作台内容");
 });

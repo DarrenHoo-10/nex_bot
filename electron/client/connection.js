@@ -927,7 +927,7 @@ void window.nex.connection().then((info) => {
   document.getElementById("name").value = info.name ?? "我的电脑";
   retryState = info.registrationResumeId
     ? { kind: "registration", resumeId: info.registrationResumeId }
-    : info.saved
+    : (info.saved || info.canRetry)
       ? { kind: "saved" }
       : { kind: "none" };
   errorEl.textContent = info.error ?? "";

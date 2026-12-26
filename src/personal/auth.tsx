@@ -365,6 +365,110 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
     checkInFlight.current = current;
     checkingDenial.current = denied;
     setVerifying(denied);
+    const verifyUnauthenticatedWithAuthority = async (
+      attemptGen: number,
+      versionAtRequest: SessionAuthVersion,
+      fallbackResult?: IdentityStatus,
+    ): Promise<"handled" | "invalidated"> => {
+      if (!desktop?.checkSessionAuth) return "invalidated";
+      // Consult Daemon authority BEFORE ever clearing login on HTTP 200 `{ authenticated: false }`
+      // or HTTP 401/403 errors (S2.09 / R05).
+      const authority = await desktop.checkSessionAuth(versionAtRequest).catch(() => ({
+        action: "network_error" as const,
+        session: undefined,
+      }));
+      if (attemptGen !== generation.current || loggingOut.current) return "handled";
+      const rotatedWhileWaiting = isSessionVersionNewer(getSessionAuthVersion(), versionAtRequest);
+      if (authority.action === "use_newer_token" || authority.action === "valid" || rotatedWhileWaiting) {
+        if ("session" in authority && authority.session) {
+          updateSessionAuthVersion({
+            loginGeneration: authority.session.loginGeneration,
+            tokenVersion: authority.session.tokenVersion,
+          });
+        }
+        // Main process already awaited setSessionCookie before resolving checkSessionAuth; reopen SSE/CLI streams.
+        window.dispatchEvent(new Event("nex-session-rotated"));
+        // Retry idempotent GET auth/status ONLY — NEVER replay writes and NEVER fall through to forgetLogin!
+        const retried = await api<IdentityStatus>("auth/status").catch(() => null);
+        if (attemptGen !== generation.current || loggingOut.current) return "handled";
+        if (retried?.authenticated) {
+          const prev = checkedStatus.current;
+          if (prev?.authenticated && (prev.sessionId !== retried.sessionId || prev.coreId !== retried.coreId)) {
+            clearLocalCache();
+          }
+          const merged = mergeAuthenticatedStatus(prev, retried);
+          const prevUnlockedKey = prev?.authenticated && prev.account?.needsNickname !== true
+            ? JSON.stringify([prev.coreId, prev.sessionId])
+            : "";
+          checkingDenial.current = false;
+          setVerifying(false);
+          checkedStatus.current = merged;
+          lastCheckedAt.current = Date.now();
+          setFailedChecks(0);
+          setError("");
+          setStatus((currentStatus) => mergeAuthenticatedStatus(currentStatus, merged));
+          if (merged.account?.needsNickname !== true) {
+            const nextKey = JSON.stringify([merged.coreId, merged.sessionId]);
+            if (prevUnlockedKey === nextKey) requestWorkspaceReady(nextKey);
+          }
+          return "handled";
+        }
+        // Daemon confirmed session is still valid/newer: treat stale unauthenticated response as transient (S2.09).
+        checkingDenial.current = false;
+        setVerifying(false);
+        lastCheckedAt.current = -Infinity;
+        setFailedChecks(failures => failures + 1);
+        setError("登录状态同步中，请稍后重试");
+        return "handled";
+      }
+      if (authority.action !== "invalidated") {
+        lastCheckedAt.current = -Infinity;
+        setFailedChecks(failures => failures + 1);
+        setError("网络暂不可用，请重试");
+        return "handled";
+      }
+      // Final main-process confirmation BEFORE wiping UI or dispatching `nex-session-expired` (S2.09 / S2.34):
+      // if main process keeps the session (rotated / valid / network error), keep workspace UI intact!
+      if (desktop?.forgetLogin) {
+        returningToLogin.current = true;
+        let forgetRes: { kept?: boolean; reason?: string } | void;
+        try {
+          forgetRes = await desktop.forgetLogin();
+        } catch {
+          returningToLogin.current = false;
+          lastCheckedAt.current = -Infinity;
+          setFailedChecks(failures => failures + 1);
+          setError("无法核实登录状态，请重试");
+          return "handled";
+        }
+        if (forgetRes && typeof forgetRes === "object" && forgetRes.kept === true) {
+          returningToLogin.current = false;
+          checkingDenial.current = false;
+          setVerifying(false);
+          if (forgetRes.reason === "valid" || forgetRes.reason === "use_newer_token") {
+            window.dispatchEvent(new Event("nex-session-rotated"));
+            setError("");
+          } else {
+            lastCheckedAt.current = -Infinity;
+            setFailedChecks(failures => failures + 1);
+            setError("网络暂不可用，请重试");
+          }
+          return "handled";
+        }
+        checkingDenial.current = false;
+        setVerifying(false);
+        window.dispatchEvent(new Event("nex-session-expired"));
+        clearLocalCache();
+        checkedStatus.current = fallbackResult;
+        setStatus(undefined);
+        setLoading(true);
+        return "handled";
+      }
+      checkingDenial.current = false;
+      setVerifying(false);
+      window.dispatchEvent(new Event("nex-session-expired"));
+      return "invalidated";
+    };
     try {
       const first = startup.current;
       startup.current = undefined;
@@ -375,97 +479,8 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
         : early && (early.expiresAt === undefined || early.expiresAt > Date.now()) ? early : await api<IdentityStatus>("auth/status");
       if (current !== generation.current || loggingOut.current) return;
       if (!result.authenticated && desktop?.checkSessionAuth) {
-        // Consult Daemon authority BEFORE ever clearing login on HTTP 200 `{ authenticated: false }` (S2.09 / R05).
-        const authority = await desktop.checkSessionAuth(reqVersion).catch(() => ({
-          action: "network_error" as const,
-          session: undefined,
-        }));
-        if (current !== generation.current || loggingOut.current) return;
-        const rotatedWhileWaiting = isSessionVersionNewer(getSessionAuthVersion(), reqVersion);
-        if (authority.action === "use_newer_token" || authority.action === "valid" || rotatedWhileWaiting) {
-          if ("session" in authority && authority.session) {
-            updateSessionAuthVersion({
-              loginGeneration: authority.session.loginGeneration,
-              tokenVersion: authority.session.tokenVersion,
-            });
-          }
-          // Main process already awaited setSessionCookie before resolving checkSessionAuth; reopen SSE/CLI streams.
-          window.dispatchEvent(new Event("nex-session-rotated"));
-          // Retry idempotent GET auth/status ONLY — NEVER replay writes and NEVER fall through to forgetLogin!
-          const retried = await api<IdentityStatus>("auth/status").catch(() => null);
-          if (current !== generation.current || loggingOut.current) return;
-          if (retried?.authenticated) {
-            const prev = checkedStatus.current;
-            if (prev?.authenticated && (prev.sessionId !== retried.sessionId || prev.coreId !== retried.coreId)) {
-              clearLocalCache();
-            }
-            const merged = mergeAuthenticatedStatus(prev, retried);
-            const prevUnlockedKey = prev?.authenticated && prev.account?.needsNickname !== true
-              ? JSON.stringify([prev.coreId, prev.sessionId])
-              : "";
-            checkingDenial.current = false;
-            setVerifying(false);
-            checkedStatus.current = merged;
-            lastCheckedAt.current = Date.now();
-            setFailedChecks(0);
-            setError("");
-            setStatus((currentStatus) => mergeAuthenticatedStatus(currentStatus, merged));
-            if (merged.account?.needsNickname !== true) {
-              const nextKey = JSON.stringify([merged.coreId, merged.sessionId]);
-              if (prevUnlockedKey === nextKey) requestWorkspaceReady(nextKey);
-            }
-            return;
-          }
-          // Daemon confirmed session is still valid/newer: treat stale unauthenticated response as transient (S2.09).
-          checkingDenial.current = false;
-          setVerifying(false);
-          setFailedChecks(failures => failures + 1);
-          setError("登录状态同步中，请稍后重试");
-          return;
-        }
-        if (authority.action !== "invalidated") {
-          setFailedChecks(failures => failures + 1);
-          setError("网络暂不可用，请重试");
-          return;
-        }
-        // Final main-process confirmation BEFORE wiping UI or dispatching `nex-session-expired` (S2.09 / S2.34):
-        // if main process keeps the session (rotated / valid / network error), keep workspace UI intact!
-        if (desktop?.forgetLogin) {
-          returningToLogin.current = true;
-          let forgetRes: { kept?: boolean; reason?: string } | void;
-          try {
-            forgetRes = await desktop.forgetLogin();
-          } catch {
-            returningToLogin.current = false;
-            setFailedChecks(failures => failures + 1);
-            setError("无法核实登录状态，请重试");
-            return;
-          }
-          if (forgetRes && typeof forgetRes === "object" && forgetRes.kept === true) {
-            returningToLogin.current = false;
-            checkingDenial.current = false;
-            setVerifying(false);
-            if (forgetRes.reason === "valid" || forgetRes.reason === "use_newer_token") {
-              window.dispatchEvent(new Event("nex-session-rotated"));
-              setError("");
-            } else {
-              setFailedChecks(failures => failures + 1);
-              setError("网络暂不可用，请重试");
-            }
-            return;
-          }
-          checkingDenial.current = false;
-          setVerifying(false);
-          window.dispatchEvent(new Event("nex-session-expired"));
-          clearLocalCache();
-          checkedStatus.current = result;
-          setStatus(undefined);
-          setLoading(true);
-          return;
-        }
-        checkingDenial.current = false;
-        setVerifying(false);
-        window.dispatchEvent(new Event("nex-session-expired"));
+        const outcome = await verifyUnauthenticatedWithAuthority(current, reqVersion, result);
+        if (outcome === "handled" || current !== generation.current || loggingOut.current) return;
       }
       checkingDenial.current = false;
       setVerifying(false);
@@ -506,8 +521,27 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
     catch (e) {
       if (current === generation.current) {
         const saved = checkedStatus.current;
-        const rejected = e instanceof Error && "status" in e && (e.status === 401 || e.status === 403);
-        if (rejected || !saved?.authenticated || (saved.expiresAt !== undefined && saved.expiresAt <= Date.now())) {
+        const httpStatus = e instanceof Error && "status" in e ? (e as { status?: unknown }).status : undefined;
+        const is401 = httpStatus === 401;
+        const is403 = httpStatus === 403;
+        if (saved?.authenticated && desktop?.checkSessionAuth && (is401 || is403)) {
+          const outcome = await verifyUnauthenticatedWithAuthority(current, reqVersion);
+          if (outcome === "handled" || current !== generation.current || loggingOut.current) return;
+          checkingDenial.current = false;
+          setVerifying(false);
+          checkedStatus.current = undefined;
+          clearLocalCache();
+          setStatus(undefined);
+          lastCheckedAt.current = -Infinity;
+          setFailedChecks(failures => failures + 1);
+          setError(userErrorText(e, "无法验证登录，请重试"));
+          return;
+        }
+        // In plain browsers (no desktop.checkSessionAuth), Core's GET /api/auth/status never uses 403
+        // for session expiry (it returns 200 { authenticated: false } or 401); treat 403 on an
+        // authenticated session as a transient proxy/WAF error rather than clearing login state.
+        const expiredLocally = saved?.expiresAt !== undefined && saved.expiresAt <= Date.now();
+        if (is401 || !saved?.authenticated || expiredLocally) {
           checkingDenial.current = false;
           setVerifying(false);
           checkedStatus.current = undefined;
@@ -782,6 +816,12 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
       {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
       <div inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
       {!home && verifying && failedChecks > 0 && <main className="boot"><p role="alert">{error}</p><button onClick={() => void refresh()}>重新检查</button></main>}
+      {!home && !verifying && failedChecks > 0 && error && (
+        <div className="auth-transient-banner" role="status" aria-live="polite">
+          <span>{error}</span>
+          <button type="button" onClick={() => void refresh()}>重新检查</button>
+        </div>
+      )}
       {home && <Suspense fallback={null}><HomePage signedIn/></Suspense>}
       {!verifying && confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : async () => { await logout(); }}/>}
     </Account.Provider>;

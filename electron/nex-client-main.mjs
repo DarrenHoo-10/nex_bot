@@ -12,6 +12,8 @@ import { assertFixtureChildPathSafe, isPrivateOrigin, resolveFixtureUserData, re
 import { ClientDevice } from "./nex-client-device.mjs";
 import {
   ClientDaemonController,
+  STOPPED_RESUME_NETWORK_ERROR,
+  attemptStoppedDaemonStartupResume,
   canRepairDefaultInstallProfile,
   createAuthoritativeSessionApplier,
   createRegistrationResumeGuard,
@@ -75,6 +77,7 @@ const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexo
 let device, daemon, daemonModule, dpapiCodec, updater, tray, quitting = false, shuttingDown = false, installing = false;
 let waitingForUpdateIdle = false, quitRequest;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false, needsCleanStorageOnResume = false;
+let daemonResumePending = false, daemonResumeHint;
 // The phone-code and browser sign-ins opened by client:login-start; their binding tokens never leave this process.
 let pendingSms, pendingBrowser, pendingChoice, choiceTimer;
 function clearChoice() {
@@ -146,7 +149,7 @@ const requestUserQuit = createWindowsQuitCoordinator({
   showDialog: (opts) => (window && !window.isDestroyed() ? dialog.showMessageBox(window, opts) : dialog.showMessageBox(opts)),
   stopAllAndVerify: async () => {
     if (daemon) {
-      return daemon.stopAllAndVerify(25_000);
+      return daemon.stopAllAndVerify(90_000);
     }
     if (device) {
       await device.stop({ revoke: false }).catch(() => {});
@@ -209,7 +212,7 @@ async function request(address, route, data, token) {
   } catch {
     throw Object.assign(new Error("服务暂时不可用，请稍后重试"), { status: 502 });
   }
-  if (!result || typeof result !== "object") {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
     throw Object.assign(new Error("服务暂时不可用，请稍后重试"), { status: 502 });
   }
   return result;
@@ -226,6 +229,8 @@ const sessionApplier = createAuthoritativeSessionApplier({
   setSessionCookie: (nextOrigin, token) => setSessionCookie(nextOrigin, token),
   onCommit: (snap, nextOrigin) => {
     logoutCoordinator?.clearVerifiedLogout();
+    daemonResumePending = false;
+    daemonResumeHint = undefined;
     const sameIdentity = Boolean(
       saved &&
       saved.origin === nextOrigin &&
@@ -279,6 +284,8 @@ const logoutCoordinator = createWindowsLogoutCoordinator({
   requestCoreLogout: (addr, token) => request(addr, "/api/auth/logout", {}, token),
   clearCredentialsAndResetWindow: async () => {
     resuming = false;
+    daemonResumePending = false;
+    daemonResumeHint = undefined;
     clearPendingRegistrationResume({ clearError: true });
     localMediaTokens.clear();
     if (existsSync(credentials)) unlinkSync(credentials);
@@ -471,11 +478,74 @@ async function login(settings) {
   logoutCoordinator.clearVerifiedLogout();
   if (!daemon) await device?.stop();
   if (epoch !== loginEpoch) throw cancelled;
+  const hasExpectedResumeIdentity = Boolean(settings.expectedOrigin || settings.expectedCoreId || settings.expectedSessionId);
+  if (settings.resume && daemon && !hasExpectedResumeIdentity) {
+    let snap = daemon.sessionSnapshot?.();
+    if (!snap || (snap.state !== "active" && (daemonResumePending || snap.state === "stopped"))) {
+      await daemon.ensureConnected({ spawnIfNeeded: true, autoRelaunch: false, interactive: true }).catch(() => null);
+      if (epoch !== loginEpoch) throw cancelled;
+      snap = daemon.sessionSnapshot?.();
+    }
+    if (snap?.state === "stopped" && snap.hasPersistedSession) {
+      const outcome = await attemptStoppedDaemonStartupResume(daemon, {
+        interactive: true,
+        autoRelaunch: false,
+        expectedCommandSeq: daemon.state()?.commandSeq,
+      });
+      if (epoch !== loginEpoch) throw cancelled;
+      if (outcome.status === "resumed" && outcome.session?.token && outcome.session?.origin) {
+        if (fixtureMode && !isPrivateOrigin(outcome.session.origin)) {
+          throw new Error("Fixture mode only allows loopback or private-network Core origins");
+        }
+        daemonResumePending = false;
+        daemonResumeHint = undefined;
+        const nextSnap = outcome.session;
+        saved = {
+          ...(saved && saved.origin === nextSnap.origin && saved.coreId === nextSnap.coreId && saved.sessionId === nextSnap.sessionId ? saved : {}),
+          origin: nextSnap.origin,
+          name: nextSnap.name || saved?.name || os.hostname() || "此电脑",
+          token: nextSnap.token,
+          coreId: nextSnap.coreId,
+          sessionId: nextSnap.sessionId,
+          expiresAt: nextSnap.expiresAt,
+        };
+        sessionApplier.setLastVersion(
+          { loginGeneration: nextSnap.loginGeneration ?? 0, tokenVersion: nextSnap.tokenVersion ?? 0 },
+          "active",
+        );
+        lastAuthoritativeSession = sessionApplier.getLastVersion();
+      } else if (outcome.status === "invalidated") {
+        daemonResumePending = false;
+        daemonResumeHint = undefined;
+        saved = undefined;
+        throw Object.assign(new Error(outcome.error || "登录已失效，请重新登录"), { status: 401 });
+      } else {
+        daemonResumePending = Boolean(outcome.canRetry);
+        if (outcome.hint) daemonResumeHint = outcome.hint;
+        throw new Error(outcome.error || STOPPED_RESUME_NETWORK_ERROR);
+      }
+    } else if (!saved && snap?.state === "active" && snap.token && snap.origin && (!fixtureMode || isPrivateOrigin(snap.origin))) {
+      daemonResumePending = false;
+      daemonResumeHint = undefined;
+      saved = {
+        origin: snap.origin,
+        name: snap.name || os.hostname() || "此电脑",
+        token: snap.token,
+        coreId: snap.coreId,
+        sessionId: snap.sessionId,
+        expiresAt: snap.expiresAt,
+      };
+      sessionApplier.setLastVersion(
+        { loginGeneration: snap.loginGeneration ?? 0, tokenVersion: snap.tokenVersion ?? 0 },
+        "active",
+      );
+      lastAuthoritativeSession = sessionApplier.getLastVersion();
+    }
+  }
   const old = saved;
   // Capture commandSeq & session version at user-action start BEFORE any async network round-trips (S2.16).
   const capturedCommandSeq = daemon ? daemon.readCurrentCommandSeq() : undefined;
   const capturedVersion = { ...lastAuthoritativeSession };
-  const hasExpectedResumeIdentity = Boolean(settings.expectedOrigin || settings.expectedCoreId || settings.expectedSessionId);
   if (settings.resume && hasExpectedResumeIdentity) {
     if (
       !old ||
@@ -910,13 +980,23 @@ else {
         let snap = daemon.sessionSnapshot();
         if (snap?.state === "stopped" && snap.hasPersistedSession && !pendingAutoRelaunch) {
           // Manual user reopen after `stopped_by_user`: let authoritative Daemon verify & resume its persisted `session.bin` (S2.17).
-          const resumed = await daemon.resumeActive({
+          const resumeOutcome = await attemptStoppedDaemonStartupResume(daemon, {
             interactive: true,
             autoRelaunch: false,
             expectedCommandSeq: daemon.state()?.commandSeq,
-          }).catch(() => null);
-          if (resumed?.resumed && resumed.session) {
-            snap = resumed.session;
+          });
+          if (resumeOutcome.status === "resumed" && resumeOutcome.session) {
+            snap = resumeOutcome.session;
+            daemonResumePending = false;
+            daemonResumeHint = undefined;
+          } else if (resumeOutcome.status === "retryable") {
+            daemonResumePending = Boolean(resumeOutcome.canRetry);
+            daemonResumeHint = resumeOutcome.hint;
+            connectionError = resumeOutcome.error || STOPPED_RESUME_NETWORK_ERROR;
+          } else if (resumeOutcome.status === "invalidated") {
+            daemonResumePending = false;
+            daemonResumeHint = undefined;
+            if (resumeOutcome.error) connectionError = resumeOutcome.error;
           }
         }
         if (snap?.state === "active" && snap.token && snap.origin && (!fixtureMode || isPrivateOrigin(snap.origin))) {
@@ -1276,10 +1356,16 @@ else {
         clearPendingRegistrationResume({ clearError: true });
       }
       const pendingReg = registrationResume.get();
+      const daemonSnap = daemon?.sessionSnapshot?.();
+      const canRetry = Boolean(
+        saved ||
+        (daemonResumePending && (!daemonSnap || (daemonSnap.state === "stopped" && daemonSnap.hasPersistedSession) || daemonSnap.state === "active")),
+      );
       return {
-        origin: saved?.origin ?? targetOrigin ?? defaultOrigin,
-        name: saved?.name || os.hostname() || "我的电脑",
+        origin: saved?.origin ?? daemonResumeHint?.origin ?? targetOrigin ?? defaultOrigin,
+        name: saved?.name ?? daemonResumeHint?.name ?? os.hostname() ?? "我的电脑",
         saved: !!saved,
+        canRetry,
         resuming,
         error: connectionError,
         ...(pendingReg ? { registrationResumeId: pendingReg.id } : {}),
@@ -1816,8 +1902,8 @@ else {
     if (saved) try { await login({ resume: true }); } catch (error) {
       if (error.cancelled) return;
       resuming = false; connectionError = error.message;
-      if ([401, 403, 409].includes(error.status)) {
-        // Consult Daemon before clearing saved login on a stale startup 401/403/409 — NEVER clear on network/IPC failure (S2.09 / S2.17 / R05).
+      if ([401, 409].includes(error.status)) {
+        // Consult Daemon before clearing saved login on a stale startup 401/409 — NEVER clear on 403 or network/IPC failure (S2.09 / S2.17 / R05).
         if (daemon) {
           let auth;
           try {

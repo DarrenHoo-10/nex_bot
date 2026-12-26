@@ -2617,37 +2617,39 @@ export class DeviceNode {
         ),
         new Promise<void>((resolve) => setTimeout(resolve, 3_000).unref?.()),
       ]);
-      for (const child of trackedCommands) {
-        if (typeof child.pid !== "number") continue;
-        if (child.exitCode === null && child.signalCode === null) {
-          unverifiedCommands.push(child.pid);
-          continue;
-        }
-        const pendingStart = this.commandStartPromises.get(child);
-        if (pendingStart && this.commandStartTimes.get(child) === null) {
-          await Promise.race([pendingStart, new Promise<void>((resolve) => setTimeout(resolve, 300).unref?.())]);
-        }
-        const recordedStart = this.commandStartTimes.get(child) ?? null;
-        const callRef = this.commandJournalRefs.get(child);
-        if (!recordedStart) {
-          // Never claim a process tree exited without launch-time creation identity (S2.07).
-          unverifiedCommands.push(child.pid);
-          continue;
-        }
-        const outcome = await this.verifyTreeExitedFn(child.pid, {
-          platform: process.platform,
-          expectedCreateTime: recordedStart,
-        }).catch(() => "alive_or_unverified" as const);
-        if (outcome !== "exited") {
-          unverifiedCommands.push(child.pid);
-        } else if (callRef && !this.journalClosed) {
-          try {
-            this.journal
-              .prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=? AND capability='device.exec'")
-              .run(callRef.bindingId, callRef.callId);
-          } catch { /* ignore */ }
-        }
-      }
+      await Promise.allSettled(
+        trackedCommands.map(async (child) => {
+          if (typeof child.pid !== "number") return;
+          if (child.exitCode === null && child.signalCode === null) {
+            unverifiedCommands.push(child.pid);
+            return;
+          }
+          const pendingStart = this.commandStartPromises.get(child);
+          if (pendingStart && this.commandStartTimes.get(child) === null) {
+            await Promise.race([pendingStart.catch(() => {}), new Promise<void>((resolve) => setTimeout(resolve, 300).unref?.())]);
+          }
+          const recordedStart = this.commandStartTimes.get(child) ?? null;
+          const callRef = this.commandJournalRefs.get(child);
+          if (!recordedStart) {
+            // Never claim a process tree exited without launch-time creation identity (S2.07).
+            unverifiedCommands.push(child.pid);
+            return;
+          }
+          const outcome = await this.verifyTreeExitedFn(child.pid, {
+            platform: process.platform,
+            expectedCreateTime: recordedStart,
+          }).catch(() => "alive_or_unverified" as const);
+          if (outcome !== "exited") {
+            unverifiedCommands.push(child.pid);
+          } else if (callRef && !this.journalClosed) {
+            try {
+              this.journal
+                .prepare("UPDATE node_calls SET process_identity_json='{\"verifiedExited\":true}' WHERE binding_id=? AND call_id=? AND capability='device.exec'")
+                .run(callRef.bindingId, callRef.callId);
+            } catch { /* ignore */ }
+          }
+        }),
+      );
     }
 
     let cliCleanup: Awaited<ReturnType<CliAgentBridge["stopAllOwned"]>> | null = null;

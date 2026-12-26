@@ -65,6 +65,11 @@ export interface ClearSessionTarget {
   tokenVersion?: number;
 }
 
+export interface ClearedSessionReceipt {
+  commandSeq: number;
+  target: ClearSessionTarget;
+}
+
 export interface StopCondition {
   origin?: string;
   coreId?: string;
@@ -93,6 +98,8 @@ export interface DesiredStateLedger {
   cleanupOutcome: "none" | "in_progress" | "verified" | "partial_unknown";
   unverifiedTargets: UnverifiedCleanupItem[];
   clearSessionTarget?: ClearSessionTarget | null;
+  /** Non-secret audit receipt recorded when a verified stop completed `clearSessionTarget` (distinct from ordinary tray stop). */
+  clearedSessionReceipt?: ClearedSessionReceipt | null;
   /** Bound session identity/version for conditional stops (auth invalidation / scoped logout); MUST be null/omitted for unconditional stops (S2.09 / S2.19). */
   stopCondition?: StopCondition | null;
   /** Exact prior clean state to restore if a stale conditional stop is cancelled before cleanup starts (R6.01). */
@@ -353,6 +360,7 @@ export function defaultDesiredStateLedger(nowMs = Date.now()): DesiredStateLedge
     cleanupOutcome: "none",
     unverifiedTargets: [],
     clearSessionTarget: null,
+    clearedSessionReceipt: null,
     stopCondition: null,
     cancelRestore: null,
     updatedAt: nowMs,
@@ -391,23 +399,31 @@ export const UNSCOPED_STOP_LEDGER_REASON =
 /**
  * True ONLY for the permanent self-deadlock produced when an offline `stopped_by_user`
  * intent was recorded with `scopeKey === null` (before the daemon recorded an active scope)
- * and a prior `--cleanup-only` pass refused cross-account sweeping with no pending cleanup
- * targets or session-clear targets.
+ * and a prior cleanup pass refused cross-account sweeping with no pending cleanup
+ * targets or pending `clearSessionTarget` (a completed `clearedSessionReceipt` for the same
+ * `commandSeq` is completed evidence, not pending work).
  *
  * Security invariants preserved:
  * - Never matches `logged_out` or `revoked` stops.
  * - Never matches scoped stops (`scopeKey !== null`), corrupt bindings, missing `node/`
  *   directories, or symlink rejections.
- * - Never matches any real `pendingCleanup`, `clearSessionTarget`, or non-unscoped
- *   `unverifiedTargets` (`herdr_terminal`, `agy`, `zcode`, `device_exec`, etc.).
+ * - Never matches any real `pendingCleanup`, pending `clearSessionTarget`, stale/malformed
+ *   `clearedSessionReceipt`, or non-unscoped `unverifiedTargets` (`herdr_terminal`, `agy`,
+ *   `zcode`, `device_exec`, `session_clear`, etc.).
  */
 export function isUnscopedUserStopDeadlock(ledger: DesiredStateLedger): boolean {
+  const receipt = ledger.clearedSessionReceipt;
+  const receiptValidOrAbsent =
+    receipt === undefined ||
+    receipt === null ||
+    (receipt.commandSeq === ledger.commandSeq && sanitizeClearedSessionReceipt(receipt) !== null);
   return (
     ledger.desiredState === "stopping" &&
     ledger.targetStopState === "stopped_by_user" &&
     ledger.scopeKey === null &&
     ledger.pendingCleanup.length === 0 &&
     !ledger.clearSessionTarget &&
+    receiptValidOrAbsent &&
     ledger.cleanupOutcome === "partial_unknown" &&
     ledger.unverifiedTargets.length > 0 &&
     ledger.unverifiedTargets.every(
@@ -457,6 +473,15 @@ function sanitizeClearSessionTarget(raw: unknown): ClearSessionTarget | null {
       ? { tokenVersion: r.tokenVersion }
       : {}),
   };
+}
+
+function sanitizeClearedSessionReceipt(raw: unknown): ClearedSessionReceipt | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.commandSeq !== "number" || !Number.isInteger(r.commandSeq) || r.commandSeq < 0) return null;
+  const target = sanitizeClearSessionTarget(r.target);
+  if (!target) return null;
+  return { commandSeq: r.commandSeq, target };
 }
 
 function sanitizeStopCondition(raw: unknown): StopCondition | null {
@@ -528,6 +553,7 @@ export function parseDesiredStateLedger(raw: unknown, fallbackNow = Date.now()):
     ? r.unverifiedTargets.map(sanitizeUnverifiedItem).filter((item): item is UnverifiedCleanupItem => item !== null)
     : [];
   const clearSessionTarget = sanitizeClearSessionTarget(r.clearSessionTarget);
+  const clearedSessionReceipt = sanitizeClearedSessionReceipt(r.clearedSessionReceipt);
   const stopCondition = sanitizeStopCondition(r.stopCondition);
   const cancelRestore = sanitizeCancelRestore(r.cancelRestore);
   return {
@@ -543,6 +569,7 @@ export function parseDesiredStateLedger(raw: unknown, fallbackNow = Date.now()):
     cleanupOutcome,
     unverifiedTargets,
     ...(clearSessionTarget ? { clearSessionTarget } : {}),
+    ...(clearedSessionReceipt ? { clearedSessionReceipt } : {}),
     ...(stopCondition ? { stopCondition } : {}),
     ...(cancelRestore ? { cancelRestore } : {}),
     updatedAt: typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : fallbackNow,
@@ -1251,6 +1278,7 @@ export class ProfileLockManager {
       pendingCleanup?: readonly OwnedCleanupTarget[];
       unverifiedTargets?: readonly UnverifiedCleanupItem[];
       clearSessionTarget?: ClearSessionTarget | null;
+      clearedSessionReceipt?: ClearedSessionReceipt | null;
       reason?: string;
     },
   ): Promise<{ superseded: boolean; stage: "cleanup_in_progress" | "cleanup_verified" | "cleanup_partial_unknown"; ledger: DesiredStateLedger }> {
@@ -1293,20 +1321,35 @@ export class ProfileLockManager {
         .filter((item): item is UnverifiedCleanupItem => item !== null);
       if (update.phase === "verified" && unverified.length === 0) {
         const finalState: StopTargetState = current.targetStopState ?? "stopped_by_user";
+        const completedSeq = Math.max(current.cleanupCompletedSeq, commandSeq);
         const {
-          clearSessionTarget: _cleared,
+          clearSessionTarget: _clearedTarget,
+          clearedSessionReceipt: prevReceipt,
           stopCondition: _clearedCond,
           cancelRestore: _clearedRestore,
           ...rest
         } = current;
+        const explicitReceipt =
+          update.clearedSessionReceipt === undefined || update.clearedSessionReceipt === null
+            ? null
+            : sanitizeClearedSessionReceipt(update.clearedSessionReceipt);
+        // Never synthesize a receipt from request intent (`current.clearSessionTarget`): only accept
+        // an explicit receipt provided by the executor after an actual `cleared`/`missing` result,
+        // or carry forward an already-verified receipt from this exact same `commandSeq`.
+        const validExplicitReceipt =
+          explicitReceipt && explicitReceipt.commandSeq === completedSeq ? explicitReceipt : null;
+        const verifiedReceipt =
+          validExplicitReceipt ??
+          (prevReceipt && prevReceipt.commandSeq === completedSeq ? prevReceipt : null);
         const next: DesiredStateLedger = {
           ...rest,
           desiredState: finalState,
           targetStopState: finalState,
           pendingCleanup: [],
-          cleanupCompletedSeq: Math.max(current.cleanupCompletedSeq, commandSeq),
+          cleanupCompletedSeq: completedSeq,
           cleanupOutcome: "verified",
           unverifiedTargets: [],
+          ...(verifiedReceipt ? { clearedSessionReceipt: verifiedReceipt } : {}),
           stopCondition: null,
           updatedAt: this.nowFn(),
           updatedByPid: this.pid,
@@ -1317,19 +1360,40 @@ export class ProfileLockManager {
       }
 
       // Partial/unverified: NEVER advance cleanupCompletedSeq to commandSeq and NEVER claim verified success (F01 / S2.21).
-      const { clearSessionTarget: _prevClear, ...currentWithoutClear } = current;
+      const { clearSessionTarget: _prevClear, clearedSessionReceipt: prevPartialReceipt, ...currentWithoutClear } = current;
       const nextClearTarget =
         update.clearSessionTarget === undefined
           ? current.clearSessionTarget ?? null
           : update.clearSessionTarget === null
             ? null
             : sanitizeClearSessionTarget(update.clearSessionTarget) ?? current.clearSessionTarget ?? null;
+      const explicitPartialReceipt =
+        update.clearedSessionReceipt === undefined
+          ? undefined
+          : update.clearedSessionReceipt === null
+            ? null
+            : sanitizeClearedSessionReceipt(update.clearedSessionReceipt);
+      const validExplicitPartialReceipt =
+        explicitPartialReceipt === undefined
+          ? undefined
+          : explicitPartialReceipt && explicitPartialReceipt.commandSeq === commandSeq
+            ? explicitPartialReceipt
+            : null;
+      const nextPartialReceipt =
+        nextClearTarget !== null
+          ? null
+          : validExplicitPartialReceipt !== undefined
+            ? validExplicitPartialReceipt
+            : prevPartialReceipt && prevPartialReceipt.commandSeq === commandSeq
+              ? prevPartialReceipt
+              : null;
       const next: DesiredStateLedger = {
         ...currentWithoutClear,
         desiredState: "stopping",
         cleanupOutcome: "partial_unknown",
         unverifiedTargets: unverified.length > 0 ? unverified : [{ kind: "unknown", id: "cleanup", reason: "unverified cleanup outcome" }],
         ...(nextClearTarget ? { clearSessionTarget: nextClearTarget } : {}),
+        ...(nextPartialReceipt ? { clearedSessionReceipt: nextPartialReceipt } : {}),
         updatedAt: this.nowFn(),
         updatedByPid: this.pid,
         ...(update.reason ? { reason: update.reason.slice(0, 256) } : {}),
@@ -1479,6 +1543,7 @@ export class ProfileLockManager {
       }
       const {
         clearSessionTarget: _cleared,
+        clearedSessionReceipt: _clearedReceipt,
         stopCondition: _clearedCond,
         cancelRestore: savedRestore,
         ...rest
