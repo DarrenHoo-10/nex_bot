@@ -64,7 +64,11 @@ async fn race(db: Database, when: StopAt) {
             // Crash exactly between committing the intent and finding a socket.
             let mut tx = store.write(&ctx, &f).await.unwrap();
             assert_eq!(
-                tx.cancel_device_task("task", &fixture).await.unwrap().len(),
+                tx.cancel_device_task("task", &fixture, None)
+                    .await
+                    .unwrap()
+                    .targets
+                    .len(),
                 1
             );
             tx.commit().await.unwrap();

@@ -13,6 +13,13 @@ const DEVICE_WRITE_CONFLICTS:&str = "SELECT d.read_only,t.tool_name,t.arguments_
  WHERE c.wid=$1 AND c.device_id<>$2 AND c.status='unknown'
  AND coalesce(d.conversation_id,t.conversation_id)=$3 AND d.read_only IS NOT TRUE";
 
+pub type CancelTarget = (String, String, String, EffectKey);
+pub struct CancelPage {
+    pub targets: Vec<CancelTarget>,
+    pub next: Option<(String, String)>,
+    pub error: Option<CoreError>,
+}
+
 pub fn operation_key(kind: &str, op: &str, device: &str) -> Result<EffectKey> {
     EffectKey::new(kind, op, device, 0)
 }
@@ -621,54 +628,89 @@ impl PgWrite {
         .map_err(db_error)?;
         Ok(())
     }
+    async fn stop_intent(&mut self, id: &str, device: &str) -> Result<Option<EffectKey>> {
+        let key = operation_key("device.cancel", id, device)?;
+        match self.effect_state(&key).await? {
+            None => {
+                self.device_intent("device.cancel", id, device).await?;
+            }
+            Some(EffectState::Sent) => return Ok(None),
+            // An explicit stop may repeat. Never re-issue the call itself.
+            Some(_) => {}
+        }
+        Ok(Some(key))
+    }
+
+    /// Resume by dispatch identity, under the same workflow lock as results.
+    /// Do not lock the entire task up front: each status update acquires its
+    /// own call row inside the item and may have to wait for another writer.
     pub async fn cancel_device_task(
         &mut self,
         task: &str,
         runtime: &dyn Runtime<PgWrite>,
-    ) -> Result<Vec<(String, String, String, EffectKey)>> {
+        after: Option<(String, String)>,
+    ) -> Result<CancelPage> {
         self.lock_workflow().await?;
-        let wid = self.context().wid();
-        let mut out = vec![];
-        let rows=sqlx::query_as::<_,(String,String,String)>("SELECT c.device_id,c.id,p.argument_hash FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
- WHERE c.wid=$1 AND p.task_id=$2 AND c.received_at IS NULL AND c.status IN ('delivered','running','unknown') FOR UPDATE OF c")
- .bind(wid).bind(task).fetch_all(self.connection()).await.map_err(db_error)?;
+        let (mut device_cursor, mut id_cursor) = after.unwrap_or_default();
+        let rows = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT p.device_id,p.id,p.argument_hash
+            FROM app.device_dispatch p JOIN app.device_calls c USING(wid,id)
+            WHERE p.wid=$1 AND p.task_id=$2 AND p.device_id=c.device_id
+              AND (p.device_id,p.id)>($3,$4) AND c.received_at IS NULL
+              AND c.status IN ('delivered','running','unknown')
+            ORDER BY p.device_id,p.id LIMIT 32",
+        )
+        .bind(self.context().wid())
+        .bind(task)
+        .bind(&device_cursor)
+        .bind(&id_cursor)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut more = rows.len() == 32;
+        let mut error = None;
+        let mut targets = vec![];
         for (device, id, digest) in rows {
-            sqlx::query("SAVEPOINT cancel_call")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
+            if self.batch_full() {
+                more = true;
+                break;
+            }
+            self.begin_item().await?;
+            let intent = self.stop_intent(&id, &device).await;
+            let intent = self.end_item(intent).await?;
+            device_cursor.clone_from(&device);
+            id_cursor.clone_from(&id);
+            let key = match intent {
+                Ok(Some(key)) => key,
+                Ok(None) => continue,
+                Err(e) => {
+                    // Finish healthy pages, but do not acknowledge an intent
+                    // that could not be made durable.
+                    error.get_or_insert(e);
+                    continue;
+                }
+            };
+            // Keep the stop even if the status callback has to wait for
+            // recovery. The in-flight call retains its original deadline.
+            if self.batch_full() {
+                targets.push((device, id, digest, key));
+                more = true;
+                break;
+            }
+            self.begin_item().await?;
             let interrupted = self
                 .mark_interrupted(Some(&device), Some(&id), true, runtime)
                 .await;
-            if let Err(e) = interrupted {
-                if matches!(
-                    e,
-                    CoreError::StaleFence | CoreError::Timeout | CoreError::Busy
-                ) {
-                    return Err(e);
-                }
-                sqlx::query("ROLLBACK TO SAVEPOINT cancel_call")
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
+            if self.end_item(interrupted).await?.is_err() {
                 eprintln!("WARN: device status update deferred to recovery");
             }
-            sqlx::query("RELEASE SAVEPOINT cancel_call")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            let key = operation_key("device.cancel", &id, &device)?;
-            match self.effect_state(&key).await? {
-                None => {
-                    self.device_intent("device.cancel", &id, &device).await?;
-                }
-                Some(EffectState::Sent) => continue,
-                // A stop is idempotent. Reuse the intent, never replay the call.
-                Some(_) => {}
-            }
-            out.push((device, id, digest, key));
+            targets.push((device, id, digest, key));
         }
-        Ok(out)
+        Ok(CancelPage {
+            targets,
+            next: more.then_some((device_cursor, id_cursor)),
+            error,
+        })
     }
     /// Recheck after the intent commit. A receipt or owner removal may
     /// have closed this call before the caller found its live connection.
@@ -733,7 +775,7 @@ impl PgWrite {
         let calls = sqlx::query_scalar::<_, String>(
             "SELECT c.id FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id)
            WHERE c.wid=$1 AND c.status IN ('delivered','running') AND c.recovery_after<=$2
-           AND ($3 OR c.deadline_at<=$2-5000 OR p.owner_epoch IS DISTINCT FROM $4)
+           AND ($3 OR c.recovery_after>0 OR c.deadline_at<=$2-5000 OR p.owner_epoch IS DISTINCT FROM $4)
            ORDER BY c.recovery_after,c.deadline_at,c.id LIMIT 32 FOR UPDATE OF c SKIP LOCKED",
         )
         .bind(w)
@@ -745,21 +787,14 @@ impl PgWrite {
         .map_err(db_error)?;
         let more = full || calls.len() == 32;
         for id in calls {
-            sqlx::query("SAVEPOINT recover_call")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            if let Err(e) = self.mark_interrupted(None, Some(&id), true, runtime).await {
-                if matches!(
-                    e,
-                    CoreError::StaleFence | CoreError::Timeout | CoreError::Busy
-                ) {
-                    return Err(e);
-                }
-                sqlx::query("ROLLBACK TO SAVEPOINT recover_call")
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
+            if self.batch_full() {
+                return Ok(true);
+            }
+            self.begin_item().await?;
+            let result = self.mark_interrupted(None, Some(&id), true, runtime).await;
+            if self.end_item(result).await?.is_err() {
+                // The outer scan already owns this row; back off the failed
+                // item only. Unvisited rows retain their previous due time.
                 sqlx::query("UPDATE app.device_calls SET recovery_after=$3 WHERE wid=$1 AND id=$2")
                     .bind(w)
                     .bind(&id)
@@ -769,10 +804,9 @@ impl PgWrite {
                     .map_err(db_error)?;
                 eprintln!("device recovery deferred one interrupted call (settlement failed)");
             }
-            sqlx::query("RELEASE SAVEPOINT recover_call")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
+        }
+        if self.batch_full() {
+            return Ok(true);
         }
         let inserted = self.register_device_reviews(None, None, 32).await?;
         let expired=sqlx::query("DELETE FROM app.device_pair_codes WHERE wid=$1 AND digest IN

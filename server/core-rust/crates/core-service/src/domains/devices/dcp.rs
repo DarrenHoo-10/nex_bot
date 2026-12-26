@@ -918,18 +918,37 @@ impl Gateway {
     ) -> Result<()> {
         let gateway = app.service::<Gateway>()?;
         let store = app.store()?;
-        let mut tx = store.write(ctx, fence).await?;
-        let targets = tx
-            .cancel_device_task(task, gateway.ports.runtime.as_ref())
-            .await?;
-        tx.commit().await?;
+        let mut after = None;
+        let mut error = None;
+        loop {
+            let mut tx = store.write(ctx, fence).await?;
+            let page = tx
+                .cancel_device_task(task, gateway.ports.runtime.as_ref(), after)
+                .await?;
+            tx.commit().await?;
+            error = error.or(page.error);
+            gateway.deliver_stops(app, ctx, fence, page.targets).await?;
+            after = page.next;
+            if after.is_none() {
+                return error.map_or(Ok(()), Err);
+            }
+        }
+    }
+
+    async fn deliver_stops(
+        &self,
+        app: &AppState,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        targets: Vec<core_store::domains::devices::CancelTarget>,
+    ) -> Result<()> {
+        let store = app.store()?;
         use futures_util::{StreamExt, stream};
         // One blocked device must not delay healthy devices on the same task.
-        let gateway = gateway.as_ref();
         let mut deliveries = stream::iter(targets)
             .map(|(device, id, digest, key)| async move {
                 let delivery: Result<()> = async {
-                    let c = gateway.connection(&device).ok_or(CoreError::Busy)?;
+                    let c = self.connection(&device).ok_or(CoreError::Busy)?;
                     if !c.direct_stop(&id, &digest)? {
                         // The committed intent also survives a crash before hello.
                         let mut tx = store.write(ctx, fence).await?;

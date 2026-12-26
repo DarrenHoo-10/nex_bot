@@ -115,10 +115,24 @@ impl Runtime<PgWrite> for Fixture {
     ) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn unknown<'a>(&'a self, _: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
+    fn unknown<'a>(&'a self, tx: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(!ids.is_empty());
             if ids.iter().any(|id| id == "defer") {
+                // A failed callback touches all three in-memory ledgers.
+                // A database-only rollback would now prevent the commit.
+                use core_store::events::{InputKey, InputScope, RequestHash};
+                tx.reserve_input(
+                    InputKey {
+                        scope: InputScope::Conversation("c".into()),
+                        client_id: "deferred-input".into(),
+                    },
+                    RequestHash::of(b"fixture"),
+                )
+                .await?;
+                tx.device_intent("device.wake", "deferred-wake", &self.device)
+                    .await?;
+                tx.notify_on_commit("deferred-wake");
                 return Err(CoreError::Conflict);
             }
             Ok(())
@@ -1069,8 +1083,12 @@ async fn recovery_does_not_roll_back_other_devices() {
             devices.push(fixture);
         }
         let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut notices = store.subscribe();
         assert!(!tx.sweep_devices(true, &devices[0]).await.unwrap());
-        tx.commit().await.unwrap();
+        assert!(tx.commit().await.unwrap().effects.is_empty());
+        while let Ok(notice) = notices.try_recv() {
+            assert_ne!(notice.topic, "deferred-wake");
+        }
         let mut read = store.read(&ctx).await.unwrap();
         assert_eq!(
             read.device_effect(&devices[0].device, "defer")
@@ -1984,6 +2002,8 @@ async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
     node
 }
 
+#[path = "batch_tests.rs"]
+mod batch_tests;
 #[path = "reconnect_tests.rs"]
 mod reconnect_tests;
 
@@ -2165,7 +2185,7 @@ async fn interrupted_cancel_delivery_retires_only_the_orphan_intent() {
             })
             .await
             .unwrap();
-        tx.cancel_device_task("task", &fixture).await.unwrap();
+        tx.cancel_device_task("task", &fixture, None).await.unwrap();
         let fresh = tx
             .device_intent("device.cancel", "fresh", &link.device)
             .await
@@ -2177,7 +2197,11 @@ async fn interrupted_cancel_delivery_retires_only_the_orphan_intent() {
             tx.effect_state(&fresh).await.unwrap(),
             Some(EffectState::Ready)
         );
-        let retry = tx.cancel_device_task("task", &fixture).await.unwrap();
+        let retry = tx
+            .cancel_device_task("task", &fixture, None)
+            .await
+            .unwrap()
+            .targets;
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].3.as_str(), key.as_str());
         tx.commit().await.unwrap();
