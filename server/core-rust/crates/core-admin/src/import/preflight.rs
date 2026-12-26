@@ -8,7 +8,10 @@ mod columns;
 mod tests;
 
 #[derive(Default)]
-struct Findings(BTreeMap<(&'static str, String, String, &'static str), u64>);
+struct Findings {
+    counts: BTreeMap<(&'static str, String, String, &'static str), u64>,
+    schema_version: Option<i64>,
+}
 
 impl Findings {
     fn add(&mut self, db: &'static str, table: &str, column: &str, code: &'static str) {
@@ -22,16 +25,16 @@ impl Findings {
             }
         };
         *self
-            .0
+            .counts
             .entry((db, label(table), label(column), code))
             .or_default() += 1;
     }
 
     fn output(&self) -> serde_json::Value {
-        let checks:Vec<_>=self.0.iter().map(|((db,table,column,code),count)|
-            serde_json::json!({"db":db,"table":table,"column":column,"check":code,"count":count})
-        ).collect();
-        serde_json::json!({"blockers":checks})
+        let checks: Vec<_> = self.counts.iter().map(|((db, table, column, code), count)| {
+            serde_json::json!({"db":db, "table":table, "column":column, "check":code, "count":count})
+        }).collect();
+        serde_json::json!({"schema_version":self.schema_version, "blockers":checks})
     }
 }
 
@@ -79,7 +82,7 @@ pub(super) fn command(args: &[OsString]) -> ExitCode {
     let keys = Secrets::load(&opts.keys, opts.workspace.as_deref()).ok();
     let findings = inspect(&opts, keys.as_ref());
     println!("{}", findings.output());
-    if findings.0.is_empty() {
+    if findings.counts.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -201,6 +204,14 @@ fn scan_table(
     if kind != "table" {
         if !maps.is_empty() && !maps.iter().all(|m| m.disposition == Disposition::Rebuild) {
             out.add(db, name, "_", "unsupported_table");
+        }
+        return Ok(());
+    }
+    if name == "schema_migrations" {
+        match source::migration_version(&src.0) {
+            Ok(version) if db == "core" => out.schema_version = Some(version),
+            Ok(_) => (),
+            Err(_) => out.add(db, name, "version", "unsupported_schema_version"),
         }
         return Ok(());
     }

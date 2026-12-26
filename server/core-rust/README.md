@@ -294,6 +294,8 @@ pub async fn confirm_sent(
 
 ### 切换前只读检查
 
+旧 Core 的 SQLite 迁移记录支持到 **143**。预检与导入都会在跳过 `schema_migrations` 之前核对版本。该表存在时必须非空，且每个 version 都是 1 至 143 的整数，否则预检报告 `unsupported_schema_version` 并阻止导入。预检结果的 `schema_version` 是主库已记录的最高版本。未带迁移记录的局部副本及 runtime.db 仍按表列清单检查。143 只更新旧端协作额度并新增邮件索引，导入器不重放这项迁移，也不改写旧数据。
+
 先停写并取同一时点的 SQLite Backup API 副本，将对应工作区的 `forget-journal.json` 原样放在副本旁边。密钥在另一个受保护目录保管。对每个工作区分别运行以下命令。
 
 ```text

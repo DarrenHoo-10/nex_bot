@@ -359,7 +359,7 @@ async fn composition_types_projection_and_control_scope() {
             CREATE TABLE identities(issuer TEXT,subject TEXT,target_wid TEXT,verified_at TEXT,version INTEGER,PRIMARY KEY(issuer,subject));
             INSERT INTO identities VALUES('issuer','subject','{}','2026-03-01T12:00:00+08:00',1);
             CREATE TABLE head(cursor_value INTEGER); INSERT INTO head VALUES(8);
-            CREATE TABLE schema_migrations(id TEXT);INSERT INTO schema_migrations VALUES('v1');"#,db.wid));
+            CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);INSERT INTO schema_migrations VALUES(143);"#,db.wid));
         db.phase("IMPORTING").await;
         db.admin.execute(format!("
             CREATE TABLE app.projected(wid uuid,id uuid,payload jsonb,tags text[],version int4,created timestamptz,title text,status text NOT NULL DEFAULT 'live',PRIMARY KEY(wid,id));

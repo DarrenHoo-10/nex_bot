@@ -13,11 +13,48 @@ fn options(db: &CopyDb) -> Options {
 }
 fn count(report: &Findings, code: &str) -> u64 {
     report
-        .0
+        .counts
         .iter()
         .filter(|((_, _, _, k), _)| *k == code)
         .map(|(_, n)| n)
         .sum()
+}
+
+#[test]
+fn migration_ledger_is_checked_even_when_the_mapping_skips_it() {
+    let keys = Secrets::from_root(&[2; 32], None).expect("key");
+    let tables = crate::mapping::public_assets::TABLES;
+    for latest in [141, 142, 143] {
+        let snapshot = CopyDb::new(&format!(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY CHECK(version>0),
+                 checksum TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT;
+             WITH RECURSIVE v(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM v WHERE n<{latest})
+             INSERT INTO schema_migrations SELECT n,'private-checksum',n FROM v;"
+        ));
+        let findings = inspect(&options(&snapshot), Some(&keys));
+        assert!(findings.counts.is_empty());
+        assert_eq!(findings.output()["schema_version"], latest);
+        assert!(!findings.output().to_string().contains("private-checksum"));
+        Source::open(&snapshot.0, tables).expect("supported migration");
+    }
+    for ddl in [
+        "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES(143),(144);",
+        "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES(0),(143);",
+        "CREATE TABLE schema_migrations(version);INSERT INTO schema_migrations VALUES('143');",
+        "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);",
+        "CREATE TABLE schema_migrations(id TEXT);",
+    ] {
+        let snapshot = CopyDb::new(ddl);
+        let findings = inspect(&options(&snapshot), Some(&keys));
+        assert_eq!(count(&findings, "unsupported_schema_version"), 1);
+        assert!(matches!(
+            Source::open(&snapshot.0, tables),
+            Err(Error::InvalidSource {
+                table: "schema_migrations",
+                column: "version"
+            })
+        ));
+    }
 }
 
 #[test]
@@ -75,7 +112,7 @@ fn checks_both_snapshot_files_and_rejects_missing_keys_and_live_files() {
     let mut opts = options(&copy);
     opts.runtime = Some(runtime.0.clone());
     let keys = Secrets::from_root(&[7; 32], None).expect("key");
-    assert!(inspect(&opts, Some(&keys)).0.is_empty());
+    assert!(inspect(&opts, Some(&keys)).counts.is_empty());
     assert_eq!(count(&inspect(&opts, None), "vault_key_unavailable"), 1);
     let wal = CopyDb(PathBuf::from(format!("{}-wal", runtime.0.display())));
     fs::write(&wal.0, "").expect("wal");

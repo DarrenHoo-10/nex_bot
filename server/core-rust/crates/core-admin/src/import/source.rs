@@ -79,6 +79,25 @@ pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub(super) struct Source(pub(super) Connection);
+
+// SQLite migration 143 changes team limits and adds a mail index. Neither
+// changes the projection. Reassess mappings before raising this ceiling.
+pub(super) const MAX_LEGACY_VERSION: i64 = 143;
+
+pub(super) fn migration_version(db: &Connection) -> Result<i64> {
+    db.query_row(
+        "SELECT max(version) FROM main.schema_migrations
+         HAVING count(*)>0 AND count(*) FILTER (
+             WHERE typeof(version)<>'integer' OR version NOT BETWEEN 1 AND ?1
+         )=0",
+        [MAX_LEGACY_VERSION],
+        |row| row.get(0),
+    )
+    .map_err(|_| Error::InvalidSource {
+        table: "schema_migrations",
+        column: "version",
+    })
+}
 pub(super) struct Page {
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,
@@ -126,6 +145,10 @@ impl Source {
         let declared: BTreeSet<_> = tables.iter().map(|m| m.source).collect();
         if tables.is_empty() || !names.keys().map(String::as_str).eq(declared) {
             return Err(Error::Unmapped);
+        }
+        // Check before Skip. Partial snapshots and runtime.db have no ledger.
+        if names.contains_key("schema_migrations") {
+            migration_version(&db)?;
         }
         for m in tables {
             ident(m.source)?;
