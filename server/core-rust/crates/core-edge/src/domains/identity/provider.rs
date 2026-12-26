@@ -46,12 +46,15 @@ fn unreachable() -> CoreError {
 fn failure(path: &str, s: u16, code: &str) -> CoreError {
     let unavailable = error(503, "用户中心暂时不可用，请稍后重试");
     if matches!(path, CODE | REGISTER) {
-        if matches!(code, "registration_unavailable" | "invalid_invite") {
+        if code == "invalid_invite" {
             return CoreError::Identity {
                 status: 409,
-                message: "请前往用户中心使用邀请码注册".into(),
+                message: "请输入有效的邀请码".into(),
                 code: Some("invite_required"),
             };
+        }
+        if code == "registration_unavailable" {
+            return error(503, "邮箱注册暂未开放");
         }
         return match s {
             409 => error(409, "该邮箱已注册，请直接登录"),
@@ -548,12 +551,20 @@ mod tests {
             ),
             (REGISTER, 401, "", 401, "邮箱验证码错误或已过期"),
             (REGISTER, 409, "", 409, "该邮箱已注册，请直接登录"),
+            (REGISTER, 403, "invalid_invite", 409, "请输入有效的邀请码"),
+            (
+                CODE,
+                400,
+                "registration_unavailable",
+                503,
+                "邮箱注册暂未开放",
+            ),
             (
                 REGISTER,
-                403,
-                "invalid_invite",
                 409,
-                "请前往用户中心使用邀请码注册",
+                "registration_unavailable",
+                503,
+                "邮箱注册暂未开放",
             ),
             (CODE, 429, "", 429, "验证码发送太频繁，请稍后再试"),
             (

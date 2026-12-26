@@ -80,6 +80,42 @@ impl Drop for Fixture {
         }
     }
 }
+fn registration_reply(data: Value, code: bool) -> (axum::http::StatusCode, Json<Value>) {
+    use axum::http::StatusCode;
+    let email = data["email"].as_str().unwrap_or_default();
+    let invited = email == "invited@example.org";
+    if email == "closed@example.org" {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"registration_unavailable"})),
+        );
+    }
+    if invited && data["invite"] != "ABCD-2345-XYZA-6723-PQRS" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"invalid_invite"})),
+        );
+    }
+    let mut expected = json!({"email":email});
+    if !code {
+        expected["displayName"] = json!("Dev");
+        expected["code"] = json!("123456");
+        expected["password"] = json!("synthetic");
+    }
+    if invited {
+        expected["invite"] = data["invite"].clone();
+    }
+    if data != expected {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_request"})),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"status":if code{"accepted"}else{"registered"}})),
+    )
+}
 async fn fixture(db: &Database) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
@@ -135,11 +171,11 @@ async fn fixture(db: &Database) -> Fixture {
         )
         .route(
             "/v1/nexbot/register/code",
-            post(|| async { Json(json!({"status":"accepted"})) }),
+            post(|Json(data): Json<Value>| async move { registration_reply(data, true) }),
         )
         .route(
             "/v1/nexbot/register",
-            post(|| async { Json(json!({"status":"registered"})) }),
+            post(|Json(data): Json<Value>| async move { registration_reply(data, false) }),
         )
         .route(
             "/v1/nexbot/account/methods",
@@ -1218,4 +1254,103 @@ async fn validation_order_and_terminal_state_messages() {
         }
     })
     .await
+}
+
+#[test]
+fn register_invite_validates_raw_length_before_trimming() {
+    use routes::register_invite;
+    assert!(register_invite(None).unwrap().is_none());
+    assert!(register_invite(Some(&json!(""))).unwrap().is_none());
+    for length in [20, 64] {
+        let raw = json!("x".repeat(length));
+        assert!(
+            register_invite(Some(&raw))
+                .unwrap()
+                .is_some_and(|s| s == "X".repeat(length))
+        );
+    }
+    let minimum = "a".repeat(20);
+    let padded = json!(format!("\u{feff}{minimum}\u{3000}"));
+    assert!(
+        register_invite(Some(&padded))
+            .unwrap()
+            .is_some_and(|s| s == "A".repeat(20))
+    );
+    for bad in [
+        Value::Null,
+        json!(false),
+        json!(3),
+        json!([]),
+        json!({}),
+        json!(" "),
+        json!("a".repeat(19)),
+        json!("a".repeat(65)),
+        json!(format!(" {}", "a".repeat(64))),
+        json!(format!("{minimum}\n")),
+        json!(format!("\u{0085}{minimum}")),
+        json!(format!("{minimum} x")),
+        json!(format!("{minimum}é")),
+        json!(format!("{minimum}_")),
+        json!(format!("{minimum}0")),
+        json!(format!("{minimum}1")),
+        json!(format!("{minimum}8")),
+        json!(format!("{minimum}9")),
+    ] {
+        let Err(e) = register_invite(Some(&bad)) else {
+            panic!("invalid registration field accepted")
+        };
+        assert_eq!(e, error(400, "请输入有效的邀请码"));
+    }
+}
+
+#[tokio::test]
+async fn register_routes_omit_empty_invites_and_support_in_place_retry() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        for (path, status, success) in [
+            ("/api/auth/register/code", 202, "accepted"),
+            ("/api/auth/register", 201, "registered"),
+        ] {
+            let mut data = json!({
+                "email":"dev@example.org","displayName":"Dev",
+                "code":"123456","password":"synthetic","role":"admin"
+            });
+            for empty in [false, true] {
+                if empty {
+                    data["invite"] = json!("");
+                }
+                let (h, v) = run(&f.public, req(path, "", Some(data.clone())), status).await;
+                assert_eq!(v, json!({"status":success}));
+                assert!(!h.contains_key("set-cookie"));
+            }
+            data["email"] = json!("invited@example.org");
+            data.as_object_mut().unwrap().remove("invite");
+            let (_, missing) = run(&f.public, req(path, "", Some(data.clone())), 409).await;
+            assert_eq!(
+                missing,
+                json!({"error":"请输入有效的邀请码","code":"invite_required"})
+            );
+            data["invite"] = json!("invalid\ninput");
+            let (_, malformed) = run(&f.public, req(path, "", Some(data.clone())), 400).await;
+            assert_eq!(malformed, json!({"error":"请输入有效的邀请码"}));
+            data["invite"] = json!("  abcd-2345-xyza-6723-pqrs  ");
+            let (h, v) = run(&f.public, req(path, "", Some(data.clone())), status).await;
+            assert_eq!(v, json!({"status":success}));
+            assert!(!h.contains_key("set-cookie"));
+            data["email"] = json!("closed@example.org");
+            let (_, closed) = run(&f.public, req(path, "", Some(data)), 503).await;
+            assert_eq!(
+                closed,
+                json!({"error":"邮箱注册暂未开放","code":"identity_unavailable"})
+            );
+        }
+        // Only the operation reference is persisted. Malformed requests
+        // never create an outbox row or contact the provider.
+        let (total,redacted):(i64,i64)=sqlx::query_as(
+            "SELECT count(*),count(*) FILTER(WHERE ref='registration')
+             FROM control.identity_effect WHERE kind IN ('/v1/nexbot/register','/v1/nexbot/register/code')")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!((total, redacted), (10, 10));
+    }
+    isolated(scenario).await
 }

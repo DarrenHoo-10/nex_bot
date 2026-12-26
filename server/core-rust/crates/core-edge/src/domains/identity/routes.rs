@@ -5,6 +5,29 @@ use core_domain::access::Session;
 use provider::{CODE, DELETE, REGISTER, word};
 const CLEAR: &str = "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 
+pub(super) fn register_invite(value: Option<&Value>) -> Result<Option<String>> {
+    let Some(value) = value else { return Ok(None) };
+    // The legacy API distinguishes a cleared input from whitespace or null.
+    if value == "" {
+        return Ok(None);
+    }
+    let invalid = || error(400, "请输入有效的邀请码");
+    let raw = value.as_str().ok_or_else(invalid)?;
+    if raw.encode_utf16().count() > 64 || raw.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    // ECMAScript trim additionally treats the byte order mark as whitespace.
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if !(20..=64).contains(&trimmed.len())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || matches!(b, b'2'..=b'7' | b'-'))
+    {
+        return Err(invalid());
+    }
+    Ok(Some(trimmed.to_ascii_uppercase()))
+}
+
 fn set_cookie(mut r: Response, value: &str) -> Result<Response> {
     r.headers_mut().insert(
         header::SET_COOKIE,
@@ -278,6 +301,9 @@ impl Gateway {
                 return Err(error(400, "密码至少 8 个字符"));
             }
             payload = json!({"email":mail,"code":pin,"displayName":name,"password":password});
+        }
+        if let Some(invite) = register_invite(data.get("invite"))? {
+            payload["invite"] = Value::String(invite);
         }
         let route = if code { CODE } else { REGISTER };
         let response = self
