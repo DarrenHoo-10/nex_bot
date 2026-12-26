@@ -10,7 +10,7 @@ use std::time::Duration;
 const DEVICE_WRITE_CONFLICTS:&str = "SELECT d.read_only,t.tool_name,t.arguments_json::jsonb->>'operation'
  FROM app.device_calls c LEFT JOIN app.device_dispatch d USING(wid,id)
  LEFT JOIN app.tool_calls t ON d.id IS NULL AND t.wid=c.wid AND t.id=c.id AND t.target_kind='device' AND t.target_id=c.device_id
- WHERE c.wid=$1 AND c.device_id<>$2 AND c.status='unknown'
+ WHERE c.wid=$1 AND c.device_id<>$2 AND c.status='unknown' AND NOT c.legacy_unknown
  AND coalesce(d.conversation_id,t.conversation_id)=$3 AND d.read_only IS NOT TRUE";
 
 pub fn operation_key(kind: &str, op: &str, device: &str) -> Result<EffectKey> {
@@ -36,6 +36,9 @@ fn encoded_result(masked: Value) -> Result<(Value, String, String)> {
 impl PgWrite {
     pub async fn device_intent(&mut self, kind: &str, op: &str, device: &str) -> Result<EffectKey> {
         let key = operation_key(kind, op, device)?;
+        if kind == "device.call" && self.legacy_device_effect(op).await?.is_some() {
+            return Err(CoreError::Conflict);
+        }
         self.enqueue(Effect {
             wid: self.context().wid(),
             kind: kind.into(),
@@ -190,10 +193,12 @@ impl PgWrite {
         }
         // A fresh read cannot repeat an earlier write. Only the original
         // call id, actual in-flight work and new mutations need a fence.
+        // Pre-cutover unknowns can never be replayed, but unlike interrupted
+        // native writes they do not block an unrelated operation.
         let busy = sqlx::query_as::<_, (String, String)>(
             "SELECT id,status FROM app.device_calls
             WHERE wid=$1 AND device_id=$2 AND (status IN ('delivered','running')
-              OR status='unknown' AND (NOT $3 OR id=$4)) ORDER BY created_at,id LIMIT 1",
+              OR status='unknown' AND (id=$4 OR (NOT legacy_unknown AND NOT $3))) ORDER BY created_at,id LIMIT 1",
         )
         .bind(w)
         .bind(&op.device)
@@ -362,7 +367,10 @@ impl PgWrite {
         self.lock_workflow().await?;
         self.guard_connection(link).await?;
         let w = self.context().wid();
-        let missing:Vec<String>=sqlx::query_scalar("SELECT c.id FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id) WHERE c.wid=$1 AND c.device_id=$2 AND c.status='unknown' AND p.id IS NULL")
+        // Round::observe waits for every requested id before admitting new
+        // work. Do not require an old receipt in this handshake or synthesize
+        // a proof in the current cut. Late results still use accept_device_result.
+        let missing:Vec<String>=sqlx::query_scalar("SELECT c.id FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id) WHERE c.wid=$1 AND c.device_id=$2 AND c.status='unknown' AND NOT c.legacy_unknown AND p.id IS NULL")
  .bind(w).bind(&link.device).fetch_all(self.connection()).await.map_err(db_error)?;
         for id in missing {
             let op = runtime.prepare(self, &id).await?;
@@ -375,7 +383,7 @@ impl PgWrite {
             .await?;
         // Reconcile is a read of the original device journal, never a call.
         let rows=sqlx::query_as::<_,(String,String,String,Option<String>)>("SELECT c.id,p.argument_hash,coalesce(t.status,'unknown'),p.operation FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
- LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND p.device_id=c.device_id AND c.status='unknown' ORDER BY c.created_at,c.id")
+ LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND p.device_id=c.device_id AND c.status='unknown' AND NOT c.legacy_unknown ORDER BY c.created_at,c.id")
  .bind(w).bind(&link.device).fetch_all(self.connection()).await.map_err(db_error)?;
         // The task may already be in review or retired. A committed stop
         // still applies to this exact unresolved call. Look up the outbox
@@ -630,7 +638,7 @@ impl PgWrite {
         let wid = self.context().wid();
         let mut out = vec![];
         let rows=sqlx::query_as::<_,(String,String,String)>("SELECT c.device_id,c.id,p.argument_hash FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
- WHERE c.wid=$1 AND p.task_id=$2 AND c.received_at IS NULL AND c.status IN ('delivered','running','unknown') FOR UPDATE OF c")
+ WHERE c.wid=$1 AND p.task_id=$2 AND NOT c.legacy_unknown AND c.received_at IS NULL AND c.status IN ('delivered','running','unknown') FOR UPDATE OF c")
  .bind(wid).bind(task).fetch_all(self.connection()).await.map_err(db_error)?;
         for (device, id, digest) in rows {
             sqlx::query("SAVEPOINT cancel_call")
@@ -789,7 +797,28 @@ impl PgWrite {
     }
 }
 impl<M: Send> PgTx<M> {
+    // Legacy calls have no Rust outbox row. Check by workspace and call id
+    // before waking a device, including when a caller changes the destination.
+    async fn legacy_device_effect(&mut self, call: &str) -> Result<Option<EffectState>> {
+        let status = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM app.device_calls WHERE wid=$1 AND id=$2 AND legacy_unknown",
+        )
+        .bind(self.context().wid())
+        .bind(call)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(status.map(|s| match s.as_str() {
+            "succeeded" | "failed" => EffectState::Sent,
+            "cancelled" => EffectState::Cancelled,
+            _ => EffectState::Unknown,
+        }))
+    }
+
     pub async fn device_effect(&mut self, device: &str, call: &str) -> Result<Option<EffectState>> {
+        if let Some(state) = self.legacy_device_effect(call).await? {
+            return Ok(Some(state));
+        }
         self.effect_state(&operation_key("device.call", call, device)?)
             .await
     }

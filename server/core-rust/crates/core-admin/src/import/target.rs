@@ -42,11 +42,14 @@ pub(super) struct Destination {
 pub(super) fn write_error(err: sqlx::Error) -> Error {
     match err.as_database_error().and_then(|e| e.code()).as_deref() {
         Some("23505" | "23503" | "23514" | "23502") => Error::Integrity,
-        _ => Error::Database,
+        _ => err.into(),
     }
 }
 
-async fn scoped(conn: &mut PgConnection, wid: Uuid) -> Result<Transaction<'_, Postgres>> {
+pub(super) async fn scoped(
+    conn: &mut PgConnection,
+    wid: Uuid,
+) -> Result<Transaction<'_, Postgres>> {
     let mut tx = conn.begin().await?;
     let value = wid.to_string();
     let bound: String = sqlx::query_scalar(
@@ -62,20 +65,29 @@ async fn scoped(conn: &mut PgConnection, wid: Uuid) -> Result<Transaction<'_, Po
 }
 
 impl Destination {
-    pub async fn begin(
-        conn: &mut PgConnection,
+    // Caller owns the transaction and commits the reservation only with
+    // the first chunk, or with verified completion for an empty plan.
+    pub async fn start(
+        tx: &mut PgConnection,
         wid: Uuid,
         snapshot: &[u8],
         version: &str,
     ) -> Result<Self> {
-        let mut tx = scoped(conn, wid).await?;
         let batch = sqlx::query_scalar("SELECT control.start_batch($1,$2)")
             .bind(snapshot)
             .bind(version)
             .fetch_one(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(Self { wid, batch })
+            .await
+            .map_err(
+                |e| match e.as_database_error().and_then(|e| e.code()).as_deref() {
+                    Some("23505") => Error::BatchConflict,
+                    Some("P7002") => Error::AlreadySealed,
+                    _ => e.into(),
+                },
+            )?;
+        let dst = Self { wid, batch };
+        dst.bind(tx).await?;
+        Ok(dst)
     }
 
     pub async fn transaction<'a>(
@@ -83,19 +95,25 @@ impl Destination {
         conn: &'a mut PgConnection,
     ) -> Result<Transaction<'a, Postgres>> {
         let mut tx = scoped(conn, self.wid).await?;
-        sqlx::query("SELECT control.bind_batch($1)")
-            .bind(self.batch)
-            .execute(&mut *tx)
-            .await?;
+        self.bind(&mut tx).await?;
         Ok(tx)
     }
+    pub(super) async fn bind(&self, tx: &mut PgConnection) -> Result<()> {
+        sqlx::query("SELECT control.bind_batch($1)")
+            .bind(self.batch)
+            .execute(tx)
+            .await?;
+        Ok(())
+    }
 
-    pub async fn order(
-        &self,
-        conn: &mut PgConnection,
-        names: Vec<String>,
-    ) -> Result<Vec<order::Group>> {
-        let mut tx = self.transaction(conn).await?;
+    pub async fn order(conn: &mut PgConnection, names: Vec<String>) -> Result<Vec<order::Group>> {
+        let mut tx = conn.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL transaction_timeout='300s'")
+            .execute(&mut *tx)
+            .await?;
         let edges = sqlx::query_as(
             "WITH targets AS (SELECT name,name::regclass AS id FROM unnest($1::text[]) AS t(name))
              SELECT a.name,b.name,f.condeferrable FROM pg_constraint f
@@ -109,8 +127,34 @@ impl Destination {
         order::groups(&names, &edges)
     }
 
-    pub async fn finish(&self, conn: &mut PgConnection) -> Result<()> {
+    // Each expected key was verified exactly once. Equal cardinalities rule
+    // out leftovers from a different plan that reused the same version.
+    pub async fn check_inventory(
+        &self,
+        conn: &mut PgConnection,
+        chunks: i64,
+        watermarks: i64,
+    ) -> Result<()> {
         let mut tx = self.transaction(conn).await?;
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM control.import_chunk WHERE wid=$1 AND batch_id=$2),
+                    (SELECT count(*) FROM control.import_watermark WHERE wid=$1 AND batch_id=$2)",
+        )
+        .bind(self.wid)
+        .bind(self.batch)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if counts != (chunks, watermarks) {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
+    pub async fn finish(&self, conn: &mut PgConnection) -> Result<()> {
+        // finish_batch checks scope, cut and batch, and treats a matching
+        // sealed row as its receipt. bind_batch alone requires loading.
+        let mut tx = scoped(conn, self.wid).await?;
         sqlx::query("SELECT control.finish_batch($1)")
             .bind(self.batch)
             .execute(&mut *tx)
@@ -481,7 +525,7 @@ async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Resul
         .map_err(|err| {
             match err.as_database_error().and_then(|e| e.code()).as_deref() {
                 Some("22P05" | "22P02" | "22003") => m.invalid_source(c),
-                _ => Error::Database,
+                _ => err.into(),
             }
         })?;
         json.push((i, canonical.into_iter()));

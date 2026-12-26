@@ -113,7 +113,9 @@ impl PgRead {
     }
 }
 
-pub(crate) fn db_error(error: sqlx::Error) -> CoreError {
+/// Shared SQLx classification for runtime and offline import. This only
+/// classifies a failure. It does not authorize retrying the operation.
+pub fn db_error(error: sqlx::Error) -> CoreError {
     if matches!(error, sqlx::Error::PoolTimedOut) {
         return CoreError::Busy;
     }

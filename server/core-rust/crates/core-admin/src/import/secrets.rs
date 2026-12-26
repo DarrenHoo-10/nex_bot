@@ -44,9 +44,25 @@ impl Secrets {
     pub fn verify(&self, encoded: &str) -> bool {
         self.0.verify(encoded)
     }
-    pub(super) fn open(&self, encoded: &str, check: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    pub(super) fn journal_ids(&self, encoded: &str) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            id: String,
+            plan: serde::de::IgnoredAny,
+        }
         let clear = self.0.decrypt(encoded).map_err(|_| Error::Key)?;
-        check(&clear)
+        let entries: Vec<Record> = serde_json::from_str(&clear).map_err(|_| Error::Invalid)?;
+        entries
+            .into_iter()
+            .map(|entry| {
+                let _ = entry.plan;
+                if entry.id.is_empty() {
+                    Err(Error::Invalid)
+                } else {
+                    Ok(entry.id)
+                }
+            })
+            .collect()
     }
 }
 
@@ -60,7 +76,7 @@ mod tests {
         let main = Secrets::from_root(&root, None).expect("root");
         let other = Secrets::from_root(&root, Some(&name)).expect("derived");
         for (key, wrong) in [(&main, &other), (&other, &main)] {
-            let encoded = key.0.encrypt("fixture").expect("seal");
+            let encoded = key.0.encrypt("fixture").expect("encrypt");
             assert!(key.verify(&encoded));
             assert!(!wrong.verify(&encoded));
             assert!(!key.verify("invalid"));

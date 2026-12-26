@@ -53,18 +53,53 @@ pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
+fn closed_snapshot(path: &Path) -> Result<PathBuf> {
     // Input is a closed Backup API copy, never an active source or a raw
     // main file with unapplied frames. Do not open, truncate or remove its WAL.
     let path = normalized(path)?;
-    for suffix in ["-wal", "-journal"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut side = path.as_os_str().to_owned();
         side.push(suffix);
         match fs::symlink_metadata(side) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) if suffix == "-wal" => return Err(Error::WalPresent),
             _ => return Err(Error::Source),
         }
     }
+    Ok(path)
+}
+
+// Do not let URI delimiters in file names change SQLite's open options.
+// A clean WAL-mode main file still has header bytes 2/2. Without immutable
+// even a read-only open can create a fresh -shm and -wal on disk.
+fn immutable_uri(path: &Path) -> Result<String> {
+    let mut uri = String::from("file:");
+    #[cfg(windows)]
+    let path = {
+        let s = path.to_str().ok_or(Error::Source)?;
+        let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+        if s.as_bytes().get(1) != Some(&b':') {
+            return Err(Error::Source);
+        }
+        uri.push('/');
+        s.replace('\\', "/")
+    };
+    #[cfg(not(windows))]
+    let path = path.to_str().ok_or(Error::Source)?;
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/:.-_~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(uri, "%{byte:02X}").map_err(|_| Error::Source)?;
+        }
+    }
+    uri.push_str("?immutable=1");
+    Ok(uri)
+}
+
+pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
+    let path = closed_snapshot(path)?;
     let mut file = regular_file(&path)?;
     let mut hash = Context::new(&SHA256);
     let mut buf = [0; 65536];
@@ -78,8 +113,44 @@ pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
     Ok(hash.finish().as_ref().to_vec())
 }
 
-pub(super) struct Source(pub(super) Connection);
+pub(super) struct Source(pub(super) Connection, parents::Predicates);
+
+pub(super) fn cell(value: rusqlite::types::ValueRef<'_>) -> Result<Value> {
+    match value {
+        rusqlite::types::ValueRef::Text(raw) => std::str::from_utf8(raw)
+            .map(|s| Value::Text(s.to_owned()))
+            .map_err(|_| Error::Invalid),
+        value => Ok(Value::from(value)),
+    }
+}
+
+// SQLite migration 143 changes team limits and adds a mail index. Neither
+// changes the projection. Reassess mappings before raising this ceiling.
+pub(super) const MAX_LEGACY_VERSION: i64 = 143;
+
+pub(super) fn migration_version(db: &Connection) -> Result<i64> {
+    db.query_row(
+        "SELECT max(version) FROM main.schema_migrations
+         HAVING max(version)=?1 AND count(*) FILTER (
+             WHERE typeof(version)<>'integer' OR version NOT BETWEEN 1 AND ?1
+         )=0",
+        [MAX_LEGACY_VERSION],
+        |row| row.get(0),
+    )
+    .map_err(|_| Error::InvalidSource {
+        table: "schema_migrations",
+        column: "version",
+    })
+}
+#[derive(Clone, Copy, Default)]
+pub(super) struct Route {
+    pub accepted: bool,
+    pub absent: bool,
+    pub missing_parent: bool,
+}
 pub(super) struct Page {
+    pub routes: Vec<Route>,
+    pub carried_unknown: Vec<Option<i64>>,
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,
     pub hash: Vec<u8>,
@@ -88,7 +159,7 @@ pub(super) struct Page {
 }
 
 impl Mapping {
-    fn inputs(&self) -> Vec<&'static str> {
+    pub(super) fn inputs(&self) -> Vec<&'static str> {
         self.columns
             .iter()
             .filter(|c| c.derive.is_none())
@@ -99,19 +170,26 @@ impl Mapping {
 }
 
 impl Source {
-    pub fn open(path: &Path, tables: &[Mapping]) -> Result<Self> {
-        let path = normalized(path)?;
+    pub(super) fn reader(path: &Path) -> Result<Self> {
+        let path = closed_snapshot(path)?;
         let _file = regular_file(&path)?;
         let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
+            immutable_uri(&path)?,
+            OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")?;
-        if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
-            || db.prepare("PRAGMA foreign_key_check")?.exists([])?
-        {
+        if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok" {
+            return Err(Error::Integrity);
+        }
+        Ok(Self(db, BTreeMap::new()))
+    }
+
+    pub fn open(path: &Path, tables: &[Mapping]) -> Result<Self> {
+        let Self(db, _) = Self::reader(path)?;
+        if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(Error::Integrity);
         }
         let names=db.prepare("SELECT name,type FROM pragma_table_list WHERE schema='main' AND type<>'view' AND name NOT GLOB 'sqlite_*'")?
@@ -120,6 +198,10 @@ impl Source {
         let declared: BTreeSet<_> = tables.iter().map(|m| m.source).collect();
         if tables.is_empty() || !names.keys().map(String::as_str).eq(declared) {
             return Err(Error::Unmapped);
+        }
+        // Check before Skip. Partial snapshots and runtime.db have no ledger.
+        if names.contains_key("schema_migrations") {
+            migration_version(&db)?;
         }
         for m in tables {
             ident(m.source)?;
@@ -163,7 +245,7 @@ impl Source {
                         ident(link.local_key)?;
                         ident(link.foreign_key)?;
                         if names.get(link.table).is_none_or(|kind| kind != "table")
-                            || !m.inputs().contains(&link.local_key)
+                            || m.index(link.local_key).is_err()
                         {
                             return Err(Error::Mapping);
                         }
@@ -248,7 +330,8 @@ impl Source {
                 return Err(Error::Mapping);
             }
         }
-        Ok(Self(db))
+        let predicates = parents::prepare(&db, tables)?;
+        Ok(Self(db, predicates))
     }
 
     pub fn pages(&mut self, m: &Mapping, plan: &Plan<'_>) -> impl Iterator<Item = Result<Page>> {
@@ -290,8 +373,15 @@ impl Source {
             let slots = vec!["?"; after.len()].join(",");
             format!("WHERE ({keys})>({slots})")
         };
+        let parent = self.1.get(&(m.source, m.target));
+        if parent.is_some() != m.rebuildable.is_some() {
+            return Err(Error::Mapping);
+        }
+        // Filtering in WHERE would hide rejected physical rows from cursors,
+        // hashes and audit totals. Evaluate all parents in the page query.
+        let flag = parent.map(|expr| format!(",({expr})")).unwrap_or_default();
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {columns} FROM {} {predicate} ORDER BY {keys} LIMIT {limit}",
+            "SELECT {columns}{flag} FROM {} AS src0 {predicate} ORDER BY {keys} LIMIT {limit}",
             quote(m.source)
         ))?;
         let mut query = stmt.query(params_from_iter(after))?;
@@ -300,17 +390,12 @@ impl Source {
         let mut hash = Context::new(&SHA256);
         let mut scanned = 0;
         let mut absent_ciphertext_rows = 0;
+        let mut routes = Vec::new();
+        let mut carried_unknown = Vec::new();
+        let carries_history = history::projection(m);
         while let Some(row) = query.next()? {
             let raw = (0..names.len())
-                .map(|i| {
-                    use rusqlite::types::ValueRef;
-                    match row.get_ref(i)? {
-                        ValueRef::Text(raw) => std::str::from_utf8(raw)
-                            .map(|s| Value::Text(s.to_owned()))
-                            .map_err(|_| Error::Invalid),
-                        value => Ok(Value::from(value)),
-                    }
-                })
+                .map(|i| cell(row.get_ref(i)?))
                 .collect::<Result<Vec<_>>>()?;
             for (name, cell) in names.iter().zip(&raw) {
                 let internal = m
@@ -337,27 +422,26 @@ impl Source {
             // Filters must not hide a bad key or a damaged nonempty ciphertext.
             let mut absent = false;
             for c in m.columns.iter().filter(|c| c.kind.encrypted()) {
-                let secrets = secrets.ok_or(Error::Key)?;
-                match view.get(c.source)? {
-                    Value::Null if c.nullable => (),
-                    Value::Text(s) if s.is_empty() && c.kind == Kind::OptionalCiphertext => {
-                        absent = true;
-                    }
-                    Value::Text(s) if s.is_empty() => self.check_object(view, c.kind, false)?,
-                    Value::Text(s) => {
-                        let wrapped = c.envelope_prefix.and_then(|prefix| s.strip_prefix(prefix));
-                        if !secrets.verify(wrapped.unwrap_or(s)) {
-                            return Err(Error::Invalid);
-                        }
-                        if wrapped.is_some() {
-                            self.check_object(view, c.kind, true)?;
-                        }
-                    }
-                    _ => return Err(Error::Invalid),
-                }
+                absent |= self.check_cipher(view, c, secrets)?;
             }
             absent_ciphertext_rows += u64::from(absent);
-            if !(m.filter)(view)? {
+            let selected = (m.filter)(view)?;
+            let parents_present = parent.is_none() || row.get::<_, bool>(names.len())?;
+            if parent.is_some() {
+                hash.update(&[u8::from(parents_present)]);
+            }
+            let accepted = selected && parents_present;
+            routes.push(Route {
+                accepted,
+                absent,
+                missing_parent: selected && !parents_present,
+            });
+            let preserve = carries_history
+                && matches!(view.get("status")?, Value::Text(s) if history::supported(m.source, s));
+            if preserve && !accepted {
+                return Err(Error::Mapping);
+            }
+            if !accepted {
                 continue;
             }
             let converted = m
@@ -367,7 +451,22 @@ impl Source {
                     let value = if let Some(f) = c.derive {
                         f(view)?
                     } else {
-                        view.get(c.source)?.clone()
+                        let source = view.get(c.source)?;
+                        if c.source == "status" && preflight::states::usage(m.source)
+                            && matches!(source, Value::Text(t) if t == "running")
+                        {
+                            if !matches!(view.get("created_at")?, Value::Integer(t) if preflight::states::stale(*t)) {
+                                return Err(m.invalid_source(c));
+                            }
+                            Value::Text("unknown".into())
+                        } else if m.source == "feishu_delivery_parts" && c.source == "state"
+                            && matches!(source, Value::Text(s) if s == "pending")
+                            && history::posted_part(row)?
+                        {
+                            Value::Text("needs_reconciliation".into())
+                        } else {
+                            source.clone()
+                        }
                     };
                     let value = if let Some(f) = c.convert {
                         f(value)?
@@ -383,13 +482,25 @@ impl Source {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            (m.validate)(RowView {
+            let output = RowView {
                 names: &outputs,
                 values: &converted,
-            })?;
+            };
+            (m.validate)(output)?;
+            if preserve {
+                if output.get("status")? != view.get("status")?
+                    || (m.source == "device_calls"
+                        && output.get("legacy_unknown")? != &Value::Integer(1))
+                {
+                    return Err(Error::Mapping);
+                }
+                carried_unknown.push(history::timestamp(&self.0, m.source, row)?);
+            }
             rows.push(converted);
         }
         Ok(Page {
+            routes,
+            carried_unknown,
             rows,
             last,
             hash: hash.finish().as_ref().to_vec(),
@@ -397,6 +508,32 @@ impl Source {
             absent_ciphertext_rows,
         })
     }
+    pub(super) fn check_cipher(
+        &self,
+        view: RowView<'_>,
+        c: &Column,
+        secrets: Option<&Secrets>,
+    ) -> Result<bool> {
+        match view.get(c.source)? {
+            Value::Null if c.nullable => (),
+            Value::Text(s) if s.is_empty() && c.kind == Kind::OptionalCiphertext => {
+                return Ok(true);
+            }
+            Value::Text(s) if s.is_empty() => self.check_object(view, c.kind, false)?,
+            Value::Text(s) => {
+                let wrapped = c.envelope_prefix.and_then(|prefix| s.strip_prefix(prefix));
+                if !secrets.ok_or(Error::Key)?.verify(wrapped.unwrap_or(s)) {
+                    return Err(Error::Invalid);
+                }
+                if wrapped.is_some() {
+                    self.check_object(view, c.kind, true)?;
+                }
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(false)
+    }
+
     fn check_object(&self, row: RowView<'_>, kind: Kind, envelope: bool) -> Result<()> {
         let Kind::OffloadableCiphertext {
             object_key,
@@ -408,7 +545,7 @@ impl Source {
         };
         let valid = |key: &str, hash: &str| {
             let valid_digest = if envelope {
-                !hash.trim().is_empty() && !hash.chars().any(char::is_control)
+                !hash.is_empty() && hash.trim() == hash && !hash.chars().any(char::is_control)
             } else {
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
             };

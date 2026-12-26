@@ -1,6 +1,7 @@
 //! Opt-in compatibility probe. Mirror the live schema shape in an isolated
 //! test database only. These are not the domain migrations or mappings.
 use super::*;
+mod cutover;
 use std::{fs, process::Command, time::Instant};
 
 struct Fixture(PathBuf);
@@ -164,11 +165,10 @@ impl Mirror {
                 .map(|k| quote(fields.iter().find(|c| c.source == *k).expect("key").target))
                 .collect::<Vec<_>>()
                 .join(",");
-            // Mirror names are derived only from this fixture. Production tables
-            // still need their own explicit lifecycle policies.
-            if fields.iter().any(|field| field.target == "bot_id") {
-                writeln!(self.ddl, "SELECT control.register_bot_table('app.{target}', '不适用', 'real_schema test mirror');").expect("fixture bot policy");
-            }
+            // These are test-only mirrors of SQLite schema, never operational
+            // bot state. Declare each generated relation in the same DDL as
+            // its creation, without exempting production tables from checks.
+            let has_bot_id = fields.iter().any(|c| c.target == "bot_id");
             maps.push(Mapping::copy(table, target, keys, fields.leak()));
             writeln!(
                 self.ddl,
@@ -176,6 +176,13 @@ impl Mirror {
                 SELECT control.protect('app.{target}'),control.guard('app.{target}');"
             )
             .expect("DDL");
+            if has_bot_id {
+                writeln!(
+                    self.ddl,
+                    "SELECT control.register_bot_table('app.{target}','不适用','D06 旧库镜像测试表，仅用于核对导入数据');"
+                )
+                .expect("mirror inventory");
+            }
             if with_rowid {
                 writeln!(
                     self.ddl,
@@ -233,6 +240,42 @@ impl Mirror {
 
 fn populate(core: &Path, runtime: &Path, rows: i64) {
     let db = Connection::open(core).expect("generated database");
+    // The bundled TS generator on this branch ends at 141. Exercise the
+    // actual two data-only upgrades from the supported offline snapshot.
+    for (version, sql) in [
+        (
+            142,
+            r#"
+        UPDATE cli_team_settings SET settings_json=json_set(settings_json,'$.maxWorkers',20)
+        WHERE json_valid(settings_json) AND json_extract(settings_json,'$.maxWorkers')=10;
+        UPDATE cli_team_runs SET limits_json=json_set(limits_json,'$.maxWorkers',20)
+        WHERE status IN ('active','paused') AND json_valid(limits_json) AND json_extract(limits_json,'$.maxWorkers')=10;"#,
+        ),
+        (
+            143,
+            r#"
+        CREATE INDEX IF NOT EXISTS cli_team_mail_run_time ON cli_team_mail(run_id, created_at);
+        UPDATE cli_team_runs SET limits_json=json_set(limits_json,'$.mailPerHour',1000),
+          limit_hit=CASE WHEN limit_hit='已达到每小时协作消息上限（60 条）' THEN NULL ELSE limit_hit END
+        WHERE status IN ('active','paused') AND json_valid(limits_json)
+          AND json_extract(limits_json,'$.mailPerHour')=60;"#,
+        ),
+    ] {
+        if !db
+            .prepare("SELECT 1 FROM schema_migrations WHERE version=?")
+            .unwrap()
+            .exists([version])
+            .unwrap()
+        {
+            db.execute_batch(sql).expect("fixture upgrade");
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?,?,1)",
+                rusqlite::params![version, core_domain::legacy_digest::hash(sql)],
+            )
+            .unwrap();
+        }
+    }
+
     db.execute_batch("PRAGMA foreign_keys=ON; BEGIN;
         INSERT INTO bots(id,workspace_id,owner_user_id,name,instructions,status,created_at)
             SELECT 'fixture',workspace_id,user_id,'n','','active',1 FROM memberships LIMIT 1;
@@ -255,6 +298,84 @@ fn populate(core: &Path, runtime: &Path, rows: i64) {
         [rows]).expect("large synthetic table");
 }
 
+// Compare every new cross-domain FK with a fresh SQLite schema, including
+// the order of composite columns, physical types and ON DELETE actions.
+async fn check_links(pool: &PgPool, path: &Path) {
+    type Link = (String, String, Vec<String>, Vec<String>, String, bool);
+    let links: Vec<Link>=sqlx::query_as(
+        "WITH RECURSIVE reach(src,dst) AS (
+            SELECT conrelid,confrelid FROM pg_constraint WHERE contype='f'
+            UNION SELECT r.src,k.confrelid FROM reach r JOIN pg_constraint k ON k.conrelid=r.dst AND k.contype='f'
+        )
+        SELECT s.relname::text,t.relname::text,
+         array_agg(a.attname::text ORDER BY k.i),array_agg(b.attname::text ORDER BY k.i),
+         fk.confdeltype::text,
+         bool_and(a.atttypid=b.atttypid AND a.atttypid=CASE WHEN k.i=1 THEN 'uuid'::regtype ELSE 'text'::regtype END)
+         AND (fk.condeferrable AND fk.condeferred OR NOT EXISTS(
+            SELECT FROM reach WHERE src=fk.confrelid AND dst=fk.conrelid))
+         FROM pg_constraint fk JOIN pg_class s ON s.oid=fk.conrelid JOIN pg_class t ON t.oid=fk.confrelid
+         CROSS JOIN LATERAL unnest(fk.conkey,fk.confkey) WITH ORDINALITY k(x,y,i)
+         JOIN pg_attribute a ON a.attrelid=s.oid AND a.attnum=k.x
+         JOIN pg_attribute b ON b.attrelid=t.oid AND b.attnum=k.y
+         WHERE fk.contype='f' AND fk.conname LIKE 'cross_%' AND s.relnamespace='app'::regnamespace
+         GROUP BY fk.oid,s.relname,t.relname,fk.confdeltype,fk.condeferrable,fk.condeferred,fk.confrelid,fk.conrelid"
+    ).fetch_all(pool).await.expect("cross-domain catalog");
+    assert_eq!(links.len(), 36);
+    let sqlite = Connection::open(path).expect("source");
+    for (child, parent, from, to, action, valid) in links {
+        assert!(valid, "cycle or type mismatch for {child}");
+        assert_eq!((from[0].as_str(), to[0].as_str()), ("wid", "wid"));
+        if child == "todo_lifecycle_revisions" {
+            continue;
+        }
+        let legacy = match parent.as_str() {
+            "message" => "agent_messages",
+            "inbox" => "agent_inboxes",
+            name => name,
+        };
+        let mut pairs=sqlite.prepare(r#"SELECT "from","to",on_delete FROM pragma_foreign_key_list(?) WHERE "table"=? ORDER BY id,seq"#).expect("old FK");
+        let old = pairs
+            .query_map([&child, legacy], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .expect("references")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("foreign keys");
+        // The D06 projection still lacks workspace_id. Only this one
+        // component is pending; don't accept any other shortened key.
+        let expected: Vec<_> = old
+            .iter()
+            .filter(|(src, _, _)| !(child == "device_grants" && src == "workspace_id"))
+            .collect();
+        assert_eq!(expected.len(), from.len() - 1, "{child} -> {legacy}");
+        for ((src, dst), (a, b, d)) in from.iter().zip(&to).skip(1).zip(expected) {
+            assert!(
+                a == src
+                    && b == dst
+                    && matches!(
+                        (action.as_str(), d.as_str()),
+                        ("c", "CASCADE") | ("a", "NO ACTION")
+                    ),
+                "{child}.{src} -> {legacy}.{dst}"
+            );
+            for (table, key) in [(child.as_str(), src), (legacy, dst)] {
+                let ty: String = sqlite
+                    .query_row(
+                        "SELECT type FROM pragma_table_xinfo(?) WHERE name=?",
+                        [table, key],
+                        |r| r.get(0),
+                    )
+                    .expect("column");
+                assert_eq!(ty, "TEXT", "{table}.{key}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Node 24, repository dependencies and local test PostgreSQL"]
 async fn real_schema_inventory() {
@@ -266,6 +387,7 @@ async fn real_schema_inventory() {
         let mut mirror = Mirror::default();
         let main = mirror.inspect(&core);
         let projections = mirror.inspect(&runtime);
+        check_links(&db.admin, &core).await;
         assert_eq!((main.len(), projections.len()), (298, 2));
         if let Some(path) = std::env::var_os("CORE_RUST_COVERAGE_FILE") {
             let notes = fs::read_to_string(path).expect("coverage notes");
