@@ -12,7 +12,7 @@ use core_domain::{CoreError, Result};
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-mod compression;
+pub(crate) mod compression;
 mod updates;
 pub use updates::{Downloads, Mirror};
 #[cfg(test)]

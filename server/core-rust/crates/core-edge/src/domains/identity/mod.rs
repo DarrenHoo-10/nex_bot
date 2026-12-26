@@ -22,6 +22,9 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 mod auth;
+mod security;
+pub(crate) use security::LocalJson;
+pub use security::Security;
 mod protection;
 mod provider;
 pub use protection::ProtectionLog;
@@ -37,7 +40,9 @@ pub use proxy::{Backend, Endpoint, Network};
 
 type ResultResponse = std::result::Result<Response, ApiError>;
 fn reply(status: u16, body: impl serde::Serialize) -> Response {
-    http::legacy(LegacyResponse { status, body })
+    let mut response = http::legacy(LegacyResponse { status, body });
+    response.extensions_mut().insert(LocalJson);
+    response
 }
 #[derive(Clone, Copy, Default)]
 pub struct Peer {
@@ -62,6 +67,7 @@ pub struct Gateway {
     core_id: String,
     origin: String,
     bindings: Bindings,
+    security: Security,
     checked: Mutex<HashMap<String, (u64, i64, std::time::Instant)>>,
     budgets: Mutex<HashMap<String, (i64, usize)>>,
 }
@@ -94,6 +100,7 @@ impl Gateway {
             vault,
             core_id: core_id.into(),
             origin: origin.into(),
+            security: Security::new(origin, &[], None, None)?,
             bindings,
             checked: Mutex::default(),
             budgets: Mutex::default(),
@@ -114,6 +121,7 @@ impl Gateway {
                 auth,
             )
             .with_service(self.clone())
+            .with_service(self.security.clone())
             .with_service(http::jobs::Authorization(self.ctx.clone()))
         };
         (
@@ -214,7 +222,7 @@ pub const PROXY_ROUTES: &[Route] =
     &[Route::new("/api/{*path}", Timeout::Long, || any(routes::proxy)).public()];
 pub const INTERNAL_ROUTES: &[Route] =
     &[Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only()];
-pub const PUBLIC_SECURITY: Option<crate::PublicSecurity> = None;
+pub const PUBLIC_SECURITY: Option<crate::PublicSecurity> = Some(security::layer);
 
 pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     name: "identity.maintenance",

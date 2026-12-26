@@ -426,7 +426,10 @@ impl Downloads {
                 return Ok(r);
             }
         };
-        Ok(http::legacy(LegacyResponse { status: 200, body }))
+        let mut r = http::legacy(LegacyResponse { status: 200, body });
+        r.extensions_mut()
+            .insert(crate::domains::identity::LocalJson);
+        Ok(r)
     }
 }
 fn failure(status: u16, msg: &'static str) -> CoreError {

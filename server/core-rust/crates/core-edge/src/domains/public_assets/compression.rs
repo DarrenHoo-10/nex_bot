@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-pub(super) fn accepts(h: &HeaderMap, coding: &str) -> bool {
+pub(crate) fn accepts(h: &HeaderMap, coding: &str) -> bool {
     h.get_all(header::ACCEPT_ENCODING)
         .iter()
         .filter_map(|v| v.to_str().ok())
