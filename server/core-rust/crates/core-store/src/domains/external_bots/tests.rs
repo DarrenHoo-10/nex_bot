@@ -170,6 +170,67 @@ impl Mail<PgWrite> for Adapter {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
+impl<T: Send> ExternalReader<T> for Adapter {
+    fn device<'a>(&'a self, _: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>> {
+        Box::pin(async move {
+            assert!(matches!(id, "device" | "busy-device"));
+            Ok(Some(Device {
+                online: true,
+                calls: i64::from(id == "busy-device"),
+                sessions: 0,
+                running: 0,
+            }))
+        })
+    }
+    fn group_workers<'a>(&'a self, _: &'a mut T, roots: &'a [String]) -> Pending<'a, Vec<String>> {
+        Box::pin(async move {
+            Ok(if roots.iter().any(|r| r == "lead") {
+                vec!["team-worker".into(), "ops-worker".into()]
+            } else {
+                vec![]
+            })
+        })
+    }
+    fn resource<'a>(&'a self, _: &'a mut T, r: Resource<'a>) -> Pending<'a, Response> {
+        Box::pin(async move {
+            assert_eq!(r.actor.id, "b");
+            assert!(r.input.get("botId").is_none());
+            Ok(Response::Json(match r.operation {
+                Op::Todos => json!({"todos":[]}),
+                Op::Memory | Op::EditMemory => {
+                    if r.operation == Op::EditMemory {
+                        assert_eq!(r.input["sourceKind"], "external_bot");
+                        assert_eq!(r.input["sourceRef"], "ext-bot:b");
+                        assert_eq!(r.input["excludeBotScope"], true);
+                    }
+                    match r.object {
+                        "absent" => json!({"scope":"workspace"}),
+                        "private" => json!({"scope":"bot","sensitivity":"normal"}),
+                        "missing" => json!({"sensitivity":"normal"}),
+                        _ => json!({"id":r.object,"scope":"project","sensitivity":"normal"}),
+                    }
+                }
+                Op::Sessions => {
+                    let all = ["lead", "team-worker", "ops-worker"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .chain((0..44).map(|n| format!("session{n}")))
+                        .filter(|k| !r.excluded_sessions.contains(k))
+                        .collect::<Vec<_>>();
+                    json!({"total":all.len(),"sessions":all.iter().take(40).map(|k|json!({"key":k})).collect::<Vec<_>>()})
+                }
+                Op::Session | Op::SendCli | Op::Interrupt => json!({"key":r.object}),
+                Op::Recall | Op::Search | Op::RequestSecret | Op::Rename | Op::DeleteSecret => {
+                    r.input.clone()
+                }
+                _ => return Err(CoreError::Forbidden),
+            }))
+        })
+    }
+    fn result<'a>(&'a self, _: &'a mut T, _: &'a Bot, _: &'a str) -> Pending<'a, Response> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
 impl Runtime<PgWrite> for Adapter {
     fn directory<'a>(&'a self, _: &'a mut PgWrite, v: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -216,17 +277,6 @@ impl Runtime<PgWrite> for Adapter {
             Ok(Some(("device".into(), "fixture".into())))
         })
     }
-    fn device<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Option<Device>> {
-        Box::pin(async move {
-            assert!(matches!(id, "device" | "busy-device"));
-            Ok(Some(Device {
-                online: true,
-                calls: i64::from(id == "busy-device"),
-                sessions: 0,
-                running: 0,
-            }))
-        })
-    }
     fn organize<'a>(
         &'a self,
         _: &'a mut PgWrite,
@@ -235,58 +285,6 @@ impl Runtime<PgWrite> for Adapter {
         _: i64,
         _: Option<&'a Value>,
     ) -> Pending<'a, Value> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn group_workers<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        roots: &'a [String],
-    ) -> Pending<'a, Vec<String>> {
-        Box::pin(async move {
-            Ok(if roots.iter().any(|r| r == "lead") {
-                vec!["team-worker".into(), "ops-worker".into()]
-            } else {
-                vec![]
-            })
-        })
-    }
-    fn resource<'a>(&'a self, _: &'a mut PgWrite, r: Resource<'a>) -> Pending<'a, Response> {
-        Box::pin(async move {
-            assert_eq!(r.actor.id, "b");
-            assert!(r.input.get("botId").is_none());
-            Ok(Response::Json(match r.operation {
-                Op::Todos => json!({"todos":[]}),
-                Op::Memory | Op::EditMemory => {
-                    if r.operation == Op::EditMemory {
-                        assert_eq!(r.input["sourceKind"], "external_bot");
-                        assert_eq!(r.input["sourceRef"], "ext-bot:b");
-                        assert_eq!(r.input["excludeBotScope"], true);
-                    }
-                    match r.object {
-                        "absent" => json!({"scope":"workspace"}),
-                        "private" => json!({"scope":"bot","sensitivity":"normal"}),
-                        "missing" => json!({"sensitivity":"normal"}),
-                        _ => json!({"id":r.object,"scope":"project","sensitivity":"normal"}),
-                    }
-                }
-                Op::Sessions => {
-                    let all = ["lead", "team-worker", "ops-worker"]
-                        .into_iter()
-                        .map(str::to_string)
-                        .chain((0..44).map(|n| format!("session{n}")))
-                        .filter(|k| !r.excluded_sessions.contains(k))
-                        .collect::<Vec<_>>();
-                    json!({"total":all.len(),"sessions":all.iter().take(40).map(|k|json!({"key":k})).collect::<Vec<_>>()})
-                }
-                Op::Session | Op::SendCli | Op::Interrupt => json!({"key":r.object}),
-                Op::Recall | Op::Search | Op::RequestSecret | Op::Rename | Op::DeleteSecret => {
-                    r.input.clone()
-                }
-                _ => return Err(CoreError::Forbidden),
-            }))
-        })
-    }
-    fn result<'a>(&'a self, _: &'a mut PgWrite, _: &'a Bot, _: &'a str) -> Pending<'a, Response> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
@@ -478,11 +476,29 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         let mut tx = store.write(&operator, &f).await.expect("dispatch");
         tx.lock_workflow().await.expect("claim before dispatch");
         let a = tx.claim_due(WAKE, 1).await.expect("due").remove(0);
-        let job = tx
-            .external_dispatch(&svc, &a)
-            .await
-            .expect("material")
-            .expect("live");
+        tx.commit().await.expect("claimed");
+        let mut sweep = store.write(&operator, &f).await.expect("sweep");
+        sweep.lock_workflow().await.expect("workflow before bot");
+        sweep.ext_row("b").await.expect("bot");
+        let mut tx = store.write(&operator, &f).await.expect("dispatch");
+        let job = {
+            let mut dispatch = std::pin::pin!(tx.external_dispatch(&svc, &a));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(65), &mut dispatch)
+                    .await
+                    .is_err()
+            );
+            // Without the workflow lock the dispatcher already owns the wake
+            // row while it is blocked on the bot held by sweep.
+            sqlx::query("SELECT FROM app.external_wakes WHERE wid=$1 AND id=$2 FOR UPDATE NOWAIT")
+                .bind(db.wid)
+                .bind(&ticket)
+                .fetch_one(sweep.connection())
+                .await
+                .expect("no inverted wake lock");
+            sweep.commit().await.expect("release");
+            dispatch.await.expect("material").expect("live")
+        };
         assert!(
             tx.sending_external(&svc, &a, &job)
                 .await

@@ -305,7 +305,22 @@ pub struct Resource<'a> {
     /// D23/D25 exclude these keys and hidden sessions BEFORE count and LIMIT 40.
     pub excluded_sessions: &'a [String],
 }
-pub trait Runtime<T>: Mail<T> {
+/// D22 queries use PgRead. Cross-domain writers receive PgWrite only for
+/// commands that can mutate state. The same projection rules apply to both.
+pub trait ExternalReader<T>: MailReader<T> {
+    fn device<'a>(&'a self, tx: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>>;
+    /// D23/D25 expand group session IDs through cli_team_workers and cli_agent_ops.
+    /// If expansion is unavailable, return an error rather than an empty list.
+    fn group_workers<'a>(&'a self, tx: &'a mut T, roots: &'a [String]) -> Pending<'a, Vec<String>>;
+    fn resource<'a>(&'a self, tx: &'a mut T, r: Resource<'a>) -> Pending<'a, Response>;
+    fn result<'a>(
+        &'a self,
+        tx: &'a mut T,
+        actor: &'a Bot,
+        receipt: &'a str,
+    ) -> Pending<'a, Response>;
+}
+pub trait Runtime<T>: Mail<T> + ExternalReader<T> {
     fn directory<'a>(&'a self, tx: &'a mut T, change: Directory<'a>) -> Pending<'a, ()>;
     fn lifecycle<'a>(
         &'a self,
@@ -317,7 +332,6 @@ pub trait Runtime<T>: Mail<T> {
         tx: &'a mut T,
         hashed: &'a str,
     ) -> Pending<'a, Option<(String, String)>>;
-    fn device<'a>(&'a self, tx: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>>;
     /// D15 owns organization task visibility and completion receipts.
     fn organize<'a>(
         &'a self,
@@ -327,16 +341,6 @@ pub trait Runtime<T>: Mail<T> {
         limit: i64,
         answer: Option<&'a Value>,
     ) -> Pending<'a, Value>;
-    /// D23/D25 expand group session IDs through cli_team_workers and cli_agent_ops.
-    /// If expansion is unavailable, return an error rather than an empty list.
-    fn group_workers<'a>(&'a self, tx: &'a mut T, roots: &'a [String]) -> Pending<'a, Vec<String>>;
-    fn resource<'a>(&'a self, tx: &'a mut T, r: Resource<'a>) -> Pending<'a, Response>;
-    fn result<'a>(
-        &'a self,
-        tx: &'a mut T,
-        actor: &'a Bot,
-        receipt: &'a str,
-    ) -> Pending<'a, Response>;
 }
 pub fn file_from_group(v: &Value) -> Result<File> {
     use base64::engine::general_purpose::STANDARD;
@@ -366,4 +370,39 @@ pub struct ReturnLedger {
     pub cursors: Vec<Value>,
     pub calls: Vec<Value>,
     pub devices: Vec<String>,
+}
+
+impl Op {
+    pub fn read_only(self) -> bool {
+        use Op::*;
+        matches!(
+            self,
+            Signal
+                | PairStatus
+                | Me
+                | Inbox
+                | Bots
+                | Groups
+                | Task
+                | Mcp
+                | Download
+                | ReadFile
+                | GroupDownload
+                | GroupRead
+                | Recall
+                | Memories
+                | Memory
+                | Books
+                | Toc
+                | Page
+                | Search
+                | Find
+                | Todos
+                | Todo
+                | Devices
+                | Sessions
+                | Session
+                | Secrets
+        )
+    }
 }

@@ -259,12 +259,51 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub async fn renew_external(&mut self, svc: &Services<'_>) -> Result<()> {
+    pub async fn record_external_presence(
+        &mut self,
+        rows: &[(String, bool, String, i64)],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        trusted(self.context())?;
+        let now = self.ext_lock().await?;
+        let values=rows.iter().map(|(bot,signal,digest,at)|json!({"bot":bot,"signal":signal,"digest":digest,"at":(*at).min(now)})).collect::<Vec<_>>();
+        sqlx::query("WITH seen AS (SELECT x.bot,max(x.at) AS at,max(x.at) FILTER(WHERE x.signal) AS signal_at
+                FROM jsonb_to_recordset($2::jsonb) AS x(bot text,signal boolean,digest text,at bigint)
+                JOIN app.external_bots b ON b.wid=$1 AND b.bot_id=x.bot
+                WHERE x.digest=CASE WHEN x.signal THEN b.signal_key_hash ELSE b.token_hash END GROUP BY x.bot)
+            UPDATE app.external_bots e SET last_seen_at=greatest(e.last_seen_at,s.at),
+                signal_last_seen_at=greatest(e.signal_last_seen_at,s.signal_at)
+            FROM seen s WHERE e.wid=$1 AND e.bot_id=s.bot AND
+                (s.at>=coalesce(e.last_seen_at,0)+60000 OR s.signal_at>=coalesce(e.signal_last_seen_at,0)+45000)")
+            .bind(self.context().wid()).bind(json!(values)).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn renew_external(&mut self, svc: &Services<'_>) -> Result<bool> {
         trusted(self.context())?;
         let now = self.ext_lock().await?;
         let wid = self.context().wid();
-        sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired' WHERE wid=$1 AND status='pending' AND expires_at<=$2").bind(wid).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        let ids:Vec<String>=sqlx::query_scalar("SELECT device_id FROM app.external_holds WHERE wid=$1 AND (jsonb_typeof(state->'current')='object' OR jsonb_typeof(state->'pending')='object' OR state->>'unknown'='true' OR state->>'renewing'='true' OR state->>'release'='true')").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+        let expired=sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
+            SELECT ctid FROM app.external_bot_pairing_codes WHERE wid=$1 AND status='pending' AND expires_at<=$2
+            ORDER BY expires_at LIMIT 128))").bind(wid).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let mut ids:Vec<String>=sqlx::query_scalar("SELECT device_id FROM app.external_holds WHERE wid=$1 AND sweep_at<=$2
+            AND (jsonb_typeof(state->'current')='object' OR jsonb_typeof(state->'pending')='object' OR state->>'unknown'='true'
+            OR state->>'renewing'='true' OR state->>'release'='true') ORDER BY sweep_at, device_id LIMIT 33")
+            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        let more = ids.len() > 32;
+        if more {
+            ids.truncate(32);
+            sqlx::query(
+                "UPDATE app.external_holds SET sweep_at=$3 WHERE wid=$1 AND device_id=ANY($2)",
+            )
+            .bind(wid)
+            .bind(&ids)
+            .bind(now + 30000)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
         for device in ids {
             let Some((bot, mut s)) = self.slots(&device).await? else {
                 continue;
@@ -290,7 +329,17 @@ impl PgWrite {
                 self.external_hold(svc, &device, true).await?;
             }
         }
-        sqlx::query("UPDATE app.external_wakes SET envelope=NULL,result='{\"ok\":false,\"detail\":\"唤醒暂时失败，请稍后重试\"}' WHERE wid=$1 AND created_at<$2 AND envelope IS NOT NULL").bind(wid).bind(now-120000).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        // Expired sends are inconclusive. Do not treat an absent ACK as an
+        // upstream rejection. Keep the attempt metadata until reconciliation.
+        let closed=sqlx::query("UPDATE app.external_wakes SET envelope=NULL,result='{\"unknown\":true}'
+            WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT w.ctid FROM app.external_wakes w
+            WHERE w.wid=$1 AND w.envelope IS NOT NULL AND w.result IS NULL AND w.created_at<$2
+            AND EXISTS(SELECT FROM app.outbox o WHERE o.wid=w.wid AND o.kind='external.wake' AND o.payload_ref=w.id AND o.state='unknown')
+            ORDER BY w.created_at LIMIT 128))").bind(wid).bind(now-120000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let removed=sqlx::query("DELETE FROM app.external_wakes WHERE wid=$1 AND ctid=ANY(ARRAY(
+            SELECT w.ctid FROM app.external_wakes w WHERE w.wid=$1 AND w.created_at<$2 AND w.result IS NOT NULL
+            AND EXISTS(SELECT FROM app.outbox o WHERE o.wid=w.wid AND o.kind='external.wake' AND o.payload_ref=w.id AND o.state IN ('sent','failed'))
+            ORDER BY w.created_at LIMIT 256))").bind(wid).bind(now-604800000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(more || expired == 128 || closed == 128 || removed == 256)
     }
 }

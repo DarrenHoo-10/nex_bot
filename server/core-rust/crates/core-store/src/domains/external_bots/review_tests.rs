@@ -23,6 +23,28 @@ async fn acl_is_checked_before_cli_paging_and_memory_updates() {
         )
         .await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("writer holds lock");
+        let mut read = store.read(&ctx).await.expect("snapshot");
+        let page = read
+            .external_query(&Adapter, Some(&auth), &req(Op::Sessions, json!({})))
+            .await
+            .expect("read without writer");
+        assert_eq!(json_response(page)["total"], 44);
+        assert!(
+            read.external_query(
+                &Adapter,
+                Some(&auth),
+                &request(Op::Session, "team-worker", json!({}))
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read.external_query(&Adapter, Some(&auth), &req(Op::Rotate, json!({})))
+                .await
+                .is_err()
+        );
+        drop(read);
         let list = json_response(
             tx.external_api(&svc, &auth, &req(Op::Sessions, json!({})))
                 .await

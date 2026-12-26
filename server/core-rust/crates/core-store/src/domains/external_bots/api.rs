@@ -37,8 +37,12 @@ pub(super) fn normalize(op: Op, data: &mut Value) -> Result<()> {
     }
     Ok(())
 }
-impl PgWrite {
-    async fn cli_exclusions(&mut self, port: &Port, op: Op) -> Result<Vec<String>> {
+impl<M: Send> PgTx<M> {
+    async fn cli_exclusions(
+        &mut self,
+        port: &dyn ExternalReader<Self>,
+        op: Op,
+    ) -> Result<Vec<String>> {
         if !matches!(op, Sessions | Session | SendCli | Interrupt) {
             return Ok(vec![]);
         }
@@ -54,6 +58,26 @@ impl PgWrite {
         hidden.dedup();
         Ok(hidden)
     }
+}
+impl PgWrite {
+    pub async fn external_group_upload(
+        &mut self,
+        svc: &Services<'_>,
+        hash: &str,
+        group: &str,
+        file: crate::domains::groups::PreparedUpload,
+    ) -> Result<Response> {
+        self.lock_workflow().await?;
+        self.credentials(hash, false, false).await?;
+        let mut f = self.store_group_upload(&svc.group()?, group, file).await?;
+        f["groupId"] = json!(group);
+        f["downloadPath"] = json!(format!(
+            "/api/ext/v1/groups/{}/files/{}",
+            path(group),
+            path(get(&f, "id")?)
+        ));
+        Ok(Response::Json(f))
+    }
     pub async fn external_api(
         &mut self,
         svc: &Services<'_>,
@@ -61,10 +85,8 @@ impl PgWrite {
         r: &Request,
     ) -> Result<Response> {
         let op = r.op;
-        let (object, sub, v) = (r.object.as_str(), r.sub.as_str(), &r.data);
-        if !matches!(op, Me | Inbox | Bots | Groups | Task | Mcp) {
-            self.lock_workflow().await?;
-        }
+        let (object, v) = (r.object.as_str(), &r.data);
+        self.lock_workflow().await?;
         let row = self.credentials(digest, false, false).await?;
         if op == Mcp {
             return Ok(Response::Json(Value::Null));
@@ -73,7 +95,6 @@ impl PgWrite {
             return self.queue_external_fetch(svc, &row, v).await;
         }
         let bot = actor(&row)?;
-        let wid = self.context().wid();
         let out = match op {
             Me | UpdateMe | Rotate | SetWake | Checkin | Link => {
                 return self.external_profile(svc, &row, op, v).await;
@@ -87,6 +108,32 @@ impl PgWrite {
             Peer => self.peer(svc, &bot, text(&json!(object), 100)?, v).await?,
             Task => self.external_task(object).await?,
             DeviceWake => return self.external_hold(svc, object, false).await,
+            Bots | Groups => self.external_directory(op, &bot).await?,
+            GroupUpload => {
+                let mut f = self
+                    .group_external(&svc.group()?, &bot.id, object, "upload", v)
+                    .await?;
+                f["groupId"] = json!(object);
+                f["downloadPath"] = json!(format!(
+                    "/api/ext/v1/groups/{}/files/{}",
+                    path(object),
+                    path(get(&f, "id")?)
+                ));
+                f
+            }
+            GroupRead | GroupDownload => return Err(CoreError::Forbidden),
+            Pair | Signal | PairStart | PairStatus | Remove | Sleep | Wake => {
+                return Err(CoreError::Forbidden);
+            }
+            _ => return self.external_resource(svc.port, &bot, r).await,
+        };
+        Ok(Response::Json(out))
+    }
+}
+impl<M: Send> PgTx<M> {
+    async fn external_directory(&mut self, op: Op, bot: &Bot) -> Result<Value> {
+        let wid = self.context().wid();
+        Ok(match op {
             Bots => {
                 let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('id',b.id,'name',to_jsonb(b)->>'name',
  'intro',left(coalesce(nullif(e.intro,''),to_jsonb(b)->>'instructions',''),600),'external',e.platform IS NOT NULL,'platform',e.platform,'isSelf',b.id=$2))
@@ -103,150 +150,105 @@ impl PgWrite {
  .bind(wid).bind(&bot.id).fetch_all(self.connection()).await.map_err(db_error)?;
                 json!({"groups":rows})
             }
-            GroupUpload => {
-                let mut f = self
-                    .group_external(&svc.group()?, &bot.id, object, "upload", v)
-                    .await?;
-                f["groupId"] = json!(object);
-                f["downloadPath"] = json!(format!(
-                    "/api/ext/v1/groups/{}/files/{}",
-                    path(object),
-                    path(get(&f, "id")?)
-                ));
-                f
-            }
-            GroupRead | GroupDownload => {
-                let file = self
-                    .group_external(
-                        &svc.group()?,
-                        &bot.id,
-                        object,
-                        "file",
-                        &json!({"attachmentId":sub,"download":true}),
-                    )
-                    .await?;
-                let f = file_from_group(&file)?;
-                if op == GroupDownload {
-                    return Ok(Response::File(f));
-                }
-                if let Some(img) = file_read(sub, &f) {
-                    img
-                } else {
-                    let mut result = self
-                        .group_external(
-                            &svc.group()?,
-                            &bot.id,
-                            object,
-                            "file",
-                            &json!({"attachmentId":sub}),
-                        )
-                        .await?;
-                    result["id"] = json!(sub);
-                    result["name"] = json!(f.name);
-                    result["mime"] = json!(f.mime);
-                    result["size"] = json!(f.bytes.len());
-                    result["isImage"] = json!(false);
-                    result
-                }
-            }
-            Pair | Signal | PairStart | PairStatus | Remove | Sleep | Wake => {
-                return Err(CoreError::Forbidden);
-            }
-            _ => {
-                let object = if matches!(op, Memory | EditMemory) {
-                    memory_id(object)?
-                } else {
-                    object
-                };
-                let excluded = self.cli_exclusions(svc.port, op).await?;
-                self.scope_external(op, object, v, &excluded)?;
-                let mut data = v.clone();
-                normalize(op, &mut data)?;
-                if matches!(op, Recall | Search | Books | Secrets)
-                    && let Some(q) = v.get("q")
-                {
-                    data["query"] = q.clone()
-                }
-                if op == Recall && v["includeKb"].is_string() {
-                    data["includeKb"] = json!(matches!(v["includeKb"].as_str(), Some("true" | "1")))
-                }
-                if matches!(op, NewMemory | SaveMemory) {
-                    data["scope"] = json!(if data["scope"] == "project"
-                        || ["project", "projectKey"]
-                            .iter()
-                            .any(|k| data[*k].as_str().is_some_and(|s| !s.trim().is_empty()))
-                    {
-                        "project"
-                    } else {
-                        "workspace"
-                    });
-                }
-                if matches!(
-                    op,
-                    NewMemory | SaveMemory | EditMemory | Memory | Recall | Memories
-                ) {
-                    data["excludeBotScope"] = json!(true);
-                    if matches!(op, Memory | EditMemory) {
-                        data["id"] = json!(object);
-                    }
-                }
-                if matches!(op, NewMemory | SaveMemory | EditMemory) {
-                    data["sourceKind"] = json!("external_bot");
-                    data["sourceRef"] = json!(format!("ext-bot:{}", bot.id));
-                }
-                if let Some(attrs) = data.as_object_mut() {
-                    for k in [
-                        "actor",
-                        "requester",
-                        "authorizedSessionId",
-                        "ownerUserId",
-                        "workspaceId",
-                        "sessionId",
-                        "permissions",
-                        "allowPrivateNetwork",
-                        "wid",
-                        "botId",
-                    ] {
-                        attrs.remove(k);
-                    }
-                }
-                if op == EditMemory {
-                    let probe = svc
-                        .port
-                        .resource(
-                            self,
-                            Resource {
-                                actor: &bot,
-                                operation: Memory,
-                                object,
-                                sub: "",
-                                input: &json!({"excludeBotScope":true,"id":object}),
-                                excluded_sessions: &[],
-                            },
-                        )
-                        .await?;
-                    if !matches!(probe,Response::Json(ref row) if memory_visible(row)) {
-                        return Err(error(403, "受限记忆不支持外部修改"));
-                    }
-                }
-                let res = svc
-                    .port
-                    .resource(
-                        self,
-                        Resource {
-                            actor: &bot,
-                            operation: op,
-                            object,
-                            sub,
-                            input: &data,
-                            excluded_sessions: &excluded,
-                        },
-                    )
-                    .await?;
-                return self.scoped_response(svc.port, op, object, res).await;
-            }
+            _ => return Err(CoreError::Forbidden),
+        })
+    }
+    async fn external_resource(
+        &mut self,
+        port: &dyn ExternalReader<Self>,
+        bot: &Bot,
+        r: &Request,
+    ) -> Result<Response> {
+        let (op, object, sub, v) = (r.op, r.object.as_str(), r.sub.as_str(), &r.data);
+        let object = if matches!(op, Memory | EditMemory) {
+            memory_id(object)?
+        } else {
+            object
         };
-        Ok(Response::Json(out))
+        let excluded = self.cli_exclusions(port, op).await?;
+        self.scope_external(op, object, v, &excluded)?;
+        let mut data = v.clone();
+        normalize(op, &mut data)?;
+        if matches!(op, Recall | Search | Books | Secrets)
+            && let Some(q) = v.get("q")
+        {
+            data["query"] = q.clone()
+        }
+        if op == Recall && v["includeKb"].is_string() {
+            data["includeKb"] = json!(matches!(v["includeKb"].as_str(), Some("true" | "1")))
+        }
+        if matches!(op, NewMemory | SaveMemory) {
+            data["scope"] = json!(if data["scope"] == "project"
+                || ["project", "projectKey"]
+                    .iter()
+                    .any(|k| data[*k].as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                "project"
+            } else {
+                "workspace"
+            });
+        }
+        if matches!(
+            op,
+            NewMemory | SaveMemory | EditMemory | Memory | Recall | Memories
+        ) {
+            data["excludeBotScope"] = json!(true);
+            if matches!(op, Memory | EditMemory) {
+                data["id"] = json!(object);
+            }
+        }
+        if matches!(op, NewMemory | SaveMemory | EditMemory) {
+            data["sourceKind"] = json!("external_bot");
+            data["sourceRef"] = json!(format!("ext-bot:{}", bot.id));
+        }
+        if let Some(attrs) = data.as_object_mut() {
+            for k in [
+                "actor",
+                "requester",
+                "authorizedSessionId",
+                "ownerUserId",
+                "workspaceId",
+                "sessionId",
+                "permissions",
+                "allowPrivateNetwork",
+                "wid",
+                "botId",
+            ] {
+                attrs.remove(k);
+            }
+        }
+        if op == EditMemory {
+            let probe = port
+                .resource(
+                    self,
+                    Resource {
+                        actor: bot,
+                        operation: Memory,
+                        object,
+                        sub: "",
+                        input: &json!({"excludeBotScope":true,"id":object}),
+                        excluded_sessions: &[],
+                    },
+                )
+                .await?;
+            if !matches!(probe,Response::Json(ref row) if memory_visible(row)) {
+                return Err(error(403, "受限记忆不支持外部修改"));
+            }
+        }
+        let res = port
+            .resource(
+                self,
+                Resource {
+                    actor: bot,
+                    operation: op,
+                    object,
+                    sub,
+                    input: &data,
+                    excluded_sessions: &excluded,
+                },
+            )
+            .await?;
+        self.scoped_response(port, op, object, res).await
     }
     fn scope_external(&self, op: Op, object: &str, v: &Value, excluded: &[String]) -> Result<()> {
         match op {
@@ -307,7 +309,7 @@ impl PgWrite {
     }
     async fn scoped_response(
         &mut self,
-        port: &Port,
+        port: &dyn ExternalReader<Self>,
         op: Op,
         object: &str,
         mut response: Response,
@@ -356,26 +358,72 @@ impl PgWrite {
         }
         Ok(response)
     }
+}
+impl PgRead {
+    /// Poll a previously issued resource ticket on an authenticated snapshot.
     pub async fn external_pending(
         &mut self,
-        svc: &Services<'_>,
+        port: &dyn ExternalReader<Self>,
         digest: &str,
         r: &Request,
         ticket: &str,
     ) -> Result<Response> {
-        let bot = actor(&self.credentials(digest, false, true).await?)?;
-        let excluded = self.cli_exclusions(svc.port, r.op).await?;
+        let bot = actor(&self.verify_external(digest, false, true).await?)?;
+        let excluded = self.cli_exclusions(port, r.op).await?;
         self.scope_external(r.op, &r.object, &r.data, &excluded)?;
-        let res = svc.port.result(self, &bot, ticket).await?;
-        self.scoped_response(svc.port, r.op, &r.object, res).await
+        let res = port.result(self, &bot, ticket).await?;
+        self.scoped_response(port, r.op, &r.object, res).await
     }
+}
+impl<M: Send> PgTx<M> {
     pub async fn external_task_wait(&mut self, digest: &str, task: &str) -> Result<Value> {
-        self.credentials(digest, false, true).await?;
+        self.verify_external(digest, false, true).await?;
         self.external_task(task).await
     }
     async fn external_task(&mut self, id: &str) -> Result<Value> {
         sqlx::query_scalar("SELECT jsonb_build_object('taskId',t.id,'botId',t.bot_id,'conversationId',t.conversation_id,'status',t.status,'result',nullif(t.result_summary,''),'createdAt',t.created_at,'endedAt',t.ended_at)
  FROM app.tasks t WHERE t.wid=$1 AND t.id=$2 AND t.owner_user_id='local-owner' AND NOT EXISTS (SELECT FROM app.group_task_origins o WHERE o.wid=t.wid AND o.task_id=t.id AND o.execution=1)")
  .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"任务不存在"))
+    }
+}
+
+impl PgRead {
+    pub async fn external_group_file(
+        &mut self,
+        reader: &dyn core_domain::domains::groups::Reader<Self>,
+        digest: &str,
+        r: &Request,
+    ) -> Result<crate::domains::groups::SealedFile> {
+        self.verify_external(digest, false, false).await?;
+        self.group_file_snapshot(reader, &r.object, &r.sub).await
+    }
+    pub async fn external_query(
+        &mut self,
+        port: &dyn ExternalReader<Self>,
+        digest: Option<&str>,
+        r: &Request,
+    ) -> Result<Response> {
+        let op = r.op;
+        if !op.read_only() {
+            return Err(CoreError::Forbidden);
+        }
+        if op == PairStatus {
+            return self.pair_status(&r.data).await.map(Response::Json);
+        }
+        let row = self
+            .verify_external(digest.ok_or(CoreError::Forbidden)?, false, false)
+            .await?;
+        let bot = actor(&row)?;
+        let out = match op {
+            Me => pairing::profile(&row)?,
+            Mcp => Value::Null,
+            Bots | Groups => self.external_directory(op, &bot).await?,
+            Inbox => self.inbox_view(port, &row, false).await?,
+            Task => self.external_task(&r.object).await?,
+            GroupRead | GroupDownload => return Err(CoreError::Forbidden),
+            Signal => return Err(CoreError::Forbidden),
+            _ => return self.external_resource(port, &bot, r).await,
+        };
+        Ok(Response::Json(out))
     }
 }

@@ -103,6 +103,8 @@ impl PgWrite {
         self.notify_on_commit(SIGNAL);
         Ok(true)
     }
+}
+impl<M: Send> PgTx<M> {
     /// Recheck identity during the online wait, without updating last_seen_at.
     pub async fn external_wait_state(
         &mut self,
@@ -110,7 +112,7 @@ impl PgWrite {
         auth: Option<&str>,
     ) -> Result<(bool, bool)> {
         if let Some(hash) = auth {
-            self.credentials(hash, false, true).await?;
+            self.verify_external(hash, false, true).await?;
         } else {
             owner(self, "无权唤醒设备")?;
         }

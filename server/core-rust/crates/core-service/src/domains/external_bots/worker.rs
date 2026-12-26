@@ -15,9 +15,13 @@ pub const JOBS: &[jobs::Job] = &[
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.sweep_delegations(svc.port, matches!(run.phase, jobs::Phase::Recover))
                     .await?;
-                tx.renew_external(&svc).await?;
+                let more = tx.renew_external(&svc).await?;
+                let seen = port.signals.take_seen(run.context.wid());
+                tx.record_external_presence(&seen).await?;
                 tx.commit().await?;
-                Ok(Some(Instant::now() + Duration::from_secs(30)))
+                Ok(Some(
+                    Instant::now() + Duration::from_millis(if more { 1 } else { 30000 }),
+                ))
             })
         },
     },
@@ -36,9 +40,7 @@ pub const JOBS: &[jobs::Job] = &[
                 if !due.is_empty() {
                     let port = run.state.service::<External>()?;
                     let key = run.state.service::<VaultKey>()?;
-                    for a in due {
-                        tx.relay_group_wake(&port.services(&key), &a).await?
-                    }
+                    tx.relay_group_batch(&port.services(&key), &due).await?;
                 }
                 tx.commit().await?;
                 Ok(Some(
@@ -51,10 +53,11 @@ pub const JOBS: &[jobs::Job] = &[
         name: WAKE,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(Duration::from_secs(40)),
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                tx.lock_workflow().await?;
                 tx.recover_effects().await?;
                 let due = tx.claim_due(WAKE, 4).await?;
                 let full = due.len() == 4;
@@ -163,17 +166,29 @@ async fn fetch(
             } else {
                 v["body"].as_str()
             };
-            let mut tx = store.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
-            if !tx.external_fetch_live(job).await? {
-                return Err(CoreError::Forbidden);
-            }
-            if !started && !tx.sending_external(svc, a, job).await? {
+            if !started {
+                let mut tx = store.write(&run.context, &run.fence).await?;
+                tx.lock_workflow().await?;
+                if !tx.external_fetch_live(job).await? {
+                    return Err(CoreError::Forbidden);
+                }
+                if !tx.sending_external(svc, a, job).await? {
+                    tx.commit().await?;
+                    return Ok(None);
+                }
                 tx.commit().await?;
-                return Ok(None);
+                started = true;
+            } else {
+                store.validate(&run.context, &run.fence).await?;
+                if !store
+                    .read(&run.context)
+                    .await?
+                    .external_fetch_live(job)
+                    .await?
+                {
+                    return Err(CoreError::Forbidden);
+                }
             }
-            tx.commit().await?;
-            started = true;
             if Instant::now() >= deadline {
                 return Err(error(400, "请求超时"));
             }
@@ -214,6 +229,8 @@ async fn fetch(
         Ok(None) => return Ok(()),
         Ok(Some(v)) => tx.finish_external_fetch(svc, a, Some(&v)).await?,
         Err(CoreError::UnknownEffect) if started => tx.finish_external_fetch(svc, a, None).await?,
+        Err(e @ (CoreError::Busy | CoreError::Timeout)) if !started => return Err(e),
+        Err(CoreError::Busy | CoreError::Timeout) => tx.finish_external_fetch(svc, a, None).await?,
         Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
         Err(e) => tx.reject_external_fetch(a, started, &e).await?,
     }

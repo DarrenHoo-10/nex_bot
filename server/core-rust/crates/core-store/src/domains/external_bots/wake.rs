@@ -42,6 +42,23 @@ impl PgWrite {
         let wid = self.context().wid();
         let identity = EffectKey::new(WAKE, source, &job.bot, 0)?;
         let id = sha(identity.as_str());
+        // The bounded response cache may have expired but a terminal outbox
+        // identity still prevents replay of the original external action.
+        if self.effect_state(&identity).await?.is_some() {
+            let retained: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.external_wakes WHERE wid=$1 AND id=$2)",
+            )
+            .bind(wid)
+            .bind(&id)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            return if retained {
+                Ok(Response::Pending(id))
+            } else {
+                Err(CoreError::UnknownEffect)
+            };
+        }
         let envelope = key.encrypt_json(&(&job.url, &job.raw, &job.key))?;
         let n=sqlx::query("INSERT INTO app.external_wakes(wid,id,bot_id,kind,binding,envelope,created_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(wid,id) DO NOTHING")
  .bind(wid).bind(&id).bind(&job.bot).bind(&job.kind).bind(job.binding).bind(envelope).bind(now).execute(self.connection()).await.map_err(db_error)?;
@@ -170,6 +187,25 @@ impl PgWrite {
         Ok(())
     }
     pub async fn relay_group_wake(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<()> {
+        self.relay_group_batch(svc, std::slice::from_ref(a)).await
+    }
+    pub async fn relay_group_batch(
+        &mut self,
+        svc: &Services<'_>,
+        attempts: &[Attempt],
+    ) -> Result<()> {
+        let mut cache = None;
+        for a in attempts {
+            self.relay_one_group(svc, a, &mut cache).await?;
+        }
+        Ok(())
+    }
+    async fn relay_one_group(
+        &mut self,
+        svc: &Services<'_>,
+        a: &Attempt,
+        cache: &mut Option<core_domain::domains::vault::Masks>,
+    ) -> Result<()> {
         self.lock_workflow().await?;
         trusted(self.context())?;
         if a.kind != "groups.external" {
@@ -177,7 +213,7 @@ impl PgWrite {
         }
         self.sending(a).await?;
         let msg = match self
-            .external_group_material(&svc.group()?, &a.payload_ref, &a.key)
+            .external_group_material_cached(&svc.group()?, &a.payload_ref, &a.key, cache)
             .await
         {
             Ok(s) => s,
@@ -374,9 +410,8 @@ impl PgWrite {
         status: Option<u16>,
     ) -> Result<()> {
         trusted(self.context())?;
-        let now = self.external_now().await?;
+        let now = self.ext_lock().await?;
         let wid = self.context().wid();
-        self.lock_workflow().await?;
         let ok = status.is_some_and(|s| (200..300).contains(&s));
         let permanent = matches!(status, Some(401 | 404 | 410));
         self.finish(
@@ -419,18 +454,23 @@ impl PgWrite {
         };
         self.store_wake_result(&a.payload_ref, &result).await
     }
+}
+impl<M: Send> PgTx<M> {
     pub async fn wake_result(
         &mut self,
         receipt: &str,
         auth: Option<&str>,
     ) -> Result<Option<Value>> {
         let bot = if let Some(hash) = auth {
-            Some(actor(&self.credentials(hash, false, true).await?)?.id)
+            Some(actor(&self.verify_external(hash, false, true).await?)?.id)
         } else {
             owner(self, "无权唤醒设备")?;
             None
         };
         let value:Option<Value>=sqlx::query_scalar("SELECT result FROM app.external_wakes WHERE wid=$1 AND id=$2 AND ($3::text IS NULL OR bot_id=$3 OR kind='hold')").bind(self.context().wid()).bind(receipt).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
+        if value.as_ref().is_some_and(|v| v["unknown"] == true) {
+            return Err(CoreError::UnknownEffect);
+        }
         if value.as_ref().is_some_and(|v| v["stale"] == true) {
             return Err(error(409, "唤醒配置已变化"));
         }

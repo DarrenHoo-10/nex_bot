@@ -72,22 +72,6 @@ impl PgWrite {
         net::substitute(&mut v, &values)?;
         Ok((v, self.vault_masks(svc.key).await?))
     }
-    pub async fn external_fetch_live(&mut self, job: &Dispatch) -> Result<bool> {
-        trusted(self.context())?;
-        let Some(r) = self.ext_row(&job.bot).await? else {
-            return Ok(false);
-        };
-        if r["status"] != "active" || wake::binding(&r, false) != job.binding {
-            return Ok(false);
-        }
-        let v: Value = serde_json::from_str(&job.raw).map_err(|_| CoreError::Internal)?;
-        for (item, version) in v["versions"].as_object().ok_or(CoreError::Internal)? {
-            if self.vault_item(item, true).await?["version"] != *version {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
     /// Known refusal. Store only reviewed policy copy, never a transport diagnostic.
     pub async fn reject_external_fetch(
         &mut self,
@@ -96,6 +80,7 @@ impl PgWrite {
         err: &CoreError,
     ) -> Result<()> {
         trusted(self.context())?;
+        self.lock_workflow().await?;
         if !started {
             self.sending(a).await?;
         }
@@ -123,6 +108,7 @@ impl PgWrite {
         body: Option<&Value>,
     ) -> Result<()> {
         trusted(self.context())?;
+        self.lock_workflow().await?;
         let result = if let Some(v) = body {
             self.finish(a, Outcome::Sent(&a.payload_ref)).await?;
             json!({"response":svc.key.encrypt_json(v)?})
@@ -132,13 +118,31 @@ impl PgWrite {
         };
         self.store_wake_result(&a.payload_ref, &result).await
     }
+}
+impl<M: Send> PgTx<M> {
+    pub async fn external_fetch_live(&mut self, job: &Dispatch) -> Result<bool> {
+        trusted(self.context())?;
+        let Some(r) = self.external_snapshot(&job.bot).await? else {
+            return Ok(false);
+        };
+        if r["status"] != "active" || wake::binding(&r, false) != job.binding {
+            return Ok(false);
+        }
+        let v: Value = serde_json::from_str(&job.raw).map_err(|_| CoreError::Internal)?;
+        for (item, version) in v["versions"].as_object().ok_or(CoreError::Internal)? {
+            if self.vault_item(item, true).await?["version"] != *version {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     pub async fn external_fetch_result(
         &mut self,
         svc: &Services<'_>,
         id: &str,
         auth: &str,
     ) -> Result<Option<Value>> {
-        let bot = self.credentials(auth, false, true).await?;
+        let bot = self.verify_external(auth, false, true).await?;
         let v:Option<Value>=sqlx::query_scalar("SELECT result FROM app.external_wakes WHERE wid=$1 AND id=$2 AND bot_id=$3 AND kind='fetch'")
  .bind(self.context().wid()).bind(id).bind(get(&bot,"bot_id")?).fetch_one(self.connection()).await.map_err(db_error)?;
         let Some(v) = v else { return Ok(None) };

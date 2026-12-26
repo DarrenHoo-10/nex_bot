@@ -43,7 +43,7 @@ impl Services<'_> {
 fn id() -> String {
     Uuid::new_v4().to_string()
 }
-fn owner(tx: &PgWrite, msg: &'static str) -> Result<()> {
+fn owner<M: Send>(tx: &PgTx<M>, msg: &'static str) -> Result<()> {
     match tx.context().principal() {
         Principal::User(s) if s == "local-owner" && tx.context().session().is_some() => Ok(()),
         _ => Err(error(403, msg)),
@@ -56,13 +56,15 @@ fn actor(row: &Value) -> Result<Bot> {
         platform: get(row, "platform")?.into(),
     })
 }
-impl PgWrite {
+impl<M: Send> PgTx<M> {
     async fn external_now(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
             .map_err(db_error)
     }
+}
+impl PgWrite {
     async fn ext_lock(&mut self) -> Result<i64> {
         self.lock_workflow().await?;
         self.external_now().await
@@ -73,6 +75,39 @@ impl PgWrite {
  .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)
     }
     async fn credentials(&mut self, hash: &str, signal: bool, again: bool) -> Result<Value> {
+        self.lock_workflow().await?;
+        let row = self.verify_external(hash, signal, again).await?;
+        let bot = get(&row, "bot_id")?;
+        let now = self.external_now().await?;
+        if !again
+            && signal
+            && row["signal_last_seen_at"]
+                .as_i64()
+                .is_none_or(|t| now - t >= 45000)
+        {
+            sqlx::query("UPDATE app.external_bots SET signal_last_seen_at=$3,last_seen_at=greatest(last_seen_at,$3) WHERE wid=$1 AND bot_id=$2").bind(self.context().wid()).bind(bot).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        } else if !again
+            && !signal
+            && now - row["last_seen_at"].as_i64().unwrap_or_default() >= 60000
+        {
+            sqlx::query("UPDATE app.external_bots SET last_seen_at=$3 WHERE wid=$1 AND bot_id=$2")
+                .bind(self.context().wid())
+                .bind(bot)
+                .bind(now)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        Ok(row)
+    }
+}
+impl<M: Send> PgTx<M> {
+    async fn external_snapshot(&mut self, bot: &str) -> Result<Option<Value>> {
+        sqlx::query_scalar("SELECT to_jsonb(e)||jsonb_build_object('bot_name',b.name,'status',b.status)
+            FROM app.external_bots e JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id) WHERE e.wid=$1 AND e.bot_id=$2 AND b.owner_user_id='local-owner'")
+            .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)
+    }
+    async fn verify_external(&mut self, hash: &str, signal: bool, again: bool) -> Result<Value> {
         let bot = match self.context().principal() {
             Principal::ExternalBot(b) => b.clone(),
             _ => return Err(CoreError::Forbidden),
@@ -88,7 +123,7 @@ impl PgWrite {
                 },
             )
         };
-        let row = self.ext_row(&bot).await?.ok_or_else(bad)?;
+        let row = self.external_snapshot(&bot).await?.ok_or_else(bad)?;
         if row[if signal {
             "signal_key_hash"
         } else {
@@ -107,26 +142,6 @@ impl PgWrite {
                 },
             ));
         }
-        let now = self.external_now().await?;
-        if !again
-            && signal
-            && row["signal_last_seen_at"]
-                .as_i64()
-                .is_none_or(|t| now - t >= 45000)
-        {
-            sqlx::query("UPDATE app.external_bots SET signal_last_seen_at=$3,last_seen_at=greatest(last_seen_at,$3) WHERE wid=$1 AND bot_id=$2").bind(self.context().wid()).bind(&bot).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        } else if !again
-            && !signal
-            && now - row["last_seen_at"].as_i64().unwrap_or_default() >= 60000
-        {
-            sqlx::query("UPDATE app.external_bots SET last_seen_at=$3 WHERE wid=$1 AND bot_id=$2")
-                .bind(self.context().wid())
-                .bind(&bot)
-                .bind(now)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-        }
         Ok(row)
     }
     pub async fn external_list(&mut self) -> Result<Vec<Value>> {
@@ -138,7 +153,7 @@ impl PgWrite {
     }
     pub async fn external_reachable(&mut self, bot: &str) -> Result<bool> {
         trusted(self.context())?;
-        let Some(r) = self.ext_row(bot).await? else {
+        let Some(r) = self.external_snapshot(bot).await? else {
             return Ok(false);
         };
         let now = self.external_now().await?;
@@ -168,7 +183,8 @@ impl PgWrite {
         let mut uncertain:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox o
             LEFT JOIN app.external_wakes w ON w.wid=o.wid AND w.id=o.payload_ref
             WHERE o.wid=$1 AND o.kind IN ('external.wake','groups.external') AND o.state NOT IN ('sent','failed')
-            AND NOT (o.kind='external.wake' AND o.state='unknown' AND coalesce(w.kind='hold' AND w.created_at<=$2,false)))")
+            AND NOT (o.kind='external.wake' AND o.state='unknown' AND (coalesce(w.kind='hold' AND w.created_at<=$2,false)
+                OR (w.id IS NOT NULL AND NOT EXISTS(SELECT FROM app.external_bots b WHERE b.wid=w.wid AND b.bot_id=w.bot_id)))))")
             .bind(wid).bind(now-660000).fetch_one(self.connection()).await.map_err(db_error)?;
         let mut devices = vec![];
         let holds: Vec<(String, Value)> =
