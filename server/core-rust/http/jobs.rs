@@ -55,14 +55,11 @@ pub fn start(
     context: &WorkspaceContext,
     jobs: &'static [Job],
 ) -> Result<JoinSet<Result<()>>> {
-    start_jobs(state, context, jobs.iter())
+    let jobs = validate(jobs.iter())?;
+    Ok(start_jobs(state, context, jobs))
 }
 
-fn start_jobs(
-    state: &AppState,
-    context: &WorkspaceContext,
-    jobs: impl Iterator<Item = &'static Job>,
-) -> Result<JoinSet<Result<()>>> {
+fn validate(jobs: impl Iterator<Item = &'static Job>) -> Result<Vec<&'static Job>> {
     // Reject the complete registry before any recovery callback can run.
     let jobs: Vec<_> = jobs.collect();
     let mut names = std::collections::BTreeSet::new();
@@ -75,41 +72,55 @@ fn start_jobs(
             return Err(CoreError::Invalid);
         }
     }
+    Ok(jobs)
+}
+
+fn start_jobs(
+    state: &AppState,
+    context: &WorkspaceContext,
+    jobs: Vec<&'static Job>,
+) -> JoinSet<Result<()>> {
     let mut set = JoinSet::new();
     for job in jobs {
         set.spawn(supervise(state.clone(), context.clone(), job));
     }
-    Ok(set)
+    set
 }
 /// Only the composition root supplies this verified local job identity.
 /// It must never be taken from a current HTTP request.
 pub struct Authorization(pub WorkspaceContext);
 
-pub(crate) async fn run_registered(
+/// Validate synchronously before acquiring the lease. Spawning workers
+/// and polling the already bound server wait for the returned future.
+pub(crate) fn run_registered(
     state: &AppState,
     registry: &'static [&'static [Job]],
     server: impl Future<Output = std::io::Result<()>>,
-) -> std::io::Result<()> {
+) -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
     use std::io;
-    if registry.iter().all(|jobs| jobs.is_empty()) {
-        return server.await;
-    }
-    let auth = state
-        .service::<Authorization>()
-        .map_err(|_| io::Error::other("missing job authorization"))?;
-    if !matches!(auth.0.principal(), core_domain::access::Principal::Job(_)) {
-        return Err(io::Error::other("invalid job principal"));
-    }
-    let store = state
-        .store()
-        .map_err(|_| io::Error::other("missing job store"))?;
-    let set = start_jobs(
-        state,
-        &auth.0,
-        registry.iter().flat_map(|group| group.iter()),
-    )
-    .map_err(|_| io::Error::other("invalid job registration"))?;
-    serve_with_jobs(&state.shutdown, store.revoked(), set, server).await
+    let jobs = validate(registry.iter().flat_map(|group| group.iter()))
+        .map_err(|_| io::Error::other("invalid job registration"))?;
+    let prepared = if jobs.is_empty() {
+        None
+    } else {
+        let auth = state
+            .service::<Authorization>()
+            .map_err(|_| io::Error::other("missing job authorization"))?;
+        if !matches!(auth.0.principal(), core_domain::access::Principal::Job(_)) {
+            return Err(io::Error::other("invalid job principal"));
+        }
+        let store = state
+            .store()
+            .map_err(|_| io::Error::other("missing job store"))?;
+        Some((auth, store.revoked()))
+    };
+    Ok(async move {
+        let Some((auth, revoked)) = prepared else {
+            return server.await;
+        };
+        let set = start_jobs(state, &auth.0, jobs);
+        serve_with_jobs(&state.shutdown, revoked, set, server).await
+    })
 }
 
 async fn serve_with_jobs(

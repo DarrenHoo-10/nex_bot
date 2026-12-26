@@ -11,7 +11,20 @@ pub async fn supervise(
     state: &AppState,
     server: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    let server = super::jobs::run_registered(state, crate::domains::JOB_REGISTRY, server);
+    supervise_with(state, crate::domains::JOB_REGISTRY, server).await
+}
+
+/// The caller binds all listeners before entering. Reject invalid job
+/// registrations before activation can commit a lease or recover effects.
+pub async fn supervise_with(
+    state: &AppState,
+    registry: &'static [&'static [super::jobs::Job]],
+    server: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let server = super::jobs::run_registered(state, registry, server)?;
+    if state.shutdown.is_cancelled() {
+        return Err(io::Error::other("startup cancelled"));
+    }
     let (Ok(store), Ok(config)) = (state.store(), state.config()) else {
         return server.await;
     };
