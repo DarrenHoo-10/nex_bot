@@ -294,7 +294,7 @@ Core
 | 命令 | 作用 |
 | --- | --- |
 | `nex agents` | 这台电脑上能派的 Agent：是否已安装、版本、能用的权限模式和账号。账号只列默认账号和用户开启了「允许协作使用」的；启动时用 `--account <名称>` 指定 |
-| `nex start <agent> --title <标题> --file <任务说明> [选项]` | 派出一个工人，返回它的名字（如 `agy-1`）。第一次派活时自动创建协作。选项见下 |
+| `nex start <agent> [--run-title <协作名>] --title <工人任务> --file <任务说明> [选项]` | 派出一个工人，返回它的名字（如 `agy-1`）。第一次派活时自动创建协作。选项见下 |
 | `nex status` | 显示已占用名额和上限，列出工人的角色、任务、状态、权限、汇报摘要和未读消息数 |
 | `nex inbox` | 读取新消息并标为已读 |
 | `nex send <工人> [--steer|--queue] --file <正文>` | 给工人发消息，由主控决定投递方式：默认 `--queue` 进入该工人的有界待投递队列（上限 10 条）等当前轮次结束后按序投递；`--steer` 直接引导运行中的工人（不支持或无法实时引导时直接报错，不自动改排队）。普通任务汇报后可开跟进任务，自动审查中的工人只能在当前指派执行时收补充说明 |
@@ -304,6 +304,10 @@ Core
 | `nex decide <实现者> accept\|extend\|cancel --assignment <通知中的编号>` | 满轮或无法审查时由主控裁决。`extend` 可带 `--review <agent> [--review-model <模型>] [--review-effort <强度>]` 换人 |
 | `nex done --file <交付摘要>` | 声明交付完成：协作结束，并通知用户。还有工人没结算时会拒绝，并列出是哪些 |
 | `nex guide` | 打印与当前版本一致的完整用法 |
+
+主会话首次派活时用 `--run-title`（MCP 的 `runTitle`）给整场协作命名。用简短、具体的词概括共同目标，建议 6 到 16 个字。每个工人的 `--title` 描述各自任务。加人、重试和复审都沿用原名，下一次协作重新命名。
+
+旧版工具没有传协作名时，取首个任务标题。历史协作和看板若遇到夹带记忆上下文的旧标题，会改用当次任务标题显示，保留原始记录。
 
 `start` 的选项：
 
@@ -333,7 +337,7 @@ Core
 
 **自动审查**
 
-例如 `nex start agy --title 登录限流 --file .nex-team/plan.md --in worktree --review codex --review-effort high --review-rounds 3`。主控仍是原会话。派活时检查同一设备的两种引擎和模型，原子预留两个工人名额，名额不足则拒绝。审查者使用实现者的实际工作目录和基线。审查只读沿用协作提示约束。
+例如 `nex start agy --run-title 登录限流改造 --title 实现登录限流 --file .nex-team/plan.md --in worktree --review codex --review-effort high --review-rounds 3`。主控仍是原会话。派活时检查同一设备的两种引擎和模型，原子预留两个工人名额，名额不足则拒绝。审查者使用实现者的实际工作目录和基线。审查只读沿用协作提示约束。
 
 | 当前阶段 | 事件 | 结果 |
 | --- | --- | --- |
@@ -566,7 +570,7 @@ NexBot 不内置任何流程。下面这些是主控按用户的话组合出来�
 
 用户对一个 Claude 会话说：“方案你出，实现交给 agy，做完让 codex 审查，最后给我结果。”
 
-1. Claude 读代码、写方案，存进 `plan.md`，然后运行 `nex start agy --role 实现 --title "实现登录限流" --file plan.md`，结束本轮。
+1. Claude 读代码、写方案，存进 `plan.md`，然后运行 `nex start agy --run-title "登录限流改造" --role 实现 --title "实现登录限流" --file plan.md`，结束本轮。
 2. 调度器启动 AGY 会话，整条发出规则和任务，AGY 开始修改。
 3. AGY 改完，写好汇报，运行 `nex report --outcome succeeded --file report.md`。调度器结算这次指派，等 Claude 空闲后往它的终端打一行提示。
 4. Claude 运行 `nex inbox` 读到汇报，然后运行 `nex start codex --role 审查 --in agy-1 --permissions readonly --title "审查登录限流" --file review.md`。

@@ -1040,7 +1040,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   let accountArg: string | undefined;
   let inArg: string | undefined;
   let sendMode: "steer" | "queue" | undefined;
-  const reviewFlags = new Set<string>();
+  const scopedFlags = new Set<string>();
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
     if (tok === "-h") continue;
@@ -1078,14 +1078,14 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         inArg = value;
-      } else if (["review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
-        if (reviewFlags.has(name)) return null;
-        reviewFlags.add(name);
+      } else if (["run-title", "review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
+        if (scopedFlags.has(name)) return null;
+        scopedFlags.add(name);
         const allowed = name === "assignment" ? ["report", "decide"] : name === "verdict" ? ["report"]
-          : name === "review-rounds" ? ["start"] : ["start", "decide"];
+          : name === "review-rounds" || name === "run-title" ? ["start"] : ["start", "decide"];
         if (!allowed.includes(sub)) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
-        if (!value || value.startsWith("--") || (name === "review-rounds" && !/^[1-5]$/.test(value))) return null;
+        if (!value?.trim() || value.startsWith("--") || (name === "review-rounds" && !/^[1-5]$/.test(value))) return null;
         if (name === "verdict" && !["pass", "fail"].includes(value)) return null;
       } else if (name === "findings") {
         if (sub !== "report") return null;
