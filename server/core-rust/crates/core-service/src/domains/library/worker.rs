@@ -221,10 +221,10 @@ async fn index(r: Run) -> Result<Option<Instant>> {
             break;
         }
         // Each ticket commits independently. Model latency holds no SQL locks.
-        if let Err(e) = process(&r.state, &svc, &r.context, &r.fence, t, &r.stop).await {
-            if matches!(e, CoreError::StaleFence | CoreError::Forbidden) {
-                return Err(e);
-            }
+        if let Err(e @ (CoreError::StaleFence | CoreError::Forbidden)) =
+            process(&r.state, &svc, &r.context, &r.fence, t, &r.stop).await
+        {
+            return Err(e);
         }
     }
     // A failed comparison must not prevent unrelated foreground work.
