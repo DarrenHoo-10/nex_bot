@@ -8,7 +8,7 @@ use std::{collections::HashSet, sync::LazyLock};
 pub fn date(at: i64) -> Result<String> {
     Ok(DateTime::<Utc>::from_timestamp_millis(at)
         .ok_or(CoreError::Invalid)?
-        .with_timezone(&chrono_tz::Asia::Shanghai)
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
         .format("%m-%d")
         .to_string())
 }
@@ -23,7 +23,8 @@ fn clean(t: &str) -> &str {
     s
 }
 pub fn identity(t: &str) -> String {
-    hash(clean(t))
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[T\d+\]|（\d\d-\d\d）").unwrap());
+    hash(clean(&MARK.replace_all(t, "")))
 }
 pub fn checked<'a>(input: &'a Value, policy: &dyn Policy) -> Result<&'a str> {
     let raw = text(input, 3000)?;
@@ -48,70 +49,211 @@ fn first(t: &str) -> String {
         t.into()
     }
 }
+fn append_section(body: &mut Vec<String>, heading: &str, line: String) {
+    if let Some(mut after) = body.iter().position(|l| l.trim() == heading) {
+        for (i, s) in body.iter().enumerate().skip(after + 1) {
+            let s = s.trim_start();
+            if s.starts_with("# ") || s.starts_with("## ") {
+                break;
+            }
+            if s.starts_with("- ") {
+                after = i
+            }
+        }
+        body.insert(after + 1, line)
+    } else {
+        if body.last().is_some_and(|s| !s.trim().is_empty()) {
+            body.push(String::new())
+        }
+        body.push(heading.into());
+        body.push(line)
+    }
+}
+fn hashes(v: &Value) -> indexmap::IndexSet<String> {
+    array(v).iter().map(|v| string(v).to_owned()).collect()
+}
+/// Snapshot the owner's delta before numbering lines. Never expose version
+/// history to the organizer, even when the current edit removed a fact.
+pub fn protect(page: &mut Page, automatic: Option<&str>) -> Result<()> {
+    let Some(meta) = page.matter.as_mut() else {
+        return Ok(());
+    };
+    let version = number(&meta["auto_version"]);
+    if page.version <= version {
+        return Ok(());
+    }
+    if version > 0 && automatic.is_none() {
+        return Err(error(409, "缺少历史版本"));
+    }
+    let base = automatic.unwrap_or_default().lines().collect::<Vec<_>>();
+    let current = page.content.lines().collect::<Vec<_>>();
+    let edits = &mut meta["edits"];
+    let mut kept = hashes(&edits["kept"]);
+    let mut deleted = hashes(&edits["deleted"]);
+    for s in &base {
+        if !s.trim().is_empty() && !current.contains(s) {
+            deleted.insert(identity(s));
+            kept.shift_remove(&identity(s));
+        }
+    }
+    for s in &current {
+        if !s.trim().is_empty() && !base.contains(s) {
+            kept.insert(identity(s));
+            deleted.shift_remove(&identity(s));
+        }
+    }
+    edits["kept"] = json!(kept.into_iter().collect::<Vec<_>>());
+    edits["deleted"] = json!(deleted.into_iter().collect::<Vec<_>>());
+    Ok(())
+}
+fn unbullet(s: &str) -> &str {
+    let s = s.trim();
+    clean(
+        s.strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .unwrap_or(s),
+    )
+}
+const SECTIONS: [&str; 6] = [
+    "已定的",
+    "查明的",
+    "注意",
+    "没定的",
+    "改过的主意",
+    "放弃的方案",
+];
 pub fn manual(raw: &str, old: Option<&Page>, replace: bool, at: i64) -> Result<Value> {
     let day = date(at)?;
-    let mut body = vec![];
-    let mut facts = vec![];
-    for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if line.starts_with('#') {
-            body.push(line.to_owned());
-            continue;
-        }
-        let fact = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .unwrap_or(line)
-            .trim();
-        if fact.is_empty() {
-            continue;
-        }
-        if body.is_empty() {
-            body.push("## 已定的".into())
-        }
-        body.push(format!("- {fact}（用户定 {day}）"));
-        facts.push(fact)
-    }
-    let title = plain(facts.first().ok_or_else(|| error(400, "请写一句话"))?, &[]);
-    let mut title = title.trim().to_owned();
-    let mut conclusion = first(&title);
-    title = headline(&title);
     let mut meta = old.and_then(|p| p.matter.clone()).unwrap_or_else(
         || json!({"aliases":[],"turns":[],"absorbed":[],"open":"","ongoing":false,"edits":{}}),
     );
-    let mut removed = array(&meta["edits"]["deleted"])
+    let mut kept = hashes(&meta["edits"]["kept"]);
+    let mut deleted = hashes(&meta["edits"]["deleted"]);
+    let previous = old
+        .map_or("", |p| p.content.as_str())
+        .lines()
+        .collect::<Vec<_>>();
+    let facts = previous
         .iter()
-        .map(|v| string(v).to_owned())
-        .collect::<HashSet<_>>();
+        .copied()
+        .filter(|s| !s.trim().is_empty() && !s.trim_start().starts_with('#'))
+        .collect::<Vec<_>>();
+    let single = old.is_none_or(|p| facts.len() == 1 && headline(unbullet(facts[0])) == p.title);
+    let items = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .map(unbullet)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>();
+    let first_item = plain(items.first().ok_or_else(|| error(400, "请写一句话"))?, &[]);
+    let title = if single {
+        headline(&first_item)
+    } else {
+        old.unwrap().title.clone()
+    };
+    let mut conclusion = first(&first_item);
+    let mut body = vec![];
+    let format_line = |s: &str| format!("- {s}（用户定 {day}）");
     if let Some(p) = old {
-        let lines = p
-            .content
-            .lines()
-            .filter(|l| l.starts_with("- "))
-            .collect::<Vec<_>>();
-        let single = lines.len() == 1 && headline(clean(&lines[0][2..])) == p.title;
-        if !single {
-            title = p.title.clone();
-            if !replace {
-                let mut prior = p.content.lines().map(String::from).collect::<Vec<_>>();
-                prior.push("## 改过的主意".into());
-                prior.extend(body.into_iter().filter(|s| s.starts_with("- ")));
-                body = prior;
-            } else if p.summary != conclusion && body.iter().any(|l| l.contains(&p.summary)) {
+        meta["edits"]["fixedAt"] = json!(at);
+        if !single && replace {
+            let headings = previous
+                .iter()
+                .filter_map(|s| s.trim().strip_prefix("## "))
+                .collect::<HashSet<_>>();
+            let default = if headings.len() == 1 {
+                *headings.iter().next().unwrap()
+            } else {
+                "已定的"
+            };
+            let mut sections = indexmap::IndexMap::<&str, Vec<String>>::new();
+            let mut section = default;
+            let mut seen = HashSet::new();
+            let mut changed = None;
+            let mut retained = HashSet::new();
+            for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if line.starts_with('#') {
+                    let h = line.trim_start_matches('#').trim();
+                    section = if headings.contains(h) || SECTIONS.contains(&h) {
+                        h
+                    } else {
+                        default
+                    };
+                    continue;
+                }
+                let item = unbullet(line);
+                let key = identity(&format!("- {item}"));
+                if item.is_empty() || !seen.insert(key.clone()) {
+                    continue;
+                }
+                let text = if let Some(&s) = facts
+                    .iter()
+                    .find(|s| identity(&format!("- {}", unbullet(s))) == key)
+                {
+                    retained.insert(identity(s));
+                    s.to_owned()
+                } else {
+                    changed.get_or_insert(item);
+                    kept.insert(key.clone());
+                    format_line(item)
+                };
+                deleted.shift_remove(&identity(&text));
+                sections.entry(section).or_default().push(text);
+            }
+            for (h, lines) in sections {
+                let heading = format!("## {h}");
+                deleted.shift_remove(&identity(&heading));
+                if !body.is_empty() {
+                    body.push(String::new())
+                }
+                body.push(heading);
+                body.extend(lines)
+            }
+            for s in &facts {
+                if !retained.contains(&identity(s)) {
+                    deleted.insert(identity(s));
+                    kept.shift_remove(&identity(s));
+                }
+            }
+            if let Some(v) = changed {
+                conclusion = first(&plain(v, &[]))
+            } else if retained.len() == facts.len()
+                || retained.contains(&identity(&format!("- {}", p.summary)))
+            {
                 conclusion = p.summary.clone()
             }
+            if deleted.contains(&identity(&format!("- {}", string(&meta["open"])))) {
+                meta["open"] = json!("");
+                meta["ongoing"] = json!(false);
+            }
         }
-        removed.extend(p.content.lines().filter(|s| !s.is_empty()).map(identity));
-        meta["edits"]["fixedAt"] = json!(at)
     }
-    let kept = body.iter().map(|l| identity(l)).collect::<Vec<_>>();
-    for key in &kept {
-        removed.remove(key);
+    if single || !replace {
+        for s in previous {
+            if single || identity(s) == identity(&format!("- {}", old.unwrap().summary)) {
+                if !s.trim().is_empty() {
+                    deleted.insert(identity(s));
+                    kept.shift_remove(&identity(s));
+                }
+            } else {
+                body.push(s.to_owned())
+            }
+        }
+        for s in items {
+            let l = format_line(s);
+            for key in [identity("## 已定的"), identity(&l)] {
+                deleted.shift_remove(&key);
+                kept.insert(key);
+            }
+            append_section(&mut body, "## 已定的", l)
+        }
     }
-    meta["edits"]["kept"] = json!(kept);
-    meta["edits"]["deleted"] = json!(removed);
+    meta["edits"]["kept"] = json!(kept.into_iter().collect::<Vec<_>>());
+    meta["edits"]["deleted"] = json!(deleted.into_iter().collect::<Vec<_>>());
     let content = body.join("\n");
     if units(&content) > 3000 {
-        return Err(error(400, "内容太长，请写成资料"));
+        return Err(error(400, "这条记忆太长了，请在编辑里精简"));
     }
     meta["concluded_at"] = json!(at);
     Ok(
@@ -150,7 +292,7 @@ pub fn validate(
         .ok_or_else(invalid)?
         .trim()
         .to_owned();
-    let ongoing = change["ongoing"]
+    let mut ongoing = change["ongoing"]
         .as_bool()
         .or_else(|| meta["ongoing"].as_bool())
         .ok_or_else(invalid)?;
@@ -175,7 +317,11 @@ pub fn validate(
         return Err(invalid());
     }
     let mut body = old.map_or_else(Vec::new, |p| {
-        p.content.lines().map(String::from).collect::<Vec<_>>()
+        p.content
+            .replace("\r\n", "\n")
+            .split('\n')
+            .map(String::from)
+            .collect::<Vec<_>>()
     });
     let kept = array(&meta["edits"]["kept"]);
     let deleted = array(&meta["edits"]["deleted"]);
@@ -209,7 +355,7 @@ pub fn validate(
                 || changed.contains(&i)
                 || string(&e["reason"]).trim().is_empty()
                 || kept.contains(&json!(identity(&body[i])))
-                || old.is_some_and(|p| p.version > number(&meta["auto_version"]))
+                || unsafe_text(&body[i], policy)
             {
                 continue;
             }
@@ -224,7 +370,14 @@ pub fn validate(
         } else {
             continue;
         };
-        let fact = clean(string(&e["text"]).trim_start_matches("- "));
+        static PREFIX: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^(?:L\d+\s*[:：]\s*|-(?:\s+|$))+").unwrap());
+        let raw = string(&e["text"]);
+        if unsafe_text(raw, policy) {
+            continue;
+        }
+        let stripped = PREFIX.replace(raw.trim_start(), "");
+        let fact = clean(&stripped);
         if fact.is_empty() || units(fact) > 160 || unsafe_text(fact, policy) {
             continue;
         }
@@ -294,20 +447,13 @@ pub fn validate(
         .filter_map(|(i, l)| (!removed.contains(&i)).then_some(l))
         .collect::<Vec<_>>();
     for (section, line) in additions {
-        if let Some(i) = body.iter().position(|s| s == &section) {
-            let at = body
-                .iter()
-                .enumerate()
-                .skip(i + 1)
-                .find(|(_, s)| s.starts_with("## "))
-                .map_or(body.len(), |(i, _)| i);
-            body.insert(at, line)
-        } else {
-            body.push(section);
-            body.push(line)
-        }
+        append_section(&mut body, &section, line)
     }
-    let body = body.join("\n");
+    let body = body.join(if old.is_some_and(|p| p.content.contains("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    });
     if body.trim().is_empty() || units(&body) > 3000 || body.lines().any(|s| unsafe_text(s, policy))
     {
         return Err(invalid());
@@ -319,10 +465,27 @@ pub fn validate(
         summary = &p.summary
     }
     let open = if deleted.contains(&json!(identity(&format!("- {open}")))) {
+        if string(&meta["open"]).is_empty() {
+            ongoing = meta["ongoing"] == true;
+        }
         string(&meta["open"]).to_owned()
     } else {
         open
     };
+    if old.is_some_and(|p| summary != p.summary) {
+        if latest > number(&meta["edits"]["fixedAt"])
+            && let Some(m) = meta["edits"].as_object_mut()
+        {
+            m.remove("fixedAt");
+        }
+        if latest <= number(&meta["concluded_at"]) {
+            latest = turns
+                .iter()
+                .map(|t| number(&t["at"]))
+                .max()
+                .unwrap_or(latest)
+        }
+    }
     meta["aliases"] = json!(aliases);
     meta["turns"] = json!(cited);
     meta["concluded_at"] = json!(latest.max(number(&meta["concluded_at"])));
@@ -336,9 +499,31 @@ pub fn format_date(at: i64) -> String {
     }
     DateTime::<Utc>::from_timestamp_millis(at)
         .map(|t| {
-            t.with_timezone(&chrono_tz::Asia::Shanghai)
+            t.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         })
         .unwrap_or_default()
+}
+
+/// Numbered edits can address only the actual lines sent to the model.
+pub fn check<'a>(
+    change: &Value,
+    batch: &work::Batch,
+    available: &'a std::collections::HashMap<String, (Page, bool)>,
+    policy: &dyn Policy,
+) -> Result<(Option<&'a Page>, Value)> {
+    let old = if batch.project.is_empty() && change["action"] == "create" {
+        None
+    } else {
+        available.get(&slug(string(&change["slug"]), "item"))
+    };
+    let mut item = change.clone();
+    if matches!(old, Some((_, false)))
+        && let Some(edits) = item["edits"].as_array_mut()
+    {
+        edits.retain(|e| e["op"] == "add")
+    }
+    let page = old.map(|v| &v.0);
+    Ok((page, validate(&item, page, &batch.turns, policy)?))
 }

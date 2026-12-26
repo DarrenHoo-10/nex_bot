@@ -126,8 +126,17 @@ async fn process(
     if let Some((page, latest)) = input(&inv, t, &*svc.memory)
         && latest == before
     {
-        tx.library_finish_index(t, page, &latest, &vectors, now(state)?)
-            .await?;
+        if tx
+            .library_finish_index(t, page, &latest, &vectors, now(state)?)
+            .await?
+            && let Some(p) = page
+            && let Some(b) = inv
+                .books
+                .iter()
+                .find(|b| b.pages.iter().any(|q| q.id == p.id))
+        {
+            tx.library_cache_pages(b, std::slice::from_ref(p)).await?;
+        }
     } else {
         tx.library_retry(t, now(state)?).await?
     }
@@ -178,14 +187,14 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
     let prefs = store
         .read(&r.context)
         .await?
-        .library_reminders(&svc.cipher)
+        .library_reminders(&svc.cipher, at)
         .await?;
     if !prefs.due(at)? && prefs.review_day(at)?.is_none() {
         return Ok(None);
     }
     let mut tx = store.write(&r.context, &r.fence).await?;
     let inv = svc.write(&mut tx).await?;
-    let mut state = tx.library_reminders(&svc.cipher).await?;
+    let mut state = tx.library_reminders(&svc.cipher, at).await?;
     let bot = string(&state.state["options"]["botId"]).to_owned();
     if !inv.source.bots.iter().any(|v| v["id"] == bot) {
         return Ok(None);
@@ -228,7 +237,7 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
     tx.commit().await?;
     Ok(None)
 }
-async fn answer(
+pub(super) async fn answer(
     tx: &mut PgWrite,
     w: &Workers,
     bot: &str,
@@ -237,17 +246,26 @@ async fn answer(
     stamp: &Value,
     valid: impl Fn(&Value) -> bool,
 ) -> Result<Answer> {
-    let key = hash(&json!([purpose, bot, stamp, data]).to_string());
+    let instruction = prompts::instruction(purpose, data);
+    let key = hash(&json!([purpose, bot, stamp, &instruction, data]).to_string());
     let request = || Request {
+        instruction: &instruction,
         purpose,
         bot,
         data,
         key: &key,
     };
-    match w.0.inbox(tx, request()).await? {
-        Answer::Pending => return Ok(Answer::Pending),
-        Answer::Ready(v) if valid(&v) => return Ok(Answer::Ready(v)),
-        _ => {}
+    let lane = if purpose.starts_with("library-") {
+        format!("library:{bot}")
+    } else {
+        "matters".into()
+    };
+    if w.0.organized(&lane) {
+        match w.0.inbox(tx, request()).await? {
+            Answer::Pending => return Ok(Answer::Pending),
+            Answer::Ready(v) if valid(&v) => return Ok(Answer::Ready(v)),
+            _ => {}
+        }
     }
     w.0.model(tx, request()).await
 }
@@ -262,12 +280,27 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     let w = r.state.service::<Workers>()?;
     let at = now(&r.state)?;
     let s = inv.render(&*svc.memory);
+    let mut per_bot = HashMap::new();
+    let mut model_busy = false;
     for c in s.chapters.iter().filter(|c| eligible(c, &*svc.memory)) {
+        if r.stop.is_cancelled() {
+            break;
+        }
         let bot = string(&c.material["composeBot"]);
+        let organized = w.0.organized(&format!("library:{bot}"));
+        let count = per_bot.entry(bot).or_insert(0);
+        if organized && *count >= 8 || !organized && model_busy {
+            continue;
+        }
+        let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+        if prompts::tokens(&data.to_string()) > w.0.window(bot).min(5000) {
+            continue;
+        }
         let Some((n, ticket)) = tx.library_draft(c, bot, at).await? else {
             continue;
         };
-        let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+        *count += 1;
+        model_busy |= !organized;
         let stamp = json!([
             ticket,
             inv.settings_version,
@@ -286,18 +319,17 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
                 })
                 .await?
                 {
-                    Answer::Pending | Answer::Unavailable => break,
+                    Answer::Pending | Answer::Unavailable => continue,
                     Answer::Ready(v) if v["supported"] == true => {
                         Some(svc.cipher.encrypt_json(&data["draft"])?)
                     }
                     _ => None,
                 }
             }
-            Answer::Pending | Answer::Unavailable => break,
+            Answer::Pending | Answer::Unavailable => continue,
             _ => None,
         };
         tx.library_edition(c, n, ticket, value, at).await?;
-        break;
     }
     tx.commit().await?;
     Ok(None)
@@ -314,237 +346,195 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
         tx.commit().await?;
         return Ok(next(again));
     }
-    if regroup(&mut tx, &svc, &w, &inv, at).await? {
+    if super::regroup::regroup(&mut tx, &svc, &w, &inv, at).await? {
         tx.commit().await?;
         return Ok(next(true));
     }
+    let organized = w.0.organized("matters");
+    let deadline = Instant::now() + Duration::from_secs(if organized { 1800 } else { 300 });
     let mut after = String::new();
-    'folders: loop {
+    let mut queue = vec![];
+    loop {
         let folders = w.0.folders(&mut tx, &after, 32).await?;
         if folders.is_empty() {
             break;
         }
         let last = folders.last().unwrap().0.clone();
-        if last <= after {
+        if last <= after || folders.len() > 32 {
             return Err(CoreError::Invalid);
         }
         after = last;
-        for c in tx
-            .library_folders(&folders, &inv.source.legacy_cursor, at)
-            .await?
-        {
-            let Some(batch) = w.0.turns(&mut tx, &c).await? else {
-                continue;
-            };
-            let end = batch.end(&c)?;
-            let pages = inv
-                .books
-                .iter()
-                .filter(|b| b.project_key.as_deref() == Some(&batch.project))
-                .flat_map(|b| &b.pages)
-                .filter(|p| p.matter.is_some())
-                .collect::<Vec<_>>();
-            let shown=pages.iter().filter(|p|!svc.memory.looks_secret(&p.content)&&!p.content.lines().any(|l|svc.memory.permission_memory(l))).map(|p|json!({"slug":p.slug,"version":p.version,"title":p.title,"conclusion":p.summary,"lines":p.content.lines().enumerate().map(|(i,l)|format!("L{}: {l}",i+1)).collect::<Vec<_>>()})).collect::<Vec<_>>();
-            let data = json!({"project":batch.project,"turns":batch.turns,"pages":shown});
-            let stamp = json!([c.key, c.covered, c.failures, end]);
-            let valid = |v: &Value| {
-                v["pages"].as_array().is_some_and(|items| {
-                    items.iter().all(|item| {
-                        let old = pages.iter().find(|p| p.slug == item["slug"]).copied();
-                        matters::validate(item, old, &batch.turns, &*svc.memory).is_ok()
-                    })
-                })
-            };
-            match answer(
-                &mut tx,
-                &w,
-                &c.bot,
-                "nexagent-matters",
-                &data,
-                &stamp,
-                valid,
-            )
-            .await?
-            {
-                Answer::Pending | Answer::Unavailable => continue,
-                Answer::Ready(v) if v["pages"].is_array() => {
-                    let errors = tx
-                        .library_apply_matters(
-                            &*svc.memory,
-                            &svc.cipher,
-                            &batch,
-                            array(&v["pages"]),
-                            at,
-                        )
-                        .await?;
-                    tx.library_progress(&c, end, at, false, errors).await?;
-                    again = true
-                }
-                _ => tx.library_progress(&c, end, at, true, None).await?,
-            }
-            break 'folders;
-        }
+        queue.extend(
+            tx.library_folders(&folders, &inv.source.legacy_cursor, at)
+                .await?,
+        );
         if folders.len() < 32 {
             break;
         }
     }
+    let (lanes, serial) = work::lanes(queue, &inv.source, organized);
+    // The external worker reads the outbox after commit. Queue one request
+    // per independent project. A pending receipt blocks only its own lane.
+    let mut pending = false;
+    let mut fresh = inv;
+    let n = lanes.len();
+    for (i, lane) in lanes.into_iter().chain([serial]).enumerate() {
+        if i == n && pending {
+            break;
+        }
+        'lane: for mut c in lane {
+            for pass in 0..3 {
+                if r.stop.is_cancelled() || Instant::now() >= deadline {
+                    break 'lane;
+                }
+                let Some(mut batch) = w.0.turns(&mut tx, &c).await? else {
+                    break;
+                };
+                batch.end(&c)?;
+                let loose = batch.project.is_empty();
+                let all = fresh
+                    .books
+                    .iter()
+                    .filter(|b| {
+                        projects::visible(&fresh, b)
+                            && (loose || b.project_key.as_deref() == Some(&batch.project))
+                    })
+                    .flat_map(|b| &b.pages)
+                    .filter(|p| p.matter.is_some())
+                    .collect::<Vec<_>>();
+                let mut related = prompts::related(&all, &batch.turns, &*svc.retrieval);
+                if loose {
+                    let mut seen = std::collections::HashSet::new();
+                    related.retain(|p| seen.insert(&p.slug));
+                }
+                let pages = if loose { &related } else { &all };
+                let names = loose.then(|| {
+                    fresh
+                        .books
+                        .iter()
+                        .filter(|b| projects::visible(&fresh, b))
+                        .map(projects::name)
+                        .chain(
+                            fresh
+                                .source
+                                .repositories
+                                .iter()
+                                .take(40)
+                                .map(String::as_str),
+                        )
+                        .filter(|s| {
+                            *s != "日常"
+                                && !svc.memory.looks_secret(s)
+                                && !svc.memory.permission_memory(s)
+                        })
+                        .take(60)
+                        .map(String::from)
+                        .collect()
+                });
+                let Some(data) = prompts::model_input(
+                    &batch.turns,
+                    pages,
+                    &related,
+                    &*svc.memory,
+                    names,
+                    w.0.window(&c.bot),
+                ) else {
+                    break;
+                };
+                batch.turns.truncate(array(&data["turns"]).len());
+                let end = batch.end(&c)?;
+                let stamp = json!([
+                    c.key,
+                    c.covered,
+                    c.failures,
+                    end,
+                    batch.project,
+                    batch.turns.iter().map(|v| &v["ref"]).collect::<Vec<_>>(),
+                    pages.iter().map(|p| (&p.id, p.version)).collect::<Vec<_>>()
+                ]);
+                let mut available = HashMap::new();
+                let shown = array(&data["index"])
+                    .iter()
+                    .chain(array(&data["details"]))
+                    .map(|v| string(&v["slug"]))
+                    .collect::<std::collections::HashSet<_>>();
+                for p in pages {
+                    if !shown.contains(p.slug.as_str()) {
+                        continue;
+                    }
+                    let numbered = array(&data["details"]).iter().any(|v| v["slug"] == p.slug);
+                    match tx.library_protected(&*svc.memory, p).await {
+                        Ok(protected) => {
+                            available.insert(p.slug.clone(), (protected, numbered));
+                        }
+                        // Refuse this page without blocking other project lanes.
+                        Err(CoreError::Legacy { status: 409, .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                let valid = |v: &Value| {
+                    v["pages"].as_array().is_some_and(|items| {
+                        items.iter().all(|item| {
+                            matters::check(item, &batch, &available, &*svc.memory).is_ok()
+                        })
+                    })
+                };
+                match answer(
+                    &mut tx,
+                    &w,
+                    &c.bot,
+                    "nexagent-matters",
+                    &data,
+                    &stamp,
+                    valid,
+                )
+                .await?
+                {
+                    Answer::Pending | Answer::Unavailable => {
+                        pending = true;
+                        break 'lane;
+                    }
+                    Answer::Ready(v) if v["pages"].is_array() => {
+                        let errors = tx
+                            .library_apply_matters(
+                                &*svc.memory,
+                                &svc.cipher,
+                                &batch,
+                                &available,
+                                array(&v["pages"]),
+                                at,
+                            )
+                            .await?;
+                        tx.library_progress(&c, end, at, false, errors).await?;
+                        if !array(&v["pages"]).is_empty() {
+                            let source = svc.memory.snapshot(&mut tx).await?;
+                            fresh = tx.library_inventory(source, &svc.cipher).await?;
+                        }
+                        if pass == 2 {
+                            again = true;
+                            break;
+                        }
+                        let Some(next) = tx
+                            .library_folders(
+                                &[(c.key.clone(), c.bot.clone())],
+                                &fresh.source.legacy_cursor,
+                                at,
+                            )
+                            .await?
+                            .pop()
+                        else {
+                            break;
+                        };
+                        c = next
+                    }
+                    _ => {
+                        tx.library_progress(&c, end, at, true, None).await?;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     tx.commit().await?;
     Ok(next(again))
-}
-
-/// Only imported books that still carry their folder name may be regrouped.
-/// Model requests expose titles and conclusions with transient numbered IDs.
-/// Any new project needs at least two votes from distinct live pages.
-async fn regroup(
-    tx: &mut PgWrite,
-    svc: &Services,
-    w: &Workers,
-    inv: &Inventory,
-    at: i64,
-) -> Result<bool> {
-    let Some(state) = tx.library_sorting(at).await? else {
-        return Ok(false);
-    };
-    let Some(bot) = inv.source.compose_bot.as_deref() else {
-        return Ok(false);
-    };
-    let safe = |s: &str| !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s);
-    let mut pages = vec![];
-    let mut projects = vec![];
-    for b in &inv.books {
-        let Some(key) = b.project_key.as_deref() else {
-            continue;
-        };
-        if key == "日常" || inv.source.hidden_books.contains(&b.id) || !safe(key) {
-            continue;
-        }
-        let targets = inv.source.folder_targets.get(key);
-        let former = b.created_at < state.since && b.title.trim_start_matches("事项 · ") == key;
-        let loose = targets.is_some_and(|v| !v.is_empty() && v.iter().all(String::is_empty));
-        if !loose {
-            projects.push(json!({"key":key,"name":b.title.trim_start_matches("事项 · ")}))
-        }
-        if !former {
-            continue;
-        }
-        if let Some(targets) = targets
-            && !loose
-        {
-            if targets.iter().any(|v| v == key) {
-                continue;
-            }
-            let mut counts = HashMap::new();
-            for t in targets.iter().filter(|v| !v.is_empty() && safe(v)) {
-                *counts.entry(t).or_insert(0) += 1
-            }
-            if let Some(target) = targets
-                .iter()
-                .filter(|t| counts.contains_key(t))
-                .max_by_key(|t| counts.get(t))
-            {
-                let mut moved = false;
-                for p in b.pages.iter().filter(|p| p.slug != "index").take(16) {
-                    moved |= tx
-                        .library_sort_move(&*svc.memory, &svc.cipher, &p.id, target, at)
-                        .await?;
-                }
-                if moved {
-                    return Ok(true);
-                }
-            }
-        } else if !state.finished && state.due {
-            for p in b
-                .pages
-                .iter()
-                .filter(|p| p.id > state.cursor && p.matter.is_some())
-            {
-                if safe(&p.title) && safe(&p.summary) {
-                    pages.push((p, key, loose))
-                }
-            }
-        }
-    }
-    if state.finished || !state.due {
-        return Ok(false);
-    }
-    pages.sort_by_key(|v| &v.0.id);
-    if pages.is_empty() {
-        tx.library_sorted(&state.cursor, 0, true, at).await?;
-        return Ok(false);
-    }
-    let done = pages.len() <= 150;
-    pages.truncate(150);
-    let items = pages
-        .iter()
-        .enumerate()
-        .map(|(i, (p, key, loose))| {
-            let mut v = json!({"id":(i+1).to_string(),"title":p.title,"conclusion":p.summary});
-            if !loose {
-                v["from"] = json!(key)
-            }
-            v
-        })
-        .collect::<Vec<_>>();
-    let data = json!({"projects":projects,"items":items});
-    let stamp = json!([
-        state.since,
-        state.cursor,
-        state.failures,
-        pages
-            .iter()
-            .map(|(p, _, _)| (&p.id, p.version))
-            .collect::<Vec<_>>()
-    ]);
-    let response = answer(tx, w, bot, "nexagent-matters", &data, &stamp, |v| {
-        v["items"].is_array()
-    })
-    .await?;
-    let reply = match response {
-        Answer::Pending | Answer::Unavailable => return Ok(false),
-        Answer::Ready(v) if v["items"].is_array() => v,
-        _ if state.failures < 3 => {
-            tx.library_sorted(&state.cursor, state.failures + 1, false, at)
-                .await?;
-            return Ok(false);
-        }
-        _ => json!({"items":[]}),
-    };
-    let mut choice = HashMap::new();
-    let mut counts = HashMap::new();
-    for item in array(&reply["items"]) {
-        let Some(i) = string(&item["id"])
-            .parse::<usize>()
-            .ok()
-            .and_then(|k| k.checked_sub(1))
-            .filter(|i| *i < pages.len())
-        else {
-            continue;
-        };
-        let target = string(&item["project"]).trim();
-        if choice.contains_key(&i) || !safe(target) || target.is_empty() || units(target) > 64 {
-            continue;
-        }
-        if target != "日常" && projects::folder_key(target).as_deref() != Some(target) {
-            continue;
-        }
-        choice.insert(i, target);
-        *counts.entry(target).or_insert(0) += 1;
-    }
-    for (i, (p, old, loose)) in pages.iter().enumerate() {
-        let target = choice.get(&i).copied().filter(|t| {
-            *t == "日常"
-                || projects.iter().any(|k| k["key"] == *t)
-                || counts.get(t).copied().unwrap_or(0) > 1 && units(t) <= 12
-        });
-        let Some(target) = target.or(loose.then_some("日常")) else {
-            continue;
-        };
-        if target != *old {
-            tx.library_sort_move(&*svc.memory, &svc.cipher, &p.id, target, at)
-                .await?;
-        }
-    }
-    tx.library_sorted(&pages.last().unwrap().0.id, 0, done, at)
-        .await?;
-    Ok(true)
 }

@@ -112,7 +112,10 @@ impl RequestAuth for Auth {
     }
 }
 #[derive(Default, Clone)]
-struct Memory(Arc<std::sync::Mutex<Vec<(String, Page)>>>);
+struct Memory(
+    Arc<std::sync::Mutex<Vec<(String, Page)>>>,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+);
 impl Policy for Memory {
     fn sensitive_words(&self, s: &str) -> Vec<String> {
         if s.contains("财务") {
@@ -128,7 +131,55 @@ impl Policy for Memory {
         false
     }
 }
-impl<T> Sources<T> for Memory {
+impl<T: Send> Sources<T> for Memory {
+    fn catalog<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot> {
+        Box::pin(async move {
+            let mut s = self.snapshot(tx).await?;
+            for d in &mut s.documents {
+                d.page.content = String::new();
+            }
+            Ok(s)
+        })
+    }
+    fn pages<'a>(&'a self, tx: &'a mut T, ids: &'a [String]) -> Reply<'a, Vec<Document>> {
+        Box::pin(async move {
+            Ok(self
+                .snapshot(tx)
+                .await?
+                .documents
+                .into_iter()
+                .filter(|d| ids.contains(&d.page.id))
+                .collect())
+        })
+    }
+    fn lexical_pages<'a>(
+        &'a self,
+        _: &'a mut T,
+        q: &'a str,
+        ids: &'a [String],
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| {
+                    ids.contains(&p.id) && (p.title.contains(q) || p.content.contains(q))
+                })
+                .take(40)
+                .map(|(_, p)| p.id.clone())
+                .collect())
+        })
+    }
+    fn page_vectors<'a>(
+        &'a self,
+        _: &'a mut T,
+        _: &'a [String],
+        _: &'a Vector,
+    ) -> Reply<'a, Vec<search::PageVector>> {
+        Box::pin(async { Ok(vec![]) })
+    }
     fn snapshot<'a>(&'a self, _: &'a mut T) -> Reply<'a, Snapshot> {
         Box::pin(async move {
             let documents = self
@@ -155,6 +206,14 @@ impl<T> Sources<T> for Memory {
     }
 }
 impl MemoryWrite<PgWrite> for Memory {
+    fn automatic_body<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: i64,
+    ) -> Reply<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
     fn change<'a>(
         &'a self,
         _: &'a mut PgWrite,
@@ -203,10 +262,16 @@ impl MemoryWrite<PgWrite> for Memory {
     fn write_memory<'a>(
         &'a self,
         _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a Value,
+        op: &'a str,
+        v: &'a Value,
     ) -> Reply<'a, Value> {
-        Box::pin(async { Err(CoreError::Invalid) })
+        Box::pin(async move {
+            if !matches!(op, "project-merge-notes" | "project-move-notes") {
+                return Err(CoreError::Invalid);
+            }
+            self.1.lock().unwrap().push(json!([op, v]));
+            Ok(json!({"ok":true}))
+        })
     }
 }
 impl<T> reminders::Reader<T> for Memory {
@@ -238,8 +303,8 @@ impl Retrieval for Memory {
             .filter_map(|(i, (t, c))| (t.contains(q) || c.contains(q)).then_some(i))
             .collect()
     }
-    fn similarity(&self, _: &Vector, _: &[u8]) -> Option<f64> {
-        Some(1.)
+    fn similarity(&self, _: &Vector, stored: &[u8]) -> Option<f64> {
+        Some(f32::from_le_bytes(stored.try_into().ok()?) as f64)
     }
     fn embed<'a>(&'a self, _: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
         Box::pin(async { Ok(None) })
@@ -374,6 +439,17 @@ async fn library_owner_http_and_conflicting_edits() {
             Value::Null,
         )
         .await;
+        assert_eq!(view["revision"], shelf["books"][0]["revision"]);
+        let (status, single) = send(
+            &app,
+            "owner",
+            &format!("/book?bookId={}&page=abc", string(book)),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(single["content"], "原始文字");
+        assert_eq!(single["backLinks"][0]["pageSlug"], "index");
         let chapter = &view["chapters"][1];
         assert_eq!(chapter["unread"], false);
         let state_body = json!({"bookId":book,"chapterId":chapter["id"],"revision":chapter["revision"],"saved":true,"seen":true,"position":{"blockId":chapter["blocks"][0]["id"],"offset":0.4}});
@@ -461,8 +537,26 @@ struct Model {
 }
 use std::sync::atomic::Ordering;
 impl work::Organizer<PgWrite> for Model {
+    fn organized(&self, _: &str) -> bool {
+        true
+    }
+    fn window(&self, _: &str) -> usize {
+        128000
+    }
     fn inbox<'a>(&'a self, _: &'a mut PgWrite, r: work::Request<'a>) -> Reply<'a, work::Answer> {
         assert_eq!(r.purpose, "nexagent-matters");
+        if r.instruction == prompts::REGROUP {
+            assert!(array(&r.data["items"]).is_empty());
+            assert_eq!(array(&r.data["projects"]).len(), 3);
+            return Box::pin(async {
+                Ok(work::Answer::Ready(
+                    json!({"items":[],"projects":[{"name":"atlas","keys":["atlas","atlas-copy","other"]}]}),
+                ))
+            });
+        }
+        assert_eq!(r.instruction, prompts::MATTERS);
+        assert_eq!(r.data["turns"][0]["ref"], "T1");
+        assert!(r.data["turns"][0].get("turnId").is_none());
         assert_eq!(r.bot, "b");
         assert_eq!(r.key.len(), 64);
         let n = self.inbox.fetch_add(1, Ordering::SeqCst);
@@ -643,4 +737,125 @@ async fn organizer_recovery_and_cli_confirmation() {
         );
     }
     isolated(scenario).await
+}
+
+#[test]
+fn legacy_cli_labels_and_truncation() {
+    let reference: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D26/legacy.json")).unwrap();
+    let p = json!({"slug":"index","title":"目录","isIndex":true,"chars":12,"summary":"说明","version":3,"outLinkCount":0,"backLinkCount":0});
+    let toc = json!({"book":{"slug":"demo","title":"测试","description":"合成目录","totalChars":12},"pages":[p],"indexPage":p,
+        "brokenLinks":(0..252).map(|i|json!({"fromSlug":"index","target":format!("p{i}")})).collect::<Vec<_>>(),
+        "orphanSlugs":(0..253).map(|i|format!("x{i}")).collect::<Vec<_>>()});
+    for command in ["toc", "links"] {
+        let res = cli::toc_response(toc.clone(), command == "links");
+        let t = &res["data"]["toc"];
+        assert_eq!(
+            json!([
+                hash(string(&res["text"])),
+                t["pagesTotal"],
+                t["brokenLinksTotal"],
+                array(&t["orphanSlugs"]).len(),
+                t["truncated"]
+            ]),
+            reference[command]
+        );
+        assert_eq!(array(&t["brokenLinks"]).len(), 250);
+        assert!(t.get("orphanSlugsTotal").is_none());
+    }
+}
+
+#[test]
+fn legacy_whole_document_vector_scan() {
+    let reference: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D26/legacy.json")).unwrap();
+    let docs = (0..55)
+        .map(|i| Page {
+            id: format!("d{i}"),
+            title: "T".into(),
+            content: format!("v{i}"),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let mut scan = search::PageScan::default();
+    for batch in docs.chunks(12).rev() {
+        let ids = batch.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let rows = batch
+            .iter()
+            .map(|p| {
+                let i = p.id[1..].parse::<usize>().unwrap();
+                search::PageVector {
+                    id: p.id.clone(),
+                    model: "m".into(),
+                    dims: 1,
+                    digest: if i < 11 {
+                        "stale".into()
+                    } else {
+                        hash(&format!("T\nv{i}"))
+                    },
+                    bytes: (1f32 - i as f32 * 0.005).to_le_bytes().to_vec(),
+                }
+            })
+            .collect();
+        scan.batch(
+            &ids,
+            rows,
+            &Vector {
+                model: "m".into(),
+                values: vec![1.],
+            },
+            &Memory::default(),
+        )
+    }
+    let verified = scan.verified(&docs.iter().collect::<Vec<_>>());
+    assert_eq!(
+        json!(verified.iter().map(|v| &v.0).collect::<Vec<_>>()),
+        reference["ranked"]
+    );
+    assert_eq!(
+        search::document_digest("T", &format!("{}😀", "x".repeat(2997))),
+        hash(&format!("T\n{}�", "x".repeat(2997)))
+    );
+}
+
+#[tokio::test]
+async fn regroup_merges_only_eligible_copies_and_reassigns_notes() {
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+           INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
+           INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+           SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['atlas','atlas-copy','other']) k;").await;
+        let m=Memory::default();
+        for key in ["atlas","atlas-copy","other"]{
+            m.0.lock().unwrap().push((key.into(),Page{id:format!("doc-{key}"),version:1,slug:"topic".into(),title:key.into(),content:"示例".into(),..Default::default()}))
+        }
+        let svc=Services{reader:Box::new(m.clone()),memory:Box::new(m.clone()),cipher:WorkspaceCipher::from_root(&[42;32],None).unwrap(),retrieval:Box::new(m.clone()),reminders:Box::new(m.clone()),publisher:Box::new(m.clone())};
+        let workers=Workers(Box::new(Model::default()));
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let mut inv=svc.write(&mut tx).await.unwrap();
+        inv.source.compose_bot=Some("b".into());
+        inv.source.folder_targets.insert("branch".into(),vec!["atlas".into()]);
+        inv.source.notes=vec![json!({"scope":"project","project_key":"branch","created_at":120,"id":"n1"})];
+        assert!(regroup::regroup(&mut tx,&svc,&workers,&inv,200).await.unwrap());
+        let moved=m.1.lock().unwrap().remove(0);
+        assert_eq!(moved[0],"project-move-notes");
+        assert_eq!(moved[1]["notes"],json!(["n1"]));
+        assert_eq!(moved[1]["into"],"atlas");
+        inv.source.notes.clear();
+        assert!(regroup::regroup(&mut tx,&svc,&workers,&inv,201).await.unwrap());
+        tx.commit().await.unwrap();
+        let inv=svc.read(&mut store.read(&ctx).await.unwrap()).await.unwrap();
+        assert_eq!(inv.books.len(),2);
+        let target=projects::existing(&inv,"atlas").unwrap();
+        assert_eq!(target.pages.len(),2);
+        assert_ne!(target.pages[0].slug,target.pages[1].slug);
+        assert!(projects::existing(&inv,"other").is_some());
+        assert_eq!(inv.merged["atlas"][0]["key"],"atlas-copy");
+        let call=m.1.lock().unwrap().remove(0);
+        assert_eq!(call[0],"project-merge-notes");
+        assert_eq!(call[1]["documents"],json!(["doc-atlas-copy"]));
+    }).await
 }

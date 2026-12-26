@@ -1,12 +1,39 @@
 use super::*;
 use core_domain::domains::library::reminders::Reminders;
 impl<M: Send> PgTx<M> {
-    pub async fn library_reminders(&mut self, cipher: &WorkspaceCipher) -> Result<Reminders> {
+    pub async fn library_reminders(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        at: i64,
+    ) -> Result<Reminders> {
         let row=sqlx::query_as::<_,(i64,String)>("SELECT version,value_json FROM app.user_preferences WHERE wid=$1 AND key='memory.reminders'").bind(self.context().wid()).fetch_optional(self.connection()).await.map_err(db_error)?;
-        match row {
+        let mut prefs = match row {
             None => Reminders::load(0, json!({}), cipher),
             Some((v, s)) => Reminders::load(v, parse(&s)?, cipher),
-        }
+        }?;
+        let zone = string(&prefs.state["options"]["timeZone"]).to_owned();
+        self.library_offset(&mut prefs, &zone, at).await?;
+        Ok(prefs)
+    }
+    pub async fn library_offset(
+        &mut self,
+        prefs: &mut Reminders,
+        zone: &str,
+        at: i64,
+    ) -> Result<()> {
+        let offset = sqlx::query_scalar::<_, i32>(
+            "WITH t AS (SELECT to_timestamp($2::bigint/1000.0) AS instant)
+             SELECT extract(epoch FROM (timezone(z.name,t.instant)-timezone('UTC',t.instant)))::int
+             FROM pg_timezone_names z,t WHERE lower(z.name)=lower($1) LIMIT 1",
+        )
+        .bind(zone)
+        .bind(at)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| error(400, "提醒时区无效"))?;
+        prefs.set_offset(zone, at, offset);
+        Ok(())
     }
 }
 impl PgWrite {
@@ -95,15 +122,16 @@ impl PgWrite {
         let keys = folders.iter().map(|v| &v.0).collect::<Vec<_>>();
         sqlx::query("INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn)
         SELECT $1,unnest($2::text[]),$3,$4,0,0,0,'' ON CONFLICT DO NOTHING").bind(wid).bind(&keys).bind(legacy.0).bind(&legacy.1).execute(self.connection()).await.map_err(db_error)?;
-        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64)>("SELECT project_key,covered_until,covered_turn,retry_until,retry_turn,failures FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2) AND next_at<=$3 ORDER BY coalesce(last_success,0),project_key LIMIT 32 FOR UPDATE")
+        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64)>("SELECT project_key,covered_until,covered_turn,retry_until,retry_turn,failures,coalesce(last_success,0) FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2) AND next_at<=$3 ORDER BY coalesce(last_success,0),project_key LIMIT 32 FOR UPDATE")
          .bind(wid).bind(keys).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(rows
             .into_iter()
-            .filter_map(|(key, start, first, end, last, failures)| {
+            .filter_map(|(key, start, first, end, last, failures, last_success)| {
                 let bot = folders.iter().find(|v| v.0 == key)?.1.clone();
                 Some(Cursor {
                     key,
                     bot,
+                    last_success,
                     covered: (start, first),
                     retry: (end, last),
                     failures,
@@ -176,6 +204,7 @@ impl PgWrite {
         mem: &dyn MemoryWrite<Self>,
         cipher: &WorkspaceCipher,
         batch: &Batch,
+        available: &HashMap<String, (Page, bool)>,
         changes: &[Value],
         at: i64,
     ) -> Result<Option<String>> {
@@ -188,21 +217,40 @@ impl PgWrite {
             let result: Result<()> = async {
                 let src = mem.snapshot(self).await?;
                 let inv = self.library_inventory(src, cipher).await?;
-                let old = inv
-                    .books
-                    .iter()
-                    .find(|b| b.project_key.as_deref() == Some(batch.project.as_str()))
-                    .and_then(|b| b.pages.iter().find(|p| p.slug == v["slug"]));
-                let data = matters::validate(v, old, &batch.turns, mem)?;
-                self.write_matter(
-                    &inv,
-                    mem,
-                    &batch.project,
-                    old,
-                    data,
-                    ("nexagent-matters", at),
-                )
-                .await?;
+                let (old, data) = matters::check(v, batch, available, mem)?;
+                let mut key = batch.project.clone();
+                if let Some(p) = old {
+                    let b = inv
+                        .books
+                        .iter()
+                        .find(|b| {
+                            b.pages
+                                .iter()
+                                .any(|q| q.id == p.id && q.version == p.version)
+                        })
+                        .ok_or_else(stale)?;
+                    key = b.project_key.clone().ok_or_else(stale)?;
+                    let meta = p.matter.as_ref().unwrap_or(&Value::Null);
+                    if data["content"] == p.content
+                        && data["title"] == p.title
+                        && data["summary"] == p.summary
+                        && ["aliases", "open", "ongoing"]
+                            .iter()
+                            .all(|k| data["meta"][*k] == meta[*k])
+                    {
+                        return Ok(());
+                    }
+                } else if key.is_empty() {
+                    key = core_domain::domains::library::projects::named(
+                        &inv,
+                        string(&v["project"]),
+                        mem,
+                    )
+                    .map(|v| v.0)
+                    .unwrap_or_else(|| "日常".into())
+                }
+                self.write_matter(&inv, mem, &key, old, data, ("nexagent-matters", at))
+                    .await?;
                 Ok(())
             }
             .await;
@@ -266,12 +314,20 @@ impl PgWrite {
           .bind(self.context().wid()).bind(cursor).bind(failures).bind(next).bind(done.then_some(at)).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
+    pub async fn library_retired(&mut self, key: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.kb_books WHERE wid=$1 AND project_key=$2 AND status='deleted')").bind(self.context().wid()).bind(key).fetch_one(self.connection()).await.map_err(db_error)
+    }
+    pub async fn library_retire_folder(&mut self, key: &str) -> Result<()> {
+        sqlx::query("UPDATE app.kb_books SET slug='retired-'||id,project_key=NULL WHERE wid=$1 AND project_key=$2 AND status='deleted'").bind(self.context().wid()).bind(key).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
     pub async fn library_sort_move(
         &mut self,
         mem: &dyn MemoryWrite<Self>,
         cipher: &WorkspaceCipher,
         id: &str,
         target: &str,
+        name: &str,
         at: i64,
     ) -> Result<bool> {
         sqlx::query("SAVEPOINT sort_page")
@@ -291,7 +347,7 @@ impl PgWrite {
             if from.project_key.as_deref() == Some(target) {
                 return Ok(false);
             }
-            let mut to = self.project_book(&inv, target, target, mem, at).await?;
+            let mut to = self.project_book(&inv, target, name, mem, at).await?;
             self.move_pages(&inv, mem, from, &mut to, &[id.into()], at)
                 .await?;
             Ok(true)

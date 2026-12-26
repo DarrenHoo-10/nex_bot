@@ -16,6 +16,7 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+mod catalog;
 mod index;
 mod jobs;
 mod mutations;

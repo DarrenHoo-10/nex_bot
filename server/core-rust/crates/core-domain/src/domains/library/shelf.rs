@@ -105,6 +105,36 @@ fn with_paragraphs(
 fn chapters(m: &Value, heading: &str) -> Vec<Chapter> {
     let item = &m["item"];
     let content = string(&item["content"]);
+    if let Some(catalog) = m["catalog"].as_array() {
+        return catalog
+            .iter()
+            .map(|c| {
+                let mut meta = json!({"catalog":c});
+                if c["documentId"].is_string() {
+                    meta["documentId"] = c["documentId"].clone();
+                    meta["version"] = m["version"].clone();
+                    if !string(&m["summary"]).is_empty() {
+                        meta["summary"] = m["summary"].clone();
+                    }
+                }
+                if let Some(w) = m.get("wiki") {
+                    meta["pageSlug"] = w["pageSlug"].clone();
+                    if w["isIndex"] == true {
+                        meta["isIndex"] = json!(true)
+                    }
+                }
+                Chapter {
+                    id: string(&c["id"]).into(),
+                    title: string(&c["title"]).into(),
+                    sources: vec![],
+                    material: m.clone(),
+                    paragraphs: vec![],
+                    fingerprint: String::new(),
+                    meta,
+                }
+            })
+            .collect();
+    }
     if let Some(w) = m.get("wiki") {
         let id = anchor(json!(["wiki-page", w["bookId"], m["documentId"]]));
         let refs = vec![source(m, &id, string(&w["pageSlug"]), content)];
@@ -183,9 +213,37 @@ fn title_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         .then_with(|| ZH.compare(x, y))
         .then_with(|| EN.compare(string(&a["id"]), string(&b["id"])))
 }
-fn documents(books: &[Book]) -> Vec<Value> {
+/// Persist only derived metadata. No rendered paragraphs, raw body or sources.
+pub fn page_index(book: &Book, p: &Page) -> PageIndex {
+    let id = format!("document:{}", p.id);
+    let mut item = json!({"id":id,"origin":if p.source["generatedBy"]=="nexagent-decisions"{"nexagent"}else{"manual"},"title":p.title,"kind":"document","content":p.content,"scope":book.scope,"updatedAt":p.updated_at});
+    if let Some(v) = p.source.get("origin") {
+        item["origin"] = v.clone()
+    }
+    let mut material =
+        json!({"item":item,"version":p.version,"documentId":p.id,"summary":p.summary});
+    if !book.legacy {
+        material["wiki"] = json!({"bookId":book.id,"pageSlug":p.slug,"isIndex":book.is_index(p)});
+    }
+    let chapters=chapters(&material,&p.title).into_iter().map(|c|{
+        let rev=revision(&c.id,&book.scope,&c.paragraphs);
+        let blocks=identify(&c.id,c.paragraphs);
+        let preview=blocks.iter().filter(|b| b["kind"]!="heading").map(block_text).collect::<Vec<_>>().join(" ");
+        let preview=plain(&preview,&[]).split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut brief=json!({"id":c.id,"title":c.title,"revision":rev,"blocks":blocks.iter().map(|b|&b["id"]).collect::<Vec<_>>(),"preview":clip(&preview,120)});
+        if c.meta["documentId"].is_string(){brief["documentId"]=json!(p.id);}
+        brief
+    }).collect();
+    PageIndex {
+        chars: p.content.chars().count(),
+        units: units(&p.content),
+        links: wiki_links(&p.content),
+        chapters,
+    }
+}
+fn documents(books: &[Book], summary_only: bool) -> Vec<Value> {
     let mut out = vec![];
-    for b in books {
+    for b in books.iter().filter(|b| !summary_only || b.legacy) {
         for p in &b.pages {
             let generated = p.source["generatedBy"] == "nexagent-decisions";
             let manual = p.source["actor"] == "owner";
@@ -201,6 +259,9 @@ fn documents(books: &[Book]) -> Vec<Value> {
             }
             if !b.legacy {
                 m["wiki"] = json!({"bookId":b.id,"bookSlug":b.slug,"bookTitle":b.title,"pageSlug":p.slug,"pageOrder":p.page_order,"isIndex":b.is_index(p),"cover":b.cover});
+            }
+            if let Some(c) = &p.catalog {
+                m["catalog"] = json!(c.chapters);
             }
             out.push(m)
         }
@@ -327,8 +388,174 @@ fn arrange(materials: &[Value]) -> (Vec<Group>, HashSet<String>) {
 }
 impl Inventory {
     pub fn render(&self, policy: &dyn Policy) -> Shelf {
+        self.view(policy, false, None)
+    }
+    fn wiki_summary(&self, b: &Book) -> Value {
+        let mut pages = b.pages.iter().collect::<Vec<_>>();
+        pages.sort_by(|a, c| {
+            (!b.is_index(a), a.page_order, a.created_at)
+                .cmp(&(!b.is_index(c), c.page_order, c.created_at))
+                .then_with(|| EN.compare(&a.id, &c.id))
+        });
+        let mut position = None;
+        let mut opened = -1;
+        let mut updated = 0;
+        let mut short = Vec::with_capacity(pages.len());
+        let mut preview = None;
+        let mut document = b.project_key.is_none();
+        for p in pages {
+            let index;
+            let c = if let Some(v) = &p.catalog {
+                &v.chapters[0]
+            } else {
+                index = page_index(b, p);
+                &index.chapters[0]
+            };
+            let read = self.readings.get(string(&c["id"])).unwrap_or(&Value::Null);
+            let generated = p.source["generatedBy"] == "nexagent-decisions";
+            document &= !generated && p.source["origin"] != "nexagent-decisions";
+            let contributor = if generated {
+                Some("NexAgent")
+            } else if p.source["actor"] == "owner" {
+                None
+            } else {
+                p.writer.as_deref().or(b.bot_name.as_deref())
+            };
+            let mut brief = json!({"id":c["id"],"title":p.title,"updatedAt":p.updated_at,"revision":c["revision"],"saved":read["saved"]==true,"unread":self.initialized && read["seen_revision"]!=c["revision"],"contributors":contributor.into_iter().collect::<Vec<_>>(),"documentId":p.id,"pageSlug":p.slug,"version":p.version});
+            if !p.summary.is_empty() {
+                brief["summary"] = json!(p.summary)
+            }
+            if b.is_index(p) {
+                brief["isIndex"] = json!(true)
+            }
+            if read["position_block"].is_string() && number(&read["opened_at"]) > opened {
+                opened = number(&read["opened_at"]);
+                let ids = array(&c["blocks"]);
+                let found = ids.contains(&read["position_block"]);
+                position = Some(
+                    json!({"chapterId":c["id"],"blockId":if found{string(&read["position_block"])}else{ids.first().map_or("",string)},"offset":if found{read["position_offset"].clone()}else{json!(0)}}),
+                );
+            }
+            if b.pages.len() == 1 && !string(&c["preview"]).is_empty() {
+                preview = Some(c["preview"].clone())
+            }
+            updated = updated.max(p.updated_at);
+            short.push(brief);
+        }
+        let rev = self.book_revision(&b.id, &b.title, &short);
+        let mut summary = json!({"id":b.id,"title":b.title,"cover":b.cover.as_deref().filter(|s|cover_valid(s)).unwrap_or_else(||cover(&b.title,&b.id)),"scope":b.scope,"revision":rev,"updatedAt":updated});
+        if let Some(v) = position {
+            summary["position"] = v
+        }
+        summary["chapters"] = Value::Array(short);
+        summary["bookSlug"] = json!(b.slug);
+        summary["wikiBook"] = json!(true);
+        summary["editable"] = json!(true);
+        summary["kind"] = json!(if document { "document" } else { "memory" });
+        if document && let Some(p) = preview {
+            summary["preview"] = p
+        }
+        summary
+    }
+    fn book_revision(&self, id: &str, title: &str, short: &[Value]) -> String {
+        anchor(json!([
+            id,
+            title,
+            short
+                .iter()
+                .map(|b| json!([
+                    b["id"],
+                    b["title"],
+                    b["revision"],
+                    b["version"],
+                    b["updatedAt"],
+                    b["contributors"],
+                    self.drafts
+                        .get(string(&b["id"]))
+                        .map(|(f, d)| anchor(json!([f, d])))
+                ]))
+                .collect::<Vec<_>>()
+        ]))
+    }
+    /// The shelf's synthetic key for a standalone document differs from
+    /// its wiki identifier. Do not fetch every standalone body to resolve it.
+    pub fn matches_book(b: &Book, id: &str) -> bool {
+        if !b.legacy {
+            return b.id == id;
+        }
+        let item = format!("document:{}", b.id);
+        let bound = match b.scope.as_str() {
+            "restricted" => item.clone(),
+            "bot" => format!("bot:{}", b.bot_id.as_deref().unwrap_or_default()),
+            _ => "workspace".into(),
+        };
+        anchor(json!(["book", bound, item])) == id
+    }
+    pub fn collected(&self) -> Value {
+        let mut items=self.source.materials.iter().filter(|m|matches!(string(&m["item"]["kind"]),"topic"|"fact"|"experience"))
+            .map(|m|{let item=&m["item"];json!({"id":item["id"],"title":if item["scope"]=="restricted"{json!("受限内容")}else{item["title"].clone()},"source":m["contributor"],"updatedAt":item["updatedAt"]})}).collect::<Vec<_>>();
+        for b in &self.books {
+            items.extend(b.pages.iter().filter(|p|p.matter.is_some()).map(|p|json!({"id":format!("document:{}",p.id),"title":if b.scope=="restricted"{"受限内容"}else{&p.title},"source":"编程会话","updatedAt":p.updated_at})));
+        }
+        items.sort_by(|a, b| {
+            number(&b["updatedAt"])
+                .cmp(&number(&a["updatedAt"]))
+                .then_with(|| EN.compare(string(&a["id"]), string(&b["id"])))
+        });
+        let total = items.len();
+        items.truncate(3);
+        json!({"total":total,"items":items})
+    }
+    pub fn catalog(&self, policy: &dyn Policy) -> Value {
+        self.view(policy, true, None).shelf
+    }
+    pub fn reading_view(&self, policy: &dyn Policy, request: &Value) -> Shelf {
+        let mut s = self.view(policy, true, None);
+        let mut block_ids = HashMap::new();
+        for b in &self.books {
+            for p in &b.pages {
+                if let Some(meta) = &p.catalog {
+                    for c in &meta.chapters {
+                        block_ids.insert(string(&c["id"]), array(&c["blocks"]));
+                    }
+                }
+            }
+        }
+        for b in array(&s.shelf["books"]) {
+            if request.get("initialize").is_none() && b["id"] != request["bookId"] {
+                continue;
+            }
+            let mut chapters = vec![];
+            for c in array(&b["chapters"]) {
+                if request.get("initialize").is_none() && c["id"] != request["chapterId"] {
+                    continue;
+                }
+                let Some(ids) = block_ids.get(string(&c["id"])) else {
+                    continue;
+                };
+                let blocks = ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>();
+                chapters.push(json!({"id":c["id"],"revision":c["revision"],"blocks":blocks}));
+            }
+            if !chapters.is_empty() {
+                if let Some(v) = s.views.iter_mut().find(|v| v["book"]["id"] == b["id"]) {
+                    v["book"]["chapters"]
+                        .as_array_mut()
+                        .unwrap()
+                        .extend(chapters);
+                } else {
+                    s.views
+                        .push(json!({"book":{"id":b["id"],"chapters":chapters}}))
+                }
+            }
+        }
+        s
+    }
+    pub fn render_book(&self, policy: &dyn Policy, id: &str) -> Shelf {
+        self.view(policy, false, Some(id))
+    }
+    fn view(&self, policy: &dyn Policy, summary_only: bool, target: Option<&str>) -> Shelf {
         let mut materials = self.source.materials.clone();
-        let mut docs = documents(&self.books);
+        let mut docs = documents(&self.books, summary_only);
         if let Some(bot) = &self.source.compose_bot {
             for m in &mut docs {
                 if m["item"]["origin"] == "nexagent" && m["item"]["scope"] == "workspace" {
@@ -366,12 +593,25 @@ impl Inventory {
             loose,
             views: vec![],
             shelf: Value::Null,
-            entries: super::feed::entries(self, &materials),
+            entries: if summary_only || target.is_some() {
+                vec![]
+            } else {
+                super::feed::entries(self, &materials)
+            },
             chapters: vec![],
             saved_changes: vec![],
         };
         let mut summaries = vec![];
+        let by_id = self
+            .books
+            .iter()
+            .filter(|b| !b.legacy)
+            .map(|b| (b.id.as_str(), b))
+            .collect::<HashMap<_, _>>();
         for g in &groups {
+            if target.is_some_and(|id| g.info["id"] != id) {
+                continue;
+            }
             let mut book = g.info.clone();
             let id = string(&g.info["id"]);
             let mut sources = IndexMap::new();
@@ -380,8 +620,19 @@ impl Inventory {
             let mut chapters = vec![];
             let mut short = vec![];
             let mut opened = -1;
-            let wiki = self.books.iter().find(|b| b.id == id && !b.legacy);
-            let graph = wiki.map(Book::graph).unwrap_or_default();
+            let wiki = by_id.get(id).copied();
+            let graph = wiki
+                .filter(|_| !summary_only)
+                .map(Book::graph)
+                .unwrap_or_default();
+            let mut outgoing = HashMap::<&str, Vec<_>>::new();
+            let mut incoming = HashMap::<&str, Vec<_>>::new();
+            if let Some(wiki) = wiki {
+                for e in &graph.links {
+                    outgoing.entry(&wiki.pages[e.from].id).or_default().push(e);
+                    incoming.entry(&wiki.pages[e.to].id).or_default().push(e);
+                }
+            }
             let document = wiki.is_none_or(|b| b.project_key.is_none())
                 && g.chapters.iter().all(|c| {
                     c.material["item"]["kind"] == "document"
@@ -406,13 +657,29 @@ impl Inventory {
                     }
                 }
                 let read = self.readings.get(&c.id).unwrap_or(&Value::Null);
-                let rev = revision(&c.id, string(&item["scope"]), &c.paragraphs);
+                if c.meta["catalog"].is_object() && !m["contributor"].is_null() {
+                    names.push(string(&m["contributor"]));
+                }
+                let rev = c.meta["catalog"]["revision"].as_str().map_or_else(
+                    || revision(&c.id, string(&item["scope"]), &c.paragraphs),
+                    String::from,
+                );
                 let unread = self.initialized && read["seen_revision"] != rev;
                 let mut brief = json!({"id":c.id,"title":c.title,"updatedAt":item["updatedAt"],"revision":rev,"saved":read["saved"]==true,"unread":unread,"contributors":names});
                 for k in ["documentId", "pageSlug", "version", "summary", "isIndex"] {
                     if let Some(v) = c.meta.get(k) {
                         brief[k] = v.clone()
                     }
+                }
+                if summary_only && c.meta["catalog"].is_object() {
+                    if read["position_block"].is_string() && number(&read["opened_at"]) > opened {
+                        opened = number(&read["opened_at"]);
+                        let ids = array(&c.meta["catalog"]["blocks"]);
+                        let found = ids.contains(&read["position_block"]);
+                        book["position"] = json!({"chapterId":c.id,"blockId":if found{string(&read["position_block"])}else{ids.first().map_or("",string)},"offset":if found{read["position_offset"].clone()}else{json!(0)}});
+                    }
+                    short.push(brief);
+                    continue;
                 }
                 short.push(brief.clone());
                 let mut ch = brief;
@@ -453,11 +720,9 @@ impl Inventory {
                 if let Some(wiki) = wiki {
                     for (name, back) in [("outLinks", false), ("backLinks", true)] {
                         let mut links = vec![];
-                        for e in &graph.links {
-                            let (from, to) = if back { (e.to, e.from) } else { (e.from, e.to) };
-                            if wiki.pages[from].id != m["documentId"] {
-                                continue;
-                            }
+                        let map = if back { &incoming } else { &outgoing };
+                        for e in map.get(string(&m["documentId"])).into_iter().flatten() {
+                            let to = if back { e.from } else { e.to };
                             let p = &wiki.pages[to];
                             links.push(json!({"bookId":id,"bookSlug":wiki.slug,"chapterId":anchor(json!(["wiki-page",id,p.id])),"pageSlug":p.slug,"title":p.title,"linkText":if e.label.is_empty(){&p.title}else{&e.label}}))
                         }
@@ -469,26 +734,10 @@ impl Inventory {
                 ch["blocks"] = json!(rendered);
                 chapters.push(ch)
             }
-            let block_ids = chapters
-                .iter()
-                .map(|c| {
-                    array(&c["blocks"])
-                        .iter()
-                        .map(|b| json!([b["id"], b["sourceIds"]]))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            let rev = anchor(json!([
-                id,
-                book["title"],
-                g.chapters
-                    .iter()
-                    .map(|c| &c.fingerprint)
-                    .collect::<Vec<_>>(),
-                block_ids,
-                sources.values().collect::<Vec<_>>()
-            ]));
-            let updated = chapters
+            // A revision must be identical on the catalog and full-book paths.
+            // The page revision already covers semantic block content.
+            let rev = self.book_revision(id, string(&book["title"]), &short);
+            let updated = short
                 .iter()
                 .map(|c| number(&c["updatedAt"]))
                 .max()
@@ -521,7 +770,24 @@ impl Inventory {
                     ))
                 }
             }
+            if summary_only
+                && document
+                && g.chapters.len() == 1
+                && let Some(p) = g.chapters[0].meta["catalog"]["preview"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+            {
+                summary["preview"] = json!(p)
+            }
             summaries.push(summary);
+            if summary_only {
+                if !chapters.is_empty() {
+                    result
+                        .views
+                        .push(json!({"book":{"id":id,"chapters":chapters}}))
+                }
+                continue;
+            }
             let content = chapters
                 .iter()
                 .flat_map(|c| array(&c["blocks"]))
@@ -562,7 +828,8 @@ impl Inventory {
             for &key in &citations {
                 if let Some(s) = sources.get(key) {
                     let mut src = (*s).clone();
-                    if book["scope"] != "restricted"
+                    if wiki.is_none()
+                        && book["scope"] != "restricted"
                         && src["origin"] == "user"
                         && let Some(v) = g
                             .chapters
@@ -584,6 +851,15 @@ impl Inventory {
             );
             result.views.push(json!({"book":book,"sources":cited}));
         }
+        if summary_only {
+            summaries.extend(
+                self.books
+                    .iter()
+                    .filter(|b| !b.legacy)
+                    .map(|b| self.wiki_summary(b)),
+            );
+            summaries.sort_by(title_cmp);
+        }
         let revision = anchor(json!([
             enabled,
             self.compose,
@@ -595,7 +871,7 @@ impl Inventory {
                 .collect::<Vec<_>>()
         ]));
         result.shelf = json!({"enabled":enabled,"remindersAvailable":true,"composeEnabled":self.compose,"books":summaries,"pendingCount":pending.len(),"revision":revision});
-        if !self.initialized && !groups.is_empty() {
+        if !self.initialized && !summaries.is_empty() {
             result.shelf["needsBaseline"] = json!(true)
         }
         result.chapters = groups.into_iter().flat_map(|g| g.chapters).collect();

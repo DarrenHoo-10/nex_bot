@@ -269,7 +269,9 @@ impl PgWrite {
             )
             .await?;
         self.library_invalidate(&page.id, false).await?;
-        self.library_chunks(page).await
+        self.library_chunks(page).await?;
+        self.library_cache_pages(b, std::slice::from_ref(page))
+            .await
     }
     pub async fn library_share(
         &mut self,
@@ -285,6 +287,15 @@ impl PgWrite {
                 .change(self, Change::Share { page, level }, "owner", at)
                 .await?;
             self.library_invalidate(&page.id, false).await?;
+            let src = memory.snapshot(self).await?;
+            if let Some(d) = src.documents.iter().find(|d| d.page.id == page.id)
+                && let Some(b) = inv.books.iter().find(|b| {
+                    b.id == d.book_id.as_deref().unwrap_or(&d.page.id) && b.scope == d.scope
+                })
+            {
+                self.library_cache_pages(b, std::slice::from_ref(&d.page))
+                    .await?;
+            }
         }
         Ok(res)
     }

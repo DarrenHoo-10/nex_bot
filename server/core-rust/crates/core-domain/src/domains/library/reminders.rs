@@ -6,7 +6,6 @@ use super::{
 };
 use crate::{legacy_crypto::WorkspaceCipher, legacy_digest::hash};
 use chrono::{DateTime, Timelike};
-use chrono_tz::Tz;
 use indexmap::IndexMap;
 use serde_json::json;
 use std::collections::HashSet;
@@ -15,6 +14,7 @@ const KINDS: [&str; 5] = ["review", "todo", "chapter", "connection", "audit"];
 pub struct Reminders {
     pub version: i64,
     pub state: Value,
+    offsets: Vec<(String, i64, i32)>,
 }
 #[derive(Default)]
 pub struct Inputs {
@@ -50,17 +50,31 @@ pub trait Publisher<T>: Reader<T> {
         at: i64,
     ) -> Reply<'a, bool>;
 }
-fn clock(at: i64, zone: &str) -> Result<(String, u32, String)> {
-    let zone = zone.parse::<Tz>().map_err(|_| error(400, "提醒时区无效"))?;
-    let time = DateTime::from_timestamp_millis(at)
-        .ok_or(CoreError::Invalid)?
-        .with_timezone(&zone);
-    let date = time.date_naive();
-    Ok((
-        date.to_string(),
-        time.hour(),
-        (date + chrono::Days::new(3)).to_string(),
-    ))
+impl Reminders {
+    /// Time-zone data belongs to the same scheduler as routines. An offset
+    /// applies only to this instant. Snoozing uses calendar dates across DST.
+    pub fn set_offset(&mut self, zone: &str, at: i64, seconds: i32) {
+        self.offsets.push((zone.to_owned(), at, seconds));
+    }
+    fn clock(&self, at: i64, zone: &str) -> Result<(String, u32, String)> {
+        let seconds = self
+            .offsets
+            .iter()
+            .find(|(z, t, _)| z == zone && *t == at)
+            .map(|v| v.2)
+            .ok_or_else(|| error(400, "提醒时区无效"))?;
+        let time = DateTime::from_timestamp_millis(at)
+            .ok_or(CoreError::Invalid)?
+            .with_timezone(&chrono::FixedOffset::east_opt(seconds).ok_or(CoreError::Invalid)?);
+        let date = time.date_naive();
+        Ok((
+            date.to_string(),
+            time.hour(),
+            date.checked_add_days(chrono::Days::new(3))
+                .ok_or(CoreError::Invalid)?
+                .to_string(),
+        ))
+    }
 }
 pub(super) fn norm(t: &str) -> String {
     normalize(t)
@@ -122,7 +136,11 @@ impl Reminders {
         if state["marks"].is_null() {
             state["marks"] = json!({})
         }
-        Ok(Self { version, state })
+        Ok(Self {
+            version,
+            state,
+            offsets: Vec::new(),
+        })
     }
     pub fn encode(&self, cipher: &WorkspaceCipher) -> Result<String> {
         let mut state = self.state.clone();
@@ -241,7 +259,7 @@ impl Reminders {
     }
     pub fn view(&self, bots: &[Value], candidates: &[Value], at: i64) -> Result<Value> {
         let mut view = self.state["options"].clone();
-        let (day, _, _) = clock(at, string(&view["timeZone"]))?;
+        let (day, _, _) = self.clock(at, string(&view["timeZone"]))?;
         let mut items = vec![];
         for c in candidates {
             let mark = &self.state["marks"][string(&c["key"])];
@@ -337,7 +355,7 @@ impl Reminders {
                 self.state["options"]["mutedKinds"] = json!(kinds)
             } else {
                 self.state["marks"][k] = match string(action) {
-                    "later" => json!({"later":clock(at,string(&view["timeZone"]))?.2}),
+                    "later" => json!({"later":self.clock(at,string(&view["timeZone"]))?.2}),
                     "reviewed" => json!({"reviewed":at}),
                     _ => json!({"dismissed":true}),
                 }
@@ -354,7 +372,7 @@ impl Reminders {
             {
                 return Err(error(400, "提醒设置无效"));
             }
-            clock(at, string(&body["timeZone"]))?;
+            self.clock(at, string(&body["timeZone"]))?;
             if body["enabled"] == true
                 && !array(&view["bots"])
                     .iter()
@@ -410,7 +428,7 @@ impl Reminders {
         {
             return Ok(None);
         }
-        let (day, hour, _) = clock(at, string(&opts["timeZone"]))?;
+        let (day, hour, _) = self.clock(at, string(&opts["timeZone"]))?;
         Ok((opts["hour"] == hour).then_some(day))
     }
     pub fn can_notify(
@@ -425,7 +443,7 @@ impl Reminders {
         if opts["enabled"] != true || opts["botId"] != bot || last == 0 {
             return Ok(false);
         }
-        let (day, hour, _) = clock(at, string(&opts["timeZone"]))?;
+        let (day, hour, _) = self.clock(at, string(&opts["timeZone"]))?;
         if opts["hour"] != hour
             || self.state["lastDay"] != day
             || source != format!("knowledge-reminder:{day}")
@@ -444,7 +462,7 @@ impl Reminders {
         if o["enabled"] != true {
             return Ok(false);
         }
-        let (day, hour, _) = clock(at, string(&o["timeZone"]))?;
+        let (day, hour, _) = self.clock(at, string(&o["timeZone"]))?;
         Ok(o["hour"] == hour
             && self.state["lastDay"] != day
             && at - number(&self.state["lastAt"]) >= 72000000)
@@ -459,7 +477,7 @@ impl Reminders {
             return Ok(None);
         }
         let o = &self.state["options"];
-        let day = clock(at, string(&o["timeZone"]))?.0;
+        let day = self.clock(at, string(&o["timeZone"]))?.0;
         let elapsed = at - number(&self.state["lastAt"]);
         let quiet = elapsed < 3 * DAY || unread && elapsed < 7 * DAY;
         let mut pending = vec![];

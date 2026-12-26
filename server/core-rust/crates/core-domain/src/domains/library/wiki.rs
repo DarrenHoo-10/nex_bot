@@ -125,6 +125,8 @@ pub struct Page {
     pub slug: String,
     pub summary: String,
     pub content: String,
+    #[serde(skip)]
+    pub catalog: Option<Box<PageIndex>>,
     pub legacy_seq: i64,
     pub access_level: String,
     pub version: i64,
@@ -153,6 +155,13 @@ pub struct Book {
     pub legacy: bool,
     pub pages: Vec<Page>,
 }
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct PageIndex {
+    pub chars: usize,
+    pub units: usize,
+    pub links: Vec<(String, String)>,
+    pub chapters: Vec<Value>,
+}
 pub struct Edge {
     pub from: usize,
     pub to: usize,
@@ -171,7 +180,7 @@ impl Book {
     pub fn summary(&self) -> Value {
         let mut v = json!({"id":self.id,"slug":self.slug,"title":self.title,"description":self.description,
             "scope":self.scope,"cover":self.cover.as_deref().filter(|s|cover_valid(s)),"pageCount":self.pages.len(),
-            "totalChars":self.pages.iter().map(|p|p.content.chars().count()).sum::<usize>(),"version":self.version,
+            "totalChars":self.pages.iter().map(|p|p.catalog.as_ref().map_or_else(||p.content.chars().count(),|c|c.chars)).sum::<usize>(),"version":self.version,
             "updatedAt":self.pages.iter().map(|p|p.updated_at).max().unwrap_or_default()});
         if self.legacy {
             v["legacyDocumentId"] = json!(self.id)
@@ -247,7 +256,11 @@ impl Book {
         }
         for (from, p) in self.pages.iter().enumerate() {
             let mut seen = HashSet::new();
-            for (target, label) in wiki_links(&p.content) {
+            for (target, label) in p
+                .catalog
+                .as_ref()
+                .map_or_else(|| wiki_links(&p.content), |c| c.links.clone())
+            {
                 let key = target.to_lowercase();
                 if let Some(&to) = ids
                     .get(target.as_str())
@@ -269,16 +282,23 @@ impl Book {
         }
         g
     }
-    fn page_summary(&self, i: usize, g: &Graph) -> Value {
+    fn page_summary(&self, i: usize, out: usize, back: usize) -> Value {
         let p = &self.pages[i];
         json!({"id":p.id,"bookId":self.id,"slug":p.slug,"title":p.title,"summary":p.summary,"order":p.page_order,
-            "isIndex":self.is_index(p),"chars":units(&p.content),"version":p.version,"updatedAt":p.updated_at,
-            "outLinkCount":g.links.iter().filter(|e|e.from==i).count(),"backLinkCount":g.links.iter().filter(|e|e.to==i).count()})
+            "isIndex":self.is_index(p),"chars":p.catalog.as_ref().map_or_else(||units(&p.content),|c|c.units),"version":p.version,"updatedAt":p.updated_at,
+            "outLinkCount":out,"backLinkCount":back})
     }
     pub fn toc(&self) -> Value {
         let g = self.graph();
-        let mut pages: Vec<_> = (0..self.pages.len())
-            .map(|i| self.page_summary(i, &g))
+        let mut counts = vec![(0usize, 0usize); self.pages.len()];
+        for e in &g.links {
+            counts[e.from].0 += 1;
+            counts[e.to].1 += 1;
+        }
+        let mut pages: Vec<_> = counts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (out, back))| self.page_summary(i, out, back))
             .collect();
         pages.sort_by_key(|p| p["isIndex"] != true);
         let orphans = pages
@@ -290,7 +310,11 @@ impl Book {
     }
     pub fn detail(&self, i: usize) -> Value {
         let g = self.graph();
-        let mut v = self.page_summary(i, &g);
+        let mut v = self.page_summary(
+            i,
+            g.links.iter().filter(|e| e.from == i).count(),
+            g.links.iter().filter(|e| e.to == i).count(),
+        );
         let p = &self.pages[i];
         let link = |e: &Edge, j: usize| {
             let t = &self.pages[j];

@@ -132,12 +132,18 @@ pub enum Answer {
     Ready(Value),
 }
 pub struct Request<'a> {
+    pub instruction: &'a str,
     pub purpose: &'static str,
     pub key: &'a str,
     pub bot: &'a str,
     pub data: &'a Value,
 }
 pub trait Organizer<T>: Send + Sync {
+    /// The adapter only queues work. Independent external lanes may have
+    /// outstanding requests at the same time. The model lane stays serial.
+    fn organized(&self, lane: &str) -> bool;
+    fn window(&self, bot: &str) -> usize;
+
     fn inbox<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
     fn model<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
     /// D25 supplies visible, sanitized turns ordered by (at, turnId). The
@@ -158,7 +164,31 @@ pub struct Cursor {
     pub covered: (i64, String),
     pub retry: (i64, String),
     pub failures: i64,
+    pub last_success: i64,
     pub limit: usize,
+}
+/// The first outstanding folder per single-project lane runs concurrently.
+/// Ambiguous and unassigned folders wait for all such lanes to finish.
+pub fn lanes(
+    mut queue: Vec<Cursor>,
+    snapshot: &Snapshot,
+    external: bool,
+) -> (Vec<Vec<Cursor>>, Vec<Cursor>) {
+    queue.sort_by_key(|c| c.last_success);
+    let mut lanes = indexmap::IndexMap::<&str, Vec<Cursor>>::new();
+    let mut serial = Vec::new();
+    for c in queue {
+        let lane = snapshot.folder_targets.get(&c.key).and_then(|targets| {
+            let k = targets.first()?;
+            (!k.is_empty() && targets.iter().all(|s| s == k)).then_some(k.as_str())
+        });
+        if external && let Some(k) = lane {
+            lanes.entry(k).or_default().push(c);
+        } else {
+            serial.push(c)
+        }
+    }
+    (lanes.into_values().collect(), serial)
 }
 pub struct Batch {
     pub project: String,
@@ -166,7 +196,7 @@ pub struct Batch {
 }
 impl Batch {
     pub fn end(&self, c: &Cursor) -> Result<(i64, String)> {
-        if self.turns.is_empty() || self.turns.len() > c.limit || self.project.trim().is_empty() {
+        if self.turns.is_empty() || self.turns.len() > c.limit {
             return Err(CoreError::Invalid);
         }
         let mut prev = c.covered.clone();

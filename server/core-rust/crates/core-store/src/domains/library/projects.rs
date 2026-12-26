@@ -159,6 +159,8 @@ impl PgWrite {
                     .bind(wid).bind(old).bind(&new).bind(&to.id).bind(seen.then(||revision(&new,&to.scope,&pass))).bind(seen.then(||json!(after.iter().map(|v|&v["id"]).collect::<Vec<_>>()).to_string())).bind(block).execute(self.connection()).await.map_err(db_error)?;
             }
             src.pages.retain(|v| v.id != p.id);
+            self.library_cache_pages(to, std::slice::from_ref(&page))
+                .await?;
             to.pages.push(page);
         }
         if src
@@ -194,7 +196,6 @@ impl PgWrite {
         body: &Value,
         at: i64,
     ) -> Result<Value> {
-        let s = inv.render(mem);
         let wid = self.context().wid();
         let valid = |key: &str| {
             key == "日常"
@@ -279,7 +280,7 @@ impl PgWrite {
                         .flatten()
                         .map(|v| internal(string(&v["key"])))
                         .collect::<Vec<_>>();
-                    mem.write_memory(self,"project-merge-notes",&json!({"key":key,"into":into,"name":existing.map_or(key,|b|b.title.trim_start_matches("事项 · ")),"cover":existing.and_then(|b|b.cover.as_deref()),"documents":docs,"aliases":aliases})).await?;
+                    mem.write_memory(self,"project-merge-notes",&json!({"key":key,"into":into,"name":existing.map_or(key,|b|b.title.trim_start_matches("事项 · ")),"cover":existing.and_then(|b|b.cover.as_deref()),"documents":docs,"notes":core_domain::domains::library::projects::notes(inv,key,None),"aliases":aliases})).await?;
                     sqlx::query(
                         "UPDATE app.matter_aliases SET target=$3 WHERE wid=$1 AND target=$2",
                     )
@@ -358,6 +359,7 @@ impl PgWrite {
                 .await?;
             return Ok(json!({"ok":true,"id":id}));
         }
+        let s = inv.render(mem);
         let e = s.entry(&body["id"])?;
         let action = op.strip_prefix("memory-").ok_or(CoreError::Invalid)?;
         if action != "done" && !array(&e["can"]).contains(&json!(action)) {
@@ -408,6 +410,8 @@ impl PgWrite {
                 .await?;
             }
             "fix" => {
+                let protected = self.library_protected(mem, p).await?;
+                let p = &protected;
                 let data =
                     matters::manual(string(&body["text"]), Some(p), body["replace"] == true, at)?;
                 let id = self

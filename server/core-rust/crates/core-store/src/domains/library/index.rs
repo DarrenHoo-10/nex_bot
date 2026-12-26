@@ -66,6 +66,7 @@ impl PgWrite {
         let wid = self.context().wid();
         for sql in [
             "DELETE FROM app.library_drafts d USING app.library_inputs i WHERE d.wid=$1 AND i.wid=$1 AND d.chapter_id=i.chapter_id AND i.source='document:'||$2",
+            "DELETE FROM app.library_page_catalog WHERE wid=$1 AND document_id=$2",
             "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=$2",
             "DELETE FROM app.matter_vectors WHERE wid=$1 AND document_id=$2",
         ] {

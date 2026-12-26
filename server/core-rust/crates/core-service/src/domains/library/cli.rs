@@ -33,8 +33,20 @@ fn snapshot(b: &Book, key: &str) -> Result<Value> {
     if !b.legacy && key.is_empty() {
         let mut ids = b.pages.iter().map(|p| &p.id).collect::<Vec<_>>();
         ids.sort();
+        let names = b
+            .pages
+            .iter()
+            .take(5)
+            .map(|p| p.title.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        let sample = if names.is_empty() {
+            String::new()
+        } else {
+            format!("：{names}{}", if b.pages.len() > 5 { "…" } else { "" })
+        };
         Ok(
-            json!({"kind":"book","targetId":b.id,"bookId":b.id,"version":b.version,"pageIds":ids,"title":b.title,"detail":format!("将删除整本知识库「{}」（v{}，含 {} 篇页面）并清理检索索引。",b.title,b.version,b.pages.len())}),
+            json!({"kind":"book","targetId":b.id,"bookId":b.id,"version":b.version,"pageIds":ids,"title":b.title,"detail":format!("将删除整本知识库「{}」（v{}，含 {} 篇页面{sample}）并清理检索索引。",b.title,b.version,b.pages.len())}),
         )
     } else {
         let p = &b.pages[b.resolve(key, false)?];
@@ -47,9 +59,21 @@ fn int(v: &Value, name: &str) -> Result<Option<i64>> {
     if v.is_null() || v == "" {
         return Ok(None);
     }
-    v.as_i64()
-        .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
-        .filter(|n| n.unsigned_abs() <= 9007199254740991)
+    v.as_f64()
+        .or_else(|| {
+            let raw = v.as_str()?.trim();
+            if raw.is_empty() {
+                return Some(0.0);
+            }
+            for (prefix, base) in [("0x", 16), ("0b", 2), ("0o", 8)] {
+                if let Some(digits) = raw.to_lowercase().strip_prefix(prefix) {
+                    return u64::from_str_radix(digits, base).ok().map(|v| v as f64);
+                }
+            }
+            raw.parse().ok()
+        })
+        .filter(|n| n.fract() == 0.0 && n.abs() <= 9007199254740991.0)
+        .map(|n| n as i64)
         .map(Some)
         .ok_or_else(|| error(400, format!("参数 {name} 必须为整数")))
 }
@@ -80,8 +104,38 @@ async fn execute(
     let key = string(&args["book"]).trim();
     let page = string(&args["page"]).trim();
     let query = string(&args["query"]).trim();
-    let inv = svc.inventory(state, call.context).await?;
+    let content = ["body", "content", "text"]
+        .iter()
+        .find_map(|k| args[k].as_str());
+    let title = string(&args["title"]).trim();
+    let usage = match command {
+        "toc" if key.is_empty() => Some("toc <知识库名或slug>"),
+        "read" if key.is_empty() => Some("read <知识库> [页标识]"),
+        "links" if key.is_empty() => Some("links <知识库>"),
+        "create-book" if title.is_empty() => Some(
+            "create-book --title <书名> [--slug <标识>] [--description <简介>] [--file <索引页md>]",
+        ),
+        "create"
+            if key.is_empty()
+                || title.is_empty()
+                || content.is_none_or(|s| s.trim().is_empty()) =>
+        {
+            Some(
+                "create --book <知识库> --title <页标题> --file <md路径> [--slug <页标识>] [--index]",
+            )
+        }
+        "update" if key.is_empty() => {
+            Some("update <知识库> [页标识] --file <md路径> [--version <v>]")
+        }
+        "delete" if key.is_empty() => Some("delete <知识库> [页标识] [--version <v>]"),
+        _ => None,
+    };
+    if let Some(usage) = usage {
+        return Err(error(400, format!("用法: nex kb {usage}")));
+    }
     if command == "list" {
+        let mut tx = state.store()?.read(call.context).await?;
+        let inv = tx.library_catalog(&*svc.reader, &svc.cipher).await?;
         let q = query.to_lowercase();
         let mut books = inv
             .books
@@ -169,14 +223,21 @@ async fn execute(
             result,
         ));
     }
-    if command != "create-book" && key.is_empty() {
-        return Err(error(400, format!("用法: nex kb {command} <知识库>")));
-    }
     if matches!(command, "toc" | "links" | "read") {
-        let b = find_book(&inv.books, key, "")?
-            .ok_or_else(|| error(400, format!("未找到知识库「{key}」")))?;
+        let mut tx = state.store()?.read(call.context).await?;
+        let mut inv = tx.library_catalog(&*svc.reader, &svc.cipher).await?;
+        let id = find_book(&inv.books, key, "")?
+            .ok_or_else(|| error(400, format!("未找到知识库「{key}」")))?
+            .id
+            .clone();
+        let b = inv
+            .books
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or(CoreError::NotFound)?;
         if command == "read" {
             let i = b.resolve(page, false)?;
+            tx.library_load_pages(&*svc.reader, b, i..i + 1).await?;
             let p = &b.pages[i];
             let mut value = b.detail(i);
             let mut lines = vec![format!(
@@ -218,58 +279,7 @@ async fn execute(
             );
             return Ok(done(lines.join("\n"), json!({"page":value})));
         }
-        let mut toc = b.toc();
-        let mut lines = vec![format!(
-            "知识库: 「{}」 ({}) · {} 页 · {} 字",
-            b.title,
-            b.slug,
-            b.pages.len(),
-            toc["book"]["totalChars"]
-        )];
-        if command == "toc" {
-            if !b.description.is_empty() {
-                lines.push(format!("简介: {}", b.description))
-            }
-            for p in array(&toc["pages"]).iter().take(250) {
-                lines.push(format!(
-                    "  - {}{} · {} (v{}, {}字, 出链{}/反链{}) {}",
-                    if p["isIndex"] == true {
-                        "[索引] "
-                    } else {
-                        ""
-                    },
-                    string(&p["slug"]),
-                    string(&p["title"]),
-                    p["version"],
-                    p["chars"],
-                    p["outLinkCount"],
-                    p["backLinkCount"],
-                    string(&p["summary"])
-                ))
-            }
-        }
-        lines.push(format!(
-            "未解析双链: {} 处",
-            array(&toc["brokenLinks"]).len()
-        ));
-        for v in array(&toc["brokenLinks"]).iter().take(50) {
-            lines.push(format!(
-                "  - {} -> [[{}]]",
-                string(&v["fromSlug"]),
-                string(&v["target"])
-            ))
-        }
-        lines.push(format!(
-            "无反链孤立页: {} 页",
-            array(&toc["orphanSlugs"]).len()
-        ));
-        compact(
-            &mut toc,
-            &["pages", "brokenLinks", "orphanSlugs"],
-            250,
-            "truncated",
-        );
-        return Ok(done(lines.join("\n"), json!({"toc":toc})));
+        return Ok(toc_response(b.toc(), command == "links"));
     }
     let op = match command {
         "create-book" => "create-book",
@@ -288,20 +298,31 @@ async fn execute(
             body[k] = args[k].clone()
         }
     }
-    if let Some(s) = ["body", "content", "text"]
-        .iter()
-        .find_map(|k| args[k].as_str())
-    {
+    if let Some(s) = if command == "create-book" {
+        args["body"].as_str().or(args["content"].as_str())
+    } else {
+        content
+    } {
         body[if command == "create-book" {
             "indexContent"
         } else {
             "content"
         }] = json!(s)
     }
-    for (dst, key) in [("order", "order"), ("expectedVersion", "version")] {
-        if let Some(n) = int(args.get(dst).unwrap_or(&args[key]), key)? {
-            body[dst] = json!(n)
-        }
+    if matches!(command, "create" | "update")
+        && let Some(n) = int(&args["order"], "order")?
+    {
+        body["order"] = json!(n)
+    }
+    if matches!(command, "update" | "delete")
+        && let Some(n) = int(
+            args.get("expectedVersion")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&args["version"]),
+            "version",
+        )?
+    {
+        body["expectedVersion"] = json!(n)
     }
     let mut tx = state.store()?.write(call.context, call.fence).await?;
     let current = svc.write(&mut tx).await?;
@@ -345,14 +366,21 @@ async fn execute(
         let mut data = result.http;
         data["title"] = d["title"].clone();
         data["deleted"] = json!(true);
-        return Ok(done(
+        data.as_object_mut().unwrap().remove("ok");
+        let title = string(&d["title"]);
+        let message = if data["kind"] == "book" {
+            format!("已删除知识库「{title}」（含 {} 页）", data["count"])
+        } else {
             format!(
-                "已删除知识库{}「{}」",
-                if data["kind"] == "page" { "页面" } else { "" },
-                string(&d["title"])
-            ),
-            data,
-        ));
+                "已删除知识库页面「{title}」{}",
+                if data["bookDeleted"] == true {
+                    "（末页已删，知识库已一并移除）"
+                } else {
+                    ""
+                }
+            )
+        };
+        return Ok(done(message, data));
     }
     let b = result.book;
     let i = result.page.ok_or(CoreError::Internal)?;
@@ -395,5 +423,105 @@ async fn execute(
             units(&p.content)
         ),
     };
-    Ok(done(message, data))
+    let mut lines = vec![message];
+    lines.extend(
+        array(&data["warnings"])
+            .iter()
+            .map(|w| format!("提示: {}", string(w))),
+    );
+    Ok(done(lines.join("\n"), data))
+}
+
+pub(super) fn toc_response(mut toc: Value, links: bool) -> Value {
+    let b = &toc["book"];
+    let pages = array(&toc["pages"]);
+    let orphans = array(&toc["orphanSlugs"]);
+    let broken = array(&toc["brokenLinks"]);
+    let names = |limit| {
+        orphans
+            .iter()
+            .take(limit)
+            .map(string)
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let link = |v: &Value| format!("{} -> [[{}]]", string(&v["fromSlug"]), string(&v["target"]));
+    let mut lines = vec![];
+    if links {
+        lines.push(format!(
+            "知识库「{}」互链体检：共 {} 页",
+            string(&b["title"]),
+            pages.len()
+        ));
+        lines.push(format!("未解析双链: {} 处", broken.len()));
+        lines.extend(broken.iter().take(50).map(|v| format!("  - {}", link(v))));
+        if broken.len() > 50 {
+            lines.push(format!("  … 其余 {} 处已省略", broken.len() - 50))
+        }
+        let suffix = if orphans.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", names(20))
+        };
+        lines.push(format!("无反链孤立页: {} 页{suffix}", orphans.len()));
+    } else {
+        lines.push(format!(
+            "知识库: 「{}」 ({}) · {} 页 · {} 字",
+            string(&b["title"]),
+            string(&b["slug"]),
+            pages.len(),
+            b["totalChars"]
+        ));
+        if let Some(s) = b["description"].as_str().filter(|s| !s.is_empty()) {
+            lines.push(format!("简介: {s}"))
+        }
+        for p in pages.iter().take(250) {
+            let summary = p["summary"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  - {}{} · {} (v{}, {}字, 出链{}/反链{}){summary}",
+                if p["isIndex"] == true {
+                    "[索引] "
+                } else {
+                    ""
+                },
+                string(&p["slug"]),
+                string(&p["title"]),
+                p["version"],
+                p["chars"],
+                p["outLinkCount"],
+                p["backLinkCount"]
+            ));
+        }
+        if !broken.is_empty() {
+            let suffix = if broken.len() > 30 {
+                format!(" 等 {} 处", broken.len())
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "未解析双链: {}{suffix}",
+                broken
+                    .iter()
+                    .take(30)
+                    .map(link)
+                    .collect::<Vec<_>>()
+                    .join("；")
+            ))
+        }
+        if !orphans.is_empty() {
+            lines.push(format!("无反向引用的孤立页: {}", names(30)))
+        }
+    }
+    compact(
+        &mut toc,
+        &["pages", "brokenLinks", "orphanSlugs"],
+        250,
+        "truncated",
+    );
+    toc.as_object_mut().unwrap().remove("orphanSlugsTotal");
+    done(lines.join("\n"), json!({"toc":toc}))
 }
