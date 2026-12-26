@@ -27,6 +27,7 @@ struct Fake {
     socket: Uuid,
     exec: AtomicUsize,
     replay: AtomicUsize,
+    generation: AtomicUsize,
 }
 impl GrantVerifier for Fake {
     async fn verify(&self, r: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -220,6 +221,26 @@ impl Audit for Fake {
     }
 }
 impl LiveSessions for Fake {
+    fn confirm<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        live: &'a Live,
+        card: calls::Confirmation<'a>,
+        _: &'a Call,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            assert_eq!(ctx.wid(), self.wid);
+            assert_eq!(live.socket, self.socket);
+            assert_eq!(card.tool, "nexbot:memory:confirm");
+            assert_eq!(card.preview.version, 3);
+            assert!(!card.receipt.is_empty());
+            if card.preview.id == "stale" {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                return Ok(true);
+            }
+            Ok(card.preview.id == "visible")
+        })
+    }
     fn lookup<'a>(
         &'a self,
         _: &'a WorkspaceContext,
@@ -228,9 +249,14 @@ impl LiveSessions for Fake {
     ) -> Pending<'a, Option<Live>> {
         Box::pin(async move {
             Ok(Some(Live {
+                group: if key.ends_with(":shared") {
+                    calls::GroupScope::External
+                } else {
+                    calls::GroupScope::Personal
+                },
                 key: key.into(),
                 socket,
-                generation: self.socket,
+                generation: Uuid::from_u128(self.generation.load(Ordering::SeqCst) as u128),
                 stopped: key.ends_with(":closed"),
                 live_in: "background".into(),
                 via: "rpc".into(),
@@ -249,16 +275,35 @@ fn response(id: &str) -> Reply {
     }
 }
 impl Commands for Fake {
+    fn preview<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a Live,
+        req: &'a calls::Request<'_>,
+        _: &'a Call,
+    ) -> Pending<'a, calls::Preview> {
+        Box::pin(async move {
+            Ok(calls::Preview {
+                id: text(&req.args["id"], 100)?.into(),
+                version: 3,
+                summary: "note".into(),
+                detail: "fixture".into(),
+            })
+        })
+    }
     fn execute<'a>(
         &'a self,
         _: &'a WorkspaceContext,
         live: &'a Live,
-        _: &'a calls::Request<'_>,
+        req: &'a calls::Request<'_>,
         id: &'a str,
         _: &'a Call,
     ) -> Pending<'a, Reply> {
         Box::pin(async move {
             assert_eq!(live.key, "a:pi:s");
+            if req.confirmation_tool().is_some() {
+                assert_eq!(req.approved(), Some(("visible", 3)))
+            }
             self.exec.fetch_add(1, Ordering::SeqCst);
             Ok(response(id))
         })
@@ -304,6 +349,7 @@ async fn workspace_routes_and_nex_receipts() {
             wid: db.wid,
             exec: AtomicUsize::default(),
             replay: AtomicUsize::default(),
+            generation: AtomicUsize::new(1),
         });
         let c = call();
         let ctx = fake
@@ -394,8 +440,35 @@ async fn workspace_routes_and_nex_receipts() {
         assert_eq!(dcp::receive(input("a"), &v).await.unwrap()["ok"], false);
         v["ref"] = json!("pi:closed");
         assert_eq!(dcp::receive(input("a"), &v).await.unwrap()["ok"], false);
+        v["ref"] = json!("pi:shared");
+        for (family, command) in [("memory", "recall"), ("kb", "search")] {
+            v["type"] = json!(format!("cli.{family}.call"));
+            v["command"] = json!(command);
+            let reply = dcp::receive(input("a"), &v).await.unwrap();
+            assert_eq!(reply["ok"], false);
+            assert_eq!(
+                reply["error"],
+                "含外部 Bot 的群协作不能访问私人记忆和知识库"
+            );
+        }
+        v["command"] = json!("material");
+        v["ref"] = json!("pi:s");
+        let denied = dcp::receive(input("a"), &v).await.unwrap();
+        assert_eq!(denied["type"], "cli.kb.result");
+        assert_eq!(denied["ok"], false);
         assert_eq!(fake.exec.load(Ordering::SeqCst), 1);
         assert_eq!(fake.replay.load(Ordering::SeqCst), 1);
+        for (name, version, ok) in [
+            ("visible", 2, false),
+            ("denied", 3, false),
+            ("stale", 3, false),
+            ("visible", 3, true),
+        ] {
+            let frame = json!({"type":"cli.memory.call","command":"forget","ref":"pi:s",
+                "callId":format!("{name}-{version}"),"args":{"id":name,"expectedVersion":version}});
+            assert_eq!(dcp::receive(input("a"), &frame).await.unwrap()["ok"], ok);
+        }
+        assert_eq!(fake.exec.load(Ordering::SeqCst), 2);
     }
     isolated(scenario).await
 }

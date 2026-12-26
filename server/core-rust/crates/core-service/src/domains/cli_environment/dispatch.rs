@@ -229,61 +229,6 @@ impl Request<'_> {
         tx.commit().await?;
         store.validate(self.ctx, fence).await
     }
-    async fn wake(&self, dev: &str) -> Result<()> {
-        use crate::domains::devices::Gateway;
-        use core_domain::domains::devices::Auxiliary;
-        use core_store::postgres::Outcome;
-        let gateway = self.state.service::<Gateway>()?;
-        let store = self.state.store()?;
-        let fence = self.write_fence()?;
-        if !gateway
-            .ports
-            .views
-            .wakeable(&mut store.read(self.ctx).await?, dev)
-            .await?
-        {
-            return Ok(());
-        }
-        let mut tx = store.write(self.ctx, fence).await?;
-        let key = tx
-            .device_intent("device.wake", &self.ctx.request_id().to_string(), dev)
-            .await?;
-        let attempt = tx.device_claim(&key).await?;
-        tx.commit().await?;
-        let mut tx = store.write(self.ctx, fence).await?;
-        tx.sending(&attempt).await?;
-        tx.commit().await?;
-        store.validate(self.ctx, fence).await?;
-        let deadline = self
-            .call
-            .deadline
-            .min(Instant::now() + Duration::from_secs(60));
-        let result = timeout_at(
-            deadline,
-            gateway.ports.auxiliary.perform(
-                self.ctx,
-                key.as_str(),
-                Auxiliary::Wake {
-                    device: dev.into(),
-                    wait_ms: 60_000,
-                },
-                self.call,
-            ),
-        )
-        .await;
-        let mut tx = store.write(self.ctx, fence).await?;
-        tx.finish(
-            &attempt,
-            if matches!(result, Ok(Ok(_))) {
-                Outcome::Sent("accepted")
-            } else {
-                Outcome::Unknown
-            },
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
     pub(super) async fn send(&self, route: &str, v: &Value) -> Result<Value> {
         let mut op = Operation::parse(route, v)?;
         let dev = op.device;
@@ -305,7 +250,15 @@ impl Request<'_> {
             )
         {
             // Failure to wake has the same public result as an offline computer.
-            let _ = self.wake(dev).await;
+            let _ = crate::domains::devices::Gateway::wake_for_cli(
+                self.state,
+                self.ctx,
+                self.write_fence()?,
+                &self.ctx.request_id().to_string(),
+                dev,
+                self.call,
+            )
+            .await;
         }
         let link = self.link(dev);
         let store = self.state.store()?;

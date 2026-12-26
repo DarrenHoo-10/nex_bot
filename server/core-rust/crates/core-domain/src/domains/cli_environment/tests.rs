@@ -182,6 +182,7 @@ fn nex_calls_scope_replay_and_connection_generation() {
     assert_ne!(key, calls::Request::parse("b", &msg).unwrap().receipt().0);
     let socket = Uuid::new_v4();
     let live = calls::Live {
+        group: calls::GroupScope::Personal,
         key: "a:pi:s".into(),
         socket,
         generation: Uuid::new_v4(),
@@ -262,4 +263,99 @@ fn terminal_never_restarts_an_unknown_or_unrelated_start() {
     .unwrap()
     .action;
     assert_eq!(action, LaunchAction::Reuse("a:codex:t".into()));
+}
+
+#[test]
+fn nex_wire_commands_match_device_and_typed_provider() {
+    use calls::{Command, Family, Todo};
+    let cases = [
+        (
+            Family::Secret,
+            "secret",
+            "list show request ack reveal material put rename delete",
+        ),
+        (Family::Todo, "todo", "list show get linux.command"),
+        (
+            Family::Memory,
+            "memory",
+            "recall list show create update delete forget embed status",
+        ),
+        (
+            Family::Kb,
+            "kb",
+            "list toc read search create-book create update links delete",
+        ),
+    ];
+    for (family, wire, commands) in cases {
+        for name in commands.split_whitespace() {
+            let frame = json!({"type":format!("cli.{wire}.call"),"ref":"pi:s","callId":"c","command":name,"args":{}});
+            let req = calls::Request::parse("a", &frame).unwrap();
+            assert!(req.allowed());
+            assert_eq!(req.command.family(), family);
+            assert_eq!(req.actor(), "cli-session:a:pi:s");
+            assert_eq!(
+                req.command.wire_name(),
+                if name == "get" { "show" } else { name }
+            );
+            assert_eq!(req.fail("error")["type"], format!("cli.{wire}.result"));
+        }
+    }
+    assert_eq!(
+        Command::parse(Family::Todo, "get"),
+        Some(Command::Todo(Todo::Show))
+    );
+    for (family, name) in [
+        (Family::Memory, "save"),
+        (Family::Secret, "run"),
+        (Family::Memory, "material"),
+        (Family::Kb, "linux.command"),
+        (Family::Todo, "put"),
+    ] {
+        assert!(!family.accepts(name));
+    }
+}
+#[test]
+fn private_commands_require_current_group_and_project() {
+    use calls::{GroupScope, Live, Request};
+    let id = Uuid::new_v4();
+    let live = |group, project: Option<&str>| Live {
+        key: "a:pi:s".into(),
+        socket: id,
+        generation: id,
+        live_in: "background".into(),
+        via: "rpc".into(),
+        stopped: false,
+        started_or_continued: true,
+        group,
+        project: project.map(str::to_owned),
+    };
+    let internal = live(GroupScope::Internal, Some("one"));
+    for (family, command) in [("memory", "recall"), ("memory", "show"), ("kb", "search")] {
+        let frame = json!({"type":format!("cli.{family}.call"),"ref":"pi:s","command":command,"callId":"c","args":{}});
+        let req = Request::parse("a", &frame).unwrap();
+        assert!(internal.still_authorized(&internal, &req));
+        for scope in [GroupScope::External, GroupScope::Deleted] {
+            let now = live(scope, Some("one"));
+            assert!(req.scope_error(&now).is_some());
+            assert!(!now.still_authorized(&internal, &req));
+        }
+        assert!(!live(GroupScope::Internal, Some("two")).still_authorized(&internal, &req));
+    }
+    let mut create = json!({"type":"cli.memory.call","ref":"pi:s","command":"create","callId":"c","args":{"content":"note"}});
+    let none = live(GroupScope::Personal, None);
+    assert!(
+        Request::parse("a", &create)
+            .unwrap()
+            .scope_error(&none)
+            .is_some()
+    );
+    create["args"]["scope"] = json!("workspace");
+    assert!(
+        Request::parse("a", &create)
+            .unwrap()
+            .scope_error(&none)
+            .is_none()
+    );
+    create["args"]["project"] = json!("project");
+    assert!(!Request::parse("a", &create).unwrap().allowed());
 }

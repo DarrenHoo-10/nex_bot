@@ -16,6 +16,26 @@ use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
+// Separate parameterized statements keep the device and repository indexes
+// usable even when PostgreSQL switches a prepared statement to a generic plan.
+macro_rules! alias_listing {
+    ($filter:literal) => {
+        concat!(
+            "SELECT * FROM app.cli_worktree_aliases WHERE wid=$1 ",
+            $filter,
+            " ORDER BY coalesce(last_used_at,created_at) DESC, updated_at DESC,id DESC LIMIT 200"
+        )
+    };
+}
+const ALIASES_ALL: &str = alias_listing!("");
+const ALIASES_DEVICE: &str = alias_listing!("AND device_id=$2");
+const ALIASES_REPO: &str = alias_listing!("AND device_id=$2 AND repo_root_key=$3");
+const ALIAS_PATH: &str =
+    "SELECT * FROM app.cli_worktree_aliases WHERE wid=$1 AND device_id=$2 AND path_key=$3";
+const ACCOUNTS:&str="SELECT jsonb_strip_nulls(jsonb_build_object('id',account_id,'name',name,'engine',engine,'builtIn',built_in,'isDefault',is_default,'sharedHome',shared_home,
+ 'continuationKey',continuation_key,'dirLabel',dir_label,'status',status,'statusDetail',status_detail,'team',team)) AS account,quota_json,api_json
+ FROM app.cli_agent_accounts WHERE wid=$1 AND device_id=$2 ORDER BY engine,is_default DESC,built_in DESC,lower(name),account_id LIMIT 128";
+
 fn alias(r: PgRow) -> Result<Value> {
     let mut row = json!({
  "id":r.try_get::<String,_>("id").map_err(db_error)?,
@@ -39,34 +59,41 @@ impl<M: Send> PgTx<M> {
         dev: Option<&str>,
         root: Option<&str>,
     ) -> Result<Vec<Value>> {
-        if root.is_some() && dev.is_none() {
-            return Err(CoreError::Invalid);
-        }
         let w = self.context().wid();
-        sqlx::query("SELECT * FROM app.cli_worktree_aliases WHERE wid=$1 AND ($2::text IS NULL OR device_id=$2) AND ($3::text IS NULL OR repo_root_key=$3)
- ORDER BY coalesce(last_used_at,created_at) DESC, updated_at DESC,id DESC LIMIT 200")
- .bind(w).bind(dev).bind(root.map(path_key)).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(alias).collect()
+        let query = match (dev, root) {
+            (Some(d), Some(r)) => sqlx::query(ALIASES_REPO).bind(w).bind(d).bind(path_key(r)),
+            (Some(d), None) => sqlx::query(ALIASES_DEVICE).bind(w).bind(d),
+            (None, None) => sqlx::query(ALIASES_ALL).bind(w),
+            (None, Some(_)) => return Err(CoreError::Invalid),
+        };
+        query
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(alias)
+            .collect()
     }
     pub async fn cli_alias(&mut self, dev: &str, path: &str) -> Result<Option<Value>> {
         let w = self.context().wid();
-        sqlx::query(
-            "SELECT * FROM app.cli_worktree_aliases WHERE wid=$1 AND device_id=$2 AND path_key=$3",
-        )
-        .bind(w)
-        .bind(dev)
-        .bind(path_key(path))
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?
-        .map(alias)
-        .transpose()
+        sqlx::query(ALIAS_PATH)
+            .bind(w)
+            .bind(dev)
+            .bind(path_key(path))
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .map(alias)
+            .transpose()
     }
     pub async fn cli_accounts(&mut self, dev: &str) -> Result<Vec<Value>> {
         let w = self.context().wid();
-        let rows=sqlx::query("SELECT jsonb_strip_nulls(jsonb_build_object('id',account_id,'name',name,'engine',engine,'builtIn',built_in,'isDefault',is_default,'sharedHome',shared_home,
- 'continuationKey',continuation_key,'dirLabel',dir_label,'status',status,'statusDetail',status_detail,'team',team)) AS account,quota_json,api_json
- FROM app.cli_agent_accounts WHERE wid=$1 AND device_id=$2 ORDER BY engine,is_default DESC,built_in DESC,lower(name),account_id LIMIT 128")
- .bind(w).bind(dev).fetch_all(self.connection()).await.map_err(db_error)?;
+        let rows = sqlx::query(ACCOUNTS)
+            .bind(w)
+            .bind(dev)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
         rows.into_iter()
             .map(|row| {
                 let mut a: Value = row.try_get("account").map_err(db_error)?;
@@ -167,3 +194,6 @@ impl PgWrite {
 
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
+
+#[cfg(all(test, feature = "test-support"))]
+mod plans;

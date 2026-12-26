@@ -81,17 +81,19 @@ impl Incoming<'_> {
         .await
         .unwrap_or(Ok(false))
     }
-    async fn run(&self, svc: &Services, req: calls::Request<'_>) -> Result<Value> {
+    async fn run(&self, svc: &Services, mut req: calls::Request<'_>) -> Result<Value> {
         let router = self.state.service::<Router>()?;
-        let name = req.family.name();
-        let Some(handler) = router.providers.get(&req.family) else {
+        let family = req.command.family();
+        let name = family.name();
+        let Some(handler) = router.providers.get(&family) else {
             return Ok(req.fail(format!("{name}服务未就绪")));
         };
-        if !self.ready(svc, &router, req.family).await? {
+        if !self.ready(svc, &router, family).await? {
             return Ok(req.unavailable());
         }
         let deny = || Ok(req.fail(format!("只能在 NexBot 启动的活跃会话里使用{name}命令")));
-        let lookup = || router.sessions.lookup(self.ctx, &req.key, self.socket);
+        let session_key = req.key.clone();
+        let lookup = || router.sessions.lookup(self.ctx, &session_key, self.socket);
         let Some(live) = lookup()
             .await?
             .filter(|live| live.allows(&req.key, self.socket))
@@ -100,6 +102,9 @@ impl Incoming<'_> {
         };
         if !req.allowed() {
             return Ok(req.fail(format!("{name}命令或范围无效")));
+        }
+        if let Some(message) = req.scope_error(&live) {
+            return Ok(req.fail(message));
         }
         let (key, hash) = req.receipt();
         let store = self.state.store()?;
@@ -113,9 +118,10 @@ impl Incoming<'_> {
         };
         tx.commit().await?;
         self.ensure_current(svc)?;
-        if lookup().await?.is_none_or(|again| {
-            !again.allows(&req.key, self.socket) || again.generation != live.generation
-        }) {
+        if lookup()
+            .await?
+            .is_none_or(|again| !again.still_authorized(&live, &req))
+        {
             return deny();
         }
         let result = match old {
@@ -124,7 +130,45 @@ impl Incoming<'_> {
                     .replay(self.ctx, &live, &req, &receipt, self.call)
                     .await
             }
-            None => handler.execute(self.ctx, &live, &req, &id, self.call).await,
+            None => {
+                if req.confirmation_tool().is_some() {
+                    let decision = req
+                        .confirm(
+                            self.ctx,
+                            &live,
+                            &id,
+                            handler.as_ref(),
+                            router.sessions.as_ref(),
+                            self.call,
+                        )
+                        .await;
+                    if let Err(err) = decision {
+                        return Ok(req.fail(match err {
+                            CoreError::Conflict => "目标版本已变化，请刷新后重试",
+                            CoreError::Forbidden | CoreError::Timeout => {
+                                "用户拒绝或审批超时，未执行操作"
+                            }
+                            _ => "无法发起确认卡片，请确认当前会话在线",
+                        }));
+                    }
+                    // A human can take minutes to respond. Do not hold a DB
+                    // transaction or assume the pre-approval session is live.
+                    self.ensure_current(svc)?;
+                    store
+                        .read(self.ctx)
+                        .await?
+                        .cli_environment_link(self.device, self.socket)
+                        .await?;
+                    if lookup()
+                        .await?
+                        .is_none_or(|again| !again.still_authorized(&live, &req))
+                    {
+                        return Ok(req.fail("会话或设备连接已中断，已取消操作"));
+                    }
+                    self.ensure_current(svc)?;
+                }
+                handler.execute(self.ctx, &live, &req, &id, self.call).await
+            }
         };
         let Ok(mut result) = result else {
             return Ok(req.fail(format!("{name}命令处理失败")));
@@ -136,9 +180,10 @@ impl Incoming<'_> {
                 .await?
                 .cli_environment_link(self.device, self.socket)
                 .await?;
-            if lookup().await?.is_none_or(|again| {
-                !again.allows(&req.key, self.socket) || again.generation != live.generation
-            }) {
+            if lookup()
+                .await?
+                .is_none_or(|again| !again.still_authorized(&live, &req))
+            {
                 return Ok((false, req.fail(format!("会话已结束，拒绝返回{name}结果"))));
             }
             let Ok(response) = req.response(&result) else {
@@ -210,7 +255,18 @@ pub async fn receive(input: Incoming<'_>, v: &Value) -> Result<Value> {
                     .publish(ctx.wid(), dev, json!({"type":t,"flow":flow}));
             }
         }
-        _ => return input.run(&svc, calls::Request::parse(dev, v)?).await,
+        _ => {
+            let req = match calls::Request::parse(dev, v) {
+                Ok(req) => req,
+                Err(_) => {
+                    let id = text(&v["callId"], 64)?;
+                    return Ok(
+                        json!({"type":t.replace(".call",".result"),"callId":id,"ok":false,"error":"命令或参数无效"}),
+                    );
+                }
+            };
+            return input.run(&svc, req).await;
+        }
     }
     Ok(Value::Null)
 }

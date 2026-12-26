@@ -7,6 +7,23 @@ use core_domain::domains::cli_environment::{Operation, accounts::terminal};
 
 const EFFECT: &str = "device.cli_environment";
 
+pub(super) const FLOW_VISIBLE: &str = "SELECT EXISTS(SELECT 1 FROM app.cli_environment_flows WHERE wid=$1 AND device_id=$2 AND flow_id=$3 AND actor=$4 AND socket=$5 AND expires_at>$6 AND NOT closed)";
+pub(super) const CANCEL_FLOW: &str = "UPDATE app.cli_environment_flows SET closed=true
+                 WHERE wid=$1 AND device_id=$2 AND flow_id=$3 AND actor=$4
+                   AND ($5::uuid IS NULL OR socket=$5) AND NOT closed";
+pub(super) const SUPERSEDE: &str = "UPDATE app.cli_environment_flows SET closed=true
+                         WHERE wid=$1 AND device_id=$2 AND account_id=$3 AND flow_id<>$4
+                           AND NOT closed AND NOT terminal";
+pub(super) const DUE: &str = "SELECT op_id,device_id,socket,op,engine FROM app.cli_environment_ops WHERE wid=$1 AND state IN ('sending','unknown') AND due_at<=$2 ORDER BY due_at,op_id LIMIT 32";
+// Materialize just the bounded key set. IN (SELECT ...) can instead hash
+// the candidates and scan every operation in the workspace for the delete.
+pub(super) const PRUNE: &str = "DELETE FROM app.cli_environment_ops
+ WHERE wid=$1 AND op_id=ANY(ARRAY(
+    SELECT op_id FROM app.cli_environment_ops
+    WHERE wid=$1 AND state IN ('succeeded','failed') AND finished_at<$2
+    ORDER BY finished_at,op_id LIMIT 200 FOR UPDATE SKIP LOCKED
+ ))";
+
 pub struct Receipt {
     pub source: Uuid,
     pub device: String,
@@ -23,15 +40,36 @@ pub struct Flow<'a> {
 impl<M: Send> PgTx<M> {
     pub async fn cli_visible_flow(&mut self, f: &Flow<'_>) -> Result<bool> {
         let w = self.context().wid();
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app.cli_environment_flows WHERE wid=$1 AND device_id=$2 AND flow_id=$3 AND actor=$4 AND socket=$5 AND expires_at>$6 AND NOT closed)")
- .bind(w).bind(f.device).bind(f.id).bind(f.actor).bind(f.socket).bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar(FLOW_VISIBLE)
+            .bind(w)
+            .bind(f.device)
+            .bind(f.id)
+            .bind(f.actor)
+            .bind(f.socket)
+            .bind(now_ms())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
     }
     pub async fn cli_unresolved(&mut self, now: i64) -> Result<Vec<Receipt>> {
         let w = self.context().wid();
-        sqlx::query("SELECT op_id,device_id,socket,op,engine FROM app.cli_environment_ops WHERE wid=$1 AND state IN ('sending','unknown') AND due_at<=$2 ORDER BY due_at,op_id LIMIT 32")
- .bind(w).bind(now).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(|r|Ok(Receipt{
- source:r.try_get("op_id").map_err(db_error)?,device:r.try_get("device_id").map_err(db_error)?,socket:r.try_get("socket").map_err(db_error)?,
- name:r.try_get("op").map_err(db_error)?,engine:r.try_get("engine").map_err(db_error)?})).collect()
+        sqlx::query(DUE)
+            .bind(w)
+            .bind(now)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|r| {
+                Ok(Receipt {
+                    source: r.try_get("op_id").map_err(db_error)?,
+                    device: r.try_get("device_id").map_err(db_error)?,
+                    socket: r.try_get("socket").map_err(db_error)?,
+                    name: r.try_get("op").map_err(db_error)?,
+                    engine: r.try_get("engine").map_err(db_error)?,
+                })
+            })
+            .collect()
     }
 }
 impl PgWrite {
@@ -54,9 +92,7 @@ impl PgWrite {
             .bind(w).bind(f.device).bind(f.id).bind(f.actor).bind(f.socket).bind(now),
             // Invalidate locally even when the original device dropped.
             "auth_cancel" => sqlx::query(
-                "UPDATE app.cli_environment_flows SET closed=true
-                 WHERE wid=$1 AND device_id=$2 AND flow_id=$3 AND actor=$4
-                   AND ($5::uuid IS NULL OR socket=$5) AND NOT closed"
+                CANCEL_FLOW
             )
             .bind(w).bind(f.device).bind(f.id).bind(f.actor)
             .bind((!f.socket.is_nil()).then_some(f.socket)),
@@ -73,18 +109,14 @@ impl PgWrite {
         if op == "auth_start" {
             // The caller holds the workflow lock. Supersede the previous
             // challenge only after the replacement ID was reserved.
-            sqlx::query(
-                "UPDATE app.cli_environment_flows SET closed=true
-                         WHERE wid=$1 AND device_id=$2 AND account_id=$3 AND flow_id<>$4
-                           AND NOT closed AND NOT terminal",
-            )
-            .bind(w)
-            .bind(f.device)
-            .bind(args["accountId"].as_str())
-            .bind(f.id)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+            sqlx::query(SUPERSEDE)
+                .bind(w)
+                .bind(f.device)
+                .bind(args["accountId"].as_str())
+                .bind(f.id)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
         }
         Ok(())
     }
@@ -214,8 +246,13 @@ impl PgWrite {
     }
     pub async fn cli_prune(&mut self, now: i64) -> Result<bool> {
         let w = self.context().wid();
-        let n=sqlx::query("DELETE FROM app.cli_environment_ops WHERE wid=$1 AND op_id IN (SELECT op_id FROM app.cli_environment_ops WHERE wid=$1 AND state IN ('succeeded','failed') AND finished_at<$2 ORDER BY finished_at,op_id LIMIT 200)")
- .bind(w).bind(now-7*86_400_000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let n = sqlx::query(PRUNE)
+            .bind(w)
+            .bind(now - 7 * 86_400_000)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
         Ok(n == 200)
     }
 }
