@@ -19,6 +19,7 @@ pub enum Reservation {
 pub enum Outcome {
     Sent(Option<String>),
     Rejected,
+    NotSent,
     Unknown,
 }
 const ORIGIN: &str = "SELECT to_jsonb(o)-'wid' FROM app.personal_wecom_task_origins o WHERE o.wid=$1 AND o.task_id=$2";
@@ -96,7 +97,7 @@ impl<M: Send> PgTx<M> {
         LEFT JOIN app.personal_wecom_task_origins o ON o.wid=m.wid AND o.task_id=m.task_id
         WHERE m.wid=$1 AND (m.created_ms,m.legacy_seq)>($3,$4) AND m.deleted_ms IS NULL AND m.role IN ('assistant','system')
         AND ((o.connector_id=w.connector_id AND o.receiver_generation=w.receiver_generation AND ((m.role='assistant' AND m.kind='message' AND m.source_key LIKE 'answer:%') OR (m.role='system' AND m.kind='error'))) OR j.id IS NOT NULL)
-        AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=m.wid AND x.answer_id=m.id AND (x.state IN ('unknown','sending') OR (x.state='retry' AND x.retry_at>$5) OR (x.state='sent' AND x.source_key='answer:'||m.id)))
+        AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=m.wid AND x.answer_id=m.id AND (x.state IN ('unknown','sending','closed') OR (x.state='retry' AND x.retry_at>$5) OR (x.state='sent' AND x.source_key='answer:'||m.id)))
         ORDER BY m.created_ms,m.legacy_seq LIMIT 32",id,after.0,after.1,now()))
     }
     pub async fn wecom_pending(&mut self, after: &str) -> Result<Vec<Value>> {
@@ -303,7 +304,19 @@ impl PgWrite {
         Ok(o)
     }
     pub async fn wecom_card(&mut self, r: &Receiver, user: &str, id: &str) -> Result<()> {
-        one!(self,"SELECT to_jsonb(source_key) FROM app.personal_wecom_outbound WHERE wid=$1 AND source_key=$2 AND wecom_bot_id=$3 AND chat_id=$4 AND actionable AND state<>'retry' AND (receiver_generation IS NULL OR receiver_generation=$5)",format!("approval:{id}"),&r.account,user,r.generation).ok_or(CoreError::Forbidden)?;
+        one!(self,"SELECT to_jsonb(source_key) FROM app.personal_wecom_outbound WHERE wid=$1 AND source_key=$2 AND wecom_bot_id=$3 AND chat_id=$4 AND actionable AND state IN ('sent','unknown','sending') AND (receiver_generation IS NULL OR receiver_generation=$5)",format!("approval:{id}"),&r.account,user,r.generation).ok_or(CoreError::Forbidden)?;
+        // A validated click proves this card reached its intended owner.
+        // The caller commits this acknowledgement with the decision.
+        run!(
+            self,
+            "UPDATE app.personal_wecom_outbound SET state='sent'
+                   WHERE wid=$1 AND source_key=$2 AND wecom_bot_id=$3 AND chat_id=$4
+                     AND actionable AND state='unknown' AND receiver_generation=$5",
+            format!("approval:{id}"),
+            &r.account,
+            user,
+            r.generation
+        );
         Ok(())
     }
     pub async fn wecom_reserve(&mut self, r: &Receiver, send: Outgoing<'_>) -> Result<Reservation> {
@@ -323,13 +336,14 @@ impl PgWrite {
     ) -> Result<()> {
         let epoch = self.fence().epoch() as i64;
         let (state, message, at) = match outcome {
+            Outcome::NotSent => ("retry", None, Some(now())),
             Outcome::Sent(m) => ("sent", m, None),
             Outcome::Rejected => ("retry", None, Some(now() + 60000)),
             Outcome::Unknown => ("unknown", None, None),
         };
         if run!(
             self,
-            "UPDATE app.personal_wecom_outbound SET state=$5,message_id=$6,retry_at=$7 WHERE wid=$1 AND source_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND state='sending'",
+            "UPDATE app.personal_wecom_outbound SET state=$5,message_id=$6,retry_at=$7 WHERE wid=$1 AND source_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND (state='sending' OR (state='unknown' AND $5 IN ('sent','retry')))",
             key,
             attempt,
             epoch,

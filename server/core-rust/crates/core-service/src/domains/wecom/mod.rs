@@ -111,30 +111,54 @@ async fn change(
     if new && optional(&d["secret"], 512)?.is_empty() {
         return Err(invalid("请输入 Secret").into());
     }
-    let claim = new || op == "toggle" && d["enabled"] == true;
-    if claim {
-        api.registry
-            .update(ctx.wid(), "claim", account, &id)
-            .await?
+    if new {
+        let mut tx = db.write(&ctx, &fence).await?;
+        if tx.wecom_retry_release(account).await? {
+            tx.commit().await?;
+            api.changed.notify_one();
+            return Err(invalid("正在释放旧连接，请稍后重试").into());
+        }
+    } else if op == "toggle" && d["enabled"] == true {
+        // An existing connector needs no new reservation until its worker
+        // actually dials. Never cancel a concurrent worker's ownership.
+        let check = if prev["verified_at"].is_number() {
+            "held"
+        } else {
+            "available"
+        };
+        api.registry.update(ctx.wid(), check, account, &id).await?;
     }
-    let mut tx = db.write(&ctx, &fence).await?;
-    let result = tx
-        .wecom_change(op, &id, &d, &api.key, api.chat.as_ref())
-        .await;
+    let mut committing = false;
+    let result: Result<Value> = async {
+        if new {
+            api.registry
+                .update(ctx.wid(), "claim", account, &id)
+                .await?;
+        }
+        let mut tx = db.write(&ctx, &fence).await?;
+        let value = tx
+            .wecom_change(op, &id, &d, &api.key, api.chat.as_ref())
+            .await?;
+        committing = true;
+        tx.commit().await?;
+        Ok(value)
+    }
+    .await;
     let value = match result {
-        Ok(v) => v,
+        Ok(value) => value,
         Err(e) => {
-            drop(tx);
-            if new {
-                let _ = api
-                    .registry
-                    .update(ctx.wid(), "release", account, &id)
-                    .await;
+            if new && !committing {
+                // The fresh UUID belongs only to this request. A lost commit
+                // reply must not release an already verified connection.
+                let _ = timeout(
+                    Duration::from_secs(5),
+                    api.registry.update(ctx.wid(), "cancel", account, &id),
+                )
+                .await;
             }
             return Err(e.into());
         }
     };
-    tx.commit().await?;
     api.changed.notify_one();
     // Deletion enqueues a durable release. Only the supervisor knows
     // when the socket and all of its in-flight work have been dropped.
@@ -211,9 +235,16 @@ impl Channel {
                 auth = 0;
                 let (out, requests) = mpsc::channel(32);
                 let (events, input) = mpsc::channel(512);
+                let process = self.process(input, out);
+                tokio::pin!(process);
                 tokio::select! {
-                    result=transport::pump(socket,events,requests)=>result,
-                    result=self.process(input,out)=>result
+                    result=transport::pump(socket,events,requests)=>{
+                        // Dropping the pump closes queued requests. Allow a
+                        // pending receipt to record whether writing started.
+                        let _=timeout(Duration::from_secs(5),process).await;
+                        result
+                    },
+                    result=&mut process=>result
                 }
             }
             .await;
@@ -266,12 +297,8 @@ async fn supervise(run: jobs::Run) -> Result<Option<Instant>> {
             for row in &page {
                 cursor = s(&row["connector_id"]).into();
                 let r = Receiver::from_row(row)?;
-                // A disabled but verified BotID remains occupied after cutover.
-                if recover && row["verified_at"].is_number() {
-                    api.registry
-                        .update(run.context.wid(), "held", &r.account, &r.id)
-                        .await?;
-                }
+                // Verified registrations are seeded by G even when disabled.
+                // Each worker checks its own registration before every dial.
                 if row["enabled"] != true {
                     continue;
                 }
@@ -326,29 +353,6 @@ async fn supervise(run: jobs::Run) -> Result<Option<Instant>> {
             stopping.remove(&id);
         }
         while workers.try_join_next().is_some() {}
-        let through = now();
-        loop {
-            let batch = db.read(&run.context).await?.wecom_releases(through).await?;
-            for (id, bot) in &batch {
-                // A delete can commit between reading the desired page and
-                // reading releases. Retire that worker on the next iteration.
-                let acknowledged = !desired.contains_key(id)
-                    && matches!(
-                        timeout(
-                            Duration::from_secs(5),
-                            api.registry.update(run.context.wid(), "release", bot, id)
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    );
-                let mut tx = db.write(&run.context, &run.fence).await?;
-                tx.wecom_release_result(id, bot, acknowledged).await?;
-                tx.commit().await?;
-            }
-            if batch.len() < 32 {
-                break;
-            }
-        }
         if recover {
             return Ok(None);
         }
@@ -363,6 +367,36 @@ async fn supervise(run: jobs::Run) -> Result<Option<Instant>> {
                 };
                 (r, workers.spawn(async move { c.run().await }))
             });
+        }
+        // Do not delay starting other receivers on an offline release.
+        // Bound a whole page by one network timeout, then rescan desired
+        // receivers before the next page to honor concurrent deletions.
+        let batch = db.read(&run.context).await?.wecom_releases(now()).await?;
+        let replies = futures_util::future::join_all(batch.iter().map(|(id, bot)| {
+            let api = &api;
+            let wid = run.context.wid();
+            let stopped = !active.contains_key(id);
+            async move {
+                let acknowledged = stopped
+                    && matches!(
+                        timeout(
+                            Duration::from_secs(5),
+                            api.registry.update(wid, "release", bot, id)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    );
+                (id, bot, acknowledged)
+            }
+        }))
+        .await;
+        for (id, bot, acknowledged) in replies {
+            let mut tx = db.write(&run.context, &run.fence).await?;
+            tx.wecom_release_result(id, bot, acknowledged).await?;
+            tx.commit().await?;
+        }
+        if batch.len() == 32 && !run.stop.is_cancelled() {
+            continue;
         }
         tokio::select! {
             _=run.stop.cancelled()=>{

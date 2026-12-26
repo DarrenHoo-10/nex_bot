@@ -3,14 +3,24 @@ use transport::Output;
 impl Channel {
     pub(super) async fn process(
         &self,
-        mut events: mpsc::Receiver<Value>,
+        mut events: mpsc::Receiver<transport::Event>,
         out: Output,
     ) -> Result<()> {
         let name = self.row().await?["name"].as_str().unwrap_or("").to_string();
         let mut scan = tokio::time::interval(Duration::from_secs(15));
         loop {
             tokio::select! {
-                Some(frame)=events.recv()=>{
+                event=events.recv()=>{
+                    let frame=match event {
+                        Some(transport::Event::Frame(_)) if out.is_closed()=>continue,
+                        Some(transport::Event::Frame(frame))=>frame,
+                        Some(transport::Event::Late(key,attempt,outcome))=>{
+                            let mut tx=self.write().await?;
+                            if tx.wecom_receipt(&key,attempt,outcome).await.is_ok(){tx.commit().await?;}
+                            continue
+                        }
+                        None=>return Ok(())
+                    };
                     match s(&frame["cmd"]){
                         "aibot_msg_callback"=>if let Ok(m)=Incoming::parse(&frame,&self.r.account,&name){let _=self.receive(&out,m).await;},
                         "aibot_event_callback" if frame["body"]["event"]["eventtype"]=="template_card_event"=>{let _=self.click(&out,&frame).await;},
@@ -140,14 +150,17 @@ impl Channel {
             Reservation::Blocked => return Ok(false),
             Reservation::New(a) => a,
         };
-        self.row().await?;
-        let mut outcome = transport::send(out, chat, request, payload).await;
+        let mut outcome = if self.row().await.is_ok() {
+            transport::send(out, chat, request, payload, (key, attempt)).await
+        } else {
+            Outcome::NotSent
+        };
         if !request.is_empty()
             && matches!(outcome, Outcome::Rejected)
             && payload["update"].is_null()
+            && self.row().await.is_ok()
         {
-            self.row().await?;
-            outcome = transport::send(out, chat, "", payload).await
+            outcome = transport::send(out, chat, "", payload, (key, attempt)).await
         }
         let sent = matches!(outcome, Outcome::Sent(_));
         let mut tx = self.write().await?;
@@ -224,6 +237,9 @@ impl Channel {
                 .wecom_answers(&self.r.id, cursor)
                 .await?;
             for row in &rows {
+                if out.is_closed() {
+                    return Ok(());
+                }
                 cursor = (
                     row["time"].as_i64().ok_or(CoreError::Invalid)?,
                     row["pos"].as_i64().ok_or(CoreError::Invalid)?,
@@ -242,6 +258,9 @@ impl Channel {
                 .wecom_pending(&after)
                 .await?;
             for approval in &list {
+                if out.is_closed() {
+                    return Ok(());
+                }
                 after = s(approval).to_string();
                 let _ = self.approval(out, &after).await;
             }

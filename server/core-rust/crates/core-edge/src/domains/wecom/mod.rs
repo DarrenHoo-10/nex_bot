@@ -36,15 +36,20 @@ async fn registry(
         .and_then(|v| uuid::Uuid::parse_str(v).ok())
         .ok_or(CoreError::Forbidden)?;
     let v = &input.value;
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
-    tx.wecom_registry(
-        target,
-        text(&v["action"], 12)?,
-        text(&v["botId"], 128)?,
-        text(&v["connectorId"], 100)?,
-    )
-    .await?;
-    tx.commit().await?;
+    let op = text(&v["action"], 12)?;
+    let bot = text(&v["botId"], 128)?;
+    let connector = text(&v["connectorId"], 100)?;
+    let db = state.store()?;
+    if matches!(op, "held" | "dial" | "available") {
+        db.read(&ctx)
+            .await?
+            .wecom_check_registry(&fence, target, op, bot, connector)
+            .await?;
+    } else {
+        let mut tx = db.write(&ctx, &fence).await?;
+        tx.wecom_registry(target, op, bot, connector).await?;
+        tx.commit().await?;
+    }
     Ok(legacy(LegacyResponse {
         status: 200,
         body: json!({"ok":true}),

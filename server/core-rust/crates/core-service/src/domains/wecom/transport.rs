@@ -9,7 +9,20 @@ use reqwest::Url;
 use std::net::IpAddr;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-pub type Request = (Value, oneshot::Sender<Outcome>);
+use std::sync::atomic::{AtomicBool, Ordering};
+pub struct Request {
+    packet: Value,
+    reply: oneshot::Sender<Outcome>,
+    // Exactly one side can claim a queued request: the socket writer or
+    // the caller cancelling it before the first write.
+    claimed: Arc<AtomicBool>,
+    receipt: (String, Uuid),
+}
+pub enum Event {
+    Frame(Value),
+    Late(String, Uuid, Outcome),
+}
+
 pub type Output = mpsc::Sender<Request>;
 fn rid(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
@@ -29,7 +42,9 @@ pub async fn connect(url: &str, bot: &str, secret: &str) -> Result<Socket> {
             let message=socket.next().await.ok_or(CoreError::Timeout)?.map_err(lost)?;
             if let Message::Text(raw)=message{
                 let v:Value=serde_json::from_str(&raw).map_err(lost)?;
-                if v["headers"]["req_id"]!=id || v["errcode"]!=0{return Err(CoreError::Unauthorized)}
+                if v["headers"]["req_id"]!=id {continue}
+                // A subscription failure alone does not prove expired credentials.
+                if v["errcode"]!=0{return Err(CoreError::Busy)}
                 return Ok(socket)
             }
         }
@@ -37,27 +52,29 @@ pub async fn connect(url: &str, bot: &str, secret: &str) -> Result<Socket> {
 }
 pub async fn pump(
     mut socket: Socket,
-    events: mpsc::Sender<Value>,
+    events: mpsc::Sender<Event>,
     mut requests: mpsc::Receiver<Request>,
 ) -> Result<()> {
     let mut beat = tokio::time::interval(Duration::from_secs(30));
     beat.tick().await;
     let mut missed = 0;
-    let mut pending = HashMap::<String, oneshot::Sender<Outcome>>::new();
+    let mut pending = HashMap::<String, (Instant, Request)>::new();
     loop {
         tokio::select! {
             _=beat.tick()=>{
                 if missed>=2{return Err(CoreError::Timeout)}
                 missed+=1;
-                pending.retain(|_,sender|!sender.is_closed());
+                pending.retain(|_,(at,_)|at.elapsed()<Duration::from_secs(60));
                 socket.send(packet(json!({"cmd":"ping","headers":{"req_id":rid("ping")}}))).await.map_err(lost)?;
             }
-            Some((v,tx))=requests.recv()=>{
-                if tx.is_closed(){continue}
-                let id=s(&v["headers"]["req_id"]).to_owned();
-                if pending.contains_key(&id){let _=tx.send(Outcome::Unknown);continue}
-                pending.insert(id,tx);
-                socket.send(packet(v)).await.map_err(lost)?;
+            Some(mut req)=requests.recv()=>{
+                if req.reply.is_closed(){continue}
+                let id=s(&req.packet["headers"]["req_id"]).to_owned();
+                if pending.contains_key(&id){let _=req.reply.send(Outcome::NotSent);continue}
+                let frame=packet(req.packet.take());
+                if req.claimed.swap(true,Ordering::AcqRel){continue}
+                pending.insert(id,(Instant::now(),req));
+                socket.send(frame).await.map_err(lost)?;
             }
             message=socket.next()=>{
                 match message.ok_or(CoreError::Timeout)?.map_err(lost)?{
@@ -66,11 +83,14 @@ pub async fn pump(
                         let id=s(&frame["headers"]["req_id"]);
                         if frame["body"]["event"]["eventtype"]=="disconnected_event"{return Err(CoreError::Conflict)}
                         match s(&frame["cmd"]){
-                            "aibot_msg_callback"|"aibot_event_callback"=>events.try_send(frame).map_err(|_|CoreError::Busy)?,
+                            "aibot_msg_callback"|"aibot_event_callback"=>events.try_send(Event::Frame(frame)).map_err(|_|CoreError::Busy)?,
                             "" if id.starts_with("ping_") && frame["errcode"]==0=>missed=0,
-                            ""=>if let Some(tx)=pending.remove(id){
+                            ""=>if let Some((_,req))=pending.remove(id){
                                 let ack=match frame["errcode"].as_i64(){Some(0)=>Outcome::Sent(frame["body"]["msgid"].as_str().map(String::from)),Some(_)=>Outcome::Rejected,None=>Outcome::Unknown};
-                                let _=tx.send(ack);
+                                if let Err(ack)=req.reply.send(ack) && !matches!(ack,Outcome::Unknown) {
+                                    let (key,attempt)=req.receipt;
+                                    events.try_send(Event::Late(key,attempt,ack)).map_err(|_|CoreError::Busy)?;
+                                }
                             }
                             _=>()
                         }
@@ -82,7 +102,13 @@ pub async fn pump(
         }
     }
 }
-pub async fn send(out: &Output, chat: &str, request: &str, payload: &Value) -> Outcome {
+pub async fn send(
+    out: &Output,
+    chat: &str,
+    request: &str,
+    payload: &Value,
+    receipt: (&str, Uuid),
+) -> Outcome {
     let passive = !request.is_empty();
     let mut body = if payload["update"].is_object() {
         json!({"response_type":"update_template_card","template_card":payload["update"],"userids":[chat]})
@@ -103,17 +129,21 @@ pub async fn send(out: &Output, chat: &str, request: &str, payload: &Value) -> O
     };
     let id = if passive { request.into() } else { rid(cmd) };
     let (tx, rx) = oneshot::channel();
-    if out
-        .try_send((json!({"cmd":cmd,"headers":{"req_id":id},"body":body}), tx))
-        .is_err()
-    {
-        return Outcome::Unknown;
+    let claimed = Arc::new(AtomicBool::new(false));
+    let req = Request {
+        packet: json!({"cmd":cmd,"headers":{"req_id":id},"body":body}),
+        reply: tx,
+        claimed: claimed.clone(),
+        receipt: (receipt.0.into(), receipt.1),
+    };
+    if out.try_send(req).is_err() {
+        return Outcome::NotSent;
     }
-    timeout(Duration::from_secs(5), rx)
-        .await
-        .ok()
-        .and_then(|v| v.ok())
-        .unwrap_or(Outcome::Unknown)
+    match timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(ack)) => ack,
+        _ if claimed.swap(true, Ordering::AcqRel) => Outcome::Unknown,
+        _ => Outcome::NotSent,
+    }
 }
 fn public(ip: IpAddr) -> bool {
     match ip {
@@ -246,6 +276,47 @@ pub async fn download(file: &Value) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn unsent_queue_can_be_cancelled_but_started_send_is_unknown() {
+        let (out, mut requests) = mpsc::channel(1);
+        let payload = json!({"markdown":"x"});
+        let send_one = || send(&out, "u", "r", &payload, ("part", Uuid::new_v4()));
+        assert!(matches!(send_one().await, Outcome::NotSent));
+        assert!(matches!(send_one().await, Outcome::NotSent));
+        let queued = requests.recv().await.unwrap();
+        assert!(queued.claimed.swap(true, Ordering::AcqRel));
+        let writer = async {
+            let req = requests.recv().await.unwrap();
+            assert!(!req.claimed.swap(true, Ordering::AcqRel));
+            drop(req);
+        };
+        let (outcome, ()) = tokio::join!(send_one(), writer);
+        assert!(matches!(outcome, Outcome::Unknown));
+        drop(requests);
+        assert!(matches!(send_one().await, Outcome::NotSent));
+    }
+    #[tokio::test]
+    async fn subscribe_throttle_is_not_credential_rejection() {
+        let server = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(server.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let frame = ws.next().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            ws.send(packet(json!({"headers":req["headers"],"errcode":429})))
+                .await
+                .unwrap();
+        });
+        assert!(matches!(
+            connect(&url, "fixture", "fixture").await,
+            Err(CoreError::Busy)
+        ));
+        peer.await.unwrap();
+    }
     #[tokio::test]
     async fn socket_ack_and_attachment() {
         use aes::cipher::BlockEncryptMut;
@@ -269,6 +340,11 @@ mod tests {
                 let m = ws.next().await.unwrap().unwrap();
                 let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
                 assert_eq!(v["cmd"], cmd);
+                if cmd == "aibot_subscribe" {
+                    ws.send(packet(json!({"headers":{"req_id":"other"},"errcode":429})))
+                        .await
+                        .unwrap();
+                }
                 ws.send(packet(json!({"headers":v["headers"],"errcode":if cmd=="aibot_respond_msg"{10}else{0}}))).await.unwrap();
             }
             let _ = ws.next().await;
@@ -278,11 +354,25 @@ mod tests {
         let (events, _) = mpsc::channel(8);
         let stream = tokio::spawn(pump(socket, events, requests));
         assert!(matches!(
-            send(&out, "u", "r", &json!({"markdown":"x"})).await,
+            send(
+                &out,
+                "u",
+                "r",
+                &json!({"markdown":"x"}),
+                ("key", Uuid::new_v4())
+            )
+            .await,
             Outcome::Rejected
         ));
         assert!(matches!(
-            send(&out, "u", "", &json!({"markdown":"x"})).await,
+            send(
+                &out,
+                "u",
+                "",
+                &json!({"markdown":"x"}),
+                ("key", Uuid::new_v4())
+            )
+            .await,
             Outcome::Sent(None)
         ));
         stream.abort();

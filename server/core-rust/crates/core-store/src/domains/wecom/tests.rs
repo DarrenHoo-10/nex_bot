@@ -66,10 +66,23 @@ async fn global_registration() {
             (other, db.wid)
         };
         register(winner, "verify").await.unwrap();
+        register(winner, "cancel").await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        read.wecom_check_registry(&fence, winner, "held", "w", "c")
+            .await
+            .unwrap();
+        assert!(
+            read.wecom_check_registry(&fence, loser, "available", "w", "c")
+                .await
+                .is_err()
+        );
+        drop(read);
         register(loser, "release").await.unwrap();
         assert!(register(loser, "claim").await.is_err());
         register(winner, "release").await.unwrap();
         register(loser, "claim").await.unwrap();
+        register(loser, "cancel").await.unwrap();
+        register(winner, "claim").await.unwrap();
     })
     .await
 }
@@ -132,9 +145,21 @@ async fn generation_dedupe_recovery() {
             chat: "u",
             card: false,
         };
+        let Reservation::New(first) = tx.wecom_reserve(&r, send()).await.unwrap() else {
+            panic!()
+        };
+        tx.wecom_receipt("answer:m", first, Outcome::NotSent)
+            .await
+            .unwrap();
         let Reservation::New(attempt) = tx.wecom_reserve(&r, send()).await.unwrap() else {
             panic!("reserve")
         };
+        assert_ne!(attempt, first);
+        assert!(
+            tx.wecom_receipt("answer:m", first, Outcome::Sent(None))
+                .await
+                .is_err()
+        );
         tx.commit().await.unwrap();
         sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
             .bind(db.wid).execute(&db.admin).await.unwrap();
@@ -162,6 +187,31 @@ async fn generation_dedupe_recovery() {
                 .unwrap(),
             "unknown"
         );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let other = || Outgoing {
+            key: "answer:other",
+            answer: Some("other"),
+            chat: "u",
+            card: false,
+        };
+        let Reservation::New(second) = tx.wecom_reserve(&r, other()).await.unwrap() else {
+            panic!()
+        };
+        tx.wecom_receipt("answer:other", second, Outcome::Unknown)
+            .await
+            .unwrap();
+        assert!(matches!(
+            tx.wecom_reserve(&r, other()).await.unwrap(),
+            Reservation::Blocked
+        ));
+        tx.wecom_receipt("answer:other", second, Outcome::Sent(None))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tx.wecom_reserve(&r, other()).await.unwrap(),
+            Reservation::Sent
+        ));
+        tx.commit().await.unwrap();
         db.seed(
             &store,
             &ctx,
@@ -170,6 +220,26 @@ async fn generation_dedupe_recovery() {
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, Value>(
+                "SELECT to_jsonb(reason) FROM app.wecom_closed WHERE attempt=$1"
+            )
+            .bind(attempt)
+            .fetch_optional(tx.connection())
+            .await
+            .unwrap(),
+            Some(json!("replaced"))
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, Value>(
+                "SELECT to_jsonb(state) FROM app.personal_wecom_outbound WHERE attempt_id=$1"
+            )
+            .bind(attempt)
+            .fetch_optional(tx.connection())
+            .await
+            .unwrap(),
+            Some(json!("closed"))
+        );
         let latest = tx.wecom_app("c").await.unwrap();
         assert_eq!(latest["receiver_generation"], 2);
         assert_eq!(latest["version"], 2);
@@ -235,6 +305,45 @@ async fn generation_dedupe_recovery() {
         assert_eq!(releases, [("c".to_string(), "w".to_string())]);
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.wecom_release_result("c", "other", true).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_releases(now())
+                .await
+                .unwrap(),
+            releases
+        );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for i in 0..6 {
+            let before = now();
+            tx.wecom_release_result("c", "w", false).await.unwrap();
+            let due = sqlx::query_scalar::<_, i64>("SELECT due_at FROM app.wecom_releases")
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+            if i < 5 {
+                assert!(due >= before + (15000_i64 << i))
+            } else {
+                assert_eq!(due, i64::MAX)
+            }
+        }
+        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_releases(now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.wecom_retry_release("other").await.unwrap());
+        assert!(tx.wecom_retry_release("w").await.unwrap());
         tx.commit().await.unwrap();
         assert_eq!(
             store

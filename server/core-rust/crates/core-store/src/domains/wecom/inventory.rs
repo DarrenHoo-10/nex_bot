@@ -95,6 +95,26 @@ impl PgWrite {
 }
 
 impl crate::postgres::PgRead {
+    pub async fn wecom_check_registry(
+        &mut self,
+        fence: &core_domain::access::WriteFence,
+        target: Uuid,
+        op: &str,
+        account: &str,
+        id: &str,
+    ) -> Result<()> {
+        one!(
+            self,
+            "SELECT to_jsonb(target_wid) FROM control.wecom_participant
+                   WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3 AND target_wid=$4",
+            fence.cut_id(),
+            fence.cut_epoch() as i64,
+            target
+        )
+        .ok_or(CoreError::Forbidden)?;
+        self.wecom_check_owner(target, op, account, id).await
+    }
+
     pub async fn wecom_inventory_ready(&mut self, cut: Uuid, epoch: u64) -> Result<bool> {
         Ok(one!(self,"SELECT to_jsonb(cut_id) FROM control.wecom_cutover WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3",cut,epoch as i64).is_some())
     }
@@ -113,6 +133,17 @@ impl crate::postgres::PgRead {
 }
 
 impl PgWrite {
+    // A new save is an explicit request to finish a previously abandoned
+    // release. Never bypass the supervisor's receiver shutdown barrier.
+    pub async fn wecom_retry_release(&mut self, bot: &str) -> Result<bool> {
+        Ok(run!(
+            self,
+            "UPDATE app.wecom_releases SET failures=0,due_at=0
+                      WHERE wid=$1 AND wecom_bot_id=$2 AND failures>=6",
+            bot
+        ) > 0)
+    }
+
     pub async fn wecom_release_result(
         &mut self,
         connector: &str,
@@ -129,10 +160,13 @@ impl PgWrite {
         } else {
             run!(
                 self,
-                "UPDATE app.wecom_releases SET due_at=$4 WHERE wid=$1 AND connector_id=$2 AND wecom_bot_id=$3",
+                "UPDATE app.wecom_releases SET failures=failures+1,
+                 due_at=CASE WHEN failures>=5 THEN 9223372036854775807
+                             ELSE $4::bigint+(15000::bigint << failures) END
+                 WHERE wid=$1 AND connector_id=$2 AND wecom_bot_id=$3 AND failures<6",
                 connector,
                 bot,
-                now() + 15000
+                now()
             );
         }
         Ok(())
