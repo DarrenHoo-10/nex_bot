@@ -17,7 +17,75 @@ pub(super) const REARM: &str = "UPDATE app.cli_environment_ops SET checks=0,due_
  AND op_id=ANY(ARRAY(SELECT op_id FROM app.cli_environment_ops WHERE wid=$1 AND device_id=$2
  AND state IN ('sending','unknown') AND checks>=8 ORDER BY op_id LIMIT 64 FOR UPDATE SKIP LOCKED))";
 
+pub(super) const PENDING_HARNESSES: &str =
+    "SELECT jsonb_build_object('opId',op_id,'engine',engine,'operation',op,'checks',checks,
+       'stopped',checks>=8,'createdAt',created_at,'state',state)
+     FROM app.cli_environment_ops WHERE wid=$1 AND device_id=$2
+     AND op IN ('harness_install','harness_upgrade') AND state='unknown' ORDER BY engine";
+
+impl<M: Send> PgTx<M> {
+    pub async fn cli_pending_harnesses(&mut self, dev: &str) -> Result<Vec<Value>> {
+        sqlx::query_scalar(PENDING_HARNESSES)
+            .bind(self.context().wid())
+            .bind(dev)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+}
+
 impl PgWrite {
+    /// Close exactly the operation the owner confirmed. Its outcome remains
+    /// unknown and the old outbox attempt can never be sent again.
+    pub async fn cli_close_harness(
+        &mut self,
+        dev: &str,
+        engine: &str,
+        source: Uuid,
+        actor: &str,
+        audit: &dyn Audit,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        let wid = self.context().wid();
+        let (op, state, code): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT op,state,error_code FROM app.cli_environment_ops
+             WHERE wid=$1 AND device_id=$2 AND engine=$3 AND op_id=$4
+             AND op IN ('harness_install','harness_upgrade') FOR UPDATE",
+        )
+        .bind(wid)
+        .bind(dev)
+        .bind(engine)
+        .bind(source)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::NotFound)?;
+        if state == "failed" && code.as_deref() == Some("closed_unknown") {
+            return Ok(());
+        }
+        if state != "unknown" {
+            return Err(CoreError::Conflict);
+        }
+        let key = operation_key(EFFECT, &source.to_string(), dev)?;
+        let attempt = self
+            .unknown_attempt(&key)
+            .await?
+            .ok_or(CoreError::Conflict)?;
+        self.reconcile(
+            &key,
+            attempt,
+            actor,
+            &format!("closed_unknown:{source}"),
+            Decision::ConfirmedNotExecuted { retry: false },
+        )
+        .await?;
+        sqlx::query("UPDATE app.cli_environment_ops SET state='failed',error_code='closed_unknown',finished_at=$3
+             WHERE wid=$1 AND op_id=$2")
+            .bind(wid).bind(source).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        audit.record(self,"cli.harness_close_unknown","device",dev,
+            json!({"sessionId":actor,"engine":engine,"opId":source,"operation":op,"code":"closed_unknown"})).await
+    }
+
     /// Receive a ready notification only after D25 has finished syncing.
     /// This schedules evidence lookups, never another device operation.
     pub async fn cli_rearm(&mut self, dev: &str, socket: Uuid) -> Result<bool> {
@@ -62,8 +130,8 @@ impl PgWrite {
         registration: Option<(&str, &Recorded)>,
     ) -> Result<bool> {
         let wid = self.context().wid();
-        let Some((checks,name,flow))=sqlx::query_as::<_,(i32,String,Option<String>)>(
-            "SELECT checks,op,flow_id FROM app.cli_environment_ops WHERE wid=$1 AND device_id=$2 AND op_id=$3 AND state IN ('sending','unknown') FOR UPDATE")
+        let Some((checks,name,flow,previous))=sqlx::query_as::<_,(i32,String,Option<String>,String)>(
+            "SELECT checks,op,flow_id,state FROM app.cli_environment_ops WHERE wid=$1 AND device_id=$2 AND op_id=$3 AND state IN ('sending','unknown') FOR UPDATE")
             .bind(wid).bind(dev).bind(source).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(false)};
         let evidence = source.to_string();
         let key = operation_key(EFFECT, &evidence, dev)?;
@@ -118,11 +186,16 @@ impl PgWrite {
         let now = now_ms();
         let (next, error, finished, due, checks) = match decision {
             Resolution::Unavailable => {
-                let count = checks.saturating_add(1);
+                // A transport timeout is not the first background lookup.
+                let count = if previous == "sending" {
+                    0
+                } else {
+                    checks.saturating_add(1).min(8)
+                };
                 let due = if count >= 8 {
                     i64::MAX
                 } else {
-                    now + (30000_i64 << checks.clamp(0, 6))
+                    now + (30000_i64 << count.clamp(0, 6))
                 };
                 ("unknown", Some("unknown"), None, due, count)
             }

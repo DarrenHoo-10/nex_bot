@@ -180,7 +180,8 @@ pub fn result(dev: &str, name: &str, expected: Option<&str>, v: &Value) -> Resul
                     string(s, 0, n)?;
                 }
             }
-            Ok(fields(
+            // An HTTP 200 may still contain a failed process and its entire stderr.
+            let mut summary = fields(
                 v,
                 &[
                     "engine",
@@ -189,10 +190,13 @@ pub fn result(dev: &str, name: &str, expected: Option<&str>, v: &Value) -> Resul
                     "current",
                     "previousVersion",
                     "version",
-                    "error",
-                    "output",
                 ],
-            ))
+            );
+            if v["ok"] == false {
+                summary["error"] =
+                    json!(crate::error::cli_error(Code::Unknown, "升级失败，请重试").message);
+            }
+            Ok(summary)
         }
         "git" => {
             check(matches!(

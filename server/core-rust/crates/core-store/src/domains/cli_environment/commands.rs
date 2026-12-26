@@ -55,6 +55,11 @@ impl PgWrite {
         if req.confirmation_tool().is_some() && req.approved().is_none() {
             return Err(CoreError::Forbidden);
         }
+        if let Some(check) = req.write_check() {
+            self.lock_workflow().await?;
+            check()?;
+            self.check_before_commit(check.clone());
+        }
         let (key, digest) = req.receipt();
         if req.confirmation_tool().is_some() {
             self.cli_lock_decision(&key).await?;
@@ -64,8 +69,16 @@ impl PgWrite {
                 CommandReceipt::Missing => {}
             }
         }
-        self.accept_delivery(RECEIPT_SOURCE, &key, digest, receipt)
-            .await
+        if let Some(check) = req.write_check() {
+            check()?;
+        }
+        let previous = self
+            .accept_delivery(RECEIPT_SOURCE, &key, digest, receipt)
+            .await?;
+        if let Some(check) = req.write_check() {
+            check()?;
+        }
+        Ok(previous)
     }
     pub async fn cli_deny_command(&mut self, req: &Request<'_>) -> Result<()> {
         if req.confirmation_tool().is_none() {

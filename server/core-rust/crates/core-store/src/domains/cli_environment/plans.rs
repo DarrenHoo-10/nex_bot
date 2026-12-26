@@ -130,6 +130,11 @@ async fn scenario(db: Database) {
         Uuid::from_u128(1),
         10000_i64
     );
+    plan!(
+        "pending_harnesses",
+        super::recovery::PENDING_HARNESSES,
+        "d0"
+    );
     plan!("rearm", super::recovery::REARM, "d0", 10000_i64);
     let rearmed: i64 = sqlx::query_scalar("SELECT count(*) FROM app.cli_environment_ops WHERE wid=$1 AND device_id='d0' AND state='unknown' AND checks=0")
         .bind(db.wid).fetch_one(tx.connection()).await.unwrap();

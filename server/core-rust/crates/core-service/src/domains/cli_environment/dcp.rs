@@ -20,37 +20,46 @@ use tokio::{
 
 type Waiting = HashMap<(Uuid, String, Uuid, Family), Weak<Semaphore>>;
 type FlightKey = (Uuid, String);
+#[derive(Clone)]
+enum Wake {
+    Shared(Result<Value>),
+    Replay,
+    Retry,
+}
+enum Delivery {
+    Shared,
+    Once,
+    ReplayOnly,
+    Retry,
+}
 struct Flight {
     digest: RequestHash,
     socket: Uuid,
     generation: Uuid,
     group: calls::GroupScope,
     project: Option<String>,
-    result: watch::Sender<Option<Result<Value>>>,
+    result: watch::Sender<Option<Wake>>,
 }
 struct Leader<'a> {
     active: &'a Mutex<HashMap<FlightKey, Flight>>,
     key: FlightKey,
+    wake: Option<Wake>,
 }
 impl Drop for Leader<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&self.key);
-        }
-    }
-}
-impl Leader<'_> {
-    fn complete(&self, reply: &Result<Value>) {
-        if let Ok(active) = self.active.lock()
-            && let Some(f) = active.get(&self.key)
+        // Retire this flight before waking retries. A cancelled leader simply
+        // closes the channel, so no waiter can infer a rollback from a drop.
+        if let Ok(mut active) = self.active.lock()
+            && let Some(f) = active.remove(&self.key)
+            && let Some(wake) = self.wake.take()
         {
-            f.result.send_replace(Some(reply.clone()));
+            f.result.send_replace(Some(wake));
         }
     }
 }
 enum Role<'a> {
     First(Leader<'a>),
-    Wait(watch::Receiver<Option<Result<Value>>>),
+    Wait(watch::Receiver<Option<Wake>>),
     Mismatch,
     Stale,
 }
@@ -103,7 +112,16 @@ impl Router {
         Ok(Role::First(Leader {
             active: &self.active,
             key,
+            wake: None,
         }))
+    }
+    #[cfg(test)]
+    pub(super) fn has_waiter(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .values()
+            .any(|flight| flight.result.receiver_count() > 0)
     }
     fn queue(&self, w: Uuid, d: &str, socket: Uuid, family: Family) -> Result<Arc<Semaphore>> {
         let mut waiting = self.waiting.lock().map_err(|_| CoreError::Internal)?;
@@ -180,46 +198,82 @@ impl Incoming<'_> {
         }
         if req.command.read_only() {
             return self
-                .dispatch_command(svc, &router, handler.as_ref(), &live, req)
+                .dispatch_command(
+                    svc,
+                    &router,
+                    handler.as_ref(),
+                    &live,
+                    req,
+                    &mut Delivery::Shared,
+                )
                 .await;
         }
-        match router.join(self.ctx.wid(), &req, &live)? {
-            Role::Mismatch => Ok(req.fail("请求编号已用于不同内容")),
-            Role::Stale => Ok(req.fail("会话或设备连接已中断，已取消操作")),
-            Role::First(leader) => {
-                let result = self
-                    .dispatch_command(svc, &router, handler.as_ref(), &live, req)
-                    .await;
-                leader.complete(&result);
-                result
-            }
-            Role::Wait(mut rx) => {
-                // A cancelled leader closes the channel. Never promote a waiter
-                // into a second executor or send a result to a new generation.
-                let mut response = tokio::select! {
-                    _=self.call.cancel.cancelled()=>return Ok(req.fail("命令已取消")),
-                    _=tokio::time::sleep_until(self.call.deadline)=>return Ok(req.fail("等待命令结果超时")),
-                    reply=rx.wait_for(Option::is_some)=>match reply{
-                        Ok(v)=>v.clone().ok_or(CoreError::Internal)??,
-                        Err(_)=>return Ok(req.fail("命令已取消，请重试")),
-                    }
-                };
-                self.ensure_current(svc)?;
-                if lookup()
-                    .await?
-                    .is_none_or(|again| !again.still_authorized(&live, &req))
-                {
-                    return Ok(req.fail("会话或设备连接已中断，已取消操作"));
+        loop {
+            match router.join(self.ctx.wid(), &req, &live)? {
+                Role::Mismatch => return Ok(req.fail("请求编号已用于不同内容")),
+                Role::Stale => return Ok(req.fail("会话已结束，没有执行")),
+                Role::First(mut leader) => {
+                    let mut delivery = if req.command.one_shot() {
+                        Delivery::Once
+                    } else {
+                        Delivery::Shared
+                    };
+                    let result = self
+                        .dispatch_command(svc, &router, handler.as_ref(), &live, req, &mut delivery)
+                        .await;
+                    leader.wake = Some(match delivery {
+                        Delivery::Shared => Wake::Shared(result.clone()),
+                        Delivery::Retry => Wake::Retry,
+                        Delivery::Once | Delivery::ReplayOnly => Wake::Replay,
+                    });
+                    return result;
                 }
-                self.state
-                    .store()?
-                    .read(self.ctx)
-                    .await?
-                    .cli_environment_link(self.device, self.socket)
-                    .await?;
-                self.ensure_current(svc)?;
-                response["callId"] = json!(req.id);
-                Ok(response)
+                Role::Wait(mut rx) => {
+                    let wake = tokio::select! {
+                        _=self.call.cancel.cancelled()=>return Ok(req.fail("命令已取消")),
+                        _=tokio::time::sleep_until(self.call.deadline)=>return Ok(req.fail("等待命令结果超时")),
+                        reply=rx.wait_for(Option::is_some)=>match reply{
+                            Ok(v)=>v.clone().ok_or(CoreError::Internal)?,
+                            Err(_)=>return Ok(req.fail("命令已取消，请重试")),
+                        }
+                    };
+                    self.ensure_current(svc)?;
+                    if lookup()
+                        .await?
+                        .is_none_or(|again| !again.still_authorized(&live, &req))
+                    {
+                        return Ok(req.fail("会话或设备连接已中断，已取消操作"));
+                    }
+                    self.state
+                        .store()?
+                        .read(self.ctx)
+                        .await?
+                        .cli_environment_link(self.device, self.socket)
+                        .await?;
+                    self.ensure_current(svc)?;
+                    match wake {
+                        Wake::Shared(result) => {
+                            let mut response = result?;
+                            response["callId"] = json!(req.id);
+                            return Ok(response);
+                        }
+                        Wake::Replay => {
+                            return self
+                                .dispatch_command(
+                                    svc,
+                                    &router,
+                                    handler.as_ref(),
+                                    &live,
+                                    req,
+                                    &mut Delivery::ReplayOnly,
+                                )
+                                .await;
+                        }
+                        // The new leader re-reads the durable decision before it
+                        // may execute. A concurrent commit always wins.
+                        Wake::Retry => continue,
+                    }
+                }
             }
         }
     }
@@ -230,6 +284,7 @@ impl Incoming<'_> {
         handler: &dyn Commands,
         live: &calls::Live,
         mut req: calls::Request<'_>,
+        delivery: &mut Delivery,
     ) -> Result<Value> {
         let name = req.command.family().name();
         let session_key = req.key.clone();
@@ -246,8 +301,19 @@ impl Incoming<'_> {
         self.ensure_current(svc)?;
         let result = match old {
             CommandReceipt::Denied => return Ok(req.fail(calls::ApprovalError::Denied.message())),
+            // A scoped, matching receipt is enough to acknowledge a deletion.
+            // Reopening the target would fail after a successful delete.
+            CommandReceipt::Committed(_) if req.command.deletes_target() => Ok(calls::Reply {
+                text: Some("已完成".into()),
+                data: None,
+                error: None,
+                undelivered: None,
+            }),
             CommandReceipt::Committed(id) => {
                 handler.replay(self.ctx, live, &req, &id, self.call).await
+            }
+            CommandReceipt::Missing if matches!(delivery, Delivery::ReplayOnly) => {
+                return Ok(req.fail("命令已完成，不能重复返回结果"));
             }
             CommandReceipt::Missing => {
                 let id = Uuid::new_v4().to_string();
@@ -282,6 +348,31 @@ impl Incoming<'_> {
                         return Ok(req.fail(err.message()));
                     }
                 }
+                if !req.command.read_only() {
+                    let sessions = router.sessions.clone();
+                    let executor = svc.executor.clone();
+                    let wid = self.ctx.wid();
+                    let device = self.device.to_owned();
+                    let key = req.key.clone();
+                    let socket = self.socket;
+                    let generation = live.generation;
+                    let call = self.call.clone();
+                    let check: calls::WriteCheck = Arc::new(move || {
+                        if !executor
+                            .link(wid, &device)
+                            .is_some_and(|l| l.socket == socket && !l.syncing)
+                            || !sessions.is_current(&key, socket, generation)
+                            || call.check().is_err()
+                        {
+                            return Err(calls::SESSION_ENDED);
+                        }
+                        Ok(())
+                    });
+                    if check().is_err() {
+                        return Ok(req.fail("会话已结束，没有执行"));
+                    }
+                    req.bind_write_check(check);
+                }
                 self.ensure_current(svc)?;
                 store
                     .read(self.ctx)
@@ -291,11 +382,24 @@ impl Incoming<'_> {
                 if lookup()
                     .await?
                     .is_none_or(|again| !again.still_authorized(live, &req))
+                    || req.write_check().is_some_and(|check| check().is_err())
                 {
-                    return Ok(req.fail("会话或设备连接已中断，已取消操作"));
+                    return Ok(req.fail("会话已结束，没有执行"));
                 }
                 self.ensure_current(svc)?;
-                handler.execute(self.ctx, live, &req, &id, self.call).await
+                let result = handler.execute(self.ctx, live, &req, &id, self.call).await;
+                if matches!(delivery, Delivery::Once)
+                    && matches!(
+                        &result,
+                        Err(CoreError::Conflict
+                            | CoreError::Invalid
+                            | CoreError::Forbidden
+                            | CoreError::NotFound)
+                    )
+                {
+                    *delivery = Delivery::Retry;
+                }
+                result
             }
         };
         let mut result = match result {
@@ -311,6 +415,9 @@ impl Incoming<'_> {
                 }));
             }
         };
+        if result.undelivered.is_some() {
+            *delivery = Delivery::Once;
+        }
         let sent = async {
             self.ensure_current(svc)?;
             store
@@ -376,6 +483,7 @@ pub async fn receive(input: Incoming<'_>, v: &Value) -> Result<Value> {
                 .await?;
             let rows = tx.cli_replace_accounts(dev, socket, &v["accounts"]).await?;
             tx.commit().await?;
+            input.ensure_current(&svc)?;
             svc.executor.publish(
                 ctx.wid(),
                 dev,

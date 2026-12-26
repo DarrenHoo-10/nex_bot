@@ -49,7 +49,7 @@ async fn settle(
     } else {
         store.register_result(ctx, fence, &record).await?
     };
-    if result.id != record.id {
+    if result.evidence_only || result.id != record.id {
         return Ok(false);
     }
     if let Evidence::Answer(value) = proof
@@ -95,7 +95,7 @@ pub(super) async fn abort(r: &Request<'_>, row: &Receipt) -> Result<()> {
     .await
     .map(|_| ())
 }
-pub(super) async fn finish(r: &Request<'_>, row: &Receipt, result: &Result<Value>) -> Result<()> {
+pub(super) async fn finish(r: &Request<'_>, row: &Receipt, result: &Result<Value>) -> Result<bool> {
     let proof = match result {
         Ok(v) => Evidence::Answer(v),
         Err(err) => match code(err) {
@@ -103,9 +103,7 @@ pub(super) async fn finish(r: &Request<'_>, row: &Receipt, result: &Result<Value
             other => Evidence::Negative(other),
         },
     };
-    settle(r.state, r.ctx, r.write_fence()?, &r.svc, row, proof)
-        .await
-        .map(|_| ())
+    settle(r.state, r.ctx, r.write_fence()?, &r.svc, row, proof).await
 }
 pub(in super::super) async fn reconcile(
     run: &jobs::Run,

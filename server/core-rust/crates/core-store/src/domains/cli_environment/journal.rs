@@ -13,8 +13,8 @@ pub(super) const DISCONNECT: &str = "UPDATE app.cli_environment_flows SET closed
             AND flow_id=ANY(ARRAY(SELECT flow_id FROM app.cli_environment_flows
               WHERE wid=$1 AND device_id=$2 AND socket=$3 AND NOT closed AND NOT terminal AND expires_at>$4
               ORDER BY flow_id LIMIT 64 FOR UPDATE))
-            RETURNING jsonb_build_object('deviceId',device_id,'flowId',flow_id,'accountId',account_id,'engine',engine,
-                'method',method,'phase','failed','errorCode','failed','error','电脑已断开连接，请重新登录','updatedAt',$4)";
+            RETURNING jsonb_strip_nulls(jsonb_build_object('deviceId',device_id,'flowId',flow_id,'accountId',account_id,'engine',engine,
+                'method',method,'phase','failed','errorCode','failed','error','电脑已断开连接，请重新登录','updatedAt',$4))";
 pub(super) const SUPERSEDE: &str = "UPDATE app.cli_environment_flows SET closed=true
                          WHERE wid=$1 AND device_id=$2 AND account_id=$3 AND flow_id<>$4
                            AND NOT closed AND NOT terminal";

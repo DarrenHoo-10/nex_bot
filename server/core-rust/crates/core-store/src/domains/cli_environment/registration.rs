@@ -39,6 +39,7 @@ pub struct DeviceResult<'a> {
 pub struct Recorded {
     pub id: Uuid,
     pub projected: bool,
+    pub evidence_only: bool,
     pub flow_until: Option<i64>,
 }
 
@@ -73,7 +74,7 @@ impl Registration for DeviceResult<'_> {
             Evidence::Unknown => return Err(CoreError::Invalid),
         }));
         let op = sqlx::query(
-            "SELECT state,flow_id,result_hash,result_id,result_projected,result_flow_until
+            "SELECT state,error_code,flow_id,result_hash,result_id,result_projected,result_flow_until
             FROM app.cli_environment_ops WHERE wid=$1 AND op_id=$2 AND device_id=$3 AND socket=$4
             AND actor=$5 AND op=$6 AND engine IS NOT DISTINCT FROM $7 FOR UPDATE",
         )
@@ -88,6 +89,12 @@ impl Registration for DeviceResult<'_> {
         .await
         .map_err(db_error)?
         .ok_or(CoreError::StaleFence)?;
+        let state = op.try_get::<&str, _>("state").map_err(db_error)?;
+        let closed = state == "failed"
+            && op
+                .try_get::<Option<&str>, _>("error_code")
+                .map_err(db_error)?
+                == Some("closed_unknown");
         if let Some(previous) = op
             .try_get::<Option<String>, _>("result_hash")
             .map_err(db_error)?
@@ -97,14 +104,12 @@ impl Registration for DeviceResult<'_> {
             }
             return Ok(Recorded {
                 id: op.try_get("result_id").map_err(db_error)?,
+                evidence_only: closed,
                 projected: op.try_get("result_projected").map_err(db_error)?,
                 flow_until: op.try_get("result_flow_until").map_err(db_error)?,
             });
         }
-        if !matches!(
-            op.try_get::<&str, _>("state").map_err(db_error)?,
-            "sending" | "unknown"
-        ) {
+        if !closed && !matches!(state, "sending" | "unknown") {
             return Err(CoreError::StaleFence);
         }
         let code = match self.proof {
@@ -118,8 +123,22 @@ impl Registration for DeviceResult<'_> {
         {
             return Err(CoreError::StaleFence);
         }
+        if closed {
+            // An exact late receipt can supply evidence but cannot resurrect
+            // the operation, update capabilities or release a newer reservation.
+            sqlx::query("UPDATE app.cli_environment_ops SET result_hash=$3,result_id=$4 WHERE wid=$1 AND op_id=$2")
+                .bind(wid).bind(row.source).bind(&fingerprint).bind(self.id)
+                .execute(tx.connection()).await.map_err(db_error)?;
+            return Ok(Recorded {
+                id: self.id,
+                projected: false,
+                evidence_only: true,
+                flow_until: None,
+            });
+        }
         let mut result = Recorded {
             id: self.id,
+            evidence_only: false,
             projected: current && accounts.is_some(),
             flow_until: None,
         };
