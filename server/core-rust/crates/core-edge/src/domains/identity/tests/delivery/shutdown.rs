@@ -10,6 +10,89 @@ pub(super) async fn logout(f: &Fixture) {
 }
 
 #[tokio::test]
+async fn hold_bypasses_pending_grant_cleanup_and_drains_its_receipt_on_stop() {
+    async fn scenario(db: Database) {
+        let stop = CancellationToken::new();
+        let stopping = stop.clone();
+        let grant = Uuid::new_v4();
+        let deletion = Uuid::new_v4();
+        let node = Router::new()
+            .route(
+                "/internal/legacy/quarantine",
+                post(move |Json(data): Json<Value>| {
+                    let stopping = stopping.clone();
+                    async move {
+                        assert_eq!(data["deletionId"], deletion.to_string());
+                        assert_eq!(data["hold"], true);
+                        stopping.cancel();
+                        Json(json!({"ok":true}))
+                    }
+                }),
+            )
+            .route(
+                "/internal/legacy/accept",
+                post(move |Json(data): Json<Value>| async move {
+                    assert_eq!(data, json!({"grantId":grant,"cancel":true}));
+                    Json(json!({"grantId":grant,"status":"absent"}))
+                }),
+            );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let target = *f.g.network.legacy.iter().next().unwrap();
+        let upstream = Upstream {
+            cookie: "fixture".into(),
+            expires_at: now() + MONTH,
+            subject: "old".into(),
+            csrf: "fixture".into(),
+            display_name: "test".into(),
+            email: None,
+            is_internal: false,
+        };
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.reserve_auto_grant(&grant.to_string(), target, &upstream, &f.g.vault)
+            .await
+            .unwrap();
+        tx.start_identity_effect(&deletion.to_string(), "delete", &target.to_string())
+            .await
+            .unwrap();
+        tx.finish_identity_effect(&deletion.to_string(), "unknown")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        edge_tick_with_stop(&f, false, stop.clone()).await;
+        assert!(stop.is_cancelled());
+        let states = || async {
+            sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT kind,state,dispatch_result FROM control.identity_effect
+                 WHERE legacy_target=$1 ORDER BY queue_no",
+            )
+            .bind(target)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            states().await,
+            vec![
+                ("legacy_logout".into(), "ready".into(), None),
+                (
+                    "legacy_hold".into(),
+                    "done".into(),
+                    Some("delivered".into())
+                ),
+            ]
+        );
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.release_isolation(deletion, target, "fixture")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        edge_tick(&f, true).await;
+        assert_eq!(states().await[0].2.as_deref(), Some("delivered"));
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn stopped_worker_does_not_claim_and_committed_unsent_revoke_is_refunded_once() {
     async fn scenario(db: Database) {
         let receiver = Arc::new(Receiver::default());

@@ -257,6 +257,15 @@ fn strip(h: &mut HeaderMap) {
 #[derive(Default)]
 struct Templates(HashMap<Method, matchit::Router<&'static str>>);
 #[test]
+fn proxy_template_methods_must_be_uppercase() {
+    for method in ["get", "Get", "pATCH", ""] {
+        assert!(matches!(
+            Templates::new(&[(method, "/api/items/{id}")]),
+            Err(CoreError::Invalid)
+        ));
+    }
+}
+#[test]
 fn static_siblings_only_win_for_their_registered_methods() {
     let routes = Templates::new(&[
         ("POST", "/api/ext/v1/cli/sessions/start"),
