@@ -401,12 +401,8 @@ impl PgWrite {
                 );
             }
             _ => {
+                // runtime_unknown_tool also covers expiry by another worker.
                 self.finish(attempt, Outcome::Unknown).await?;
-                exec!(
-                    self,
-                    "UPDATE app.tool_calls SET status='unknown',version=version+1 WHERE id=$1",
-                    id
-                );
             }
         }
         Ok(())

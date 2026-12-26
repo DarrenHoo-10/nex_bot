@@ -121,3 +121,91 @@ fn confirmation_jobs_drain_during_shutdown() {
         assert!(matches!(job.stop,jobs::Stop::Drain(t) if t==crate::http::DRAIN_TIMEOUT));
     }
 }
+
+#[tokio::test]
+async fn exhausted_tool_recovers_in_same_epoch_and_accepts_a_late_device_receipt() {
+    use devices::Runtime as _;
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        // Shorten just this fixture's sending lease at the real transition.
+        sqlx::raw_sql(
+            "CREATE FUNCTION app.fixture_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.claim_until=clock_timestamp()-interval '1 second'; RETURN NEW; END $$;
+            CREATE TRIGGER fixture_expiry BEFORE UPDATE OF state ON app.outbox
+            FOR EACH ROW WHEN(NEW.state='sending') EXECUTE FUNCTION app.fixture_expiry()",
+        )
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        let (run, attempt, op) = sending(&d).await;
+        let filter = Filter {
+            failures: 4,
+            calls: AtomicUsize::new(0),
+        };
+        let result = observed("synthetic");
+        let receipt = ToolReceipt {
+            attempt: &attempt,
+            operation: &op,
+            result: &result,
+            mask: &filter,
+        };
+        assert_eq!(
+            d.store.register_result(&d.ctx, &d.fence, &receipt).await,
+            Err(CoreError::UnknownEffect)
+        );
+        assert_eq!(filter.calls.load(Ordering::SeqCst), 4);
+        let mut tx = d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        assert_eq!(tx.recover_effects().await.unwrap(), 1);
+        assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
+        let before: (String, String) = sqlx::query_as(
+            "SELECT state,status FROM app.outbox JOIN app.tool_calls USING(effect_key)",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(before, ("sending".into(), "executing".into()));
+        tx.commit().await.unwrap();
+        let mut read = d.store.read(&d.ctx).await.unwrap();
+        assert!(matches!(
+            read.lookup_tool(&run, "call").await.unwrap(),
+            Reply::Result(ToolResult {
+                outcome: ToolOutcome::Unknown,
+                ..
+            })
+        ));
+        drop(read);
+        let mut tx = d.tx().await;
+        tx.interrupt_run(&run, RunOutcome::UnknownEffect, &Fake)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let proof = devices::ReceiptProof {
+            id: &op.call_id,
+            device: &op.target,
+            digest: &op.hash,
+            wire_hash: "late-after-expiry",
+            failed: false,
+        };
+        let mut tx = d.tx().await;
+        assert!(
+            bridge()
+                .settle(&mut tx, &proof, &json!({"ok":true}))
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        let done: bool = sqlx::query_scalar(
+            "SELECT (SELECT state='sent' AND attempts=1 FROM app.outbox)
+            AND (SELECT status='succeeded' FROM app.tool_calls)
+            AND (SELECT status='queued' FROM app.tasks)
+            AND (SELECT count(*)=1 FROM app.call_reconciliations)
+            AND (SELECT count(*)=1 FROM app.audit_records WHERE action='tool.dispatch')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(done);
+    })
+    .await;
+}
