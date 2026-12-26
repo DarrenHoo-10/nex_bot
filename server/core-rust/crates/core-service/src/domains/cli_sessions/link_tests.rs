@@ -288,7 +288,7 @@ async fn committed_team_send_survives_queue_notification_failure_without_redispa
 
         // This failed sibling is visible in a snapshot but cannot be claimed.
         // Corrupting only its ciphertext makes the post-commit read fail.
-        let mut tx = h.write(job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
         tx.cli_submit(
             key,
             &json!({"delivery":"queue","text":"old","requestId":"old","clientMessageId":"old"}),
@@ -356,7 +356,7 @@ async fn environment_receipts_require_an_active_generation_and_definitive_result
                 .unwrap()
         };
         assert!(matches!(lookup(socket).await, ReceiptStatus::Unavailable));
-        let mut tx = h.write(job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
         tx.lock_workflow().await.unwrap();
         fn reserve(source: &str, socket: Uuid) -> Operation<'_> {
             Operation {
@@ -400,7 +400,7 @@ async fn environment_receipts_require_an_active_generation_and_definitive_result
             ReceiptStatus::Unavailable
         ));
         let other = Uuid::new_v4();
-        let mut tx = h.write(job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
         tx.lock_workflow().await.unwrap();
         let Reservation::New(op) = tx
             .cli_reserve(
@@ -952,7 +952,7 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
         );
         assert_eq!(hooks.0.lock().unwrap().len(), 2);
         assert_eq!(hooks.0.lock().unwrap()[1], json!([key, "card"]));
-        let mut tx = h.write(job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
         tx.lock_workflow().await.unwrap();
         let wake = json!({"op":"wake","id":"wake:original","deviceId":"d"});
         tx.cli_bind_team_effect(&wake, None, None, false)
@@ -1037,7 +1037,7 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
 }
 
 async fn rename_after_change(h: &Hub) -> Result<Value> {
-    let mut tx = h.write(&h.0.job, &call()).await?;
+    let mut tx = h.write_workflow(&h.0.job, &call()).await?;
     tx.lock_workflow().await?;
     let result = tx
         .cli_mark(
@@ -1054,7 +1054,7 @@ async fn stop_unknown_holds_only_until_the_exact_late_success() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
         let job = &h.0.job;
-        let mut tx = h.write(job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
         tx.lock_workflow().await.unwrap();
         let id = tx.cli_board_id("d:pi:test").await.unwrap();
         tx.commit().await.unwrap();

@@ -187,7 +187,7 @@ async fn prepare(db: &Database) -> (Hub, Arc<Adapter>, WorkspaceContext, Uuid) {
     h.links().unwrap().insert("d".into(), link(socket));
     db.seed(&h.0.store,&h.0.job,&f,&format!("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
         VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
-    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
     tx.cli_link("d", socket).await.unwrap();
     tx.cli_directory(
         "d",
@@ -197,7 +197,7 @@ async fn prepare(db: &Database) -> (Hub, Arc<Adapter>, WorkspaceContext, Uuid) {
     .unwrap();
     tx.commit().await.unwrap();
     assert!(h.lookup(&device, KEY, socket).await.unwrap().is_none());
-    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
     let req = Operation {
         source: "start:pi",
         device: "d",
@@ -378,7 +378,7 @@ async fn nex_confirmation_is_bound_to_one_session_and_denial_is_durable() {
             assert!(visible.get("binding").is_none());
             let id = visible["id"].as_str().unwrap();
             let waiter = h.get_card(id).unwrap().unwrap();
-            let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+            let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
             assert!(tx.cli_resolve(id, "d", "device").await.unwrap().is_none());
             assert!(
                 tx.cli_answer(&json!({"id":id,"decision":"allow"}), &h.0.cipher)
@@ -388,7 +388,7 @@ async fn nex_confirmation_is_bound_to_one_session_and_denial_is_durable() {
             tx.commit().await.unwrap();
             match stage {
                 0 | 1 => {
-                    let tx = h.write(&h.0.job, &call()).await.unwrap();
+                    let tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
                     h.commit_choice(tx, &waiter, stage == 1).await.unwrap();
                     let again = h.write(&h.0.job, &call()).await.unwrap();
                     assert_eq!(
@@ -500,7 +500,7 @@ async fn cancelled_confirmation_releases_decision_before_waiting_for_workflow() 
             tokio::select! {r=events.recv()=>r.unwrap(),result=&mut prompt=>panic!("{result:?}")};
         let id = event["requests"][0]["id"].as_str().unwrap();
         let waiter = h.get_card(id).unwrap().unwrap();
-        let tx = h.write(&h.0.job, &call()).await.unwrap();
+        let tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
         c.cancel.cancel();
         let answer = async {
             tokio::time::timeout(Duration::from_secs(1),async {

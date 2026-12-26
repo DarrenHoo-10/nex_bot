@@ -133,7 +133,7 @@ impl Hub {
         Ok(live.allows(key, socket).then_some(live))
     }
     async fn close_card(&self, id: &str, key: &str, by: &str) -> Result<()> {
-        let mut tx = self.write(&self.0.job, &self.call()).await?;
+        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
         if tx.cli_close_nex_card(id, by).await? {
             tx.commit().await?;
             self.emit(json!({"type":"request.resolved","id":id,"key":key,"by":by}));
@@ -188,7 +188,7 @@ impl Hub {
         {
             return Err(CoreError::Conflict);
         }
-        self.commit_choice(self.write(ctx, call).await?, &waiter, allow)
+        self.commit_choice(self.write_workflow(ctx, call).await?, &waiter, allow)
             .await?;
         Ok(Some(json!({"outcome":"ok"})))
     }
@@ -303,7 +303,7 @@ impl Hub {
             restricted: matches!(family, Family::Memory | Family::Kb),
             decision: Mutex::new(Some(send)),
         });
-        let mut tx = self.write(&self.0.job, call).await?;
+        let mut tx = self.write_workflow(&self.0.job, call).await?;
         tx.cli_open_nex_card(&waiter.card, &p.summary, &p.detail, &self.0.cipher)
             .await?;
         if !self.card_current(&waiter.card) {

@@ -6,7 +6,7 @@ impl Hub {
         b: &Value,
         call: &Call,
     ) -> Result<Value> {
-        let mut tx = self.write(ctx, call).await?;
+        let mut tx = self.write_workflow(ctx, call).await?;
         let id = string(b, "entryId")?;
         let key = tx.cli_queue_key(id).await?.ok_or(CoreError::NotFound)?;
         let (d, _) = split(&key)?;

@@ -92,7 +92,7 @@ impl Hub {
             stage,
             input
         ])));
-        let mut tx = self.write(ctx, call).await?;
+        let mut tx = self.write_workflow(ctx, call).await?;
         let part = tx
             .cli_translation_part(t, &key, previous.as_deref(), &self.0.cipher)
             .await;

@@ -262,7 +262,7 @@ impl Environment {
     ) -> Result<Value> {
         let h = &self.hub;
         let (d, _) = split(request.key)?;
-        let mut tx = h.write(ctx, call).await?;
+        let mut tx = h.write_workflow(ctx, call).await?;
         let view = tx.cli_terminal_view(request.key, &h.0.cipher).await?;
         let current = contract::Executor::link(h, ctx.wid(), d);
         let (id, terminal) = view.unzip();
@@ -327,7 +327,7 @@ impl Environment {
                     });
                 }
             }
-            tx = h.write(&h.0.job, &h.call()).await?;
+            tx = h.write_workflow(&h.0.job, &h.call()).await?;
             tx.cli_release_boards(&source).await?;
             tx.cli_connected(d, plan.socket).await?;
         }

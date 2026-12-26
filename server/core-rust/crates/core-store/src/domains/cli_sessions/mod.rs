@@ -6,6 +6,7 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 mod history;
+pub use history::PreparedHistory;
 use uuid::Uuid;
 
 fn device_busy() -> CoreError {
@@ -163,8 +164,9 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Pin the device and link only. Queue and operation writers must
+    /// acquire the workflow lock before taking these shared row locks.
     pub async fn cli_connected(&mut self, device: &str, socket: Uuid) -> Result<()> {
-        self.lock_workflow().await?;
         if !self.cli_pin_device(device, socket).await? {
             return Err(CoreError::Busy);
         }

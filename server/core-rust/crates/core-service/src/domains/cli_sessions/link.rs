@@ -266,7 +266,7 @@ impl Hub {
                 if v["full"] != true && round.seq.is_some_and(|s| s >= seq) {
                     return Ok(());
                 }
-                let mut tx = self.write(job, &self.call()).await?;
+                let mut tx = self.write_workflow(job, &self.call()).await?;
                 let team = self.0.teams.get().filter(|_| v["full"] == true);
                 tx.lock_workflow().await?;
                 tx.cli_connected(d, socket).await?;
@@ -347,7 +347,7 @@ impl Hub {
             "cli.reconcile.page.done" => {
                 let mut next = round.clone();
                 if let Some(p) = next.finish_page(v) {
-                    let mut tx = self.write(job, &self.call()).await?;
+                    let mut tx = self.write_workflow(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_missing(d, &p.missing).await?;
                     if next.directory && !p.missing.is_empty() {
@@ -569,41 +569,97 @@ impl Hub {
                 self.frame_result(self.native_suggestion(key, socket, &v).await)?;
                 continue;
             }
-            self.frame_result(retry_busy!(async {
-                if !self.current(d, socket) {
-                    return Ok(());
+            let result = if v["type"] == "cli.items" {
+                self.persist_history(d, socket, key, v).await
+            } else {
+                retry_busy!(self.ingest(d, socket, key, &v))
+            };
+            if matches!(result, Err(CoreError::Busy | CoreError::Timeout)) {
+                // A congested store is not a socket failure. The next
+                // snapshot can repair this lane without a device-wide resync.
+                eprintln!("CLI history update deferred under database pressure");
+                continue;
+            }
+            self.frame_result(result)?;
+        }
+        Ok(())
+    }
+
+    async fn persist_history(
+        &self,
+        d: &str,
+        socket: Uuid,
+        key: &str,
+        mut frame: Value,
+    ) -> Result<()> {
+        let job = &self.0.job;
+        let has_users = frame["items"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|v| v["kind"] == "user"));
+        // Resolve locators and paste layouts in bounded transactions before
+        // moving the CPU work off the runtime. Never hold a transaction while
+        // encrypting a reassembled conversation.
+        self.resolve_history_images(key, socket, &mut frame).await?;
+        if has_users {
+            let mut tx = self.write(job, &self.call()).await?;
+            tx.cli_connected(d, socket).await?;
+            tx.cli_bind_pastes(key, &mut frame, &self.0.cipher).await?;
+            if !self.current(d, socket) {
+                return Ok(());
+            }
+            tx.commit().await?;
+        }
+        let cipher = self.0.cipher.clone();
+        let prepared =
+            tokio::task::spawn_blocking(move || PreparedHistory::prepare(frame, &cipher))
+                .await
+                .map_err(|_| CoreError::Internal)??;
+        let mut epoch = None;
+        for index in 0..prepared.batch_count() {
+            if !self.current(d, socket) {
+                return Ok(());
+            }
+            let accepted = retry_busy!(async {
+                let mut tx = self.write(job, &self.call()).await?;
+                tx.cli_connected(d, socket).await?;
+                let accepted = tx.cli_history_batch(key, &prepared, index, epoch).await?;
+                if accepted.is_none() || !self.current(d, socket) {
+                    return Ok(None);
                 }
-                match string(&v, "type")? {
-                    "cli.items" => {
-                        let mut tx = self.write(&self.0.job, &self.call()).await?;
-                        tx.cli_connected(d, socket).await?;
-                        // Keep the original locators across lock-timeout retries.
-                        let mut mapped = v.clone();
-                        Self::resolve_history_images(&mut tx, key, &mut mapped).await?;
-                        tx.cli_bind_pastes(key, &mut mapped, &self.0.cipher).await?;
-                        if !tx.cli_history(key, &mapped, &self.0.cipher).await?
-                            || !self.current(d, socket)
-                        {
-                            return Ok(());
-                        }
+                tx.commit().await?;
+                Ok(accepted)
+            })?;
+            if accepted.is_none() {
+                return Ok(());
+            }
+            epoch = accepted;
+        }
+        let mut frame = prepared.into_frame();
+        if has_users && !split(key)?.1.starts_with("codex:") {
+            let items = frame["items"].as_array().ok_or(CoreError::Invalid)?;
+            if items.iter().any(|row| {
+                row["kind"] == "user"
+                    && row["queued"] != true
+                    && row["clientMessageId"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+            }) {
+                retry_busy!(async {
+                    let mut tx = self.write_workflow(job, &self.call()).await?;
+                    tx.cli_connected(d, socket).await?;
+                    tx.cli_confirm_items(key, items, &self.0.cipher).await?;
+                    if self.current(d, socket) {
                         tx.commit().await?;
-                        v = mapped;
-                        if v["items"]
-                            .as_array()
-                            .is_some_and(|items| items.iter().any(|x| x["kind"] == "user"))
-                        {
-                            let _ = self.publish_queue(key).await;
-                        }
-                        v["type"] = json!("items");
                     }
-                    _ => return self.ingest(d, socket, key, &v).await,
-                }
-                if self.current(d, socket) {
-                    v["key"] = json!(key);
-                    self.emit(v.take());
-                }
-                Ok(())
-            }))?;
+                    Ok(())
+                })?;
+                let _ = self.publish_queue(key).await;
+            }
+        }
+        if self.current(d, socket) {
+            frame["type"] = json!("items");
+            frame["key"] = json!(key);
+            self.emit(frame);
         }
         Ok(())
     }
@@ -611,7 +667,9 @@ impl Hub {
     async fn ingest(&self, d: &str, socket: Uuid, key: &str, v: &Value) -> Result<()> {
         let job = &self.0.job;
         let mut tx = self.write(job, &self.call()).await?;
-        tx.lock_workflow().await?;
+        if v["type"] != "cli.turns" {
+            tx.lock_workflow().await?;
+        }
         tx.cli_connected(d, socket).await?;
         if v["type"] == "cli.turns" {
             tx.cli_event(key, v, &self.0.cipher, "", "").await?;

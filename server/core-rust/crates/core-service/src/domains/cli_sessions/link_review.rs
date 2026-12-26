@@ -4,7 +4,7 @@ use tokio::time::timeout;
 const KEY: &str = "d:pi:test";
 
 async fn reserve_change(h: &Hub, socket: Uuid, op: &str, source: &str) -> (String, Uuid, String) {
-    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
     let board = tx.cli_board_id(KEY).await.unwrap();
     let owner = Uuid::new_v4();
     tx.cli_own_boards(
@@ -46,7 +46,7 @@ async fn reconnect_missing(
         "lifecycle:lost"
     };
     let (board, owner, id) = reserve_change(h, old, op, source).await;
-    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
     tx.cli_reply(
         "d",
         &json!({"opId":id,"ok":false,"error":{"code":"unknown"}}),
@@ -67,7 +67,7 @@ async fn reconnect_missing(
         ),
     )
     .await;
-    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
     tx.cli_link("d", new).await.unwrap();
     tx.commit().await.unwrap();
     let round_id = Uuid::new_v4();
@@ -141,13 +141,13 @@ async fn missing_change_and_complete_directory_settle_only_proven_effects() {
 async fn abandoned_pre_owner_guard_reaps_after_restart() {
     isolated(|db| async move {
         let (h, _) = linked(&db).await;
-        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
         let id = tx.cli_board_id(KEY).await.unwrap();
         tx.cli_hold_boards("switch:legacy", &[json!({"id":id,"version":1})])
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
         tx.cli_end_producer(None, now_ms() + 1).await.unwrap();
         tx.cli_recover(true, &h.0.cipher).await.unwrap();
         tx.commit().await.unwrap();
@@ -173,7 +173,7 @@ async fn ambiguous_directory_exposes_only_the_blocking_change_to_the_owner() {
         assert_eq!(rename_after_change(&h).await, Err(err(CliErrorCode::Busy)));
         drop(read);
         let input=json!({"key":KEY,"closeUnknownOpId":id,"confirm":true});
-        let mut job=h.write(&h.0.job,&call()).await.unwrap();
+        let mut job=h.write_workflow(&h.0.job,&call()).await.unwrap();
         assert_eq!(job.cli_edit("queue/resume",&input,&h.0.cipher).await,Err(CoreError::Forbidden));
         drop(job);
         let (owner,_)=core_store::test_support::workspace(db.wid,1);
@@ -192,6 +192,34 @@ async fn ambiguous_directory_exposes_only_the_blocking_change_to_the_owner() {
         rename_after_change(&h).await.unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn streaming_history_does_not_wait_for_unrelated_workflow() {
+    isolated(|db| async move {
+        let (h,socket)=linked(&db).await;
+        let blocker=h.write_workflow(&h.0.job,&call()).await.unwrap();
+        let mut events=h.0.events.subscribe();
+        timeout(Duration::from_millis(800),history(&h,socket,json!({"type":"cli.items","epoch":1,"items":[{"id":"assistant","kind":"assistant","ts":1,"text":"partial"}]}))).await.expect("stream must not wait for the workflow owner");
+        assert_eq!(events.try_recv().unwrap()["items"][0]["id"],"assistant");
+        assert!(h.current("d",socket));
+        blocker.commit().await.unwrap();
+    }).await
+}
+
+#[tokio::test]
+async fn image_locator_and_transcript_do_not_wait_for_unrelated_workflow() {
+    isolated(|db|async move {
+        let (h,socket)=linked(&db).await;
+        let blocker=h.write_workflow(&h.0.job,&call()).await.unwrap();
+        let mut events=h.0.events.subscribe();
+        let locator=format!("history:1:{}","b".repeat(64));
+        let item=json!({"type":"cli.items","epoch":1,"items":[{"id":"media","kind":"assistant","ts":1,"text":format!("![x]({locator})")}]});
+        timeout(Duration::from_millis(800),history(&h,socket,item)).await.expect("media history cannot take the workflow lock");
+        let event=events.try_recv().unwrap();
+        assert!(event["items"][0]["text"].as_str().unwrap().contains("/api/cli-agents/images/"));
+        blocker.commit().await.unwrap();
+    }).await;
 }
 
 impl crate::domains::cli_environment::Audit for Fixture {
@@ -217,7 +245,7 @@ async fn terminal_stop_receipt_pressure_never_unlocks_a_sent_operation() {
         let ctx = &h.0.job;
         let key = "d:codex:n";
         h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["permissions".into()]);
-        let mut tx = h.write(ctx, &call()).await.unwrap();
+        let mut tx = h.write_workflow(ctx, &call()).await.unwrap();
         tx.cli_directory("d",&json!({"full":false,"removes":[],"upserts":[
             {"engine":"codex","nativeId":"n","cwd":"/tmp","configDir":"","title":"terminal","state":"idle","liveIn":"desktop","lastActivityAt":2}
         ]})).await.unwrap();
@@ -258,7 +286,7 @@ async fn terminal_stop_receipt_pressure_never_unlocks_a_sent_operation() {
             frame["opId"].clone()
         };
         let (result, id) = tokio::join!(launch, block);
-        let mut tx = h.write(ctx, &call()).await.unwrap();
+        let mut tx = h.write_workflow(ctx, &call()).await.unwrap();
         assert_eq!(
             tx.cli_op_status(id.as_str().unwrap())
                 .await
@@ -296,11 +324,43 @@ async fn terminal_stop_receipt_pressure_never_unlocks_a_sent_operation() {
 }
 
 #[tokio::test]
+async fn full_conversation_history_persists_twenty_thousand_items_without_losing_the_lane() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let (send, rx) = mpsc::channel(100);
+        let mut events = h.0.events.subscribe();
+        for part in 0..100 {
+            let rows=(0..200).map(|i| {
+                let index=part*200+i;
+                json!({"id":index.to_string(),"turnId":part.to_string(),"seq":index+1,"ts":index,"kind":"assistant","text":"synthetic"})
+            }).collect::<Vec<_>>();
+            send.try_send(json!({"type":"cli.items","view":"conversation","epoch":2,"reset":part==0,"continues":part!=99,"items":rows})).unwrap();
+        }
+        drop(send);
+        h.history(KEY, socket, rx, Arc::new(Semaphore::new(1)))
+            .await
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            20000
+        );
+        let rows:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_agent_conversation WHERE wid=$1 AND session_key=$2 AND epoch=2")
+            .bind(db.wid).bind(KEY).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(rows, 20000);
+        assert!(h.current("d", socket));
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn a_busy_receipt_read_recovers_without_another_device_notification() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
         let (_, owner, id) = reserve_change(&h, socket, "stop_session", "switch:receipt").await;
-        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
         tx.cli_reply(
             "d",
             &json!({"opId":id,"ok":true,"result":{"stopped":true}}),

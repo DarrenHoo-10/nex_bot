@@ -489,7 +489,7 @@ impl Hub {
             }
             "fork" | "fork-message" => self.assist_http(ctx, path, &b, call).await,
             "notes" | "notes/delete" | "notes/update" => {
-                let mut tx = self.write(ctx, call).await?;
+                let mut tx = self.write_workflow(ctx, call).await?;
                 let result = tx.cli_note(path, &b, c).await?;
                 tx.commit().await?;
                 Ok(result)
@@ -659,7 +659,7 @@ impl Hub {
                         return Err(err(CliErrorCode::CliMissing));
                     }
                 }
-                let mut tx = self.write(ctx, call).await?;
+                let mut tx = self.write_workflow(ctx, call).await?;
                 let queue = tx.cli_compact(&key, &b, c).await?;
                 tx.commit().await?;
                 self.emit(json!({"type":"queue","queue":queue}));
@@ -689,7 +689,7 @@ impl Hub {
                 Ok(json!({"device":self.devices(ctx).await?.iter().find(|x|x["id"]==d)}))
             }
             p if p.starts_with("queue/") => {
-                let mut tx = self.write(ctx, call).await?;
+                let mut tx = self.write_workflow(ctx, call).await?;
                 let v = tx.cli_edit(path, &b, c).await?;
                 if path == "queue/edit"
                     && b["text"]

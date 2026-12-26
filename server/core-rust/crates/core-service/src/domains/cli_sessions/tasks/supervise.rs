@@ -339,7 +339,7 @@ impl Hub {
                 input,
             };
             if !t.reconcile {
-                let mut book = self.write(ctx, call).await?;
+                let mut book = self.write_workflow(ctx, call).await?;
                 if book.cli_book(&judge, "cli-triage", reserve).await? != Booking::Reserved {
                     return Ok(skip("triage:limited"));
                 }
