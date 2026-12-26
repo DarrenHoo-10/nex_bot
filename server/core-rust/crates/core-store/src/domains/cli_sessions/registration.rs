@@ -49,9 +49,7 @@ impl Registration for DeviceReply<'_> {
     type Output = RecordedReply;
     async fn record(&self, tx: &mut PgWrite) -> Result<RecordedReply> {
         let op = field(self.frame, "opId")?;
-        if self.teams.is_some() {
-            tx.lock_workflow().await?;
-        }
+        tx.lock_workflow().await?;
         tx.cli_connected(self.device, self.socket).await?;
         let (before, stored, accepted): (String, Option<String>, Option<bool>) = sqlx::query_as(
             "SELECT status,registered_reply,registered_valid FROM app.cli_agent_ops
@@ -132,9 +130,10 @@ impl Registration for DeviceReply<'_> {
             None
         };
         let queue = tx.cli_queue_key(op).await?;
-        let card = tx.cli_reply_card(self.device, op).await?;
         let valid = tx.cli_reply(self.device, self.frame, self.cipher).await?;
         let status = tx.cli_op_status(op).await?.ok_or(CoreError::NotFound)?;
+        // A definite rejection can reopen a card during settlement.
+        let card = tx.cli_reply_card(self.device, op).await?;
         // A timeout or "unknown" can later acquire a definitive receipt.
         // Another inconclusive frame cannot change the first observation.
         if before == status && (stored.is_some() || before == "failed") {
@@ -180,9 +179,7 @@ impl Sealed for ResolvedRequest<'_> {}
 impl Registration for ResolvedRequest<'_> {
     type Output = (String, Uuid);
     async fn record(&self, tx: &mut PgWrite) -> Result<Self::Output> {
-        if self.teams.is_some() {
-            tx.lock_workflow().await?;
-        }
+        tx.lock_workflow().await?;
         tx.cli_connected(self.device, self.socket).await?;
         let (key,created):(String,i64)=sqlx::query_as("SELECT session_key,created_at FROM app.cli_agent_requests
             WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND tool NOT LIKE 'nexbot:%' FOR UPDATE")
