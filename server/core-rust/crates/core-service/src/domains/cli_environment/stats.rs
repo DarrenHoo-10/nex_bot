@@ -17,40 +17,56 @@ pub struct Owner {
     pub display: Option<String>,
     pub devices: Vec<Value>,
 }
+use core_store::{domains::cli_environment::StatsBinding, postgres::PgStore};
 pub trait Identity: Send + Sync {
-    /// D02's connected, active owner plus the D04 collector identities for this workspace.
-    fn owner<'a>(&'a self, tx: &'a mut PgRead) -> Pending<'a, Option<Owner>>;
+    fn owner<'a>(
+        &'a self,
+        store: &'a PgStore,
+        ctx: &'a WorkspaceContext,
+        call: &'a Call,
+    ) -> Pending<'a, Option<Owner>>;
 }
-/// D04's gateway is per workspace. The public device id alone is not a
-/// collector identity and must never be matched by the laptop's name.
+/// D02 looks up cli_stats_binding in G for the signed workspace. D04
+/// resolves the exact live gateway connection, never a same-named laptop.
+pub trait Directory: Send + Sync {
+    fn binding<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        call: &'a Call,
+    ) -> Pending<'a, Option<StatsBinding>>;
+    fn online(&self, wid: Uuid, device: &str, socket: Uuid) -> bool;
+}
 pub struct GatewayIdentity {
-    pub wid: Uuid,
-    pub gateway: Arc<crate::domains::devices::Gateway>,
+    pub directory: Arc<dyn Directory>,
 }
 impl Identity for GatewayIdentity {
-    fn owner<'a>(&'a self, tx: &'a mut PgRead) -> Pending<'a, Option<Owner>> {
-        use core_store::ReadTx;
+    fn owner<'a>(
+        &'a self,
+        store: &'a PgStore,
+        ctx: &'a WorkspaceContext,
+        call: &'a Call,
+    ) -> Pending<'a, Option<Owner>> {
         Box::pin(async move {
-            if tx.context().wid() != self.wid {
-                return Err(CoreError::Forbidden);
-            }
-            let g = &self.gateway;
-            let Some(subject) = g
-                .owner
-                .nex_user
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            call.check()?;
+            let Some(binding) = self.directory.binding(ctx, call).await? else {
                 return Ok(None);
             };
-            let mut devices = vec![];
-            for d in tx
-                .devices(&g.owner, None)
-                .await?
-                .into_iter()
-                .filter(|d| d.status == "bound")
+            if binding.wid != ctx.wid()
+                || !matches!(ctx.principal(),core_domain::access::Principal::User(id) if id==&binding.user)
             {
+                return Err(CoreError::Forbidden);
+            }
+            let owner = core_domain::domains::devices::Owner {
+                workspace: binding.workspace,
+                user: binding.user,
+                core: String::new(),
+                public_core: String::new(),
+                nex_user: None,
+                host: None,
+            };
+            let rows = store.read(ctx).await?.devices(&owner, None).await?;
+            let mut devices = Vec::new();
+            for d in rows.into_iter().filter(|d| d.status == "bound") {
                 let mut device = fields(
                     &d.scope["identity"],
                     &[
@@ -59,15 +75,19 @@ impl Identity for GatewayIdentity {
                         "collectorError",
                     ],
                 );
-                device["online"] = json!(g.online(&d.id));
+                device["online"] = json!(d.connection.is_some_and(|s| self.directory.online(
+                    ctx.wid(),
+                    &d.id,
+                    s
+                )));
                 device["id"] = json!(d.id);
                 device["name"] = json!(d.name);
                 device["platform"] = json!(d.platform);
                 devices.push(device);
             }
             Ok(Some(Owner {
-                subject: subject.to_owned(),
-                display: None,
+                subject: binding.subject,
+                display: binding.display,
                 devices,
             }))
         })
@@ -292,7 +312,7 @@ impl Request<'_> {
         let identity = self
             .svc
             .identity
-            .owner(&mut self.state.store()?.read(self.ctx).await?)
+            .owner(self.state.store()?, self.ctx, self.call)
             .await?;
         let Some(owner) = identity.filter(|o| !o.subject.trim().is_empty()) else {
             return Ok(empty.empty(kind, true, Some("当前工作区尚未关联 NexorAI 账号")));

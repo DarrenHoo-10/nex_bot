@@ -1,6 +1,8 @@
 mod commands;
 pub use commands::CommandReceipt;
 mod journal;
+mod recovery;
+mod registration;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -14,6 +16,7 @@ use core_domain::{
 };
 use core_wire::public::CliErrorCode as Code;
 pub use journal::*;
+pub use registration::{Audit, DeviceResult, Evidence, Recorded};
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
@@ -120,7 +123,7 @@ impl<M: Send> PgTx<M> {
         if active {
             Ok(())
         } else {
-            Err(CoreError::Forbidden)
+            Err(cli(Code::DeviceOffline, ""))
         }
     }
 }
@@ -174,7 +177,7 @@ impl PgWrite {
         let w = self.context().wid();
         // Serialize whole-snapshot replacement with disconnect/rebind, including empty snapshots.
         sqlx::query("SELECT id FROM app.devices WHERE wid=$1 AND id=$2 AND connection=$3 AND status='bound' FOR UPDATE")
- .bind(w).bind(dev).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)?;
+ .bind(w).bind(dev).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||cli(Code::DeviceOffline,""))?;
         self.cli_clear_accounts(dev).await?;
         sqlx::query(r#"INSERT INTO app.cli_agent_accounts(wid,device_id,account_id,engine,name,built_in,is_default,shared_home,continuation_key,dir_label,status,status_detail,quota_json,api_json,team,updated_at)
  SELECT $1,$2,id,engine,name,"builtIn","isDefault","sharedHome","continuationKey","dirLabel",status,"statusDetail",nullif(weekly::text,'[]'),api::text,coalesce(team,false),$4
@@ -199,3 +202,36 @@ mod tests;
 
 #[cfg(all(test, feature = "test-support"))]
 mod plans;
+pub struct StatsBinding {
+    pub wid: Uuid,
+    pub user: String,
+    pub workspace: String,
+    pub subject: String,
+    pub display: Option<String>,
+}
+impl<M: Send> PgTx<M> {
+    /// For D02's scoped G-side reader. The runtime role cannot read
+    /// credentials, and receives only the current owner's public identity.
+    pub async fn cli_stats_binding(&mut self) -> Result<Option<StatsBinding>> {
+        let wid = self.context().wid();
+        let row:Option<(String,String,String,String)>=sqlx::query_as(
+            "SELECT w.id,u.id,e.subject,u.display_name FROM control.identity_provider p
+             JOIN control.external_identities e ON e.wid=p.wid AND e.id=p.external_identity_id AND e.issuer=p.base_url
+             JOIN control.users u ON u.wid=e.wid AND u.id=e.user_id AND u.status='active'
+             JOIN control.workspaces w ON w.wid=u.wid AND w.owner_user_id=u.id AND w.status='active'
+             WHERE p.wid=$1 AND p.id=1 AND p.connected AND e.status='active' AND e.revoked_at IS NULL
+             AND NOT EXISTS(SELECT FROM control.deleted_subjects x WHERE x.wid=e.wid AND x.issuer=e.issuer AND x.subject=e.subject)")
+           .bind(wid).fetch_optional(self.connection()).await.map_err(db_error)?;
+        Ok(row.and_then(|(workspace, user, subject, name)| {
+            let subject = subject.trim();
+            let display = name.trim();
+            (!subject.is_empty()).then(|| StatsBinding {
+                wid,
+                user,
+                workspace,
+                subject: subject.into(),
+                display: (!display.is_empty()).then(|| display.into()),
+            })
+        }))
+    }
+}
