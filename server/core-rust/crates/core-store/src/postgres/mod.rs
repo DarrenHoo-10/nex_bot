@@ -1,6 +1,7 @@
 //! Only repositories inside this crate can see the SQLx transaction.
 mod events;
 mod outbox;
+pub mod registration;
 pub use outbox::{Attempt, Decision, Outcome};
 #[cfg(feature = "test-support")]
 pub mod fixture;
@@ -74,11 +75,14 @@ pub type PgRead = PgTx<Reader>;
 pub type PgWrite = PgTx<Writer>;
 
 pub(crate) fn db_error(error: sqlx::Error) -> CoreError {
+    if matches!(error, sqlx::Error::PoolTimedOut) {
+        return CoreError::Busy;
+    }
     match error.as_database_error().and_then(|e| e.code()).as_deref() {
         Some("P7001") => CoreError::StaleFence,
         Some("42501") => CoreError::Forbidden,
         Some("23505") => CoreError::Conflict,
-        Some("55P03" | "40P01" | "40001") => CoreError::Busy,
+        Some("55P03" | "40P01" | "40001" | "57014" | "25P03" | "25P04") => CoreError::Busy,
         _ => CoreError::Internal,
     }
 }
@@ -356,16 +360,20 @@ impl PgWrite {
         }
         #[cfg(any(test, feature = "test-support"))]
         {
-            let late: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
-                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation'
+            let locked: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT 'app.' || c.relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.granted
                    AND l.mode IN ('RowShareLock','RowExclusiveLock')
-                   AND c.relkind='r' AND c.relnamespace='app'::regnamespace)",
+                   AND c.relkind IN ('r','p') AND c.relnamespace='app'::regnamespace ORDER BY 1",
             )
-            .fetch_one(&mut *self.sql)
+            .fetch_all(&mut *self.sql)
             .await
             .map_err(db_error)?;
-            assert!(!late, "workflow lock taken after app rows were locked");
+            assert!(
+                locked.is_empty(),
+                "lock_workflow() must precede row locks on {}",
+                locked.join(", ")
+            );
         }
         // Queueing here is normal, so wait longer than for a stray row lock. The
         // transaction timeout still bounds the whole write.
@@ -382,5 +390,43 @@ impl PgWrite {
         }
         self.mode.workflow = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_exhaustion_is_busy_but_pool_shutdown_is_not() {
+        assert_eq!(db_error(sqlx::Error::PoolTimedOut), CoreError::Busy);
+        assert_eq!(db_error(sqlx::Error::PoolClosed), CoreError::Internal);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn database_timeouts_are_retryable_without_hiding_conflicts() {
+        fixture::isolated(|db| async move {
+            for (code, expected) in [
+                ("57014", CoreError::Busy),
+                ("25P03", CoreError::Busy),
+                ("25P04", CoreError::Busy),
+                ("55P03", CoreError::Busy),
+                ("40P01", CoreError::Busy),
+                ("40001", CoreError::Busy),
+                ("23505", CoreError::Conflict),
+                ("42501", CoreError::Forbidden),
+                ("P7001", CoreError::StaleFence),
+                ("22012", CoreError::Internal),
+            ] {
+                let statement = format!("DO $$ BEGIN RAISE SQLSTATE '{code}'; END $$");
+                let error = sqlx::query(&statement)
+                    .execute(&db.admin)
+                    .await
+                    .expect_err("injected");
+                assert_eq!(db_error(error), expected, "{code}");
+            }
+        })
+        .await;
     }
 }
