@@ -8,6 +8,8 @@ impl PgWrite {
     /// The caller has just started a new utterance. Supersede only finished,
     /// unanswered attempts in this session. Other live streams may coexist.
     pub async fn retire_dictation(&mut self, session_hash: &str, request: &str) -> Result<()> {
+        self.recover_delivery_page(crate::domains::sync_push::DeliveryQueue::Dictation)
+            .await?;
         let w = self.context().wid();
         sqlx::query("SELECT control.reconcile_effect(effect_key,attempt_id,'dictation-closed',$3,'cancelled',NULL)
           FROM (SELECT effect_key,attempt_id FROM app.outbox WHERE wid=$1 AND kind LIKE 'dictation.%'
