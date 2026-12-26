@@ -11,6 +11,18 @@
 | 私聊进度卡和最终回复 | progress_edits_are_coalesced_and_final_wins、signed_receiver_ack_retry_and_topic_cursor |
 | 发送、回应、静默、贴纸、群与贴纸管理、订阅 | management_receipts_variants_and_all_destinations、names_markup_and_sticker_ranking、group_scope_delivery_tools_and_late_gateway_receipt |
 | 本地和共享分片的人工裁定 | only_confirmed_non_delivery_rotates_uuid、shared_rotation_requires_gateway_proof_and_rejects_stale_lookup |
+| 绑定代次、停放探测和陌生人私聊隔离 | signed_receiver_ack_retry_and_topic_cursor、parked_private_inbound_probes_twice_and_excludes_strangers |
+| 已删群话题、Jev 名称和头像版本 | deleted_inline_topic_jev_names_and_avatar_digest |
+| 超窗投递与换绑后的关闭 | expired_pending_is_immediately_reconcilable、owner_close_unblocks_only_the_affected_reply |
+| 刷新中断与并发等待 | interrupted_refresh_keeps_grant_and_retries_after_backoff、token_outage_is_not_a_login_rejection |
+| 工具密钥遮罩、共享订阅、后台任务及审批 | outbound_masks_decoded_leaves_and_rejects_encoded_parameters、shared_report_identity_and_disabled_private_destination、job_reports_follow_origin_and_masked_delegated_approval_is_app_only |
+| 删除应用与历史清理 | deletion_revokes_immediately_and_drains_bounded_history |
+| 本地绝对路径和贴纸导入 | private_projection_and_history_order |
+
+## 恢复行为
+
+- 同一应用的刷新由一个请求发起。其他调用在事务外等待同一尝试的结果，最长 15 秒。临时故障或结果不明时保留原凭据，退避 5 秒后由下一次使用触发刷新。只有明确的 invalid_grant 才清除原授权。发送结果不明的消息仍须查回执或人工核实。
+- 删除应用时在同一事务撤销凭据、删除连接器并登记清理。后台每次最多删除 64 条历史记录，未清理完成前不复用该应用 ID。其他应用继续运行。
 
 ## 接入点
 

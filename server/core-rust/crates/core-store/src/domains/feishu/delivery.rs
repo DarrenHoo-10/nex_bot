@@ -49,7 +49,7 @@ impl<M: Send> PgTx<M> {
     // disabled. Never expose this unrestricted projection to a listing or retry.
     pub async fn feishu_close_candidate(&mut self, id: &str) -> Result<Part> {
         let w = self.context().wid();
-        part(opt!(self,"SELECT to_jsonb(p) FROM app.feishu_delivery_parts p WHERE wid=$1 AND id=$2 AND state IN ('unknown','needs_reconciliation','cancelled')",w,id).ok_or(CoreError::NotFound)?)
+        part(opt!(self,"SELECT to_jsonb(p) FROM app.feishu_delivery_parts p WHERE wid=$1 AND id=$2 AND state IN ('unknown','needs_reconciliation','cancelled') AND NOT EXISTS(SELECT FROM app.feishu_cleanup q WHERE q.wid=p.wid AND q.app_id=p.app_id)",w,id).ok_or(CoreError::NotFound)?)
     }
     pub async fn feishu_next_lookup(&mut self) -> Result<Option<i64>> {
         let w = self.context().wid();
@@ -61,6 +61,7 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn feishu_deliveries(&mut self) -> Result<Value> {
         let w = self.context().wid();
+        let at = now();
         let rows=list!(self,"SELECT (to_jsonb(p)-ARRAY['wid','attempt','started_at','claim_epoch','binding','lookup_count']) ||
  jsonb_build_object('dedupUntil',p.first_post_at+3600000,'state',CASE WHEN p.state='unknown' OR
  (p.state='pending' AND p.operation='send' AND ((p.attempts>0 AND p.post_tracking_version=0) OR p.first_post_at>$2 OR p.first_post_at<=$2-3600000)) THEN 'needs_reconciliation' ELSE p.state END,
@@ -69,12 +70,14 @@ impl<M: Send> PgTx<M> {
  FROM app.feishu_delivery_parts p JOIN app.feishu_destinations d USING(wid,app_id,chat_id)
  LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
  WHERE p.wid=$1 AND ((p.binding IS NULL AND a.owner_open_id=d.actor_open_id) OR (p.binding IS NOT NULL AND p.binding=d.binding AND p.binding->>'actorOpenId'=d.actor_open_id))
- ORDER BY p.created_at DESC,p.source_key,p.part,p.id",w,now());
-        let unresolved: Vec<_> = rows
-            .iter()
-            .filter(|p| p["state"] == "needs_reconciliation")
-            .map(|p| &p["id"])
-            .collect();
+ ORDER BY p.created_at DESC,p.source_key,p.part,p.id",w,at);
+        // Keep orphan IDs available for owner cancellation without exposing
+        // private content from the previous binding.
+        let unresolved:Vec<String>=sqlx::query_scalar("SELECT id FROM app.feishu_delivery_parts p WHERE wid=$1 AND
+          (state IN ('unknown','needs_reconciliation') OR (state='pending' AND operation='send'
+           AND ((attempts>0 AND post_tracking_version=0) OR first_post_at>$2 OR first_post_at<=$2-3600000)))
+          AND NOT EXISTS(SELECT FROM app.feishu_cleanup q WHERE q.wid=p.wid AND q.app_id=p.app_id)
+          ORDER BY created_at DESC,id").bind(w).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(json!({"parts":rows,"unresolvedIds":unresolved}))
     }
     pub async fn feishu_send_allowed(&mut self, p: &Part) -> Result<bool> {
@@ -139,7 +142,7 @@ impl PgWrite {
         let w = self.context().wid();
         let key = part_key(m.source, m.app, m.chat, m.part);
         let n=exec!(self,"INSERT INTO app.feishu_delivery_parts(wid,id,source_key,app_id,chat_id,conversation_id,root_id,job_id,content,msg_type,part,operation,target_id,uuid,actor_open_id,audience,subscription_id,subscription_version,content_kind,scenario,created_at,post_tracking_version,inline,binding)
- SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,1,$22,binding FROM app.feishu_destinations WHERE wid=$1 AND app_id=$4 AND chat_id=$5 AND enabled=1 ON CONFLICT DO NOTHING",
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,1,$22,binding FROM app.feishu_destinations WHERE wid=$1 AND app_id=$4 AND chat_id=$5 AND enabled=1 AND NOT EXISTS(SELECT FROM app.feishu_cleanup WHERE wid=$1 AND app_id=$4) ON CONFLICT DO NOTHING",
  w,&key,m.source,m.app,m.chat,m.conversation,m.root,m.job,&m.content,m.msg_type,m.part,if m.target.is_some(){"patch"}else{"send"},m.target,&key[..32],m.actor,m.audience,m.subscription.map(|t|t.0),m.subscription.map(|t|t.1),m.kind,m.scenario,now(),i64::from(m.inline));
         if n == 1 {
             exec!(

@@ -37,7 +37,7 @@ impl Feishu {
         c.store.validate(c.context, c.fence).await?;
         let mut tx = c.store.write(c.context, c.fence).await?;
         let access = tx
-            .feishu_user_access(&app.app, c.task, c.other_group, &self.cipher, rejected)
+            .feishu_access_for_request(&app.app, c.task, c.other_group, &self.cipher, rejected)
             .await?;
         if permit.is_cancelled() {
             return Err(CoreError::StaleFence);

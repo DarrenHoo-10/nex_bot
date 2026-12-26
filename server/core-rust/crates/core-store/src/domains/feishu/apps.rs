@@ -126,6 +126,9 @@ impl PgWrite {
         shared: Option<&str>,
         hooks: &Services,
     ) -> Result<Value> {
+        if action == "delete" {
+            self.lock_workflow().await?;
+        }
         let w = self.context().wid();
         if action == "save" {
             let app = text(&v["appId"], 100)?;
@@ -151,6 +154,14 @@ impl PgWrite {
                 app
             ) {
                 return Err(error("该应用已添加"));
+            }
+            if val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.feishu_cleanup WHERE wid=$1 AND app_id=$2)",
+                w,
+                app
+            ) {
+                return Err(error("该应用的历史记录正在清理，请稍后再添加"));
             }
             let connector = id();
             hooks
@@ -284,42 +295,11 @@ impl PgWrite {
             "delete" => {
                 exec!(
                     self,
-                    "DELETE FROM app.feishu_reply_waiting q USING app.feishu_delivery_parts p WHERE q.wid=$1 AND p.wid=q.wid AND p.app_id=$2 AND q.waiting_for=p.id",
+                    "INSERT INTO app.feishu_cleanup(wid,app_id) VALUES($1,$2)",
                     w,
                     app
                 );
-                for table in [
-                    "personal_feishu_messages",
-                    "personal_feishu_outbound",
-                    "feishu_group_settings",
-                    "feishu_users",
-                    "feishu_chat_history",
-                    "feishu_jev_decisions",
-                    "feishu_task_actions",
-                    "feishu_sticker_keys",
-                    "feishu_topic_aliases",
-                    "feishu_destinations",
-                    "feishu_subscriptions",
-                ] {
-                    exec!(
-                        self,
-                        &format!("DELETE FROM app.{table} WHERE wid=$1 AND app_id=$2"),
-                        w,
-                        app
-                    );
-                }
-                exec!(
-                    self,
-                    "DELETE FROM app.feishu_delivery_reconciliations WHERE wid=$1 AND part_id IN (SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2)",
-                    w,
-                    app
-                );
-                exec!(
-                    self,
-                    "DELETE FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2",
-                    w,
-                    app
-                );
+                self.notify_on_commit("feishu.maintenance");
                 exec!(
                     self,
                     "DELETE FROM app.feishu_flows WHERE wid=$1 AND kind='user-auth' AND owner_id=$2",
@@ -564,6 +544,18 @@ impl PgWrite {
         task: &str,
         other_group: bool,
         cipher: &WorkspaceCipher,
+    ) -> Result<Access> {
+        self.feishu_access_for_request(app, task, other_group, cipher, None)
+            .await
+    }
+    /// If OpenAPI explicitly refused this token, a concurrent rotation can
+    /// already have supplied a different one. Avoid rotating it a second time.
+    pub async fn feishu_access_for_request(
+        &mut self,
+        app: &str,
+        task: &str,
+        other_group: bool,
+        cipher: &WorkspaceCipher,
         rejected: Option<&str>,
     ) -> Result<Access> {
         self.feishu_authorize_tool(task, true, other_group, None)
@@ -644,8 +636,61 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Delete at most one batch in this transaction. Children referencing a
+    /// delivery must be gone before deleting the part used to locate them.
+    async fn clean_removed_feishu(&mut self) -> Result<bool> {
+        let w = self.context().wid();
+        let Some(app): Option<String> = opt!(
+            self,
+            "SELECT app_id FROM app.feishu_cleanup WHERE wid=$1 ORDER BY app_id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            w
+        ) else {
+            return Ok(false);
+        };
+        for (table, column) in [
+            ("feishu_reply_waiting", "waiting_for"),
+            ("feishu_delivery_reconciliations", "part_id"),
+        ] {
+            let sql=format!("DELETE FROM app.{table} WHERE wid=$1 AND ctid IN
+                (SELECT h.ctid FROM app.{table} h JOIN app.feishu_delivery_parts p ON p.wid=h.wid AND p.id=h.{column}
+                 WHERE h.wid=$1 AND p.app_id=$2 LIMIT 64 FOR UPDATE OF h)");
+            if exec!(self, &sql, w, &app) > 0 {
+                return Ok(true);
+            }
+        }
+        for table in [
+            "personal_feishu_messages",
+            "personal_feishu_outbound",
+            "feishu_group_settings",
+            "feishu_users",
+            "feishu_chat_history",
+            "feishu_jev_decisions",
+            "feishu_task_actions",
+            "feishu_sticker_keys",
+            "feishu_topic_aliases",
+            "feishu_destinations",
+            "feishu_subscriptions",
+            "feishu_delivery_parts",
+        ] {
+            let sql = format!(
+                "DELETE FROM app.{table} WHERE wid=$1 AND ctid IN
+                (SELECT ctid FROM app.{table} WHERE wid=$1 AND app_id=$2 LIMIT 64 FOR UPDATE)"
+            );
+            if exec!(self, &sql, w, &app) > 0 {
+                return Ok(true);
+            }
+        }
+        exec!(
+            self,
+            "DELETE FROM app.feishu_cleanup WHERE wid=$1 AND app_id=$2",
+            w,
+            &app
+        );
+        Ok(true)
+    }
     pub async fn feishu_maintenance(&mut self) -> Result<bool> {
         let w = self.context().wid();
+        let cleaning = self.clean_removed_feishu().await?;
         let n = exec!(
             self,
             "DELETE FROM app.feishu_nonce WHERE wid=$1 AND nonce IN (SELECT nonce FROM app.feishu_nonce WHERE wid=$1 AND deadline<=$2 ORDER BY deadline LIMIT 256)",
@@ -660,7 +705,7 @@ impl PgWrite {
             now() - 60000
         );
         self.feishu_recover_profile().await?;
-        Ok(self.probe_feishu_inbound().await? || n == 256)
+        Ok(self.probe_feishu_inbound().await? || cleaning || n == 256)
     }
 }
 pub enum Access {
@@ -683,8 +728,9 @@ fn cached_token(
     if status == Some("sending") {
         return Ok(None);
     }
+    const REFRESH_BACKOFF_MS: i64 = 5000;
     let backoff = matches!(status, Some("unknown" | "not_started"))
-        && at.is_some_and(|start| (t - 4999..=t).contains(&start));
+        && at.is_some_and(|start| start <= t && t.saturating_sub(start) < REFRESH_BACKOFF_MS);
     let token = value(&v["accessToken"]);
     if !token.is_empty()
         && Some(token) != rejected

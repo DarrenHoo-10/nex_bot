@@ -849,12 +849,12 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
             .await
             .unwrap();
         assert!(
-            tx.feishu_user_access("a", "owner", true, &cipher, None)
+            tx.feishu_user_access("a", "owner", true, &cipher)
                 .await
                 .is_err()
         );
         let Access::Refresh { attempt: first, .. } = tx
-            .feishu_user_access("a", "owner", false, &cipher, None)
+            .feishu_user_access("a", "owner", false, &cipher)
             .await
             .unwrap()
         else {
@@ -865,7 +865,7 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
         // Another caller observes the same outstanding exchange.
         let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(
-            matches!(tx.feishu_user_access("a","owner",false,&cipher,None).await,Ok(Access::Wait(id)) if id==first)
+            matches!(tx.feishu_user_access("a","owner",false,&cipher).await,Ok(Access::Wait(id)) if id==first)
         );
         assert!(
             tx.feishu_refresh_observation("a", first, &cipher)
@@ -888,8 +888,7 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
             CoreError::Busy,
         ] {
             assert!(matches!(
-                tx.feishu_user_access("a", "owner", false, &cipher, None)
-                    .await,
+                tx.feishu_user_access("a", "owner", false, &cipher).await,
                 Err(CoreError::Busy)
             ));
             sqlx::query("UPDATE app.personal_feishu_apps SET refresh_at=refresh_at-6000")
@@ -897,7 +896,7 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
                 .await
                 .unwrap();
             let Access::Refresh { attempt, token } = tx
-                .feishu_user_access("a", "owner", false, &cipher, None)
+                .feishu_user_access("a", "owner", false, &cipher)
                 .await
                 .unwrap()
             else {
@@ -919,7 +918,7 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
             .await
             .unwrap();
         let Access::Refresh { attempt, .. } = tx
-            .feishu_user_access("a", "owner", false, &cipher, None)
+            .feishu_user_access("a", "owner", false, &cipher)
             .await
             .unwrap()
         else {
@@ -933,7 +932,7 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
         tx.commit().await.unwrap();
         let mut follower = store.write(&ctx, &f).await.unwrap();
         assert!(
-            matches!(follower.feishu_user_access("a","owner",false,&cipher,None).await,Ok(Access::Wait(id)) if id==attempt)
+            matches!(follower.feishu_user_access("a","owner",false,&cipher).await,Ok(Access::Wait(id)) if id==attempt)
         );
         follower.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
@@ -953,10 +952,10 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
 
         let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(
-            matches!(tx.feishu_user_access("a","owner",false,&cipher,Some("old")).await,Ok(Access::Ready(v)) if v=="new")
+            matches!(tx.feishu_access_for_request("a","owner",false,&cipher,Some("old")).await,Ok(Access::Ready(v)) if v=="new")
         );
         let Access::Refresh { attempt, .. } = tx
-            .feishu_user_access("a", "owner", false, &cipher, Some("new"))
+            .feishu_access_for_request("a", "owner", false, &cipher, Some("new"))
             .await
             .unwrap()
         else {
@@ -1175,6 +1174,13 @@ async fn owner_close_unblocks_only_the_affected_reply() {
             .execute(tx.connection())
             .await
             .unwrap();
+        sqlx::query("UPDATE app.feishu_destinations SET actor_open_id='new-owner'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let listed = tx.feishu_deliveries().await.unwrap();
+        assert_eq!(listed["parts"], json!([]));
+        assert_eq!(listed["unresolvedIds"], json!([close.id]));
         let prior = tx.feishu_close_candidate(&close.id).await.unwrap();
         tx.reconcile_feishu(&prior, &close, "owner").await.unwrap();
         let current = tx.feishu_close_candidate(&close.id).await.unwrap();
@@ -2066,6 +2072,83 @@ async fn job_reports_follow_origin_and_masked_delegated_approval_is_app_only() {
         tx.feishu_publish_batch(&vault).await.unwrap();
         let chat:String=sqlx::query_scalar("SELECT chat_id FROM app.feishu_delivery_parts WHERE source_key='reply:job-report:fixture'").fetch_one(tx.connection()).await.unwrap();
         assert_eq!(chat, "c");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn deletion_revokes_immediately_and_drains_bounded_history() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let cipher = WorkspaceCipher::from_root(&[9; 32], None).unwrap();
+        db.seed(&store,&ctx,&f,"UPDATE app.personal_feishu_apps SET app_id='cli_test';
+            UPDATE app.feishu_destinations SET app_id='cli_test';
+            INSERT INTO app.feishu_users SELECT app.current_wid(),'cli_test',i::text,'fixture',1 FROM generate_series(1,170) i;
+            INSERT INTO app.feishu_users VALUES(app.current_wid(),'other','keep','fixture',1)").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let intent = Intent {
+            app: "cli_test",
+            ..reply(0)
+        };
+        tx.enqueue_feishu(&intent).await.unwrap();
+        let send = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.settle_feishu(&send, &transport::unknown())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.feishu_manage(
+            "delete",
+            &json!({"id":"connector","version":1}),
+            &cipher,
+            None,
+            &Fixture,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(tx.feishu_private_ids().await.unwrap().is_empty());
+        assert_eq!(tx.feishu_destinations().await.unwrap(), json!([]));
+        assert!(!tx.feishu_send_allowed(&send.part).await.unwrap());
+        let save = json!({"appId":"cli_test","appSecret":"synthetic","botId":"bot"});
+        assert!(
+            tx.feishu_manage("save", &save, &cipher, None, &Fixture)
+                .await
+                .is_err()
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_users")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(count, 171);
+        tx.commit().await.unwrap();
+        let mut remaining = count;
+        for _ in 0..20 {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let more = tx.feishu_maintenance().await.unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_users")
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+            assert!((0..=64).contains(&(remaining - n)));
+            remaining = n;
+            tx.commit().await.unwrap();
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(remaining, 1);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let closed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.feishu_closed_effects WHERE kind='delivery' AND operation_id=$1)").bind(&send.part.id).fetch_one(tx.connection()).await.unwrap();
+        assert!(closed);
+        tx.feishu_manage("save", &save, &cipher, None, &Fixture)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
     }
     isolated(scenario).await

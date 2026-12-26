@@ -45,7 +45,7 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         Ok(Value::Array(list!(
             self,
-            "SELECT to_jsonb(d)-ARRAY['wid','actor_open_id','binding','ingest_until','member_profiles','member_sync_at'] FROM app.feishu_destinations d WHERE wid=$1 ORDER BY app_id,chat_id",
+            "SELECT to_jsonb(d)-ARRAY['wid','actor_open_id','binding','ingest_until','member_profiles','member_sync_at'] FROM app.feishu_destinations d WHERE wid=$1 AND NOT EXISTS(SELECT FROM app.feishu_cleanup q WHERE q.wid=d.wid AND q.app_id=d.app_id) ORDER BY app_id,chat_id",
             w
         )))
     }
@@ -53,7 +53,7 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         Ok(Value::Array(list!(
             self,
-            "SELECT (to_jsonb(s)-'wid')||jsonb_build_object('kinds',kinds_json::jsonb,'scenarios',scenarios_json::jsonb) FROM app.feishu_subscriptions s WHERE wid=$1 ORDER BY updated_at DESC,id",
+            "SELECT (to_jsonb(s)-'wid')||jsonb_build_object('kinds',kinds_json::jsonb,'scenarios',scenarios_json::jsonb) FROM app.feishu_subscriptions s WHERE wid=$1 AND NOT EXISTS(SELECT FROM app.feishu_cleanup q WHERE q.wid=s.wid AND q.app_id=s.app_id) ORDER BY updated_at DESC,id",
             w
         )))
     }
