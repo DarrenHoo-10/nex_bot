@@ -140,7 +140,7 @@ function teamInstructions(workers: BotTeamRole[]): string {
       `- 角色 ${role}，引擎 ${engine}，模型 ${model || "默认"}，强度 ${effort || "默认"}`)].join("\n")
     : "请用协作模式（nex）自行安排 Agent 分工实现和审查。";
   const reviewer = workers.find(w => w.role === "审查") ?? workers.find(w => /审查|评审|复核|review/i.test(w.role));
-  const intro = `\n\n你负责带队和把关。${assignments}\n`;
+  const intro = `\n\n你负责带队和把关。${assignments}\n首次派活时用 --run-title（MCP 的 runTitle）为整场协作起一个概括目标的短名。\n`;
   if (workers.length && !reviewer) return intro + "完成后自己核对再汇报。";
   const flags = [
     "--review", reviewer?.engine ?? "<审查引擎>",

@@ -88,6 +88,7 @@ import {
 import { prependTeamSenderHeader, TEAM_REPORT_HEADER } from "./sender-label.ts";
 import { acceptance, assignmentHint, findingList, reviewFor, reviewSnapshot, reviewSpec, terminal, validVerdict, type ReviewSpec } from "./team-review.ts";
 import { teamDispatchLink } from "./team-links.ts";
+import { displayTeamRunTitle, newTeamRunTitle } from "./team-title.ts";
 import { readView } from "./tools.ts";
 import type { CliAgentWorkbench } from "./workbench.ts";
 
@@ -1393,7 +1394,7 @@ export class CliAgentTeamScheduler {
       id: runId,
       ...link,
       leadKey: String(row.lead_key) as CliSessionKey,
-      title: String(row.title),
+      title: displayTeamRunTitle(row.title, workers),
       status: String(row.status) as CliTeamRunStatus,
       limit: limits.maxWorkers,
       ...(limitHit ? { limitHit } : {}),
@@ -2331,11 +2332,12 @@ export class CliAgentTeamScheduler {
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
+      "- **首次派活时由主会话命名**。用 `--run-title`（MCP 的 `runTitle`）概括整场协作目标，建议 6 到 16 个字，如“登录超时排查”。`--title` 只写当前工人的任务。后续加人沿用原名。旧版工具不支持协作名时，请用首个任务标题概括目标。",
       "- `nex devices` — 查看同账号下在线及休眠（可唤醒）电脑的设备 ID、平台、状态与可用协作工具（只读，不触发唤醒）",
       "- `nex wake <设备ID或唯一名称>` — 唤醒处于休眠状态的云电脑（如 Grok Bot 云电脑）并等待上线就绪（已在线时直接返回，不重复消耗额度）",
       "- `nex agents [--device <设备ID或唯一名称>]` — 查看本机或目标设备可派活的 Agent、可用账号与各引擎当前可用模型 ID",
       "- `nex models [agent] [--account <账号名>] [--device <设备ID或唯一名称>]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
-      "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--account <账号名>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；目标处于休眠状态时会按需自动唤醒；`--in <工人>` 自动跟随该工人的设备与目录）",
+      "- `nex start <agent> [--run-title <协作名>] --title <工人任务> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--account <账号名>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；目标处于休眠状态时会按需自动唤醒；`--in <工人>` 自动跟随该工人的设备与目录）",
       "- `nex status` — 查看所有工人状态、最近汇报摘要和未读消息数",
       "- `nex inbox` — 读取新消息并标记已读",
       `- \`nex send <工人> [--steer|--queue] --file <正文文件>\` — 给工人补充说明、派回修复或请审查员复审；由主会话决定方式：默认 \`--queue\` 写入该工人的有界队列（最多 ${this.maxPendingPerRecipient} 条）等对方本轮结束后按序投递，\`--steer\` 直接引导运行中的工人（不支持或无法实时引导时直接报错，不自动改排队）`,
@@ -2346,7 +2348,7 @@ export class CliAgentTeamScheduler {
       "- `nex done --file <交付摘要文件>` — 所有工人结算且闭环完成后声明协作完成",
       "",
       "## 常见组合示例（并非固定流程，按用户要求灵活安排）",
-      "1. 手动实现 → 审查 → 修复 → 复审闭环：先 `nex agents` 或 `nex models agy` 拿到准确模型 ID，再 `nex start agy --role 实现 --model <精确ID> --title \"...\" --in worktree --file .nex-team/plan.md` → 汇报后 `nex start codex --role 审查 --in agy-1 --title \"...\" --file .nex-team/review.md` → 若发现问题，`nex send agy-1 --file .nex-team/fixes.md` 派回修复 → 修复汇报后 `nex send codex-1 --file .nex-team/recheck.md` 复审 → 通过后 `nex done --file .nex-team/summary.md`。",
+      "1. 手动实现 → 审查 → 修复 → 复审闭环：先 `nex agents` 或 `nex models agy` 拿到准确模型 ID，再 `nex start agy --run-title \"登录超时修复\" --role 实现 --model <精确ID> --title \"修复登录请求超时\" --in worktree --file .nex-team/plan.md` → 汇报后 `nex start codex --role 审查 --in agy-1 --title \"审查超时处理\" --file .nex-team/review.md` → 若发现问题，`nex send agy-1 --file .nex-team/fixes.md` 派回修复 → 修复汇报后 `nex send codex-1 --file .nex-team/recheck.md` 复审 → 通过后 `nex done --file .nex-team/summary.md`。",
       "2. 多方案对比：分别对不同 Agent 跑 `nex start ... --in worktree`，汇报后各看 diff 挑更优版本。",
       "3. 拆开并行：派多个 `--in worktree` 工人，测试工人用 `--after worker-1,worker-2` 等待依赖完成后自动启动。",
       "",
@@ -2502,7 +2504,7 @@ export class CliAgentTeamScheduler {
     }
     lines.push(
       isRemote
-        ? `提示：在目标设备启动工人时请保留设备参数并直接使用上面列出的模型 ID，例如 \`nex start <agent> --device ${targetArg} --cwd "<目标目录>" --title <标题> --file <任务文件> --model <模型ID>\`。`
+        ? `提示：在目标设备启动工人时请保留设备参数并直接使用上面列出的模型 ID，例如 \`nex start <agent> --device ${targetArg} --cwd "<目标目录>" [--run-title <协作名>] --title <工人任务> --file <任务文件> --model <模型ID>\`。`
         : "提示：启动工人时 `--model` 请直接使用上面列出的模型 ID。",
     );
     return {
@@ -2595,8 +2597,8 @@ export class CliAgentTeamScheduler {
     const nextStep = dispatchOff
       ? "当前设置已关闭协作派活（用户可在 设置 -> 协作 中开启）。"
       : isRemote
-        ? `下一步：用 \`nex start <agent> --device ${targetArg} --cwd "<目标目录>" --title <标题> --file <任务文件> [--model <精确模型ID>]\` 派出工人；也可用 \`nex models <agent> --device ${targetArg}\` 查看完整模型列表。`
-        : "下一步：用 `nex start <agent> --title <标题> --file <任务文件> [--model <精确模型ID>]` 派出工人；也可用 `nex models <agent>` 查看完整模型列表。";
+        ? `下一步：用 \`nex start <agent> --device ${targetArg} --cwd "<目标目录>" [--run-title <协作名>] --title <工人任务> --file <任务文件> [--model <精确模型ID>]\` 派出工人；也可用 \`nex models <agent> --device ${targetArg}\` 查看完整模型列表。`
+        : "下一步：用 `nex start <agent> [--run-title <协作名>] --title <工人任务> --file <任务文件> [--model <精确模型ID>]` 派出工人；也可用 `nex models <agent>` 查看完整模型列表。";
     return {
       ok: true,
       text: [
@@ -3037,6 +3039,8 @@ export class CliAgentTeamScheduler {
       }
     } else {
       if (!leadSession) return { ok: false, error: "找不到当前主会话信息，请稍后重试" };
+      // An invalid first dispatch must not leave an empty run that owns the next attempt's name.
+      if (afterNames.length) return { ok: false, error: `\`--after\` 指定的工人 ${afterNames[0]} 不存在` };
       if (review && activeSettings.maxWorkers < 2) return { ok: false, error: "自动审查需要两个工人名额（实现者和审查者各一个）" };
       const runId = `team_${id()}`;
       const limitsSnapshot = {
@@ -3045,12 +3049,11 @@ export class CliAgentTeamScheduler {
         idlePauseHours: activeSettings.limits.idlePauseHours,
         circuitBreakerFailures: activeSettings.limits.circuitBreakerFailures,
       };
-      const runTitle = leadSession.title.trim() || title;
       this.store.insert("cli_team_runs", {
         id: runId,
         lead_key: leadKey,
         device_id: sourceDeviceId,
-        title: runTitle.slice(0, 200),
+        title: newTeamRunTitle(args.runTitle, title),
         cwd: leadSession.cwd,
         limits_json: JSON.stringify(limitsSnapshot),
         status: "active",
@@ -3870,7 +3873,7 @@ export class CliAgentTeamScheduler {
   private cmdStatus(leadKey: CliSessionKey): TeamCallResult {
     const run = this.activeRunRow(leadKey) ?? this.latestRunRow(leadKey);
     if (!run) {
-      return { ok: true, text: "当前会话尚未开启协作。运行 `nex start <agent> --title ... --file ...` 开始。", data: { run: null } };
+      return { ok: true, text: "当前会话尚未开启协作。运行 `nex start <agent> --run-title <协作名> --title <工人任务> --file <任务文件>` 开始。", data: { run: null } };
     }
     const view = this.runViewFromRow(run);
     const leadSession = this.hub.session(leadKey);

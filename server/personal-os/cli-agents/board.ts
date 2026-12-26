@@ -32,6 +32,7 @@ import { parseDispatchChecks } from "../../../shared/cli-dispatch.ts";
 import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import type { CoreStore, Row } from "../store.ts";
 import { teamDispatchLink, UNCLAIMED_TEAM_RUN } from "./team-links.ts";
+import { displayTeamRunTitle } from "./team-title.ts";
 import type { CliAttention } from "./attention.ts";
 import { CORE_REQUEST_PREFIX, type CliAgentHub } from "./hub.ts";
 
@@ -393,15 +394,16 @@ function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
     const link = teamDispatchLink(store, runId);
     const heldCount = Number(row.held_count ?? 0);
     const summary = decryptBoardText(store, row.summary);
+    const tasks = readRunTasks(store, runId, link);
     return {
       id: runId,
       ...link,
       leadKey: String(row.lead_key) as CliSessionKey,
-      title: String(row.title),
+      title: displayTeamRunTitle(row.title, tasks),
       status: String(row.status) as CliTeamRunStatus,
       ...(summary ? { summary } : {}),
       ...(heldCount > 0 ? { heldCount } : {}),
-      tasks: readRunTasks(store, runId, link),
+      tasks,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       ...(row.finished_at !== null && row.finished_at !== undefined ? { finishedAt: Number(row.finished_at) } : {}),

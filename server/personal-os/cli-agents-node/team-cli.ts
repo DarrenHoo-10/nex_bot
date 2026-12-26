@@ -148,6 +148,7 @@ export const NEX_MCP_TOOL_NAMES = [
 export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
   const guard =
+    "首次派活时用 `--run-title`（MCP 的 `runTitle`）给整场协作起一个简短、具体的名字。每个工人的任务另用 `--title` 指定。" +
     "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线/休眠电脑（休眠云电脑可用 `nex wake <设备>` 唤醒或直接 `nex start --device` 按需唤醒），再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），自动审查用 `--review <agent>`，手动多轮评审优先用 `nex send <工人名>` 复用已有工人。";
   if (mode === "auto") {
     return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
@@ -749,6 +750,7 @@ function usage() {
     "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
     "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
+    "首次派活:   nex start <agent> --run-title <协作名> --title <工人任务> --file <任务>",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
     "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
     "更换审查者: nex decide <实现者> extend --assignment <编号> --review <agent> [--review-model <模型>] [--review-effort <强度>]，每个关卡最多 extend 两次",
@@ -856,7 +858,7 @@ function parseCliArgs(argv) {
       }
       const target =
         (["start", "decide"].includes(positional[0]) && ["review", "review-model", "review-effort"].includes(name)) ||
-        (positional[0] === "start" && name === "review-rounds") ||
+        (positional[0] === "start" && (name === "review-rounds" || name === "run-title")) ||
         (positional[0] === "report" && name === "verdict") ||
         (["decide", "report"].includes(positional[0]) && name === "assignment") ||
         (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in" || name === "account")) ||
@@ -911,6 +913,7 @@ function buildPayload(command, positional, flags) {
     if (flags.device !== undefined) args.device = flags.device;
     if (flags.account !== undefined) args.account = flags.account;
     if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
+    if (command === "start" && flags["run-title"] !== undefined) args.runTitle = flags["run-title"];
     if (flags["review-rounds"] !== undefined) {
       if (!/^[1-5]$/.test(flags["review-rounds"])) throw new Error("--review-rounds 须为 1–5 的整数");
       args.reviewRounds = Number(flags["review-rounds"]);
@@ -2133,12 +2136,13 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy/pi）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；用 review 自动送审、修复和复审，手动多轮评审用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
+    name: "nex_start", command: "start", description: "首次派活时用 runTitle 为整场协作命名。派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy/pi）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；用 review 自动送审、修复和复审，手动多轮评审用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
     inputSchema: {
       type: "object",
       properties: {
         agent: { type: "string", enum: ["claude", "codex", "agy", "pi"] },
-        title: { type: "string" },
+        runTitle: { type: "string", description: "首次派活时填写。用简短的名称概括整场协作目标，如“登录超时排查”。后续派活沿用原名。" },
+        title: { type: "string", description: "本次派给这个工人的任务标题" },
         body: { type: "string", description: "任务说明正文（直接传 UTF-8 字符串）" },
         role: { type: "string" },
         device: { type: "string", description: "可选：目标电脑的设备 ID 或唯一名称（先通过 nex_devices 查看；跨设备时 cwd 必填）" },

@@ -25,6 +25,7 @@ import {
   summarizeFindingCounts,
 } from "../../../shared/cli-team.ts";
 import { readBotCollaborations } from "./bot-collaborations.ts";
+import { readBoard } from "./board.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
@@ -369,6 +370,10 @@ describe("pure nex command validator & worktree trust fixes", () => {
   it("allows only standalone pure nex commands and rejects all shell chaining/metacharacters", () => {
     expect(isPureNexCommand("nex status")).toBe(true);
     expect(isPureNexCommand("nex start agy --review codex --review-rounds 3 --review-model gpt-5.4 --review-effort high")).toBe(true);
+    expect(isPureNexCommand('nex start agy --run-title "登录 502 排查" --title "检查代理"')).toBe(true);
+    expect(isPureNexCommand("nex start agy --run-title=A --run-title B")).toBe(false);
+    expect(isPureNexCommand("nex start agy --run-title --device dev")).toBe(false);
+    expect(isPureNexCommand("nex send agy-1 --run-title A")).toBe(false);
     expect(isPureNexCommand("nex report --assignment example --verdict pass")).toBe(true);
     expect(isPureNexCommand("nex decide agy-1 extend --assignment example")).toBe(true);
     expect(isPureNexCommand("nex decide agy-1 extend --assignment example --review claude --review-model opus --review-effort high")).toBe(true);
@@ -660,6 +665,7 @@ describe("pure nex command validator & worktree trust fixes", () => {
   it("builds single-launch Codex MCP flags and lead instructions", () => {
     expect(leadInstruction("off")).toBe("");
     expect(leadInstruction("prompt")).toContain("nex guide");
+    expect(leadInstruction("prompt")).toContain("--run-title");
     expect(leadInstruction("prompt")).toContain("仅在用户要求");
     expect(leadInstruction("auto")).toContain("并行/独立审查");
 
@@ -730,12 +736,12 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     server.aliasSession(pendingRef, "agy:real-agy-1");
     const pipeRun = await runNode(
       path.join(binDir, "nex.mjs"),
-      ["start", "codex", "--title", "测试", "--cwd", dir, "--file", specFile],
+      ["start", "codex", "--run-title", "登录 502 排查", "--title", "测试", "--cwd", dir, "--file", specFile],
       { ...process.env, NEX_PIPE: server.pipe, NEX_SESSION: agyToken },
     );
     expect(pipeRun.code).toBe(0);
     expect(pipeRun.stdout).toContain("OK:agy:real-agy-1:start:中文任务说明 100% \"quoted\"");
-    expect(seen.at(-1)).toMatchObject({ command: "start", args: { agent: "codex", cwd: dir } });
+    expect(seen.at(-1)).toMatchObject({ command: "start", args: { agent: "codex", runTitle: "登录 502 排查", title: "测试", cwd: dir } });
 
     const findings = [{ severity: "P1", file: "src/app.ts", line: 42, issue: "检查退出状态" }];
     const findingsFile = path.join(dir, "findings.json");
@@ -751,6 +757,9 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     expect(seen.at(-1)).toMatchObject({ command: "report", args: { assignmentId: "example", verdict: "pass" } });
     const cli = (args: string[]) => runNode(path.join(binDir, "nex.mjs"), args,
       { ...process.env, NEX_PIPE: server.pipe, NEX_SESSION: agyToken });
+    expect((await cli(["start", "agy", "--run-title=A", "--run-title", "B"])).code).not.toBe(0);
+    expect((await cli(["start", "agy", "--run-title", "--title", "检查代理"])).code).not.toBe(0);
+    expect((await cli(["send", "agy-1", "--run-title", "B"])).code).not.toBe(0);
     expect((await cli(["start", "agy", "--review", "codex", "--review-model", "gpt-5.4", "--review-effort", "high", "--review-rounds", "2"])).code).toBe(0);
     expect(seen.at(-1)).toMatchObject({ command: "start", args: { review: "codex", reviewModel: "gpt-5.4", reviewEffort: "high", reviewRounds: 2 } });
     expect((await cli(["decide", "agy-1", "extend", "--assignment", "example"])).code).toBe(0);
@@ -787,6 +796,7 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
       JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "nex_status", arguments: {} } }),
       JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "nex_report", arguments: { outcome: "succeeded", file: secretFile } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "nex_start", arguments: { agent: "agy", runTitle: "登录修复", title: "检查代理", body: "核对转发" } } }),
     ].join("\n") + "\n";
     const mcpRun = await runNode(
       mcpScript,
@@ -804,6 +814,8 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
       review: { enum: ["claude", "codex", "agy", "pi"] }, reviewModel: { type: "string" }, reviewEffort: { type: "string" },
     });
     expect(tools.find((t: { name: string }) => t.name === "nex_start").inputSchema.properties.reviewRounds).toMatchObject({ minimum: 1, maximum: 5 });
+    expect(tools.find((t: { name: string }) => t.name === "nex_start").inputSchema.properties.runTitle).toMatchObject({ type: "string" });
+    expect(seen).toContainEqual(expect.objectContaining({ command: "start", args: expect.objectContaining({ runTitle: "登录修复", title: "检查代理" }) }));
     const mcpFileAttempt = mcpLines.find((m) => m.id === 4)?.result;
     expect(mcpFileAttempt?.isError).toBe(true);
     expect(mcpFileAttempt?.content?.[0]?.text).not.toContain("TOP_SECRET_DO_NOT_LEAK");
@@ -898,6 +910,52 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   const gated = { agent: "agy", title: "实现", body: "原任务要求", review: "codex", reviewModel: "gpt-5.4", reviewEffort: "high" };
   const issues = Array.from({ length: 6 }, (_, i) => ({ severity: "P1", issue: `**异常**\n/repo/src/a.ts 问题${i}`, file: "src/a.ts", line: i + 1 }));
   const completed = { outcome: "succeeded", brief: "已核对" };
+
+  it("keeps the lead's run title separate from every worker task and names the next run independently", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    const { cliTeams, store } = f.app;
+    expect((await dev.teamCall(leadRef, "guide")).text).toContain("--run-title");
+    const invalid = await dev.teamCall(leadRef, "start", { agent: "agy", runTitle: "无效派活", title: "检查", body: "核对", after: "agy-9" });
+    expect(invalid.ok).toBe(false);
+    expect(cliTeams.listRuns(leadKey)).toHaveLength(0);
+    const start = (title: string, runTitle?: string) => dev.teamCall(leadRef, "start", { agent: "agy", runTitle, title, body: "核对" });
+    const first = await start("检查代理", "  登录  502\n排查  ");
+    const { runId } = first.data;
+    const second = await start("检查服务器", "后续工人不应改名");
+    expect(second.data.runId).toBe(runId);
+    expect(cliTeams.runView(runId)?.title).toBe("登录 502 排查");
+    expect(dev.started.map(worker => worker.team?.title)).toEqual(["检查代理", "检查服务器"]);
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("协作：登录 502 排查");
+    for (const worker of dev.started) {
+      await until(() => dev.sentTexts.some(t => t.ref === worker.ref));
+      expect((await dev.teamCall(worker.ref as CliSessionRef, "report", completed)).ok).toBe(true);
+    }
+    expect((await dev.teamCall(leadRef, "done", { body: "已修复" })).ok).toBe(true);
+    const next = await start("修复自动审查阻塞");
+    expect(next.data.runId).not.toBe(runId);
+    expect(cliTeams.runView(next.data.runId)?.title).toBe("修复自动审查阻塞");
+    expect(cliTeams.listRuns(leadKey).find(run => run.id === runId)?.title).toBe("登录 502 排查");
+
+    // Historic runs copied a clipped memory preamble, sometimes without its closing tag.
+    const prefix = "<nexbot-memory-context> 以下是 NexBot 的参考记忆";
+    store.run("UPDATE cli_team_runs SET title=? WHERE lead_key=?", prefix, leadKey);
+    const history = cliTeams.listRuns(leadKey);
+    expect(history.find(run => run.id === runId)?.title).toBe("检查代理");
+    expect(history.find(run => run.id === next.data.runId)?.title).toBe("修复自动审查阻塞");
+    expect(readBoard(store).runs.find(run => run.id === runId)?.title).toBe("检查代理");
+    expect(store.get("SELECT title FROM cli_team_runs WHERE id=?", runId)?.title).toBe(prefix);
+  });
+
+  it("falls back to a short task name when an older lead forwards a context block as the run title", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const title = "修复登录" + "🔧".repeat(40);
+    const start = await dev.teamCall(leadRef, "start", {
+      agent: "agy", title, body: "检查", runTitle: "<nexbot-memory-context>内部内容</nexbot-memory-context>",
+    });
+    const run = f.app.cliTeams.runView(start.data.runId)!;
+    expect(run.title).toBe("修复登录" + "🔧".repeat(27) + "…");
+    expect(run.workers[0].title).toBe(title);
+  });
 
   it("upgrades the old maximum only once, retaining lower settings and closed run limits", async () => {
     const { f, dev, leadRef } = await launchFixture();
