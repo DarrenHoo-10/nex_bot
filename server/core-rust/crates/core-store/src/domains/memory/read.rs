@@ -1,6 +1,6 @@
 use super::*;
 
-const SOURCES: &str = r#"
+pub(super) const SOURCES: &str = r#"
  public_chat AS (
     SELECT conversation_id FROM app.agent_topics WHERE audience='public'
     UNION ALL SELECT c.conversation_id FROM app.agent_topic_children c JOIN app.agent_topics t
@@ -24,7 +24,7 @@ const SOURCES: &str = r#"
     AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
  )
 "#;
-const VERIFIED: &str = r#"
+pub(super) const VERIFIED: &str = r#"
   (jsonb_array_length(m.refs_json::jsonb)>0 AND NOT EXISTS(
    SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
    WHERE NOT EXISTS(SELECT FROM originals s WHERE s.id=ref->>'id'

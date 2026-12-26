@@ -701,6 +701,7 @@ impl PgWrite {
             mid
         );
         self.retire_memories(&topics).await?;
+        self.drop_refs(&[mid.to_owned()], &[]).await?;
         self.notify_on_commit("memory.due");
         Ok(())
     }

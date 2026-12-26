@@ -32,12 +32,17 @@ impl PgWrite {
         let (start, end) = import.as_ref().map_or((cursor, i64::MAX), |(_, from, to)| {
             (from.saturating_sub(1), *to)
         });
-        let mut kind = "retain";
-        let mut rows:Vec<Value>=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
+        self.migration_start(bot).await?;
+        let mut kind = "message-deletion";
+        let mut rows = self.review_batch(owner, bot).await?;
+        if rows.is_empty() {
+            kind = "retain";
+            rows=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
      FROM app.chat_visible m WHERE m.bot_id=$1 AND m.seq>$2 AND m.seq<=$3 AND m.role IN ('user','assistant','peer')
       AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND ($4 OR m.source_key NOT LIKE 'stock-history:%')
       AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL AND message_ids::jsonb ? m.id)
      ORDER BY m.seq LIMIT 32",bot,start,end,import.is_some());
+        }
         if rows.is_empty() {
             if let Some((key, _, _)) = import.as_ref() {
                 exec!(
@@ -47,23 +52,8 @@ impl PgWrite {
                 );
                 return Ok(true);
             }
-            kind = "topic";
-            let reader = Reader {
-                owner,
-                bot,
-                public: false,
-                search_allowed: true,
-            };
-            let facts = self
-                .memory_rows(&reader, Pool::Memory, &Filter::default(), 256)
-                .await?;
-            rows = facts
-                .iter()
-                .filter(|r| r.extra["kind"] != "topic" && r.extra["botId"] == bot)
-                .take(16)
-                .map(Row::item)
-                .collect();
-            if rows.len() < 2 {
+            (kind, rows) = self.next_topics(owner, bot).await?;
+            if rows.is_empty() {
                 kind = "episode";
                 rows=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
          FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.conversation_id=m.conversation_id
@@ -109,6 +99,10 @@ impl PgWrite {
             last,
             now(),job.organizer.as_deref()
         );
+        self.dispatch_work(ports, job).await?;
+        Ok(true)
+    }
+    async fn dispatch_work(&mut self, ports: &Ports, job: Work) -> Result<()> {
         // One outstanding receipt per bot. Only a definitive unavailability
         // before inbox acceptance may fall back to the configured model.
         exec!(self, "SAVEPOINT memory_inbox");
@@ -139,7 +133,7 @@ impl PgWrite {
             value => value?,
         }
         exec!(self, "RELEASE SAVEPOINT memory_inbox");
-        Ok(true)
+        Ok(())
     }
     async fn submit_model(&mut self, ports: &Ports, job: Work) -> Result<()> {
         match ports.submit(self, &job).await {
@@ -221,26 +215,10 @@ impl PgWrite {
         let ids: Vec<String> =
             serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
         let kind = string(&w, "kind");
-        let sources: Vec<Value> = if kind == "topic" {
-            let r = Reader {
-                owner,
-                bot,
-                public: false,
-                search_allowed: true,
-            };
-            self.memory_rows(
-                &r,
-                Pool::Memory,
-                &Filter {
-                    ids: &ids,
-                    ..Default::default()
-                },
-                16,
-            )
-            .await?
-            .iter()
-            .map(Row::item)
-            .collect()
+        let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
+            self.topic_batch(owner, bot, kind).await?
+        } else if kind == "message-deletion" {
+            self.review_batch(owner, bot).await?
         } else {
             vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
        FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
@@ -249,6 +227,29 @@ impl PgWrite {
             return Ok(false);
         }
         let ts = now();
+        let correction = kind == "topic"
+            && output["topics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|t| tokens(string(t, "body")) > 400);
+        if correction {
+            let mut settings = self.memory_settings(owner).await?;
+            settings["correction"] =
+                json!("上次主题正文超过 400 Token，请精简正文，或把无关内容拆成子主题。");
+            let job = Work {
+                id: id(),
+                bot: bot.into(),
+                kind: "topic-correction".into(),
+                settings,
+                organizer: w["organizer"].as_str().map(str::to_owned),
+                input: json!(sources),
+            };
+            exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,last_seq,created_at,organizer)
+                VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9)",&job.id,bot,&job.kind,ids,string(&w,"source_hash"),w["config_version"].as_i64(),w["last_seq"].as_i64(),ts,&job.organizer);
+            self.dispatch_work(ports, job).await?;
+            return Ok(false);
+        }
         if output["failed"] == true {
             if w["organizer"].as_str().is_some() {
                 let job = Work {
@@ -267,7 +268,13 @@ impl PgWrite {
             }
             return Ok(false);
         }
-        if kind == "episode" {
+        if kind == "message-deletion" {
+            self.review_result(owner, &sources[0], output).await?;
+        } else if kind == "migrate" {
+            self.triage(bot, &sources, output).await?;
+        } else if matches!(kind, "topic" | "topic-correction") {
+            self.merge_topics(bot, &sources, output).await?;
+        } else if kind == "episode" {
             let first = &sources[0];
             let last = &sources[sources.len() - 1];
             let conv = string(first, "conversation");
@@ -298,25 +305,18 @@ impl PgWrite {
                 let content = required(item, "content", 10000)?;
                 validate_content(title, content)?;
                 let mut refs = Vec::new();
-                let mut evidence = Vec::new();
+
                 for source in item["sources"].as_array().ok_or(CoreError::Invalid)? {
                     let src = sources
                         .iter()
                         .find(|v| v["id"] == *source)
                         .ok_or(CoreError::Forbidden)?;
-                    if kind == "topic" {
-                        evidence.push(string(src, "id"));
-                        refs.extend_from_slice(src["refs"].as_array().ok_or(CoreError::Invalid)?);
-                    } else {
-                        refs.push(json!({"id":source,"hash":hash(src["content"].as_str().ok_or(CoreError::Invalid)?)}));
-                    }
+                    refs.push(json!({"id":source,"hash":hash(src["content"].as_str().ok_or(CoreError::Invalid)?)}));
                 }
                 if refs.is_empty() {
                     return Err(CoreError::Invalid);
                 }
-                let k = if kind == "topic" {
-                    "topic"
-                } else if item["kind"] == "experience" {
+                let k = if item["kind"] == "experience" {
                     "experience"
                 } else {
                     "fact"
@@ -340,23 +340,7 @@ impl PgWrite {
                 if added == 0 {
                     continue;
                 }
-                if kind == "topic" {
-                    exec!(
-                        self,
-                        "INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,sensitivity) VALUES(app.current_wid(),$1,$2,$3,$4)",
-                        &ident,
-                        bot,
-                        clip(content, 300),
-                        sensitivity
-                    );
-                    exec!(
-                        self,
-                        "INSERT INTO app.assistant_topic_evidence(wid,topic_id,memory_id,added_at) SELECT app.current_wid(),$1,unnest($2::text[]),$3 ON CONFLICT DO NOTHING",
-                        &ident,
-                        evidence,
-                        ts
-                    );
-                }
+                self.version_memory(&ident).await?;
             }
             if kind == "retain" {
                 if let Some(import) = w["import_id"].as_str() {

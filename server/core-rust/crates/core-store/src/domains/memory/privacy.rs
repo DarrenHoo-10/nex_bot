@@ -156,7 +156,7 @@ impl PgWrite {
         );
         self.drop_refs(ids, &[]).await
     }
-    async fn drop_refs(&mut self, ids: &[String], episodes: &[String]) -> Result<()> {
+    pub(super) async fn drop_refs(&mut self, ids: &[String], episodes: &[String]) -> Result<()> {
         let mut refs: Vec<String> = ids
             .iter()
             .flat_map(|k| {

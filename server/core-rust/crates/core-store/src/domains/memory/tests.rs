@@ -171,6 +171,13 @@ impl MemoryPorts<PgRead, PgWrite> for Inbox {
             if w.organizer.is_some() {
                 return Err(CoreError::NotFound);
             }
+            if matches!(
+                w.kind.as_str(),
+                "topic" | "topic-correction" | "migrate" | "message-deletion"
+            ) {
+                assert!(w.input[0]["id"].is_string());
+                return Ok(());
+            }
             assert_eq!(w.kind, "retain");
             assert_eq!(w.input[0]["id"], "msg");
             Ok(())
@@ -484,4 +491,61 @@ async fn library_bridge_checks_live_access_and_versions() {
    assert_eq!(inv.documents.len(),1);
    assert!(inv.retired_pages.contains(&(book.id,"index".into())));
  }).await;
+}
+
+#[tokio::test]
+async fn migration_and_incremental_topics_resume_after_receipts() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1);
+          INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+          SELECT wid,k,'a',k,k,'旧资料',refs_json,1,1 FROM app.assistant_memories CROSS JOIN unnest(ARRAY['understanding','observation','experience']) k WHERE id='f'").await;
+        for (kind,answer) in [
+            ("migrate",json!({"retire":["experience"]})),
+            ("topic",json!({"topics":[{"title":"新主题","body":"甲".repeat(1100),"facts":["observation"]}]})),
+            ("topic-correction",json!({"topics":[{"title":"新主题","body":"归类结果","facts":["observation"]}]})),
+        ]{
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            if kind!="topic-correction"{assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());}
+            let key:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE kind=$1").bind(kind).fetch_one(tx.connection()).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            assert_eq!(tx.memory_complete("fixture",&key,&answer,&Inbox).await.unwrap(),kind!="topic");
+            assert!(!tx.memory_complete("fixture",&key,&answer,&Inbox).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+        let status:(String,i64,i64)=sqlx::query_as("SELECT state,(SELECT count(*) FROM app.assistant_memory_versions),(SELECT count(*) FROM app.assistant_memories WHERE status='retired') FROM app.assistant_memory_migrations WHERE bot_id='a'").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(status,("done".into(),1,3));
+    }).await;
+}
+#[tokio::test]
+async fn deletion_review_never_replays_deleted_sources() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,2);
+         INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms) VALUES(app.current_wid(),'live','a','fixture',2,'chat','user','message','ok','仍在',2);
+         UPDATE app.assistant_memories SET refs_json=(refs_json::jsonb||jsonb_build_array(jsonb_build_object('id','live','hash',encode(sha256(convert_to('仍在','UTF8')),'hex'))))::text WHERE id='f';
+         UPDATE app.message SET deleted_ms=3,content='[已遗忘]' WHERE id='msg'").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
+        for _ in 0..3{
+            let v=tx.review_batch("fixture","a").await.unwrap().remove(0);
+            assert!(!v["evidence"].to_string().contains("msg"));
+            assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+            let key:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE kind='message-deletion'").fetch_one(tx.connection()).await.unwrap();
+            let result=if v["id"]=="f"{json!({"action":"revise","sources":["live"],"title":"修订","content":"仍在"})}else{json!({"action":"keep"})};
+            assert!(tx.memory_complete("fixture",&key,&result,&Inbox).await.unwrap());
+        }
+        assert!(tx.review_batch("fixture","a").await.unwrap().is_empty());
+        let refs:String=sqlx::query_scalar("SELECT refs_json FROM app.assistant_memories WHERE id='f' AND version=2").fetch_one(tx.connection()).await.unwrap();
+        assert!(!refs.contains("msg") && refs.contains("live"));
+    }).await;
 }

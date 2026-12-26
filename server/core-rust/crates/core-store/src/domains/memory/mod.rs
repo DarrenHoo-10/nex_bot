@@ -103,6 +103,8 @@ impl<M: Send> PgTx<M> {
     }
 }
 mod read;
+mod review;
+mod topics;
 
 mod privacy;
 mod settings;
