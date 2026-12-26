@@ -329,7 +329,7 @@ SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、
 | 阻塞 | status 或 state 为 sending、executing、processing、in_flight、claimed，device_calls delivered 或 running | 含模型调用、工具、发件箱、飞书、企微。先等旧端和设备收尾，租约过期不能证明未执行 |
 | 阻塞 | cli_agent_ops sent，cli_team_mail queued，cli_team_call_receipts in_progress，工人或派发 starting | D23、D25 按 start_op_id、操作号、邮箱回执核对。cli_agent_outbox 的 sent 已交付 |
 | 阻塞 | device_resource_leases 有行，external_bot_delegations.closed_at 为空 | D04、D22 核销资源占用和开放委派，避免新旧双方同时执行 |
-| 带入不明 | device_calls unknown | D04 通过迁移 0991 和新版映射原样写入并标记 legacy_unknown。恢复只处理 delivered、running，调度只领取 ready。设备握手不等待历史调用，迟到回执仍需核对原调用。旧调用号禁止重放，不占新调用的位置。Rust 新产生的不明调用沿用原有保护 |
+| 域缺口，阻塞 | device_calls unknown | D04 已能原样导入，恢复只处理 delivered、running，调度只领取 ready。现有设备重连会等待历史回执，准入检查仍会拦住新调用。等 D04 解除历史占用并验证旧号禁止重放后再放行 |
 | 带入不明 | group_deliveries unknown、uncertain、needs_reconciliation | D13 原样写入。恢复只处理 running，调度只领取 queued，不生成外部投递 |
 | 域缺口，阻塞 | tasks needs_reconciliation、tool_calls unknown、outbox_events、runtime_input_deliveries、runtime_deliveries、bot_cli_dispatches 结果不明 | 等 D08 正式导入和接管。任务及工具调用已有目标状态约束，仍需验证不会重启任务或发起工具调用 |
 | 域缺口，阻塞 | cli_agent_ops unknown、cli_agent_outbox uncertain、cli_agent_supervision_actions sent 且 reason 为 unknown | 等 D25。监督动作始终保留 sent，禁止再次发送 |

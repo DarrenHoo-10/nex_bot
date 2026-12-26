@@ -469,10 +469,7 @@ impl Source {
             };
             (m.validate)(output)?;
             if preserve {
-                if output.get("status")? != view.get("status")?
-                    || (m.source == "device_calls"
-                        && output.get("legacy_unknown")? != &Value::Integer(1))
-                {
+                if output.get("status")? != view.get("status")? {
                     return Err(Error::Mapping);
                 }
                 carried_unknown.push(history::timestamp(&self.0, m.source, row)?);

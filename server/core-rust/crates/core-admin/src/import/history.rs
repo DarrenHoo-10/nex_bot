@@ -45,16 +45,15 @@ pub(super) fn owner(table: &str) -> Option<&'static str> {
     })
 }
 
-// The two projections below copy the status verbatim. In particular D04's
-// CHECK accepts unknown, but neither uncertain nor needs_reconciliation.
+// D04 accepts unknown and leaves it untouched during recovery, but still
+// fences new calls in begin_device_call. Wait for that domain's admission fix.
 pub(super) fn supported(table: &str, status: &str) -> bool {
     matches!(
         (table, status),
-        ("device_calls", "unknown")
-            | (
-                "group_deliveries",
-                "unknown" | "uncertain" | "needs_reconciliation"
-            )
+        (
+            "group_deliveries",
+            "unknown" | "uncertain" | "needs_reconciliation"
+        )
     )
 }
 
@@ -62,7 +61,7 @@ pub(super) fn projection(m: &Mapping) -> bool {
     m.disposition == Disposition::Copy
         && matches!(
             (m.source, m.target),
-            ("device_calls", "app.device_calls") | ("group_deliveries", "app.group_deliveries")
+            ("group_deliveries", "app.group_deliveries")
         )
         && m.columns.iter().any(|c| {
             c.source == "status"
@@ -70,10 +69,6 @@ pub(super) fn projection(m: &Mapping) -> bool {
                 && c.convert.is_none()
                 && c.derive.is_none()
         })
-        && (m.source != "device_calls"
-            || m.columns
-                .iter()
-                .any(|c| c.target == "legacy_unknown" && c.derive.is_some()))
 }
 
 pub(super) fn posted_part(row: &Row<'_>) -> Result<bool> {

@@ -424,14 +424,14 @@ fn carry_is_per_table_and_gaps_name_the_domain_instead_of_requesting_retries() {
     assert_eq!(
         report["carried_unknown"],
         serde_json::json!([
-            {"db":"core","table":"device_calls","count":2,"earliest_at":13,"latest_at":42,"untimed":0},
             {"db":"core","table":"group_deliveries","count":3,"earliest_at":101,"latest_at":212,"untimed":1}
         ])
     );
     assert_eq!(count(&result, "unsettled_operation"), 12);
-    assert_eq!(count(&result, "unknown_domain_gap"), 12);
+    assert_eq!(count(&result, "unknown_domain_gap"), 14);
     let blockers = report["blockers"].as_array().unwrap();
     for (table, domain, n) in [
+        ("device_calls", "D04", 2),
         ("tasks", "D08", 1),
         ("tool_calls", "D08", 1),
         ("cli_agent_ops", "D25", 1),
@@ -460,15 +460,17 @@ fn carry_is_per_table_and_gaps_name_the_domain_instead_of_requesting_retries() {
 }
 
 #[test]
-fn unknown_device_history_alone_does_not_block_cutover() {
+fn device_calls_need_admission_support_even_with_a_complete_mapping() {
     let copy = CopyDb::new(&format!(
         "{} {LEDGER} DELETE FROM device_resource_leases;",
         include_str!("../../../../../fixtures/D04/legacy.sql")
     ));
     let keys = Secrets::from_root(&[2; 32], None).unwrap();
     let report = inspect(&options(&copy), Some(&keys)).output();
-    assert_eq!(report["blockers"], serde_json::json!([]), "{report}");
-    assert_eq!(report["carried_unknown"][0]["count"], 1);
+    assert_eq!(report["blockers"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["blockers"][0]["check"], "unknown_domain_gap");
+    assert_eq!(report["blockers"][0]["domain"], "D04");
+    assert_eq!(report["carried_unknown"], serde_json::json!([]));
 }
 
 #[test]

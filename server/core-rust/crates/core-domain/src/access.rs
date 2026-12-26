@@ -303,13 +303,6 @@ impl RequestHash {
 pub mod test_support {
     use super::*;
 
-    pub fn job_workspace(wid: WorkspaceId, job: &str) -> WorkspaceContext {
-        let mut ctx = workspace(wid, 1).0;
-        ctx.principal = Principal::Job(job.into());
-        ctx.session = None;
-        ctx
-    }
-
     pub fn workspace(wid: WorkspaceId, epoch: u64) -> (WorkspaceContext, WriteFence) {
         let context = WorkspaceContext {
             wid,
