@@ -8,13 +8,15 @@ type Links = dyn References<PgRead, PgWrite>;
 
 // Keep the 64-row lock limit stable on a DELETE rescan. A NOT EXISTS under
 // OR can hash every attachment even when only a handful of uploads are due.
+// Pass the bounded IDs as a single array so DELETE also uses the primary
+// key instead of hashing this page and scanning the entire upload table.
 const CLEAN_ARCHIVES: &str = "WITH page AS MATERIALIZED (
-    SELECT u.wid,u.id FROM app.archive_upload u
+    SELECT u.id FROM app.archive_upload u
     LEFT JOIN app.chat_attachments c ON c.wid=u.wid AND c.id=u.id
     WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3 AND (NOT u.complete OR c.id IS NULL)
     ORDER BY u.id LIMIT $4 FOR UPDATE OF u)
-    DELETE FROM app.archive_upload a USING page p
-    WHERE a.wid=$1 AND (a.wid,a.id)=(p.wid,p.id) RETURNING a.id";
+    DELETE FROM app.archive_upload a
+    WHERE a.wid=$1 AND a.id=ANY(ARRAY(SELECT id FROM page)) RETURNING a.id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentProgress {
