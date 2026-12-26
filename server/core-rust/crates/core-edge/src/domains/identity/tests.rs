@@ -1,0 +1,703 @@
+use super::*;
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request as HttpRequest},
+};
+use core_domain::access::{Principal, Session};
+use core_service::{
+    domains::identity::{EdgeEndpoint, WorkspaceAuth},
+    http as wh,
+};
+use core_store::postgres::fixture::{Database, call, isolated};
+use core_wire::domains::identity::{Client, ENVELOPE, SIGNATURE};
+use std::net::SocketAddr;
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+struct Dependencies;
+impl Devices for Dependencies {
+    fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
+        Box::pin(async { Ok(json!([])) })
+    }
+    fn login<'a>(&'a self, _: Option<&'a str>, _: &'a Call) -> Pending<'a, DeviceSnapshot> {
+        Box::pin(async {
+            Ok(DeviceSnapshot {
+                online: Default::default(),
+                name: None,
+            })
+        })
+    }
+}
+impl LegacyAccounts for Dependencies {
+    fn accept<'a>(&'a self, _: LegacyGrant<'a>, _: &'a Call) -> Pending<'a, Login> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn prepare_revoke<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a Session,
+        _: &'a str,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn prepare_delete<'a>(
+        &'a self,
+        _: Uuid,
+        _: Uuid,
+        _: &'a Session,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, Upstream> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+async fn socket() -> (TcpListener, SocketAddr) {
+    let s = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = s.local_addr().unwrap();
+    (s, addr)
+}
+fn serve(listener: TcpListener, router: Router) -> JoinHandle<()> {
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
+}
+fn key(b: u8) -> Key {
+    Key::new(&[b; 32]).unwrap()
+}
+struct Fixture {
+    g: Arc<Gateway>,
+    public: Router,
+    private: Router,
+    workspace: Router,
+    servers: Vec<JoinHandle<()>>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for h in &self.servers {
+            h.abort()
+        }
+    }
+}
+async fn fixture(db: &Database) -> Fixture {
+    let (issuer, addr) = socket().await;
+    let (edge, internal) = socket().await;
+    let (w, workspace_addr) = socket().await;
+    let (n, node) = socket().await;
+    let primary: Uuid =
+        sqlx::query_scalar("SELECT wid FROM control.workspace WHERE legacy_key='two'")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+    let w_ctx = core_store::test_support::workspace(primary, 1).0;
+    let w_fence = w_ctx.claim(&db.other, &call()).await.unwrap();
+    db.seed(
+        &db.other,
+        &w_ctx,
+        &w_fence,
+        "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+    )
+    .await;
+    let legacy = Uuid::new_v4();
+    sqlx::query("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES($1,'legacy','legacy','core')").bind(legacy).execute(&db.admin).await.unwrap();
+
+    let mut provider = ProviderClient::new(Some(&[9; 32])).unwrap();
+    provider.base = format!("http://{addr}");
+    let user = json!({"userId":"one","displayName":"Login name","isInternal":true});
+    let user_reply = json!({"user":user,"csrfToken":"csrf"});
+    let server = Router::new()
+        .route(
+            "/v1/nexbot/login",
+            post(move || async move {
+                (
+                    [(
+                        "set-cookie",
+                        format!(
+                            "nexbot_session=nexbot_{}; HttpOnly; Max-Age=6000000",
+                            "1".repeat(64)
+                        ),
+                    )],
+                    Json(user_reply),
+                )
+            }),
+        )
+        .route(
+            "/v1/nexbot/session",
+            get(move |h: HeaderMap| async move {
+                assert!(h["cookie"].to_str().unwrap().starts_with("nexbot_session="));
+                Json(json!({"user":user}))
+            }),
+        )
+        .route(
+            "/v1/nexbot/providers",
+            get(|| async { Json(json!({"google":true})) }),
+        )
+        .route(
+            "/v1/nexbot/register/code",
+            post(|| async { Json(json!({"status":"accepted"})) }),
+        )
+        .route(
+            "/v1/nexbot/register",
+            post(|| async { Json(json!({"status":"registered"})) }),
+        )
+        .route(
+            "/v1/nexbot/account/methods",
+            post(|| async { Json(json!({"canBind":true,"available":["apple","invalid"]})) }),
+        );
+    let vault = Vault::new(&[4; 32], None).unwrap();
+    let s = Upstream {
+        cookie: format!("nexbot_{}", "2".repeat(64)),
+        subject: "one".into(),
+        expires_at: now() + MONTH * 2,
+        csrf: "csrf".into(),
+        display_name: "test".into(),
+        email: None,
+        is_internal: false,
+    };
+    let store = db.edge_store().await;
+    let ctx = job_context(db.wid, 1, &call()).await.unwrap();
+    let fence = ctx.claim(&store, &call()).await.unwrap();
+    let digest = hash("synthetic");
+    let base = &provider.base;
+    let cipher = vault.seal(&s).unwrap();
+    db.seed(&store,&ctx,&fence,&format!("
+ INSERT INTO control.users VALUES('{0}','local-owner','owner','active',1,1,NULL,'name@example.org');
+ INSERT INTO control.workspaces VALUES('{0}','personal','old-core',1,'local-owner','test','active',1,1);
+ INSERT INTO control.memberships VALUES('{0}','personal','local-owner','active',1,1);
+ INSERT INTO control.external_identities VALUES('{0}','ext','local-owner','native-v1','{base}','one','active',1,NULL);
+ INSERT INTO control.identity_provider VALUES('{0}',1,'nex-user','{base}','Test','ext',TRUE,1);
+ INSERT INTO control.identity_secrets VALUES('{0}','identity-session:s','{cipher}');
+ INSERT INTO control.user_sessions VALUES('{0}','s','personal','local-owner','{digest}','native-v1','ext','identity-session:s','native_status',5,2,{1},NULL,9);
+ INSERT INTO control.identity VALUES('{0}','{base}','old','{legacy}',clock_timestamp(),NULL,1);
+ ",db.wid,now()+MONTH)).await;
+    let network = Network::new(
+        primary,
+        1,
+        [legacy].into(),
+        Backend::new(Endpoint::Loopback(workspace_addr), key(1), 10).unwrap(),
+        Backend::new(Endpoint::Loopback(node), key(2), 10).unwrap(),
+        key(3),
+        &["/api/thing/{id}"],
+    )
+    .unwrap();
+
+    let g = Arc::new(
+        Gateway::new(
+            store,
+            ctx,
+            network,
+            provider,
+            vault,
+            ("core", "https://example.org"),
+            Bindings {
+                events: Arc::new(Dependencies),
+                legacy: Arc::new(Dependencies),
+                devices: Arc::new(Dependencies),
+                protection: ProtectionLog::memory(db.cut),
+            },
+        )
+        .unwrap(),
+    );
+    let (a, b) = g.clone().install(CancellationToken::new());
+    let public = crate::router(a);
+    let private = crate::internal_router(b);
+    let auth = WorkspaceAuth {
+        wid: primary,
+        epoch: 1,
+        incoming: key(1),
+        outgoing: key(3),
+        endpoint: EdgeEndpoint::Loopback(internal),
+    };
+    let ws = wh::AppState::new(
+        CancellationToken::new(),
+        wh::Config {
+            core_id: "primary".into(),
+            now: std::time::SystemTime::now,
+        },
+        db.other.clone(),
+        Arc::new(auth),
+    );
+    let workspace = wh::router(
+        &[
+            core_service::domains::identity::ROUTES,
+            &[wh::Route::new(
+                "/api/thing/{id}",
+                wh::Timeout::Normal,
+                || {
+                    get(
+                        |wh::Required(ctx): wh::Required<WorkspaceContext>, h: HeaderMap| async move {
+                            assert!(
+                                matches!(ctx.principal(),Principal::User(s) if s=="local-owner")
+                            );
+                            assert!(!h.contains_key("cookie") && !h.contains_key("authorization"));
+                            Json(
+                                json!({"version":ctx.session().unwrap().version,"requestId":ctx.request_id()}),
+                            )
+                        },
+                    )
+                },
+            )],
+        ],
+        ws,
+    );
+    let old = Router::new().route(
+        "/api/thing/{id}",
+        get(move |h: HeaderMap| async move {
+            let proof = Proof::decode(
+                h[ENVELOPE].to_str().unwrap(),
+                h[SIGNATURE].to_str().unwrap(),
+            )
+            .unwrap();
+            let env: core_wire::internal::RouteEnvelope =
+                serde_json::from_slice(proof.signed().raw).unwrap();
+            key(2)
+                .verify(
+                    proof.signed(),
+                    &env,
+                    core_wire::internal::RouteTarget {
+                        target: core_wire::internal::Target::Legacy,
+                        wid: legacy,
+                    },
+                    1,
+                    "/api/thing/42",
+                )
+                .unwrap();
+            assert_eq!(h["authorization"], "Bearer old-session");
+            assert!(!h.contains_key("cookie"));
+            Json(json!({"node":true}))
+        }),
+    );
+    let servers = vec![
+        serve(issuer, server),
+        serve(edge, private.clone()),
+        serve(w, workspace.clone()),
+        serve(n, old),
+    ];
+    Fixture {
+        g,
+        public,
+        private,
+        workspace,
+        servers,
+    }
+}
+async fn run(router: &Router, request: Request, status: u16) -> (HeaderMap, Value) {
+    let r = router.clone().oneshot(request).await.unwrap();
+    let (p, b) = r.into_parts();
+    let body = to_bytes(b, 64000).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!(p.status, status, "error={:?}", json["error"]);
+    (p.headers, json)
+}
+fn req(path: &str, token: &str, body: Option<Value>) -> Request {
+    HttpRequest::builder()
+        .uri(path)
+        .method(if body.is_some() { "POST" } else { "GET" })
+        .header("cookie", format!("nex={token}"))
+        .header("content-type", "application/json")
+        .header("host", "example.org")
+        .body(body.map(|v| Body::from(v.to_string())).unwrap_or_default())
+        .unwrap()
+}
+#[tokio::test]
+async fn old_cookie_proxy_envelope_nonce_and_revocation() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let path = "/api/thing/42?view=all";
+        let mut request = req(path, "synthetic", None);
+        request
+            .headers_mut()
+            .insert(ENVELOPE, "forged".parse().unwrap());
+        let (headers, v) = run(&f.public, request, 200).await;
+        assert_eq!(v["version"], 9);
+        assert_eq!(v["requestId"], headers["x-request-id"].to_str().unwrap());
+        run(&f.private, req(CHECK, "synthetic", Some(json!({}))), 401).await;
+        let session = Session {
+            id: "s".into(),
+            version: 9,
+        };
+        let mut env = envelope(
+            f.g.network.main(),
+            1,
+            Uuid::new_v4(),
+            Some(&session),
+            "GET /api/thing/{id}".into(),
+            path,
+        )
+        .unwrap();
+        let build = |env: &core_wire::internal::RouteEnvelope, key: &Key| {
+            let (a, b) = key.sign(env).unwrap().encode();
+            HttpRequest::get(path)
+                .header(ENVELOPE, a)
+                .header(SIGNATURE, b)
+                .body(Body::empty())
+                .unwrap()
+        };
+        run(&f.workspace, build(&env, &key(2)), 401).await;
+        let original = env.wid;
+        env.wid = db.wid;
+        run(&f.workspace, build(&env, &key(1)), 401).await;
+        env.wid = original;
+        env.cut_epoch = 2;
+        run(&f.workspace, build(&env, &key(1)), 401).await;
+        env.cut_epoch = 1;
+        env.session_version = Some(8);
+        run(&f.workspace, build(&env, &key(1)), 401).await;
+        env.session_version = Some(9);
+        let mut swapped = build(&env, &key(1));
+        *swapped.uri_mut() = "/api/thing/43".parse().unwrap();
+        run(&f.workspace, swapped, 401).await;
+        run(&f.workspace, build(&env, &key(1)), 200).await;
+        run(&f.workspace, build(&env, &key(1)), 401).await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.revoke_session("s", false, None, &f.g.vault)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        run(&f.public, req(path, "synthetic", None), 401).await;
+        env.nonce = format!("{}.{}", token().unwrap(), hash(path));
+        run(&f.workspace, build(&env, &key(1)), 401).await;
+    })
+    .await
+}
+#[tokio::test]
+async fn login_register_profile_refresh_logout_and_replay() {
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let f = fixture(&db).await;
+        let r = &f.public;
+        let (_, profile) = run(r, req("/api/user/profile", "synthetic", None), 200).await;
+        assert_eq!(profile["nickname"], "name");
+        for (name, code) in [("A", 200), ("A", 200), ("B", 200), ("C", 200), ("D", 429)] {
+            run(
+                r,
+                req(
+                    "/api/user/nickname",
+                    "synthetic",
+                    Some(json!({"nickname":name})),
+                ),
+                code,
+            )
+            .await;
+        }
+        let (_, info) = run(r, req("/api/client/identity", "", None), 200).await;
+        assert_eq!(info["loginMethods"], json!(["password", "browser:google"]));
+        let data = json!({"email":"dev@example.org","displayName":"Dev","code":"123456","password":"synthetic"});
+        run(
+            r,
+            req("/api/auth/register/code", "", Some(data.clone())),
+            202,
+        )
+        .await;
+        run(r, req("/api/auth/register", "", Some(data)), 201).await;
+        let (_, mut challenge) = run(
+            r,
+            req(
+                "/api/auth/start",
+                "unrelated",
+                Some(json!({"account":"dev@example.org"})),
+            ),
+            200,
+        )
+        .await;
+        challenge["password"] = json!("synthetic");
+        let mut wrong = challenge.clone();
+        wrong["bindingToken"] = json!("bogus");
+        run(r, req("/api/auth/respond", "", Some(wrong)), 401).await;
+        let (headers, login) = run(
+            r,
+            req("/api/auth/respond", "", Some(challenge.clone())),
+            200,
+        )
+        .await;
+        assert!(
+            headers["set-cookie"]
+                .to_str()
+                .unwrap()
+                .ends_with("; Secure")
+        );
+        run(r, req("/api/auth/respond", "", Some(challenge)), 401).await;
+        let first = login["token"].as_str().unwrap();
+        run(
+            r,
+            req("/api/session", "", Some(json!({"token":first}))),
+            200,
+        )
+        .await;
+        let (_, methods) = run(r, req("/api/account/methods", first, Some(json!({}))), 200).await;
+        assert_eq!(methods["available"], json!(["apple"]));
+        let (_, next) = run(r, req("/api/auth/refresh", first, Some(json!({}))), 200).await;
+        run(r, req("/api/clients", first, None), 401).await;
+        let second = next["token"].as_str().unwrap();
+        run(r, req("/api/clients", second, None), 200).await;
+        run(
+            r,
+            req(
+                "/api/account/delete",
+                second,
+                Some(json!({"confirm":"DELETE"})),
+            ),
+            403,
+        )
+        .await;
+        run(r, req("/api/client/logout", second, Some(json!({}))), 200).await;
+        run(r, req("/api/clients", second, None), 401).await;
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn concurrent_rotation_only_one_wins() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let g = &f.g;
+        let s = g
+            .read()
+            .await
+            .unwrap()
+            .primary(Some(&hash("synthetic")), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let rotate = |value: &'static str| {
+            let s = &s;
+            async move {
+                let mut tx = g.write(&call()).await?;
+                tx.rotate(s, &hash(value), now() + MONTH).await?;
+                tx.commit().await?;
+                Ok::<_, CoreError>(())
+            }
+        };
+        let (a, b) = tokio::join!(rotate("first"), rotate("second"));
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(CoreError::Identity { status: 409, .. }))
+                | (Err(CoreError::Identity { status: 409, .. }), Ok(()))
+        ));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn node_and_workspace_have_disjoint_credentials_and_failure_boundaries() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let legacy = *f.g.network.legacy.iter().next().unwrap();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        let l = Locator {
+            wid: legacy,
+            issuer: f.g.provider.base.clone(),
+            subject: "old".into(),
+            session: Session {
+                id: "old".into(),
+                version: 1,
+            },
+        };
+        tx.record_legacy(&l, &sha(b"old-session"), now() + MONTH)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let path = "/api/thing/42";
+        let bearer = || {
+            HttpRequest::get(path)
+                .header("host", "example.org")
+                .header("authorization", "Bearer old-session")
+                .header("cookie", "other=private")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut conflict = bearer();
+        conflict
+            .headers_mut()
+            .insert("cookie", "nex=synthetic".parse().unwrap());
+        run(&f.public, conflict, 401).await;
+        run(&f.public, req(path, "unknown", None), 401).await;
+        let (_, r) = run(&f.public, bearer(), 200).await;
+        assert_eq!(r["node"], true);
+        let permit = f.g.network.node.limit_for_test().await;
+        run(&f.public, bearer(), 503).await;
+        run(&f.public, req(path, "synthetic", None), 200).await;
+        drop(permit);
+        let _permit = f.g.network.workspace.limit_for_test().await;
+        run(&f.public, req(path, "synthetic", None), 503).await;
+        run(&f.public, bearer(), 200).await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.block_subject(&l).await.unwrap();
+        tx.commit().await.unwrap();
+        run(&f.public, bearer(), 401).await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.tombstone(&l).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            f.g.read()
+                .await
+                .unwrap()
+                .session_owner(&l.issuer, "old", f.g.network.primary)
+                .await,
+            Err(CoreError::Identity { status: 410, .. })
+        ));
+    })
+    .await
+}
+#[tokio::test]
+async fn browser_state_binding_replay_and_recovery() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let start = json!({"method":"browser","provider":"google"});
+        let (_, p) = run(&f.public, req("/api/auth/start", "", Some(start)), 200).await;
+        let url = url::Url::parse(p["authorizeUrl"].as_str().unwrap()).unwrap();
+        let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1;
+        run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 202).await;
+        let uri = format!("/api/auth/callback?state={state}&error=cancelled");
+        run(&f.public, req(&uri, "", None), 200).await;
+        run(
+            &f.public,
+            req(
+                &format!("/api/auth/callback?state={state}&code=abcdefghijklmnop"),
+                "",
+                None,
+            ),
+            200,
+        )
+        .await;
+        run(&f.public, req("/api/auth/poll", "", Some(p)), 401).await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.start_identity_effect("lost", "delete", "id")
+            .await
+            .unwrap();
+        tx.consume_nonce("once", now() + TTL).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.maintain_identity(true).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        assert!(matches!(
+            tx.consume_nonce("once", now() + TTL).await,
+            Err(CoreError::Unauthorized)
+        ));
+        assert!(matches!(
+            tx.finish_identity_effect("lost", "done").await,
+            Err(CoreError::Conflict)
+        ));
+    })
+    .await
+}
+
+impl IdentityChanges for Dependencies {
+    fn deliver<'a>(
+        &'a self,
+        c: &'a core_domain::domains::identity::Change,
+        _: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if c.id.is_empty() {
+                Err(CoreError::Invalid)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+#[tokio::test]
+async fn logout_needs_no_provider_and_records_a_durable_revoke() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        f.servers[0].abort();
+        let (h, _) = run(
+            &f.public,
+            req("/api/auth/logout", "synthetic", Some(json!({}))),
+            200,
+        )
+        .await;
+        assert!(h["set-cookie"].to_str().unwrap().ends_with("Max-Age=0"));
+        assert_eq!(
+            f.g.bindings.protection.check(&hash("synthetic")),
+            Err(CoreError::Unauthorized)
+        );
+        let mut tx = f.g.write(&call()).await.unwrap();
+        let event = tx.claim_identity_change().await.unwrap().unwrap();
+        assert_eq!(event.kind, "revoked");
+        assert_eq!(event.session_version, Some(10));
+        tx.commit().await.unwrap();
+        run(&f.public, req("/api/user/profile", "synthetic", None), 401).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn owner_link_requires_a_local_bootstrap_on_both_steps() {
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let f = fixture(&db).await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(&f.g.store,&f.g.ctx,&fence,&format!("
+ DELETE FROM control.user_sessions;
+ UPDATE control.identity_provider SET connected=false,external_identity_id=NULL;
+ DELETE FROM control.external_identities;
+ INSERT INTO control.user_sessions(wid,id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at)
+ VALUES('{}','desktop-owner','personal','local-owner','{}','local','local',1,{});
+ ",db.wid,hash("bootstrap"),now()+MONTH)).await;
+        let local = |path: &str, body: Option<Value>| {
+            let mut r = req(path, "", body);
+            r.headers_mut()
+                .insert("cookie", "nex-bootstrap=bootstrap".parse().unwrap());
+            r.extensions_mut().insert(Peer {
+                loopback: true,
+                ..Default::default()
+            });
+            r
+        };
+        let (_, status) = run(&f.public, local("/api/auth/status", None), 200).await;
+        assert_eq!(status["canInitialize"], true);
+        let account = json!({"account":"dev@example.org"});
+        run(
+            &f.public,
+            req("/api/auth/start", "", Some(account.clone())),
+            403,
+        )
+        .await;
+        let (_, mut p) = run(&f.public, local("/api/auth/start", Some(account)), 200).await;
+        p["password"] = json!("synthetic");
+        run(
+            &f.public,
+            req("/api/auth/respond", "", Some(p.clone())),
+            403,
+        )
+        .await;
+        run(&f.public, local("/api/auth/respond", Some(p)), 200).await;
+        assert!(f.g.configuration().await.unwrap().connected);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn avatar_version_and_owner_context_across_private_socket() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let path = "/api/user/avatar";
+        let change = |version| {
+            req(
+                path,
+                "synthetic",
+                Some(json!({
+                    "appearance":{"kind":"preset","id":"shades"},
+                    "animated":false,
+                    "version":version
+                })),
+            )
+        };
+        run(&f.workspace, change(0), 401).await;
+        let (_, v) = run(&f.public, change(0), 200).await;
+        assert_eq!(v["animated"], true);
+        assert_eq!(v["version"], 1);
+        let (_, conflict) = run(&f.public, change(0), 400).await;
+        assert_eq!(conflict["error"], "头像已在其他设备更改，请重新打开后再试");
+        run(&f.public, change(1), 200).await;
+        let wid: Uuid =
+            sqlx::query_scalar("SELECT wid FROM app.user_preferences WHERE key='user.avatar'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(wid, f.g.network.primary);
+        assert_ne!(wid, db.wid);
+    })
+    .await
+}

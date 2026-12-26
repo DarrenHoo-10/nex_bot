@@ -1,3 +1,207 @@
-//! D02 · identity (group 2).
+//! W accepts one request proof from G. It never sees browser credentials.
+//! A private return call consumes the nonce in G's durable store. Restarting
+//! either service cannot reopen a previously accepted request.
+use crate::http::{RequestAuth, Route};
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request, request::Parts},
+};
+use core_domain::{
+    CoreError, Result,
+    access::{Grant, GrantVerifier, Principal, Session, Verification, WorkspaceContext},
+    domains::identity::*,
+    ports::{Authorize, Call},
+};
+use core_wire::{
+    domains::identity::{CHECK, ENVELOPE, SIGNATURE},
+    internal::{RouteTarget, Target},
+    public::RouteId,
+};
+use futures_util::future::BoxFuture;
+use hyper_util::rt::TokioIo;
+use uuid::Uuid;
 
-pub const ROUTES: &[crate::http::Route] = &[];
+mod avatar;
+pub use avatar::{Avatars, CustomAvatars};
+pub const ROUTES: &[Route] = &[Route::new(
+    "/api/user/avatar",
+    crate::http::Timeout::Normal,
+    || axum::routing::post(avatar::update),
+)];
+
+pub enum EdgeEndpoint {
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+    Loopback(std::net::SocketAddr),
+}
+pub struct WorkspaceAuth {
+    pub wid: Uuid,
+    pub epoch: u64,
+    pub incoming: Key,
+    pub outgoing: Key,
+    pub endpoint: EdgeEndpoint,
+}
+fn one<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .ok_or(CoreError::Unauthorized)?;
+    if values.next().is_some() {
+        return Err(CoreError::Unauthorized);
+    }
+    Ok(value)
+}
+impl RequestAuth for WorkspaceAuth {
+    fn authorize<'a>(
+        &'a self,
+        route: RouteId,
+        parts: &'a Parts,
+        call: &'a Call,
+    ) -> BoxFuture<'a, Result<WorkspaceContext>> {
+        Box::pin(async move {
+            let h = &parts.headers;
+            if h.contains_key("cookie") || h.contains_key("authorization") {
+                return Err(CoreError::Unauthorized);
+            }
+            let proof = Proof::decode(one(h, ENVELOPE)?, one(h, SIGNATURE)?)?;
+            let path = parts
+                .uri
+                .path_and_query()
+                .ok_or(CoreError::Unauthorized)?
+                .as_str();
+            Check(self, path)
+                .check(proof.signed(), parts.method.as_str(), route, call)
+                .await
+        })
+    }
+}
+struct Check<'a>(&'a WorkspaceAuth, &'a str);
+impl GrantVerifier for Check<'_> {
+    async fn verify(&self, v: Verification<'_>, _: &Call) -> Result<Grant> {
+        let e = v.envelope;
+        let dest = RouteTarget {
+            target: Target::Workspace,
+            wid: self.0.wid,
+        };
+        self.0
+            .incoming
+            .verify(v.signed, e, dest, self.0.epoch, self.1)?;
+        let session = Session {
+            id: e.session_id.clone().ok_or(CoreError::Unauthorized)?,
+            version: e.session_version.ok_or(CoreError::Unauthorized)?,
+        };
+        let mut back = envelope(
+            dest,
+            self.0.epoch,
+            e.request_id,
+            Some(&session),
+            format!("POST {CHECK}"),
+            CHECK,
+        )?;
+        let (salt, _) = e.nonce.split_once('.').ok_or(CoreError::Unauthorized)?;
+        back.nonce = format!("{salt}.{}", hash(CHECK));
+        back.deadline = e.deadline;
+        let owner = self.0.confirm(&back).await?;
+        Ok(v.grant(
+            dest,
+            Principal::User(owner),
+            Default::default(),
+            self.0.epoch,
+            Some(session),
+        ))
+    }
+}
+impl WorkspaceAuth {
+    /// Revalidate a stream operation or late write with a fresh deadline.
+    pub async fn recheck(&self, ctx: &WorkspaceContext, call: &Call) -> Result<()> {
+        call.check()?;
+        if ctx.wid() != self.wid || ctx.cut_epoch() != self.epoch {
+            return Err(CoreError::Forbidden);
+        }
+        let session = ctx.session().ok_or(CoreError::Unauthorized)?;
+        let target = RouteTarget {
+            wid: self.wid,
+            target: Target::Workspace,
+        };
+        let request = envelope(
+            target,
+            self.epoch,
+            ctx.request_id(),
+            Some(session),
+            format!("POST {CHECK}"),
+            CHECK,
+        )?;
+        let owner = tokio::select! {
+            _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+            result=tokio::time::timeout_at(call.deadline,self.confirm(&request))=>result.map_err(|_|CoreError::Timeout)??,
+        };
+        if ctx.principal() != &Principal::User(owner) {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
+    async fn confirm(&self, back: &core_wire::internal::RouteEnvelope) -> Result<String> {
+        let (raw, sig) = self.outgoing.sign(back)?.encode();
+        let request = Request::post(CHECK)
+            .header("host", "localhost")
+            .header(ENVELOPE, raw)
+            .header(SIGNATURE, sig)
+            .body(Body::empty())
+            .map_err(|_| CoreError::Internal)?;
+        let owner = match &self.endpoint {
+            #[cfg(unix)]
+            EdgeEndpoint::Unix(path) if path.is_absolute() => {
+                check(
+                    tokio::net::UnixStream::connect(path)
+                        .await
+                        .map_err(|_| CoreError::Busy)?,
+                    request,
+                )
+                .await?
+            }
+            EdgeEndpoint::Loopback(addr) if addr.ip().is_loopback() => {
+                check(
+                    tokio::net::TcpStream::connect(addr)
+                        .await
+                        .map_err(|_| CoreError::Busy)?,
+                    request,
+                )
+                .await?
+            }
+            _ => return Err(CoreError::Forbidden),
+        };
+        Ok(owner)
+    }
+}
+async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: S,
+    request: Request<Body>,
+) -> Result<String> {
+    let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| CoreError::Busy)?;
+    let receive = async move {
+        let response = client
+            .send_request(request)
+            .await
+            .map_err(|_| CoreError::Busy)?;
+        if !response.status().is_success() {
+            return Err(if response.status().is_client_error() {
+                CoreError::Unauthorized
+            } else {
+                CoreError::Busy
+            });
+        }
+        let bytes = to_bytes(Body::new(response.into_body()), 512)
+            .await
+            .map_err(|_| CoreError::Busy)?;
+        let owner: String = serde_json::from_slice(&bytes).map_err(|_| CoreError::Unauthorized)?;
+        if owner != "local-owner" {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(owner)
+    };
+    tokio::pin!(receive);
+    tokio::select! {r=&mut receive=>r, r=connection=>{r.map_err(|_|CoreError::Busy)?;receive.await}}
+}

@@ -11,6 +11,8 @@ workspace = true
 test-support = []
 
 [dependencies]
+base64.workspace = true
+zeroize.workspace = true
 core-wire = { path = "../core-wire" }
 tokio.workspace = true
 tokio-util.workspace = true
