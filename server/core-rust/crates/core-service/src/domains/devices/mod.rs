@@ -203,9 +203,28 @@ impl Gateway {
         self.connection(id).is_some_and(|c| c.ready())
     }
     pub fn close(&self, id: &str) {
-        if let Some(c) = self.connection(id) {
-            c.stop.cancel()
+        self.close_current(id, None);
+    }
+    /// Returns true only when this call initiates shutdown of the named
+    /// socket. A delayed disconnect must not close its replacement.
+    pub fn close_socket(&self, device: &str, socket: Uuid) -> bool {
+        self.close_current(device, Some(socket))
+    }
+    fn close_current(&self, device: &str, expected: Option<Uuid>) -> bool {
+        // Serialize the comparison and cancellation with Socket::install.
+        let Ok(links) = self.links.lock() else {
+            return false;
+        };
+        let Some(current) = links.get(device) else {
+            return false;
+        };
+        if expected.is_some_and(|socket| socket != current.link.socket)
+            || current.stop.is_cancelled()
+        {
+            return false;
         }
+        current.stop.cancel();
+        true
     }
     pub async fn wait_for_online(&self, id: &str, limit: Duration) -> bool {
         let mut rx = self.online.subscribe();
