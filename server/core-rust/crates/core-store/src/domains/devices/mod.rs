@@ -1,4 +1,5 @@
 mod calls;
+mod directory;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -51,6 +52,21 @@ impl<M: Send> PgTx<M> {
         sqlx::query("SELECT d.*,coalesce(g.scope_json::jsonb,'{}') AS scope FROM app.devices d LEFT JOIN app.device_local_grants g ON g.wid=d.wid AND g.device_id=d.id AND g.local_grant_id='shared' AND g.status='active'
  WHERE d.wid=$1 AND d.workspace_id=$2 AND d.owner_user_id=$3 AND ($4::text IS NULL OR d.id=$4) ORDER BY d.created_at,d.id")
  .bind(w).bind(&owner.workspace).bind(&owner.user).bind(device_id).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(device).collect()
+    }
+    /// A rotated phone ticket is single use. Its established connection
+    /// expires with the login, not with the short-lived pairing ticket.
+    pub async fn check_device_connection(&mut self, link: &Link) -> Result<()> {
+        let w = self.context().wid();
+        let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.devices d JOIN app.device_credentials c
+          ON c.wid=d.wid AND c.device_id=d.id WHERE d.wid=$1 AND d.id=$2 AND d.connection=$3
+          AND d.status='bound' AND c.id=$4 AND c.generation=$5 AND c.status=$6 AND ($7 OR c.access_expires_at>$8))")
+          .bind(w).bind(&link.device).bind(link.socket).bind(&link.credential).bind(link.generation)
+          .bind(if link.phone{"rotated"}else{"active"}).bind(link.phone).bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
+        if current {
+            Ok(())
+        } else {
+            Err(CoreError::Forbidden)
+        }
     }
     pub async fn device_token(&mut self, token: &str) -> Result<Link> {
         if token.is_empty() || token.len() > 200 {
@@ -171,6 +187,15 @@ impl PgWrite {
             sqlx::query("INSERT INTO app.device_credentials VALUES($1,$2,$3,$4,1,$5,$6,'active',$7,$8,$8,$8)")
  .bind(w).bind(&credential).bind(&device).bind(id()).bind(access).bind(refresh).bind(at).bind(expires).execute(self.connection()).await.map_err(db_error)?;
         }
+        if rotated {
+            sqlx::query("UPDATE app.devices SET version=version+1 WHERE wid=$1 AND id=$2")
+                .bind(w)
+                .bind(&device)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        self.queue_directory(&device).await?;
         Ok(Paired {
             device_id: device,
             token,
@@ -215,9 +240,10 @@ impl PgWrite {
                     .iter()
                     .any(|s| Some(&s.0) == d.session.as_ref());
             if matched || (machine.is_some() && machine == d.machine.as_deref()) || fallback {
-                let linked=sqlx::query("UPDATE app.devices SET session_id=$3,machine_id=coalesce(machine_id,$4) WHERE wid=$1 AND id=$2 AND (machine_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.devices WHERE wid=$1 AND machine_id=$4)) AND (session_id IS DISTINCT FROM $3 OR machine_id IS NULL AND $4 IS NOT NULL)")
+                let linked=sqlx::query("UPDATE app.devices SET session_id=$3,version=version+1,machine_id=coalesce(machine_id,$4) WHERE wid=$1 AND id=$2 AND (machine_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.devices WHERE wid=$1 AND machine_id=$4)) AND (session_id IS DISTINCT FROM $3 OR machine_id IS NULL AND $4 IS NOT NULL)")
  .bind(w).bind(device).bind(caller).bind(machine).execute(self.connection()).await.map_err(db_error)?.rows_affected();
                 if linked == 1 {
+                    self.queue_directory(device).await?;
                     d.session = Some(caller.into())
                 }
             }
@@ -263,7 +289,7 @@ impl PgWrite {
                 return Ok(Some("credential_mismatch"));
             }
         }
-        sqlx::query("UPDATE app.devices SET status='revoked',revoked_at=$3,connection=NULL WHERE wid=$1 AND id=$2").bind(w).bind(device).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.devices SET status='revoked',revoked_at=$3,connection=NULL,version=version+1 WHERE wid=$1 AND id=$2").bind(w).bind(device).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         for table in ["device_credentials", "device_grants", "device_local_grants"] {
             sqlx::query(&format!(
                 "UPDATE app.{table} SET status='revoked' WHERE wid=$1 AND device_id=$2"
@@ -274,12 +300,16 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         }
+        self.queue_directory(device).await?;
         Ok(None)
     }
     pub async fn rename_device(&mut self, device: &str, name: &str) -> Result<()> {
         let w = self.context().wid();
-        sqlx::query("UPDATE app.devices SET name=$3,version=version+1 WHERE wid=$1 AND id=$2 AND status<>'revoked'").bind(w).bind(device).bind(name).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        let changed = sqlx::query("UPDATE app.devices SET name=$3,version=version+1 WHERE wid=$1 AND id=$2 AND status<>'revoked'").bind(w).bind(device).bind(name).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if changed == 0 {
+            return Err(bad("设备不存在"));
+        }
+        self.queue_directory(device).await
     }
     pub async fn attach_device(&mut self, link: &Link) -> Result<()> {
         self.lock_workflow().await?;
@@ -297,8 +327,8 @@ impl PgWrite {
     pub async fn guard_connection(&mut self, link: &Link) -> Result<()> {
         let w = self.context().wid();
         let current=sqlx::query("SELECT d.id FROM app.devices d JOIN app.device_credentials c ON c.wid=d.wid AND c.device_id=d.id
- WHERE d.wid=$1 AND d.id=$2 AND d.connection=$3 AND d.status='bound' AND c.id=$4 AND c.generation=$5 AND c.status=$6 FOR UPDATE OF d")
- .bind(w).bind(&link.device).bind(link.socket).bind(&link.credential).bind(link.generation).bind(if link.phone{"rotated"}else{"active"}).fetch_optional(self.connection()).await.map_err(db_error)?;
+ WHERE d.wid=$1 AND d.id=$2 AND d.connection=$3 AND d.status='bound' AND c.id=$4 AND c.generation=$5 AND c.status=$6 AND ($7 OR c.access_expires_at>$8) FOR UPDATE OF d")
+ .bind(w).bind(&link.device).bind(link.socket).bind(&link.credential).bind(link.generation).bind(if link.phone{"rotated"}else{"active"}).bind(link.phone).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?;
         current.map(|_| ()).ok_or(CoreError::Forbidden)
     }
     pub async fn device_hello(&mut self, link: &Link, h: &Hello) -> Result<()> {
