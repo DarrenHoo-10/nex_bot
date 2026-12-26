@@ -1,0 +1,107 @@
+use super::*;
+
+const ANSWERS:&str="SELECT m.id,m.task_id,m.created_ms,m.legacy_seq,
+           m.source_key LIKE 'job-report:%' AS follow
+    FROM app.message m WHERE m.wid=$1 AND m.legacy_seq>$2 AND m.deleted_ms IS NULL
+      AND m.role IN ('assistant','system')
+      AND (m.source_key LIKE 'answer:%' OR m.source_key LIKE 'job-report:%' OR (m.role='system' AND m.kind='error'))
+    ORDER BY m.legacy_seq LIMIT 128";
+const APPROVALS: &str =
+    "SELECT a.id,(SELECT task_id FROM app.tool_calls t WHERE t.wid=$1 AND t.id=a.tool_call_id),
+          a.created_at,a.legacy_seq,true
+    FROM app.approvals a WHERE a.wid=$1 AND a.legacy_seq>$2 AND a.status='pending'
+    ORDER BY a.legacy_seq LIMIT 128";
+fn input(approvals: bool) -> (&'static str, &'static str) {
+    if approvals {
+        ("approval", APPROVALS)
+    } else {
+        ("answer", ANSWERS)
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    async fn wecom_through(&mut self, kind: &str) -> Result<i64> {
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(through) FROM app.wecom_progress WHERE wid=$1 AND kind=$2",
+            kind
+        )
+        .and_then(|n| n.as_i64())
+        .unwrap_or(i64::MIN))
+    }
+    pub async fn wecom_new_candidates(&mut self, approvals: bool) -> Result<bool> {
+        let (kind, page) = input(approvals);
+        let after = self.wecom_through(kind).await?;
+        sqlx::query_scalar(&format!("SELECT EXISTS({page})"))
+            .bind(self.context().wid())
+            .bind(after)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
+    }
+}
+impl PgWrite {
+    /// Collect ids once per workspace. Lock the corresponding progress
+    /// row before the page read, including on the first post-import page.
+    /// UNION breaks cycles in legacy delegation/job chains. The final
+    /// authorization check still follows the original ordered traversal.
+    pub async fn wecom_collect(&mut self, approvals: bool) -> Result<bool> {
+        self.lock_workflow().await?;
+        let (kind, page) = input(approvals);
+        run!(
+            self,
+            "INSERT INTO app.wecom_progress(wid,kind,through) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+            kind,
+            i64::MIN
+        );
+        let after = one!(
+            self,
+            "SELECT to_jsonb(through) FROM app.wecom_progress WHERE wid=$1 AND kind=$2 FOR UPDATE",
+            kind
+        )
+        .and_then(|v| v.as_i64())
+        .ok_or(CoreError::Internal)?;
+        let sql=format!("WITH RECURSIVE page(id,task,created,seq,follow) AS MATERIALIZED ({page}),
+            links(id,task) AS (
+                SELECT id,task FROM page
+                UNION
+                SELECT l.id,parent FROM links l JOIN page p ON p.id=l.id AND p.follow
+                  JOIN app.tasks t ON t.wid=$1 AND t.id=l.task
+                  LEFT JOIN app.a2a_messages a ON a.wid=$1 AND a.child_task_id=l.task
+                  LEFT JOIN app.agent_jobs j ON j.wid=$1 AND j.conversation_id=t.conversation_id
+                  CROSS JOIN LATERAL unnest(ARRAY[a.parent_task_id,a.root_task_id,j.origin_task_id]) parent
+                  WHERE parent IS NOT NULL AND NOT EXISTS(SELECT FROM app.personal_wecom_task_origins o
+                        WHERE o.wid=$1 AND o.task_id=l.task)
+            ), queued AS (
+                INSERT INTO app.wecom_queue(wid,kind,id,connector_id,generation,created_at,position)
+                SELECT $1,$3,p.id,o.connector_id,o.receiver_generation,p.created,p.seq FROM page p
+                  JOIN links l ON l.id=p.id
+                  CROSS JOIN LATERAL (
+                    SELECT o.connector_id,o.receiver_generation FROM app.personal_wecom_task_origins o
+                    JOIN app.personal_wecom_apps w ON w.wid=$1 AND w.connector_id=o.connector_id
+                      AND w.receiver_generation=o.receiver_generation AND w.bot_id=o.bot_id
+                    WHERE o.wid=$1 AND o.task_id=l.task LIMIT 1
+                  ) o
+                  WHERE coalesce((SELECT x.state NOT IN ('sent','closed') FROM app.personal_wecom_outbound x
+                       WHERE x.wid=$1 AND x.source_key=$3||':'||p.id),true)
+                ON CONFLICT DO NOTHING
+            ) SELECT max(seq),count(*) FROM page");
+        let (through, count): (Option<i64>, i64) = sqlx::query_as(&sql)
+            .bind(self.context().wid())
+            .bind(after)
+            .bind(kind)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+        if let Some(through) = through {
+            run!(
+                self,
+                "INSERT INTO app.wecom_progress(wid,kind,through) VALUES($1,$2,$3)
+                       ON CONFLICT(wid,kind) DO UPDATE SET through=excluded.through",
+                kind,
+                through
+            );
+        }
+        Ok(count == 128)
+    }
+}

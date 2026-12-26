@@ -1,4 +1,7 @@
+mod lifecycle;
+pub use lifecycle::*;
 mod objects;
+mod results;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -13,6 +16,7 @@ use core_domain::{
 };
 use core_wire::domains::attachments::{Annotation, ArchiveResult, File};
 pub use objects::*;
+pub use results::{Applied, ObjectProbe, ObjectResult};
 use sqlx::{Row, postgres::PgRow};
 
 fn record(r: PgRow) -> Result<Record> {
@@ -56,7 +60,10 @@ impl<M: Send> PgTx<M> {
     pub async fn attachment(&mut self, id: &str) -> Result<Option<Record>> {
         let w = self.context().wid();
         sqlx::query(
-            "SELECT * FROM app.chat_attachments WHERE wid=$1 AND id=$2 AND bot_id IS NOT NULL",
+            "SELECT c.id,c.name,c.mime,c.size,coalesce(c.bot_id,r.subject_id) AS bot_id,
+                coalesce(c.session_id,'') AS session_id,c.message_id FROM app.chat_attachments c
+                LEFT JOIN app.attachment_retained r ON r.wid=c.wid AND r.attachment_id=c.id AND c.bot_id IS NULL
+                WHERE c.wid=$1 AND c.id=$2 AND (c.bot_id IS NOT NULL OR r.subject_id IS NOT NULL)",
         )
         .bind(w)
         .bind(id)
@@ -155,6 +162,11 @@ impl PgWrite {
         if !self.attachment_bot(&file.bot_id, true).await? {
             return Err(bad("助手不存在"));
         }
+        if let Some(key) = object_key {
+            // Check every part, including resumption and the last part,
+            // before writing any metadata or releasing a local copy.
+            self.guard_attachment_object_reference(key).await?;
+        }
         if let Some(part) = part {
             let mismatch = || bad("压缩包上传记录不匹配");
             let conflict = || bad("压缩包分片顺序或内容不匹配");
@@ -167,20 +179,19 @@ impl PgWrite {
             let old=sqlx::query("SELECT *,NULL::text AS message_id FROM app.archive_upload WHERE wid=$1 AND id=$2 FOR UPDATE")
  .bind(w).bind(&file.id).fetch_optional(self.connection()).await.map_err(db_error)?;
             if let Some(old) = old {
+                let pinned: Option<String> = old.try_get("object_key").map_err(db_error)?;
+                if pinned.as_deref().is_some_and(|key| Some(key) != object_key) {
+                    return Err(mismatch());
+                }
                 let old = record(old)?;
                 if old.file != file || old.session != session {
                     return Err(mismatch());
                 }
             } else {
                 if let Some(key) = object_key
-                    && (self
-                        .effect_state(&object_effect(PUT, key)?)
-                        .await?
-                        .is_some()
-                        || self
-                            .effect_state(&object_effect(DELETE, key)?)
-                            .await?
-                            .is_some())
+                    && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.outbox
+                         WHERE wid=$1 AND payload_ref=$2 AND kind IN ('attachment.put','attachment.delete'))")
+                        .bind(w).bind(key).fetch_one(self.connection()).await.map_err(db_error)?
                 {
                     return Err(mismatch());
                 }
@@ -188,8 +199,8 @@ impl PgWrite {
                     return Err(bad("请从头重试上传压缩包"));
                 }
                 self.quota(file.size, cli).await?;
-                sqlx::query("INSERT INTO app.archive_upload(wid,id,bot_id,session_id,name,size,mime,updated) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
- .bind(w).bind(&file.id).bind(&file.bot_id).bind(session).bind(&file.name).bind(file.size).bind(&file.mime).bind(at).execute(self.connection()).await.map_err(db_error)?;
+                sqlx::query("INSERT INTO app.archive_upload(wid,id,bot_id,session_id,name,size,mime,updated,object_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+ .bind(w).bind(&file.id).bind(&file.bot_id).bind(session).bind(&file.name).bind(file.size).bind(&file.mime).bind(at).bind(object_key).execute(self.connection()).await.map_err(db_error)?;
             }
             let digests: Vec<String> = sqlx::query_scalar(
                 "SELECT digest FROM app.archive_part WHERE wid=$1 AND id=$2 ORDER BY part",
@@ -285,6 +296,13 @@ impl PgWrite {
         message: &str,
     ) -> Result<()> {
         let w = self.context().wid();
+        self.lock_workflow().await?;
+        let keys=sqlx::query_scalar::<_,String>("SELECT object_key FROM app.attachment_objects WHERE wid=$1 AND attachment_id=ANY($2)
+            UNION SELECT object_key FROM app.pending_attachment_uploads WHERE wid=$1 AND attachment_id=ANY($2) ORDER BY object_key")
+            .bind(w).bind(ids).fetch_all(self.connection()).await.map_err(db_error)?;
+        for key in keys {
+            self.guard_attachment_object_reference(&key).await?;
+        }
         let count=sqlx::query("UPDATE app.chat_attachments SET message_id=$5 WHERE wid=$1 AND id=ANY($2) AND bot_id=$3 AND session_id=$4 AND (message_id IS NULL OR message_id=$5)")
  .bind(w).bind(ids).bind(bot).bind(session).bind(message).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if count != ids.len() as u64 {
