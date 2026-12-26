@@ -991,7 +991,8 @@ function verifyLegacySession(input: VerifiedLegacy, request: IncomingMessage, bo
   // The dispatcher can be ahead of a SQLite logout or expiry. These
   // endpoints must still return unauthenticated status or clear the cookie.
   if (!session && ["/api/auth/status", "/api/auth/logout", "/api/client/logout", "/api/auth/refresh"].includes(input.pathname)) return;
-  if (!session || session.id !== env.sessionId || session.version !== env.sessionVersion) throw new IdentityError(401, "登录已失效，请重新登录");
+  if (!session) throw new IdentityError(401, "登录已失效，请重新登录");
+  if (session.id !== env.sessionId || session.version !== env.sessionVersion) throw new IdentityError(503, "登录凭据更新中，请稍后重试");
 }
 function legacyJson(response: ServerResponse, status: number, data: unknown) {
   response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1094,7 +1095,8 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   if (!session && store.get("SELECT 1 FROM user_sessions WHERE id=? AND version>? AND revoked_at IS NULL", sid, version)) {
     throw new IdentityError(503, "登录凭据更新中，请稍后重试");
   }
-  if (!session || session.id !== sid || session.version !== version) throw new IdentityError(401, "登录已失效，请重新登录");
+  if (!session) throw new IdentityError(401, "登录已失效，请重新登录");
+  if (session.id !== sid || session.version !== version) throw new IdentityError(503, "登录凭据更新中，请稍后重试");
   if (refresh) {
     const token = data.token, previous = hash(token), at = Date.now();
     const login = store.transaction(() => {

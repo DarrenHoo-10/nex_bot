@@ -63,3 +63,16 @@ test("stale requests preserve public IdentityError details only", () => {
     assert.deepEqual(got,[error.status ?? 503,error.status ? error.message : "旧区服务暂不可用"]);
   }
 });
+
+test("a live session with an older envelope is retriable", () => {
+  class IdentityError extends Error { constructor(status,message){super(message);this.status=status;} }
+  const verify = runInNewContext(stripTypeScriptTypes(
+    block(ws,"function verifyLegacySession(","function legacyJson(") + "\nverifyLegacySession"
+  ),{IdentityError});
+  const app = {identity:{locallyAllowed:()=>({id:"s",version:3})}, store:{get:()=>undefined}};
+  const proof = {env:{sessionId:"s",sessionVersion:2},entry:{app},pathname:"/api/clients"};
+  const request = {headers:{authorization:"Bearer test"}};
+  assert.throws(()=>verify(proof,request),{status:503,message:"登录凭据更新中，请稍后重试"});
+  app.identity.locallyAllowed=()=>undefined;
+  assert.throws(()=>verify(proof,request),{status:401,message:"登录已失效，请重新登录"});
+});
