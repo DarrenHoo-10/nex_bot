@@ -430,10 +430,14 @@ impl PgWrite {
                 Err(CoreError::Forbidden)
             };
         };
-        if row.try_get::<String, _>("status").map_err(db_error)? == "cancelled" {
-            let digest = sqlx::query_scalar::<_, String>(
+        let status: String = row.try_get("status").map_err(db_error)?;
+        let origin: Option<Uuid> = row.try_get("cut_id").map_err(db_error)?;
+        if matches!(status.as_str(), "queued" | "cancelled") {
+            // A pre-import call can lack both a dispatch and a review. Verify
+            // its original arguments before acknowledging any late evidence.
+            let stored = sqlx::query_scalar::<_, String>(
                 "SELECT argument_hash FROM app.device_receipt_reviews
-             WHERE wid=$1 AND call_id=$2 AND device_id=$3 AND resolved_at IS NOT NULL",
+                WHERE wid=$1 AND call_id=$2 AND device_id=$3",
             )
             .bind(f.wid())
             .bind(proof.id)
@@ -441,25 +445,55 @@ impl PgWrite {
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?;
-            if let Some(digest) = digest {
-                if digest != proof.digest {
-                    return Err(CoreError::Forbidden);
-                }
-                sqlx::query(
-                    "INSERT INTO app.device_late_receipts(wid,call_id,wire_hash,received_at)
-                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            let mut digest = row
+                .try_get::<Option<String>, _>("argument_hash")
+                .map_err(db_error)?;
+            if stored.is_none() && digest.is_none() {
+                digest = sqlx::query_scalar(
+                    "SELECT argument_hash FROM app.tool_calls
+                    WHERE wid=$1 AND id=$2 AND target_kind='device' AND target_id=$3",
                 )
                 .bind(f.wid())
                 .bind(proof.id)
-                .bind(proof.wire_hash)
-                .bind(now_ms())
-                .execute(self.connection())
+                .bind(proof.device)
+                .fetch_optional(self.connection())
                 .await
                 .map_err(db_error)?;
-                return Ok(ReceiptStatus::Duplicate);
             }
+            if stored.as_deref().is_some_and(|v| v != proof.digest)
+                || digest.as_deref().is_some_and(|v| v != proof.digest)
+            {
+                return Err(CoreError::Forbidden);
+            }
+            if stored.is_none() {
+                if digest.is_none() && !runtime.retired(self, proof).await? {
+                    let op = runtime.prepare(self, proof.id).await?;
+                    if op.id != proof.id || op.device != link.device || op.digest != proof.digest {
+                        return Err(CoreError::Forbidden);
+                    }
+                }
+                // The late-receipt FK requires a parent. Store provenance
+                // only, without fabricating an owner decision. Only unknown
+                // calls are listed for review.
+                sqlx::query("INSERT INTO app.device_receipt_reviews(wid,call_id,device_id,argument_hash,source_cut,source_epoch,recorded_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7)")
+                    .bind(f.wid()).bind(proof.id).bind(proof.device).bind(proof.digest)
+                    .bind(origin.unwrap_or_default()).bind(row.try_get::<Option<i64>,_>("cut_epoch").map_err(db_error)?.unwrap_or_default())
+                    .bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            }
+            sqlx::query(
+                "INSERT INTO app.device_late_receipts(wid,call_id,wire_hash,received_at)
+                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            )
+            .bind(f.wid())
+            .bind(proof.id)
+            .bind(proof.wire_hash)
+            .bind(now_ms())
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            return Ok(ReceiptStatus::Duplicate);
         }
-        let origin: Option<Uuid> = row.try_get("cut_id").map_err(db_error)?;
         if origin.is_some() {
             if row
                 .try_get::<String, _>("argument_hash")
@@ -507,15 +541,16 @@ impl PgWrite {
             }
             return Ok(ReceiptStatus::Duplicate);
         }
+        if !matches!(status.as_str(), "unknown" | "running" | "delivered") {
+            return Err(CoreError::Forbidden);
+        }
         if origin.is_some() {
             let generation: i64 = row.try_get("owner_epoch").map_err(db_error)?;
             let connection: Uuid = row.try_get("connection").map_err(db_error)?;
-            let status: String = row.try_get("status").map_err(db_error)?;
             // Only an interrupted operation may cross credentials, boots or
             // cuts. The current device, argument and wire hashes were checked.
             if status != "unknown"
-                && (!matches!(status.as_str(), "running" | "delivered")
-                    || connection != link.socket
+                && (connection != link.socket
                     || generation != f.epoch() as i64
                     || origin != Some(f.cut_id())
                     || row.try_get::<i64, _>("cut_epoch").map_err(db_error)?

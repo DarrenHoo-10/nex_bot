@@ -1305,6 +1305,78 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
 }
 
 #[tokio::test]
+async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        for (status, machine) in [("queued", "1"), ("cancelled", "2")] {
+            let (fixture, link) = pending_call(&store, &ctx, &f, &machine.repeat(64), status).await;
+            db.seed(
+                &store,
+                &ctx,
+                &f,
+                &format!(
+                    "DELETE FROM app.device_dispatch WHERE id='{status}';
+                UPDATE app.device_calls SET status='{status}' WHERE id='{status}'"
+                ),
+            )
+            .await;
+            let proof = ReceiptProof {
+                id: status,
+                device: &link.device,
+                digest: &hash("{}"),
+                wire_hash: &hash("{}"),
+                failed: false,
+            };
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            assert!(matches!(
+                tx.accept_device_result(
+                    &link,
+                    &ReceiptProof {
+                        digest: "wrong",
+                        ..proof
+                    },
+                    json!({}),
+                    &fixture
+                )
+                .await,
+                Err(CoreError::Forbidden)
+            ));
+            for _ in 0..2 {
+                assert_eq!(
+                    tx.accept_device_result(&link, &proof, json!({}), &fixture)
+                        .await
+                        .unwrap(),
+                    ReceiptStatus::Duplicate
+                );
+            }
+            assert_eq!(fixture.count.load(Ordering::SeqCst), 0);
+            assert!(
+                tx.pending_device_reviews(&owner())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            tx.commit().await.unwrap();
+            let row: (String, bool, i64) = sqlx::query_as(
+                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json IS NULL,
+                (SELECT count(*) FROM app.device_late_receipts WHERE call_id=$1 AND wire_hash=$2)
+                FROM app.device_calls WHERE id=$1",
+            )
+            .bind(status)
+            .bind(proof.wire_hash)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(row, (status.into(), true, 1));
+        }
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
 async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
     async fn run(db: Database) {
         let store = db.store().await;
