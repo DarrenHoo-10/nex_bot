@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::routines::WorkflowBatch;
 use crate::postgres::PgStore;
 use core_domain::access::WriteFence;
 use std::time::Duration;
@@ -371,18 +372,19 @@ async fn busy_delivery_stays_queued_while_sibling_commits() {
         .await
         .expect("rows");
         assert_eq!(statuses, ["queued", "running"]);
-        assert!(matches!(
-            tx.commit_workflow_batch(&tokio_util::sync::CancellationToken::new())
-                .await,
-            Err(CoreError::Busy)
-        ));
-        let stop = tokio_util::sync::CancellationToken::new();
+        // A shutdown after the commit but before the caller observes its
+        // result cannot turn partial progress into an error.
+        let committed = tx.commit_workflow_batch(DRAIN).await;
+        assert_eq!(
+            committed,
+            Ok(WorkflowBatch::Deferred(Duration::from_millis(250)))
+        );
         let mut tx = store.write(&ctx, &f).await.expect("shutdown");
         tx.drain_groups(&svc, false).await.expect("deferred");
-        stop.cancel();
-        tx.commit_workflow_batch(&stop)
-            .await
-            .expect("already committed while stopping");
+        assert_eq!(
+            tx.commit_workflow_batch(DRAIN).await,
+            Ok(WorkflowBatch::Deferred(Duration::from_millis(500)))
+        );
     }
     isolated(scenario).await;
 }
@@ -431,13 +433,12 @@ async fn recovery_retries_only_the_busy_second_page_item_after_the_third_page() 
             .fetch_one(&mut *holder)
             .await
             .expect("row");
-        let stop = tokio_util::sync::CancellationToken::new();
         for (expected, busy) in [(24, false), (47, true), (59, true), (59, true)] {
             let mut tx = store.write(&ctx, &f).await.expect("page");
             assert!(tx.drain_groups(&svc, true).await.expect("recover"));
-            let result = tx.commit_workflow_batch(&stop).await;
+            let result = tx.commit_workflow_batch(DRAIN).await;
             if busy {
-                assert_eq!(result, Err(CoreError::Busy));
+                assert!(matches!(result, Ok(WorkflowBatch::Deferred(_))));
             } else {
                 result.expect("commit");
             }
@@ -447,7 +448,7 @@ async fn recovery_retries_only_the_busy_second_page_item_after_the_third_page() 
         for _ in 0..2 {
             let mut tx = store.write(&ctx, &f).await.expect("catch up");
             assert!(!tx.drain_groups(&svc, true).await.expect("recovery"));
-            tx.commit_workflow_batch(&stop).await.expect("done");
+            tx.commit_workflow_batch(DRAIN).await.expect("done");
             assert_eq!(p.recovered.load(Ordering::Relaxed), 60);
         }
     }
@@ -466,7 +467,6 @@ async fn locked_external_timeout_is_revisited_even_on_a_short_page() {
         };
         db.seed(&store,&ctx,&f,"INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt,task_id)
             SELECT app.current_wid(),n::text,'one','root','old','d','reply'||n,'running','',0,1,'ext:1:'||n FROM generate_series(1,2)n ORDER BY n").await;
-        let stop = tokio_util::sync::CancellationToken::new();
         let mut holder = db.admin.begin().await.expect("holder");
         sqlx::query("SELECT FROM app.group_deliveries WHERE wid=$1 AND id='1' FOR UPDATE")
             .bind(db.wid)
@@ -475,7 +475,10 @@ async fn locked_external_timeout_is_revisited_even_on_a_short_page() {
             .expect("lock");
         let mut tx = store.write(&ctx, &f).await.expect("tx");
         assert!(tx.drain_groups(&svc, false).await.expect("partial"));
-        assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+        assert!(matches!(
+            tx.commit_workflow_batch(DRAIN).await,
+            Ok(WorkflowBatch::Deferred(_))
+        ));
         let states: Vec<String> =
             sqlx::query_scalar("SELECT status FROM app.group_deliveries WHERE wid=$1 ORDER BY id")
                 .bind(db.wid)
@@ -486,7 +489,7 @@ async fn locked_external_timeout_is_revisited_even_on_a_short_page() {
         holder.rollback().await.expect("release");
         let mut tx = store.write(&ctx, &f).await.expect("tx");
         assert!(!tx.drain_groups(&svc, false).await.expect("complete"));
-        tx.commit_workflow_batch(&stop).await.expect("committed");
+        tx.commit_workflow_batch(DRAIN).await.expect("committed");
         let failed: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM app.group_deliveries WHERE wid=$1 AND status='failed'",
         )
