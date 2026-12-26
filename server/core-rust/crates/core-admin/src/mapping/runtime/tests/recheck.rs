@@ -1,0 +1,226 @@
+use super::*;
+use crate::import::Disposition;
+use core_store::{
+    Store, WriteTx,
+    domains::conversations::fixture::Local,
+    postgres::fixture::{Database, call},
+    test_support::workspace,
+};
+use serde_json::json;
+
+const GROUPS: &[Mapping] = &[
+    Mapping::omit("group_projection_cleanup", Disposition::Rebuild),
+    Mapping::omit("group_conversations", Disposition::Rebuild),
+    Mapping::omit("group_task_origins", Disposition::Rebuild),
+    Mapping::omit("group_messages", Disposition::Rebuild),
+    Mapping::omit("native_groups", Disposition::Rebuild),
+];
+async fn import(
+    db: &Database,
+    setup: &str,
+    projection: bool,
+) -> crate::mapping::conversations::sessions::SessionReport {
+    let main = Copy::create(include_str!("../../../../../../fixtures/D07/chat.sql"));
+    let conn = Connection::open(&main.0).unwrap();
+    conn.execute_batch(include_str!("../../../../../../fixtures/D08/legacy.sql"))
+        .unwrap();
+    conn.execute_batch(
+        "CREATE TABLE group_projection_cleanup(runtime_id TEXT PRIMARY KEY);
+        CREATE TABLE group_conversations(group_id TEXT,bot_id TEXT,conversation_id TEXT);
+        CREATE TABLE group_task_origins(task_id TEXT,group_id TEXT,execution INTEGER);
+        CREATE TABLE group_messages(group_id TEXT,deleted_at INTEGER);
+        CREATE TABLE native_groups(id TEXT PRIMARY KEY);
+        INSERT INTO native_groups VALUES('g');
+        UPDATE transcript SET content='ERASED-MARKER';
+        UPDATE agent_messages SET content='ORIGINAL' WHERE id='x';
+        UPDATE conversation_handovers SET body='ERASED-MARKER';
+        INSERT INTO context_checkpoints VALUES('k','b','task','c','ERASED-MARKER','a','b',4,100);",
+    )
+    .unwrap();
+    conn.execute_batch(setup).unwrap();
+    drop(conn);
+    let runtime=Copy::create("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);
+        CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));");
+    if projection {
+        let mut entries = vec![
+            json!({"id":"s","type":"session"}),
+            json!({"id":"a","type":"message","parentId":null,"message":{"role":"user","content":"ORIGINAL"}}),
+            json!({"id":"b","type":"message","parentId":"a","message":{"role":"user","content":"ERASED-MARKER"}}),
+            json!({"id":"h","type":"compaction","parentId":"b","summary":"ERASED-MARKER","firstKeptEntryId":"b","details":{"checkpoint":"cp","sourceFirst":"a","sourceLast":"b"}}),
+            json!({"id":"e","type":"context_edit","parentId":"h","targetId":"h","replacement":{"content":"ERASED-MARKER"}}),
+        ];
+        for item in &mut entries {
+            item["timestamp"] = json!("2025-01-01T00:00:00.000Z");
+        }
+        Connection::open(&runtime.0)
+            .unwrap()
+            .execute(
+                "INSERT INTO projections VALUES('r',?)",
+                [json!(entries).to_string()],
+            )
+            .unwrap();
+    }
+    let tables = [ROOTS, crate::mapping::conversations::TABLES, TABLES, GROUPS].concat();
+    let files = [
+        Snapshot {
+            path: &main.0,
+            tables: &tables,
+        },
+        Snapshot {
+            path: &runtime.0,
+            tables: PROJECTIONS,
+        },
+    ];
+    db.phase("IMPORTING").await;
+    let plan = Plan {
+        wid: db.wid,
+        version: "review",
+        chunk_size: 32,
+        secrets: None,
+        seal: true,
+    };
+    plan.run(&db.import, &files, |_| true)
+        .await
+        .unwrap()
+        .sessions
+        .unwrap()
+}
+
+async fn clean(db: &Database) {
+    let remains:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%ERASED-MARKER%')
+        OR EXISTS(SELECT FROM app.context_checkpoints) OR EXISTS(SELECT FROM app.conversation_handovers)
+        OR EXISTS(SELECT FROM app.runtime_handover_proof)").fetch_one(&db.admin).await.unwrap();
+    assert!(!remains);
+}
+
+#[tokio::test]
+async fn recheck_empty_drained_group_cannot_replay_transcript() {
+    isolated(|db| async move {
+        let report = import(
+            &db,
+            "INSERT INTO group_conversations VALUES('g','b','c');
+            INSERT INTO group_messages VALUES('g',101);",
+            false,
+        )
+        .await;
+        clean(&db).await;
+        assert_eq!(report.events, 1);
+        assert_eq!(
+            (report.dropped_preparations, report.dropped_checkpoints),
+            (1, 1)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recheck_revoke_imported_notice_with_no_task() {
+    isolated(|db|async move{
+        let report=import(&db,"",true).await;
+        assert_eq!(report.kept_preparations,1);
+        assert_eq!((report.linked_notices,report.unmatched_notices),(1,1));
+        let reference:String=sqlx::query_scalar("SELECT source_ref FROM app.session_event WHERE event_id='a'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(reference,"message:x");
+        db.phase("RUST_ACTIVE").await;
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING;
+            UPDATE app.session_event SET source_ref='transcript:ancient' WHERE event_id='b';
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+                VALUES(app.current_wid(),'unrelated','b','fixture','open','personal');
+            INSERT INTO app.session_event(wid,conversation_id,seq,event_id,schema_version,kind,payload,created_ms)
+                VALUES(app.current_wid(),'unrelated',0,'other',1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"KEEP\"}]}',1)").await;
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.revoke_chat("b",&["x".into()],true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        clean(&db).await;
+        let linked:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%ORIGINAL%')").fetch_one(&db.admin).await.unwrap();
+        assert!(linked);
+        let intact:bool=sqlx::query_scalar("SELECT payload::text LIKE '%KEEP%' FROM app.session_event WHERE conversation_id='unrelated'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(intact);
+    }).await;
+}
+
+#[tokio::test]
+async fn group_execution_and_dissolved_or_deleted_sessions_do_not_restore_private_bodies() {
+    for setup in [
+        "INSERT INTO group_conversations VALUES('gone','b','c')",
+        "INSERT INTO group_task_origins VALUES('task','gone',1)",
+        "UPDATE conversations SET status='deleted'",
+        "UPDATE bots SET status='deleted'",
+    ] {
+        isolated(move |db| async move {
+            let report = import(&db, setup, true).await;
+            clean(&db).await;
+            assert_eq!(report.removed_sessions, 1);
+            assert_eq!(report.events, 1);
+        })
+        .await;
+    }
+}
+#[tokio::test]
+async fn private_external_and_uncertain_empty_projections_never_recover_derivatives() {
+    for channel in ["private", "feishu", "wecom", "uncertain"] {
+        isolated(move |db|async move{
+            let setup=if channel=="uncertain" {
+                "DELETE FROM agent_topic_inputs;DELETE FROM agent_messages;DELETE FROM agent_task_links;DELETE FROM agent_topics;".to_string()
+            }else if channel=="private" {
+                "UPDATE agent_messages SET deleted_at=12,content='ERASED-MARKER' WHERE id='x'".to_string()
+            }else{
+                format!("UPDATE agent_topics SET source_context='{{\"channel\":\"{channel}\",\"chatType\":\"group\"}}';
+                  UPDATE agent_messages SET deleted_at=12,content='ERASED-MARKER' WHERE id='x';")
+            };
+            let report=import(&db,&setup,false).await;
+            clean(&db).await;
+            if channel=="uncertain" {
+                assert_eq!((report.events,report.uncertain_sessions),(1,1));
+            } else {
+                assert_eq!((report.events,report.uncertain_sessions),(3,0));
+            }
+        }).await;
+    }
+}
+#[tokio::test]
+async fn deleted_group_messages_drop_saved_state_even_after_new_projection() {
+    isolated(|db| async move {
+        let report = import(
+            &db,
+            "INSERT INTO group_task_origins VALUES('task','g',1);
+            INSERT INTO group_messages VALUES('g',100);",
+            true,
+        )
+        .await;
+        assert_eq!(
+            (report.dropped_checkpoints, report.dropped_preparations),
+            (1, 1)
+        );
+        assert_eq!(report.uncertain_sessions, 0);
+    })
+    .await;
+}
+#[tokio::test]
+async fn ambiguous_notices_stay_unlinked_and_no_hit_invalidates_old_preparation() {
+    isolated(|db|async move{
+        let report=import(&db,"UPDATE agent_messages SET role='user',content='ORIGINAL' WHERE id='z'",true).await;
+        assert_eq!((report.linked_notices,report.unmatched_notices),(0,2));
+        db.phase("RUST_ACTIVE").await;
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING;
+            UPDATE app.session_event SET source_ref='message:z' WHERE event_id='a';
+            UPDATE app.session_event SET source_ref='message:a' WHERE event_id='b'").await;
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.revoke_chat("b",&["x".into()],true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let facts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.conversation_handovers),
+            (SELECT count(*) FROM app.session_event WHERE kind='notice'),(SELECT privacy_epoch FROM app.session_checkpoint ORDER BY through DESC LIMIT 1)")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(facts,(0,2,1));
+        let stale:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.session_event WHERE kind IN ('handover','summary','excerpt'))")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(!stale);
+    }).await;
+}

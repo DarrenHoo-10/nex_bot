@@ -5,7 +5,9 @@ impl PgRead {
         let data:Option<(Value,)>=get!(self,"SELECT jsonb_build_object('firstEntry',h.first_entry,'lastEntry',h.last_entry,'startedAt',h.started_at,
           'endedAt',h.ended_at,'createdAt',h.created_at,'body',h.body,'historyThrough',p.history_through,
           'privacyEpoch',p.privacy_epoch,'branchHead',p.branch_head)
-          FROM app.conversation_handovers h JOIN app.runtime_handover_proof p USING(wid,conversation_id) WHERE h.conversation_id=$1",conv);
+          FROM app.conversation_handovers h JOIN app.runtime_handover_proof p USING(wid,conversation_id)
+          WHERE h.conversation_id=$1 AND p.privacy_epoch=(SELECT privacy_epoch FROM app.session_checkpoint
+            WHERE conversation_id=$1 ORDER BY through DESC LIMIT 1)",conv);
         data.map(|(v,)| serde_json::from_value(v).map_err(|_| CoreError::Invalid))
             .transpose()
     }
@@ -38,10 +40,10 @@ impl PgWrite {
             return Ok(true);
         }
         let (total,fresh,ended):(i64,i64,i64)=get!(self,"WITH cp AS (
-            SELECT first_kept,through FROM app.session_checkpoint WHERE conversation_id=$1 ORDER BY through DESC LIMIT 1),
+            SELECT first_kept,through,privacy_epoch FROM app.session_checkpoint WHERE conversation_id=$1 ORDER BY through DESC LIMIT 1),
           mark AS (SELECT greatest(
               (SELECT max(seq) FROM app.session_event WHERE conversation_id=$1 AND kind IN ('handover','summary')),
-              (SELECT history_through FROM app.runtime_handover_proof WHERE conversation_id=$1),0) AS last)
+              (SELECT history_through FROM app.runtime_handover_proof WHERE conversation_id=$1 AND privacy_epoch=(SELECT privacy_epoch FROM cp)),0) AS last)
           SELECT coalesce(sum(work_tokens),0)::bigint,coalesce(sum(work_tokens) FILTER(WHERE e.seq>mark.last),0)::bigint,
             (SELECT coalesce(ended_at,created_at) FROM app.tasks WHERE conversation_id=$1 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)
           FROM cp,mark,app.session_event e WHERE e.conversation_id=$1 AND e.seq BETWEEN cp.first_kept AND cp.through",
@@ -133,10 +135,7 @@ impl PgWrite {
             &run.conversation,
             through
         );
-        if (!matches!(c.compact_mode, CompactMode::ActivatePrepared)
-            && number(c.privacy_epoch)? != epoch)
-            || number(c.history_through)? > through
-        {
+        if number(c.privacy_epoch)? != epoch || number(c.history_through)? > through {
             return Err(CoreError::StaleFence);
         }
         let summary = if matches!(c.compact_mode, CompactMode::ActivatePrepared) {

@@ -1,6 +1,33 @@
 use super::*;
 
 impl PgRead {
+    pub(in crate::domains) async fn session_structure(
+        &mut self,
+        conversation: &str,
+        through: i64,
+    ) -> Result<Vec<SessionEvent>> {
+        type Meta = (i64, String, Option<String>, i32, String, Value, i64);
+        let meta:Vec<Meta>=rows!(self,"SELECT seq,event_id,parent_id,schema_version,kind,metadata,created_ms FROM app.session_event
+           WHERE conversation_id=$1 AND seq<=$2 ORDER BY seq",conversation,through);
+        meta.into_iter()
+            .map(
+                |(seq, event_id, parent_id, version, kind, payload, created_ms)| {
+                    Ok(SessionEvent {
+                        conversation_id: conversation.to_owned(),
+                        seq: seq as u64,
+                        event_id,
+                        parent_id,
+                        created_ms,
+                        schema_version: version.try_into().map_err(|_| CoreError::Invalid)?,
+                        source_ref: None,
+                        event: serde_json::from_value(json!({"kind":kind,"payload":payload}))
+                            .map_err(|_| CoreError::Invalid)?,
+                    })
+                },
+            )
+            .collect()
+    }
+
     pub async fn live_inputs(&mut self, run: &Run, after: u64) -> Result<Vec<Input>> {
         let Some(task) = &run.task else {
             return Ok(vec![]);
@@ -47,27 +74,7 @@ impl PgRead {
         if through != run.through {
             return Err(CoreError::StaleFence);
         }
-        type Meta = (i64, String, Option<String>, i32, String, Value, i64);
-        let meta:Vec<Meta>=rows!(self,"SELECT seq,event_id,parent_id,schema_version,kind,metadata,created_ms FROM app.session_event
-           WHERE conversation_id=$1 AND seq<=$2 ORDER BY seq",&run.conversation,through);
-        let events = meta
-            .into_iter()
-            .map(
-                |(seq, event_id, parent_id, version, kind, payload, created_ms)| {
-                    Ok(SessionEvent {
-                        conversation_id: run.conversation.clone(),
-                        seq: seq as u64,
-                        event_id,
-                        parent_id,
-                        created_ms,
-                        schema_version: version.try_into().map_err(|_| CoreError::Invalid)?,
-                        source_ref: None,
-                        event: serde_json::from_value(json!({"kind":kind,"payload":payload}))
-                            .map_err(|_| CoreError::Invalid)?,
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
+        let events = self.session_structure(&run.conversation, through).await?;
         let calls:Vec<(String,Option<String>)>=rows!(self,"SELECT p.call_id,c.status FROM app.pending_tool p LEFT JOIN app.tool_calls c ON c.id=p.call_id
           WHERE p.conversation_id=$1 AND p.through=$2 ORDER BY p.call_id",&run.conversation,run.through);
         let mut pending_calls = HashMap::new();

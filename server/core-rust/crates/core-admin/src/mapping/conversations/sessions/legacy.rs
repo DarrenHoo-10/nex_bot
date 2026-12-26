@@ -11,14 +11,112 @@ pub(super) struct Message {
 #[derive(Default)]
 pub(super) struct SessionPrivacy {
     pub messages: HashMap<String, Message>,
+    // A duplicate body must stay ambiguous, even when one copy is deleted.
+    pub notices: HashMap<String, Option<String>>,
     pub message_tasks: HashSet<String>,
     pub matched_inputs: HashSet<String>,
     pub hidden_inputs: HashSet<String>,
     pub dirty: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Groups {
+    sessions: HashMap<String, HashSet<String>>,
+    deleted: HashSet<String>,
+    remaining: Option<HashSet<String>>,
+}
+
+#[derive(Default)]
+pub(super) struct Scope {
+    pub group: bool,
+    pub uncertain: bool,
+    pub removed: bool,
+    pub withdrawals: bool,
+}
+
+impl Groups {
+    // Read the frozen facts, not today's roster. Departed members can
+    // retain a binding, and a dissolved group may leave only task origins.
+    fn read(core: &Connection, tables: &HashSet<String>) -> Result<Self> {
+        let mut groups = Self::default();
+        let mut collect = |query: &str| -> Result<()> {
+            let mut stmt = core.prepare(query)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                groups
+                    .sessions
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .insert(row.get(1)?);
+            }
+            Ok(())
+        };
+        if tables.contains("group_conversations") {
+            collect("SELECT conversation_id,group_id FROM group_conversations")?;
+        }
+        if tables.contains("tasks") {
+            // An owner's private task can initiate a handoff (execution=0).
+            // Follow only executions and their delegated work, never back
+            // from a group to the owner's initiating conversation.
+            let mut origins = Vec::new();
+            if tables.contains("group_task_origins") {
+                origins.push("SELECT task_id,group_id FROM group_task_origins WHERE execution=1");
+            }
+            if tables.contains("group_deliveries") {
+                origins.push(
+                    "SELECT task_id,group_id FROM group_deliveries WHERE task_id IS NOT NULL",
+                );
+            }
+            if !origins.is_empty() {
+                if tables.contains("a2a_messages") {
+                    origins.push("SELECT a.child_task_id,o.group_id FROM origin o JOIN a2a_messages a ON a.parent_task_id=o.task_id");
+                }
+                if tables.contains("agent_jobs") {
+                    origins.push("SELECT t.id,o.group_id FROM origin o JOIN agent_jobs j ON j.origin_task_id=o.task_id JOIN tasks t ON t.conversation_id=j.conversation_id");
+                }
+                collect(&format!("WITH RECURSIVE origin(task_id,group_id) AS ({})
+                    SELECT t.conversation_id,o.group_id FROM origin o JOIN tasks t ON t.id=o.task_id",
+                    origins.join(" UNION ")))?;
+            }
+        }
+        if tables.contains("group_messages") {
+            groups.deleted = core
+                .prepare(
+                    "SELECT DISTINCT group_id FROM group_messages WHERE deleted_at IS NOT NULL",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        if tables.contains("native_groups") {
+            groups.remaining = Some(
+                core.prepare("SELECT id FROM native_groups")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            );
+        }
+        Ok(groups)
+    }
+
+    pub fn scope(&self, conv: &str, private: bool, cleanup: bool, removed: bool) -> Scope {
+        let ids = self.sessions.get(conv);
+        let missing = ids.is_some_and(|all| {
+            self.remaining
+                .as_ref()
+                .is_some_and(|live| all.iter().any(|id| !live.contains(id)))
+        });
+        let uncertain = ids.map_or(!private && !cleanup, |all| all.len() != 1);
+        Scope {
+            group: cleanup || ids.is_some() || uncertain,
+            uncertain,
+            removed: removed || missing,
+            withdrawals: ids.is_some_and(|all| all.iter().any(|id| self.deleted.contains(id))),
+        }
+    }
+}
+
 pub(super) struct Sources<'a> {
     core: &'a mut Connection,
+    pub groups: Groups,
     pub cleanup: HashSet<String>,
     pub forgotten: HashSet<String>,
     tables: HashSet<String>,
@@ -39,6 +137,7 @@ impl<'a> Sources<'a> {
                 .collect::<rusqlite::Result<_>>()?)
         };
         Ok(Self {
+            groups: Groups::read(core, &tables)?,
             cleanup: ids(
                 "group_projection_cleanup",
                 "SELECT runtime_id FROM group_projection_cleanup",
@@ -59,16 +158,30 @@ impl<'a> Sources<'a> {
         facts: &mut Facts,
     ) -> Result<()> {
         let p = &mut facts.privacy;
-        type Evidence = (String, Option<String>, bool, bool, Option<String>);
+        type Evidence = (
+            String,
+            Option<String>,
+            bool,
+            bool,
+            Option<String>,
+            Option<String>,
+        );
         let rows:Vec<Evidence>=sqlx::query_as(
           "SELECT m.id,m.task_id,m.deleted_ms IS NOT NULL,
            m.content IN ('[已遗忘]','[已替换]') OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id),
-           i.id FROM app.message m JOIN app.conversations c ON c.id=$1 AND c.bot_id=m.bot_id
+           i.id,CASE WHEN m.role IN ('user','peer') THEN m.content END
+           FROM app.message m JOIN app.conversations c ON c.id=$1 AND c.bot_id=m.bot_id
            LEFT JOIN app.conversation_inputs i ON i.conversation_id=c.id AND m.source_key='agent-input:'||i.bot_id||':'||i.client_message_id
            WHERE m.conversation_id=c.id OR (m.conversation_id IS NULL AND
              (i.id IS NOT NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=m.task_id AND t.conversation_id=c.id)))")
             .bind(conv).fetch_all(&mut *conn).await?;
-        for (id, task, deleted, masked, input) in rows {
+        for (id, task, deleted, masked, input, body) in rows {
+            if let Some(body) = body {
+                p.notices
+                    .entry(body)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert_with(|| Some(id.clone()));
+            }
             let hidden =
                 deleted || masked || task.as_ref().is_some_and(|id| self.forgotten.contains(id));
             p.dirty |= hidden;
@@ -200,5 +313,42 @@ impl<'a> Sources<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_lineage_survives_departure_and_does_not_absorb_the_private_initiator() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "
+            CREATE TABLE native_groups(id);
+            INSERT INTO native_groups VALUES('live');
+            CREATE TABLE tasks(id,conversation_id);
+            INSERT INTO tasks VALUES('owner','p'),('run','c'),('peer','child'),('nested','job');
+            CREATE TABLE group_task_origins(task_id,group_id,execution);
+            INSERT INTO group_task_origins VALUES('owner','live',0),('run','live',1);
+            CREATE TABLE group_messages(group_id,deleted_at);
+            INSERT INTO group_messages VALUES('live',101);
+            CREATE TABLE group_deliveries(task_id,group_id);
+            INSERT INTO group_deliveries VALUES('run','live');
+            CREATE TABLE a2a_messages(parent_task_id,child_task_id);
+            INSERT INTO a2a_messages VALUES('run','peer');
+            CREATE TABLE agent_jobs(origin_task_id,conversation_id);
+            INSERT INTO agent_jobs VALUES('peer','job');
+        ",
+        )
+        .unwrap();
+        let facts = Sources::read(&mut db).unwrap();
+        for conv in ["c", "child", "job"] {
+            let scope = facts.groups.scope(conv, true, false, false);
+            assert!(scope.group && scope.withdrawals && !scope.removed);
+        }
+        assert!(!facts.groups.scope("p", true, false, false).group);
+        let unknown = facts.groups.scope("missing", false, false, false);
+        assert!(unknown.group && unknown.uncertain);
     }
 }

@@ -423,3 +423,45 @@ async fn imported_retry_restores_override_and_legacy_request_hash() {
 }
 
 mod batches;
+
+#[tokio::test]
+async fn history_entry_projects_withdrawals_and_omits_group_executions() {
+    isolated(|db|async move{
+        let (store,c,f)=setup(&db).await;
+        let sent=send(&store,&c,&f,submission("proof","test",Some("new"))).await.unwrap();
+        let conv=&sent.conversation_id;
+        db.seed(&store,&c,&f,&format!(r#"
+            INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+            SELECT wid,conversation_id,1,'req',event_id,1,'tool_request',
+              '{{"callId":"call","providerId":"p","name":"f","arguments":{{}}}}',1 FROM app.session_event
+              WHERE conversation_id='{conv}' AND seq=0;
+            INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+              VALUES(app.current_wid(),'{conv}',2,'res','req',1,'tool_result',
+                '{{"callId":"call","outcome":"succeeded","result":{{"text":"完整原文"}},"media":[]}}',2),
+              (app.current_wid(),'{conv}',3,'old','res',1,'notice','{{"role":"user","content":[{{"type":"text","text":"gone"}}]}}',3),
+              (app.current_wid(),'{conv}',4,'edited','old',1,'excerpt','{{"target_id":"old","content":[{{"type":"text","text":"gone"}}]}}',4),
+              (app.current_wid(),'{conv}',5,'summary','edited',1,'summary','{{"from":1,"through":2,"history_through":3,"content":[{{"type":"text","text":"gone"}}]}}',5),
+              (app.current_wid(),'{conv}',6,'mask','summary',1,'redaction','{{"event_ids":["old"],"reason":"deleted","privacy_epoch":1}}',6);
+            INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids,privacy_epoch)
+                VALUES(app.current_wid(),'{conv}',6,'mask','mock','{{}}',1);
+        "#)).await;
+        let mut read=store.read(&c).await.unwrap();
+        for key in ["entry:old","entry:edited","entry:summary"] {
+            assert_eq!(read.search_history("b",key,&Local).await.unwrap(),json!([]));
+        }
+        let result=read.search_history("b","entry:res",&Local).await.unwrap();
+        assert_eq!(result[0]["content"],r#"{"text":"完整原文"}"#);
+        drop(read);
+        // Older deliveries can predate the execution origin table.
+        db.seed(&store,&c,&f,"INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'fixture',0);
+            INSERT INTO app.native_groups VALUES(app.current_wid(),'g','group','',1,0,0,0,NULL,NULL);
+            INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+              VALUES(app.current_wid(),'m','g','root','tester','group','[]','direct','',0,0);
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
+              SELECT wid,'d','g','root','m','b','reply','done','',id,0,1 FROM app.tasks").await;
+        assert_eq!(store.read(&c).await.unwrap().search_history("b","entry:res",&Local).await.unwrap(),json!([]));
+        db.seed(&store,&c,&f,"DELETE FROM app.group_deliveries WHERE id='d';
+            INSERT INTO app.group_task_origins SELECT wid,id,'root','dissolved',1 FROM app.tasks").await;
+        assert_eq!(store.read(&c).await.unwrap().search_history("b","entry:res",&Local).await.unwrap(),json!([]));
+    }).await;
+}

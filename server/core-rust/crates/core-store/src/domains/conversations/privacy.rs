@@ -232,12 +232,20 @@ impl PgWrite {
                 self,
                 "SELECT privacy_epoch+1 FROM app.sync_head WHERE wid=app.current_wid() FOR UPDATE"
             );
-            let batches:Vec<(String,Vec<String>,bool)>=rows!(self,"WITH RECURSIVE hit(conversation_id,event_id) AS (
+            let batches:Vec<(String,Vec<String>)>=rows!(self,"WITH RECURSIVE direct(conversation_id,event_id) AS (
               SELECT e.conversation_id,e.event_id FROM app.session_event e
               WHERE e.conversation_id=ANY($1) AND kind NOT IN ('session_start','branch','redaction') AND (
                 source_ref=ANY($2) OR event_id IN (SELECT id FROM app.conversation_inputs WHERE task_id=ANY($3))
                 OR EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id AND p.task_id=ANY($3))
-                OR (kind IN ('assistant','tool_request','tool_result') AND NOT EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id)))),
+                OR ((kind IN ('assistant','tool_request','tool_result')
+                      OR (kind='notice' AND (source_ref IS NULL OR source_ref NOT LIKE 'message:%')))
+                    AND NOT EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id)))),
+              hit(conversation_id,event_id) AS (
+                SELECT * FROM direct UNION ALL
+                SELECT e.conversation_id,e.event_id FROM app.session_event e
+                WHERE e.conversation_id=ANY($1) AND e.kind IN ('summary','handover')
+                  AND coalesce(e.payload->>'history_through','0')='0'
+                  AND NOT EXISTS(SELECT FROM direct d WHERE d.conversation_id=e.conversation_id)),
               descendants(conversation_id,event_id) AS (
                 SELECT conversation_id,event_id FROM hit UNION
                 SELECT e.conversation_id,e.event_id FROM app.session_event e JOIN descendants d
@@ -248,11 +256,9 @@ impl PgWrite {
                 WHERE e.conversation_id=ANY($1) AND (
                     (e.conversation_id,e.event_id) IN (SELECT * FROM hit)
                     OR (e.kind IN ('summary','handover') AND (e.conversation_id,e.event_id) IN (SELECT * FROM descendants))
-                    OR (e.kind='excerpt' AND (e.conversation_id,e.payload->>'target_id') IN (SELECT * FROM hit)))
+                    OR (e.kind='excerpt' AND (e.conversation_id,e.payload->>'target_id') IN (SELECT * FROM descendants)))
                 RETURNING conversation_id,event_id,seq)
-              SELECT changed.conversation_id,array_agg(changed.event_id ORDER BY changed.seq),
-                     EXISTS(SELECT FROM descendants d WHERE d.conversation_id=changed.conversation_id AND d.event_id=(
-                       SELECT branch_head FROM app.session_checkpoint cp WHERE cp.conversation_id=changed.conversation_id ORDER BY through DESC LIMIT 1))
+              SELECT changed.conversation_id,array_agg(changed.event_id ORDER BY changed.seq)
                 FROM changed GROUP BY changed.conversation_id ORDER BY changed.conversation_id",
               &conversations,&refs,&tasks,delete,epoch);
             exec!(self,"UPDATE app.session_checkpoint SET privacy_epoch=$2,summary_id=NULL,first_kept=0,
@@ -263,11 +269,7 @@ impl PgWrite {
             // Overwriting content protects storage. The independent withdrawal
             // also records when the change happened relative to an old run.
             // The conversation row was locked above, before reading through.
-            let mut affected_heads = Vec::new();
-            for (conv, targets, active) in batches {
-                if active {
-                    affected_heads.push(conv.clone())
-                }
+            for (conv, targets) in batches {
                 let redaction = id();
                 let (through, parent, branch): (i64, String, String) = get!(
                     self,
@@ -314,10 +316,12 @@ impl PgWrite {
                 "DELETE FROM app.context_checkpoints WHERE conversation_id=ANY($1)",
                 &conversations
             );
+            // A missing source is not evidence that a preparation is safe.
+            // Discard even when no surviving event still names the message.
             exec!(
                 self,
                 "DELETE FROM app.conversation_handovers WHERE conversation_id=ANY($1)",
-                &affected_heads
+                &conversations
             );
             let in_flight: Vec<(String,)> = rows!(
                 self,

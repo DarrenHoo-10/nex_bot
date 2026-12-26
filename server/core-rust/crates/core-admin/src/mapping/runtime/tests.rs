@@ -141,17 +141,17 @@ async fn legacy_deletion_forgotten_tasks_and_group_cleanup_do_not_restore_privat
             assert_eq!(count,0);
             let events:Value=sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(e)-'metadata'-'wid'-'work_tokens' ORDER BY seq) FROM app.session_event e").fetch_one(&db.admin).await.unwrap();
             assert!(!events.to_string().contains("ERASED-MARKER"));
-            if reason=="transcript" {
-                assert_eq!(report.placeholders,2);
-                assert_eq!(events[1]["event_id"],"z");
-                assert_eq!(events[2]["event_id"],"a");
+            if reason=="cleanup" {
+                assert_eq!(report.rebuilt_cleanups,1);
+                assert_eq!(report.group_placeholders,1);
+                assert_eq!(report.events,1);
                 return;
             }
             assert!(events.to_string().contains("SURVIVING-MESSAGE"));
-            if reason=="cleanup" {
-                assert_eq!(report.rebuilt_cleanups,1);
-                assert_eq!(report.unmatched_history,0);
+            if reason=="transcript" {
+                assert_eq!(report.placeholders,0);
                 assert_eq!(events[1]["source_ref"],"message:z");
+                assert_eq!(events[2]["source_ref"],"message:a");
             }else{
                 assert_eq!(report.unmatched_history,1);
                 assert_eq!(report.placeholders,5);
@@ -163,3 +163,5 @@ async fn legacy_deletion_forgotten_tasks_and_group_cleanup_do_not_restore_privat
         }).await;
     }
 }
+
+mod recheck;
