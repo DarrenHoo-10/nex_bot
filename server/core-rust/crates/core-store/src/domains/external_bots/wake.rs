@@ -310,6 +310,21 @@ impl PgWrite {
         }
         Ok(true)
     }
+    /// Only the worker that still owns this exact attempt can attest
+    /// that it has not invoked the transport. Never release unknown work.
+    pub async fn release_unsent_external(&mut self, a: &Attempt, sending: bool) -> Result<()> {
+        trusted(self.context())?;
+        if a.kind != WAKE || sha(a.key.as_str()) != a.payload_ref {
+            return Err(CoreError::Forbidden);
+        }
+        let count = sqlx::query(
+            "UPDATE app.outbox SET state='ready',attempt_id=NULL,claim_epoch=NULL,claim_until=NULL
+             WHERE wid=$1 AND kind=$2 AND effect_key=$3 AND attempt_id=$4 AND claim_epoch=$5 AND state=$6"
+        ).bind(self.context().wid()).bind(WAKE).bind(a.key.as_str()).bind(a.attempt_id)
+        .bind(self.fence().epoch() as i64).bind(if sending {"sending"} else {"claimed"})
+        .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        (count == 1).then_some(()).ok_or(CoreError::StaleFence)
+    }
     pub async fn sending_external(
         &mut self,
         svc: &Services<'_>,
