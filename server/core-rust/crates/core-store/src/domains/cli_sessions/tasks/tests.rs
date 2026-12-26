@@ -106,7 +106,7 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
         let socket = Uuid::new_v4();
-        tx.cli_link("d", socket).await.unwrap();
+        super::super::postgres_tests::connect(&mut tx, socket).await;
         let keys = ["d:pi:sample", "d:pi:other", "d:pi:seen", "d:pi:gone"];
         let upserts=keys.iter().map(|k|json!({"engine":"pi","nativeId":k.rsplit(':').next().unwrap(),"cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000})).collect::<Vec<_>>();
         tx.cli_directory(

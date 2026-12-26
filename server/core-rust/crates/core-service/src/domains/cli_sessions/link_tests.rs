@@ -213,3 +213,319 @@ async fn bad_frames_do_not_kill_lane_and_unsent_dispatch_is_released() {
     }
     isolated(scenario).await;
 }
+
+async fn linked(db: &Database) -> (Hub, Uuid) {
+    let h = hub(db).await;
+    let store = &h.0.store;
+    let job = &h.0.job;
+    let f = job.claim(store, &call()).await.unwrap();
+    let socket = Uuid::new_v4();
+    db.seed(store,job,&f,&format!("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+        INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+        VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
+    let mut tx = store.write(job, &f).await.unwrap();
+    tx.cli_link("d", socket).await.unwrap();
+    tx.cli_set("next-step/settings", &json!({"enabled":true}))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let cap=CliAgentsCapability::parse(&json!({"version":1,"engines":["pi"],"terminal":{"name":"herdr-core","version":"1","ready":true}})).unwrap();
+    let mut link = Link {
+        socket,
+        round: None,
+        installed: true,
+        ready: true,
+        cap,
+        tx: mpsc::channel(2).0,
+        sessions: HashMap::new(),
+        generations: HashMap::new(),
+    };
+    link.cap.features = Some(vec!["search".into()]);
+    h.links().unwrap().insert("d".into(), link);
+    let mut frames = IncomingFrames::new(Round::default());
+    let mut directory = json!({"type":"cli.sessions","full":true,"seq":1,"removes":[],"upserts":[
+        {"engine":"pi","nativeId":"test","cwd":"/tmp","configDir":"","state":"idle","title":"test","lastActivityAt":1}
+    ]});
+    h.receive_frame("d", socket, &mut frames, &mut directory)
+        .await
+        .unwrap();
+    (h, socket)
+}
+
+async fn history(h: &Hub, socket: Uuid, v: Value) {
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(v).unwrap();
+    drop(tx);
+    h.history("d:pi:test", socket, rx, Arc::new(Semaphore::new(1)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn image_locators_commit_before_item_push_and_page_reads_are_private() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let key = "d:pi:test";
+        let mut events = h.0.events.subscribe();
+        let locator = format!("history:1:{}", "a".repeat(64));
+        let text = format!(
+            "![x]({locator}) https://example.test/api/cli-agents/images/00000000-0000-0000-0000-000000000001?ticket=1700000000000.{}",
+            "b".repeat(64)
+        );
+        let frame = json!({"type":"cli.items","ref":"pi:test","items":[{"id":"x","kind":"user","ts":5,"text":text,"images":[locator]}]});
+        history(&h, socket, frame.clone()).await;
+        let mut item = None;
+        while let Ok(e) = events.try_recv() {
+            if e["type"] == "items" {
+                item = Some(e["items"][0].clone());
+            }
+        }
+        let item = item.unwrap();
+        assert!(
+            item["images"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("/api/cli-agents/images/")
+        );
+        assert!(!item["text"].as_str().unwrap().contains("?ticket="));
+        let mut page = frame;
+        h.resolve_page_images(&h.0.job, key, &mut page)
+            .await
+            .unwrap();
+        assert_eq!(page["items"][0], item);
+        h.links().unwrap().remove("d");
+        let cached = h
+            .query(&h.0.job, "items", json!({"key":key}), &call())
+            .await
+            .unwrap();
+        assert_eq!(cached["items"][0], item);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn turn_events_reject_clock_outliers_and_duplicate_digests_preserve_time() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let key = "d:pi:test";
+        let now = now_ms();
+        let mut frame = json!({"type":"cli.turns","deviceNow":now,"turns":[{"turnId":"t","outcome":"end","startedAt":now-1000,"endedAt":now-5,"events":[{"ts":now-6}]}]});
+        history(&h, socket, frame.clone()).await;
+        let ledger = || async {
+            h.0.store
+                .read(&h.0.job)
+                .await
+                .unwrap()
+                .cli_next_context(key, &h.0.cipher)
+                .await
+                .unwrap()
+                .0["ledger"]
+                .clone()
+        };
+        let first = ledger().await;
+        assert_eq!(first["id"], "t");
+        frame["deviceNow"] = json!(now - 2000);
+        history(&h, socket, frame.clone()).await;
+        assert_eq!(ledger().await, first);
+        frame["turns"][0]["events"][0]["ts"] = json!(now + 600000);
+        history(&h, socket, frame).await;
+        assert_eq!(ledger().await, first);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn native_suggestion_is_persisted_before_watchers_see_it() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let key = "d:pi:test";
+        h.0.streams.lock().unwrap().watchers.insert(key.into(), 1);
+        history(&h,socket,json!({"type":"cli.items","items":[{"id":"x","kind":"assistant","turnId":"t","ts":8,"text":"answer"}]})).await;
+        let mut events = h.0.events.subscribe();
+        history(
+            &h,
+            socket,
+            json!({"type":"cli.suggestion","sourceTurnId":"t:ended","text":"next"}),
+        )
+        .await;
+        let v = events.try_recv().unwrap();
+        assert_eq!(v["source"], "native");
+        assert_eq!(v["sourceTurnId"], "t");
+        assert!(events.try_recv().is_err());
+        assert!(
+            h.0.store
+                .read(&h.0.job)
+                .await
+                .unwrap()
+                .cli_native(key, "t")
+                .await
+                .unwrap()
+        );
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn seen_route_validates_origin_and_publishes_attention() {
+    async fn run(db: Database) {
+        let (h, _) = linked(&db).await;
+        let mut events = h.0.events.subscribe();
+        assert_eq!(
+            h.change(
+                &h.0.job,
+                "seen",
+                json!({"all":true,"source":"mobile"}),
+                &call()
+            )
+            .await,
+            Err(CoreError::Invalid)
+        );
+        h.change(
+            &h.0.job,
+            "seen",
+            json!({"key":"d:pi:test","source":"desktop-auto"}),
+            &call(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.try_recv().unwrap()["type"], "attention");
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn segment_translation_short_ids_are_scoped_to_the_owning_board() {
+    async fn run(db: Database) {
+        let (h, _) = linked(&db).await;
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        db.seed(&h.0.store,job,&f,"INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,created_at,updated_at)
+            VALUES(app.current_wid(),'board','d:pi:test','d','pi',1,1);
+            INSERT INTO app.cli_agent_workbench_segments(wid,workbench_id,seq,session_key,account_name,transition,created_at)
+            VALUES(app.current_wid(),'board',1,'d:pi:old','','initial',1),(app.current_wid(),'board',2,'d:pi:test','','handoff',2);").await;
+        let raw = "x".repeat(200);
+        let short = h.segment_id("board", "d:pi:old", "s1", &raw).unwrap();
+        for (id, expected) in [("s1:item".into(), "item"), (short, &raw[..])] {
+            let mut b = json!({"key":"d:pi:test","itemId":id});
+            h.resolve_translation(job, &mut b).await.unwrap();
+            assert_eq!(b, json!({"key":"d:pi:old","itemId":expected}));
+            b["itemId"] = json!("s1:h:0000000000000000");
+            assert_eq!(
+                h.resolve_translation(job, &mut b).await,
+                Err(CoreError::Conflict)
+            );
+        }
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn search_route_combines_only_returned_device_hits_under_read_transactions() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let mut other = h.links().unwrap().get("d").unwrap().clone();
+        other.socket = Uuid::new_v4();
+        h.links().unwrap().insert("e".into(), other);
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        db.seed(&h.0.store,job,&f,"INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+            VALUES(app.current_wid(),'e:pi:test','e','pi','test','','/tmp','test','idle',2,1,1)").await;
+        let (tx, mut frames) = mpsc::channel(2);
+        h.0.test_frames.set(tx).unwrap();
+        let request = async {
+            h.query(job, "search", json!({"q":"needle"}), &call())
+                .await
+                .unwrap()
+        };
+        let respond = async {
+            for _ in 0..2 {
+                let (d, g, v) = frames.recv().await.unwrap();
+                assert_eq!(v["op"], "search");
+                assert_eq!(v["args"], json!({"query":"needle"}));
+                if d == "d" {
+                    assert_eq!(g, socket);
+                }
+                let mut frame = json!({"type":"cli.reply","opId":v["opId"],"ok":true,"result":{"hits":[{"ref":"pi:test","snippet":"needle"}]}});
+                h.receive_frame(
+                    &d,
+                    g,
+                    &mut IncomingFrames::new(Round::default()),
+                    &mut frame,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, respond)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["hits"][0]["key"], "e:pi:test");
+        assert_eq!(result["hits"][1]["key"], "d:pi:test");
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn answered_triage_is_reserved_once_and_pushes_resolution_before_reply() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        let c = &h.0.cipher;
+        let summary = c.encrypt_json(&json!({"summary":"test"})).unwrap();
+        let extra = c
+            .encrypt_json(&json!({"questions":[{"question":"Continue?"}]}))
+            .unwrap();
+        db.seed(&h.0.store,job,&f,&format!("INSERT INTO app.cli_agent_supervision_actions(wid,id,session_key,turn,ended_at,kind,attempt,due_at,status,reason,created_at)
+           VALUES(app.current_wid(),'q','d:pi:test',1,1,'wakeup',1,1,'skipped','triage:card',1);
+           INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at)
+           VALUES(app.current_wid(),'q','d:pi:test','question','nexbot:triage','{summary}','{extra}','pending',1,{})",now_ms()+60000)).await;
+        let (tx, mut frames) = mpsc::channel(2);
+        h.0.test_frames.set(tx).unwrap();
+        let mut events = h.0.events.subscribe();
+        let b = json!({"id":"q","decision":"allow","answers":{"Continue?":"yes"}});
+        let request = async { h.change(job, "answer", b.clone(), &call()).await.unwrap() };
+        let respond = async {
+            let (_, g, v) = frames.recv().await.unwrap();
+            assert_eq!(g, socket);
+            assert_eq!(v["op"], "send");
+            assert!(
+                v["args"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Continue? → yes")
+            );
+            assert_eq!(events.recv().await.unwrap()["type"], "request.resolved");
+            let mut reply = json!({"type":"cli.reply","opId":v["opId"],"ok":true,"result":{"started":false,"turn":1}});
+            h.receive_frame(
+                "d",
+                g,
+                &mut IncomingFrames::new(Round::default()),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, respond)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["outcome"], "sent");
+        assert!(h.change(job, "answer", b, &call()).await.is_err());
+        assert!(frames.try_recv().is_err());
+        assert!(
+            h.0.store
+                .read(job)
+                .await
+                .unwrap()
+                .cli_requests(None, c)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    isolated(run).await;
+}

@@ -521,13 +521,17 @@ impl Hub {
                     "cli.items" => {
                         let mut tx = self.write(&self.0.job, &self.call()).await?;
                         tx.cli_connected(d, socket).await?;
-                        tx.cli_bind_pastes(key, &mut v, &self.0.cipher).await?;
-                        if !tx.cli_history(key, &v, &self.0.cipher).await?
+                        // Keep the original locators across lock-timeout retries.
+                        let mut mapped = v.clone();
+                        Self::resolve_history_images(&mut tx, key, &mut mapped).await?;
+                        tx.cli_bind_pastes(key, &mut mapped, &self.0.cipher).await?;
+                        if !tx.cli_history(key, &mapped, &self.0.cipher).await?
                             || !self.current(d, socket)
                         {
                             return Ok(());
                         }
                         tx.commit().await?;
+                        v = mapped;
                         if v["items"]
                             .as_array()
                             .is_some_and(|items| items.iter().any(|x| x["kind"] == "user"))
@@ -536,7 +540,7 @@ impl Hub {
                         }
                         v["type"] = json!("items");
                     }
-                    "cli.suggestion" => v["type"] = json!("suggestion"),
+                    "cli.suggestion" => return self.native_suggestion(key, socket, &v).await,
                     _ => return self.ingest(d, socket, key, &v).await,
                 }
                 if self.current(d, socket) {
@@ -554,6 +558,11 @@ impl Hub {
         let mut tx = self.write(job, &self.call()).await?;
         tx.lock_workflow().await?;
         tx.cli_connected(d, socket).await?;
+        if v["type"] == "cli.turns" {
+            tx.cli_event(key, v, &self.0.cipher, "", "").await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         let g = self.gateway()?;
         if v["type"] == "cli.turn"
             && (!self.current(d, socket) || !tx.cli_accept_end(key, v).await?)

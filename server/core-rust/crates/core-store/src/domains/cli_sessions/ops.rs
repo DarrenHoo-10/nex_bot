@@ -352,6 +352,10 @@ impl PgWrite {
             )
             .await?;
         }
+        sqlx::query("UPDATE app.cli_agent_requests a SET decision_json=NULL,status='pending',decided_by=NULL
+            FROM app.cli_op_receipts r WHERE a.wid=app.current_wid() AND r.wid=a.wid AND r.op_id=$1
+            AND r.source_key='triage_answer:'||a.id AND a.tool='nexbot:triage' AND a.status='answered'")
+          .bind(id).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM app.cli_op_receipts WHERE wid=app.current_wid() AND op_id=$1")
             .bind(id)
             .execute(self.connection())

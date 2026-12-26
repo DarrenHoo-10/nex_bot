@@ -29,6 +29,7 @@ mod nex;
 mod pi_time;
 mod queries;
 mod recovery;
+mod segments;
 mod steering;
 mod stream;
 mod switch;
@@ -121,10 +122,13 @@ pub trait Extensions: Send + Sync {
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
+    #[cfg(test)]
+    test_frames: OnceLock<mpsc::Sender<(String, Uuid, Value)>>,
     cards: nex::Cards,
     nex_scope: nex::Scope,
     boot_ms: i64,
     dropped_frames: std::sync::atomic::AtomicU64,
+    segment_ids: Mutex<segments::ShortIds>,
     queries: Mutex<queries::PendingReads>,
     assistance: OnceLock<Arc<dyn Assistance>>,
     drafts: Mutex<HashMap<String, i64>>,
@@ -192,10 +196,13 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         Ok(Self(Arc::new(Inner {
+            #[cfg(test)]
+            test_frames: OnceLock::new(),
             cards: Mutex::default(),
             nex_scope: OnceLock::new(),
             boot_ms: now_ms(),
             dropped_frames: Default::default(),
+            segment_ids: Mutex::default(),
             queries: Mutex::default(),
             assistance: OnceLock::new(),
             drafts: Mutex::default(),
@@ -248,6 +255,12 @@ impl Hub {
         let _ = self.0.events.send(Arc::new(v));
     }
     fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
+        #[cfg(test)]
+        if let Some(tx) = self.0.test_frames.get() {
+            return tx
+                .try_send((d.to_owned(), socket, v))
+                .map_err(|_| CoreError::Busy);
+        }
         self.gateway()?
             .cli_send(d, socket, Message::Text(v.to_string().into()))
             .map_err(|e| {

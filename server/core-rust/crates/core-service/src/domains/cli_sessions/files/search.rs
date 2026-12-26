@@ -44,13 +44,15 @@ fn rank(mut hits: Hits, latest: HashMap<String, i64>) -> Value {
 }
 
 impl Hub {
-    pub async fn search_all(
+    pub(in super::super) async fn search_all(
         &self,
         ctx: &WorkspaceContext,
         q: &Value,
         call: &Call,
     ) -> Result<Value> {
-        self.owner(ctx, call).await?;
+        // HTTP ownership was checked by query() before entering this module.
+        self.check(ctx)?;
+        call.check()?;
         let query = string(q, "q")?;
         if query.trim().is_empty() || query.encode_utf16().count() > 200 {
             return Err(CoreError::Invalid);

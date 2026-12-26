@@ -26,7 +26,6 @@ CREATE INDEX cli_ready_device ON app.cli_agent_workbench(wid,device_id,id)
 CREATE INDEX cli_board_recent ON app.cli_agent_workbench(wid,updated_at DESC,legacy_seq DESC)
  WHERE deleted_at IS NULL;
 CREATE INDEX cli_pastes_recent ON app.cli_agent_pastes(wid,session_key,sent_at DESC,legacy_seq DESC);
-CREATE INDEX cli_attention_recent ON app.cli_session_attention(wid,phase_since DESC,session_key) WHERE phase IS NOT NULL;
 CREATE INDEX cli_overview_active ON app.cli_agent_sessions(wid,device_id,key) WHERE hidden=0 AND state IN ('running','waiting');
 CREATE INDEX cli_open_requests ON app.cli_agent_requests(wid,expires_at,session_key) WHERE status='pending';
 CREATE INDEX cli_session_queue ON app.cli_agent_queue_state(wid,session_key);

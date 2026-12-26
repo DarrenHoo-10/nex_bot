@@ -67,6 +67,21 @@ impl PgWrite {
                     {
                         continue;
                     }
+                    for event in list(t, "events", 10000)? {
+                        let at = counter(&event["ts"])? + offset;
+                        if !range.contains(&at) {
+                            return Err(CoreError::Invalid);
+                        }
+                    }
+                    let turn_id = field(t, "turnId")?;
+                    let old:Option<(String,String)>=sqlx::query_as("SELECT outcome,digest_json FROM app.cli_agent_turns WHERE wid=app.current_wid() AND session_key=$1 AND turn_id=$2 FOR UPDATE")
+                      .bind(key).bind(turn_id).fetch_optional(self.connection()).await.map_err(db_error)?;
+                    if let Some((state, sealed)) = old
+                        && (state != "open" && outcome == "open"
+                            || cipher.decrypt_json::<Value>(&sealed)? == *t)
+                    {
+                        continue;
+                    }
                     sqlx::query("INSERT INTO app.cli_agent_turns AS old(wid,session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at)
  VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7) ON CONFLICT(wid,session_key,turn_id) DO UPDATE SET started_at=$3,ended_at=$4,outcome=$5,digest_json=$6,updated_at=$7 WHERE old.outcome='open' OR excluded.outcome<>'open'")
  .bind(key).bind(field(t,"turnId")?).bind(start).bind(end).bind(outcome).bind(cipher.encrypt_json(t)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
@@ -265,5 +280,23 @@ impl PgWrite {
             WHERE r.wid=app.current_wid() AND r.status='pending' AND split_part(r.session_key,':',1)=$1
             AND NOT EXISTS(SELECT FROM app.cli_agent_sessions s WHERE s.wid=r.wid AND s.key=r.session_key)
             RETURNING session_key,id").bind(device).fetch_all(self.connection()).await.map_err(db_error)
+    }
+}
+
+impl PgWrite {
+    pub async fn cli_close_triage(
+        &mut self,
+        id: &str,
+        key: &str,
+        choice: &Value,
+        c: &WorkspaceCipher,
+    ) -> Result<()> {
+        let n=sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot',decision_json=$3
+            WHERE wid=app.current_wid() AND id=$1 AND session_key=$2 AND tool='nexbot:triage' AND status='pending' AND expires_at>$4")
+            .bind(id).bind(key).bind(c.encrypt_json(choice)?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        if n.rows_affected() != 1 {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
     }
 }

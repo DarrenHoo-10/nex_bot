@@ -273,174 +273,151 @@ impl Hub {
                     )
                     .await
             }
-            "items" => {
-                let key = string(&q, "key")?;
-                let (device, r) = split(key)?;
-                let view = q["view"].as_str();
-                if !matches!(view, None | Some("detail" | "conversation" | "activity"))
-                    || view == Some("detail") && !q["turnId"].is_string()
-                {
-                    return Err(CoreError::Invalid);
-                }
-                if view == Some("activity")
-                    && (q.get("before").is_some() || q.get("turnId").is_some())
-                {
-                    return Err(CoreError::Invalid);
-                }
-                let compact = view == Some("conversation");
-                let before = q["before"].as_str();
-                if before.is_some_and(|s| s.is_empty() || s.encode_utf16().count() > 240)
-                    || q["turnId"]
-                        .as_str()
-                        .is_some_and(|s| s.is_empty() || s.encode_utf16().count() > 240)
-                {
-                    return Err(CoreError::Invalid);
-                }
-                let epoch = q
-                    .get("epoch")
-                    .map(|v| {
-                        v.as_str()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .filter(|n| *n > 0)
-                            .ok_or(CoreError::Invalid)
-                    })
-                    .transpose()?;
-                let page = read().await?.cli_page(key, before, compact, c).await?;
-                if epoch.is_some_and(|v| page["epoch"].is_number() && page["epoch"] != v) {
-                    return Err(CoreError::NotFound);
-                }
-                let capability = self
-                    .links()?
-                    .get(device)
-                    .filter(|l| l.ready)
-                    .map(|l| l.cap.has("conversation"));
-                if let Some(conversation) = capability {
-                    if matches!(view, Some("activity" | "detail")) && !conversation {
-                        return Err(err(CliErrorCode::CliMissing));
-                    }
-                    let mut args = select(&q, &["before", "turnId"]);
-                    args["ref"] = json!(r);
-                    let mut limit = match view {
-                        Some("conversation") if conversation => 20,
-                        Some("detail") => 50,
-                        _ => 40,
-                    };
-                    if view == Some("activity") {
-                        args["activity"] = json!(true);
-                    } else if view.is_some() && conversation {
-                        args["view"] = q["view"].clone();
-                    }
-                    if page["epoch"].is_number() {
-                        args["epochFloor"] = page["epoch"].clone();
-                    }
-                    loop {
-                        if view != Some("activity") {
-                            args["limit"] = json!(limit);
-                        }
-                        let result = self
-                            .op(
-                                ctx,
-                                &ctx.request_id().to_string(),
-                                device,
-                                "read",
-                                args.clone(),
-                                call,
-                            )
-                            .await;
-                        match result {
-                            Ok(mut result) => {
-                                if let Some(floor) = page["epoch"].as_i64()
-                                    && result["epoch"].as_i64().is_some_and(|n| n < floor)
-                                {
-                                    break;
-                                }
-                                if epoch.is_some_and(|n| {
-                                    result["epoch"].as_i64().or(page["epoch"].as_i64()) != Some(n)
-                                }) {
-                                    return Err(CoreError::NotFound);
-                                }
-                                if view == Some("activity") {
-                                    let mut activity = result["activity"].take();
-                                    if !activity.is_object() {
-                                        return Err(CoreError::UnknownEffect);
-                                    }
-                                    activity["view"] = json!("activity");
-                                    return Ok(activity);
-                                }
-                                if result["view"] != args["view"] {
-                                    return Err(CoreError::Invalid);
-                                }
-                                if view == Some("detail") {
-                                    result["key"] = json!(key);
-                                    result["turnId"] = q["turnId"].clone();
-                                }
-                                return Ok(result);
-                            }
-                            Err(
-                                CoreError::TooLarge
-                                | CoreError::Cli {
-                                    code: CliErrorCode::TooLarge,
-                                    ..
-                                },
-                            ) if limit > 1 && view != Some("activity") => {
-                                limit /= 2;
-                            }
-                            Err(
-                                CoreError::Timeout
-                                | CoreError::UnknownEffect
-                                | CoreError::Cli {
-                                    code: CliErrorCode::DeviceOffline | CliErrorCode::Unknown,
-                                    ..
-                                },
-                            ) => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-                if matches!(view, Some("activity" | "detail"))
-                    || before.is_some() && page["items"].as_array().is_none_or(Vec::is_empty)
-                {
-                    return Err(err(if capability.is_none() {
-                        CliErrorCode::DeviceOffline
-                    } else {
-                        CliErrorCode::Unknown
-                    }));
-                }
-                Ok(page)
-            }
-            "search" => {
-                let query = string(&q, "q")?;
-                if query.trim().is_empty() || query.encode_utf16().count() > 200 {
-                    return Err(CoreError::Invalid);
-                }
-                let devices = self
-                    .links()?
-                    .iter()
-                    .filter(|(_, l)| l.cap.has("search"))
-                    .map(|(d, _)| d.clone())
-                    .collect::<Vec<_>>();
-                let mut hits = vec![];
-                for d in devices {
-                    let v = self
-                        .op(
-                            ctx,
-                            &format!("{}:{d}", ctx.request_id()),
-                            &d,
-                            "search",
-                            json!({"query":query,"limit":50}),
-                            call,
-                        )
-                        .await?;
-                    for h in v["hits"].as_array().into_iter().flatten().take(50) {
-                        let r = string(h, "ref")?;
-                        session_ref(r).ok_or(CoreError::Invalid)?;
-                        hits.push(json!({"key":format!("{d}:{r}"),"snippet":h["snippet"]}))
-                    }
-                }
-                Ok(json!({"hits":hits}))
-            }
+            "items" => self.segment_page(ctx, q, call).await,
+            "search" => self.search_all(ctx, &q, call).await,
             _ => Err(CoreError::NotFound),
         }
+    }
+    pub(super) async fn native_items(
+        &self,
+        ctx: &WorkspaceContext,
+        q: Value,
+        call: &Call,
+    ) -> Result<Value> {
+        let c = &self.0.cipher;
+        let read = || self.0.store.read(ctx);
+        let key = string(&q, "key")?;
+        let (device, r) = split(key)?;
+        let view = q["view"].as_str();
+        if !matches!(view, None | Some("detail" | "conversation" | "activity"))
+            || view == Some("detail") && !q["turnId"].is_string()
+        {
+            return Err(CoreError::Invalid);
+        }
+        if view == Some("activity") && (q.get("before").is_some() || q.get("turnId").is_some()) {
+            return Err(CoreError::Invalid);
+        }
+        let compact = view == Some("conversation");
+        let before = q["before"].as_str();
+        if before.is_some_and(|s| s.is_empty() || s.encode_utf16().count() > 240)
+            || q["turnId"]
+                .as_str()
+                .is_some_and(|s| s.is_empty() || s.encode_utf16().count() > 240)
+        {
+            return Err(CoreError::Invalid);
+        }
+        let epoch = q
+            .get("epoch")
+            .map(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or(CoreError::Invalid)
+            })
+            .transpose()?;
+        let page = read().await?.cli_page(key, before, compact, c).await?;
+        if epoch.is_some_and(|v| page["epoch"].is_number() && page["epoch"] != v) {
+            return Err(CoreError::NotFound);
+        }
+        let capability = self
+            .links()?
+            .get(device)
+            .filter(|l| l.ready)
+            .map(|l| l.cap.has("conversation"));
+        if let Some(conversation) = capability {
+            if matches!(view, Some("activity" | "detail")) && !conversation {
+                return Err(err(CliErrorCode::CliMissing));
+            }
+            let mut args = select(&q, &["before", "turnId"]);
+            args["ref"] = json!(r);
+            let mut limit = match view {
+                Some("conversation") if conversation => 20,
+                Some("detail") => 50,
+                _ => 40,
+            };
+            if view == Some("activity") {
+                args["activity"] = json!(true);
+            } else if view.is_some() && conversation {
+                args["view"] = q["view"].clone();
+            }
+            if page["epoch"].is_number() {
+                args["epochFloor"] = page["epoch"].clone();
+            }
+            loop {
+                if view != Some("activity") {
+                    args["limit"] = json!(limit);
+                }
+                let result = self
+                    .op(
+                        ctx,
+                        &ctx.request_id().to_string(),
+                        device,
+                        "read",
+                        args.clone(),
+                        call,
+                    )
+                    .await;
+                match result {
+                    Ok(mut result) => {
+                        if let Some(floor) = page["epoch"].as_i64()
+                            && result["epoch"].as_i64().is_some_and(|n| n < floor)
+                        {
+                            break;
+                        }
+                        if epoch.is_some_and(|n| {
+                            result["epoch"].as_i64().or(page["epoch"].as_i64()) != Some(n)
+                        }) {
+                            return Err(CoreError::NotFound);
+                        }
+                        if view == Some("activity") {
+                            let mut activity = result["activity"].take();
+                            if !activity.is_object() {
+                                return Err(CoreError::UnknownEffect);
+                            }
+                            activity["view"] = json!("activity");
+                            return Ok(activity);
+                        }
+                        if result["view"] != args["view"] {
+                            return Err(CoreError::Invalid);
+                        }
+                        if view == Some("detail") {
+                            result["key"] = json!(key);
+                            result["turnId"] = q["turnId"].clone();
+                        }
+                        self.resolve_page_images(ctx, key, &mut result).await?;
+                        return Ok(result);
+                    }
+                    Err(
+                        CoreError::TooLarge
+                        | CoreError::Cli {
+                            code: CliErrorCode::TooLarge,
+                            ..
+                        },
+                    ) if limit > 1 && view != Some("activity") => {
+                        limit /= 2;
+                    }
+                    Err(
+                        CoreError::Timeout
+                        | CoreError::UnknownEffect
+                        | CoreError::Cli {
+                            code: CliErrorCode::DeviceOffline | CliErrorCode::Unknown,
+                            ..
+                        },
+                    ) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if matches!(view, Some("activity" | "detail"))
+            || before.is_some() && page["items"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Err(err(if capability.is_none() {
+                CliErrorCode::DeviceOffline
+            } else {
+                CliErrorCode::Unknown
+            }));
+        }
+        Ok(page)
     }
     pub(super) async fn change(
         &self,
@@ -506,7 +483,11 @@ impl Hub {
             | "summary-settings"
             | "pause"
             | "next-step/settings" => self.save_settings(ctx, path, &b, call).await,
-            "translate" | "fork" | "fork-message" => self.assist_http(ctx, path, &b, call).await,
+            "translate" => {
+                self.resolve_translation(ctx, &mut b).await?;
+                self.assist_http(ctx, path, &b, call).await
+            }
+            "fork" | "fork-message" => self.assist_http(ctx, path, &b, call).await,
             "notes" | "notes/delete" | "notes/update" => {
                 let mut tx = self.write(ctx, call).await?;
                 let result = tx.cli_note(path, &b, c).await?;
@@ -694,6 +675,9 @@ impl Hub {
                 if let Some(reply) = self.answer_nex(ctx, &b, call).await? {
                     return Ok(reply);
                 }
+                if let Some(result) = self.answer_triage(ctx, &b, call).await? {
+                    return Ok(result);
+                }
                 self.answer_device(ctx, &b, call).await
             }
             "probe" => {
@@ -740,6 +724,19 @@ impl Hub {
             _ => {
                 let mut tx = self.write(ctx, call).await?;
                 let v = tx.cli_mark(path, &b).await?;
+                if path == "seen" {
+                    let source = match b.get("source") {
+                        Some(v) => v.as_str().ok_or(CoreError::Invalid)?,
+                        None => "explicit",
+                    };
+                    if !matches!(source, "desktop-auto" | "mobile" | "explicit")
+                        || b["all"] == true && source != "explicit"
+                    {
+                        return Err(CoreError::Invalid);
+                    }
+                    tx.cli_mobile_seen(b["key"].as_str(), source == "desktop-auto")
+                        .await?;
+                }
                 tx.commit().await?;
                 if path == "seen" {
                     self.emit(self.0.store.read(ctx).await?.cli_attention().await?);

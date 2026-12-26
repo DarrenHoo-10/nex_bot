@@ -128,13 +128,15 @@ fn answer(questions: &Value, answers: &Value) -> Result<String> {
 impl Hub {
     /// A triage card belongs to Core. Only explicit user answers may
     /// generate text. A device question must still use the normal answer op.
-    pub async fn answer_triage(
+    pub(in super::super) async fn answer_triage(
         &self,
         ctx: &WorkspaceContext,
         b: &Value,
         call: &Call,
     ) -> Result<Option<Value>> {
-        self.owner(ctx, call).await?;
+        // The authenticated HTTP change handler is the only public entry.
+        self.check(ctx)?;
+        call.check()?;
         let id = string(b, "id")?;
         let mut tx = self.write(ctx, call).await?;
         tx.lock_workflow().await?;
@@ -147,26 +149,59 @@ impl Hub {
             "allow" => Some(answer(&card["questions"], &b["answers"])?),
             _ => return Err(CoreError::Invalid),
         };
-        tx.cli_answer(b, &self.0.cipher).await?;
-        let Some(text) = text else {
-            tx.cli_resolve(id, device, "user").await?;
-            tx.commit().await?;
-            return Ok(Some(json!({"outcome":"dismissed"})));
+        let op = if let Some(text) = text {
+            let args = json!({"ref":r,"text":text});
+            let socket = self
+                .links()?
+                .get(device)
+                .filter(|l| l.ready)
+                .ok_or(err(CliErrorCode::DeviceOffline))?
+                .socket;
+            let source = format!("triage_answer:{id}");
+            let timeout = timeout_ms("send");
+            let req = Operation {
+                device,
+                op: "send",
+                actor: ctx.session().map_or("core", |s| s.id.as_str()),
+                source: &source,
+                args: &args,
+                socket,
+                timeout,
+                via: None,
+            };
+            let Reservation::New(op) = tx.cli_reserve(&req, &self.0.cipher).await? else {
+                return Err(CoreError::Conflict);
+            };
+            Some((
+                socket,
+                Dispatch {
+                    device: device.into(),
+                    id: op,
+                    op: "send".into(),
+                    args,
+                    timeout,
+                },
+            ))
+        } else {
+            None
         };
-        tx.commit().await?;
-        self.op(
-            ctx,
-            &format!("triage_answer:{id}"),
-            device,
-            "send",
-            json!({"ref":r,"text":text}),
-            call,
-        )
-        .await?;
-        let mut tx = self.write(ctx, call).await?;
-        tx.cli_resolve(id, device, "user").await?;
-        tx.commit().await?;
-        Ok(Some(json!({"outcome":"sent"})))
+        tx.cli_close_triage(id, &key, b, &self.0.cipher).await?;
+        let outcome = if let Some((socket, op)) = op {
+            let notify = self.0.receipts.subscribe();
+            let op_id = op.id.clone();
+            let timeout = op.timeout;
+            self.commit_dispatch(tx, op, socket, call).await?;
+            self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
+            self.wait_op(ctx, (device, socket), &op_id, timeout, call, notify)
+                .await?;
+            "sent"
+        } else {
+            tx.commit().await?;
+            self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
+            "dismissed"
+        };
+        self.publish_summary().await?;
+        Ok(Some(json!({"outcome":outcome})))
     }
 
     fn typing(&self, key: &str) -> Result<bool> {
