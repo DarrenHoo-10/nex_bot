@@ -24,6 +24,39 @@ use futures_util::StreamExt;
 use tower::ServiceExt;
 use uuid::Uuid;
 struct Sample(WorkspaceContext);
+pub(crate) fn fixture_sync(ctx: WorkspaceContext) -> Sync {
+    let fixture = Arc::new(Sample(ctx));
+    Sync {
+        access: fixture.clone(),
+        workspace_core_id: "personal".into(),
+        streams: Streams::default(),
+        projection: fixture,
+        push: None,
+    }
+}
+struct ExpiringAccess {
+    owner: bool,
+    checks: AtomicUsize,
+}
+impl Access for ExpiringAccess {
+    fn verify<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a str,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, Client> {
+        Box::pin(async move {
+            if self.checks.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Err(CoreError::Unauthorized);
+            }
+            Ok(Client {
+                owner: self.owner,
+                ..client()
+            })
+        })
+    }
+}
 impl http::RequestAuth for Sample {
     fn authorize<'a>(
         &'a self,
@@ -136,13 +169,7 @@ async fn stream_resume_and_scope() {
             store.clone(),
             fixture.clone(),
         )
-        .with_service(Sync {
-            access: fixture.clone(),
-            workspace_core_id: "personal".into(),
-            streams: Streams::default(),
-            projection: fixture,
-            push: None,
-        });
+        .with_service(fixture_sync(ctx.clone()));
         let sync = app.service::<Sync>().unwrap();
         let router = http::router(&[ROUTES], app);
         for (view, bot) in [
@@ -318,6 +345,21 @@ async fn stream_resume_and_scope() {
             }
             assert!(slow.next().await.is_none());
         }
+        let mut delayed = router
+            .clone()
+            .oneshot(req())
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        delayed.next().await.unwrap().unwrap();
+        sync.streams.publish(db.wid, "b", "c", false, false, &delta);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        // Heartbeat has priority. The expired packet must never be sent.
+        assert!(delayed.next().await.unwrap().unwrap().starts_with(b"id: "));
+        assert!(delayed.next().await.is_none());
         for (bearer, content, status) in [
             (false, "application/json", 403),
             (true, "text/plain", 403),
@@ -351,9 +393,18 @@ async fn stream_resume_and_scope() {
  UPDATE app.sync_head SET privacy_epoch=1 WHERE wid=app.current_wid()",
         )
         .await;
-        let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.prune_sync().await.unwrap();
-        tx.commit().await.unwrap();
+        let mut batches = 0;
+        loop {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let more = tx.prune_sync().await.unwrap();
+            tx.commit().await.unwrap();
+            batches += 1;
+            if !more {
+                break;
+            }
+            assert!(batches < 100);
+        }
+        assert!(batches > 1);
         let snapshot = store
             .read(&ctx)
             .await
@@ -405,7 +456,7 @@ async fn registration_idempotent_dispatch_and_revoke() {
             "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
         )
         .await;
-        let cipher = crypto::Cipher::new(&[1; 32]).unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap();
         let r=Registration::parse(&json!({"token":"ab".repeat(32),"platform":"ios","environment":"sandbox","bundleId":"example","cliEnabled":true,"replyBotIds":["b","b"]}),"example").unwrap();
         assert_eq!(r.reply, ["b"]);
         let now = now_ms();
@@ -423,7 +474,7 @@ async fn registration_idempotent_dispatch_and_revoke() {
         let attempt = tx.claim_due("push", 2).await.unwrap().pop().unwrap();
         let reference = serde_json::from_str(&attempt.payload_ref).unwrap();
         let address = tx.push_address(&reference).await.unwrap().unwrap();
-        assert_eq!(*cipher.open(&address.ciphertext).unwrap(), r.token);
+        assert_eq!(*cipher.decrypt(&address.ciphertext).unwrap(), r.token);
         tx.unregister_push("fixture").await.unwrap();
         assert!(tx.push_address(&reference).await.unwrap().is_none());
         tx.commit().await.unwrap();
@@ -520,7 +571,7 @@ async fn dispatch_all_channels_once_without_network() {
             "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
         )
         .await;
-        let cipher = crypto::Cipher::new(&[1; 32]).unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap();
         let r=Registration::parse(&json!({"token":"ab".repeat(32),"activityToken":"ac".repeat(32),"platform":"ios","environment":"production","bundleId":"example","cliEnabled":true,"replyBotIds":[]}),"example").unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let now = now_ms() - 2000;
@@ -541,7 +592,7 @@ async fn dispatch_all_channels_once_without_network() {
             let p = PushRef {
                 channel,
                 version: Uuid::new_v4(),
-                digest: crypto::hash("test"),
+                digest: hash("test"),
                 event: "reply:1".into(),
                 expires_ms: now + 60000,
             };
@@ -598,61 +649,94 @@ async fn dispatch_all_channels_once_without_network() {
 
 #[tokio::test]
 async fn resume_matches_complete_history() {
-    isolated(|db| async move {
-        let store=db.store().await;
-        let (ctx,_)=workspace(db.wid,1);
-        let f=ctx.claim(&store,&call()).await.unwrap();
-        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid) VALUES(app.current_wid())").await;
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
         // 0 normal, 1..=60 withdrawals, -1 privacy change, -2 call cleanup.
-        let mut events=vec![0,1,-2,-2,0,3,60,0,0,-1,0,1,2,0];
-        let mut seed=4711u32;
+        let mut events = vec![0, 1, -2, -2, 0, 3, 60, 0, 0, -1, 0, 1, 2, 0];
+        let mut seed = 4711u32;
         for _ in 0..100 {
-            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            events.push([0,0,1,5,24,51,60,-1,-2,-2][(seed>>16)as usize%10]);
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            events.push([0, 0, 1, 5, 24, 51, 60, -1, -2, -2][(seed >> 16) as usize % 10]);
         }
-        let mut epoch=0;
-        let mut history=vec![];
-        let base=now_ms();
-        for (i,n) in events.into_iter().enumerate(){
-            let seq=i as i64+1;
-            if n!=0{epoch+=1}
-            if n == -2{
-                let mut tx=store.write(&ctx,&f).await.unwrap();
+        let mut epoch = 0;
+        let mut history = vec![];
+        let base = now_ms();
+        for (i, n) in events.into_iter().enumerate() {
+            let seq = i as i64 + 1;
+            if n != 0 {
+                epoch += 1
+            }
+            if n == -2 {
+                let mut tx = store.write(&ctx, &f).await.unwrap();
                 tx.record_call_retention(&[seq.to_string()]).await.unwrap();
                 tx.commit().await.unwrap();
             } else {
-                let privacy=if n==0{""}else{",privacy_epoch=privacy_epoch+1"};
+                let privacy = if n == 0 {
+                    ""
+                } else {
+                    ",privacy_epoch=privacy_epoch+1"
+                };
                 db.seed(&store,&ctx,&f,&format!("UPDATE app.sync_head SET cursor_value={seq}{privacy} WHERE wid=app.current_wid();
                 INSERT INTO app.sync_event VALUES(app.current_wid(),{seq},'state',{base});
                 INSERT INTO app.removal SELECT app.current_wid(),{seq},'agent','{seq}.'||id,{epoch} FROM generate_series(1,{n}) id")).await;
             }
-            if n!=0{history.push((seq,n,epoch))}
-            for at in [base,base+600000]{
-                let h=store.read(&ctx).await.unwrap().sync_head("a","a",at).await.unwrap();
-                assert_eq!(h.snapshot.cursor,seq);
-                let mut retained=true;
-                let mut ids=0;
-                let mut missing=vec![];
-                for &(at_seq,count,e) in history.iter().rev(){
+            if n != 0 {
+                history.push((seq, n, epoch))
+            }
+            for at in [base, base + 600000] {
+                let h = store
+                    .read(&ctx)
+                    .await
+                    .unwrap()
+                    .sync_head("a", "a", at)
+                    .await
+                    .unwrap();
+                assert_eq!(h.snapshot.cursor, seq);
+                let mut retained = true;
+                let mut ids = 0;
+                let mut missing = vec![];
+                for &(at_seq, count, e) in history.iter().rev() {
                     retained &= count == -2;
-                    if count>0{ids+=count}
-                    if !retained && !(count>0 && ids<=50 && at==base){
+                    if count > 0 {
+                        ids += count
+                    }
+                    if !retained && !(count > 0 && ids <= 50 && at == base) {
                         missing.push(at_seq);
-                    }else if count>0{
-                        let row=h.snapshot.removed.iter().find(|r|r.epoch==e).unwrap();
-                        for id in 1..=count{assert!(row.ids.contains(&format!("{at_seq}.{id}")))}
-                    }else{
-                        assert!(h.snapshot.call_retention.as_ref().unwrap().since<e)
+                    } else if count > 0 {
+                        let row = h.snapshot.removed.iter().find(|r| r.epoch == e).unwrap();
+                        for id in 1..=count {
+                            assert!(row.ids.contains(&format!("{at_seq}.{id}")))
+                        }
+                    } else {
+                        assert!(h.snapshot.call_retention.as_ref().unwrap().since < e)
                     }
                 }
-                for after in 0..=seq{
-                    let expected=missing.iter().any(|&s|s>after);
-                    let copy=Head{snapshot:h.snapshot.clone(),minimum:h.minimum,unsafe_before:h.unsafe_before};
-                    assert_eq!(copy.reconnect(Some(after)).reset,Some(expected),"seq={seq}, after={after}, n={n}, at={at}");
+                for after in 0..=seq {
+                    let expected = missing.iter().any(|&s| s > after);
+                    let copy = Head {
+                        snapshot: h.snapshot.clone(),
+                        minimum: h.minimum,
+                        unsafe_before: h.unsafe_before,
+                    };
+                    assert_eq!(
+                        copy.reconnect(Some(after)).reset,
+                        Some(expected),
+                        "seq={seq}, after={after}, n={n}, at={at}"
+                    );
                 }
             }
         }
-    }).await
+    }
+    isolated(run).await
 }
 
 #[test]
@@ -702,42 +786,392 @@ fn alert_masks_before_truncation_and_obeys_cooldown() {
 }
 #[tokio::test]
 async fn preflight_never_records_an_apns_failure() {
-    isolated(|db|async move{
-        let store=db.store().await;
-        let (ctx,_)=workspace(db.wid,1);
-        let f=ctx.claim(&store,&call()).await.unwrap();
-        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid) VALUES(app.current_wid())").await;
-        let mock=Arc::new(Mock(AtomicUsize::new(0)));
-        let source=Arc::new(Sample(ctx.clone()));
-        let app=AppState::new(Default::default(),http::Config{core_id:"test".into(),now:std::time::SystemTime::now},store.clone(),source.clone())
-          .with_service(Sync{access:source.clone(),workspace_core_id:"w".into(),streams:Streams::default(),projection:source,push:Some(Push{
-            topic:Some("example".into()),cipher:crypto::Cipher::new(&[1;32]).unwrap(),directory:mock.clone(),provider:mock.clone()})});
-        let sync=app.service::<Sync>().unwrap();
-        let cipher=&sync.push.as_ref().unwrap().cipher;
-        let data=json!({"token":"ab".repeat(32),"activityToken":"ac".repeat(32),"platform":"ios","environment":"production","bundleId":"example","cliEnabled":true,"replyBotIds":[]});
-        let r=Registration::parse(&data,"example").unwrap();
-        for event in ["read","expired","temporary","activity-transferred","transferred"]{
-            let version=if event.ends_with("transferred"){Uuid::nil()}else{Uuid::new_v4()};
-            let mut tx=store.write(&ctx,&f).await.unwrap();
-            tx.register_push("fixture",&client(),&r,cipher,version).await.unwrap();
-            let activity=event=="activity-transferred";
-            let p=PushRef{channel:if activity{Channel::Activity}else{Channel::Apns},version,
-                digest:crypto::hash(if activity{r.activity.as_ref().unwrap()}else{&r.token}),event:event.into(),
-                expires_ms:if event=="expired"{0}else{now_ms()+60000}};
-            let key=tx.queue_notification(p.clone(),now_ms()-100).await.unwrap();
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let mock = Arc::new(Mock(AtomicUsize::new(0)));
+        let source = Arc::new(Sample(ctx.clone()));
+        let app = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "test".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            source.clone(),
+        )
+        .with_service(Sync {
+            access: source.clone(),
+            workspace_core_id: "w".into(),
+            streams: Streams::default(),
+            projection: source,
+            push: Some(Push {
+                topic: Some("example".into()),
+                cipher: WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap(),
+                directory: mock.clone(),
+                provider: mock.clone(),
+            }),
+        });
+        let sync = app.service::<Sync>().unwrap();
+        let cipher = &sync.push.as_ref().unwrap().cipher;
+        let data = json!({"token":"ab".repeat(32),"activityToken":"ac".repeat(32),"platform":"ios","environment":"production","bundleId":"example","cliEnabled":true,"replyBotIds":[]});
+        let r = Registration::parse(&data, "example").unwrap();
+        for event in [
+            "read",
+            "expired",
+            "temporary",
+            "activity-transferred",
+            "transferred",
+        ] {
+            let version = if event.ends_with("transferred") {
+                Uuid::nil()
+            } else {
+                Uuid::new_v4()
+            };
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            tx.register_push("fixture", &client(), &r, cipher, version)
+                .await
+                .unwrap();
+            let activity = event == "activity-transferred";
+            let p = PushRef {
+                channel: if activity {
+                    Channel::Activity
+                } else {
+                    Channel::Apns
+                },
+                version,
+                digest: hash(if activity {
+                    r.activity.as_ref().unwrap()
+                } else {
+                    &r.token
+                }),
+                event: event.into(),
+                expires_ms: if event == "expired" {
+                    0
+                } else {
+                    now_ms() + 60000
+                },
+            };
+            let key = tx
+                .queue_notification(p.clone(), now_ms() - 100)
+                .await
+                .unwrap();
             tx.commit().await.unwrap();
-            push::dispatch(jobs::Run{state:app.clone(),fence:f.clone(),context:ctx.clone(),stop:Default::default(),phase:jobs::Phase::Tick}).await.unwrap();
-            let mut tx=store.read(&ctx).await.unwrap();
-            assert_eq!(tx.push_status("fixture","example",now_ms()).await.unwrap(),(event!="transferred").then_some(false));
-            assert_eq!(tx.effect_state(&key).await.unwrap(),Some(if event=="temporary"{EffectState::Ready}else{EffectState::Cancelled}));
-            assert_eq!(tx.push_address(&p).await.unwrap().is_none(), event.ends_with("transferred"));
+            push::dispatch(jobs::Run {
+                state: app.clone(),
+                fence: f.clone(),
+                context: ctx.clone(),
+                stop: Default::default(),
+                phase: jobs::Phase::Tick,
+            })
+            .await
+            .unwrap();
+            let mut tx = store.read(&ctx).await.unwrap();
+            assert_eq!(
+                tx.push_status("fixture", "example", now_ms())
+                    .await
+                    .unwrap(),
+                (event != "transferred").then_some(false)
+            );
+            assert_eq!(
+                tx.effect_state(&key).await.unwrap(),
+                Some(if event == "temporary" {
+                    EffectState::Ready
+                } else {
+                    EffectState::Cancelled
+                })
+            );
+            assert_eq!(
+                tx.push_address(&p).await.unwrap().is_none(),
+                event.ends_with("transferred")
+            );
         }
-        assert_eq!(mock.0.load(Ordering::SeqCst),0);
-        let router=http::router(&[ROUTES],app);
-        for (path,body) in [("register",data),("unregister",json!({}))]{
-            let req=Request::post(format!("/api/client/push/{path}")).header("authorization","Bearer fixture").header("content-type","application/json").body(Body::from(body.to_string())).unwrap();
-            assert_eq!(router.clone().oneshot(req).await.unwrap().status(),200);
-            assert_eq!(store.read(&ctx).await.unwrap().push_status("fixture","example",now_ms()).await.unwrap().is_some(),path=="register");
+        assert_eq!(mock.0.load(Ordering::SeqCst), 0);
+        for (owner, status) in [(true, 401), (false, 403)] {
+            let mut instance = fixture_sync(ctx.clone());
+            instance.access = Arc::new(ExpiringAccess {
+                owner,
+                checks: AtomicUsize::new(0),
+            });
+            instance.push = Some(Push {
+                topic: Some("example".into()),
+                cipher: WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap(),
+                directory: mock.clone(),
+                provider: mock.clone(),
+            });
+            let router = http::router(&[ROUTES], app.clone().with_service(instance));
+            let req = Request::post("/api/client/push/register")
+                .header("authorization", "Bearer fixture")
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap();
+            assert_eq!(router.oneshot(req).await.unwrap().status(), status);
         }
-    }).await
+        let router = http::router(&[ROUTES], app);
+        for (path, body) in [("register", data), ("unregister", json!({}))] {
+            let req = Request::post(format!("/api/client/push/{path}"))
+                .header("authorization", "Bearer fixture")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(router.clone().oneshot(req).await.unwrap().status(), 200);
+            assert_eq!(
+                store
+                    .read(&ctx)
+                    .await
+                    .unwrap()
+                    .push_status("fixture", "example", now_ms())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                path == "register"
+            );
+        }
+    }
+    isolated(run).await
+}
+
+async fn open_sse(
+    db: &core_store::postgres::fixture::Database,
+    access: Option<Arc<dyn Access>>,
+) -> (
+    core_store::postgres::PgStore,
+    Arc<Sync>,
+    axum::body::BodyDataStream,
+) {
+    let (ctx, _) = workspace(db.wid, 1);
+    let store = db.store().await;
+    let fence = ctx.claim(&store, &call()).await.unwrap();
+    db.seed(
+        &store,
+        &ctx,
+        &fence,
+        "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+    )
+    .await;
+    let mut service = fixture_sync(ctx.clone());
+    if let Some(access) = access {
+        service.access = access;
+    }
+    let app = AppState::new(
+        Default::default(),
+        http::Config {
+            core_id: "public".into(),
+            now: std::time::SystemTime::now,
+        },
+        store.clone(),
+        Arc::new(Sample(ctx)),
+    )
+    .with_service(service);
+    let sync = app.service::<Sync>().unwrap();
+    let response = http::router(&[ROUTES], app)
+        .oneshot(
+            Request::get("/api/events?bot=b&incremental=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut frames = response.into_body().into_data_stream();
+    assert!(frames.next().await.unwrap().unwrap().starts_with(b"id: "));
+    (store, sync, frames)
+}
+
+#[tokio::test]
+async fn sse_heartbeat_precedes_stale_delta_even_before_timer_driver_runs() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let (store, sync, mut frames) = open_sse(&db, None).await;
+        tokio::task::yield_now().await;
+        let delta = Delta {
+            task_id: "t".into(),
+            offset: 0,
+            text: "stale".into(),
+        };
+        sync.streams.publish(db.wid, "b", "c", false, false, &delta);
+        let real = std::time::Instant::now();
+        let before = tokio::time::Instant::now();
+        tokio::time::pause();
+        // advance updates Instant before yielding. Poll the stream in that
+        // gap, so the timer driver cannot have fired the heartbeat yet.
+        let mut jump = std::pin::pin!(tokio::time::advance(Duration::from_secs(16)));
+        assert!(futures_util::poll!(&mut jump).is_pending());
+        tokio::time::resume();
+        assert!(before.elapsed() >= Duration::from_secs(16));
+        let heartbeat = frames.next().await;
+        let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM lease_until-clock_timestamp())::float8 FROM control.lease WHERE wid=$1")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        eprintln!(
+            "D03 after virtual jump: real={:?} lease={remaining:.3}s heartbeat={}",
+            real.elapsed(),
+            heartbeat.is_some()
+        );
+        assert!(remaining > 0. && !store.revoked().is_cancelled());
+        assert!(
+            heartbeat
+                .expect("missed due heartbeat")
+                .unwrap()
+                .starts_with(b"id: ")
+        );
+        assert!(frames.next().await.is_none());
+    }
+    isolated(run).await
+}
+
+#[derive(Default)]
+struct AccessProbe {
+    checks: AtomicUsize,
+    retry: tokio::sync::Notify,
+    responses: Vec<core_domain::Result<()>>,
+}
+impl Access for AccessProbe {
+    fn verify<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a str,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, Client> {
+        Box::pin(async move {
+            let n = self.checks.fetch_add(1, Ordering::SeqCst);
+            if n == 2 {
+                self.retry.notify_one();
+            }
+            if n > 0
+                && let Some(result) = self.responses.get(n - 1)
+            {
+                result.clone()?;
+            }
+            Ok(client())
+        })
+    }
+}
+
+#[tokio::test]
+async fn sse_temporary_pg_lock_rechecks_before_refresh() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let access = Arc::new(AccessProbe::default());
+        let (store, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        let mut blocker = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.sync_head IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        sync.streams.notify_change(db.wid);
+        let read = async {
+            tokio::select! {
+                ()=access.retry.notified()=>{},
+                early=frames.next()=>panic!("refresh ended before retry after {:?}, eof={}", start.elapsed(),early.is_none())
+            }
+            blocker.rollback().await.unwrap();
+            frames.next().await.unwrap().unwrap()
+        };
+        let next = tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&next).contains(r#""revision":1"#));
+        assert!(!store.revoked().is_cancelled());
+        eprintln!(
+            "D03 temporary PG lock cleared in {:?}, checks={}",
+            start.elapsed(),
+            access.checks.load(Ordering::SeqCst)
+        );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn sse_retries_same_packet_but_never_sends_after_denial() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let access = Arc::new(AccessProbe {
+            checks: AtomicUsize::new(0),
+            retry: Default::default(),
+            responses: vec![
+                Err(CoreError::Busy),
+                Err(CoreError::Timeout),
+                Ok(()),
+                Err(CoreError::Internal),
+                Err(CoreError::Forbidden),
+            ],
+        });
+        let (_, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        let delta = |offset| {
+            sync.streams.publish(
+                db.wid,
+                "b",
+                "c",
+                false,
+                false,
+                &Delta {
+                    task_id: "t".into(),
+                    offset,
+                    text: "data".into(),
+                },
+            )
+        };
+        delta(0);
+        delta(4);
+        let first = frames.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"event: delta\n"));
+        assert!(String::from_utf8_lossy(&first).contains(r#""offset":0"#));
+        assert_eq!(access.checks.load(Ordering::SeqCst), 4);
+        let last = frames.next().await.unwrap().unwrap();
+        assert_eq!(&last[..], b"event: revoked\ndata: {}\n\n");
+        assert!(frames.next().await.is_none());
+        assert_eq!(access.checks.load(Ordering::SeqCst), 6);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn sse_real_expiry_fences_the_stream_without_retry() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let access = Arc::new(AccessProbe::default());
+        let (store, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
+            .bind(db.wid).execute(&db.admin).await.unwrap();
+        sync.streams.notify_change(db.wid);
+        assert!(frames.next().await.is_none());
+        assert!(store.revoked().is_cancelled());
+        assert_eq!(access.checks.load(Ordering::SeqCst), 2);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn sse_retry_budget_is_bounded_and_revocation_interrupts_backoff() {
+    async fn run(db: core_store::postgres::fixture::Database, revoke: bool) {
+        let access = Arc::new(AccessProbe {
+            responses: vec![Err(CoreError::Busy); 3],
+            ..Default::default()
+        });
+        let (_, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        sync.streams.notify_change(db.wid);
+        if revoke {
+            tokio::select! {
+                ()=access.retry.notified()=>sync.streams.revoke(db.wid,"fixture"),
+                _=frames.next()=>panic!("unexpected delivery while verification is unavailable"),
+            }
+            assert_eq!(
+                &frames.next().await.unwrap().unwrap()[..],
+                b"event: revoked\ndata: {}\n\n"
+            );
+        }
+        assert!(frames.next().await.is_none());
+        assert_eq!(
+            access.checks.load(Ordering::SeqCst),
+            if revoke { 3 } else { 4 }
+        );
+    }
+    isolated(|db| run(db, true)).await;
+    isolated(|db| run(db, false)).await;
 }

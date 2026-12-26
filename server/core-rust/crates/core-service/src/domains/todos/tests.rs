@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-struct Auth(Uuid);
+pub(crate) struct Auth(pub(crate) Uuid);
 
 impl GrantVerifier for Auth {
     async fn verify(&self, request: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -59,7 +59,7 @@ impl GrantVerifier for Auth {
             .as_deref()
             .ok_or(CoreError::Unauthorized)?;
         let id = match session_id {
-            "owner" => "local-owner",
+            "owner" | "finance" => "local-owner",
             "member" => "member",
             _ => return Err(CoreError::Unauthorized),
         };
@@ -567,7 +567,7 @@ async fn due_job_only_wakes_on_committed_topic() {
     })
     .await;
 }
-async fn job_context(wid: Uuid) -> WorkspaceContext {
+pub(crate) async fn job_context(wid: Uuid) -> WorkspaceContext {
     let auth = Auth(wid);
     let raw = serde_json::to_vec(&RouteEnvelope {
         version: ROUTE_VERSION,

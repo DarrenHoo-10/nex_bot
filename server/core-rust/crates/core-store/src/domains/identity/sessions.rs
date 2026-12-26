@@ -146,10 +146,17 @@ impl PgWrite {
         self.flags(internal).await
     }
     pub async fn rotate(&mut self, s: &Active, next: &str, expires: i64) -> Result<()> {
+        self.rotate_live(s, next, expires, now()).await
+    }
+    pub async fn promote_primary(&mut self, r: &Receipt) -> Result<()> {
+        let s = self.primary_exchange(r).await?;
+        self.rotate_live(&s, &r.replacement, r.expires, 0).await
+    }
+    async fn rotate_live(&mut self, s: &Active, next: &str, expires: i64, at: i64) -> Result<()> {
         self.lock_owner().await?;
         let w = self.context().wid();
         let sql = "UPDATE control.user_sessions SET token_hash=$4,expires_at=$5,status_checked_at=$6,version=version+1
-                   WHERE wid=$1 AND id=$2 AND token_hash=$3 AND version=$7 AND revoked_at IS NULL AND expires_at>$6";
+                   WHERE wid=$1 AND id=$2 AND token_hash=$3 AND version=$7 AND revoked_at IS NULL AND expires_at>$8";
         let n = sqlx::query(sql)
             .bind(w)
             .bind(&s.session.id)
@@ -158,6 +165,7 @@ impl PgWrite {
             .bind(expires)
             .bind(now())
             .bind(s.session.version as i64)
+            .bind(at)
             .execute(self.connection())
             .await
             .map_err(db_error)?
@@ -437,18 +445,20 @@ impl PgWrite {
         let sql = "SELECT f.id,f.kind,f.ref,s.version,c.client_instance_hash FROM control.identity_effect f
                    LEFT JOIN control.user_sessions s ON f.wid=s.wid AND s.id=f.ref
                    LEFT JOIN control.client_sessions c ON c.wid=s.wid AND c.session_id=s.id
-                   WHERE f.wid=$1 AND f.state='ready' AND f.kind IN ('login','revoked','rotated','deleted','isolate','profile')
+                   WHERE f.wid=$1 AND f.state='ready' AND f.due_ms<=$2 AND f.kind IN ('legacy_logout','rotation_log','legacy_hold','login','revoked','rotated','deleted','isolate','profile')
                    ORDER BY f.updated_at, CASE f.kind WHEN 'revoked' THEN 0 WHEN 'isolate' THEN 0 ELSE 1 END,f.id LIMIT 1
                    FOR UPDATE OF f SKIP LOCKED";
         let row = sqlx::query_as::<_, (String, String, String, Option<i64>, Option<String>)>(sql)
             .bind(self.context().wid())
+            .bind(now())
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?;
         let Some((id, kind, reference, session_version, instance)) = row else {
             return Ok(None);
         };
-        let sql = "UPDATE control.identity_effect SET state='sending',updated_at=$3
+        let sql =
+            "UPDATE control.identity_effect SET state='sending',updated_at=$3,attempts=attempts+1
                    WHERE wid=$1 AND id=$2";
         sqlx::query(sql)
             .bind(self.context().wid())

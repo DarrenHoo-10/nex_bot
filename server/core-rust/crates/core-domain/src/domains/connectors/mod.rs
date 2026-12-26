@@ -1,1 +1,285 @@
-//! D17 · connectors (group 6).
+//! D17. Provider I/O is performed only by a sender that has committed its outbox attempt.
+use crate::{
+    CoreError, Result,
+    access::{Principal, WorkspaceContext},
+    domains::{
+        external_bots::{prefix, sha},
+        todos::{Pending, invalid, text},
+    },
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde_json::{Value, json};
+use url::Url;
+pub mod mail;
+pub mod monitor;
+pub mod provider;
+pub const WORK: &str = "connectors.work";
+pub const TICK: &str = "connectors.scan";
+pub const CHANGED: &str = "连接器已变化，请刷新后重试";
+pub const STALE: &str = "连接请求已过期，请重试";
+pub const MONITOR_STALE: &str = "监视配置已修改，请刷新后重试";
+pub const GMAIL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
+pub const GITHUB: &str = "https://api.github.com";
+pub const MAIL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+pub const GH_SCOPE: &str = "repo notifications read:org workflow";
+pub const GMAIL_AUTH: &str = "Gmail 授权已失效，请重新连接";
+pub const GH_AUTH: &str = "GitHub 授权已失效，请重新连接";
+pub fn owner(c: &WorkspaceContext) -> Result<&crate::access::Session> {
+    if matches!(c.principal(),Principal::User(id) if id=="local-owner") {
+        return c.session().ok_or(CoreError::Unauthorized);
+    }
+    Err(CoreError::Legacy {
+        status: 403,
+        message: "此账号没有管理连接器的权限".into(),
+        code: None,
+    })
+}
+pub struct Config {
+    pub origin: String,
+    pub google: Option<Client>,
+    pub github: Option<Client>,
+    pub allow_private: bool,
+}
+pub struct Client {
+    pub id: String,
+    pub secret: String,
+    pub redirect: Option<String>,
+}
+pub enum RouteChange<'a> {
+    State {
+        hash: &'a str,
+        session: &'a str,
+        expires: i64,
+    },
+    Consumed(&'a str),
+    Monitor(&'a str, bool),
+}
+pub struct Delivery<'a> {
+    pub bot: &'a str,
+    pub source: &'a str,
+    pub title: &'a str,
+    pub content: &'a str,
+    pub task: bool,
+}
+pub trait Runtime<T>: Send + Sync {
+    fn session<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, bool>;
+    fn route<'a>(&'a self, tx: &'a mut T, change: RouteChange<'a>) -> Pending<'a, ()>;
+    fn deliver<'a>(&'a self, tx: &'a mut T, event: Delivery<'a>) -> Pending<'a, Option<String>>;
+    fn audit<'a>(&'a self, tx: &'a mut T, action: &'static str, id: &'a str) -> Pending<'a, ()>;
+    fn finance_test<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, Value>;
+}
+pub enum Answer {
+    Done(Value),
+    Pending(String),
+    Refresh(String),
+}
+pub fn tools(provider: &str) -> Result<Value> {
+    let all: Value =
+        serde_json::from_str(include_str!("tools.json")).map_err(|_| CoreError::Internal)?;
+    match provider {
+        "gmail" | "github" => Ok(all[provider].clone()),
+        "mcp" => Ok(json!([])),
+        _ => Err(invalid("不支持此连接器")),
+    }
+}
+pub fn random() -> Result<String> {
+    let mut b = [0; 32];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| CoreError::Internal)?;
+    Ok(URL_SAFE_NO_PAD.encode(b))
+}
+pub fn redirect(config: &Config, provider: &str) -> Result<String> {
+    let origin = &config.origin;
+    let path = if provider == "gmail" {
+        "/api/connectors/oauth/google/callback"
+    } else {
+        "/api/connectors/oauth/github/callback"
+    };
+    let s = if provider == "gmail" {
+        config.google.as_ref().and_then(|g| g.redirect.clone())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| format!("{origin}{path}"));
+    let bad = || {
+        invalid(if provider == "gmail" {
+            "当前 Core 地址与 Google 回调地址不一致"
+        } else {
+            "GitHub OAuth 回调地址无效"
+        })
+    };
+    let u = Url::parse(&s).map_err(|_| bad())?;
+    if (u.scheme() != "https"
+        && !(u.scheme() == "http"
+            && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+        || u.path() != path
+        || u.origin().ascii_serialization() != *origin
+        || u.password().is_some()
+        || !u.username().is_empty()
+        || u.fragment().is_some()
+        || u.query().is_some()
+    {
+        return Err(bad());
+    }
+    Ok(s)
+}
+pub fn authorization(
+    config: &Config,
+    provider: &str,
+    state: &str,
+    verifier: &str,
+    callback: &str,
+) -> Result<String> {
+    let gmail = provider == "gmail";
+    let mut url = Url::parse(if gmail {
+        "https://accounts.google.com/o/oauth2/v2/auth"
+    } else {
+        "https://github.com/login/oauth/authorize"
+    })
+    .map_err(|_| CoreError::Internal)?;
+    let client = if gmail {
+        config.google.as_ref()
+    } else {
+        config.github.as_ref()
+    }
+    .ok_or_else(|| invalid("服务端尚未配置 Google 登录"))?;
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", client.id.as_str()),
+        ("redirect_uri", callback),
+        ("response_type", "code"),
+        ("scope", if gmail { MAIL_SCOPE } else { GH_SCOPE }),
+        ("state", state),
+    ]);
+    if gmail {
+        let challenge =
+            URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
+        url.query_pairs_mut().extend_pairs([
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("access_type", "offline"),
+            ("prompt", "consent select_account"),
+        ]);
+    }
+    Ok(url.to_string())
+}
+pub fn connector_url(raw: &Value, private: bool) -> Result<String> {
+    let s = text(raw, 2048)?;
+    let bad = || {
+        invalid(if private {
+            "请使用 HTTPS 地址；本机或私有网络可使用 HTTP。令牌请填写在独立字段。"
+        } else {
+            "请使用公网 HTTPS 地址；令牌请填写在独立字段。"
+        })
+    };
+    let url = Url::parse(s).map_err(|_| bad())?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || url.password().is_some()
+        || !url.username().is_empty()
+    {
+        return Err(bad());
+    }
+    if !private {
+        if url.scheme() != "https" {
+            return Err(bad());
+        }
+        crate::domains::external_bots::net::address(s, true)
+            .map_err(|_| invalid("不允许连接本机或私有网络地址"))?;
+    } else {
+        let host = url.host_str().ok_or_else(bad)?.trim_matches(['[', ']']);
+        let local = matches!(host, "localhost" | "::1")
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_private() || ip.is_loopback());
+        if !(url.scheme() == "https" || local && url.scheme() == "http") {
+            return Err(bad());
+        }
+        if matches!(host, "0.0.0.0" | "::")
+            || host.starts_with("169.254.")
+            || host
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.is_unicast_link_local())
+        {
+            return Err(invalid("不能连接未指定地址或链路本地地址"));
+        }
+    }
+    Ok(url.to_string())
+}
+pub fn failure(p: &str) -> &'static str {
+    if p == "github" {
+        "GitHub 连接失败，请重试"
+    } else {
+        "Gmail 连接失败，请重试"
+    }
+}
+pub fn warning(p: &str) -> Value {
+    json!({"ok":true,"warning":if p=="github"{"已断开本地连接；GitHub 授权暂未自动撤销，可在 GitHub 设置的 Applications 中移除。"}else{"已断开本地连接；Google 授权暂未撤销，可在 Google 账号中移除 NexBot 访问权限。"}})
+}
+pub fn credential(provider: &str, plain: &[u8], now: i64) -> Result<Value> {
+    let value = serde_json::from_slice::<Value>(plain)
+        .ok()
+        .filter(|v| v["accessToken"].is_string());
+    if provider == "github" && value.is_none() {
+        return Ok(
+            json!({"accessToken":std::str::from_utf8(plain).map_err(|_|CoreError::Internal)?,"refreshToken":"","expiresAt":now+180*86400000i64,"scope":""}),
+        );
+    }
+    value.ok_or_else(|| {
+        invalid(if provider == "github" {
+            GH_AUTH
+        } else {
+            GMAIL_AUTH
+        })
+    })
+}
+pub fn decode(row: &Value, name: &str) -> Value {
+    row[name]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null)
+}
+pub fn clipped(v: &Value, n: usize) -> String {
+    prefix(v.as_str().unwrap_or(""), n)
+}
+pub fn catalog(c: &Config) -> Value {
+    json!([{"id":"gmail","name":"Gmail","available":c.google.is_some()},{"id":"github","name":"GitHub","available":true}])
+}
+pub fn html(provider: &str, connected: bool) -> String {
+    let name = if provider == "gmail" {
+        "Gmail"
+    } else {
+        "GitHub"
+    };
+    let heading = if connected {
+        format!("{name} 已连接")
+    } else {
+        "连接未完成".into()
+    };
+    let action = if !connected {
+        "查看连接状态并重试。"
+    } else if provider == "gmail" {
+        "选择可使用邮件的助手。"
+    } else {
+        "查看连接状态。"
+    };
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{name} · NexBot</title><body style=\"font:16px system-ui;margin:80px auto;padding:24px;max-width:480px\"><h1>{heading}</h1><p>请返回 NexBot {action}</p></body></html>"
+    )
+}
+
+pub fn callback_query(query: &str) -> Vec<(String, String)> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect()
+}
+pub fn public_host(url: &str) -> Result<String> {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .ok_or(CoreError::Invalid)
+}
