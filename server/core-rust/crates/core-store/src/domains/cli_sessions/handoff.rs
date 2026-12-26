@@ -55,7 +55,7 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         if self.cli_changing(id).await? {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let target = field(input, "accountId")?;
         let mode = field(input, "mode")?;
@@ -71,10 +71,10 @@ impl PgWrite {
         if board["pending_handoff_json"].is_string() {
             old = pending(&board, c)?;
             if old["resumeOpId"].is_string() {
-                return Err(CoreError::Busy);
+                return Err(device_busy());
             }
             if old["firstSendOpId"].is_string() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND op_id=$2 AND status IN ('sent','confirmed','claimed','uncertain'))")
-            .bind(id).bind(old["firstSendOpId"].as_str()).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::Busy)}
+            .bind(id).bind(old["firstSendOpId"].as_str()).fetch_one(self.connection()).await.map_err(db_error)?{return Err(device_busy())}
             source = old["sourceAccountId"].as_str();
             if let Some(provisional) = old["startedKey"].as_str() {
                 if input["stoppedKey"] != provisional || input.get("expectedStartOpId").is_some() {
@@ -85,7 +85,7 @@ impl PgWrite {
                 .bind(id).bind(provisional).execute(self.connection()).await.map_err(db_error)?;
             } else if let Some(op) = old["startOpId"].as_str() {
                 if input["expectedStartOpId"] != op {
-                    return Err(CoreError::Busy);
+                    return Err(device_busy());
                 }
                 let n=sqlx::query("INSERT INTO app.cli_agent_abandoned_starts(wid,op_id,workbench_id,device_id,created_at)
                 SELECT wid,id,$2,device_id,$3 FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1 AND op='start' AND status='unknown' AND finished_at IS NOT NULL FOR UPDATE")
@@ -106,7 +106,7 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='claimed')")
-        .bind(id).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::Busy)}
+        .bind(id).fetch_one(self.connection()).await.map_err(db_error)?{return Err(device_busy())}
         sqlx::query("DELETE FROM app.cli_agent_workbench_events WHERE wid=app.current_wid() AND workbench_id=$1 AND pending=1")
         .bind(id).execute(self.connection()).await.map_err(db_error)?;
         let mut payload = None;
@@ -375,7 +375,7 @@ impl PgWrite {
     ) -> Result<()> {
         let p = pending(board, c)?;
         if p["startedKey"] != board["session_key"] || p["launchDirty"] == true {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         if let Some(context) = p["handoffContext"].as_str().filter(|s| !s.is_empty()) {
             let msg = field(b, "text")?;
@@ -432,7 +432,7 @@ impl PgWrite {
         if board["pending_handoff_json"].is_string() {
             let mut p = pending(&board, c)?;
             if p["startedKey"] != old || p["firstSendOpId"].is_string() {
-                return Err(CoreError::Busy);
+                return Err(device_busy());
             }
             p["startedKey"] = json!(key);
             p["launchDirty"] = json!(false);
@@ -485,8 +485,12 @@ impl PgWrite {
         .bind(devices).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_stopped_abandoned(&mut self, op: &str, key: &str) -> Result<()> {
-        sqlx::query("UPDATE app.cli_agent_abandoned_starts SET stopped=1 WHERE wid=app.current_wid() AND op_id=$1 AND session_key=$2")
+        let stopped:i64=sqlx::query_scalar("SELECT stopped FROM app.cli_agent_abandoned_starts WHERE wid=app.current_wid() AND op_id=$1 AND session_key=$2 FOR UPDATE")
+            .bind(op).bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Conflict)?;
+        if stopped == 0 {
+            sqlx::query("UPDATE app.cli_agent_abandoned_starts SET stopped=1 WHERE wid=app.current_wid() AND op_id=$1 AND session_key=$2 AND stopped=0")
         .bind(op).bind(key).execute(self.connection()).await.map_err(db_error)?;
+        }
         Ok(())
     }
     pub(super) async fn cli_withdraw_pending(
@@ -522,7 +526,7 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         if p["firstSendOpId"].is_string() {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let mut changed = false;
         for k in ["model", "effort", "permissions"] {
@@ -554,7 +558,7 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         if self.cli_changing(id).await? {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         self.cli_launch_handoff(&board, socket, c, None).await
     }

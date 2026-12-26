@@ -261,6 +261,10 @@ mod lifecycle;
 mod ops;
 mod overview;
 mod recovery;
+mod registration;
+pub use registration::{
+    DeviceReply, RecordedReply, ResolvedRequest, StoppedAbandoned, TeamReceipts, TeamWake,
+};
 mod steering;
 mod teams;
 mod turns;

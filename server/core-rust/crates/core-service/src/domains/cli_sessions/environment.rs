@@ -207,7 +207,7 @@ impl Environment {
                     )
                     .await?;
                 if stopped["stopped"] != true {
-                    return Err(CoreError::Busy);
+                    return Err(err(CliErrorCode::Busy));
                 }
                 Ok(())
             }
@@ -225,7 +225,7 @@ impl Environment {
             input["stoppedKey"] = json!(key);
             tx.cli_connected(device, plan.socket).await?;
             if !h.current(device, plan.socket) {
-                return Err(CoreError::Busy);
+                return Err(err(CliErrorCode::Busy));
             }
         }
         let session = tx.cli_switch(&input, &h.0.cipher).await?;
@@ -316,7 +316,7 @@ impl Environment {
                 }) if matches!(plan.action, LaunchAction::CheckAndReplace(_)) => {}
                 other => {
                     tx.commit().await?;
-                    return Err(other.err().unwrap_or(CoreError::Busy));
+                    return Err(other.err().unwrap_or(err(CliErrorCode::Busy)));
                 }
             }
             tx.cli_connected(d, plan.socket).await?;
@@ -324,13 +324,13 @@ impl Environment {
         let op = tx
             .cli_prepare_terminal(&id, &plan, &h.0.cipher)
             .await?
-            .ok_or(CoreError::Busy)?;
+            .ok_or(err(CliErrorCode::Busy))?;
         {
             let links = h.links()?;
             let l = links
                 .get(d)
                 .filter(|l| l.socket == plan.socket && l.ready)
-                .ok_or(CoreError::Busy)?;
+                .ok_or(err(CliErrorCode::Busy))?;
             launch::validate(ctx, &l.cap, &op.op, &op.args)?;
         }
         let id = op.id.clone();

@@ -234,6 +234,7 @@ impl Hub {
     pub(super) async fn supervise(
         &self,
         ctx: &WorkspaceContext,
+        fence: &WriteFence,
         t: &Task,
         call: &Call,
     ) -> Result<Value> {
@@ -363,7 +364,7 @@ impl Hub {
             if t.reconcile && matches!(result, Err(CoreError::NotFound)) {
                 return Ok(skip("triage:none"));
             }
-            self.register_cli_result(Completion::Triage(&judge, &result))
+            self.register_cli_result(ctx, fence, Completion::Triage(&judge, &result))
                 .await?;
             let Ok(mut verdict) = result else {
                 return Ok(skip("triage:none"));

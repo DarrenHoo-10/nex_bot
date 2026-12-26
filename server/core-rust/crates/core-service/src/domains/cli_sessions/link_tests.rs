@@ -377,6 +377,14 @@ async fn native_suggestion_is_persisted_before_watchers_see_it() {
         let v = events.try_recv().unwrap();
         assert_eq!(v["source"], "native");
         assert_eq!(v["sourceTurnId"], "t");
+        for text in ["next", "conflicting"] {
+            history(
+                &h,
+                socket,
+                json!({"type":"cli.suggestion","sourceTurnId":"t:ended","text":text}),
+            )
+            .await;
+        }
         assert!(events.try_recv().is_err());
         assert!(
             h.0.store
@@ -575,6 +583,30 @@ async fn answered_triage_is_reserved_once_and_pushes_resolution_before_reply() {
 
 #[derive(Default)]
 struct TeamFixture(Mutex<Vec<Value>>);
+impl TeamReceipts for TeamFixture {
+    fn team_receipt_ready<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        op: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(json!([op, id]));
+            Ok(true)
+        })
+    }
+    fn team_request_closed<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        key: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(json!([key, id]));
+            Ok(())
+        })
+    }
+}
 impl TeamHooks for TeamFixture {
     fn team_device_config<'a>(
         &'a self,
@@ -591,17 +623,6 @@ impl TeamHooks for TeamFixture {
         _: &'a Value,
     ) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn team_receipt_ready<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        op: &'a str,
-        id: &'a str,
-    ) -> Pending<'a, bool> {
-        Box::pin(async move {
-            self.0.lock().unwrap().push(json!([op, id]));
-            Ok(true)
-        })
     }
     fn team_approval_held<'a>(
         &'a self,
@@ -620,17 +641,6 @@ impl TeamHooks for TeamFixture {
         Box::pin(async move {
             self.0.lock().unwrap().push(v.clone());
             Ok(true)
-        })
-    }
-    fn team_request_closed<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        key: &'a str,
-        id: &'a str,
-    ) -> Pending<'a, ()> {
-        Box::pin(async move {
-            self.0.lock().unwrap().push(json!([key, id]));
-            Ok(())
         })
     }
     fn team_user_input<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
@@ -672,14 +682,29 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
                 .is_empty()
         );
         let mut incoming = IncomingFrames::new(Round::default());
-        h.receive_frame(
-            "d",
-            socket,
-            &mut incoming,
-            &mut json!({"type":"cli.request.resolved","id":"card","by":"terminal"}),
-        )
-        .await
-        .unwrap();
+        for _ in 0..2 {
+            h.receive_frame(
+                "d",
+                socket,
+                &mut incoming,
+                &mut json!({"type":"cli.request.resolved","id":"card","by":"terminal"}),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(events.try_recv().unwrap()["type"], "request.resolved");
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            h.receive_frame(
+                "d",
+                socket,
+                &mut incoming,
+                &mut json!({"type":"cli.request.resolved","id":"card","by":"timeout"})
+            )
+            .await,
+            Err(CoreError::InputMismatch)
+        );
+        assert_eq!(hooks.0.lock().unwrap().len(), 2);
         assert_eq!(hooks.0.lock().unwrap()[1], json!([key, "card"]));
         let mut tx = h.write(job, &call()).await.unwrap();
         tx.lock_workflow().await.unwrap();

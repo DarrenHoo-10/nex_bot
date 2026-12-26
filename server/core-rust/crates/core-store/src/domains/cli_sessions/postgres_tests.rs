@@ -803,13 +803,10 @@ async fn handoff_failure_only_fails_bound_entry_and_resume_checks_the_generation
             .await
             .unwrap();
         let switch = json!({"id":id,"expectedVersion":1,"key":key,"mode":"handoff","sourceAccountId":"a","accountId":"b","handoffContext":"prior"});
-        assert_eq!(
-            tx.cli_switch(&switch, &c).await.unwrap_err(),
-            CoreError::Busy
-        );
+        assert_eq!(tx.cli_switch(&switch, &c).await.unwrap_err(), device_busy());
         assert_eq!(
             tx.cli_hold_boards("two", &[intent]).await.unwrap_err(),
-            CoreError::Busy
+            device_busy()
         );
         tx.cli_release_boards("one").await.unwrap();
         tx.cli_switch(&switch, &c).await.unwrap();
@@ -1233,10 +1230,7 @@ async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
                 &c
             )
             .await,
-            Err(CoreError::Cli {
-                code: core_wire::public::CliErrorCode::Busy,
-                message: "".into(),
-            })
+            Err(device_busy())
         );
         let v = tx.cli_submit(key, &queued("a", "text"), &c).await.unwrap();
         let id = v["messageId"].as_str().unwrap();
@@ -1598,6 +1592,179 @@ async fn unknown_jobs_back_off_stop_and_only_resume_for_the_exact_receipt() {
                 .unwrap()
                 .reconcile
         );
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn registration_retries_only_results_and_keeps_uncertain_attempts_for_recovery() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let cipher = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        connect(&mut tx, socket).await;
+        let req = Operation {
+            source: "reg:start",
+            device: "d",
+            actor: "user",
+            op: "start",
+            socket,
+            args: &json!({"engine":"pi","cwd":"/demo"}),
+            via: None,
+            timeout: 30000,
+        };
+        let Reservation::New(op) = tx.cli_reserve(&req, &cipher).await.unwrap() else {
+            panic!()
+        };
+        tx.commit().await.unwrap();
+        let reply = json!({"type":"cli.reply","opId":op,"ok":true,"result":{"ref":"pi:sample"}});
+        let record = DeviceReply {
+            observation: Uuid::new_v4(),
+            device: "d",
+            socket,
+            frame: &reply,
+            cipher: &cipher,
+            teams: None,
+        };
+        let mut lock = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_agent_ops IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.register_result(&ctx, &f, &record).await,
+            Err(CoreError::UnknownEffect)
+        ));
+        lock.rollback().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(
+            tx.cli_op_status(&op).await.unwrap().as_deref(),
+            Some("sent")
+        );
+        assert!(matches!(
+            tx.cli_reserve(&req, &cipher).await,
+            Err(CoreError::UnknownEffect)
+        ));
+        tx.commit().await.unwrap();
+
+        let first = store.register_result(&ctx, &f, &record).await.unwrap();
+        assert!(first.changed && first.valid);
+        let retry = store.register_result(&ctx, &f, &record).await.unwrap();
+        assert!(retry.valid && retry.changed);
+        let replay = DeviceReply {
+            observation: Uuid::new_v4(),
+            ..record
+        };
+        let again = store.register_result(&ctx, &f, &replay).await.unwrap();
+        assert!(again.valid && !again.changed);
+        assert_eq!(again.status, first.status);
+        let different = DeviceReply {
+            frame: &json!({"opId":op,"ok":true,"result":{"ref":"pi:wrong"}}),
+            ..record
+        };
+        assert!(matches!(
+            store.register_result(&ctx, &f, &different).await,
+            Err(CoreError::Conflict)
+        ));
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.cli_receipt_by_op(&op, &cipher).await.unwrap().unwrap()["key"],
+            "d:pi:sample"
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_ops WHERE wid=app.current_wid()",
+        )
+        .fetch_one(read.connection())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn assistant_registration_rejects_stale_attempt_and_conflicting_receipt() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let cipher = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        connect(&mut tx, Uuid::new_v4()).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        tx.cli_schedule(
+            "fork",
+            "d:pi:sample",
+            "fork-id",
+            &json!({"bot":"b"}),
+            0,
+            &cipher,
+        )
+        .await
+        .unwrap();
+        let stale = tx
+            .cli_take_task("fork", None, &cipher)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE app.cli_tasks SET updated_at=0 WHERE wid=app.current_wid() AND source_key='fork-id'").execute(tx.connection()).await.unwrap();
+        let current = tx
+            .cli_take_task("fork", None, &cipher)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(current.reconcile);
+        tx.commit().await.unwrap();
+        let ok = Ok(json!({"id":"topic-1"}));
+        let ignored = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&stale, &ok),
+        };
+        assert_eq!(
+            store.register_result(&ctx, &f, &ignored).await,
+            Err(CoreError::Conflict)
+        );
+        let first = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&current, &ok),
+        };
+        assert_eq!(store.register_result(&ctx, &f, &first).await, Ok(first.id));
+        let second = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&current, &ok),
+        };
+        assert_eq!(store.register_result(&ctx, &f, &second).await, Ok(first.id));
+        let different = Ok(json!({"id":"topic-2"}));
+        let mismatch = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&current, &different),
+        };
+        assert_eq!(
+            store.register_result(&ctx, &f, &mismatch).await,
+            Err(CoreError::InputMismatch)
+        );
+        let mut read = store.read(&ctx).await.unwrap();
+        let State::Done(saved) = read
+            .cli_task_state("fork", "fork-id", &cipher)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(saved, json!({"id":"topic-1"}));
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.inbound_receipt WHERE wid=app.current_wid() AND source='cli.assistance'").fetch_one(read.connection()).await.unwrap();
+        assert_eq!(n, 1);
     }
     isolated(run).await;
 }

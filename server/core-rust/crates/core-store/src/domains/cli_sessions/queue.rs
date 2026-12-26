@@ -209,7 +209,7 @@ impl PgWrite {
         }
         let wb = self.cli_board_id(key).await?;
         if self.cli_changing(&wb).await? {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let board = self.cli_lock_board(&wb).await?;
         let key = field(&board, "session_key")?;
@@ -218,7 +218,7 @@ impl PgWrite {
                 || b["regenerate"] == true
                 || b.get("claudeSettings").is_some())
         {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let shape = fingerprint(key, b)?;
         let digest = hash(&shape);
@@ -558,7 +558,7 @@ impl PgWrite {
         let version = counter(&data["expectedVersion"])?;
         let row:Value=sqlx::query_scalar("SELECT to_jsonb(o) FROM app.cli_agent_outbox o WHERE wid=app.current_wid() AND id=$1 FOR UPDATE").bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         if self.cli_changing(field(&row, "workbench_id")?).await? {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         if action == "queue/steer"
             && matches!(
@@ -592,7 +592,7 @@ impl PgWrite {
         if action == "queue/steer" {
             let key = field(&row, "session_key")?;
             if b.get("claudeSettings").is_some() {
-                return Err(CoreError::Busy);
+                return Err(device_busy());
             }
             if data.get("key").is_some() && data["key"] != key {
                 return Err(CoreError::Conflict);
@@ -600,7 +600,7 @@ impl PgWrite {
             let state:String=sqlx::query_scalar("SELECT s.state FROM app.cli_agent_sessions s JOIN app.cli_agent_workbench w ON w.wid=s.wid AND w.session_key=s.key AND w.deleted_at IS NULL
             JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id AND q.paused=0
             WHERE s.wid=app.current_wid() AND s.key=$1 AND w.id=$2 AND w.pending_handoff_json IS NULL FOR UPDATE OF s,q")
-            .bind(key).bind(field(&row,"workbench_id")?).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Busy)?;
+            .bind(key).bind(field(&row,"workbench_id")?).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(device_busy())?;
             if let Some(expected) = data["expectedTurnId"]
                 .as_str()
                 .filter(|_| key.contains(":codex:"))

@@ -35,6 +35,7 @@ mod stream;
 mod switch;
 mod tasks;
 mod teams;
+pub use core_store::domains::cli_sessions::TeamReceipts;
 pub use teams::TeamHooks;
 mod terminal;
 mod timeline;
@@ -652,7 +653,7 @@ impl Hub {
                 let mut op = tx
                     .cli_claim_for(key, socket, via.as_deref(), &self.0.cipher, Some(id))
                     .await?
-                    .ok_or(CoreError::Busy)?;
+                    .ok_or(err(CliErrorCode::Busy))?;
                 if matches!(op.op.as_str(), "send" | "steer") {
                     self.deliver_media(&mut tx, device, &mut op.args).await?;
                 }
@@ -739,7 +740,7 @@ impl Hub {
                 let l = links
                     .get(d)
                     .filter(|l| l.socket == socket && l.ready)
-                    .ok_or(CoreError::Busy)?;
+                    .ok_or(err(CliErrorCode::Busy))?;
                 launch::validate(&self.0.job, &l.cap, &op.op, &op.args)?;
             } else {
                 if !self
@@ -747,7 +748,7 @@ impl Hub {
                     .get(d)
                     .is_some_and(|l| l.socket == socket && l.ready && l.sessions.contains_key(key))
                 {
-                    return Err(CoreError::Busy);
+                    return Err(err(CliErrorCode::Busy));
                 }
                 self.deliver_media(&mut tx, d, &mut op.args).await?;
             }
@@ -974,6 +975,9 @@ pub const JOBS: &[jobs::Job] = &[
                         .cli_heads(&devices)
                         .await?
                 {
+                    if run.stop.is_cancelled() {
+                        break;
+                    }
                     if h.pump(&key).await.is_err() {
                         eprintln!("CLI queue dispatch deferred")
                     }

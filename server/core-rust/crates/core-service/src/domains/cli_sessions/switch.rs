@@ -206,7 +206,7 @@ impl Hub {
             .links()?
             .get(d)
             .filter(|l| l.ready)
-            .ok_or(CoreError::Busy)?
+            .ok_or(err(CliErrorCode::Busy))?
             .socket;
         if mode == "handoff" {
             plan["handoffContext"] = json!(self.transfer_context(ctx, &board, call).await?)
@@ -242,7 +242,7 @@ impl Hub {
                     let mut tx = self.write(ctx, call).await?;
                     tx.cli_release_boards(&change).await?;
                     tx.commit().await?;
-                    return Err(other.err().unwrap_or(CoreError::Busy));
+                    return Err(other.err().unwrap_or(err(CliErrorCode::Busy)));
                 }
             }
             plan["stoppedKey"] = json!(key);

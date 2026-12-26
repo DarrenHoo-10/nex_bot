@@ -226,7 +226,7 @@ impl PgWrite {
                     return Err(CoreError::Conflict);
                 }
                 if self.cli_changing(&id).await? {
-                    return Err(CoreError::Busy);
+                    return Err(device_busy());
                 }
                 let title = field(b, "title")?.trim();
                 if title.is_empty() || title.encode_utf16().count() > 200 {

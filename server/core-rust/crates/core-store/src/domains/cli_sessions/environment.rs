@@ -9,7 +9,7 @@ impl PgWrite {
         let id = self.cli_board_id(key).await?;
         let board = self.cli_lock_board(&id).await?;
         if self.cli_changing(&id).await? {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let depth = if let Some(ancestor) = board["parent_id"].as_str() {
             let grand:Option<String>=sqlx::query_scalar("SELECT parent_id FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND id=$1 AND deleted_at IS NULL")
@@ -154,7 +154,7 @@ impl PgWrite {
         let id = field(&board, "id")?.to_owned();
         let b = self.cli_lock_board(&id).await?;
         if self.cli_changing(&id).await? {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let current = field(&b, "session_key")?.to_owned();
         let permissions:Option<String>=sqlx::query_scalar("SELECT args_json::jsonb->>'permissions' FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1 AND status='succeeded' AND op IN ('start','continue') ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
@@ -231,7 +231,7 @@ impl PgWrite {
             || self.cli_changing(id).await?
             || p["firstSendOpId"].is_string()
         {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         match &plan.action {
             LaunchAction::Start if !p["startedKey"].is_string() => (),
