@@ -322,6 +322,11 @@ impl Hub {
             Reservation::New(id) => id,
         };
         let mut args = args;
+        if source.starts_with("triage_answer:") {
+            args.as_object_mut()
+                .ok_or(CoreError::Invalid)?
+                .remove("_triageDecision");
+        }
         if matches!(op, "send" | "steer") {
             self.deliver_media(&mut tx, device, &mut args).await?
         }
@@ -330,11 +335,11 @@ impl Hub {
         tx.commit().await?;
         // No automatic send carries media. Avoid a suspension point between
         // committing its intent and queueing the frame on this exact socket.
-        if source.starts_with("supervision:") {
+        if source.starts_with("supervision:") || source.starts_with("triage_answer:") {
             if call.check().is_err() || !self.current(device, socket) {
                 let mut tx = self.write(&self.0.job, &self.call()).await?;
                 tx.lock_workflow().await?;
-                tx.cli_unsent_supervision(source, &id).await?;
+                tx.cli_unsent_automatic(source, &id).await?;
                 tx.commit().await?;
                 return Err(err(CliErrorCode::DeviceOffline));
             }
@@ -431,6 +436,7 @@ impl Hub {
         };
         if let Some(fields) = body.as_object_mut() {
             fields.remove("recoverTerminal");
+            fields.insert("actor".into(), json!(if human { "user" } else { "core" }));
         }
         if let Some(id) = recovery {
             body["recoverTerminal"] = id

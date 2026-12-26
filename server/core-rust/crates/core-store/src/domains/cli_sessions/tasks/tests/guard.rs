@@ -159,8 +159,172 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
     }
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     let Reservation::New(op)=reserve(&mut tx,&c,socket,&new).await.unwrap() else {panic!()};
-    tx.cli_unsent_supervision(&format!("supervision:{new}"),&op).await.unwrap();
+    tx.cli_unsent_automatic(&format!("supervision:{new}"),&op).await.unwrap();
     assert_eq!(latest(&mut tx).await.1,"failed");
     tx.commit().await.unwrap();
  }).await
+}
+
+#[tokio::test]
+async fn unknown_bot_and_fork_turns_only_refresh_desktop_and_pending_is_deferred() {
+    isolated(|db|async move{
+    let store=db.store().await;
+    let (ctx,_)=workspace(db.wid,1);
+    let fence=ctx.claim(&store,&call()).await.unwrap();
+    let c=WorkspaceCipher::from_root(&[25;32],None).unwrap();
+    db.seed(&store,&ctx,&fence,SEED).await;
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    tx.lock_workflow().await.unwrap();
+    for (n,actor) in [(1,""),(2,"team:a"),(3,"bot:a"),(4,"core"),(5,"user"),(6,"user")] {
+        if !actor.is_empty(){
+            sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+                VALUES(app.current_wid(),$1,'d',$2,'send',$3,'succeeded',$4,$5)")
+                .bind(n.to_string()).bind(KEY).bind(json!({"turn":n}).to_string()).bind(actor).bind(i64::from(n)).execute(tx.connection()).await.unwrap();
+        }
+        if n==5 {
+            sqlx::query("UPDATE app.cli_agent_sessions SET derived=true").execute(tx.connection()).await.unwrap();
+        }
+        let event=json!({"type":"cli.turn","turn":n,"endedAt":n,"reason":"end"});
+        tx.cli_event(KEY,&event,&c,"ws","owner").await.unwrap();
+        tx.cli_plan_turn(KEY,&event,&c).await.unwrap();
+        let at=now_ms()+20000;
+        if n<5 {assert_eq!(tx.cli_attention().await.unwrap()["sessions"][0]["turnByBot"],true)}
+        if n==6 {
+            sqlx::query("UPDATE app.cli_agent_sessions SET derived=false").execute(tx.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+                VALUES(app.current_wid(),'fork','d',$1,'start','{\"forkFrom\":\"parent\"}','succeeded','user',0)").bind(KEY).execute(tx.connection()).await.unwrap();
+        }
+        assert!(tx.cli_mobile_batch(at,&c).await.unwrap().is_empty());
+        let refresh:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_tasks WHERE kind='attention' AND due_at BETWEEN $1::bigint-2000 AND $1)")
+            .bind(at).fetch_one(tx.connection()).await.unwrap();
+        assert!(refresh);
+    }
+    sqlx::query("DELETE FROM app.cli_agent_ops WHERE id='fork'").execute(tx.connection()).await.unwrap();
+    sqlx::query("UPDATE app.cli_agent_ops SET args_json='{\"turn\":7}' WHERE id='6'").execute(tx.connection()).await.unwrap();
+    plan(&mut tx,&c,7,"overloaded").await;
+    let at=now_ms()+20000;
+    assert!(tx.cli_mobile_batch(at,&c).await.unwrap().is_empty());
+    assert!(!tx.cli_mobile_due(at).await.unwrap());
+    tx.cli_set("supervision",&json!({"cwd":"/demo","settings":{"transientRetry":false}})).await.unwrap();
+    assert_eq!(latest(&mut tx).await.1,"cancelled");
+    assert!(tx.cli_mobile_due(at).await.unwrap());
+    let batch=tx.cli_mobile_batch(at,&c).await.unwrap();
+    assert_eq!(batch.len(),1);
+    assert_eq!(batch[0]["error"],"overloaded");
+    assert_eq!(batch[0]["mobilePreview"],"overloaded");
+    assert!(tx.cli_mobile_batch(at,&c).await.unwrap().is_empty());
+    tx.commit().await.unwrap();
+ }).await
+}
+
+#[tokio::test]
+async fn triage_budget_and_cooldown_use_actual_usage() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let task = |id: &str, key: &str| Task {
+            attempt: 1,
+            source: id.into(),
+            kind: "triage".into(),
+            key: key.into(),
+            input: Value::Null,
+            reconcile: false,
+        };
+        let a = task("a", KEY);
+        assert_eq!(tx.cli_book(&a, "m", 1000).await.unwrap(), Booking::Reserved);
+        assert_eq!(
+            tx.cli_book(&task("b", KEY), "m", 1000).await.unwrap(),
+            Booking::Exhausted
+        );
+        assert_eq!(
+            tx.cli_book(&task("c", "other"), "m", 1000).await.unwrap(),
+            Booking::Reserved
+        );
+        assert_eq!(
+            tx.cli_book(&task("d", "third"), "m", 1000).await.unwrap(),
+            Booking::Exhausted
+        );
+        tx.cli_finish_triage(
+            &a,
+            &Ok(json!({"usage":{"inputTokens":100,"outputTokens":10}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.cli_book(&task("e", "fourth"), "m", 98891).await.unwrap(),
+            Booking::Exhausted
+        );
+        assert_eq!(
+            tx.cli_book(&task("f", "fourth"), "m", 98890).await.unwrap(),
+            Booking::Reserved
+        );
+        tx.commit().await.unwrap();
+    })
+    .await
+}
+
+#[tokio::test]
+async fn triage_offline_can_change_answer_but_uncertain_cannot_repeat() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[26; 32], None).unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let socket = Uuid::new_v4();
+        tx.cli_link("d", socket).await.unwrap();
+        sqlx::query("INSERT INTO app.cli_agent_supervision_actions(wid,id,session_key,turn,ended_at,kind,attempt,due_at,status,reason,created_at)
+            VALUES(app.current_wid(),'card',$1,1,1,'wakeup',1,1,'skipped','triage:card',1)").bind(KEY).execute(tx.connection()).await.unwrap();
+        tx.cli_event(KEY,&json!({"type":"cli.request","id":"card","kind":"question","tool":"nexbot:triage","summary":"choose","questions":[],"expiresAt":now_ms()+10000}),&c,"ws","owner").await.unwrap();
+        let request = |args| Operation {
+            source: "triage_answer:card",
+            device: "d",
+            actor: "user",
+            op: "send",
+            args,
+            socket,
+            via: None,
+            timeout: 70000,
+        };
+        let answer = |text: &str| json!({"ref":"pi:sample","text":text,"_triageDecision":{"id":"card","decision":"allow","answers":{"x":text}}});
+        let a = answer("a");
+        let b = answer("b");
+        let changed = answer("c");
+        let Reservation::New(first) = tx.cli_reserve(&request(&a), &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":first,"ok":false,"error":{"code":"busy"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(tx.cli_close_triage(&first).await.unwrap().is_none());
+        let Reservation::New(second) = tx.cli_reserve(&request(&b), &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_recover(true).await.unwrap();
+        assert!(matches!(
+            tx.cli_reserve(&request(&b), &c).await,
+            Err(CoreError::UnknownEffect)
+        ));
+        assert!(matches!(
+            tx.cli_reserve(&request(&changed), &c).await,
+            Err(CoreError::Conflict)
+        ));
+        tx.cli_reply("d",&json!({"opId":second,"ok":true,"result":{"started":true,"turn":2,"delivery":"confirmed"}}),&c).await.unwrap();
+        assert_eq!(
+            tx.cli_close_triage(&second).await.unwrap(),
+            Some((KEY.into(), "card".into()))
+        );
+        assert!(tx.cli_close_triage(&second).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
 }

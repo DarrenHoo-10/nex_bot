@@ -199,12 +199,16 @@ fn render(
 
         if !summary_model.is_null()
             && let Some(saved) = session.get("saved")
+            && let Some(data) = saved["data"].as_str()
+            && let Ok(mut summary) = cipher.decrypt_json::<Value>(data)
+            && (summary["title"].is_string()
+                || summary["goal"].is_string()
+                    && summary["done"].is_array()
+                    && summary["now"].is_string()
+                    && summary["next"].is_string())
         {
-            let mut summary: Value = cipher.decrypt_json(string(saved, "data")?)?;
-            if summary.is_object() {
-                summary["generatedAt"] = saved["generatedAt"].clone();
-                base["summary"] = summary;
-            }
+            summary["generatedAt"] = saved["generatedAt"].clone();
+            base["summary"] = summary;
         }
         let mut ledger = vec![];
         let mut spans = vec![];
@@ -339,6 +343,26 @@ mod tests {
             )
             .unwrap();
             assert_eq!(actual, case["expected"]);
+            let mut damaged = sessions;
+            for session in damaged.values_mut() {
+                session["saved"]["data"] = json!("invalid");
+            }
+            let degraded = render(
+                (n(case, "from"), n(case, "to")),
+                n(case, "now"),
+                &case["model"],
+                &damaged,
+                &rows,
+                &cipher,
+            )
+            .unwrap();
+            assert!(
+                degraded["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.get("summary").is_none())
+            );
         }
     }
     #[test]

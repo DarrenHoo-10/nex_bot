@@ -73,30 +73,22 @@ fn classify(v: &Value, p: &Value, chain: usize, now: i64) -> Value {
     }
     match v["on"].as_str() {
         Some("user") if p["decide"] == true => {
-            let Some(questions) = v["questions"]
-                .as_array()
-                .filter(|a| !a.is_empty() && a.len() <= 4)
-            else {
+            let Some(questions) = triage::questions(v) else {
                 return skip("triage:none");
             };
-            if !questions.iter().all(|q| {
-                q["question"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 500)
-            }) || v.to_string().len() > 16000
-            {
-                return skip("triage:none");
-            }
             json!({"reason":"triage:card","summary":"Agent 在等你做决定","questions":questions})
         }
         Some(kind @ ("ci" | "deploy" | "agent" | "external")) if p["wake"] == true => {
+            let Some(delay) = triage::delay(v) else {
+                return skip("triage:none");
+            };
             if chain >= 6 {
                 if p["decide"] != true {
                     return skip("max_wakeups");
                 }
                 return json!({"reason":"triage:card","summary":"已多次检查，仍未就绪","questions":[{"question":"已经检查了 6 次。接下来怎么办？","options":[{"label":"继续等待"},{"label":"先停下来，由我处理"}]}]});
             }
-            let ms = supervision::wake_delay(v["checkMs"].as_i64().unwrap_or(600000), chain as u32);
+            let ms = supervision::wake_delay(delay, chain as u32);
             json!({"reason":format!("triage:{kind}"),"reschedule":now+ms,"attempt":chain+1})
         }
         _ => skip("disabled"),
@@ -169,26 +161,27 @@ impl Hub {
             "allow" => Some(answer(&card["questions"], &b["answers"])?),
             _ => return Err(CoreError::Invalid),
         };
-        tx.cli_answer(b, &self.0.cipher).await?;
-        let Some(text) = text else {
-            tx.cli_resolve(id, device, "user").await?;
+        // The answer is stored only as part of reserving its send. Offline
+        // and busy calls before reservation must not pin a choice.
+        if let Some(text) = text {
             tx.commit().await?;
-            return Ok(Some(json!({"outcome":"dismissed"})));
-        };
+            self.op(
+                ctx,
+                &format!("triage_answer:{id}"),
+                device,
+                "send",
+                json!({"ref":r,"text":text,"_triageDecision":b}),
+                call,
+            )
+            .await?;
+            // cli.reply also closes the card for responses after a timeout.
+            return Ok(Some(json!({"outcome":"sent"})));
+        }
+        tx.cli_answer(b, &self.0.cipher).await?;
+        tx.cli_resolve(id, device, "nexbot").await?;
         tx.commit().await?;
-        self.op(
-            ctx,
-            &format!("triage_answer:{id}"),
-            device,
-            "send",
-            json!({"ref":r,"text":text}),
-            call,
-        )
-        .await?;
-        let mut tx = self.write(ctx, call).await?;
-        tx.cli_resolve(id, device, "user").await?;
-        tx.commit().await?;
-        Ok(Some(json!({"outcome":"sent"})))
+        self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
+        Ok(Some(json!({"outcome":"dismissed"})))
     }
 
     fn typing(&self, key: &str) -> Result<bool> {
@@ -241,7 +234,7 @@ impl Hub {
         if !enabled(&policy, &action, observe) {
             return Ok(skip("disabled"));
         }
-        let (session, items) = tx.cli_next_context(&t.key, &self.0.cipher).await?;
+        let (_, items) = tx.cli_next_context(&t.key, &self.0.cipher).await?;
         let chain = tx.cli_wake_chain(t).await?;
         drop(tx);
         let Some(socket) = self
@@ -286,29 +279,69 @@ impl Hub {
             if policy["triage"] != true || policy["decide"] != true && policy["wake"] != true {
                 return Ok(skip("disabled"));
             }
-            let user = items
-                .iter()
-                .rev()
-                .find(|i| i["kind"] == "user")
-                .and_then(|i| i["text"].as_str());
-            let tools = items
-                .iter()
-                .rev()
-                .filter(|i| i["kind"] == "tool")
-                .filter_map(|i| i["name"].as_str())
-                .take(20)
-                .collect::<Vec<_>>();
+            let Some(input) = triage::content(&items, last) else {
+                return Ok(skip("triage:none"));
+            };
+            let reserve = input
+                .to_string()
+                .chars()
+                .map(models::weight)
+                .sum::<usize>()
+                .div_ceil(6) as i64
+                + 600;
+            let port = self.assistance()?;
             let judge = Task {
                 kind: "triage".into(),
                 source: format!("{source}:triage"),
                 key: t.key.clone(),
                 reconcile: false,
                 attempt: t.attempt,
-                input: json!({"cwd":session["cwd"],"lastUserText":user,"lastAssistantText":last,"tools":tools}),
+                input,
             };
-            let Ok(verdict) = self.assistance()?.perform(ctx, &judge, call).await else {
+            let mut book = self.write(ctx, call).await?;
+            if book.cli_book(&judge, "cli-triage", reserve).await? != Booking::Reserved {
+                return Ok(skip("triage:limited"));
+            }
+            book.commit().await?;
+            let mut limit = call.clone();
+            limit.deadline = limit.deadline.min(Instant::now() + Duration::from_secs(45));
+            let result = tokio::time::timeout_at(limit.deadline, port.perform(ctx, &judge, &limit))
+                .await
+                .unwrap_or(Err(CoreError::UnknownEffect));
+            let mut budget = self.write(ctx, call).await?;
+            budget.lock_workflow().await?;
+            budget.cli_finish_triage(&judge, &result).await?;
+            budget.commit().await?;
+            let Ok(mut verdict) = result else {
                 return Ok(skip("triage:none"));
             };
+            if let Some(obj) = verdict.as_object_mut() {
+                obj.remove("usage");
+            }
+            if verdict["on"] == "user" {
+                let Ok(fresh) = self
+                    .op(
+                        ctx,
+                        &source,
+                        device,
+                        "read",
+                        json!({"ref":r,"limit":40}),
+                        call,
+                    )
+                    .await
+                else {
+                    return Ok(skip("read_failed"));
+                };
+                let Some(items) = fresh["items"].as_array() else {
+                    return Ok(skip("read_failed"));
+                };
+                if items.iter().any(|i| i["ts"].as_i64().is_none())
+                    || recent(items, end, now_ms()).is_some()
+                    || assistant(items) != Some(last)
+                {
+                    return Ok(skip("activity_after_turn"));
+                }
+            }
             let mut tx = self.0.store.read(ctx).await?;
             if self.typing(&t.key)?
                 || tx.cli_paused().await?
@@ -385,14 +418,14 @@ mod tests {
         assert!(answer(&qs, &json!({})).is_err());
         let p = json!({"triage":true,"wake":true,"decide":true});
         let card = classify(
-            &json!({"state":"blocked","on":"user","questions":[{"question":"continue?"}]}),
+            &json!({"state":"blocked","on":"user","questions":[{"question":"continue?","options":["yes","no"]}]}),
             &p,
             0,
             1000,
         );
         assert_eq!(card["reason"], "triage:card");
         assert!(card.get("reschedule").is_none());
-        let event = json!({"state":"blocked","on":"ci"});
+        let event = json!({"state":"blocked","on":"ci","what":"tests"});
         assert_eq!(classify(&event, &p, 1, 1000)["reschedule"], 1201000);
         assert_eq!(classify(&event, &p, 6, 1000)["reason"], "triage:card");
         assert_eq!(

@@ -3,6 +3,7 @@ mod models;
 mod suggestions;
 mod supervise;
 mod translation;
+mod triage;
 use core_domain::legacy_digest::hash;
 use core_store::domains::cli_sessions::State as TaskState;
 
@@ -260,7 +261,7 @@ impl Hub {
             && t.input["mobile"] == true
             && let Ok(v) = &mut res
         {
-            let mobile = tx.cli_mobile_batch(now_ms()).await?;
+            let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
             if !mobile.is_empty() {
                 v["mobileCompletions"] = json!(mobile)
             }
@@ -290,9 +291,7 @@ impl Hub {
                 .await?;
             self.emit(json!({"type":"requests","key":t.key,"requests":requests}));
         }
-        if t.kind == "attention"
-            && (t.input["mobile"] != true || v.get("mobileCompletions").is_some())
-        {
+        if t.kind == "attention" {
             self.emit(v.clone())
         }
         if t.kind == "summary" && v.get("summary").is_some() {
@@ -314,6 +313,27 @@ impl Hub {
             tx.lock_workflow().await?;
             tx.cli_retire_mobile().await?;
             tx.commit().await?;
+        }
+        // A grace task may have refreshed the desktop while an automatic
+        // action was still undecided. Drain deferred reminders on a later tick.
+        if kind == "attention"
+            && self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_mobile_due(now_ms())
+                .await?
+        {
+            let mut tx = self.0.store.write(ctx, &run.fence).await?;
+            tx.lock_workflow().await?;
+            let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
+            let mut attention = tx.cli_attention().await?;
+            tx.commit().await?;
+            if !mobile.is_empty() {
+                attention["mobileCompletions"] = json!(mobile);
+                self.emit(attention);
+            }
         }
         if kind == "summary" {
             let settings = self.settings(ctx, "summary-settings", &self.call()).await?;

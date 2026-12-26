@@ -105,7 +105,7 @@ impl Hub {
         call: &Call,
     ) -> Result<Value> {
         let port = self.assistance()?;
-        let mut turn = None;
+        let mut turn = t.input["sourceTurnId"].as_str().map(str::to_owned);
         let reply = if t.reconcile {
             port.receipt(ctx, &t.kind, &t.source, call).await?
         } else {
@@ -131,8 +131,12 @@ impl Hub {
                 .await?
             {
                 Booking::Existing => return Err(CoreError::UnknownEffect),
+                Booking::NoBot => return Ok(json!({"skipped":true})),
                 Booking::Exhausted => return Ok(json!({"budgetSpent":true})),
                 Booking::Reserved => {
+                    if let Some(id) = turn.as_deref() {
+                        tx.cli_pin_suggestion(t, id, &self.0.cipher).await?;
+                    }
                     tx.commit().await?;
                 }
             }

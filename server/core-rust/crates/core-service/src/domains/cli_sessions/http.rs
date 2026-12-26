@@ -266,7 +266,7 @@ impl Hub {
                 if before.is_some_and(|s| s.is_empty() || s.len() > 240) {
                     return Err(CoreError::Invalid);
                 }
-                let page = read().await?.cli_page(key, before, compact, c).await?;
+                let mut page = read().await?.cli_page(key, before, compact, c).await?;
                 if self.links()?.contains_key(device) {
                     let mut args = select(&q, &["before", "turnId"]);
                     args["ref"] = json!(r);
@@ -283,7 +283,7 @@ impl Hub {
                     if page["epoch"].is_number() {
                         args["epochFloor"] = page["epoch"].clone()
                     }
-                    let result = self
+                    let mut result = self
                         .op(
                             ctx,
                             &ctx.request_id().to_string(),
@@ -296,11 +296,13 @@ impl Hub {
                     if view == Some("activity") {
                         return Ok(json!({"view":"activity","activity":result["activity"]}));
                     }
+                    self.resolve_page_images(ctx, key, &mut result).await?;
                     return Ok(result);
                 }
                 if matches!(view, Some("activity" | "detail")) {
                     return Err(err(CliErrorCode::DeviceOffline));
                 }
+                self.resolve_page_images(ctx, key, &mut page).await?;
                 Ok(page)
             }
             "search" => {
@@ -573,6 +575,9 @@ impl Hub {
                 self.op(ctx, &source, d, path, json!({"ref":r}), call).await
             }
             "answer" => {
+                if let Some(answer) = self.answer_triage(ctx, &b, call).await? {
+                    return Ok(answer);
+                }
                 let id = string(&b, "id")?;
                 let mut tx = self.write(ctx, call).await?;
                 let k = tx.cli_answer(&b, c).await?;

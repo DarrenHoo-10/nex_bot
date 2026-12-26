@@ -304,6 +304,10 @@ async fn old_note_revision_and_summary_receipts_cannot_replace_newer_state() {
  assert_eq!(tx.cli_note("notes/delete",&edit,&c).await,Err(CoreError::Conflict));
  let notes=tx.cli_notes(key,&c).await.unwrap();
  assert_eq!(notes["notes"][0]["body"],"revised");
+ sqlx::query("UPDATE app.cli_agent_notes SET content='invalid' WHERE wid=app.current_wid() AND id='n'").execute(tx.connection()).await.unwrap();
+ assert!(tx.cli_note("notes/update",&json!({"id":"n","expectedVersion":2,"body":"lost"}),&c).await.is_err());
+ let stored:(i64,String)=sqlx::query_as("SELECT version,content FROM app.cli_agent_notes WHERE wid=app.current_wid() AND id='n'").fetch_one(tx.connection()).await.unwrap();
+ assert_eq!(stored,(2,"invalid".into()));
  let selection=json!({"version":0,"selection":{"connectionId":"test","model":"fixture"}});
  tx.cli_set("summary-settings",&selection).await.unwrap();
  let settings=tx.cli_settings("summary-settings").await.unwrap();

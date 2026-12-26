@@ -1,4 +1,5 @@
 use super::*;
+use crate::ReadTx;
 use core_domain::legacy_digest::{canonical, hash};
 use core_wire::public::CliErrorCode;
 
@@ -81,21 +82,55 @@ impl PgWrite {
         req: &Operation<'_>,
         cipher: &WorkspaceCipher,
     ) -> Result<Reservation> {
-        if req.source.starts_with("supervision:") {
+        if req.source.starts_with("supervision:") || req.source.starts_with("triage_answer:") {
             self.lock_workflow().await?;
+        }
+        if req.source.starts_with("triage_answer:") {
+            // Keep an explicit failure readable by its original caller until
+            // a new user decision replaces it. Never discard an unknown.
+            sqlx::query(
+                "DELETE FROM app.cli_op_receipts r USING app.cli_agent_ops o
+                WHERE r.wid=app.current_wid() AND r.source_key=$1 AND o.wid=r.wid AND o.id=r.op_id
+                AND o.status='failed' AND o.error_code IS NOT NULL AND o.error_code<>'unknown'",
+            )
+            .bind(req.source)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         }
         let fp = hash(&canonical(&json!([req.device, req.op, req.args])));
         if let Some(v) = self.cli_receipt(req.source, Some(&fp), cipher).await? {
             return Ok(Reservation::Replay(v));
         }
         self.cli_connected(req.device, req.socket).await?;
+        if let Some(card) = req.source.strip_prefix("triage_answer:") {
+            let decision = &req.args["_triageDecision"];
+            if decision["id"] != card
+                || decision["decision"] != "allow"
+                || self.cli_triage_card(card, cipher).await?.is_none()
+            {
+                return Err(CoreError::Conflict);
+            }
+            let key = self.cli_answer(decision, cipher).await?;
+            if key != format!("{}:{}", req.device, field(req.args, "ref")?) {
+                return Err(CoreError::Forbidden);
+            }
+        }
         let id = Uuid::new_v4().to_string();
         let key = req.args["ref"]
             .as_str()
             .map(|r| format!("{}:{r}", req.device));
         let mut meta = json!({});
+        if matches!(
+            self.context().principal(),
+            core_domain::access::Principal::User(_)
+        ) && self.context().session().is_some_and(|s| s.id == req.actor)
+        {
+            meta["human"] = json!(true);
+        }
         for k in [
             "ref",
+            "forkFrom",
             "id",
             "engine",
             "permissions",
@@ -177,6 +212,14 @@ impl PgWrite {
         } else {
             v["error"]["code"].as_str()
         };
+        if ok
+            && !uncertain
+            && matches!(op.as_str(), "send" | "steer" | "start" | "continue")
+            && let Some(turn) = result["turn"].as_i64()
+        {
+            sqlx::query("UPDATE app.cli_agent_ops SET args_json=jsonb_set(args_json::jsonb,'{turn}',to_jsonb($2::bigint))::text WHERE wid=app.current_wid() AND id=$1")
+                .bind(id).bind(turn).execute(self.connection()).await.map_err(db_error)?;
+        }
         let mut target = key;
         if matches!(op.as_str(), "start" | "continue") && ok && valid {
             let key = format!("{device}:{}", field(result, "ref")?);
@@ -193,6 +236,7 @@ impl PgWrite {
             sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='user' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
         }
         if !uncertain && !ok && code != Some("unknown") {
+            self.cli_release_triage(id).await?;
             sqlx::query("UPDATE app.cli_agent_supervision_actions a SET status='failed',finished_at=$2
                 FROM app.cli_op_receipts r WHERE r.wid=app.current_wid() AND r.op_id=$1
                 AND r.source_key LIKE 'supervision:%' AND a.wid=r.wid AND a.id=substring(r.source_key FROM 13) AND a.status='sent'")

@@ -56,3 +56,79 @@ pub enum Action {
 }
 pub mod supervision;
 pub mod sync;
+
+/// Match questions only in the last prose paragraph, never in code examples.
+pub fn reply_question(text: &str) -> bool {
+    let mut paragraph = Vec::new();
+    let mut fence = "";
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.trim_end().lines() {
+        let body = line.trim_start_matches(' ');
+        let count = body
+            .chars()
+            .take_while(|c| matches!(c, '`' | '~') && body.starts_with(*c))
+            .count();
+        let marker = if line.len() - body.len() <= 3 && count >= 3 {
+            &body[..count]
+        } else {
+            ""
+        };
+        if !fence.is_empty() {
+            if marker.starts_with(fence) && line.trim() == marker {
+                fence = ""
+            }
+        } else if !marker.is_empty() || line.trim().is_empty() {
+            fence = marker;
+            paragraph.clear()
+        } else {
+            paragraph.push(line)
+        }
+    }
+    if paragraph
+        .iter()
+        .all(|l| l.starts_with("    ") || l.starts_with('\t'))
+    {
+        return false;
+    }
+    let tail = paragraph
+        .join("\n")
+        .trim()
+        .chars()
+        .rev()
+        .take(400)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>()
+        .to_lowercase();
+    tail.ends_with(['?', '？'])
+        || [
+            "要不要",
+            "是否需要",
+            "需要你",
+            "请确认",
+            "请你确认",
+            "你希望",
+            "你想要",
+            "选哪",
+            "哪个方案",
+            "可以吗",
+            "行吗",
+            "好吗",
+            "should i",
+            "do you want",
+            "would you like",
+            "which one",
+            "which option",
+            "let me know",
+        ]
+        .iter()
+        .any(|s| tail.contains(s))
+}
+
+#[test]
+fn question_only_in_last_paragraph() {
+    assert!(reply_question("请确认下一步"));
+    assert!(!reply_question("可以吗？\n\n已经完成"));
+    assert!(!reply_question("~~~\nlet me know?\n~~~"));
+}

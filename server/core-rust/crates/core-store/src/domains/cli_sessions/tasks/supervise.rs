@@ -58,15 +58,33 @@ impl<M> PgTx<M> {
 }
 
 impl PgWrite {
-    pub async fn cli_unsent_supervision(&mut self, source: &str, op: &str) -> Result<()> {
-        let id = source
-            .strip_prefix("supervision:")
-            .ok_or(CoreError::Invalid)?;
+    pub(in crate::domains::cli_sessions) async fn cli_release_triage(
+        &mut self,
+        op: &str,
+    ) -> Result<()> {
+        sqlx::query("UPDATE app.cli_agent_requests a SET decision_json=NULL FROM app.cli_op_receipts r
+            WHERE r.wid=app.current_wid() AND r.op_id=$1 AND a.wid=r.wid AND r.source_key='triage_answer:'||a.id AND a.status='pending' AND a.tool='nexbot:triage'")
+            .bind(op).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn cli_close_triage(&mut self, op: &str) -> Result<Option<(String, String)>> {
+        sqlx::query_as("UPDATE app.cli_agent_requests a SET status='resolved',decided_by='nexbot'
+            FROM app.cli_op_receipts r JOIN app.cli_agent_ops o ON o.wid=r.wid AND o.id=r.op_id
+            WHERE r.wid=app.current_wid() AND r.op_id=$1 AND o.status='succeeded' AND a.wid=r.wid
+              AND r.source_key='triage_answer:'||a.id AND a.status='pending' AND a.tool='nexbot:triage'
+            RETURNING a.session_key,a.id")
+            .bind(op).fetch_optional(self.connection()).await.map_err(db_error)
+    }
+    pub async fn cli_unsent_automatic(&mut self, source: &str, op: &str) -> Result<()> {
+        let id = source.strip_prefix("supervision:");
         let affected = sqlx::query("UPDATE app.cli_agent_ops o SET status='failed',error_code='not_executed',finished_at=$3
           FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1 AND o.status='sent'
           AND r.wid=o.wid AND r.op_id=o.id AND r.source_key=$2 AND r.reply IS NULL")
             .bind(op).bind(source).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         if affected.rows_affected() == 1 {
+            let Some(id) = id else {
+                return self.cli_release_triage(op).await;
+            };
             sqlx::query("UPDATE app.cli_agent_supervision_actions SET status='failed',reason='not_executed',finished_at=$2
               WHERE wid=app.current_wid() AND id=$1 AND status='sent'")
               .bind(id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
@@ -197,6 +215,7 @@ impl PgWrite {
                     .cli_eligible(&t.key, counter(&t.input["endedAt"])?)
                     .await?
                 && self.cli_policy(&t.key).await?["decide"] == true
+                && self.cli_policy(&t.key).await?["triage"] == true
             {
                 sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at)
                     SELECT app.current_wid(),$1,$2,'question','nexbot:triage',$3,$4,'pending',$5,$6

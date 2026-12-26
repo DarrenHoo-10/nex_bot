@@ -241,6 +241,9 @@ impl PgWrite {
         if n.rows_affected() == 0 {
             return Err(CoreError::Conflict);
         }
+        if t.kind == "summary" && result.as_ref().is_ok_and(|v| v["skipped"] == true) {
+            return Ok(());
+        }
         self.settle(t, result).await?;
         if t.kind == "summary" && state != "unknown" {
             let invalid = result.as_ref().is_ok_and(|v| v["invalid"] == true);

@@ -11,7 +11,7 @@ Rules:
 - Keep it concise and restrained (prefer <= 60 characters, single line, no surrounding quotes or markdown).
 - If there is no clear or helpful next step, return {"suggestion": ""}."#;
 
-fn weight(c: char) -> usize {
+pub(super) fn weight(c: char) -> usize {
     if c.is_ascii() { 2 } else { 9 * c.len_utf16() }
 }
 fn clip(s: &str, limit: usize) -> String {

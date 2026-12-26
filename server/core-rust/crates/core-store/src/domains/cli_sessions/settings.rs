@@ -70,6 +70,50 @@ impl<M> PgTx<M> {
     }
 }
 impl PgWrite {
+    async fn cancel_disabled(&mut self, changed: &str, now: i64) -> Result<()> {
+        // Inspect only pending actions. Project settings override the global
+        // defaults even when the changed scope is global.
+        let mut after = 0_i64;
+        loop {
+            let rows:Vec<(i64,String,String,String,Option<String>,String)>=sqlx::query_as(
+                "SELECT a.legacy_seq,a.id,a.session_key,a.kind,a.reason,s.cwd
+                 FROM app.cli_agent_supervision_actions a JOIN app.cli_agent_sessions s ON s.wid=a.wid AND s.key=a.session_key
+                 WHERE a.wid=app.current_wid() AND a.status='pending' AND a.legacy_seq>$1 ORDER BY a.legacy_seq LIMIT 64")
+                .bind(after).fetch_all(self.connection()).await.map_err(db_error)?;
+            let mut cancel = Vec::new();
+            for (seq, id, key, kind, reason, cwd) in &rows {
+                after = *seq;
+                if changed != "*" && changed != scope(cwd) {
+                    continue;
+                }
+                let p = self.cli_policy(key).await?;
+                let allowed = match kind.as_str() {
+                    "retry" => p["transientRetry"] == true,
+                    "usage_limit" => p["usageLimit"] == true,
+                    "wakeup" if reason.as_deref().is_some_and(|s| s.starts_with("triage:")) => {
+                        p["triage"] == true && p["wake"] == true
+                    }
+                    "wakeup" => {
+                        p["wakeup"] == true
+                            || p["triage"] == true && (p["wake"] == true || p["decide"] == true)
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    cancel.push(id.clone())
+                }
+            }
+            if !cancel.is_empty() {
+                sqlx::query("UPDATE app.cli_agent_supervision_actions SET status='cancelled',reason='disabled',finished_at=$2 WHERE wid=app.current_wid() AND id=ANY($1) AND status='pending'")
+                    .bind(&cancel).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                sqlx::query("UPDATE app.cli_tasks SET state='failed',updated_at=$2 WHERE wid=app.current_wid() AND kind='supervision' AND source_key=ANY($1) AND state='pending'")
+                    .bind(&cancel).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            }
+            if rows.len() < 64 {
+                return Ok(());
+            }
+        }
+    }
     pub async fn cli_set(&mut self, path: &str, b: &Value) -> Result<()> {
         let now = now_ms();
         match path {
@@ -94,8 +138,8 @@ impl PgWrite {
                     }
                     let key = cwd.map(scope).unwrap_or_else(|| "*".into());
                     if b.get("settings") == Some(&Value::Null) && cwd.is_some() {
-                        sqlx::query("DELETE FROM app.cli_agent_supervision WHERE wid=app.current_wid() AND scope=$1").bind(key).execute(self.connection()).await.map_err(db_error)?;
-                        return Ok(());
+                        sqlx::query("DELETE FROM app.cli_agent_supervision WHERE wid=app.current_wid() AND scope=$1").bind(&key).execute(self.connection()).await.map_err(db_error)?;
+                        return self.cancel_disabled(&key, now).await;
                     }
                     let settings = b["settings"].as_object().ok_or(CoreError::Invalid)?;
                     if settings
@@ -112,7 +156,10 @@ impl PgWrite {
                 };
                 sqlx::query("INSERT INTO app.cli_agent_supervision AS old(wid,scope,settings_json,updated_at) VALUES(app.current_wid(),$1,$2,$3)
  ON CONFLICT(wid,scope) DO UPDATE SET settings_json=CASE WHEN excluded.scope='__pause__' THEN excluded.settings_json ELSE jsonb_set(excluded.settings_json::jsonb,'{settings}',coalesce(old.settings_json::jsonb->'settings','{}'::jsonb)||(excluded.settings_json::jsonb->'settings'))::text END,updated_at=$3")
- .bind(scope).bind(value.to_string()).bind(now).execute(self.connection()).await.map_err(db_error)?;
+ .bind(&scope).bind(value.to_string()).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                if path == "supervision" {
+                    self.cancel_disabled(&scope, now).await?;
+                }
             }
             "next-step/settings" => {
                 let enabled = b["enabled"].as_bool().ok_or(CoreError::Invalid)?;

@@ -204,7 +204,13 @@ impl Hub {
                     tx.cli_connected(d, socket).await?;
                     let valid = tx.cli_reply(d, &v, &self.0.cipher).await?;
                     let key = tx.cli_queue_key(string(&v, "opId")?).await?;
+                    let closed = tx.cli_close_triage(string(&v, "opId")?).await?;
                     tx.commit().await?;
+                    if let Some((key, id)) = closed {
+                        self.emit(
+                            json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}),
+                        );
+                    }
                     round.reply(string(&v, "opId")?, valid);
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                     if let Some(key) = key {
@@ -316,6 +322,7 @@ impl Hub {
                     };
                     let mut tx = self.write(&self.0.job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
+                    Self::resolve_history_images(&mut tx, &key, &mut v).await?;
                     tx.cli_bind_pastes(&key, &mut v, &self.0.cipher).await?;
                     if !tx.cli_history(&key, &v, &self.0.cipher).await? {
                         continue;
@@ -331,9 +338,8 @@ impl Hub {
                     v
                 }
                 "cli.suggestion" => {
-                    let mut v = v;
-                    v["type"] = json!("suggestion");
-                    v
+                    self.native_suggestion(&key, socket, &v).await?;
+                    continue;
                 }
                 _ => {
                     self.ingest(d, socket, &key, v).await?;
