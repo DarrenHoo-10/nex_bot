@@ -404,11 +404,12 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
     // A legacy backend hosts independent workspaces. A failed probe only
     // defers its own ordered queue, never the entire Node transport.
     let mut unavailable = Vec::new();
-    let mut unavailable_legacy = Vec::new();
+    let mut unavailable_logouts = Vec::new();
+    let mut unavailable_holds = Vec::new();
     for _ in 0..32 {
         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
         let Some((change, target)) = tx
-            .claim_available_change(&unavailable, &unavailable_legacy)
+            .claim_available_change(&unavailable, &unavailable_logouts, &unavailable_holds)
             .await?
         else {
             break;
@@ -428,7 +429,11 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
                     let kinds: &[&str] = match change.kind.as_str() {
                         "legacy_logout" | "legacy_hold" => {
                             if let Some(wid) = target {
-                                unavailable_legacy.push(wid);
+                                unavailable_logouts.push(wid);
+                                // A refused logout says nothing about a hold.
+                                if change.kind == "legacy_hold" {
+                                    unavailable_holds.push(wid);
+                                }
                             }
                             &[]
                         }

@@ -316,6 +316,10 @@ impl Templates {
     fn new(routes: &[(&'static str, &'static str)]) -> Result<Self> {
         let mut templates = Self::default();
         for &(method, path) in routes {
+            // "get" would be accepted as an unknown method and never match.
+            if !method.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Err(CoreError::Invalid);
+            }
             let method = Method::from_bytes(method.as_bytes()).map_err(|_| CoreError::Invalid)?;
             templates
                 .0

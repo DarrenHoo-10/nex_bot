@@ -18,7 +18,7 @@ ALTER TABLE control.identity_effect ADD COLUMN legacy_target uuid GENERATED ALWA
          THEN (ref::jsonb->>0)::uuid END
   END
 ) STORED;
-CREATE INDEX legacy_delivery_head ON control.identity_effect(wid,legacy_target,queue_no)
+CREATE INDEX legacy_delivery_head ON control.identity_effect(wid,legacy_target,queue_no) INCLUDE(kind)
   WHERE legacy_target IS NOT NULL AND state IN ('ready','sending','unknown');
 DROP INDEX app.identity_pending;
 CREATE INDEX identity_pending ON app.identity_callbacks(wid,queue_no)

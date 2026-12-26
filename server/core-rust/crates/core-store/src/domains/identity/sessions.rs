@@ -469,14 +469,18 @@ impl PgWrite {
         &mut self,
     ) -> Result<Option<core_domain::domains::identity::Change>> {
         Ok(self
-            .claim_available_change(&[], &[])
+            .claim_available_change(&[], &[], &[])
             .await?
             .map(|(change, _)| change))
     }
+    /// Notices for one legacy workspace go out in order, with one exception:
+    /// a hold does not wait for older logouts. Those may themselves be waiting
+    /// for the deletion that the hold belongs to.
     pub async fn claim_available_change(
         &mut self,
         unavailable: &[&str],
-        unavailable_legacy: &[Uuid],
+        unavailable_logouts: &[Uuid],
+        unavailable_holds: &[Uuid],
     ) -> Result<Option<(core_domain::domains::identity::Change, Option<Uuid>)>> {
         let sql = "SELECT f.id,f.kind,f.ref,s.version,c.client_instance_hash,f.legacy_target FROM control.identity_effect f
                    LEFT JOIN control.user_sessions s ON f.wid=s.wid AND s.id=f.ref
@@ -484,10 +488,11 @@ impl PgWrite {
                    WHERE f.wid=$1 AND f.state='ready' AND NOT f.paused AND f.due_ms<=$2 AND f.kind IN ('legacy_logout','rotation_log','legacy_hold','login','revoked','rotated','deleted','isolate','profile')
                    AND NOT (f.kind = ANY($3::text[]))
                    AND (f.legacy_target IS NULL OR (
-                     NOT (f.legacy_target=ANY($4::uuid[]))
+                     NOT (f.legacy_target=ANY(CASE WHEN f.kind='legacy_hold' THEN $5::uuid[] ELSE $4::uuid[] END))
                      AND NOT EXISTS (SELECT FROM control.identity_effect older
                         WHERE older.wid=f.wid AND older.legacy_target=f.legacy_target
                         AND older.legacy_target IS NOT NULL AND older.state IN ('ready','sending','unknown')
+                        AND (f.kind<>'legacy_hold' OR older.kind='legacy_hold')
                         AND older.queue_no<f.queue_no)))
                    ORDER BY f.queue_no LIMIT 1
                    FOR UPDATE OF f SKIP LOCKED";
@@ -505,7 +510,8 @@ impl PgWrite {
         .bind(self.context().wid())
         .bind(now())
         .bind(unavailable)
-        .bind(unavailable_legacy)
+        .bind(unavailable_logouts)
+        .bind(unavailable_holds)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
