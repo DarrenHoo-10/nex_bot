@@ -201,13 +201,13 @@ fn literals_hide_short_and_overlapping_values_across_chunks() {
     let hidden = "c[x] [x]文 [x] [x] b[x]";
     let mut count = 0;
     assert_eq!(masks.redact_counted(input, &mut count), hidden);
-    assert_eq!(count, 6);
+    assert_eq!(count, 5);
     for (i, _) in input.char_indices() {
         let mut stream = masks.stream();
         let mut out = stream.push(&input[..i]);
         out += &stream.push(&input[i..]);
         out += &stream.flush();
-        assert_eq!((out.as_str(), stream.count), (hidden, 6), "cut at {i}");
+        assert_eq!((out.as_str(), stream.count), (hidden, 5), "cut at {i}");
     }
     assert!(masks.contains("xax") && !masks.contains("文b"));
 }
