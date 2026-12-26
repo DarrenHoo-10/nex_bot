@@ -100,7 +100,6 @@ impl PgWrite {
 impl crate::postgres::PgRead {
     pub async fn wecom_verified(
         &mut self,
-        fence: &core_domain::access::WriteFence,
         target: Uuid,
         after: &str,
     ) -> Result<Vec<(String, String)>> {
@@ -111,8 +110,8 @@ impl crate::postgres::PgRead {
             AND r.expires_at IS NULL AND r.wecom_bot_id>$5 ORDER BY r.wecom_bot_id LIMIT 64",
         )
         .bind(self.context().wid())
-        .bind(fence.cut_id())
-        .bind(fence.cut_epoch() as i64)
+        .bind(self.cut_id())
+        .bind(self.context().cut_epoch() as i64)
         .bind(target)
         .bind(after)
         .fetch_all(self.connection())
@@ -122,7 +121,6 @@ impl crate::postgres::PgRead {
 
     pub async fn wecom_check_registry(
         &mut self,
-        fence: &core_domain::access::WriteFence,
         target: Uuid,
         op: &str,
         account: &str,
@@ -132,8 +130,8 @@ impl crate::postgres::PgRead {
             self,
             "SELECT to_jsonb(target_wid) FROM control.wecom_participant
                    WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3 AND target_wid=$4",
-            fence.cut_id(),
-            fence.cut_epoch() as i64,
+            self.cut_id(),
+            self.context().cut_epoch() as i64,
             target
         )
         .ok_or(CoreError::Forbidden)?;

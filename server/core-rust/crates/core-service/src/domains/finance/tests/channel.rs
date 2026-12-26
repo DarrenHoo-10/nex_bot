@@ -10,6 +10,7 @@ enum Step {
     Timeout,
     StillRunning,
     LostReply,
+    ChangedBeforeReply,
     Apply,
 }
 
@@ -122,6 +123,13 @@ impl Managed for StockDouble {
                 Step::LostReply => {
                     state.transition(expected, owner)?;
                     Err(CoreError::Timeout)
+                }
+                Step::ChangedBeforeReply => {
+                    state.transition(expected, owner)?;
+                    state.transition(
+                        expected + 1,
+                        if owner == "paused" { "stock" } else { "paused" },
+                    )
                 }
                 Step::Apply => state.transition(expected, owner),
             }
@@ -362,6 +370,133 @@ async fn successful_move_to_core_waits_for_resume_across_restart() {
 }
 
 #[tokio::test]
+async fn newer_owner_in_transfer_or_barrier_response_stops_stale_cas() {
+    isolated(|db| async move {
+        let case = Case::new(&db, "paused", [Step::ChangedBeforeReply]).await;
+        assert_eq!(case.send("core").await, Err(error(409, recovery::REVIEW)));
+        let pending = case.pending().await.unwrap();
+        assert_eq!(pending.review_version, Some(3));
+        case.tick(&db).await.unwrap();
+        assert_eq!(case.stock.state().calls.len(), 1);
+        case.post(json!({"appId":"app","expectedVersion":3,"closeAttempt":pending.attempt}))
+            .await
+            .unwrap();
+        {
+            let mut state = case.stock.state();
+            state.calls.clear();
+            state.steps.extend([Step::Delay, Step::ChangedBeforeReply]);
+        }
+        assert_eq!(
+            case.post(json!({"appId":"app","expectedVersion":3,"owner":"core"}))
+                .await,
+            Err(error(409, recovery::REVIEW))
+        );
+        assert_eq!(case.pending().await.unwrap().review_version, Some(5));
+        case.tick(&db).await.unwrap();
+        let mut state = case.stock.state();
+        assert_eq!(state.calls.len(), 2);
+        assert_eq!(state.resumes, 0);
+        assert_eq!(state.late(), Err(version_conflict()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn superseded_resume_waits_for_an_exact_close_and_releases_the_channel() {
+    isolated(|db| async move {
+        let case = Case::new(&db, "paused", [Step::Apply]).await;
+        case.stock.state().fail_resume = true;
+        assert_eq!(case.send("core").await, Err(CoreError::Busy));
+        let p = case.pending().await.unwrap();
+        assert_eq!(p.resume, Some(ChannelOutcome::Applied));
+        // A different Stock caller pauses the channel before W restarts.
+        case.stock.state().transition(2, "paused").unwrap();
+        case.stock.state().fail_resume = false;
+        assert_eq!(case.tick(&db).await, Err(error(409, recovery::REVIEW)));
+        let held = case.pending().await.unwrap();
+        assert_eq!(held.review_version, Some(3));
+        assert!(!held.due);
+        let reads = case.stock.state().reads;
+        case.tick(&db).await.unwrap();
+        assert_eq!(case.stock.state().reads, reads);
+        for wrong in [
+            json!({"expectedVersion":2,"closeAttempt":p.attempt}),
+            json!({"expectedVersion":3,"closeAttempt":uuid::Uuid::new_v4()}),
+            json!({"expectedVersion":3,"retryAttempt":p.attempt,"owner":"core"}),
+        ] {
+            let mut data = wrong;
+            data["appId"] = json!("app");
+            assert!(case.post(data).await.is_err());
+            assert_eq!(case.pending().await.unwrap().attempt, p.attempt);
+        }
+        case.post(json!({"appId":"app","expectedVersion":3,"closeAttempt":p.attempt}))
+            .await
+            .unwrap();
+        assert!(case.pending().await.is_none());
+        let audit: (String, String) =
+            sqlx::query_as("SELECT reason,prior_state FROM app.finance_closed WHERE attempt=$1")
+                .bind(p.attempt)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(audit, ("cancelled".into(), "unknown".into()));
+        assert_eq!(case.stock.state().resumes, 1);
+        assert_eq!(case.stock.state().calls.len(), 1);
+        let mut tx = case.store.write(&case.ctx, &case.fence).await.unwrap();
+        tx.finance_start_channel("channel:app", "3:core", None, "paused")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_close_can_observe_the_new_pause_before_the_background_tick() {
+    isolated(|db| async move {
+        let case = Case::new(&db, "core", [Step::Unsent]).await;
+        case.stock.state().fail_resume = true;
+        assert_eq!(case.send("paused").await, Err(CoreError::Busy));
+        let p = case.pending().await.unwrap();
+        assert_eq!(p.resume, Some(ChannelOutcome::Unsent));
+        case.stock.state().transition(1, "paused").unwrap();
+        case.post(json!({"appId":"app","expectedVersion":2,"closeAttempt":p.attempt}))
+            .await
+            .unwrap();
+        assert!(case.pending().await.is_none());
+        assert_eq!(case.stock.state().resumes, 1);
+        assert!(case.stock.state().stopped);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn owner_returning_to_core_during_review_must_resume_before_settlement() {
+    isolated(|db| async move {
+        let case = Case::new(&db, "paused", [Step::Apply]).await;
+        case.stock.state().fail_resume = true;
+        assert_eq!(case.send("core").await, Err(CoreError::Busy));
+        case.stock.state().transition(2, "paused").unwrap();
+        assert_eq!(case.tick(&db).await, Err(error(409, recovery::REVIEW)));
+        let p = case.pending().await.unwrap();
+        case.stock.state().transition(3, "core").unwrap();
+        assert_eq!(
+            case.post(json!({"appId":"app","expectedVersion":4,"closeAttempt":p.attempt}))
+                .await,
+            Err(CoreError::Busy)
+        );
+        let retry = case.pending().await.unwrap();
+        assert_eq!(retry.review_version, None);
+        assert_eq!(retry.resume, Some(ChannelOutcome::Applied));
+        case.stock.state().fail_resume = false;
+        case.tick(&db).await.unwrap();
+        assert!(case.pending().await.is_none());
+        assert_eq!(case.stock.state().resumes, 3);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn lost_barrier_reply_needs_review_and_explicit_close_waits_for_resume() {
     isolated(|db| async move {
         let case = Case::new(&db, "core", [Step::Delay, Step::LostReply, Step::Apply]).await;
@@ -369,6 +504,16 @@ async fn lost_barrier_reply_needs_review_and_explicit_close_waits_for_resume() {
         assert_eq!(case.tick(&db).await, Err(error(409, recovery::REVIEW)));
         assert_eq!(case.stock.state().resumes, 0);
         let p = case.pending().await.unwrap();
+        assert_eq!(p.review_version, Some(2));
+        assert!(!p.due);
+        // The test clock makes every delay due. No additional CAS or
+        // ownership read is allowed once a newer version was confirmed.
+        let reads = case.stock.state().reads;
+        for _ in 0..3 {
+            case.tick(&db).await.unwrap();
+        }
+        assert_eq!(case.stock.state().calls.len(), 3);
+        assert_eq!(case.stock.state().reads, reads);
         case.stock.state().fail_resume = true;
         assert_eq!(
             case.post(json!({"appId":"app","expectedVersion":2,"closeAttempt":p.attempt}))
@@ -379,6 +524,7 @@ async fn lost_barrier_reply_needs_review_and_explicit_close_waits_for_resume() {
             case.pending().await.unwrap().resume,
             Some(ChannelOutcome::Cancelled)
         );
+        assert_eq!(case.pending().await.unwrap().review_version, None);
         case.stock.state().fail_resume = false;
         case.tick(&db).await.unwrap();
         assert!(case.pending().await.is_none());

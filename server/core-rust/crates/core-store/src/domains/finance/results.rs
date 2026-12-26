@@ -47,6 +47,8 @@ pub enum TransferResult<'a> {
     NeedResume(&'a PendingEffect, ChannelOutcome),
     Settled(&'a PendingEffect, ChannelOutcome),
     Deferred(&'a PendingEffect),
+    Review(&'a PendingEffect, i64),
+    Superseded(&'a PendingEffect, i64),
 }
 
 impl sealed::Sealed for TransferResult<'_> {}
@@ -54,11 +56,17 @@ impl Registration for TransferResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
         tx.lock_workflow().await?;
-        let (pending, outcome) = match *self {
+        let (pending, outcome, superseded) = match *self {
             Self::Unknown(p) => return tx.finance_complete(p.attempt, "unknown").await,
             Self::NeedResume(p, outcome) => return tx.finance_need_resume(p, outcome).await,
             Self::Deferred(p) => return tx.finance_defer(p).await,
-            Self::Settled(p, outcome) => (p, outcome),
+            Self::Review(p, version) => return tx.finance_review(p, version).await,
+            Self::Superseded(p, version) => (
+                p,
+                ChannelOutcome::Cancelled,
+                Some((version, p.resume.ok_or(CoreError::Conflict)?)),
+            ),
+            Self::Settled(p, outcome) => (p, outcome, None),
         };
         let operation = &pending.operation;
         let attempt = pending.attempt;
@@ -86,7 +94,7 @@ impl Registration for TransferResult<'_> {
             .rsplit_once(':')
             .and_then(|(key, _)| key.rsplit_once(':'))
             .ok_or(CoreError::Invalid)?;
-        tx.finance_retire(object, attempt, reason).await
+        tx.retire_effect(object, attempt, reason, superseded).await
     }
 }
 

@@ -319,8 +319,8 @@ async fn role_is_created_once_and_models_follow_its_current_owner() {
         assert!(!view.to_string().contains("fixture-ref"));
         drop(read);
         db.seed(&store,&ctx,&fence,
-            "INSERT INTO app.users VALUES(app.current_wid(),'other-owner','active');
-             INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'foreign','personal','other-owner','active');
+            "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'fixture-owner','active');
+             INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'foreign','personal','fixture-owner','active');
              UPDATE app.agent_roles SET bot_id='foreign' WHERE role='finance_assistant';"
         ).await;
         assert!(

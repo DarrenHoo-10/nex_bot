@@ -100,15 +100,33 @@ impl<M: Send> PgTx<M> {
             );
             for row in &rows {
                 let enabled = row["enabled"] == true;
-                let code = if enabled && row["bind_expires_at"].as_i64().unwrap_or(0) > now() {
+                let binding = if enabled && row["bind_expires_at"].as_i64().unwrap_or(0) > now() {
                     row["bind_code"]
                         .as_str()
                         .map(|x| key.decrypt(x))
-                        .transpose()?
+                        .transpose()
                 } else {
-                    None
+                    Ok(None)
                 };
-                apps.push(json!({"id":row["connector_id"],"wecomBotId":row["wecom_bot_id"],"name":row["name"],"botId":row["bot_id"],"botName":row["bot_name"],"connection":row["connection"],"enabled":enabled,"version":row["version"],"error":row["error"].as_str().map(|e|match e{"此机器人已在其他位置连接"|"企业微信连接失败，请检查配置"|"企业微信连接失败，请检查 BotID、Secret 和网络"=>e,_=>"连接失败，请稍后重试"}),"ownerBound":row["owner_userid"].is_string(),"bindCode":code.as_ref().map(|x|x.as_str()),"bindExpiresAt":code.as_ref().map(|_|&row["bind_expires_at"])}));
+                let error = if binding.is_err() {
+                    Some("绑定码不可用，请重新生成")
+                } else {
+                    row["error"].as_str().map(|e| match e {
+                        "此机器人已在其他位置连接"
+                        | "企业微信连接失败，请检查配置"
+                        | "企业微信连接失败，请检查 BotID、Secret 和网络" => e,
+                        _ => "连接失败，请稍后重试",
+                    })
+                };
+                let code = binding.ok().flatten();
+                apps.push(json!({
+                    "id":row["connector_id"], "wecomBotId":row["wecom_bot_id"],
+                    "name":row["name"], "botId":row["bot_id"], "botName":row["bot_name"],
+                    "connection":row["connection"], "enabled":enabled, "version":row["version"],
+                    "error":error, "ownerBound":row["owner_userid"].is_string(),
+                    "bindCode":code.as_ref().map(|x|x.as_str()),
+                    "bindExpiresAt":code.as_ref().map(|_|&row["bind_expires_at"])
+                }));
                 cursor = (
                     row["created_at"].as_i64().ok_or(CoreError::Invalid)?,
                     s(&row["connector_id"]).into(),
