@@ -71,78 +71,67 @@ pub(super) async fn register(
     }
     Ok(ok(json!({"enabled":true})))
 }
-async fn deliver(
+enum Preflight {
+    Skip,
+    Transferred,
+    Send(Delivery),
+}
+async fn preflight(
     run: &jobs::Run,
     push: &Push,
     p: &PushRef,
     call: &Call,
-) -> core_domain::Result<ProviderResult> {
-    use ProviderResult::*;
-    let store = run.state.store()?;
+) -> core_domain::Result<Preflight> {
     if p.expires_ms <= now_ms() {
-        return Ok(Rejected(408));
+        return Ok(Preflight::Skip);
     }
-    let apple = matches!(p.channel, Channel::Apns | Channel::Activity);
-    let address = if apple {
-        let Some(a) = store.read(&run.context).await?.push_address(p).await? else {
-            return Ok(Rejected(403));
+    let store = run.state.store()?;
+    let address = if matches!(p.channel, Channel::Apns | Channel::Activity) {
+        let Some(address) = store.read(&run.context).await?.push_address(p).await? else {
+            return Ok(Preflight::Skip);
         };
-        Some(a)
+        Some(address)
     } else {
         None
     };
     let wid = run.context.wid();
-    let Some(payload) = push
-        .provider
-        .prepare(wid, p, address.as_ref().map(|a| a.session.as_str()), call)
-        .await?
-    else {
-        return Ok(Rejected(403));
-    };
     let binding = Binding {
         target: wid,
         version: p.version,
         hashes: vec![p.digest.clone()],
     };
+    let payload = push
+        .provider
+        .prepare(wid, p, address.as_ref().map(|a| a.session.as_str()), call)
+        .await?;
     if !push.directory.current(&binding, call).await? {
-        return Ok(Rejected(403));
+        return Ok(Preflight::Transferred);
     }
+    let Some(payload) = payload else {
+        return Ok(Preflight::Skip);
+    };
     let (token, sandbox) = if let Some(a) = address {
-        if store
-            .read(&run.context)
-            .await?
-            .push_address(p)
-            .await?
-            .is_none()
-        {
-            return Ok(Rejected(403));
-        }
         (Some(push.cipher.open(&a.ciphertext)?), a.sandbox)
     } else {
         (None, false)
     };
-    store.validate(&run.context, &run.fence).await?;
-    call.check()?;
-    push.provider
-        .deliver(
-            Delivery {
-                reference: p.clone(),
-                payload,
-                token,
-                sandbox,
-            },
-            call,
-        )
-        .await
+    Ok(Preflight::Send(Delivery {
+        reference: p.clone(),
+        payload,
+        token,
+        sandbox,
+    }))
 }
 pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
     let sync = run.state.service::<Sync>()?;
-    let later = || Some(Instant::now() + Duration::from_secs(15));
     let Some(push) = &sync.push else {
-        return Ok(later());
+        return Ok(Some(Instant::now() + Duration::from_secs(15)));
     };
     let store = run.state.store()?;
     for _ in 0..16 {
+        if run.stop.is_cancelled() {
+            break;
+        }
         let mut tx = store.write(&run.context, &run.fence).await?;
         tx.recover_effects().await?;
         let Some(attempt) = tx.claim_due("push", 1).await?.pop() else {
@@ -150,17 +139,47 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             tx.commit().await?;
             return Ok(Some(Instant::now() + Duration::from_millis(delay)));
         };
+        let Ok(p) = serde_json::from_str::<PushRef>(&attempt.payload_ref) else {
+            tx.end_preflight(&attempt, false).await?;
+            tx.commit().await?;
+            continue;
+        };
         tx.commit().await?;
-        let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.sending_for(&attempt, Duration::from_secs(30)).await?;
-        tx.commit().await?;
-        let p: PushRef =
-            serde_json::from_str(&attempt.payload_ref).map_err(|_| CoreError::Internal)?;
         let call = Call {
             deadline: Instant::now() + Duration::from_secs(12),
             cancel: run.stop.child_token(),
         };
-        let outcome = timeout_at(call.deadline, deliver(&run, push, &p, &call)).await;
+        let checked = timeout_at(call.deadline, preflight(&run, push, &p, &call)).await;
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        let delivery = match checked {
+            Ok(Ok(Preflight::Send(d)))
+                if p.expires_ms > now_ms()
+                    && call.check().is_ok()
+                    && (d.token.is_none() || tx.push_address(&p).await?.is_some()) =>
+            {
+                d
+            }
+            result => {
+                if matches!(result, Ok(Ok(Preflight::Transferred))) {
+                    tx.remove_transferred(&p).await?;
+                }
+                let retry = matches!(result, Err(_) | Ok(Err(_))) || call.check().is_err();
+                tx.end_preflight(&attempt, retry).await?;
+                tx.commit().await?;
+                continue;
+            }
+        };
+        tx.sending_for(&attempt, Duration::from_secs(30)).await?;
+        tx.commit().await?;
+        let call = Call {
+            deadline: Instant::now() + Duration::from_secs(12),
+            cancel: run.stop.child_token(),
+        };
+        let outcome = if call.check().is_err() || p.expires_ms <= now_ms() {
+            Ok(Ok(ProviderResult::NotExecuted))
+        } else {
+            timeout_at(call.deadline, push.provider.deliver(delivery, &call)).await
+        };
         use ProviderResult::*;
         let (result, status) = match outcome {
             Ok(Ok(Accepted)) => (Outcome::Sent("accepted"), Some(200)),

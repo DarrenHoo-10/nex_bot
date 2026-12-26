@@ -96,10 +96,13 @@ impl Apns {
             "api.push.apple.com"
         };
         let now = now_ms() / 1000;
+        let Ok(jwt) = self.jwt(now) else {
+            return Ok(ProviderResult::NotExecuted);
+        };
         let response = self
             .client
             .post(format!("https://{host}/3/device/{}", token.as_str()))
-            .bearer_auth(self.jwt(now)?.as_str())
+            .bearer_auth(jwt.as_str())
             .header(
                 "apns-topic",
                 if live {
@@ -119,8 +122,10 @@ impl Apns {
             .body(d.payload.body)
             .send()
             .await;
-        let Ok(mut response) = response else {
-            return Ok(ProviderResult::Unknown);
+        let mut response = match response {
+            Ok(response) => response,
+            Err(e) if e.is_builder() || e.is_connect() => return Ok(ProviderResult::NotExecuted),
+            Err(_) => return Ok(ProviderResult::Unknown),
         };
         let code = response.status().as_u16();
         if code == 200 {
@@ -243,20 +248,13 @@ impl Sounds {
                 !approval && !report,
             ),
         };
-        let line = |s: &str, fallback: &str| {
-            let text = s.split_whitespace().collect::<Vec<_>>().join(" ");
-            if text.is_empty() || text.contains("```") || text.contains("~~~") {
-                fallback.to_owned()
-            } else if text.chars().count() > 140 {
-                format!("{}…", text.chars().take(139).collect::<String>())
-            } else {
-                text
-            }
-        };
-        let mut message =
-            json!({"title":line(alert.title,"NexBot"),"body":line(alert.body,"有新消息")});
-        if let Some(sub) = alert.subtitle.filter(|v| !v.is_empty()) {
-            message["subtitle"] = json!(line(sub, ""))
+        let mut message = json!({"title":push_line(alert.title,"NexBot"),"body":push_line(alert.body,"有新消息")});
+        if let Some(sub) = alert
+            .subtitle
+            .map(|v| push_line(v, ""))
+            .filter(|s| !s.is_empty())
+        {
+            message["subtitle"] = json!(sub)
         }
         let mut aps = json!({"alert":message,"thread-id":thread,"mutable-content":1,"category":"nexbot.message","interruption-level":if passive{"passive"}else{"active"}});
         if !completion && !passive {
@@ -271,7 +269,7 @@ impl Sounds {
         }
         out["aps"] = aps;
         out["pushSession"] = json!(session);
-        if let Some(look) = alert.look {
+        if let Some(look) = alert.look.filter(|s| !s.is_empty()) {
             out["look"] = json!(look)
         }
         Ok(Payload {
@@ -282,5 +280,43 @@ impl Sounds {
             },
             body: out.to_string(),
         })
+    }
+}
+
+fn push_line(value: &str, fallback: &str) -> String {
+    use regress::Regex;
+    use std::sync::LazyLock;
+    // Match push.ts pushLine and shared/secrets.ts looksSecret (non-u JS).
+    static FENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(```|~~~)[\s\S]*?(?:\1|$)").expect("fences"));
+    static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("whitespace"));
+    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::with_flags(r"-----BEGIN .*PRIVATE KEY-----|\bsk-[\w-]{16,}|(?:密码|密钥|password|api[_ -]?key)\s*[:=：]\s*\S{6,}","i").expect("secret-like text")
+    });
+    fn replace(s: &str, r: &Regex) -> String {
+        let mut out = String::new();
+        let mut at = 0;
+        for m in r.find_iter(s) {
+            out.push_str(&s[at..m.range.start]);
+            out.push(' ');
+            at = m.range.end;
+        }
+        out.push_str(&s[at..]);
+        out
+    }
+    let text = replace(&replace(value, &FENCE), &WS);
+    let line = text.trim_matches(' ');
+    if line.is_empty()
+        || SECRET
+            .find_from_ucs2(&line.encode_utf16().collect::<Vec<_>>(), 0)
+            .next()
+            .is_some()
+    {
+        return fallback.to_owned();
+    }
+    if line.chars().count() > 140 {
+        format!("{}…", line.chars().take(139).collect::<String>())
+    } else {
+        line.to_owned()
     }
 }

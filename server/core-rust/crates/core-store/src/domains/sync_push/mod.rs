@@ -14,7 +14,7 @@ impl<M: Send> PgTx<M> {
     /// bounded removal suffix use (wid,seq) indexes; no business rows are read.
     pub async fn sync_head(&mut self, public: &str, workspace: &str, at: i64) -> Result<Head> {
         let w = self.context().wid();
-        let row=sqlx::query("SELECT cursor_value,privacy_epoch,revision,boot_id,
+        let row=sqlx::query("SELECT cursor_value,privacy_epoch,revision,boot_id,gap_epoch,
  greatest(coalesce((SELECT min(seq) FROM app.sync_event WHERE wid=$1),0),resume_floor+1) AS first,
  (SELECT jsonb_agg(jsonb_build_array(r.privacy_epoch,r.removed_id,r.seq,e.created_ms) ORDER BY r.seq DESC,r.removed_id)
  FROM (SELECT seq,removed_id,privacy_epoch FROM app.removal WHERE wid=$1 ORDER BY seq DESC,removed_id LIMIT 51) r
@@ -31,17 +31,27 @@ impl<M: Send> PgTx<M> {
         let cursor: i64 = row.try_get("cursor_value").map_err(db_error)?;
         let privacy_epoch: i64 = row.try_get("privacy_epoch").map_err(db_error)?;
         let mut unsafe_before: i64 = 0;
-        let mut last = privacy_epoch;
+        let gap: i64 = row.try_get("gap_epoch").map_err(db_error)?;
+        let mut last = retention.as_ref().map_or(privacy_epoch, |r| r.since);
+        if !(0..=privacy_epoch).contains(&last) {
+            unsafe_before = cursor;
+        }
         for (i, (epoch, id, seq, ms)) in tail.into_iter().flat_map(|a| a.0).enumerate() {
             if i == 50 || ms <= at - 600000 {
-                unsafe_before = unsafe_before.max(if epoch == last { seq } else { cursor });
+                let same = removed.last().is_some_and(|r| r.epoch == epoch);
+                unsafe_before = unsafe_before.max(if last <= gap || epoch == last || same {
+                    seq
+                } else {
+                    cursor
+                });
+                last = 0; // all older epochs are behind this boundary
                 if removed.last().is_some_and(|r| r.epoch == epoch) {
                     removed.pop();
                 }
                 break;
             }
             if removed.last().is_none_or(|r| r.epoch != epoch) {
-                if epoch != last {
+                if last > gap && epoch != last {
                     unsafe_before = cursor;
                 }
                 last = epoch - 1;
@@ -56,7 +66,7 @@ impl<M: Send> PgTx<M> {
         removed.reverse();
         // An unaccounted privacy change may be a redaction without a removal id.
         // Conservatively request a window refresh when reconnecting across that gap.
-        if last > 0 && unsafe_before == 0 && retention.as_ref().is_none_or(|r| r.since > 0) {
+        if last > gap {
             unsafe_before = cursor;
         }
         Ok(Head {

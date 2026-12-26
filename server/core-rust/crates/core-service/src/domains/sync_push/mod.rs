@@ -81,24 +81,31 @@ async fn state(
     Required(ctx): Required<WorkspaceContext>,
     Required(call): Required<Call>,
     LegacyQuery(mut q): LegacyQuery<Query>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let id = session(&ctx)?;
     let sync = app.service::<Sync>()?;
+    let origin = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|host| sync.projection.origin_for(host))
+        .ok_or(CoreError::Forbidden)?;
     let client = sync.access.verify(&ctx, "", "", &call).await?;
+    // Capture before reading projections, so a racing memory update always
+    // yields a later revision than any data that might predate it.
+    let live = *sync.streams.changes(ctx.wid()).borrow();
     let mut tx = app.store()?.read(&ctx).await?;
     bootstrap(&sync, &mut tx, &mut q).await?;
     let selection = Selection::new(&q)?;
     let mut out = serde_json::Map::new();
     for section in selection.sections(client.owner) {
-        let Value::Object(fields) = sync
+        let fields = sync
             .projection
             .read(&mut tx, &selection, &client, section)
-            .await?
-        else {
-            return Err(CoreError::Internal.into());
-        };
-        out.extend(fields);
+            .await?;
+        section.merge(&mut out, fields)?;
     }
+    out.insert("address".into(), json!(origin));
     let mut body = Value::Object(out);
     selection.filter(&mut body);
     if selection.view == View::Workspace {
@@ -155,11 +162,12 @@ async fn state(
             body["apnsDeliveryIssue"] = json!(true)
         }
     }
-    body["sync"] = json!(
-        tx.sync_head(&app.config()?.core_id, &sync.workspace_core_id, at)
-            .await?
-            .snapshot
-    );
+    let mut snapshot = tx
+        .sync_head(&app.config()?.core_id, &sync.workspace_core_id, at)
+        .await?
+        .snapshot;
+    snapshot.revision = snapshot.revision.saturating_add(live);
+    body["sync"] = json!(snapshot);
     body["memoryEngine"] =
         json!({"provider":"native","status":"not_installed","revision":"native"});
     body["runtime"] = json!("Pi 1.0.4");

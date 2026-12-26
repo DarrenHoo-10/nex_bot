@@ -105,6 +105,10 @@ pub trait Access: Send + Sync {
 /// Every read uses the same repeatable-read transaction as sync. Providers
 /// return public fields only and must batch the selected bots/tasks.
 pub trait Projection<R>: Send + Sync {
+    /// Map an allowed original Host to the configured public origin on an
+    /// exact public-host match, otherwise http://host. Reject untrusted hosts.
+    /// Use G's authenticated authority on proxied requests.
+    fn origin_for(&self, host: &str) -> Option<String>;
     fn deleted<'a>(&'a self, tx: &'a mut R, bot: &'a str, alias: &'a str) -> Pending<'a, bool>;
     fn read<'a>(
         &'a self,
@@ -128,6 +132,98 @@ pub enum Section {
     Journal,
     Owner,
     History,
+}
+// Contract for store.state() (store.ts) and stateBody() (index.ts).
+// All fields below must be present, including explicit null for the two
+// optional TS values. D03 owns omitted keys, empty arrays on unselected
+// pages, view, address, sync, runtime, memoryEngine and all apns* keys.
+impl Section {
+    pub fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Roster => &["bots"],
+            Self::Models => &[
+                "config",
+                "connections",
+                "modelStatus",
+                "modelStatusDefault",
+                "modelVisibility",
+                "imageModelSelection",
+                "usage",
+            ],
+            Self::Overview => &[
+                "feishu",
+                "wecom",
+                "hostDeviceId",
+                "approvalRules",
+                "onlineDevices",
+                "cliAgents",
+                "workspaceAdmin",
+                "node",
+                "dataDir",
+                "lanEnabled",
+            ],
+            Self::Conversations => &["conversations"],
+            Self::Tasks => &["tasks"],
+            Self::Approvals => &["approvals"],
+            Self::Chat => &[
+                "delegations",
+                "memories",
+                "plans",
+                "jobHistoryBotIds",
+                "jobs",
+            ],
+            Self::Settings => &[
+                "devices",
+                "connectors",
+                "connectorCatalog",
+                "connectorMonitors",
+                "directory",
+            ],
+            Self::Work => &["routines", "occurrences"],
+            Self::Journal => &["journal"],
+            Self::Owner => &["todoSummary", "userAvatar", "userProfile", "activityItems"],
+            Self::History => &["historySeq"],
+        }
+    }
+    pub fn merge(self, out: &mut serde_json::Map<String, Value>, fields: Value) -> Result<()> {
+        let Value::Object(mut fields) = fields else {
+            return Err(CoreError::MissingService);
+        };
+        for &name in self.fields() {
+            let Some(value) = fields.remove(name) else {
+                return Err(CoreError::MissingService);
+            };
+            if value.is_null() && matches!(name, "hostDeviceId" | "config") {
+                continue;
+            }
+            let valid = match name {
+                "hostDeviceId" | "dataDir" => value.is_string(),
+                "workspaceAdmin" | "lanEnabled" => value.is_boolean(),
+                "historySeq" => value.is_u64(),
+                "config"
+                | "modelStatus"
+                | "modelStatusDefault"
+                | "modelVisibility"
+                | "imageModelSelection"
+                | "feishu"
+                | "wecom"
+                | "cliAgents"
+                | "node"
+                | "todoSummary"
+                | "userAvatar"
+                | "userProfile" => value.is_object(),
+                _ => value.is_array(),
+            };
+            if !valid || out.insert(name.into(), value).is_some() {
+                return Err(CoreError::MissingService);
+            }
+        }
+        // Do not let another provider inject owner-only data or override sync.
+        if !fields.is_empty() {
+            return Err(CoreError::Internal);
+        }
+        Ok(())
+    }
 }
 impl Selection {
     pub fn sections(&self, owner: bool) -> Vec<Section> {

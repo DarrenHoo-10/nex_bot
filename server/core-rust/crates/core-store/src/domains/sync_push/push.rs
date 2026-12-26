@@ -156,14 +156,11 @@ impl PgWrite {
  .bind(w).bind(p.version).bind(&p.digest).bind(live_seq(&p.event)?).execute(self.connection()).await.map_err(db_error)?;
             return Ok(());
         }
-        let sql = match (p.channel, status) {
-            (Channel::Activity, 410) => {
-                "UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL WHERE wid=$1 AND binding=$2 AND activity_hash=$3"
-            }
-            (Channel::Apns, 410) => {
-                "DELETE FROM app.apns_devices WHERE wid=$1 AND binding=$2 AND token_hash=$3"
-            }
-            (Channel::Apns, _) => {
+        if status == 410 {
+            return self.remove_transferred(p).await;
+        }
+        match p.channel {
+            Channel::Apns => {
                 let err = (status != 200).then(|| format!("HTTP {status}"));
                 let retry = if status == 200 {
                     0
@@ -172,7 +169,19 @@ impl PgWrite {
                 };
                 sqlx::query("UPDATE app.apns_devices SET last_error=$4,retry_after=$5 WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND (last_error IS DISTINCT FROM $4 OR retry_after<>$5)")
  .bind(w).bind(p.version).bind(&p.digest).bind(err).bind(retry).execute(self.connection()).await.map_err(db_error)?;
-                return Ok(());
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    pub async fn remove_transferred(&mut self, p: &PushRef) -> Result<()> {
+        let w = self.context().wid();
+        let sql = match p.channel {
+            Channel::Activity => {
+                "UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL WHERE wid=$1 AND binding=$2 AND activity_hash=$3"
+            }
+            Channel::Apns => {
+                "DELETE FROM app.apns_devices WHERE wid=$1 AND binding=$2 AND token_hash=$3"
             }
             _ => return Ok(()),
         };
@@ -311,6 +320,23 @@ impl PgWrite {
                 due,
             )
             .await?;
+        }
+        Ok(())
+    }
+}
+
+impl PgWrite {
+    pub async fn end_preflight(&mut self, a: &crate::postgres::Attempt, retry: bool) -> Result<()> {
+        let w = self.context().wid();
+        let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
+        let count=sqlx::query("UPDATE app.outbox SET state=CASE WHEN $5 THEN 'ready' ELSE 'cancelled' END,
+            claim_epoch=CASE WHEN NOT $5 THEN claim_epoch END, attempt_id=CASE WHEN NOT $5 THEN attempt_id END,
+            claim_until=NULL, due_at=clock_timestamp()+interval '5 seconds'
+            WHERE wid=$1 AND kind='push' AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND state='claimed'")
+            .bind(w).bind(a.key.as_str()).bind(a.attempt_id).bind(epoch).bind(retry)
+            .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if count != 1 {
+            return Err(CoreError::StaleFence);
         }
         Ok(())
     }

@@ -8,7 +8,7 @@ use core_wire::domains::sync_push::{Delta, Snapshot};
 use futures_util::stream;
 use std::{collections::HashMap, convert::Infallible, sync::Mutex};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch},
     time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -32,8 +32,29 @@ struct Subscriber {
     last_refresh: Option<Instant>,
 }
 #[derive(Default)]
-pub struct Streams(Mutex<HashMap<Uuid, Subscriber>>);
+pub struct Streams(
+    Mutex<HashMap<Uuid, Subscriber>>,
+    Mutex<HashMap<Uuid, watch::Sender<i64>>>,
+);
 impl Streams {
+    // The extra revision belongs to this worker boot, just like the live device
+    // directory. Coalescing notifications cannot discard the latest revision.
+    pub(super) fn changes(&self, wid: Uuid) -> watch::Receiver<i64> {
+        self.1
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(wid)
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
+    pub fn notify_change(&self, wid: Uuid) {
+        self.1
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(wid)
+            .or_insert_with(|| watch::channel(0).0)
+            .send_modify(|v| *v = v.saturating_add(1));
+    }
     pub fn revoke(&self, wid: Uuid, session: &str) {
         if let Ok(map) = self.0.lock() {
             for sub in map
@@ -124,6 +145,8 @@ struct Connection {
     first: Option<Bytes>,
     cursor: i64,
     heartbeat: Instant,
+    revision: i64,
+    changes: watch::Receiver<i64>,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -158,6 +181,7 @@ impl Connection {
             ()=self.slow.cancelled()=>return Err(CoreError::Busy),
             ()=self.stream.cancelled()=>return Err(CoreError::Busy),
             ()=tokio::time::sleep_until(self.heartbeat)=>{self.heartbeat=Instant::now()+Duration::from_secs(15);refresh=true;None},
+            result=self.changes.changed()=>{result.map_err(|_|CoreError::Busy)?;None},
             notice=self.notices.recv()=>match notice{
             Ok(n) if n.wid!=self.ctx.wid()||n.topic!="state"||n.cursor.0<=self.cursor as u64=>continue,
             Err(broadcast::error::RecvError::Closed)=>return Err(CoreError::Busy),
@@ -180,7 +204,7 @@ impl Connection {
                     }
                     refresh = true;
                 }
-                let snap = self
+                let head = self
                     .app
                     .store()?
                     .read(&self.ctx)
@@ -190,11 +214,19 @@ impl Connection {
                         &self.sync.workspace_core_id,
                         now_ms(),
                     )
-                    .await?
-                    .snapshot;
-                if !refresh && snap.cursor <= self.cursor {
+                    .await?;
+                let reset = self.cursor < head.unsafe_before || self.cursor < head.minimum - 1;
+                let mut snap = head.snapshot;
+                if reset {
+                    snap.reset = Some(true)
+                }
+                snap.revision = snap
+                    .revision
+                    .saturating_add(*self.changes.borrow_and_update());
+                if !refresh && snap.cursor <= self.cursor && snap.revision <= self.revision {
                     return Ok(None);
                 }
+                self.revision = snap.revision;
                 self.cursor = snap.cursor;
                 change(&snap).map(Some)
             })
@@ -231,6 +263,8 @@ pub(super) async fn open(
     let incremental = q.incremental == "1";
     let mut connection = Connection {
         key,
+        revision: 0,
+        changes: sync.streams.changes(ctx.wid()),
         app,
         sync: sync.clone(),
         ctx,
@@ -247,7 +281,13 @@ pub(super) async fn open(
     };
     {
         let mut map = sync.streams.0.lock().map_err(|_| CoreError::Internal)?;
-        if map.len() >= 512 || map.values().filter(|s| s.session == session).count() >= 16 {
+        if map.len() >= 512
+            || map
+                .values()
+                .filter(|s| s.wid == connection.ctx.wid() && s.session == session)
+                .count()
+                >= 16
+        {
             return Err(CoreError::RateLimited.into());
         }
         map.insert(
@@ -274,7 +314,8 @@ pub(super) async fn open(
         if connection.bot.is_empty() {
             let mut map = sync.streams.0.lock().map_err(|_| CoreError::Internal)?;
             if let Some(sub) = map.get_mut(&key) {
-                sub.bot.clear()
+                sub.bot.clear();
+                sub.conversation.clear()
             }
             while connection.rx.try_recv().is_ok() {}
         }
@@ -283,7 +324,7 @@ pub(super) async fn open(
         Some(h) => h.to_str().ok().and_then(after),
         None => after(&q.after),
     };
-    let initial = tx
+    let mut initial = tx
         .sync_head(
             &connection.app.config()?.core_id,
             &sync.workspace_core_id,
@@ -304,6 +345,10 @@ pub(super) async fn open(
     )
     .await
     .map_err(|_| CoreError::Timeout)??;
+    initial.revision = initial
+        .revision
+        .saturating_add(*connection.changes.borrow_and_update());
+    connection.revision = initial.revision;
     connection.cursor = initial.cursor;
     connection.first = Some(change(&initial)?);
     let body = stream::unfold(Some(connection), |state| async move {
