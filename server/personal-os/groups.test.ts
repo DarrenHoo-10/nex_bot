@@ -758,8 +758,10 @@ it("upgrades 130 to 132 in place, keeps existing groups and dispatches, and roll
   const root = mkdtempSync(path.join(tmpdir(), "nex-group-upgrade-"));
   const key = randomBytes(32), at = Date.now();
   let store = new CoreStore(root, key, "fixture");
-  const versions = () => store.all("SELECT version FROM schema_migrations WHERE version BETWEEN 130 AND 132 ORDER BY version").map(row => row.version);
+  const versions = (db = store.db) => db.prepare("SELECT version FROM schema_migrations WHERE version>=130 ORDER BY version").all().map(row => Number(row.version));
   try {
+    // The fixture rolls back only 131 and 132. Later migration records must survive unchanged.
+    const later = versions().filter(version => version > 132);
     const bot = store.createBot("本地");
     store.insert("native_groups", { id: "g", name: "群", rules: "{}", lead_bot_id: bot, updated_at: at });
     store.insert("group_members", { group_id: "g", bot_id: bot, position: 1 });
@@ -786,23 +788,29 @@ it("upgrades 130 to 132 in place, keeps existing groups and dispatches, and roll
       ALTER TABLE cli_team_mail DROP COLUMN delivery_request_id;
       DELETE FROM schema_migrations WHERE version=131;
       CREATE TABLE group_cli_sessions(leftover TEXT);`);
-    expect(versions()).toEqual([130]);
+    expect(versions()).toEqual([130, ...later]);
     store.close();
     // The failed open keeps its handle, which would lock the folder on Windows.
     const exec = vi.spyOn(DatabaseSync.prototype, "exec");
-    expect(() => new CoreStore(root, key, "fixture")).toThrow(/group_cli_sessions/);
-    const failed = exec.mock.contexts[0] as DatabaseSync;
-    exec.mockRestore();
-    failed.close();
+    try {
+      expect(() => new CoreStore(root, key, "fixture")).toThrow(/group_cli_sessions/);
+    } finally {
+      const failed = exec.mock.contexts[0] as DatabaseSync | undefined;
+      exec.mockRestore();
+      if (failed?.isOpen) failed.close();
+    }
     const raw = new DatabaseSync(path.join(root, "core.db"));
-    expect(raw.prepare("SELECT max(version) v FROM schema_migrations").get()?.v).toBe(131);
-    expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE name='group_conversations'").get()).toBeUndefined();
-    expect(raw.prepare("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='dispatch_consent'").get()).toBeUndefined();
-    raw.exec("DROP TABLE group_cli_sessions");
-    raw.close();
+    try {
+      expect(versions(raw)).toEqual([130, 131, ...later]);
+      expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE name='group_conversations'").get()).toBeUndefined();
+      expect(raw.prepare("SELECT 1 FROM pragma_table_info('native_groups') WHERE name='dispatch_consent'").get()).toBeUndefined();
+      raw.exec("DROP TABLE group_cli_sessions");
+    } finally {
+      raw.close();
+    }
 
     store = new CoreStore(root, key, "fixture");
-    expect(versions()).toEqual([130, 131, 132]);
+    expect(versions()).toEqual([130, 131, 132, ...later]);
     const applied = store.all("SELECT * FROM schema_migrations ORDER BY version");
     expect(store.get("SELECT name,lead_bot_id,dispatch_consent FROM native_groups")).toEqual({ name: "群", lead_bot_id: bot, dispatch_consent: null });
     expect(store.get("SELECT content FROM group_messages")?.content).toBe("旧问题");

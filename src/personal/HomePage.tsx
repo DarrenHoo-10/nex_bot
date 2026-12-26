@@ -74,7 +74,7 @@ function clientOptions({ windows, mac }: ClientDownloads): ClientOption[] {
   const portable = windows?.name?.endsWith("-Client-Portable.exe");
   return [
     { id: "windows", name: "Windows", extension: "EXE", format: portable ? "x64 便携版" : "x64 安装版",
-      note: "安装包尚无发布者签名", install: portable ? "直接运行 EXE，无需安装。" : "运行安装向导，升级时沿用原安装目录。" },
+      note: "安装包尚无发布者签名", install: portable ? "直接运行 EXE，无需安装。" : "运行安装向导，升级时沿用原安装目录。旧版若提示更新已延后，请在任务结束后重试。" },
     { id: "mac", name: "Mac", extension: "DMG", format: "Apple 芯片 · macOS 14+",
       note: mac?.notarized ? "已通过 Apple 公证" : "临时签名，尚未公证", install: "打开 DMG，将 NexBot 拖入「应用程序」。升级时请先退出 NexBot，再替换旧版。" },
     { id: "android", name: "Android", extension: "APK", format: "Android 8.0+", note: "安装包使用测试签名",

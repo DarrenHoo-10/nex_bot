@@ -1666,6 +1666,9 @@ CREATE TABLE personal_connector_deliveries (
     const duplicate = this.get("SELECT display_name FROM model_connections WHERE provider_id=? AND endpoint=? AND status!='revoked' AND id!=?", value.provider, value.endpoint, existing?.id ?? "");
     if (duplicate) throw new Error(`「${duplicate.display_name}」已使用相同的 API 格式和地址`);
     const secret = typeof value.apiKey === "string" && value.apiKey.trim() ? text(value.apiKey.trim(), 8192) : undefined;
+    if (!secret && existing?.credential_ref && existing.endpoint !== value.endpoint) {
+      throw new Error("更换服务地址后请重新填写 API Key");
+    }
     const fresh = !this.defaultConnection();
     // The first provider keeps the legacy id and key slot, so older clients and code paths still find it.
     const connectionId = existing ? String(existing.id) : fresh ? "default" : id();

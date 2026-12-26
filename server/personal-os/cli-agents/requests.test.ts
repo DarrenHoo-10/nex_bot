@@ -29,6 +29,22 @@ async function until<T>(read: () => T | undefined | null | false, what = "condit
   }
 }
 
+async function startFixtureCore(root: string, key: Buffer) {
+  for (let attempt = 1; ; attempt++) {
+    const app = await createPersonalApp({ dir: root, key, token: OWNER, identity: false, memoryRuntime: false, hostDevice: false, cliAgents: { graceMs: 0 } });
+    try {
+      // Windows can assign a port blocked by Fetch. Probe before pairing so no business call is retried.
+      const probe = await fetch(app.origin + "/health", { signal: AbortSignal.timeout(5000) });
+      await probe.arrayBuffer();
+      if (!probe.ok) throw new Error(`Fixture health check failed (${probe.status})`);
+      return app;
+    } catch (error) {
+      await app.close();
+      if (attempt >= 8 || !(error instanceof Error && error.cause instanceof Error && error.cause.message === "bad port")) throw error;
+    }
+  }
+}
+
 async function fixture(persist?: { root: string; key: Buffer }) {
   const root = persist?.root ?? mkdtempSync(path.join(os.tmpdir(), "nex-cli-req-"));
   const key = persist?.key ?? randomBytes(32);
@@ -38,7 +54,7 @@ async function fixture(persist?: { root: string; key: Buffer }) {
       rmSync(root, { recursive: true, force: true });
     });
   }
-  const app = await createPersonalApp({ dir: root, key, token: OWNER, identity: false, memoryRuntime: false, hostDevice: false, cliAgents: { graceMs: 0 } });
+  const app = await startFixtureCore(root, key);
   let closed = false;
   const close = async () => {
     if (closed) return;

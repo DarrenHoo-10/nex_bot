@@ -2009,10 +2009,11 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     await daemon.start();
 
     expect(await ctrl1.ensureConnected({ spawnIfNeeded: false })).not.toBeNull();
-    await ctrl1.setSession(
+    const attachResult = await ctrl1.setSession(
       { origin: "https://core.example.com", name: "PC", token: "tok-live", coreId: "c1", sessionId: "s-live", expiresAt: Date.now() + 3_600_000 },
       { interactive: true, isNewLogin: true },
     );
+    expect(attachResult).toMatchObject({ accepted: true });
     await waitUntil(() => ctrl1.state()?.deviceId === "dev-live", 3_000, "s241 initial attach");
     const pidBefore = ctrl1.state()?.daemonPid;
     const seqBefore = ctrl1.state()?.commandSeq;
@@ -3877,8 +3878,9 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
         if (route === "/api/devices/revoke") {
           const cred = String((body as { expectedCredentialId?: string })?.expectedCredentialId ?? "");
           if (sameRevokeStage === 0) return { revoked: false, reason: "offline" };
-          if (sameRevokeStage === 1 && cred === "cred-same-1") {
-            sameRevokeStage = 2;
+          // The first retry revokes the on-disk binding. Append after the
+          // pending-revoke flush itself has captured its snapshot.
+          if (cred === "cred-same-1" && ++sameRevokeStage === 3) {
             sameEntered();
             await sameGate;
           }
@@ -5853,7 +5855,7 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
       token: "tok-B-live",
     };
     const applier = createAuthoritativeSessionApplier({
-      initialVersion: { loginGeneration: 2, tokenVersion: 1 },
+      initialVersion: { loginGeneration: 1, tokenVersion: 1 },
       setSessionCookie: (cookieOrigin, token) => {
         cookieWrites.push({ origin: cookieOrigin, token });
       },
@@ -5927,7 +5929,8 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(ctrl.sessionSnapshot()).toEqual(snapBeforeRejections);
 
     // 2. Direct applier cross-origin check with A's `expectedIdentity` MUST reject with `identity_mismatch`!
-    const crossOriginAttempt = await applier.apply(lateA.session as Record<string, unknown>, {
+    expect(lateA.session).toEqual(snapBeforeRejections);
+    const crossOriginAttempt = await applier.apply(snapBeforeRejections, {
       expectedIdentity: { origin: "https://core-a.example.com", coreId: "core-A", sessionId: "sess-A" },
     });
     expect(crossOriginAttempt.applied).toBe(false);
@@ -6734,7 +6737,7 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
           launchId: null,
           scopeKey,
         });
-        const busyKey = `${scopeEpoch}\0claude:nat-busy`;
+        const busyKey = `${scopeEpoch}:claude:nat-busy`;
         (liveBridge as unknown as { busyRefs: Set<string> }).busyRefs.add(busyKey);
         return makeTestDeviceNode({
           shutdownBehavior: async () => {
@@ -6820,6 +6823,7 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
         }
         if (route === "/api/state") return { sync: { coreId: "ws-1" }, devices: [] };
         if (route === "/api/devices") return { deviceId: "dev-1", token: "dt-1", credentialId: "cred-1" };
+        if (route.startsWith("/api/devices/binding")) return { status: "bound", credentialId: "cred-1" };
         if (route === "/api/auth/refresh") {
           refreshNum += 1;
           return {
@@ -6879,9 +6883,12 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(rejectedScope.loginGeneration).toBe(2);
     expect(rejectedScope.tokenVersion).toBe(1);
 
+    expect(daemon.getSessionSnapshot()).toMatchObject({ state: "active", sessionId: "sess-B", loginGeneration: 2, tokenVersion: 1 });
     await daemon.releaseAndClose();
 
     // Restart Daemon -> MUST restore Account B/V1 cleanly!
+    const persistedSession = JSON.parse(safeStorage.decryptString(readFileSync(path.join(profileDir, "daemon", "session.bin"))));
+    expect(persistedSession).toMatchObject({ version: 1, sessionId: "sess-B", loginGeneration: 2, tokenVersion: 1 });
     const daemonRestart = new NexBotDesktopDaemon({
       profileDir,
       safeStorage,
@@ -7689,6 +7696,7 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     writeFileSync(
       path.join(dirSuperseded, "daemon", "session.bin"),
       safeStorage.encryptString(JSON.stringify({
+        version: 1,
         origin: "https://core.example.com",
         coreId: "core-1",
         sessionId: "sess-1",
@@ -7750,6 +7758,7 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     writeFileSync(
       normSessionPath,
       safeStorage.encryptString(JSON.stringify({
+        version: 1,
         origin: "https://core.example.com",
         coreId: "core-2",
         sessionId: "sess-2",
@@ -8124,7 +8133,7 @@ describe("Native collaboration runtime option wiring", () => {
         }),
       ),
     );
-    writeFileSync(path.join(wsDir, "key.bin"), safeStorage.encryptString(randomBytes(32).toString("base64")));
+    writeFileSync(path.join(wsDir, "key.bin"), safeStorage.encryptString(JSON.stringify(randomBytes(32).toString("base64"))));
 
     let online = false;
     const mockEnv: NodeJS.ProcessEnv = { NEX_TEST_PATH: "/mock/offline" };

@@ -181,6 +181,23 @@ describe("Model and long-term memory settings", () => {
 });
 
 describe("设置 → 模型: providers", () => {
+  it("remasks a draft when leaving providers and drops it before switching endpoints", async () => {
+    const providers = [connection()];
+    await mount(providers);
+    await act(async () => container.querySelector<HTMLButtonElement>(".provider-form .cred-edit")!.click());
+    const key = container.querySelector<HTMLInputElement>(".provider-form .preferences-secret-input input")!;
+    await type(key, "synthetic-draft");
+    await act(async () => button("显示 API Key").click());
+    expect(key.type).toBe("text");
+    await act(async () => root.render(createElement(ProviderSettings, { state: { connections: providers } as unknown as State, refresh, active: false })));
+    await mount(providers);
+    expect(key.type).toBe("password");
+    expect(key.value).toBe("synthetic-draft");
+    await type(container.querySelector<HTMLInputElement>(".provider-form input[type=url]")!, "https://other.example.test/v1");
+    expect(key.value).toBe("");
+    expect(key.required).toBe(true);
+  });
+
   it("lists providers, shows the chosen one and adds a new one", async () => {
     await mount([connection(), second]);
     expect([...container.querySelectorAll(".provider-list button")].map(item => item.textContent)).toEqual(["CPA默认", "智谱", "添加供应商"]);

@@ -3,14 +3,44 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync, mkdirSync
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { WebSocket } from "ws";
 import { pathToFileURL } from "node:url";
 import { startFakeIdentity } from "../server/personal-os/testing/fake-identity.ts";
 import { startFakeModel } from "../server/runtime/pi/p0/fake-model.ts";
 
-const root = mkdtempSync(path.join(os.tmpdir(), "nex-shell-login-fixture-")), profile = path.join(root, "profile"), readyFile = path.join(root, "ready.json");
-const provider = await startFakeIdentity(), catalogModel = await startFakeModel(), instances = [], cases = [], key = randomBytes(32);
+const root = mkdtempSync(path.join(os.tmpdir(), "nex-login-")), profile = path.join(root, "profile"), readyFile = path.join(root, "ready.json");
+const appData = path.join(root, "AppData", "Roaming"), localAppData = path.join(root, "AppData", "Local");
+mkdirSync(appData, { recursive: true });
+mkdirSync(localAppData, { recursive: true });
+const screenshots = path.resolve(process.env.NEX_SHELL_SMOKE_SCREENSHOTS || "release");
+async function capture(instance, folder, file) {
+  const dir = path.join(screenshots, folder);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, file), Buffer.from((await instance.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
+}
+function stopFixtureRuntimes() {
+  // Detached Windows executors survive a GUI restart. Only this run's two
+  // private NexBot runtime directories can contain processes we own.
+  if (process.platform !== "win32") return;
+  const command = `
+    $ErrorActionPreference = 'Stop'
+    $roots = @($env:NEX_SMOKE_TEMP, $env:NEX_SMOKE_LOCAL)
+    $processes = Get-Process -Name node,herdr-core,nexbot-win-ipc,nex-computer-preview -ErrorAction SilentlyContinue
+    foreach ($proc in $processes) {
+      $exe = $proc.Path
+      if (!$exe -or !($roots | Where-Object { $exe.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) })) { continue }
+      if (!$proc.HasExited) { $proc.Kill() }
+      if (!$proc.WaitForExit(5000)) { throw 'Fixture runtime did not stop' }
+    }
+  `;
+  const runtime = dir => path.join(dir, "NexBotClient", "runtime") + path.sep;
+  execFileSync(path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", command],
+    { env: { ...process.env, NEX_SMOKE_TEMP: runtime(root), NEX_SMOKE_LOCAL: runtime(localAppData) }, windowsHide: true, timeout: 20_000 });
+}
+const provider = await startFakeIdentity(), catalogModel = await startFakeModel(), instances = [], cases = [], failures = [], key = randomBytes(32);
+const endpoint = catalogModel.origin + "/v1";
 const accountWorkspaces = process.argv.includes("--account-workspaces");
 const bundle = await import(pathToFileURL(path.resolve(`dist-personal/server/core/${accountWorkspaces ? "workspaces" : "index"}.js`)).href);
 const createPersonalApp = accountWorkspaces ? bundle.createWorkspaceService : bundle.createPersonalApp;
@@ -23,12 +53,19 @@ async function until(check, timeout = 30_000) { const end = Date.now() + timeout
 async function launch() {
   for (const file of [readyFile, path.join(profile, "DevToolsActivePort")]) if (existsSync(file)) rmSync(file);
   const child = spawn(executable ?? path.resolve("dist-personal/electron", process.platform === "darwin" ? "Electron.app/Contents/MacOS/Electron" : "electron.exe"), [...(executable ? [] : [path.resolve("electron/nex-client-main.mjs")]), `--profile=${profile}`, "--remote-debugging-port=0"], {
-    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: os.tmpdir(), TMP: os.tmpdir(), APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, NEX_CLIENT_SMOKE_OUTPUT: readyFile }, stdio: ["ignore", "pipe", "pipe"]
+    // The shell queries login methods before the first form submission.
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root, HOME: root, USERPROFILE: root, APPDATA: appData, LOCALAPPDATA: localAppData, NEX_CLIENT_DEFAULT_ORIGIN: core.origin, NEX_CLIENT_SMOKE_OUTPUT: readyFile }, stdio: ["ignore", "pipe", "pipe"]
   });
   const instance = { child, exited: false, ws: undefined, sequence: 0, replies: new Map(), logs: "" }; instances.push(instance);
-  child.once("exit", () => { instance.exited = true; });
+  // Descendants can inherit the log pipes and outlive the GUI. Stop reading
+  // when our direct child exits so those handles cannot pin the smoke runner.
+  child.once("exit", () => {
+    instance.exited = true;
+    child.stdout.destroy();
+    child.stderr.destroy();
+  });
   child.stdout.on("data", (raw) => { instance.logs = (instance.logs + raw).slice(-4000); }); child.stderr.on("data", (raw) => { instance.logs = (instance.logs + raw).slice(-4000); });
-  await until(() => { if (instance.exited) throw new Error(instance.logs); return existsSync(readyFile) && existsSync(path.join(profile, "DevToolsActivePort")); }, 120_000);
+  await until(() => { if (instance.exited) throw new Error(`Shell exited before ready (${child.exitCode ?? child.signalCode}): ${instance.logs}`); return existsSync(readyFile) && existsSync(path.join(profile, "DevToolsActivePort")); }, 120_000);
   const port = readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0];
   const target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((item) => item.type === "page");
   instance.ws = new WebSocket(target.webSocketDebuggerUrl); await new Promise((resolve) => instance.ws.once("open", resolve));
@@ -41,17 +78,26 @@ async function launch() {
   instance.quit = async () => { await instance.evaluate("void window.nex.quit();true"); await until(() => instance.exited); instance.ws.close(); };
   return instance;
 }
+async function showEmailLogin(instance) {
+  await until(() => instance.evaluate("!!document.querySelector('body.ready #checking[hidden]')"));
+  await instance.evaluate("document.querySelector('#tabs:not([hidden]) [data-method=password][aria-pressed=false]')?.click()");
+  await until(() => instance.evaluate("!!document.querySelector('#connection:not([hidden]) #connect:enabled')?.checkVisibility()"));
+  if (await instance.evaluate("document.querySelector('#origin').value") !== core.origin) throw new Error("Login is not targeting the fixture Core");
+}
 async function login(instance, password, account = "owner@example.test") {
-  await instance.evaluate(`document.querySelector('#name').value='示例电脑';document.querySelector('#origin').value=${JSON.stringify(core.origin)};document.querySelector('#email').value=${JSON.stringify(account)};document.querySelector('#password').value=${JSON.stringify(password)};document.querySelector('#connection').requestSubmit();true`);
+  await showEmailLogin(instance);
+  await instance.evaluate(`document.querySelector('#name').value='示例电脑';document.querySelector('#email').value=${JSON.stringify(account)};document.querySelector('#password').value=${JSON.stringify(password)};document.querySelector('#connect').click();true`);
 }
 try {
   const first = await launch(); await until(() => first.evaluate("!!document.querySelector('#connection')"));
   if (process.argv.includes("--expect-local-ui")) {
-    await until(() => first.evaluate("document.body.classList.contains('ready')"));
+    await showEmailLogin(first);
+    await first.command("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await first.command("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+    await first.command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
     if (await first.evaluate("/后端|高级/.test(document.body.innerText)||document.querySelector('#origin').type!=='hidden'")) throw new Error("Login still exposes connection settings");
-    if (!await first.evaluate("document.querySelector('h1').textContent==='登录 NexBot'&&document.querySelector('#name').type==='hidden'&&document.querySelector('.login-signup').textContent==='没有账号？去注册'&&getComputedStyle(document.querySelector('#connect')).backgroundColor==='rgb(53, 105, 232)'")) throw new Error("Shell login does not match the new design");
-    mkdirSync(path.resolve("release/personal-client-mac"), { recursive: true });
-    writeFileSync(path.resolve("release/personal-client-mac/shell-login.png"), Buffer.from((await first.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
+    if (!await first.evaluate("document.querySelector('h1').textContent==='登录 NexBot'&&document.querySelector('#name').type==='hidden'&&document.querySelector('#signup #register')?.checkVisibility()&&document.querySelector('#signup').textContent==='没有账号？去注册'&&getComputedStyle(document.querySelector('#connect')).backgroundColor==='rgb(53, 105, 232)'")) throw new Error("Shell login does not match the new design");
+    await capture(first, "personal-client-mac", "shell-login.png");
   }
   if (await first.evaluate("!!document.querySelector('.workspace-brand')||typeof window.nex.configureNode!=='undefined'")) throw new Error("Shell exposes business/device state without login");
   if (!await first.evaluate("window.nex.deviceState().then(s=>s.available===false&&!s.deviceId,()=>true)")) throw new Error("Unauthenticated renderer can inspect device state");
@@ -81,7 +127,13 @@ try {
       await until(() => first.evaluate(`document.querySelector('.side-switch [data-tab="${tab}"]')?.getAttribute('aria-pressed')==='true'`));
     };
     await pickMode("NexAgent");
-    await until(() => first.evaluate("[...document.querySelectorAll('.cli-device header strong')].some(el=>el.textContent==='示例电脑')&&!document.querySelector('.cli-link-state')"));
+    // One online computer has no group header. Its name is shown in the new session's directory picker.
+    await until(() => first.evaluate("document.querySelector('.agent-session-groups .cli-empty-action')?.checkVisibility()"));
+    await first.evaluate("document.querySelector('.agent-session-groups .cli-empty-action').click()");
+    await until(() => first.evaluate("document.querySelector('.na-new button[aria-label=工作目录]:enabled')?.checkVisibility()"));
+    await first.evaluate("document.querySelector('.na-new button[aria-label=工作目录]').click()");
+    await until(() => first.evaluate("document.querySelector('.na-dir-menu .na-dir-device span')?.innerText==='示例电脑'&&!document.querySelector('.cli-link-state')"));
+    await first.evaluate("document.querySelector('.na-new button[aria-label=工作目录]').click()");
     await pickMode("NexBot");
     cases.push("nexagent-switch-and-session-stream");
     await first.evaluate("document.querySelector('.workspace-account-settings').click();true");
@@ -98,38 +150,114 @@ try {
       const shot = await first.command("Page.captureScreenshot", { format: "png" });
       writeFileSync(aboutScreenshot, Buffer.from(shot.data, "base64"));
     }
-    await first.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='模型').click();true");
-    await first.evaluate(`(()=>{for(const [name,value] of [['endpoint',${JSON.stringify(catalogModel.origin + '/v1')}],['apiKey','synthetic-catalog-key']]){const el=document.querySelector('input[name='+name+']');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}));}})()`);
-    await first.evaluate("document.querySelector('[aria-label=默认模型]').click()");
-    await first.evaluate("(()=>{const el=document.querySelector('.model-picker-popover input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'fixture-model');el.dispatchEvent(new Event('input',{bubbles:true}));})()");
-    await until(() => first.evaluate("document.querySelector('.model-picker-popover input')?.value==='fixture-model'"));
-    await until(() => first.evaluate("[...document.querySelectorAll('.model-picker-popover [role=option]')].some(el=>el.textContent.includes('fixture-model'))"));
-    await first.evaluate("[...document.querySelectorAll('.model-picker-popover [role=option]')].find(el=>el.textContent.includes('fixture-model')).click()");
-    await until(() => first.evaluate("document.querySelector('input[name=model]')?.value==='fixture-model'&&!document.querySelector('[data-model-settings] button[type=submit]').disabled"));
-    if (!await first.evaluate("document.querySelector('input[name=apiKey]').type==='password'")) throw new Error("Key was not masked by default");
-    await first.evaluate("document.querySelector('button[aria-label=\"显示 API Key\"]').click();true");
-    if (!await first.evaluate("document.querySelector('input[name=apiKey]').type==='text'&&document.querySelector('input[name=apiKey]').value==='synthetic-catalog-key'")) throw new Error("Key reveal failed");
-    await first.evaluate("document.querySelector('button[aria-label=\"隐藏 API Key\"]').click();true");
-    if (!await first.evaluate("document.querySelector('input[name=apiKey]').type==='password'")) throw new Error("Key hide failed");
-    await first.evaluate("document.querySelector('button[aria-label=\"显示 API Key\"]').click();document.querySelector('[data-model-settings] form').requestSubmit();true");
-    await until(() => first.evaluate("!!document.querySelector('.preferences-saved')"));
-    if (!await first.evaluate("document.querySelector('input[name=apiKey]').type==='password'&&document.querySelector('input[name=apiKey]').value==='synthetic-catalog-key'")) throw new Error("Save cleared the entered key or left it exposed");
-    // Simulate the deployed Core that does not yet offer saved-key discovery.
-    await first.evaluate("window.fixtureFetch=window.fetch;window.fetch=(url,options)=>url==='/api/models/list'?Promise.resolve(new Response('{}',{status:404})):window.fixtureFetch(url,options);true");
-    await first.evaluate("[...document.querySelectorAll('[data-model-settings] button')].find(el=>el.textContent==='获取模型列表').click();true");
-    await until(() => first.evaluate("document.querySelector('[data-model-settings] [role=status]')?.textContent.includes('已获取')"));
-    await first.evaluate("document.querySelector('[aria-label=默认模型]').click()");
-    await until(() => first.evaluate("document.querySelector('.model-picker-popover')?.textContent.includes('fixture-reasoning')"));
-    await first.command('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
-    await first.evaluate("window.fetch=window.fixtureFetch;delete window.fixtureFetch;true");
-    await first.evaluate("document.querySelector('button[aria-label=\"显示 API Key\"]').click();[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='知识库').click();true");
-    await first.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='模型').click();true");
-    if (!await first.evaluate("document.querySelector('input[name=apiKey]').type==='password'&&document.querySelector('input[name=apiKey]').value==='synthetic-catalog-key'")) throw new Error("Category navigation exposed or lost the key");
-    await first.evaluate("(()=>{const el=document.querySelector('input[name=endpoint]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'https://other.example.test/v1');el.dispatchEvent(new Event('input',{bubbles:true}));})()");
-    if (!await first.evaluate("document.querySelector('input[name=apiKey]').value===''")) throw new Error("Endpoint change retained another provider's key");
-    cases.push("key-reveal-hide", "save-then-discover-on-older-core", "key-remasked-on-navigation", "key-cleared-for-new-endpoint");
+    const click = async selector => {
+      const element = `document.querySelector(${JSON.stringify(selector)})`;
+      await until(() => first.evaluate(`${element}?.checkVisibility() && !${element}.matches(':disabled') && !${element}.closest('[inert]')`));
+      await first.evaluate(`${element}.click()`);
+    };
+    const fill = async (selector, value) => {
+      await first.evaluate(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await until(() => first.evaluate(`document.querySelector(${JSON.stringify(selector)})?.value === ${JSON.stringify(value)}`));
+    };
+    const openProviders = async () => {
+      await first.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='模型').click()");
+      await click('[data-model-entry="providers"]');
+      await until(() => first.evaluate("document.querySelector('.provider-form')?.checkVisibility()"));
+    };
+    const check = (passed, name, message) => {
+      if (passed) cases.push(name);
+      else { failures.push(message); console.error("Failed:", message); }
+    };
+    await openProviders();
+    // A new workspace opens the add form directly, with the provider list hidden.
+    await until(() => first.evaluate("document.querySelector('.provider-form #name-new')?.checkVisibility()"));
+    await fill("#name-new", "Fixture");
+    await fill("#endpoint-new", endpoint);
+    await fill("#key-new", "synthetic-catalog-key");
+    if (!await first.evaluate("document.querySelector('#key-new').type==='password'")) throw new Error("Key was not masked by default");
+    await click('.provider-form button[aria-label="显示 API Key"]');
+    if (!await first.evaluate("document.querySelector('#key-new').type==='text'&&document.querySelector('#key-new').value==='synthetic-catalog-key'")) throw new Error("Key reveal failed");
+    await click('.provider-form button[aria-label="隐藏 API Key"]');
+    if (!await first.evaluate("document.querySelector('#key-new').type==='password'")) throw new Error("Key hide failed");
+    cases.push("key-reveal-hide");
+    await click('.provider-form button[aria-label="显示 API Key"]');
+    await click('.provider-form button[type=submit]');
+    // A configured provider folds its credentials, discards the plaintext and uses its saved Key.
+    await until(() => first.evaluate("document.querySelector('.provider-form h3')?.textContent==='Fixture' && document.querySelector('.cred-summary .cred-edit')?.checkVisibility()"));
+    if (!await first.evaluate(`document.querySelector('.cred-keys').innerText.includes(${JSON.stringify(endpoint)}) &&
+      document.querySelector('.cred-keys [data-mono]').textContent==='••••••••' &&
+      document.querySelector('.provider-form .preferences-secret-input input').type==='password' &&
+      document.querySelector('.provider-form .preferences-secret-input input').value===''`)) throw new Error("Saved provider credentials were exposed or missing");
+    const picker = ".provider-default button[aria-label=选择此供应商的默认模型]";
+    await until(() => first.evaluate(`document.querySelector('${picker}')?.textContent==='fixture-model' &&
+      !!document.querySelector('.provider-model-name[title=fixture-reasoning]')`));
+    const connectionId = core.store.defaultConnection().id;
+    const saved = core.store.connectionSecret(connectionId);
+    if (saved?.apiKey !== "synthetic-catalog-key" || saved.endpoint !== endpoint) throw new Error("Provider did not retain the exact key and endpoint");
+
+    // Saved credentials stay on Core. A 404 must fail visibly without exposing a
+    // key to the renderer. Only an explicitly supplied key can use the native API.
+    const refreshModels = "[...document.querySelectorAll('.provider-models-actions button')].find(el=>el.textContent==='获取模型').click()";
+    await first.evaluate(`window.fixtureFetch=window.fetch; window.fixtureRequests=[];
+      window.fetch=(url,options)=>{
+        if(url!=='/api/models/list') return window.fixtureFetch(url,options);
+        const body=JSON.parse(options.body);
+        window.fixtureRequests.push(options.method==='POST' && Object.keys(body).length===1 && body.connectionId===${JSON.stringify(connectionId)});
+        return Promise.resolve(new Response('{}',{status:404}));
+      };true`);
+    try {
+      await first.evaluate(refreshModels);
+      await until(() => first.evaluate("document.querySelector('.provider-models [role=alert]')?.innerText.includes('当前服务版本不支持这个功能')"));
+      if (!await first.evaluate(`window.fixtureRequests.length>0 && window.fixtureRequests.every(Boolean) &&
+        document.querySelector('.provider-form .preferences-secret-input input').value==='' &&
+        !document.body.innerText.includes('synthetic-catalog-key') &&
+        fetch('/api/state').then(async r=>r.ok && !(await r.text()).includes('synthetic-catalog-key'))`)) throw new Error("Saved-key discovery leaked credentials or sent more than connectionId");
+      cases.push("saved-key-private-on-core-404");
+      const nativeModels = await first.evaluate(`window.nex.listModels({provider:'openai',endpoint:${JSON.stringify(endpoint)},apiKey:'synthetic-catalog-key'})`);
+      if (!nativeModels.models.includes("fixture-model") || !nativeModels.models.includes("fixture-reasoning")) throw new Error("Native model discovery failed");
+      cases.push("native-model-discovery-in-settings");
+    } finally {
+      await first.evaluate("window.fetch=window.fixtureFetch;delete window.fixtureFetch;delete window.fixtureRequests;true");
+    }
+    await first.evaluate(refreshModels);
+    await until(() => first.evaluate("!document.querySelector('.provider-models [role=alert]') && !document.querySelector('.provider-models-actions button').disabled && !!document.querySelector('.provider-model-name[title=fixture-reasoning]')"));
+    await click(picker);
+    await until(() => first.evaluate("document.querySelector('.provider-default [role=option][title=fixture-reasoning]')?.checkVisibility()"));
+    await first.evaluate("document.querySelector('.provider-default .model-menu').focus()");
+    await first.command("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await until(() => first.evaluate("!document.querySelector('.provider-default .model-menu')"));
+    cases.push("saved-key-model-list-on-current-core");
+
+    // Search is shown above eight models. Add custom IDs only after testing discovery.
+    const models = ["fixture-model", "fixture-reasoning", ...Array.from({ length: 7 }, (_, i) => "custom-" + i)];
+    core.store.saveModelVisibility({ connectionId, models, version: core.store.modelVisibility(connectionId).version });
+    core.changed();
+    await click('.provider-model-row button[aria-label="设为默认模型：fixture-reasoning"]');
+    await until(() => first.evaluate(`document.querySelector('${picker}')?.textContent==='fixture-reasoning'`));
+    await click(picker);
+    await until(() => first.evaluate("document.querySelector('.provider-default .model-menu-search input')?.checkVisibility()"));
+    await fill(".provider-default .model-menu-search input", "fixture-model");
+    await click('.provider-default [role=option][title="fixture-model"]');
+    await until(() => first.evaluate(`document.querySelector('${picker}')?.textContent==='fixture-model' && document.querySelector('.provider-model-row:has(.provider-tag.accent) .provider-model-name')?.textContent==='fixture-model'`));
+    // A saved Key is never sent back to the renderer. Exercise navigation and
+    // endpoint changes with an actual editable replacement draft.
+    await click(".provider-form .cred-edit");
+    const keyField = ".provider-form .preferences-secret-input input";
+    await fill(keyField, "synthetic-replacement-key");
+    await click('.provider-form button[aria-label="显示 API Key"]');
+    await first.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='知识库').click()");
+    await until(() => first.evaluate("document.querySelector('.preferences-panel:not([hidden])')?.getAttribute('aria-label')==='知识库'"));
+    await openProviders();
+    const draft = await first.evaluate(`(() => { const el=document.querySelector('${keyField}'); return { masked:el.type==='password', retained:el.value==='synthetic-replacement-key' }; })()`);
+    check(draft.masked && draft.retained, "key-remasked-on-navigation", `Draft after navigation: masked=${draft.masked}, retained=${draft.retained}`);
+    await fill(".provider-form input[type=url]", "https://other.example.test/v1");
+    check(await first.evaluate(`document.querySelector('${keyField}').value===''`),
+      "key-cleared-for-new-endpoint", "Endpoint change retained another provider's key");
     if (await first.evaluate("/个人工作空间|系统信息|高级设置|后端连接/.test(document.body.innerText)")) throw new Error("Removed descriptions remain visible");
-    cases.push("native-model-discovery-in-settings");
   }
   const persisted = savedFiles();
   if (persisted.length === 0 || persisted.some((file) => readFileSync(file).includes(Buffer.from(" synthetic password ")))) throw new Error("Shell persisted a password");
@@ -156,22 +284,20 @@ try {
   await until(() => second.evaluate("document.querySelector('.nb-client-list')?.textContent.includes('示例笔记本')"));
   if (!await second.evaluate("(()=>{const rows=[...document.querySelectorAll('.nb-client-row')];const mac=rows.find(r=>r.textContent.includes('示例 Mac')),book=rows.find(r=>r.textContent.includes('示例笔记本'));const current=[...document.querySelectorAll('.nb-dev-tag.is-brand')].filter(t=>t.textContent==='本机'||t.textContent==='当前设备').length;return rows.length===1&&!mac&&!!book&&book.textContent.includes('在线')&&current===1})()")) throw new Error("Login device list/presence/current marker mismatch");
   cases.push("login-device-list-presence-without-executor-records");
-  mkdirSync(path.resolve("release/client-executor-verification"), { recursive: true });
   await second.evaluate("document.activeElement?.blur();new Promise(resolve=>setTimeout(resolve,250))");
-  writeFileSync(path.resolve("release/client-executor-verification/devices-local-light.png"), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await capture(second, "client-executor-verification", "devices-local-light.png");
   cases.push("local-device-settings-visible");
   for (const [name, file] of [["账号与登录设备", "settings-account-light.png"], ["模型", "settings-model-light.png"]]) {
     await second.evaluate(`[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent===${JSON.stringify(name)}).click();true`);
     await until(() => second.evaluate(`document.querySelector('.preferences-panel:not([hidden])')?.getAttribute('aria-label')===${JSON.stringify(name)}`));
     if (await second.evaluate("/管理你的账号|管理个人身份|NexorAI 账号 · 已认证|移除不再使用|选择助手使用|通常以|密钥将加密|让助手在后续|将记忆来源|填写后端能够|模型调用与费用/.test(document.querySelector('.preferences-panel:not([hidden])').textContent)")) throw new Error("Removed settings copy remains");
     await second.evaluate("document.activeElement?.blur();new Promise(resolve=>setTimeout(resolve,250))");
-    writeFileSync(path.resolve("release/client-executor-verification", file), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
+    await capture(second, "client-executor-verification", file);
   }
   cases.push("minimal-settings-copy");
   await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='知识库').click();true");
   await until(() => second.evaluate("!!document.querySelector('input[name=personalMemoryEnabled]:not(:disabled)')"));
-  mkdirSync(path.resolve("release/personal-client-mac"), { recursive: true });
-  writeFileSync(path.resolve("release/personal-client-mac/shell-settings.png"), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await capture(second, "personal-client-mac", "shell-settings.png");
   await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='账号与登录设备').click();true");
   await second.evaluate("[...document.querySelectorAll('button')].find(button=>button.textContent==='退出登录').click();true");
   await until(() => second.evaluate("!!document.querySelector('.account-logout-modal[open]')"));
@@ -193,6 +319,9 @@ try {
   // window to expire before simulating the user returning to the revoked session.
   await new Promise(resolve => setTimeout(resolve, 61_000));
   await third.command("Page.bringToFront");
+  // A fully occluded Windows session can still report hidden after bringToFront.
+  await third.command("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await until(() => third.evaluate("document.visibilityState==='visible'"));
   await third.evaluate("document.dispatchEvent(new Event('visibilitychange'))").catch(error => { if (!/Inspected target navigated|Execution context was destroyed/.test(error.message)) throw error; });
   await until(() => third.evaluate("!!document.querySelector('#connection')&&document.querySelector('h1').textContent==='登录 NexBot'"));
   if (third.webLoginFrames || savedFiles().length > 0) throw new Error("Expired session showed web login or kept saved login");
@@ -212,14 +341,19 @@ try {
     await until(() => fifth.evaluate("window.nex.deviceState().then(s=>s.connected)"));
     if ((await fifth.evaluate("window.nex.deviceState()")).deviceId === firstDeviceId) throw new Error("Device binding leaked across accounts");
     if (await fifth.evaluate("document.querySelector('.contact-groups').textContent.includes('独立后端联系人')")) throw new Error("New account inherited previous owner's contacts");
-    await fifth.evaluate("fetch('/api/bots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'第二账号私有联系人'})}).then(r=>r.json())");
+    // The workspace defers live updates while the Windows window is occluded.
+    await fifth.command("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await until(() => fifth.evaluate("document.visibilityState==='visible'"));
+    await fifth.evaluate("fetch('/api/bots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'第二账号私有联系人'})}).then(r=>{if(!r.ok)throw new Error('Fixture bot creation failed: '+r.status);return r.json()})");
     await until(() => fifth.evaluate("document.querySelector('.contact-groups').textContent.includes('第二账号私有联系人')"));
     await fifth.quit();
     const sixth = await launch();
     await until(() => sixth.evaluate("document.querySelector('.contact-groups')?.textContent.includes('第二账号私有联系人')"));
     await sixth.evaluate("document.querySelector('.workspace-account-settings').click();true");
-    await until(() => sixth.evaluate("[...document.querySelectorAll('button')].some(button=>button.textContent==='退出登录')"));
-    await sixth.evaluate("[...document.querySelectorAll('button')].find(button=>button.textContent==='退出登录').click();true");
+    await until(() => sixth.evaluate("!!document.querySelector('.preferences-nav')"));
+    await sixth.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='账号与登录设备').click()");
+    await until(() => sixth.evaluate("document.querySelector('.preferences-account .ds-account-actions button')?.checkVisibility()"));
+    await sixth.evaluate("[...document.querySelectorAll('.preferences-account button')].find(button=>button.textContent==='退出登录').click()");
     await until(() => sixth.evaluate("!!document.querySelector('.account-logout-modal[open]')"));
     await sixth.evaluate("document.querySelector('.account-logout-modal .primary').click();true");
     await until(() => sixth.evaluate("!!document.querySelector('#connection')"));
@@ -229,8 +363,23 @@ try {
     await sixth.quit();
     cases.push("new-account-empty-workspace", "second-account-restart", "account-switch-isolation", "legacy-owner-contacts-preserved");
   }
-  console.log(JSON.stringify({ passed: true, cases, packaged: !!executable, accountWorkspaces }));
-} catch (error) { console.error("Completed shell checks:", cases, "instances:", instances.length, (instances.at(-1) ?? {}).logs ?? "(no logs)"); throw error; } finally {
+  if (failures.length) throw new Error(failures.join(" | "));
+} catch (error) {
+  console.error("Completed shell checks:", cases, "instances:", instances.length);
+  throw error;
+} finally {
   for (const instance of instances) { instance.ws?.close(); if (!instance.exited) { instance.child.kill("SIGTERM"); await until(() => instance.exited).catch(() => instance.child.kill("SIGKILL")); } }
-  await core.close(); await provider.close(); await catalogModel.close(); try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { console.warn("Owned fixture retained for cleanup:", root); }
+  await core.close();
+  await provider.close();
+  await catalogModel.close();
+  stopFixtureRuntimes();
+  removeFixtureDirectory();
 }
+function removeFixtureDirectory() {
+  try { rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 200 }); }
+  catch (error) {
+    if (!["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(error.code)) throw error;
+    console.warn("Locked fixture retained:", root, error.code);
+  }
+}
+console.log(JSON.stringify({ passed: true, cases, packaged: !!executable, accountWorkspaces }));
