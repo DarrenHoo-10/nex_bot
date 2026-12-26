@@ -205,7 +205,7 @@ impl PgWrite {
         let digest = hash(&serde_json::to_string(snapshot).map_err(|_| CoreError::Invalid)?);
         let prior: Option<(String, i64)> = get!(
             self,
-            "SELECT digest,through FROM app.runtime_receipt WHERE run_id=$1 AND request_id=$2",
+            "SELECT digest,through FROM app.runtime_receipt WHERE run_id=$1 AND kind='checkpoint' AND request_id=$2",
             &run.id,
             key
         );

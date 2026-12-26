@@ -90,6 +90,17 @@ impl TaskModels<PgWrite> for Fake {
     }
 }
 #[allow(unused_variables)]
+impl ToolResultMask<PgWrite> for Fake {
+    fn mask_result<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        result: &'a mut ToolResult,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+#[allow(unused_variables)]
 impl Dependencies<PgWrite> for Fake {
     fn run_options<'a>(
         &'a self,
@@ -173,14 +184,6 @@ impl Dependencies<PgWrite> for Fake {
     }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
         Box::pin(async move { Ok(Dispatch::Unknown) })
-    }
-    fn mask_result<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        id: &'a str,
-        result: &'a mut ToolResult,
-    ) -> Pending<'a, ()> {
-        Box::pin(async move { Ok(()) })
     }
     fn media<'a>(
         &'a self,
@@ -304,7 +307,7 @@ async fn real_supervisor_and_database_commit_before_finish() {
 async fn usage_is_single_and_superseded_generation_cannot_commit() {
     isolated(|db| async move {
         let d = driver(&db).await;
-        let (run, _) = d.claim(false).await;
+        let (run, start) = d.claim(false).await;
         let mut tx = d.tx().await;
         assert!(tx.claim_run(false, &Fake).await.unwrap().is_none());
         let permit = tx
@@ -331,10 +334,78 @@ async fn usage_is_single_and_superseded_generation_cannot_commit() {
             cache_write: 2,
             estimated_tokens: None,
         };
+        let receipt = UsageReceipt {
+            run: &run,
+            usage: &usage,
+        };
+        assert_eq!(
+            d.store
+                .register_result(&d.ctx, &d.fence, &receipt)
+                .await
+                .unwrap(),
+            run.through
+        );
+        // A later runner checkpoint is free to use the same opaque ID.
+        // Replaying Usage must still return its original ACK, not that new tip.
+        let mut snapshot = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .load_run(&run, start)
+            .await
+            .unwrap()
+            .history;
+        snapshot.events = vec![SessionEvent {
+            conversation_id: run.conversation.clone(),
+            event_id: "after-usage".into(),
+            parent_id: Some(snapshot.checkpoint.branch_head.clone()),
+            schema_version: 1,
+            seq: 1,
+            created_ms: now(),
+            source_ref: None,
+            event: Event::Assistant {
+                content: vec![Content::Text { text: "ok".into() }],
+            },
+        }];
+        snapshot.checkpoint.through = 1;
+        snapshot.checkpoint.branch_head = "after-usage".into();
         let mut tx = d.tx().await;
-        tx.usage(&run, &usage).await.unwrap();
-        tx.usage(&run, &usage).await.unwrap();
+        assert_eq!(
+            tx.checkpoint_run(&run, &usage.invoke_id, &mut snapshot, &Fake)
+                .await
+                .unwrap(),
+            1
+        );
         tx.commit().await.unwrap();
+        assert_eq!(
+            d.store
+                .register_result(&d.ctx, &d.fence, &receipt)
+                .await
+                .unwrap(),
+            run.through
+        );
+        let mut other = usage.clone();
+        other.estimated_tokens = Some(100);
+        assert_eq!(
+            d.store
+                .register_result(
+                    &d.ctx,
+                    &d.fence,
+                    &UsageReceipt {
+                        run: &run,
+                        usage: &other
+                    }
+                )
+                .await,
+            Err(CoreError::InputMismatch)
+        );
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.runtime_receipt WHERE kind='usage'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(receipts, 1);
         let sum: i64 = sqlx::query_scalar(
             "SELECT sum(input_tokens+output_tokens)::bigint FROM app.model_invocations",
         )
@@ -550,9 +621,9 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         let mut tx=d.tx().await;
         let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
-        let mut tx=d.tx().await;
-        tx.settle_tool_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await.unwrap();
-        tx.commit().await.unwrap();
+        let prior=ToolReceipt{attempt:&attempt,operation:&op,result:&Dispatch::NotExecuted,mask:&Fake};
+        d.store.register_result(&d.ctx,&d.fence,&prior).await.unwrap();
+        d.store.register_result(&d.ctx,&d.fence,&prior).await.unwrap();
         tokio::time::sleep(Duration::from_millis(1050)).await;
         let mut tx=d.tx().await;
         tx.lock_workflow().await.unwrap();
@@ -562,6 +633,7 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         let mut tx=d.tx().await;
         let op=tx.begin_effect(&second,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&prior).await,Err(CoreError::StaleFence));
         let mut tx=d.tx().await;
         tx.settle_tool_effect(&second,&op,Dispatch::Delivered(ToolResult{call_id:"call".into(),outcome:ToolOutcome::Succeeded,result:json!({"ok":true}),media:vec![]}),&Fake).await.unwrap();
         assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap(),0);
@@ -1287,11 +1359,24 @@ async fn real_pi_does_not_receive_forwarded_topic_while_erasure_is_pending() {
             }
         }));
         let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
-        let outcome=d.run_one(&run,start).await;
+        // Mirror the host renewal loop during the real Node cold start.
+        // There is still exactly one run, one permit and one model request.
+        let mut tick=tokio::time::interval(Duration::from_secs(3));
+        let work=d.run_one(&run,start);
+        tokio::pin!(work);
+        let outcome=loop {
+            tokio::select! {
+                result=&mut work=>break result,
+                _=tick.tick()=>d.store.renew(&d.ctx,&d.fence).await.unwrap(),
+            }
+        };
         server.abort();
         let request=requests.try_recv().unwrap_or_else(|_|panic!("real Pi did not reach local model, outcome {outcome:?}"));
+        assert!(requests.try_recv().is_err());
         assert!(!request.contains("WITHDRAWN-PI"));
         assert!(request.contains("NEW-QUESTION"));
         assert_eq!(outcome.unwrap(),RunOutcome::Completed);
     }).await;
 }
+
+mod registration;

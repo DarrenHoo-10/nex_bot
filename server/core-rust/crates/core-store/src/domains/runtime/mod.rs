@@ -42,6 +42,8 @@ macro_rules! val {
 
 mod batch;
 mod effects;
+mod registration;
+pub use registration::{ToolReceipt, UsageReceipt};
 mod history;
 mod lifecycle;
 pub use effects::Reply;
@@ -332,19 +334,8 @@ impl PgWrite {
             expires_at: permit.expires_at,
         })
     }
-    pub async fn usage(&mut self, run: &Run, u: &Usage) -> Result<()> {
-        self.assert_run(run).await?;
-        let status = match u.status {
-            ModelStatus::Succeeded => "succeeded",
-            ModelStatus::Failed => "failed",
-            ModelStatus::Cancelled => "cancelled",
-        };
-        if exec!(self,"UPDATE app.model_invocations SET input_tokens=$3,output_tokens=$4,cache_read=$5,cache_write=$6,status=$7,usage_known=1,finished_at=coalesce(finished_at,$8)
-          WHERE run_id=$1 AND id=$2 AND purpose=$9 AND (status='in_flight' OR (status=$7 AND input_tokens=$3 AND output_tokens=$4 AND cache_read=$5 AND cache_write=$6 AND usage_known=1))",
-          &run.id,&u.invoke_id,number(u.input_tokens)?,number(u.output_tokens)?,number(u.cache_read)?,number(u.cache_write)?,status,now(),if u.purpose==Purpose::Answer{"answer"}else{"compact"})!=1{
-            return Err(CoreError::Conflict)
-        }
-        Ok(())
+    pub async fn usage(&mut self, run: &Run, usage: &Usage) -> Result<()> {
+        self.record_usage(run, usage).await.map(|_| ())
     }
 }
 pub mod bridge;

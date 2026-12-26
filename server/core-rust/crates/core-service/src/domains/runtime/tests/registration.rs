@@ -1,0 +1,123 @@
+use super::*;
+use core_store::postgres::Attempt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+async fn sending(d: &Driver) -> (Run, Attempt, Operation) {
+    let (run, intent) = proposal(d, "device.wake").await;
+    let mut tx = d.tx().await;
+    tx.propose(&run, &intent, &Fake).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = d.tx().await;
+    tx.lock_workflow().await.unwrap();
+    let attempt = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
+    let op = tx.begin_effect(&attempt, &Fake).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    (run, attempt, op)
+}
+
+fn observed(value: &str) -> Dispatch {
+    Dispatch::Delivered(ToolResult {
+        call_id: "call".into(),
+        outcome: ToolOutcome::Succeeded,
+        result: json!({"value":value}),
+        media: vec![],
+    })
+}
+
+// Both observations redact to the same value. Retrying must start with
+// the pristine input and must not repeat any committed business change.
+struct Filter {
+    failures: usize,
+    calls: AtomicUsize,
+}
+impl ToolResultMask<PgWrite> for Filter {
+    fn mask_result<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        result: &'a mut ToolResult,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            assert_eq!(result.result["value"], "synthetic");
+            result.result = json!({"masked":true});
+            tx.audit_run("fixture.mask", "tool_call", id, json!({}))
+                .await?;
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.failures {
+                return Err(CoreError::Busy);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn tool_busy_and_lost_ack_preserve_one_mask_delivery_and_receipt() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (_,attempt,op)=sending(&d).await;
+        let filter=Filter{failures:2,calls:AtomicUsize::new(0)};
+        let result=observed("synthetic");
+        let receipt=ToolReceipt{attempt:&attempt,operation:&op,result:&result,mask:&filter};
+        // Ignore the successful response, then register the same attempt again.
+        d.store.register_result(&d.ctx,&d.fence,&receipt).await.unwrap();
+        d.store.register_result(&d.ctx,&d.fence,&receipt).await.unwrap();
+        let other=observed("changed");
+        let changed=ToolReceipt{result:&other,..receipt};
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&changed).await,Err(CoreError::InputMismatch));
+        assert_eq!(filter.calls.load(Ordering::SeqCst),3);
+        let ok:bool=sqlx::query_scalar("SELECT (SELECT state='sent' AND attempts=1 AND receipt_ref='call' FROM app.outbox)
+            AND (SELECT status='succeeded' AND result_json::jsonb='{\"masked\":true}' FROM app.tool_calls)
+            AND (SELECT count(*)=1 FROM app.runtime_deliveries)
+            AND (SELECT count(*)=1 FROM app.runtime_receipt WHERE kind='tool')
+            AND (SELECT count(*)=1 FROM app.audit_records WHERE action='fixture.mask')
+            AND (SELECT count(*)=1 FROM app.audit_records WHERE action='tool.receipt')
+            AND (SELECT count(*)=1 FROM app.audit_records WHERE action='tool.dispatch')")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(ok);
+    }).await;
+}
+
+#[tokio::test]
+async fn registration_exhaustion_keeps_sending_for_recovery_without_reissuing() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        let (_,attempt,op)=sending(&d).await;
+        let filter=Filter{failures:4,calls:AtomicUsize::new(0)};
+        let result=observed("synthetic");
+        let receipt=ToolReceipt{attempt:&attempt,operation:&op,result:&result,mask:&filter};
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&receipt).await,Err(CoreError::UnknownEffect));
+        assert_eq!(filter.calls.load(Ordering::SeqCst),4);
+        let pending:bool=sqlx::query_scalar("SELECT (SELECT state='sending' AND attempts=1 FROM app.outbox)
+            AND (SELECT status='executing' AND result_json IS NULL FROM app.tool_calls)
+            AND NOT EXISTS(SELECT FROM app.runtime_deliveries)
+            AND NOT EXISTS(SELECT FROM app.runtime_receipt WHERE kind='tool')
+            AND NOT EXISTS(SELECT FROM app.audit_records WHERE action IN ('fixture.mask','tool.receipt'))")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(pending);
+        // Take over with a new write epoch. The old attempt stays intact
+        // until the normal startup transaction classifies it as unknown.
+        db.phase("RUST_ACTIVE").await;
+        let reopened=db.fresh_store().await;
+        let current=d.ctx.claim(&reopened,&call()).await.unwrap();
+        assert!(current.epoch()>d.fence.epoch());
+        let mut tx=reopened.write(&d.ctx,&current).await.unwrap();
+        tx.recover_runs(&Fake).await.unwrap();
+        assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
+        tx.commit().await.unwrap();
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&receipt).await,Err(CoreError::StaleFence));
+        assert_eq!(reopened.register_result(&d.ctx,&current,&receipt).await,Err(CoreError::StaleFence));
+        let unknown:bool=sqlx::query_scalar("SELECT (SELECT state='unknown' AND attempts=1 FROM app.outbox)
+            AND (SELECT status='unknown' FROM app.tool_calls)
+            AND (SELECT status='needs_reconciliation' FROM app.tasks)").fetch_one(&db.admin).await.unwrap();
+        assert!(unknown);
+    }).await;
+}
+
+#[test]
+fn confirmation_jobs_drain_during_shutdown() {
+    for name in [TOOLS, DISPATCH, MAINTAIN] {
+        let job = JOBS.iter().find(|job| job.name == name).unwrap();
+        assert!(matches!(job.stop,jobs::Stop::Drain(t) if t==crate::http::DRAIN_TIMEOUT));
+    }
+}

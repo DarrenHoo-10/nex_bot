@@ -1,0 +1,157 @@
+//! Only register observations here. Dispatch, model permits and recovery
+//! are separate transactions and must never run in the retry loop.
+use super::*;
+use crate::postgres::registration::{Registration, sealed};
+
+pub struct ToolReceipt<'a> {
+    pub attempt: &'a Attempt,
+    pub operation: &'a Operation,
+    pub result: &'a Dispatch,
+    pub mask: &'a dyn ToolResultMask<PgWrite>,
+}
+
+impl sealed::Sealed for ToolReceipt<'_> {}
+impl Registration for ToolReceipt<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.record_tool(self.attempt, self.operation, self.result, self.mask)
+            .await
+    }
+}
+
+pub struct UsageReceipt<'a> {
+    pub run: &'a Run,
+    pub usage: &'a Usage,
+}
+
+impl sealed::Sealed for UsageReceipt<'_> {}
+impl Registration for UsageReceipt<'_> {
+    type Output = i64;
+    async fn record(&self, tx: &mut PgWrite) -> Result<i64> {
+        tx.record_usage(self.run, self.usage).await
+    }
+}
+
+impl PgWrite {
+    pub(super) async fn record_tool(
+        &mut self,
+        attempt: &Attempt,
+        op: &Operation,
+        result: &Dispatch,
+        mask: &dyn ToolResultMask<PgWrite>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        if attempt.kind != TOOLS
+            || attempt.payload_ref != op.call_id
+            || matches!(result, Dispatch::Delivered(value) if value.call_id!=op.call_id)
+        {
+            return Err(CoreError::Conflict);
+        }
+        // An explicit NotExecuted may have returned the outbox to ready
+        // and cleared its attempt. In that state allow only a proven replay.
+        let (run,sending): (String,bool)=get!(self,"SELECT c.delivery_run,o.state='sending'
+          FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
+          WHERE c.id=$1 AND c.task_id=$2 AND c.argument_hash=$3 AND c.tool_name=$4 AND c.target_id=$5
+            AND o.effect_key=$6 AND o.kind=$7 AND o.payload_ref=c.id AND c.delivery_run IS NOT NULL
+            AND ((o.attempt_id=$8 AND o.claim_epoch=$9) OR (o.state='ready' AND o.attempt_id IS NULL))
+          FOR UPDATE OF c,o",&op.call_id,&op.task,&op.hash,&op.action,&op.target,attempt.key.as_str(),TOOLS,
+          attempt.attempt_id,number(self.fence().epoch())?).ok_or(CoreError::StaleFence)?;
+        let request = attempt.attempt_id.to_string();
+        // Compare the full observation, even when different raw results
+        // would be redacted to the same public text. Persist only a digest.
+        let observation = match result {
+            Dispatch::Delivered(value) => json!(["delivered", value]),
+            Dispatch::NotExecuted => json!(["not_executed"]),
+            Dispatch::Unknown => json!(["unknown"]),
+        };
+        let digest = hash(
+            &json!([
+                attempt.key.as_str(),
+                op.call_id,
+                op.version,
+                op.hash,
+                op.args,
+                observation
+            ])
+            .to_string(),
+        );
+        let prior: Option<(String,)> = get!(
+            self,
+            "SELECT digest FROM app.runtime_receipt
+            WHERE run_id=$1 AND kind='tool' AND request_id=$2",
+            &run,
+            &request
+        );
+        if let Some((saved,)) = prior {
+            return if saved == digest {
+                Ok(())
+            } else {
+                Err(CoreError::InputMismatch)
+            };
+        }
+        if !sending {
+            return Err(CoreError::StaleFence);
+        }
+        let (through,): (i64,) = get!(
+            self,
+            "SELECT l.through FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
+            JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
+            WHERE c.id=$1 AND c.version=$2 AND c.status='executing' AND t.status='running'
+            AND l.owner_epoch=$3 AND l.run_id=$4 AND c.arguments_json::jsonb=$5 FOR UPDATE OF t,l",
+            &op.call_id,
+            op.version,
+            number(self.fence().epoch())?,
+            &run,
+            json!(op.args)
+        )
+        .ok_or(CoreError::StaleFence)?;
+        self.write_tool_outcome(attempt, op, result, mask).await?;
+        exec!(
+            self,
+            "INSERT INTO app.runtime_receipt VALUES(app.current_wid(),$1,$2,$3,$4,'tool')",
+            &run,
+            request,
+            through,
+            digest
+        );
+        Ok(())
+    }
+
+    pub(super) async fn record_usage(&mut self, run: &Run, u: &Usage) -> Result<i64> {
+        let through = self.assert_run(run).await?;
+        let digest = hash(&serde_json::to_string(u).map_err(|_| CoreError::Invalid)?);
+        let prior: Option<(String, i64)> = get!(
+            self,
+            "SELECT digest,through FROM app.runtime_receipt
+            WHERE run_id=$1 AND kind='usage' AND request_id=$2",
+            &run.id,
+            &u.invoke_id
+        );
+        if let Some((saved, original)) = prior {
+            return if digest == saved {
+                Ok(original)
+            } else {
+                Err(CoreError::InputMismatch)
+            };
+        }
+        let status = match u.status {
+            ModelStatus::Succeeded => "succeeded",
+            ModelStatus::Failed => "failed",
+            ModelStatus::Cancelled => "cancelled",
+        };
+        if exec!(self,"UPDATE app.model_invocations SET input_tokens=$3,output_tokens=$4,cache_read=$5,cache_write=$6,status=$7,usage_known=1,finished_at=$8
+          WHERE run_id=$1 AND id=$2 AND purpose=$9 AND status='in_flight'",
+          &run.id,&u.invoke_id,number(u.input_tokens)?,number(u.output_tokens)?,number(u.cache_read)?,number(u.cache_write)?,status,now(),if u.purpose==Purpose::Answer{"answer"}else{"compact"})!=1{
+            return Err(CoreError::Conflict)
+        }
+        exec!(
+            self,
+            "INSERT INTO app.runtime_receipt VALUES(app.current_wid(),$1,$2,$3,$4,'usage')",
+            &run.id,
+            &u.invoke_id,
+            through,
+            digest
+        );
+        Ok(through)
+    }
+}
