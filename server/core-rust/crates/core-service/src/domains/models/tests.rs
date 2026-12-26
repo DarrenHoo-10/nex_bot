@@ -134,6 +134,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Adapters {
     running: AtomicBool,
     denied: AtomicBool,
+    fail_image: AtomicBool,
     reads: AtomicUsize,
     writes: AtomicUsize,
 }
@@ -171,6 +172,29 @@ impl Links<PgWrite, PgRead> for Adapters {
         _: Option<&'a str>,
     ) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
+    }
+    fn save_image<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        operation: &'a str,
+        _: &'a str,
+        _: &'a str,
+        bytes: &'a [u8],
+    ) -> Pending<'a, String> {
+        Box::pin(async move {
+            // A synthetic durable business write in the same transaction.
+            tx.accept_delivery(
+                "image-fixture",
+                operation,
+                core_domain::access::RequestHash::of(bytes),
+                operation,
+            )
+            .await?;
+            if self.fail_image.load(Ordering::Relaxed) {
+                return Err(CoreError::Busy);
+            }
+            Ok("stored".into())
+        })
     }
     fn changed<'a>(&'a self, _: &'a mut PgWrite, c: Change<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -258,7 +282,7 @@ async fn models_routes_and_recovery() {
     let state=state.with_service(models);
     let app=crate::http::router(&[ROUTES],state.clone());
     let store=state.store().unwrap();
-    assert_eq!(ROUTES.len(),12);
+    assert_eq!(ROUTES.len(),13);
     for path in ["/api/config","/api/models/visibility","/api/models/images","/api/models/list","/api/models/limits","/api/connections/save"]{
         assert_eq!(post_json(&app,"member",path,json!({})).await.0,403);
         assert_eq!(post_json(&app,"",path,json!({})).await.0,401);
@@ -273,6 +297,10 @@ async fn models_routes_and_recovery() {
         let (status,err)=send("/api/models/list",json!({"provider":"openai","endpoint":format!("{endpoint}/{path}"),"apiKey":"SYNTHETIC_KEY_16"})).await;
         assert_eq!(status,400);assert!(err.get("error").is_some());
     }
+    // Only the saved connection can write names. Custom read-only lookups leave no intent.
+    let requests:i64=sqlx::query_scalar("SELECT count(*) FROM app.outbox WHERE kind LIKE 'models.list:%'")
+        .fetch_one(&db.admin).await.unwrap();
+    assert_eq!(requests,1);
     let limits =send("/api/models/limits/refresh",config.clone()).await;
     assert_eq!(limits.1["refresh"],"updated");
     assert_eq!(limits.1["contextWindow"],102400);
@@ -289,8 +317,28 @@ async fn models_routes_and_recovery() {
     assert!(matches!((x.0,y.0),(200,400)|(400,200)));
     assert_eq!(send("/api/models/images",list).await.1["models"],json!(["a"]));
     let models=state.service::<Models>().unwrap();
+    // Invalid header material fails before committing even an initial claim.
+    for value in ["invalid\nheader","SYNTHETIC_KEY_16"] {
+        let encoded=key.encrypt(value).unwrap();
+        db.seed(store,&ctx,&fence,&format!("UPDATE app.secrets SET ciphertext='{encoded}' WHERE id=(SELECT credential_ref FROM app.model_connections WHERE id='default')")).await;
+        if value.starts_with("invalid") {
+            assert!(models.generate(store,&ctx,&fence,"img1",&json!({"prompt":"p"})).await.is_err());
+            let images:i64=sqlx::query_scalar("SELECT count(*) FROM app.outbox WHERE kind LIKE 'models.image:%'")
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(images,0);
+        }
+    }
     let img=models.generate(store,&ctx,&fence,"img1",&json!({"prompt":"p"})).await.unwrap();
     assert_eq!(img.mime,"image/png");
+    links.fail_image.store(true,Ordering::Relaxed);
+    assert!(matches!(models.generate(store,&ctx,&fence,"uncommitted",&json!({"prompt":"test"})).await,Err(CoreError::Busy)));
+    links.fail_image.store(false,Ordering::Relaxed);
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.inbound_receipt WHERE source='image-fixture'")
+        .fetch_one(&db.admin).await.unwrap();
+    assert_eq!(count,1);
+    let state_of_receipts:Vec<(String,Option<String>)>=sqlx::query_as("SELECT state,receipt_ref FROM app.outbox WHERE kind LIKE 'models.image:%' ORDER BY kind")
+        .fetch_all(&db.admin).await.unwrap();
+    assert_eq!(state_of_receipts,[("sent".into(),Some("stored".into())),("sending".into(),None)]);
     assert!(models.generate(store,&ctx,&fence,"img1",&json!({"prompt":"p"})).await.is_err());
     let other=json!({"provider":"anthropic","name":"Second","endpoint":endpoint,"defaultModel":"other","apiKey":"SYNTHETIC_KEY_16"});
     let second=send("/api/connections/save",other.clone()).await;
@@ -375,7 +423,7 @@ async fn recovery_pages_old_usage_and_never_replays_an_uncertain_send() {
         assert_eq!(n,65);
         let states: Vec<String> = sqlx::query_scalar("SELECT state FROM app.outbox ORDER BY effect_key")
             .fetch_all(&db.admin).await.unwrap();
-        assert_eq!(states, ["cancelled","unknown"]);
+        assert_eq!(states, ["ready", "unknown"]);
     }).await;
 }
 
@@ -391,6 +439,7 @@ async fn only_write_methods_dispatch_and_limits_authorize_once_on_read() {
         ));
         let app = crate::http::router(&[ROUTES], state);
         let paths = [
+            "/api/models/operations",
             "/api/config",
             "/api/connections/save",
             "/api/connections/default",
@@ -524,6 +573,189 @@ async fn refresh_and_usage_do_not_share_a_workspace_slot() {
             req.preflight(&policy, &json!("https://8.8.8.8")).await,
             Err(CoreError::StaleFence)
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn uncertain_usage_and_image_have_owner_only_audited_exits_without_redelivery() {
+    isolated(|db| async move {
+        let (state, ctx, fence) = fixture(&db).await;
+        let models = Models::new(
+            Arc::new(WorkspaceCipher::from_root(&[42; 32], None).unwrap()),
+            Arc::new(Adapters::default()),
+            true,
+        );
+        let state = state.with_service(models);
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let models = state.service::<Models>().unwrap();
+        let request = Request {
+            store,
+            ctx: &ctx,
+            fence: &fence,
+            models: &models,
+        };
+        let path = "/api/models/operations";
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let reserve = || Reservation {
+            request: "reserved",
+            bot: "b",
+            task: None,
+            conversation: None,
+            purpose: "chat",
+            model: "a",
+            tokens: 100,
+        };
+        assert!(tx.reserve_usage(reserve()).await.unwrap());
+        assert!(tx.cancel_unsent_usage("reserved").await.unwrap());
+        assert!(tx.reserve_usage(reserve()).await.unwrap());
+        let receipt = |status, input, output| Receipt {
+            status,
+            input,
+            output,
+            read: None,
+            write: None,
+        };
+        assert!(
+            tx.finish_usage("reserved", receipt("unknown", None, None), None)
+                .await
+                .unwrap()
+        );
+        assert!(!tx.cancel_unsent_usage("reserved").await.unwrap());
+        tx.commit().await.unwrap();
+        let start = |tx, op| request.begin(tx, "models.image", op, 200);
+        let attempt = start(store.write(&ctx, &fence).await.unwrap(), "one")
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finish(&attempt, Outcome::Unknown).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            start(store.write(&ctx, &fence).await.unwrap(), "one").await,
+            Err(CoreError::UnknownEffect)
+        ));
+        let other = start(store.write(&ctx, &fence).await.unwrap(), "independent")
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finish(&other, Outcome::Sent("other")).await.unwrap();
+        tx.commit().await.unwrap();
+        let pending = app
+            .clone()
+            .oneshot(
+                Http::get(path)
+                    .header("authorization", "owner")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(pending.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            body["unknown"],
+            json!([{"kind":"image","id":attempt.attempt_id},{"kind":"usage","id":"reserved"}])
+        );
+        let close = |user, kind, id: Value| {
+            post_json(
+                &app,
+                user,
+                path,
+                json!({"action":"close_unknown","kind":kind,"id":id}),
+            )
+        };
+        assert_eq!(close("member", "usage", json!("reserved")).await.0, 403);
+        assert_eq!(
+            close("owner", "image", json!(other.attempt_id)).await.0,
+            409
+        );
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .memory_usage("b", 0)
+                .await
+                .unwrap(),
+            100
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                close("owner", "image", json!(attempt.attempt_id)).await.0,
+                200
+            );
+            assert_eq!(close("owner", "usage", json!("reserved")).await.0, 200);
+        }
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(read.unknown_models().await.unwrap().is_empty());
+        assert_eq!(read.memory_usage("b", 0).await.unwrap(), 0);
+        assert!(matches!(
+            read.effect_state(&attempt.key).await.unwrap(),
+            Some(core_store::events::EffectState::Unknown)
+        ));
+        drop(read);
+        assert!(matches!(
+            start(store.write(&ctx, &fence).await.unwrap(), "one").await,
+            Err(CoreError::Legacy { status: 409, .. })
+        ));
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.model_unknown_closures WHERE actor='owner'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(audits, 2);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.reserve_usage(reserve()).await.unwrap());
+        assert!(
+            tx.finish_usage("reserved", receipt("succeeded", Some(17), Some(2)), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.finish_usage("reserved", receipt("succeeded", Some(17), Some(2)), None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(tx.memory_usage("b", 0).await.unwrap(), 19);
+        tx.reserve_usage(Reservation {
+            request: "expired",
+            ..reserve()
+        })
+        .await
+        .unwrap();
+        tx.reserve_usage(Reservation {
+            request: "live",
+            ..reserve()
+        })
+        .await
+        .unwrap();
+        assert_eq!(tx.recover_model_usage().await.unwrap(), 0);
+        tx.commit().await.unwrap();
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "UPDATE app.assistant_usage SET created_at=1 WHERE id='expired'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(tx.recover_model_usage().await.unwrap(), 1);
+        assert_eq!(
+            tx.unknown_models().await.unwrap(),
+            [json!({"kind":"usage","id":"expired"})]
+        );
+        assert!(
+            !tx.reserve_usage(Reservation {
+                request: "expired",
+                ..reserve()
+            })
+            .await
+            .unwrap()
+        );
+        tx.commit().await.unwrap();
     })
     .await;
 }

@@ -58,8 +58,8 @@ impl Models {
             fence,
             models: self,
         };
-        let mut tx = request.write().await?;
-        let account = self.links.authorize(&mut tx, None).await?;
+        let mut tx = store.read(ctx).await?;
+        let account = self.links.authorize_read(&mut tx, None).await?;
         let book = tx.model_book(None).await?;
         let (c, id, model) = select(&book, args.get("modelId"))?;
         let before = stamp(c);
@@ -77,33 +77,64 @@ impl Models {
         }
         let url = generation_url(&c.endpoint, &account.network)?;
         let secret = c.key(&self.cipher)?;
+        drop(tx);
+        // URL validation, DNS and request construction can fail without ever
+        // reaching the provider. Do all three before reserving an attempt.
+        let client = request
+            .active(provider::client(
+                &account.network,
+                &url,
+                network::Purpose::Image,
+            ))
+            .await??;
+        let prepared = client
+            .post(url)
+            .bearer_auth(secret.as_str())
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .build()
+            .map_err(|_| fail("无法连接生图服务"))?;
+        drop(secret);
+        let mut tx = request.write().await?;
+        if self.links.authorize(&mut tx, None).await? != account {
+            return Err(CoreError::Conflict);
+        }
+        let current = tx.model_book(None).await?;
+        if stamp(select(&current, Some(&json!(id)))?.0) != before {
+            return Err(fail("模型连接或生图选择已变化，请重新生成"));
+        }
         let attempt = request.begin(tx, "models.image", operation, 200).await?;
         let result = request
             .active(tokio::time::timeout(
                 Duration::from_secs(180),
-                fetch(url, &account.network, &secret, body),
+                fetch(client, prepared),
             ))
             .await?
-            .unwrap_or_else(|_| Err(fail("生图请求超时")));
+            .unwrap_or_else(|_| Err((fail("生图请求超时"), Outcome::Unknown)));
         let mut tx = request.write().await?;
-        tx.finish(
-            &attempt,
-            if result.is_ok() {
-                Outcome::Sent("image")
-            } else {
-                Outcome::Unknown
-            },
-        )
-        .await?;
-        tx.commit().await?;
-        let (bytes, mime) = result?;
-        let mut tx = store.read(ctx).await?;
-        self.links.authorize_read(&mut tx, None).await?;
+        let (bytes, mime) = match result {
+            Ok(image) => image,
+            Err((error, outcome)) => {
+                tx.finish(&attempt, outcome).await?;
+                tx.commit().await?;
+                return Err(error);
+            }
+        };
+        // A confirmed provider response is not a completed business result
+        // until the caller's image record and the outbox receipt commit together.
+        tx.lock_workflow().await?;
+        self.links.authorize(&mut tx, None).await?;
         let book = tx.model_book(None).await?;
         let (current, _, _) = select(&book, Some(&json!(id)))?;
         if stamp(current) != before {
             return Err(fail("模型连接或生图选择已变化，请重新生成"));
         }
+        let receipt = self
+            .links
+            .save_image(&mut tx, operation, &id, mime, &bytes)
+            .await?;
+        tx.finish(&attempt, Outcome::Sent(&receipt)).await?;
+        tx.commit().await?;
         Ok(GeneratedImage {
             bytes,
             mime,
@@ -152,20 +183,25 @@ fn image_addresses_block_zero_and_link_local_before_starting_io() {
 }
 
 async fn fetch(
-    url: Url,
-    network: &Network,
-    secret: &str,
-    body: Value,
-) -> Result<(Vec<u8>, &'static str)> {
-    let http = provider::client(network, &url, network::Purpose::Image).await?;
-    let response = http
-        .post(url)
-        .bearer_auth(secret)
-        .header("Content-Type", "application/json")
-        .body(body.to_string())
-        .send()
+    http: reqwest::Client,
+    request: reqwest::Request,
+) -> std::result::Result<(Vec<u8>, &'static str), (CoreError, Outcome<'static>)> {
+    let response = http.execute(request).await.map_err(|error| {
+        // With redirects, proxies and retries disabled, a connector failure
+        // precedes the only HTTP POST. Never infer this from a body error.
+        let outcome = if error.is_connect() && !error.is_timeout() {
+            Outcome::RetryNotExecuted
+        } else {
+            Outcome::Unknown
+        };
+        (fail("无法连接生图服务"), outcome)
+    })?;
+    decode(response)
         .await
-        .map_err(|_| fail("无法连接生图服务"))?;
+        .map_err(|error| (error, Outcome::Unknown))
+}
+
+async fn decode(response: reqwest::Response) -> Result<(Vec<u8>, &'static str)> {
     if !response.status().is_success() {
         return Err(fail(format!(
             "生图服务返回 HTTP {}",
@@ -209,4 +245,25 @@ async fn fetch(
         return Err(fail("生成的图片超过 5 MB"));
     }
     Ok((bytes, mime))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn connection_refused_is_definitely_before_dispatch() {
+    // Bound, intentionally not listening. No live service is contacted.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/images/generations",
+        socket.local_addr().unwrap()
+    ))
+    .unwrap();
+    let client = provider::client(&Network::Local, &url, network::Purpose::Image)
+        .await
+        .unwrap();
+    let prepared = client.post(url).build().unwrap();
+    assert!(matches!(
+        fetch(client, prepared).await,
+        Err((_, Outcome::RetryNotExecuted))
+    ));
 }

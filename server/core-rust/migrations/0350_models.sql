@@ -165,3 +165,21 @@ CREATE TABLE app.model_sample_receipts (
   request_id text NOT NULL, PRIMARY KEY (wid,request_id)
 );
 SELECT control.protect('app.model_sample_receipts'), control.guard('app.model_sample_receipts');
+
+-- Owner acknowledgement is not evidence about execution. Keep the immutable
+-- outbox outcome for deduplication and record closure separately.
+CREATE TABLE app.model_unknown_closures(
+  wid uuid NOT NULL REFERENCES control.workspace,
+  kind text NOT NULL CHECK(kind IN ('usage','image','list','refresh')),
+  operation_id text NOT NULL,
+  actor text NOT NULL CHECK(actor<>''),
+  closed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY(wid,kind,operation_id)
+);
+SELECT control.protect('app.model_unknown_closures'),control.guard('app.model_unknown_closures');
+CREATE TRIGGER model_closure_immutable BEFORE UPDATE OR DELETE ON app.model_unknown_closures
+  FOR EACH ROW EXECUTE FUNCTION app.immutable();
+CREATE TRIGGER model_closure_state AFTER INSERT ON app.model_unknown_closures
+  FOR EACH ROW EXECUTE FUNCTION app.state_event();
+CREATE INDEX model_usage_unknown ON app.assistant_usage(wid,id) WHERE status='unknown';
+CREATE INDEX model_effects_unknown ON app.outbox(wid,attempt_id) WHERE state='unknown' AND kind LIKE 'models.%';

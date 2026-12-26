@@ -86,6 +86,9 @@ const MUTATION: MethodFilter = MethodFilter::POST
     .or(MethodFilter::PATCH)
     .or(MethodFilter::DELETE);
 pub const ROUTES: &[Route] = &[
+    Route::new("/api/models/operations", Timeout::Normal, || {
+        axum::routing::get(unknown).post(close_unknown)
+    }),
     Route::new("/api/config", Timeout::Normal, || {
         on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Config))
     }),
@@ -125,6 +128,47 @@ pub const ROUTES: &[Route] = &[
         on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Retired))
     }),
 ];
+async fn unknown(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+) -> std::result::Result<Response, ApiError> {
+    if ctx.session().is_none() || !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
+    let models = state.service::<Models>()?;
+    let mut tx = state.store()?.read(&ctx).await?;
+    if !models.links.authorize_read(&mut tx, None).await?.owner {
+        return Err(CoreError::Forbidden.into());
+    }
+    let pending = tx.unknown_models().await?;
+    Ok(legacy(LegacyResponse {
+        status: 200,
+        body: json!({"unknown":pending}),
+    }))
+}
+
+async fn close_unknown(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    input: LegacyJson<Value>,
+) -> std::result::Result<Response, ApiError> {
+    let models = state.service::<Models>()?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    models.authorize(&mut tx, None, Action::Operations).await?;
+    if input.value["action"] != "close_unknown" {
+        return Err(CoreError::Invalid.into());
+    }
+    let id = text(&input.value["id"], 2048)?;
+    tx.close_unknown_model(text(&input.value["kind"], 16)?, id)
+        .await?;
+    tx.commit().await?;
+    Ok(legacy(LegacyResponse {
+        status: 200,
+        body: json!({"status":"closed_unknown"}),
+    }))
+}
+
 async fn handle(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
@@ -202,6 +246,30 @@ impl Request<'_> {
                 tx.model_limits(&scope, outcome).await
             }
             Action::List => {
+                // Unsaved addresses cannot update display names. Run such
+                // requests entirely on read snapshots, with no outbox.
+                if v.get("endpoint").is_some() {
+                    if self.ctx.session().is_none()
+                        || !matches!(self.ctx.principal(), Principal::User(_))
+                    {
+                        return Err(CoreError::Forbidden);
+                    }
+                    let mut read = self.store.read(self.ctx).await?;
+                    let account = m.links.authorize_read(&mut read, bot).await?;
+                    action.check(account.owner)?;
+                    let book = read.model_book(None).await?;
+                    let listing = Listing::new(&book, &m.cipher, v, &account.network)?;
+                    if !book.0.iter().any(|c| {
+                        c.provider_id == listing.provider && c.endpoint == listing.endpoint
+                    }) {
+                        drop(read);
+                        let items = self
+                            .active(provider::list(&listing, &account.network))
+                            .await??;
+                        self.authorized_read(bot, action).await?;
+                        return Ok(json!(items));
+                    }
+                }
                 let mut tx = self.write().await?;
                 let account = m.authorize(&mut tx, bot, action).await?;
                 let listing =
@@ -269,14 +337,19 @@ impl Request<'_> {
         seconds: u64,
     ) -> Result<Attempt> {
         let key = EffectKey::new(kind, operation, "provider", 0)?;
-        if let Some(state) = tx.effect_state(&key).await? {
-            return Err(
-                if matches!(state, core_store::events::EffectState::Unknown) {
-                    CoreError::UnknownEffect
-                } else {
-                    CoreError::Conflict
-                },
-            );
+        use core_store::events::EffectState;
+        match tx.effect_state(&key).await? {
+            None | Some(EffectState::Ready) => {}
+            Some(EffectState::Unknown) => {
+                if kind == "models.image"
+                    && let Some(attempt) = tx.unknown_attempt(&key).await?
+                    && tx.image_closed(attempt).await?
+                {
+                    return Err(error(409, "结果不明，已关闭，请重新发起"));
+                }
+                return Err(CoreError::UnknownEffect);
+            }
+            Some(_) => return Err(CoreError::Conflict),
         }
         let name = format!("{kind}:{operation}");
         tx.enqueue(Effect {
@@ -293,12 +366,18 @@ impl Request<'_> {
             .pop()
             .filter(|a| a.key == key)
             .ok_or(CoreError::Conflict)?;
-        tx.commit().await?;
-        let mut tx = self.write().await?;
+        // No durable gap in which a never-sent claim can strand a request.
         tx.sending_for(&attempt, Duration::from_secs(seconds))
             .await?;
         tx.commit().await?;
-        self.store.validate(self.ctx, self.fence).await?;
+        if let Err(error) = self.store.validate(self.ctx, self.fence).await {
+            if error != CoreError::StaleFence {
+                let mut undo = self.write().await?;
+                undo.finish(&attempt, Outcome::RetryNotExecuted).await?;
+                undo.commit().await?;
+            }
+            return Err(error);
+        }
         Ok(attempt)
     }
     async fn refresh(&self, force: bool) -> Result<&'static str> {
@@ -314,9 +393,11 @@ impl Request<'_> {
         {
             return Ok(status);
         }
-        let mut tx = self.write().await?;
-        m.authorize(&mut tx, None, Action::Refresh).await?;
-        let old = tx.model_catalog().await?;
+        let old = self
+            .authorized_read(None, Action::Refresh)
+            .await?
+            .model_catalog()
+            .await?;
         if !force
             && old
                 .as_ref()
@@ -324,6 +405,8 @@ impl Request<'_> {
         {
             return Ok("fresh");
         }
+        let mut tx = self.write().await?;
+        m.authorize(&mut tx, None, Action::Refresh).await?;
         let attempt = self
             .begin(tx, "models.refresh", &self.ctx.request_id().to_string(), 20)
             .await?;
@@ -357,7 +440,9 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
         Box::pin(async move {
             let store = run.state.store()?;
             let full = RECOVERY_PAGE as u64;
-            let mut usage = matches!(run.phase, jobs::Phase::Recover);
+            // An interrupted in-process request also needs an exit if this
+            // boot lives longer than the usage reservation's daily window.
+            let mut usage = true;
             while !run.stop.is_cancelled() {
                 let mut tx = store.write(&run.context, &run.fence).await?;
                 usage = usage && tx.recover_model_usage().await? == full;
