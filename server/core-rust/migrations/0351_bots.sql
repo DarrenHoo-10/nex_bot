@@ -73,6 +73,7 @@ CREATE TABLE app.bot_lifecycle_operations (
   page_cursor text NOT NULL DEFAULT '',
   retry_at bigint NOT NULL DEFAULT 0,
   cleanup_step smallint NOT NULL DEFAULT 0 CHECK(cleanup_step>=0),
+  deferred_steps text[] NOT NULL DEFAULT '{}',
   PRIMARY KEY (wid,id),
   UNIQUE (wid,preview_id), UNIQUE (wid,replacement_id),
   FOREIGN KEY(wid,replacement_id) REFERENCES app.bots(wid,id) DEFERRABLE INITIALLY DEFERRED,

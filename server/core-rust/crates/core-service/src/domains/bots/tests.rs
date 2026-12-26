@@ -188,6 +188,9 @@ impl<T> AttachmentStatus<T> for Partners {
 }
 
 fn cleaners(links: &Arc<Partners>) -> Cleaners {
+    domain_cleaners(links, false)
+}
+fn domain_cleaners(links: &Arc<Partners>, integrated: bool) -> Cleaners {
     let mut domains = std::collections::BTreeSet::new();
     let mut phase = Phase::References;
     loop {
@@ -197,11 +200,16 @@ fn cleaners(links: &Arc<Partners>) -> Cleaners {
         }
         phase = Phase::parse(phase.next()).unwrap();
     }
-    Cleaners::new(
-        domains
-            .into_iter()
-            .map(|d| (d, links.clone() as Arc<dyn Cleaner<PgWrite>>)),
-    )
+    Cleaners::new(domains.into_iter().map(|d| {
+        let cleaner: Arc<dyn Cleaner<PgWrite>> = if integrated
+            && matches!(d, CleanupOwner::D07 | CleanupOwner::D08 | CleanupOwner::D11)
+        {
+            Arc::new(core_store::domains::bots::fixture::FixtureCleaner(d))
+        } else {
+            links.clone()
+        };
+        (d, cleaner)
+    }))
     .unwrap()
 }
 
@@ -1657,4 +1665,5 @@ async fn preview_rejects_a_scope_change_between_count_and_ticket() {
     .await;
 }
 
+mod retirement;
 mod scope;

@@ -53,7 +53,7 @@ impl crate::postgres::PgRead {
         let (revision,conversations,messages,todos)=sqlx::query_as::<_,(Option<i64>,i64,i64,i64)>(
             "SELECT (SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=app.current_wid() AND bot_id=$1),
                     (SELECT count(*) FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1 AND status<>'deleted'),
-                    (SELECT count(*) FROM app.message WHERE wid=app.current_wid() AND bot_id=$1),
+                    (SELECT count(*) FROM app.message WHERE wid=app.current_wid() AND bot_id=$1 AND deleted_ms IS NULL),
                     (SELECT count(*) FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1)")
             .bind(id).fetch_one(self.connection()).await.map_err(db_error)?;
         Ok(PreviewHistory {
@@ -381,9 +381,27 @@ impl PgWrite {
             cursor,
         }))
     }
+    /// The page transaction has rolled back. Persist which adapter was
+    /// blocked, let later adapters release their references, then retry
+    /// from a fresh cursor. CAS protects an already committed page.
     pub async fn retry_cleanup(&mut self, w: &Work) -> Result<()> {
-        sqlx::query("UPDATE app.bot_lifecycle_operations SET retry_at=$4 WHERE wid=app.current_wid() AND id=$1 AND phase=$2 AND page_cursor=$3 AND cleanup_step=$5")
-        .bind(&w.id).bind(&w.phase).bind(&w.cursor).bind(now()+15000).bind(w.step).execute(self.connection()).await.map_err(db_error)?;
+        self.lock_workflow().await?;
+        let phase = Phase::parse(&w.phase)?;
+        let step = usize::try_from(w.step).map_err(|_| CoreError::Invalid)?;
+        let (next, index) = if step + 1 < phase.owners().len() {
+            (w.phase.as_str(), w.step + 1)
+        } else {
+            (phase.next(), 0)
+        };
+        let end = next == "done";
+        sqlx::query("UPDATE app.bot_lifecycle_operations SET
+            deferred_steps=array_append(array_remove(deferred_steps,$6),$6),
+            phase=$7,cleanup_step=$8,page_cursor='',retry_at=$9
+            WHERE wid=app.current_wid() AND id=$1 AND bot_id=$2 AND phase=$3 AND page_cursor=$4 AND cleanup_step=$5")
+            .bind(&w.id).bind(&w.bot).bind(&w.phase).bind(&w.cursor).bind(w.step)
+            .bind(format!("{}:{}",w.phase,w.step)).bind(if end{"references"}else{next})
+            .bind(index).bind(if end{now()+15000}else{0})
+            .execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn clean_bot(&mut self, cleaners: &Cleaners, w: &Work) -> Result<()> {
@@ -420,6 +438,27 @@ impl PgWrite {
                 },
             )
             .await?;
+        // Immutable input receipts and copy provenance pin physical rows.
+        // After D07 has withdrawn content and projections, scrub any anchors
+        // still holding text. Repeat only the final page until exhausted.
+        if phase == Phase::Messages && page.next.is_none() {
+            let erased = sqlx::query(
+                "WITH page AS (
+                SELECT wid,id FROM app.message WHERE wid=app.current_wid() AND bot_id=$1
+                 AND (deleted_ms IS NULL OR content<>'[已遗忘]') ORDER BY seq LIMIT 256 FOR UPDATE)
+                UPDATE app.message m SET content='[已遗忘]', deleted_ms=coalesce(m.deleted_ms,$2)
+                FROM page WHERE (m.wid,m.id)=(page.wid,page.id)",
+            )
+            .bind(&w.bot)
+            .bind(now())
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if erased == 256 {
+                return Ok(());
+            }
+        }
         let (next, cursor, next_step) = match page.next {
             Some(cursor) if cursor == w.cursor => return Err(CoreError::Conflict),
             Some(cursor) => (w.phase.as_str(), cursor, w.step),
@@ -428,7 +467,12 @@ impl PgWrite {
             }
             None => (phase.next(), String::new(), 0),
         };
-        if next == "done" {
+        let marker = format!("{}:{}", w.phase, w.step);
+        let restart=next=="done" && sqlx::query_scalar::<_,bool>(
+            "SELECT cardinality(array_remove(deferred_steps,$2))>0 FROM app.bot_lifecycle_operations
+                WHERE wid=app.current_wid() AND id=$1")
+            .bind(&w.id).bind(&marker).fetch_one(self.connection()).await.map_err(db_error)?;
+        if next == "done" && !restart {
             for handler in cleaners.0.values() {
                 if !handler.verify(self, &w.id, &w.bot).await? {
                     return Err(CoreError::Conflict);
@@ -436,8 +480,10 @@ impl PgWrite {
             }
             self.finish_bot(&w.bot, &w.id).await?;
         }
-        let n=sqlx::query("UPDATE app.bot_lifecycle_operations SET phase=$4,page_cursor=$5,retry_at=0,cleanup_step=$6 WHERE wid=app.current_wid() AND id=$1 AND phase=$2 AND page_cursor=$3 AND cleanup_step=$7")
-        .bind(&w.id).bind(&w.phase).bind(&w.cursor).bind(next).bind(cursor).bind(next_step).bind(w.step).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let n=sqlx::query("UPDATE app.bot_lifecycle_operations SET phase=$4,page_cursor=$5,retry_at=$8,cleanup_step=$6,
+            deferred_steps=CASE WHEN $5='' THEN array_remove(deferred_steps,$9) ELSE deferred_steps END WHERE wid=app.current_wid() AND id=$1 AND phase=$2 AND page_cursor=$3 AND cleanup_step=$7")
+        .bind(&w.id).bind(&w.phase).bind(&w.cursor).bind(if restart{"references"}else{next}).bind(cursor).bind(next_step).bind(w.step)
+        .bind(if restart{now()+15_000}else{0}).bind(marker).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n != 1 {
             return Err(CoreError::Conflict);
         }
@@ -446,9 +492,27 @@ impl PgWrite {
     async fn finish_bot(&mut self, bot: &str, operation: &str) -> Result<()> {
         // Never report completion if an adapter advanced without draining its
         // visible messages or a new task raced the retirement barrier.
-        let blocked=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.message WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND ended_at IS NULL)
-      OR EXISTS(SELECT FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1 AND status<>'deleted')
+        let blocked=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.message m WHERE m.wid=app.current_wid() AND m.bot_id=$1
+           AND (m.deleted_ms IS NULL OR m.content<>'[已遗忘]' OR EXISTS(
+             SELECT FROM app.chat_attachments a WHERE a.wid=m.wid AND a.message_id=m.id)))
+      OR EXISTS(SELECT FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND
+          (ended_at IS NULL OR objective NOT IN ('','[已遗忘]') OR result_summary IS NOT NULL))
+      OR EXISTS(SELECT FROM app.conversation_inputs WHERE wid=app.current_wid() AND bot_id=$1
+          AND (status<>'discarded' OR content_json<>'{}'))
+      OR EXISTS(SELECT FROM app.conversation_note_items WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.conversation_note_item_history WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.context_checkpoints WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.conversation_handovers WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.tool_calls WHERE wid=app.current_wid() AND bot_id=$1
+          AND (arguments_json<>'{}' OR canonical_envelope<>'{}' OR authorization_snapshot_json IS NOT NULL
+               OR result_artifact_id IS NOT NULL OR (result_json IS NOT NULL AND result_json<>'null')))
+      OR EXISTS(SELECT FROM app.inbox WHERE wid=app.current_wid() AND bot_id=$1 AND active_task_id IS NOT NULL)
+      OR EXISTS(SELECT FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1
+          AND (status<>'deleted' OR title NOT IN ('','[已遗忘]')))
+      OR EXISTS(SELECT FROM app.session_event e JOIN app.conversations c ON (c.wid,c.id)=(e.wid,e.conversation_id)
+          WHERE c.wid=app.current_wid() AND c.bot_id=$1 AND e.kind NOT IN ('session_start','branch','redaction'))
+      OR EXISTS(SELECT FROM app.chat_dispatch d JOIN app.tasks t ON (t.wid,t.id)=(d.wid,d.task_id)
+          WHERE t.wid=app.current_wid() AND t.bot_id=$1 AND d.stream_text<>'')
       OR EXISTS(SELECT FROM app.chat_attachments WHERE wid=app.current_wid() AND bot_id=$1)
       OR EXISTS(SELECT FROM app.archive_upload WHERE wid=app.current_wid() AND bot_id=$1)
       OR EXISTS(SELECT FROM app.file_annotations WHERE wid=app.current_wid() AND bot_id=$1)
@@ -522,7 +586,7 @@ impl<M: Send> PgTx<M> {
         let (bot,replacement_id,phase,retry,pending,failed)=sqlx::query_as::<_,(String,Option<String>,String,i64,bool,bool)>(
         "SELECT bot_id,replacement_id,phase,retry_at,
          EXISTS(SELECT FROM app.bot_lifecycle_objects WHERE wid=o.wid AND operation_id=o.id),
-         EXISTS(SELECT FROM app.bot_lifecycle_objects WHERE wid=o.wid AND operation_id=o.id AND enqueue_at>0)
+         cardinality(o.deferred_steps)>0 OR EXISTS(SELECT FROM app.bot_lifecycle_objects WHERE wid=o.wid AND operation_id=o.id AND enqueue_at>0)
          OR EXISTS(SELECT FROM app.bot_lifecycle_objects waiting
           JOIN app.bot_object_cleanup c USING(wid,object_key) JOIN app.outbox x ON x.wid=c.wid AND x.effect_key=c.effect_key
           WHERE waiting.wid=o.wid AND waiting.operation_id=o.id AND (x.state IN ('unknown','failed') OR x.state='ready' AND (x.attempts>0 OR c.checks>0)))

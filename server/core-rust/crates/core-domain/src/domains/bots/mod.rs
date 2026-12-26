@@ -208,9 +208,9 @@ impl Phase {
         match self {
             Self::References => "reference_versions",
             Self::Versions => "attachments",
-            Self::Attachments => "messages",
-            Self::Messages => "tasks",
-            Self::Tasks => "memories",
+            Self::Attachments => "tasks",
+            Self::Tasks => "messages",
+            Self::Messages => "memories",
             Self::Memories => "archives",
             Self::Archives => "sessions",
             Self::Sessions => "finish",
@@ -253,6 +253,8 @@ pub enum CleanupOwner {
     D26,
     D27,
 }
+/// A later foreign key may require revisiting a completed phase. All pages
+/// must be idempotent from an empty cursor as well as after a committed page.
 pub trait Cleaner<W>: Send + Sync {
     fn clean<'a>(&'a self, tx: &'a mut W, page: Cleanup<'a>) -> Pending<'a, Page>;
     /// Check indirect references, external intents and reverse indexes.
