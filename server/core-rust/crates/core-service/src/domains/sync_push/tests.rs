@@ -354,9 +354,7 @@ async fn stream_resume_and_scope() {
             .into_data_stream();
         delayed.next().await.unwrap().unwrap();
         sync.streams.publish(db.wid, "b", "c", false, false, &delta);
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(16)).await;
-        tokio::time::resume();
+        sync.streams.elapse(Duration::from_secs(16));
         // Heartbeat has priority. The expired packet must never be sent.
         assert!(delayed.next().await.unwrap().unwrap().starts_with(b"id: "));
         assert!(delayed.next().await.is_none());
@@ -998,14 +996,8 @@ async fn sse_heartbeat_precedes_stale_delta_even_before_timer_driver_runs() {
         };
         sync.streams.publish(db.wid, "b", "c", false, false, &delta);
         let real = std::time::Instant::now();
-        let before = tokio::time::Instant::now();
-        tokio::time::pause();
-        // advance updates Instant before yielding. Poll the stream in that
-        // gap, so the timer driver cannot have fired the heartbeat yet.
-        let mut jump = std::pin::pin!(tokio::time::advance(Duration::from_secs(16)));
-        assert!(futures_util::poll!(&mut jump).is_pending());
-        tokio::time::resume();
-        assert!(before.elapsed() >= Duration::from_secs(16));
+        // The real timer driver is not ready, but the stream clock is due.
+        sync.streams.elapse(Duration::from_secs(16));
         let heartbeat = frames.next().await;
         let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM lease_until-clock_timestamp())::float8 FROM control.lease WHERE wid=$1")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
