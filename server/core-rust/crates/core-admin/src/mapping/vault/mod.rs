@@ -269,10 +269,6 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 }
             }
             db.phase("IMPORTING").await;
-            sqlx::query("SELECT control.provision_vault_roles()")
-                .execute(&db.admin)
-                .await
-                .expect("grant");
             let secrets = crate::import::Secrets::from_root(&[77; 32], None).expect("key");
             let mut plan = Plan {
                 wid: db.wid,
@@ -323,16 +319,15 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 );
             }
 
-            let counts: (i64, i64, i64) = sqlx::query_as(
+            let counts: (i64, i64) = sqlx::query_as(
                 "SELECT
                 (SELECT count(*) FROM control.identity_secrets WHERE id LIKE 'identity-%'),
-                (SELECT count(*) FROM control.secrets WHERE id LIKE 'identity-%'),
                 (SELECT count(*) FROM app.secrets WHERE id LIKE 'identity-%')",
             )
             .fetch_one(&db.admin)
             .await
             .expect("one authority");
-            assert_eq!(counts, (2, 0, 0));
+            assert_eq!(counts, (2, 0));
             assert_eq!(
                 sqlx::query_scalar::<_, String>(
                     "SELECT id FROM app.secrets WHERE id='node-config'"
@@ -350,7 +345,7 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 9351
             );
             assert!(
-                sqlx::query("SELECT * FROM control.secrets")
+                sqlx::query("SELECT * FROM control.identity_secrets")
                     .execute(&db.runtime)
                     .await
                     .is_err()
