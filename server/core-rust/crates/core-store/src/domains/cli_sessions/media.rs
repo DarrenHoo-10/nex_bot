@@ -33,7 +33,7 @@ impl<M> PgTx<M> {
 }
 impl PgWrite {
     pub async fn cli_media_quota(&mut self, size: i64) -> Result<()> {
-        self.attachment_lock().await?;
+        self.lock_workflow().await?;
         let used:i64=sqlx::query_scalar("SELECT ((SELECT coalesce(sum(size),0) FROM app.chat_attachments WHERE wid=app.current_wid())+(SELECT coalesce(sum(size),0) FROM app.archive_upload WHERE wid=app.current_wid() AND NOT complete))::bigint").fetch_one(self.connection()).await.map_err(db_error)?;
         if size <= 0
             || used
@@ -55,7 +55,7 @@ impl PgWrite {
         sqlx::query_scalar("UPDATE app.cli_agent_images SET published=1 WHERE wid=app.current_wid() AND id=$1 AND device_id=$2 RETURNING origin").bind(id).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Invalid)
     }
     pub async fn cli_stage_upload(&mut self, key: &str, expires: i64) -> Result<()> {
-        self.attachment_lock().await?;
+        self.lock_workflow().await?;
         let now = now_ms();
         let n=sqlx::query("INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at,attempts,next_retry_at)
  SELECT app.current_wid(),$1,$2,0,$3 WHERE (SELECT count(*) FROM app.pending_attachment_deletions WHERE wid=app.current_wid() AND attempts=0 AND next_retry_at>$2)<64")
@@ -66,7 +66,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_claim_upload(&mut self, key: &str, expires: i64, image: bool) -> Result<()> {
-        self.attachment_lock().await?;
+        self.lock_workflow().await?;
         if expires <= now_ms() {
             return Err(CoreError::Invalid);
         }
@@ -89,7 +89,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_clean_images(&mut self) -> Result<bool> {
-        self.attachment_lock().await?;
+        self.lock_workflow().await?;
         let n:i64=sqlx::query_scalar("WITH gone AS (DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND id IN (SELECT id FROM app.cli_agent_images WHERE wid=app.current_wid() AND published=0 AND created_at<$1::bigint-86400000 AND NOT EXISTS(SELECT FROM app.cli_history_images WHERE wid=app.current_wid() AND file_id=cli_agent_images.id) ORDER BY created_at,id LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING object_key),
  queued AS (INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at) SELECT app.current_wid(),object_key,$1 FROM gone WHERE object_key IS NOT NULL ON CONFLICT DO NOTHING) SELECT count(*) FROM gone").bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
         Ok(n == 64)
