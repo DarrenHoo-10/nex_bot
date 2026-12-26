@@ -188,14 +188,17 @@ pub const TABLES: &[Mapping] = &[
 /// legacy UPDATE triggers. The original, frozen snapshot stays read-only.
 pub fn stage_event_order(copy: &mut rusqlite::Connection) -> Result<Vec<Mapping>> {
     let tx = copy.transaction().map_err(|_| Error::Source)?;
-    tx.execute_batch(
-        "CREATE TABLE vault_ordered(id TEXT PRIMARY KEY,item_id TEXT,actor TEXT,action TEXT,
-        tool_call_id TEXT,sink TEXT,channel TEXT,created_at INTEGER,legacy_seq INTEGER);
-        INSERT INTO vault_ordered SELECT *,rowid FROM vault_events;
-        DROP TABLE vault_events; ALTER TABLE vault_ordered RENAME TO vault_events;",
-    )
-    .map_err(|_| Error::Source)?;
-    tx.commit().map_err(|_| Error::Source)?;
+    // Disabling triggers on this one staging connection avoids producing synthetic sync events.
+    let flag = rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
+    let previous = tx.db_config(flag)?;
+    tx.set_db_config(flag, false)?;
+    let result = tx.execute_batch(
+        "ALTER TABLE vault_events ADD COLUMN legacy_seq INTEGER;
+        UPDATE vault_events SET legacy_seq=rowid;",
+    );
+    tx.set_db_config(flag, previous)?;
+    result?;
+    tx.commit()?;
     let mut tables = TABLES.to_vec();
     let event = tables
         .iter_mut()
@@ -240,6 +243,11 @@ mod tests {
     async fn legacy_vault_import_rechecks_resume() {
         async fn scenario(db: core_store::postgres::fixture::Database) {
             let tables;
+            let key =
+                core_domain::domains::vault::VaultKey::from_root(&[77; 32], None).expect("key");
+            let sample = key
+                .encrypt(br#"{"v":1,"item":"sec_aaaaaaaaaaaa","values":{"pwd":"sample"}}"#)
+                .expect("envelope");
             let path =
                 std::env::temp_dir().join(format!("test_vault_{}.sqlite", uuid::Uuid::new_v4()));
             {
@@ -252,10 +260,13 @@ INSERT INTO vault_events VALUES('event','sec_aaaaaaaaaaaa','user','create',NULL,
 CREATE TABLE vault_wakeups(request_id TEXT PRIMARY KEY,target_kind,target_id,conversation_id,content,session_id,source_key,status,attempts,next_at,created_at,delivered_at);
 INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','example','{"fields":[]}','vault:sec_aaaaaaaaaaaa','user',1,0,1,NULL,NULL);"#).expect("schema");
 
-                let key =
-                    core_domain::domains::vault::VaultKey::from_root(&[77; 32], None).expect("key");
+                let identity = key.encrypt(b"fixture").expect("identity");
                 for id in ["identity-session:test", "vault:sec_aaaaaaaaaaaa"] {
-                    let encoded = key.encrypt(b"fixture").expect("encrypted");
+                    let encoded = if id.starts_with("vault:") {
+                        &sample
+                    } else {
+                        &identity
+                    };
                     conn.execute(
                         "INSERT INTO secrets VALUES(?,?)",
                         rusqlite::params![id, encoded],
@@ -290,6 +301,17 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                     .await
                     .expect("import");
                 assert_eq!(report.checked, 4);
+                let saved = sqlx::query_scalar::<_, String>("SELECT ciphertext FROM app.secrets")
+                    .fetch_one(&db.admin)
+                    .await
+                    .expect("cipher");
+                assert!(saved == sample);
+                assert!(
+                    key.open("sec_aaaaaaaaaaaa", &saved)
+                        .expect("read back")
+                        .field("pwd")
+                        == Some("sample")
+                );
             }
 
             assert_eq!(

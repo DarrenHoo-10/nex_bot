@@ -84,7 +84,49 @@ impl<M: Send> PgTx<M> {
         .ok_or_else(|| error(500, "密钥密文缺失"))?;
         key.open(id, &cipher)
     }
+    /// Only public metadata is returned when rendering approval cards.
+    pub async fn vault_describe_ref(
+        &mut self,
+        id: &str,
+        field: &str,
+    ) -> Result<(String, String, i64)> {
+        let item = self.vault_item(id, false).await?;
+        if !item["deletedAt"].is_null() {
+            return Err(error(400, "密钥已删除"));
+        }
+        let f = fields(&item["form"])?
+            .iter()
+            .find(|f| f["key"] == field)
+            .ok_or_else(|| error(400, "密钥字段不存在"))?;
+        Ok((
+            string(&item, "scene")?.to_owned(),
+            string(f, "label")?.to_owned(),
+            version(&item["version"])?,
+        ))
+    }
+    pub async fn vault_url_origins(&mut self, key: &VaultKey, id: &str) -> Result<Vec<String>> {
+        let id = vault::item_id(id)?;
+        let item = self.vault_item(id, true).await?;
+        let urls = fields(&item["form"])?.iter().filter(|f| f["type"] == "url");
+        let mut origins = Vec::new();
+        let mut values = None;
+        for field in urls {
+            if values.is_none() {
+                values = Some(self.vault_open(key, id).await?)
+            }
+            let field = string(field, "key")?;
+            if let Some(origin) = values.as_ref().and_then(|v| v.url_origin(field))
+                && !origins.contains(&origin)
+            {
+                origins.push(origin)
+            }
+        }
+        Ok(origins)
+    }
     pub async fn vault_redact(&mut self, key: &VaultKey, text: &str) -> Result<String> {
+        Ok(self.vault_masks(key).await?.redact(text))
+    }
+    pub async fn vault_masks(&mut self, key: &VaultKey) -> Result<vault::Masks> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT v.id,s.ciphertext FROM app.vault_items v JOIN app.secrets s
             ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1",
@@ -93,9 +135,9 @@ impl<M: Send> PgTx<M> {
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        let mut output = text.to_string();
+        let mut output = vault::Masks::default();
         for (id, ciphertext) in rows {
-            output = key.open(&id, &ciphertext)?.redact(&output)
+            output.include(&key.open(&id, &ciphertext)?);
         }
         Ok(output)
     }
@@ -327,6 +369,12 @@ impl PgWrite {
         let item = self.vault_item(id, true).await?;
         if version(&item["version"])? != expected {
             return Err(error(409, CHANGED));
+        }
+        if keys.is_empty()
+            || !matches!(a.sink, Some("exec" | "fetch" | "type" | "cli-run"))
+            || !matches!(a.channel, "app" | "feishu" | "wecom")
+        {
+            return Err(CoreError::Forbidden);
         }
         let values = self.vault_open(key, id).await?;
         for field in keys {

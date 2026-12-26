@@ -188,11 +188,63 @@ impl Values {
         json!(self.0)
     }
     pub fn redact(&self, text: &str) -> String {
+        let mut masks = Masks::default();
+        masks.include(self);
+        masks.redact(text)
+    }
+    /// Used by the trusted web.fetch policy checker. Do not pass the underlying value to the model.
+    pub fn url_origin(&self, field: &str) -> Option<String> {
+        let url = url::Url::parse(self.field(field)?).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+    }
+}
+
+#[derive(Default)]
+pub struct Masks(Vec<Zeroizing<String>>);
+impl Masks {
+    pub fn include(&mut self, values: &Values) {
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+        use std::fmt::Write;
+        for s in values.0.values().filter(|s| !s.is_empty()) {
+            self.0.push(Zeroizing::new(s.clone()));
+            if s.encode_utf16().count() < 4 {
+                continue;
+            }
+            let mut uri = Zeroizing::new(String::with_capacity(s.len() * 3));
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                    uri.push(char::from(b))
+                } else {
+                    let _ = write!(&mut *uri, "%{b:02X}");
+                }
+            }
+            if *uri != *s {
+                self.0.push(uri)
+            }
+            self.0.push(Zeroizing::new(STANDARD.encode(s)));
+            self.0.push(Zeroizing::new(URL_SAFE_NO_PAD.encode(s)));
+            if let Ok(escaped) = serde_json::to_string(s) {
+                let escaped = Zeroizing::new(escaped);
+                if &escaped[1..escaped.len() - 1] != s {
+                    self.0
+                        .push(Zeroizing::new(escaped[1..escaped.len() - 1].to_owned()))
+                }
+            }
+        }
+    }
+    pub fn contains(&self, text: &str) -> bool {
+        self.0.iter().any(|s| text.contains(s.as_str()))
+    }
+    pub fn redact(mut self, text: &str) -> String {
+        self.0.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let mut out = Zeroizing::new(text.to_owned());
-        let mut secrets: Vec<_> = self.0.values().filter(|s| !s.is_empty()).collect();
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for value in secrets {
-            out = Zeroizing::new(out.replace(value, "[已隐藏]"))
+        for value in self.0 {
+            if out.contains(value.as_str()) {
+                out = Zeroizing::new(out.replace(value.as_str(), "[已隐藏]"))
+            }
         }
         std::mem::take(&mut *out)
     }

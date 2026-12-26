@@ -79,6 +79,24 @@ async fn fill_once_reopen_revoke_and_expire() {
                 .contains("fixture-canary")
         );
         assert_eq!(tx.vault_drain(&Inbox).await.expect("wake"), 60000);
+        let audit = Audit {
+            actor: "bot:b",
+            call: Some("c"),
+            sink: Some("exec"),
+            channel: "app",
+        };
+        let (_, _, version) = tx.vault_describe_ref(id, "pwd").await.expect("metadata");
+        let material = tx
+            .vault_resolve(&key, id, version, &["pwd".into()], &audit)
+            .await
+            .expect("sink");
+        assert!(material.field("pwd") == Some("fixture-canary"));
+        assert_eq!(
+            tx.vault_redact(&key, "fixture-canary")
+                .await
+                .expect("redact"),
+            "[已隐藏]"
+        );
         let issue = json!({"itemId":id});
         let t = tx.vault_issue("user", true, &issue).await.expect("ticket");
         let token = t["requestId"].as_str().expect("id");
@@ -102,6 +120,11 @@ async fn fill_once_reopen_revoke_and_expire() {
         )
         .await
         .expect("replace");
+        assert!(
+            tx.vault_resolve(&key, id, version, &["pwd".into()], &audit)
+                .await
+                .is_err()
+        );
         assert!(
             tx.vault_decide(
                 &key,
@@ -133,6 +156,36 @@ async fn fill_once_reopen_revoke_and_expire() {
         )
         .await
         .expect("restore");
+        let request = tx
+            .vault_issue("cli:q", false, &issue)
+            .await
+            .expect("update form");
+        let request_id = request["requestId"].as_str().expect("request");
+        let dismissed = tx
+            .vault_decide(&key, request_id, Decision::Dismiss, &Value::Null, "s", None)
+            .await
+            .expect("dismiss");
+        assert_eq!(dismissed["ok"], true);
+        assert!(
+            tx.vault_decide(&key, request_id, Decision::Submit, &json!({}), "s", None)
+                .await
+                .is_err()
+        );
+        sqlx::query("INSERT INTO app.vault_requests(wid,id,kind,status,requester,item_id,created_at,expires_at)
+        VALUES($1,'stale','reveal','pending','user',$2,1,2)").bind(db.wid).bind(id).execute(tx.connection()).await.expect("stale");
+        assert!(
+            tx.vault_decide(&key, "stale", Decision::Reveal, &Value::Null, "s", None)
+                .await
+                .is_err()
+        );
+        tx.vault_purge().await.expect("maintenance");
+        assert_eq!(
+            tx.vault_card(CardLookup::Id("stale"))
+                .await
+                .expect("lookup")
+                .expect("card")["status"],
+            "expired"
+        );
         tx.commit().await.expect("done");
     }
     isolated(scenario).await;

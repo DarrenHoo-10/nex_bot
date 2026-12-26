@@ -118,3 +118,60 @@ fn envelope_is_item_bound_and_output_redacts_longest_first() {
     );
     assert_ne!(key.seal("a", &v).expect("fresh nonce"), encrypted);
 }
+#[test]
+fn encoded_variants_are_removed_even_in_json() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let sample = "a\n\"! /我";
+    let v = Values(BTreeMap::from([("p".into(), sample.into())]));
+    let escaped = serde_json::to_string(sample).expect("encoded");
+    for s in [
+        sample,
+        &STANDARD.encode(sample),
+        &URL_SAFE_NO_PAD.encode(sample),
+        "a%0A%22!%20%2F%E6%88%91",
+        &escaped[1..escaped.len() - 1],
+    ] {
+        assert!(v.redact(s) == "[已隐藏]");
+    }
+}
+
+#[test]
+fn legacy_iv_body_tag_and_directory_derivation() {
+    let root = [7; 32];
+    let name = "b".repeat(64);
+    for directory in [None, Some(name.as_str())] {
+        let key = VaultKey::from_root(&root, directory).expect("fixture");
+        let mut raw = root;
+        if let Some(d) = directory {
+            let tag = hmac::sign(
+                &hmac::Key::new(hmac::HMAC_SHA256, &root),
+                format!("nexbot-workspace-v1:{d}").as_bytes(),
+            );
+            raw.copy_from_slice(tag.as_ref());
+        }
+        let legacy = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &raw).expect("key"));
+        let iv = [8; 12];
+        let mut clear = br#"{"v":1,"item":"sec_aaaaaaaaaaaa","values":{"pwd":"test"}}"#.to_vec();
+        legacy
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(iv), Aad::empty(), &mut clear)
+            .expect("legacy");
+        let item = "sec_aaaaaaaaaaaa";
+        let value = key
+            .open(item, &STANDARD.encode([iv.as_slice(), &clear].concat()))
+            .expect("read");
+        assert!(value.field("pwd") == Some("test"));
+        let mut bytes = STANDARD
+            .decode(key.seal(item, &value).expect("new"))
+            .expect("decode");
+        let (iv, body) = bytes.split_at_mut(12);
+        let opened = legacy
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(iv).expect("iv"),
+                Aad::empty(),
+                body,
+            )
+            .expect("old adapter");
+        let parsed: serde_json::Value = serde_json::from_slice(opened).expect("JSON");
+        assert!(parsed["v"] == 1 && parsed["item"] == item && parsed["values"]["pwd"] == "test");
+    }
+}
