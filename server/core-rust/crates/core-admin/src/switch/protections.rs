@@ -7,7 +7,7 @@ use std::fs::File;
 
 pub(crate) fn prepare(dir: &Path, s: &State) -> Result<()> {
     files::private(dir, true)?;
-    ProtectionLog::open(dir, s.cut_id).map_err(|_| Failure::Ledger)?;
+    ProtectionLog::open(dir, s.cut_id, s.edge).map_err(|_| Failure::Ledger)?;
     ProtectionLog::open_workspace(dir, s.cut_id, s.wid).map_err(|_| Failure::Ledger)?;
     Ok(())
 }
