@@ -5,16 +5,19 @@ use ring::{
     hmac,
 };
 use std::{io::Read, path::Path};
+use zeroize::Zeroizing;
 
-pub struct Secrets(LessSafeKey);
+pub struct Secrets(Zeroizing<Vec<u8>>);
 
 impl Secrets {
     /// Follow serviceVault precedence but never create a replacement root.
     pub fn load(dir: &Path, workspace: Option<&str>) -> Result<Self> {
         let key = match std::env::var("NEX_CORE_VAULT_KEY") {
             Ok(value) if !value.is_empty() => {
-                let key = STANDARD.decode(&value).map_err(|_| Error::Key)?;
-                if STANDARD.encode(&key) != value {
+                let value = Zeroizing::new(value);
+                let key =
+                    Zeroizing::new(STANDARD.decode(value.as_bytes()).map_err(|_| Error::Key)?);
+                if Zeroizing::new(STANDARD.encode(&*key)) != value {
                     return Err(Error::Key);
                 }
                 key
@@ -29,7 +32,7 @@ impl Secrets {
                         return Err(Error::Key);
                     }
                 }
-                let mut key = Vec::new();
+                let mut key = Zeroizing::new(Vec::with_capacity(33));
                 file.take(33).read_to_end(&mut key)?;
                 key
             }
@@ -40,8 +43,8 @@ impl Secrets {
         if root.len() != 32 {
             return Err(Error::Key);
         }
-        let derived;
-        let bytes = if let Some(name) = workspace {
+        let mut key = Zeroizing::new(root.to_vec());
+        if let Some(name) = workspace {
             if name.len() != 64
                 || !name
                     .bytes()
@@ -49,22 +52,24 @@ impl Secrets {
             {
                 return Err(Error::Key);
             }
-            derived = hmac::sign(
+            let derived = hmac::sign(
                 &hmac::Key::new(hmac::HMAC_SHA256, root),
                 format!("nexbot-workspace-v1:{name}").as_bytes(),
             );
-            derived.as_ref()
-        } else {
-            root
-        };
-        Ok(Self(LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| Error::Key)?,
-        )))
+            key.copy_from_slice(derived.as_ref());
+        }
+        Ok(Self(key))
+    }
+    fn key(&self) -> Result<LessSafeKey> {
+        Ok(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &self.0).map_err(|_| Error::Key)?,
+        ))
     }
     pub fn verify(&self, encoded: &str) -> bool {
-        let Ok(mut data) = STANDARD.decode(encoded) else {
+        let Ok(data) = STANDARD.decode(encoded) else {
             return false;
         };
+        let mut data = Zeroizing::new(data);
         if data.len() < 28 {
             return false;
         }
@@ -72,12 +77,11 @@ impl Secrets {
         let Ok(nonce) = Nonce::try_assume_unique_for_key(iv) else {
             return false;
         };
-        let ok = self
-            .0
-            .open_in_place(nonce, Aad::empty(), body)
-            .is_ok_and(|s| std::str::from_utf8(s).is_ok());
-        body.fill(0);
-        ok
+        let Ok(key) = self.key() else {
+            return false;
+        };
+        key.open_in_place(nonce, Aad::empty(), body)
+            .is_ok_and(|s| std::str::from_utf8(s).is_ok())
     }
 }
 
@@ -93,7 +97,8 @@ mod tests {
         for (key, wrong) in [(&main, &other), (&other, &main)] {
             let iv = [4; 12];
             let mut msg = b"fixture".to_vec();
-            key.0
+            key.key()
+                .expect("key")
                 .seal_in_place_append_tag(Nonce::assume_unique_for_key(iv), Aad::empty(), &mut msg)
                 .expect("seal");
             let encoded = STANDARD.encode([iv.as_slice(), &msg].concat());

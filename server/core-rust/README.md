@@ -134,7 +134,7 @@ async fn stream(
 
 G、W 用 http::supervise 包住服务，配置存储后启动领取一次，5 秒续约，200 毫秒检查墙钟和单调时钟。Busy 可在剩余租期内重试，StaleFence、撤权、墙钟倒退或超过 15 秒不能续约时取消 Permit 并停止任务、SSE、WS，排空后错误退出，由 launchd 换新 boot。validate 是只读检查。已领取的进程在中间件发放本地 fence，实际业务事务仍要验证 PG 写权。
 
-append_event 返回 Result<()>，只登记意图，最终游标从 commit().await?.cursor 获取。直接 DML 同样由延迟约束触发器处理。显式事件保持登记顺序，state 每事务最多一条，排在末尾。一次提交的隐私变化共享一个新的 privacy_epoch，撤回自动带上生效后的代次与 state 游标。业务代码不能提前执行 SET CONSTRAINTS 或手动写 sync_head。
+`append_event` 返回 `Result<()>`，只登记意图，最终游标从 commit().await?.cursor 获取。直接 DML 同样由延迟约束触发器处理。显式事件保持登记顺序，state 每事务最多一条，排在末尾。一次提交的隐私变化共享一个新的 privacy_epoch，撤回自动带上生效后的代次与 state 游标。业务代码不能提前执行 SET CONSTRAINTS 或手动写 sync_head。
 
 发件箱 enqueue 与业务写同事务。claim_due 和 sending 分别提交后才发出请求。sending_for 用 Duration 按调用类型覆盖默认 120 秒。finish 接受同代同 attempt 仍为 sending 的迟到回执，只有明确未执行才传 Outcome::RetryNotExecuted，按 1、2、4、8 秒退避，第 5 次失败终止。接管与 recover_effects 将未发出的 claimed 退回 ready，sending 变 unknown。unknown_attempt 查询待核对的尝试号，用 reconcile 传入原键、尝试号、操作者、证据引用和 Decision::ConfirmedSent 或 ConfirmedNotExecuted { retry }。无结论时保持 unknown。控制表 effect_decision 记下裁决。
 
@@ -156,19 +156,67 @@ CREATE TRIGGER example_removed AFTER DELETE ON app.message
 
 state_event、privacy_event 和 removed_event 在事务末合并，removed_event 参数为 agent 或 group。行触发器按旧语义设置 WHEN，整条语句只需一个变化标记时可参考 preferences_insert 传递 changed 过渡表。UPDATE OF 与值变更的语义不同。导入时仅经 `app.importing(wid)` 验证的批次可跳过派生行为。197 个永久规则和 10 个临时规则由各域按技术方案 §3 分别登记，预览修订、草稿失效、派活复查、任务终结等依赖域语义的规则由对应域实现，不能用通用状态事件替代。
 
-## 导入与核对
+### 提交事件与对账
 
-完整样例见 `core-admin/src/import/preferences.rs`。在本域 mapping 下声明 `&[Mapping]`，提供来源和目标表名、按 SQLite 主键顺序列出的 keys、包含每个源列的 columns、可选 sequence 和逐行 validate。列用 `Column::new` 指定类型，可覆盖 target、nullable、convert。整数对应 bigint，布尔只收 0/1。密文用 Ciphertext，必须提供 Secrets 且禁止转换。目标表由框架注入 wid，冲突键为 wid 加映射后的主键。
+下例使用同一笔 PgWrite 登记显式事件并提交。已有状态触发器的操作直接提交即可。对账需要传入核对过的证据引用，不要将原始回包写入审计。
 
 ```rust
-let plan = Plan { wid, version: "v1", chunk_size: 512, secrets: None, seal: false };
-let copies = [Snapshot { path, tables: preferences::TABLES }];
-let report = plan.run(&import_pool, &copies, |_| true).await?;
+use core_store::{WriteTx, events::{Change, Cursor, EffectKey}, postgres::{Decision, PgWrite}};
+
+pub async fn commit_change(mut tx: PgWrite, change: Change) -> core_domain::Result<Cursor> {
+    tx.append_event(change).await?;
+    Ok(tx.commit().await?.cursor)
+}
+
+pub async fn confirm_sent(
+    mut tx: PgWrite, key: &EffectKey, actor: &str, evidence: &str, receipt: &str,
+) -> core_domain::Result<()> {
+    let attempt = tx.unknown_attempt(key).await?.ok_or(core_domain::CoreError::Conflict)?;
+    tx.reconcile(key, attempt, actor, evidence, Decision::ConfirmedSent(receipt)).await?;
+    tx.commit().await?;
+    Ok(())
+}
 ```
 
-- 只用冻结的 SQLite Backup API 独立副本。core.db 与 runtime.db 可按依赖顺序放进同一批。每个名字只能出现一次，当前内核按单表映射，未声明的表、虚表影子表、漏列、没有稳定主键或未合并 WAL 都阻断。域特有拆分、重建及非数据库文件清点须另行完成。
-- 先核验 integrity_check、foreign_key_check 及模式，再按复合主键流式分页。COPY 到事务私有临时表后按区 INSERT SELECT。检查点与正式行原子提交。源值与目标反读值按类型、长度、NULL 标记各算 SHA-256，目标与转换结果逐块比对。逐表核对行数、外键孤儿、最大序号与 sqlite_sequence 高水位，next_seq 保存在 control.import_watermark。
-- 进度回调返回 false 可在块边界中断。相同 wid、快照摘要、版本和块大小重跑时复查旧块，无需重写业务行。变更转换或校验时升级版本。导入只能在尚未激活的工作区进行，脏批由运维重建。完成全部域核对后用相同计划设 seal=true，封存后禁止重跑。Report 仅有批号、表数、块数、核对数、增加数与封存标志。
+## 导入与核对
+
+域内声明 `&[Mapping]`，按源库将各域切片拼在一起。以下示例适用于仅含偏好表和 schema_migrations 的独立副本。其余类型、拆分和合并见 `crates/core-admin/src/import/tests.rs` 的 TYPES 与 OTHERS。
+
+```rust
+use core_admin::import::{Column, Disposition, Error, Kind, Mapping, Plan, Report, Snapshot, Value};
+
+pub const PREFS: &[Mapping] = &[Mapping {
+    validate: |row| match (row.get("key")?, row.get("version")?, row.get("value_json")?) {
+        (Value::Text(k), Value::Integer(1..), Value::Text(s))
+            if !k.is_empty() && serde_json::from_str::<serde_json::Value>(s).is_ok() => Ok(()),
+        _ => Err(Error::Invalid),
+    },
+    ..Mapping::copy("user_preferences", "app.user_preferences", &["key"], &[
+        Column::new("key", Kind::Text),
+        Column::new("value_json", Kind::Text),
+        Column::new("version", Kind::Integer),
+        Column::new("updated_at", Kind::Integer),
+    ])
+}];
+
+pub async fn load(
+    pool: &sqlx::PgPool, wid: uuid::Uuid, path: &std::path::Path,
+) -> core_admin::import::Result<Report> {
+    let metadata: &[Mapping] = &[Mapping::omit("schema_migrations", Disposition::Skip)];
+    let tables = [PREFS, metadata].concat();
+    let files = [Snapshot { path, tables: &tables }];
+    let plan = Plan { wid, version: "v1", chunk_size: 512, secrets: None, seal: false };
+    plan.run(pool, &files, |_| true).await
+}
+```
+
+- 只读冻结的 SQLite Backup API 副本。规范化父目录后拒绝末段链接、非常规文件和带 `-wal` 或 `-journal` 的快照。先检查完整性、源外键和列清单。SQLite 内部表由内核处理，sqlite_sequence 参与序号水位核验。其他表缺任何一张都会失败。
+- Copy 是默认处置。FTS 虚表及每张影子表逐个用 `Mapping::omit(name, Disposition::Rebuild)` 登记，实际重建由对应域完成。Skip 明确排除。Archive 必须提供真实归档目标和列映射。Split 为同一源表声明多项映射，Merge 为多个来源声明同一目标，均用 `Mapping { disposition: …, ..Mapping::copy(…) }` 设置。合并必须通过源键或派生列避免目标主键碰撞。
+- keys 按 SQLite 主键顺序，确实无主键时使用 `&["rowid"]` 并映射或显式忽略 rowid。逐列声明 source、target、nullable 和 convert，`ignored` 列出省略的源列，`defaults` 声明由 PG 默认值补齐的目标列。filter 和 `Column::derived` 用原始源列名取值，validate 按转换后的目标列名取值。空键、重复键、无效 UTF-8、文本 NUL、非有限数均阻断。
+- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 接收 JSON 文本，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。Ciphertext 禁止转换，空表或全 NULL 仍须配置 Secrets。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
+- 目标默认 app，也可指定 control 公共业务表。只向当前 IMPORTING 区开放公共导入，写入还要匹配未封存批次。框架注入 wid，按 PG 实际主键反读，支持仅含 wid 的头表。首次块不忽略冲突，按类型、长度和 NULL 计算摘要校验。报告的 mappings 逐项列出快照编号、来源、去向、处置、忽略列、默认列、扫描行数和过滤行数，不含数据内容。
+- 普通表按依赖顺序导入，每页与检查点原子提交。遇到第一个带可延迟外键的目标后，将该表和余下表放进同一事务，允许跨块和跨表前向引用。全部装入后按目标合计行数、核对孤儿、最大序号和水位，最终检查延迟约束并提交。导入事务上限 300 秒。已提交的普通块支持断点重跑，延迟组失败则整组重做。
+- 批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换或校验规则时升级版本。相同计划重跑复查已提交块，核验完成才用 `seal=true` 封存。脏批由运维清理重建。
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
 

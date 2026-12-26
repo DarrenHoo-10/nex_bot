@@ -310,7 +310,7 @@ BEGIN
   EXECUTE format('GRANT USAGE ON SCHEMA app,control TO %I',login_role);
   EXECUTE format('GRANT EXECUTE ON FUNCTION control.allowed,control.check_read,app.current_wid TO %I',login_role);
   IF p IN ('runtime','edge') THEN
-    EXECUTE format('GRANT EXECUTE ON FUNCTION control.bind_writer,control.claim,control.renew,control.validate,control.check_writer,
+    EXECUTE format('GRANT EXECUTE ON FUNCTION control.import_open,control.bind_writer,control.claim,control.renew,control.validate,control.check_writer,
       app.importing,app.emit TO %I',login_role);
   END IF;
   IF p='edge' THEN
@@ -331,6 +331,8 @@ BEGIN
       EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO %I',current_database(),login_role);
       EXECUTE format('GRANT EXECUTE ON FUNCTION control.check_writer,app.importing,control.start_batch,
         control.bind_batch,control.finish_batch TO %I',login_role);
+      EXECUTE format('GRANT SELECT,INSERT ON control.identity,control.route,control.revocation,control.shared_receipt,control.edge_head TO %I',login_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION control.import_open TO %I',login_role);
       EXECUTE format('GRANT SELECT,INSERT ON control.import_chunk,control.import_watermark TO %I',login_role);
     END IF;
   END IF;

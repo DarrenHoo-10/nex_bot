@@ -10,6 +10,8 @@ pub(super) struct Destination<'a> {
     pub pool: &'a PgPool,
     pub wid: Uuid,
     pub batch: Uuid,
+    pub grouped: bool,
+    open: Option<Tx>,
 }
 
 async fn scoped(pool: &PgPool, wid: Uuid) -> Result<Tx> {
@@ -41,9 +43,18 @@ impl<'a> Destination<'a> {
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Self { pool, wid, batch })
+        Ok(Self {
+            pool,
+            wid,
+            batch,
+            grouped: false,
+            open: None,
+        })
     }
-    async fn transaction(&self) -> Result<Tx> {
+    async fn transaction(&mut self) -> Result<Tx> {
+        if let Some(tx) = self.open.take() {
+            return Ok(tx);
+        }
         let mut tx = scoped(self.pool, self.wid).await?;
         sqlx::query("SELECT control.bind_batch($1)")
             .bind(self.batch)
@@ -51,31 +62,99 @@ impl<'a> Destination<'a> {
             .await?;
         Ok(tx)
     }
-    pub async fn seal(&self) -> Result<()> {
-        let mut tx = scoped(self.pool, self.wid).await?;
-        sqlx::query("SELECT control.finish_batch($1)")
-            .bind(self.batch)
+    async fn checkpoint(&mut self, tx: Tx) -> Result<()> {
+        if self.grouped {
+            self.open = Some(tx);
+        } else {
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    /// With a forward reference even a page COMMIT would check the FK too
+    /// soon. Keep that suffix in a single transaction until the final audit.
+    pub async fn prepare(&mut self, m: &Mapping) -> Result<Vec<String>> {
+        let table = m.table()?;
+        let mut tx = self.transaction().await?;
+        let deferred:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_constraint WHERE conrelid=$1::text::regclass AND contype='f' AND condeferrable)")
+            .bind(&table).fetch_one(&mut *tx).await?;
+        if deferred && !self.grouped {
+            sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+                .execute(&mut *tx)
+                .await?;
+            self.grouped = true;
+        }
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT a.attname::text FROM pg_constraint p
+             JOIN pg_attribute a ON a.attrelid=p.conrelid AND a.attnum=ANY(p.conkey)
+             WHERE p.contype='p' AND p.conrelid=$1::text::regclass",
+        )
+        .bind(&table)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !keys.iter().any(|k| k == "wid")
+            || keys
+                .iter()
+                .any(|k| k != "wid" && !m.columns.iter().any(|c| c.target == k))
+        {
+            return Err(Error::Mapping);
+        }
+        for &name in m.defaults {
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=$1::text::regclass
+                AND attname=$2 AND atthasdef AND NOT attisdropped)",
+            )
+            .bind(&table)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !valid {
+                return Err(Error::Mapping);
+            }
+        }
+        self.checkpoint(tx).await?;
+        Ok(keys.into_iter().filter(|k| k != "wid").collect())
+    }
+
+    pub async fn finish(mut self, seal: bool) -> Result<()> {
+        let mut tx = self.transaction().await?;
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
             .execute(&mut *tx)
             .await?;
+        if seal {
+            sqlx::query("SELECT control.finish_batch($1)")
+                .bind(self.batch)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
 
-    pub async fn chunk(&self, m: &Mapping, number: i64, page: &Page) -> Result<u64> {
+    pub async fn chunk(
+        &mut self,
+        m: &Mapping,
+        source: &str,
+        pk: &[String],
+        number: i64,
+        page: &Page,
+    ) -> Result<u64> {
         let mut tx = self.transaction().await?;
-        let table = format!("app.{}", quote(m.target));
+        let table = m.table()?;
         let names = m
             .columns
             .iter()
             .map(|c| quote(c.target))
             .collect::<Vec<_>>();
         let columns = names.join(",");
-        let keys = m
-            .keys
-            .iter()
-            .map(|k| m.index(k).map(|i| names[i].clone()))
-            .collect::<Result<Vec<_>>>()?
-            .join(",");
+        let keys = pk.iter().map(|k| quote(k)).collect::<Vec<_>>().join(",");
+        for row in &page.rows {
+            for (c, v) in m.columns.iter().zip(row) {
+                if pk.iter().any(|k| k == c.target) {
+                    source::check_key(v)?;
+                }
+            }
+        }
         let size = page.rows.len() as i64;
         let old = sqlx::query_as::<_, (i64, Vec<u8>, Vec<u8>)>(
             "SELECT rows,source_hash,target_hash FROM control.import_chunk
@@ -83,7 +162,7 @@ impl<'a> Destination<'a> {
         )
         .bind(self.wid)
         .bind(self.batch)
-        .bind(m.source)
+        .bind(source)
         .bind(number)
         .fetch_optional(&mut *tx)
         .await?;
@@ -115,15 +194,36 @@ impl<'a> Destination<'a> {
         let inserted = if old.is_some() {
             0
         } else {
-            sqlx::query(&format!("INSERT INTO {table}(wid,{columns})
-                SELECT $1,{columns} FROM pg_temp.load_page ORDER BY __pos ON CONFLICT(wid,{keys}) DO NOTHING"))
-                .bind(self.wid).execute(&mut *tx).await?.rows_affected()
-        };
-        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            let count = sqlx::query(&format!(
+                "INSERT INTO {table}(wid,{columns})
+                SELECT $1,{columns} FROM pg_temp.load_page ORDER BY __pos"
+            ))
+            .bind(self.wid)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(
+                |err| match err.as_database_error().and_then(|e| e.code()).as_deref() {
+                    Some("23505" | "23503" | "23514" | "23502") => Error::Integrity,
+                    _ => Error::Database,
+                },
+            )?
+            .rows_affected();
+            if count != size as u64 {
+                return Err(Error::Integrity);
+            }
+            count
+        };
+        let join = if pk.is_empty() {
+            // A head table has only wid as its primary key.
+            if size != 1 {
+                return Err(Error::Integrity);
+            }
+            "ON true".to_owned()
+        } else {
+            format!("USING({keys})")
+        };
         let rows = sqlx::query(&format!(
-            "SELECT {columns} FROM {table} t JOIN pg_temp.load_page p USING({keys})
+            "SELECT {columns} FROM {table} t JOIN pg_temp.load_page p {join}
              WHERE t.wid=$1 ORDER BY p.__pos",
             columns = names
                 .iter()
@@ -156,16 +256,19 @@ impl<'a> Destination<'a> {
         if old.is_none() {
             sqlx::query("INSERT INTO control.import_chunk(wid,batch_id,source,chunk,rows,source_hash,target_hash)
                 VALUES($1,$2,$3,$4,$5,$6,$7)")
-                .bind(self.wid).bind(self.batch).bind(m.source).bind(number).bind(size)
+                .bind(self.wid).bind(self.batch).bind(source).bind(number).bind(size)
                 .bind(&page.hash).bind(hash.as_ref()).execute(&mut *tx).await?;
         }
-        tx.commit().await?;
+        sqlx::query("DROP TABLE pg_temp.load_page")
+            .execute(&mut *tx)
+            .await?;
+        self.checkpoint(tx).await?;
         Ok(inserted)
     }
 
-    pub async fn verify(&self, m: &Mapping, stats: (i64, i64, i64)) -> Result<()> {
+    pub async fn verify(&mut self, m: &Mapping, stats: (i64, i64, i64)) -> Result<()> {
         let mut tx = self.transaction().await?;
-        let table = format!("app.{}", quote(m.target));
+        let table = m.table()?;
         let max = if let Some(seq) = m.sequence {
             format!(
                 "coalesce(max({}),0)",
@@ -191,7 +294,7 @@ impl<'a> Destination<'a> {
             FROM pg_constraint fk CROSS JOIN LATERAL unnest(fk.conkey,fk.confkey) k(src,dst)
             JOIN pg_attribute a ON a.attrelid=fk.conrelid AND a.attnum=k.src
             JOIN pg_attribute b ON b.attrelid=fk.confrelid AND b.attnum=k.dst
-            WHERE fk.contype='f' AND fk.conrelid=$1::text::regclass AND fk.confrelid::regclass::text<>'control.workspace'
+            WHERE fk.contype='f' AND fk.conrelid=$1::text::regclass AND fk.confrelid<>'control.workspace'::regclass
             GROUP BY fk.oid")
             .bind(&table).fetch_all(&mut *tx).await?;
         for sql in checks {
@@ -206,22 +309,40 @@ impl<'a> Destination<'a> {
         if m.sequence.is_some() {
             let next = stats.2.max(0).checked_add(1).ok_or(Error::Invalid)?;
             sqlx::query("INSERT INTO control.import_watermark VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-                .bind(self.wid).bind(self.batch).bind(m.source).bind(pair.1).bind(next).execute(&mut *tx).await?;
+                .bind(self.wid).bind(self.batch).bind(&table).bind(pair.1).bind(next).execute(&mut *tx).await?;
             let water:(i64,i64)=sqlx::query_as("SELECT max_seq,next_seq FROM control.import_watermark WHERE wid=$1 AND batch_id=$2 AND source=$3")
-                .bind(self.wid).bind(self.batch).bind(m.source).fetch_one(&mut *tx).await?;
+                .bind(self.wid).bind(self.batch).bind(&table).fetch_one(&mut *tx).await?;
             if water != (pair.1, next) {
                 return Err(Error::Integrity);
             }
         }
-        tx.commit().await?;
-        Ok(())
+        self.checkpoint(tx).await
     }
 }
 
 fn read(row: &PgRow, i: usize, kind: Kind) -> Result<Value> {
     let cell = match kind {
         Kind::Text | Kind::Ciphertext => row.try_get::<Option<String>, _>(i)?.map(Value::Text),
-        Kind::Integer => row.try_get::<Option<i64>, _>(i)?.map(Value::Integer),
+        Kind::Uuid => row
+            .try_get::<Option<Uuid>, _>(i)?
+            .map(|v| Value::Text(v.to_string())),
+        Kind::Jsonb => row
+            .try_get::<Option<serde_json::Value>, _>(i)?
+            .map(|v| Value::Text(v.to_string())),
+        Kind::TextArray => row
+            .try_get::<Option<Vec<String>>, _>(i)?
+            .map(|v| source::array_text(&v))
+            .transpose()?
+            .map(Value::Text),
+        Kind::Timestamptz => row
+            .try_get::<Option<time::OffsetDateTime>, _>(i)?
+            .map(source::timestamp)
+            .transpose()?
+            .map(Value::Text),
+        Kind::Int4 => row
+            .try_get::<Option<i32>, _>(i)?
+            .map(|v| Value::Integer(i64::from(v))),
+        Kind::Integer | Kind::InternalI64 => row.try_get::<Option<i64>, _>(i)?.map(Value::Integer),
         Kind::Boolean => row
             .try_get::<Option<bool>, _>(i)?
             .map(|v| Value::Integer(v.into())),

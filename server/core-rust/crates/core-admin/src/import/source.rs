@@ -5,50 +5,67 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Read,
-    path::{Component, Path},
+    path::{Path, PathBuf},
 };
 
-pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
+fn normalized(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
-    let mut current = std::path::PathBuf::new();
-    for component in absolute.components() {
-        if matches!(component, Component::ParentDir) {
-            return Err(Error::Source);
-        }
-        current.push(component);
-        if let Component::Normal(_) = component {
-            let meta = current.symlink_metadata()?;
-            if meta.is_symlink() {
-                return Err(Error::Source);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 {
-                    return Err(Error::Source);
-                }
-            }
-        }
-    }
-    if !current.is_file() {
+    let name = absolute.file_name().ok_or(Error::Source)?;
+    Ok(absolute
+        .parent()
+        .ok_or(Error::Source)?
+        .canonicalize()?
+        .join(name))
+}
+
+pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
+    let path = normalized(path)?;
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() {
         return Err(Error::Source);
     }
-    Ok(fs::File::open(current)?)
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(Error::Source);
+        }
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Source);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(Error::Source);
+        }
+    }
+    Ok(file)
 }
 
 pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
     // Input is a closed Backup API copy, never an active source or a raw
     // main file with unapplied frames. Do not open, truncate or remove its WAL.
+    let path = normalized(path)?;
     for suffix in ["-wal", "-journal"] {
         let mut side = path.as_os_str().to_owned();
         side.push(suffix);
         match fs::symlink_metadata(side) {
-            Ok(meta) if meta.is_file() && meta.len() == 0 => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(Error::Source),
         }
     }
-    let mut file = regular_file(path)?;
+    let mut file = regular_file(&path)?;
     let mut hash = Context::new(&SHA256);
     let mut buf = [0; 65536];
     loop {
@@ -66,12 +83,29 @@ pub(super) struct Page {
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,
     pub hash: Vec<u8>,
+    pub scanned: u64,
 }
+
+impl Mapping {
+    fn inputs(&self) -> Vec<&'static str> {
+        self.columns
+            .iter()
+            .filter(|c| c.derive.is_none())
+            .map(|c| c.source)
+            .chain(self.ignored.iter().copied())
+            .collect()
+    }
+}
+
 impl Source {
     pub fn open(path: &Path, tables: &[Mapping]) -> Result<Self> {
+        let path = normalized(path)?;
+        let _file = regular_file(&path)?;
         let db = Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")?;
         if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
@@ -79,31 +113,44 @@ impl Source {
         {
             return Err(Error::Integrity);
         }
-        let names = db
-            .prepare(
-                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'",
-            )?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        let declared: BTreeSet<_> = tables.iter().map(|m| m.source.to_owned()).collect();
-        if names != declared || declared.len() != tables.len() || tables.is_empty() {
+        let names=db.prepare("SELECT name,type FROM pragma_table_list WHERE schema='main' AND type<>'view' AND name NOT GLOB 'sqlite_*'")?
+            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
+            .collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
+        let declared: BTreeSet<_> = tables.iter().map(|m| m.source).collect();
+        if tables.is_empty() || !names.keys().map(String::as_str).eq(declared) {
             return Err(Error::Unmapped);
         }
-        let mut targets = BTreeSet::new();
         for m in tables {
             ident(m.source)?;
-            ident(m.target)?;
-            if !targets.insert(m.target) {
+            if names[m.source] != "table" && m.disposition != Disposition::Rebuild {
                 return Err(Error::Mapping);
             }
+            if tables.iter().filter(|n| n.source == m.source).count() > 1
+                && m.disposition != Disposition::Split
+            {
+                return Err(Error::Mapping);
+            }
+            if m.omitted() {
+                if !m.target.is_empty() || !m.columns.is_empty() || !m.keys.is_empty() {
+                    return Err(Error::Mapping);
+                }
+                continue;
+            }
+            m.table()?;
             let mut fields = BTreeSet::new();
             for c in m.columns {
-                ident(c.source)?;
                 ident(c.target)?;
-                if (c.kind == Kind::Ciphertext && c.convert.is_some())
-                    || !fields.insert(c.target)
+                if !fields.insert(c.target)
                     || matches!(c.target, "wid" | "__pos")
+                    || (c.kind == Kind::Ciphertext && (c.convert.is_some() || c.derive.is_some()))
+                    || (c.derive.is_some() && (!c.source.is_empty() || c.convert.is_some()))
                 {
+                    return Err(Error::Mapping);
+                }
+            }
+            for &name in m.defaults {
+                ident(name)?;
+                if !fields.insert(name) || name == "wid" {
                     return Err(Error::Mapping);
                 }
             }
@@ -113,20 +160,32 @@ impl Source {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if m.keys.is_empty()
-                || schema.len() != m.columns.len()
-                || schema
-                    .iter()
-                    .any(|(name, _)| !m.columns.iter().any(|c| c.source == name))
-                || !schema
-                    .iter()
-                    .filter(|(_, pk)| *pk > 0)
-                    .map(|(n, _)| n.as_str())
-                    .eq(m.keys.iter().copied())
-                || m.sequence.is_some_and(|seq| {
-                    !m.columns
-                        .iter()
-                        .any(|c| c.source == seq && c.kind == Kind::Integer)
+            let mut keys: Vec<_> = schema
+                .iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let mut expected: BTreeSet<_> = schema.iter().map(|(name, _)| name.as_str()).collect();
+            if keys.is_empty() {
+                if expected.iter().any(|k| k.eq_ignore_ascii_case("rowid")) {
+                    return Err(Error::Mapping);
+                }
+                keys.push("rowid");
+                expected.insert("rowid");
+            }
+            let inputs = m.inputs();
+            for name in &inputs {
+                ident(name)?;
+            }
+            if expected.len() != inputs.len()
+                || expected != inputs.into_iter().collect()
+                || keys != m.keys
+                || m.sequence.is_some_and(|name| {
+                    !m.columns.iter().any(|c| {
+                        c.source == name
+                            && matches!(c.kind, Kind::Integer | Kind::InternalI64)
+                            && c.convert.is_none()
+                    })
                 })
             {
                 return Err(Error::Mapping);
@@ -142,12 +201,12 @@ impl Source {
         limit: i64,
         secrets: Option<&Secrets>,
     ) -> Result<Page> {
-        let columns = m
-            .columns
-            .iter()
-            .map(|c| quote(c.source))
-            .collect::<Vec<_>>()
-            .join(",");
+        if secrets.is_none() && m.columns.iter().any(|c| c.kind == Kind::Ciphertext) {
+            return Err(Error::Key);
+        }
+        let names = m.inputs();
+        let outputs: Vec<_> = m.columns.iter().map(|c| c.target).collect();
+        let columns = names.iter().map(|c| quote(c)).collect::<Vec<_>>().join(",");
         let keys = m
             .keys
             .iter()
@@ -168,10 +227,9 @@ impl Source {
         let mut rows = Vec::new();
         let mut last = Vec::new();
         let mut hash = Context::new(&SHA256);
+        let mut scanned = 0;
         while let Some(row) = query.next()? {
-            // rusqlite's ValueRef -> Value assumes valid UTF-8. Damaged
-            // snapshots must fail verification without panicking.
-            let raw = (0..m.columns.len())
+            let raw = (0..names.len())
                 .map(|i| {
                     use rusqlite::types::ValueRef;
                     match row.get_ref(i)? {
@@ -182,52 +240,59 @@ impl Source {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for cell in &raw {
-                check_value(cell)?;
+            for (name, cell) in names.iter().zip(&raw) {
+                let internal = m
+                    .columns
+                    .iter()
+                    .any(|c| c.source == *name && c.kind == Kind::InternalI64);
+                check_value(cell, internal)?;
             }
+            scanned += 1;
             hash_row(&mut hash, &raw);
+            let view = RowView {
+                names: &names,
+                values: &raw,
+            };
             last = m
                 .keys
                 .iter()
                 .map(|name| {
-                    let value = raw[m.index(name)?].clone();
-                    if value == Value::Null {
-                        return Err(Error::Integrity);
-                    }
-                    Ok(value)
+                    let v = view.get(name)?;
+                    check_key(v)?;
+                    Ok(v.clone())
                 })
                 .collect::<Result<_>>()?;
-            let converted = raw
-                .into_iter()
-                .zip(m.columns)
-                .map(|(cell, col)| {
-                    let value = if let Some(convert) = col.convert {
-                        convert(cell)?
+            if !(m.filter)(view)? {
+                continue;
+            }
+            let converted = m
+                .columns
+                .iter()
+                .map(|c| {
+                    let value = if let Some(f) = c.derive {
+                        f(view)?
                     } else {
-                        cell
+                        view.get(c.source)?.clone()
                     };
-                    check_value(&value)?;
-                    match (&value, col.kind) {
-                        (Value::Null, _) if col.nullable => {}
-                        (Value::Integer(_), Kind::Integer)
-                        | (Value::Real(_), Kind::Real)
-                        | (Value::Integer(0 | 1), Kind::Boolean)
-                        | (Value::Text(_), Kind::Text)
-                        | (Value::Blob(_), Kind::Bytes) => {}
-                        (Value::Text(value), Kind::Ciphertext)
-                            if secrets.is_some_and(|s| s.verify(value)) => {}
-                        _ => return Err(Error::Invalid),
-                    }
-                    Ok(value)
+                    let value = if let Some(f) = c.convert {
+                        f(value)?
+                    } else {
+                        value
+                    };
+                    normalize(value, c, secrets)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            (m.validate)(&converted)?;
+            (m.validate)(RowView {
+                names: &outputs,
+                values: &converted,
+            })?;
             rows.push(converted);
         }
         Ok(Page {
             rows,
             last,
             hash: hash.finish().as_ref().to_vec(),
+            scanned,
         })
     }
     pub fn stats(&self, m: &Mapping) -> Result<(i64, i64, i64)> {
@@ -258,15 +323,98 @@ impl Source {
     }
 }
 
-fn check_value(value: &Value) -> Result<()> {
+pub(super) fn check_key(value: &Value) -> Result<()> {
+    if matches!(value, Value::Null)
+        || matches!(value,Value::Text(s) if s.is_empty())
+        || matches!(value,Value::Blob(b) if b.is_empty())
+    {
+        return Err(Error::Integrity);
+    }
+    Ok(())
+}
+fn check_value(value: &Value, internal: bool) -> Result<()> {
     if matches!(value,Value::Text(s) if s.contains('\0'))
         || matches!(value,Value::Real(n) if !n.is_finite())
+        || matches!(value,Value::Integer(n) if !internal && n.unsigned_abs()>9_007_199_254_740_991)
     {
         return Err(Error::Invalid);
     }
     Ok(())
 }
-
+pub(super) fn array_text(values: &[String]) -> Result<String> {
+    if values.iter().any(|s| s.contains('\0')) {
+        return Err(Error::Invalid);
+    }
+    let escaped = values
+        .iter()
+        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>();
+    Ok(format!("{{{}}}", escaped.join(",")))
+}
+pub(super) fn timestamp(value: time::OffsetDateTime) -> Result<String> {
+    if !value.nanosecond().is_multiple_of(1000) {
+        return Err(Error::Invalid);
+    }
+    value
+        .checked_to_offset(time::UtcOffset::UTC)
+        .ok_or(Error::Invalid)?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| Error::Invalid)
+}
+fn safe_json(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().all(safe_json),
+        serde_json::Value::Object(map) => map.values().all(safe_json),
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|x| x.fract() != 0.0 || x.abs() <= 9_007_199_254_740_991.0),
+        _ => true,
+    }
+}
+fn normalize(value: Value, c: &Column, secrets: Option<&Secrets>) -> Result<Value> {
+    check_value(&value, c.kind == Kind::InternalI64)?;
+    match (&value, c.kind) {
+        (Value::Null, _) if c.nullable => {}
+        (Value::Integer(_), Kind::Integer | Kind::InternalI64)
+        | (Value::Real(_), Kind::Real)
+        | (Value::Integer(0 | 1), Kind::Boolean)
+        | (Value::Text(_), Kind::Text)
+        | (Value::Blob(_), Kind::Bytes) => {}
+        (Value::Integer(n), Kind::Int4) if i32::try_from(*n).is_ok() => {}
+        (Value::Text(s), Kind::Ciphertext) if secrets.is_some_and(|k| k.verify(s)) => {}
+        (Value::Text(s), Kind::Jsonb) => {
+            let json = serde_json::from_str::<serde_json::Value>(s).map_err(|_| Error::Invalid)?;
+            if !safe_json(&json) {
+                return Err(Error::Invalid);
+            }
+            return Ok(Value::Text(json.to_string()));
+        }
+        (Value::Text(s), Kind::Uuid) => {
+            return Ok(Value::Text(
+                Uuid::parse_str(s).map_err(|_| Error::Invalid)?.to_string(),
+            ));
+        }
+        (Value::Text(s), Kind::TextArray) => {
+            return Ok(Value::Text(array_text(
+                &serde_json::from_str::<Vec<String>>(s).map_err(|_| Error::Invalid)?,
+            )?));
+        }
+        (Value::Text(s), Kind::Timestamptz) => {
+            return Ok(Value::Text(timestamp(
+                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| Error::Invalid)?,
+            )?));
+        }
+        (Value::Integer(ms), Kind::Timestamptz) => {
+            return Ok(Value::Text(timestamp(
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(*ms) * 1_000_000)
+                    .map_err(|_| Error::Invalid)?,
+            )?));
+        }
+        _ => return Err(Error::Invalid),
+    }
+    Ok(value)
+}
 pub(super) fn hash_row(hash: &mut Context, values: &[Value]) {
     for v in values {
         let (tag, data): (u8, &[u8]) = match v {

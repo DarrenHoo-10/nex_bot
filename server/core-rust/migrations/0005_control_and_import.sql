@@ -36,7 +36,18 @@ BEGIN
 END $$;
 CREATE TRIGGER guard_shared BEFORE UPDATE OR DELETE ON control.shared_receipt
   FOR EACH ROW EXECUTE FUNCTION control.guard_shared();
-SELECT control.protect('control.edge_head',ARRAY['edge']);
+CREATE FUNCTION control.import_open(w uuid) RETURNS boolean LANGUAGE sql STABLE
+SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $body$
+  SELECT control.allowed(w,ARRAY['import']) AND EXISTS(SELECT FROM control.authority
+    WHERE wid=w AND phase='IMPORTING' AND first_write_at IS NULL)
+$body$;
+CREATE FUNCTION control.protect_shared(t regclass) RETURNS void LANGUAGE plpgsql AS $body$
+BEGIN
+  PERFORM control.protect(t,ARRAY['edge','import']);
+  EXECUTE format('CREATE POLICY importing_only ON %s AS RESTRICTIVE USING(
+     (SELECT control.allowed(app.current_wid(),ARRAY[''edge'']) OR control.import_open(app.current_wid())))',t);
+END $body$;
+SELECT control.protect_shared('control.edge_head');
 SELECT control.guard('control.edge_head');
 CREATE FUNCTION control.edge_changed() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE w uuid:=CASE WHEN TG_OP='DELETE' THEN OLD.wid ELSE NEW.wid END;
@@ -50,7 +61,7 @@ DECLARE t regclass;
 BEGIN
   FOREACH t IN ARRAY ARRAY['control.identity','control.revocation','control.route','control.shared_receipt']::regclass[]
   LOOP
-    PERFORM control.protect(t,ARRAY['edge']);
+    PERFORM control.protect_shared(t);
     PERFORM control.guard(t);
     EXECUTE format('CREATE CONSTRAINT TRIGGER edge_changed AFTER INSERT OR UPDATE OR DELETE ON %s DEFERRABLE INITIALLY DEFERRED
       FOR EACH ROW EXECUTE FUNCTION control.edge_changed()',t);

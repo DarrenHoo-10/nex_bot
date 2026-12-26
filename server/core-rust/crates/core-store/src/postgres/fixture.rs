@@ -118,9 +118,9 @@ async fn as_role(
                 Ok(())
             })
         })
-        .connect_with(options)
-        .await
-        .expect("test login")
+        // A case only needs a subset of roles. Avoid holding unused server
+        // connections for every isolated database during parallel tests.
+        .connect_lazy_with(options)
 }
 
 pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
