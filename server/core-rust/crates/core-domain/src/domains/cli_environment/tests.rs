@@ -409,3 +409,99 @@ fn private_commands_require_current_group_and_project() {
     create["args"]["project"] = json!("project");
     assert!(!Request::parse("a", &create).unwrap().allowed());
 }
+
+#[test]
+fn oauth_boolean_marker_and_fixed_errors_only() {
+    let mut v = json!({"flowId":"f","method":"oauth","engine":"claude","accountId":"user","phase":"browser","updatedAt":1});
+    for url in [
+        "https://claude.ai/oauth/authorize?code=true&state=abc",
+        "https://console.anthropic.com/oauth/authorize?code=true",
+        "https://auth.openai.com/authorize",
+        "https://accounts.google.com/o/oauth2/v2/auth?state=test",
+    ] {
+        v["url"] = json!(url);
+        assert_eq!(accounts::flow("a", &v).unwrap()["url"], url);
+    }
+    for url in [
+        "https://claude.ai/?code=false",
+        "https://claude.ai/?code=token",
+        "https://claude.ai/?code=true&code=value",
+        "https://claude.ai/?%63ode=1",
+        "https://claude.ai.bad.test/?code=true",
+        "https://attacker.test/",
+        "http://claude.ai/?code=true",
+        "https://claude.ai:1234/",
+        "https://claude.ai/?client_secret=x",
+        "https://claude.ai/?code=true#token",
+    ] {
+        v["url"] = json!(url);
+        assert!(accounts::flow("a", &v).is_err(), "{url}")
+    }
+    v["phase"] = json!("failed");
+    v["error"] = json!("SYNTHETIC-INPUT");
+    for (err, msg) in [
+        ("invalid_key", "API Key 无效"),
+        ("invalid_code", "授权码无效或已过期"),
+        ("expired", "登录已超时，请重试"),
+        ("timeout", "登录超时，请检查网络后重试"),
+        ("device_code_disabled", "当前账号未开启设备码登录"),
+        ("other", "登录失败，请重试"),
+    ] {
+        v["errorCode"] = json!(err);
+        let public = accounts::flow("a", &v).unwrap();
+        assert_eq!(public["error"], msg);
+        assert!(public.get("url").is_none());
+        assert!(!public.to_string().contains("SYNTHETIC"));
+    }
+}
+
+#[test]
+fn collector_binding_does_not_guess_an_installation_by_id() {
+    let mut core = json!({"id":"same","name":"local","platform":"windows","online":true});
+    let external = json!([{"installationId":"same","deviceName":"remote"}]);
+    let rows = stats::devices(&[core.clone()], &external, &Value::Null);
+    assert!(rows[0].get("deviceId").is_none());
+    assert_eq!(rows[0]["deviceName"], "remote");
+    core["collectorError"] = json!("unavailable");
+    let rows = stats::devices(&[core], &Value::Null, &Value::Null);
+    assert_eq!(rows[0]["deviceId"], "same");
+}
+
+#[test]
+fn optional_probe_and_protocol_limits() {
+    let probe = json!({"deviceId":"a","id":null,"accountId":null});
+    assert_eq!(
+        Operation::parse("accounts/probe", &probe).unwrap().args,
+        json!({})
+    );
+    let mut git =
+        json!({"source":"worktree","fingerprint":"a".repeat(64),"added":1000000,"removed":1000000});
+    assert!(replies::result("a", "git", None, &git).is_ok());
+    for (k, v) in [
+        ("fingerprint", json!("a".repeat(63))),
+        ("added", json!(1000001)),
+        ("removed", json!(1000001)),
+    ] {
+        let original = git[k].clone();
+        git[k] = v;
+        assert!(replies::result("a", "git", None, &git).is_err());
+        git[k] = original;
+    }
+    let msg =
+        json!({"type":"cli.todo.call","callId":"test","ref":"pi:one","command":"list","args":{}});
+    let req = calls::Request::parse("a", &msg).unwrap();
+    let r = calls::Reply {
+        text: None,
+        data: None,
+        error: Some("🥑".repeat(600)),
+        undelivered: None,
+    };
+    assert_eq!(
+        req.response(&r).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .encode_utf16()
+            .count(),
+        1000
+    );
+}

@@ -315,7 +315,9 @@ pub fn devices(core: &[Value], filters: &Value, details: &Value) -> Vec<Value> {
             .iter()
             .find(|c| {
                 c["tokendanceInstallationId"] == id
-                    || c["tokendanceInstallationId"].is_null() && c["id"] == id
+                    || c["tokendanceInstallationId"].is_null()
+                        && c["collectorError"].is_string()
+                        && c["id"] == id
             })
             .unwrap_or(&Value::Null);
         let detail = list(details)

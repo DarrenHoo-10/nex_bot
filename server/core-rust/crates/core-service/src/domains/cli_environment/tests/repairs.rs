@@ -1,0 +1,431 @@
+use super::*;
+use crate::http::jobs;
+use core_store::{
+    domains::cli_environment::StatsBinding, postgres::fixture::Database, test_support::workspace,
+};
+use stats::Identity;
+
+pub(super) fn accounts() -> Value {
+    json!({"accounts":[{"id":"same","engine":"pi","name":"recovered","builtIn":true,"isDefault":true,"sharedHome":true,"continuationKey":"x","dirLabel":"","status":"ok"}]})
+}
+struct Fixture {
+    fake: Arc<Fake>,
+    svc: Arc<Services>,
+    app: axum::Router,
+    run: jobs::Run,
+}
+async fn setup(db: &Database) -> Fixture {
+    let store = db.store().await;
+    let fake = Arc::new(Fake {
+        socket: Uuid::new_v4(),
+        wid: db.wid,
+        exec: Default::default(),
+        replay: Default::default(),
+        generation: AtomicUsize::new(1),
+        store: store.clone(),
+        cards: Default::default(),
+        previews: Default::default(),
+        waiting: Default::default(),
+        release: Default::default(),
+        mode: Default::default(),
+        sent: Default::default(),
+        audited: Default::default(),
+        published: Default::default(),
+    });
+    let ctx = fake
+        .context(RouteId("/api/cli-agents/accounts"), "GET", false, &call())
+        .await
+        .unwrap();
+    let fence = ctx.claim(&store, &call()).await.unwrap();
+    db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+        INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+        VALUES(app.current_wid(),'a','w','local-owner','laptop','windows','1','bound','{{}}',1,1,'{}')",fake.socket)).await;
+    let state = AppState::new(
+        Default::default(),
+        http::Config {
+            core_id: "test".into(),
+            now: std::time::SystemTime::now,
+        },
+        store,
+        fake.clone(),
+    )
+    .with_service(Services {
+        executor: fake.clone(),
+        sessions: fake.clone(),
+        flows: Default::default(),
+        stats: None,
+        identity: fake.clone(),
+        audit: fake.clone(),
+    });
+    let svc = state.service::<Services>().unwrap();
+    let app = http::router(&[ROUTES], state.clone());
+    Fixture {
+        fake,
+        svc,
+        app,
+        run: jobs::Run {
+            context: ctx,
+            state,
+            fence,
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        },
+    }
+}
+impl Fixture {
+    async fn unresolved(&self) -> Vec<core_store::domains::cli_environment::Receipt> {
+        self.fake
+            .store
+            .read(&self.run.context)
+            .await
+            .unwrap()
+            .cli_unresolved(i64::MAX - 1)
+            .await
+            .unwrap()
+    }
+    async fn lookup(&self, mode: usize) {
+        self.fake.mode.store(mode, Ordering::SeqCst);
+        let mut rows = self.unresolved().await;
+        assert_eq!(rows.len(), 1);
+        dispatch::reconcile(&self.run, &self.svc, rows.pop().unwrap())
+            .await
+            .unwrap();
+    }
+    async fn install(&self) -> Value {
+        request(
+            &self.app,
+            "harnesses/install",
+            Some(json!({"deviceId":"a","engine":"pi"})),
+        )
+        .await
+        .1
+    }
+}
+
+#[tokio::test]
+async fn receipt_distinguishes_unreachable_absent_and_delivered() {
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        assert_eq!(f.install().await["code"], "unknown");
+        // A negative response from an already detached socket is insufficient.
+        for mode in [1, 6, 7, 10, 0, 0, 0] {
+            f.lookup(mode).await;
+            f.fake.mode.store(0, Ordering::SeqCst);
+            assert_eq!(f.install().await["code"], "busy");
+            assert_eq!(f.fake.sent.load(Ordering::SeqCst), 1);
+        }
+        assert!(f.unresolved().await.is_empty());
+        f.svc
+            .on_ready(
+                &f.run.state,
+                &f.run.context,
+                &f.run.fence,
+                "a",
+                f.fake.socket,
+            )
+            .await
+            .unwrap();
+        f.lookup(2).await;
+        assert!(f.unresolved().await.is_empty());
+        assert_eq!(f.fake.sent.load(Ordering::SeqCst), 1);
+        assert_eq!(f.fake.audited.load(Ordering::SeqCst), 1);
+        assert_eq!(f.install().await["code"], "unknown");
+        f.lookup(3).await;
+        assert!(f.unresolved().await.is_empty());
+        assert_eq!(f.fake.audited.load(Ordering::SeqCst), 2);
+        assert_eq!(f.install().await["code"], "unknown");
+        f.lookup(8).await;
+        assert!(f.unresolved().await.is_empty());
+        assert_eq!(f.fake.audited.load(Ordering::SeqCst), 3);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn projection_recovery_and_socket_replacement_do_not_lose_settlement() {
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        let query = || {
+            request(
+                &f.app,
+                "accounts/probe",
+                Some(json!({"deviceId":"a","accountId":null})),
+            )
+        };
+        assert_eq!(query().await.1["code"], "unknown");
+        f.lookup(4).await;
+        assert_eq!(
+            request(&f.app, "accounts?deviceId=a", None).await.1["accounts"][0]["name"],
+            "recovered"
+        );
+        assert_eq!(f.fake.published.lock().unwrap().len(), 1);
+        let (_, imported) = request(
+            &f.app,
+            "accounts/shell-import",
+            Some(json!({"deviceId":"a","ids":["same"]})),
+        )
+        .await;
+        assert_eq!(imported["code"], "unknown");
+        f.lookup(4).await;
+        assert_eq!(f.fake.published.lock().unwrap().len(), 2);
+        f.fake.mode.store(5, Ordering::SeqCst);
+        assert_eq!(query().await.0, 200);
+        assert!(f.unresolved().await.is_empty());
+        assert_eq!(f.fake.published.lock().unwrap().len(), 2);
+        f.fake.mode.store(0, Ordering::SeqCst);
+        db.seed(
+            &f.fake.store,
+            &f.run.context,
+            &f.run.fence,
+            "UPDATE app.devices SET connection=NULL WHERE wid=app.current_wid() AND id='a'",
+        )
+        .await;
+        let (status, v) = query().await;
+        assert_eq!((status, v["code"].as_str()), (409, Some("device_offline")));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn slow_device_cancel_reconnect_and_disconnect() {
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        let start = |id: &str| {
+            request(
+                &f.app,
+                "auth/start",
+                Some(json!({"deviceId":"a","flowId":id,"accountId":"same","method":"apikey"})),
+            )
+        };
+        let cancel = |id: &str| {
+            request(
+                &f.app,
+                "auth/cancel",
+                Some(json!({"deviceId":"a","flowId":id})),
+            )
+        };
+        let now = now_ms();
+        let (status, out) = start("slow").await;
+        assert_eq!(status, 200);
+        assert!(out["flow"]["expiresAt"].as_i64().unwrap() >= now + 300000);
+        f.fake.mode.store(1, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(cancel("slow").await, (200, json!({"ok":true})))
+        }
+        f.fake.mode.store(0, Ordering::SeqCst);
+        assert_eq!(
+            request(&f.app, "auth/flow?deviceId=a&flowId=slow", None)
+                .await
+                .1["flow"],
+            Value::Null
+        );
+        assert_eq!(start("disconnect").await.0, 200);
+        f.svc
+            .on_disconnect(
+                &f.run.state,
+                &f.run.context,
+                &f.run.fence,
+                "a",
+                f.fake.socket,
+            )
+            .await
+            .unwrap();
+        let failed = f.fake.published.lock().unwrap().last().unwrap().clone();
+        assert_eq!(failed["flow"]["phase"], "failed");
+        assert_eq!(failed["flow"]["errorCode"], "failed");
+        assert!(failed["flow"].get("url").is_none());
+        assert_eq!(cancel("disconnect").await.0, 200);
+        assert_eq!(start("terminal").await.0,200);
+        let mut tx=f.fake.store.write(&f.run.context,&f.run.fence).await.unwrap();
+        let mut terminal=json!({"flowId":"terminal","accountId":"same","method":"apikey","engine":"pi","phase":"succeeded","updatedAt":2});
+        assert!(tx.cli_update_flow("a",f.fake.socket,&mut terminal).await.unwrap());
+        tx.commit().await.unwrap();
+        let before=f.fake.sent.load(Ordering::SeqCst);
+        assert_eq!(cancel("terminal").await.0,200);
+        assert_eq!(f.fake.sent.load(Ordering::SeqCst),before);
+        let old = Uuid::new_v4();
+        let mut tx = f
+            .fake
+            .store
+            .write(&f.run.context, &f.run.fence)
+            .await
+            .unwrap();
+        tx.cli_reserve_flow(
+            &core_store::domains::cli_environment::Flow {
+                device: "a",
+                socket: old,
+                id: "prior",
+                actor: "human",
+            },
+            "auth_start",
+            &json!({"accountId":"same","method":"apikey"}),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let before = f.fake.sent.load(Ordering::SeqCst);
+        assert_eq!(cancel("prior").await.0, 200);
+        assert_eq!(cancel("prior").await.0, 200);
+        assert_eq!(f.fake.sent.load(Ordering::SeqCst), before + 1);
+        let before=f.fake.published.lock().unwrap().len();
+        let sql=format!("INSERT INTO app.cli_environment_flows
+          (wid,device_id,flow_id,actor,socket,expires_at,account_id,method,engine)
+          SELECT app.current_wid(),'a',i::text,'human','{}',{},i::text,'apikey','pi' FROM generate_series(1,70) i",old,now_ms()+300000);
+        db.seed(&f.fake.store,&f.run.context,&f.run.fence,&sql).await;
+        for _ in 0..2 {
+            f.svc.on_disconnect(&f.run.state,&f.run.context,&f.run.fence,"a",old).await.unwrap();
+            assert_eq!(f.fake.published.lock().unwrap().len(),before+70);
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn device_reads_skip_journal_and_workflow_lock() {
+    isolated(|db|async move{
+        let f=setup(&db).await;
+        let mut blocker=f.fake.store.write(&f.run.context,&f.run.fence).await.unwrap();
+        blocker.lock_workflow().await.unwrap();
+        for path in ["models?deviceId=a&engine=pi","skills?deviceId=a&engine=pi","branches?deviceId=a&cwd=/tmp","dirs?deviceId=a","sessions/git?key=a:pi:s"] {
+            let (status,v)=request(&f.app,path,None).await;
+            assert_eq!(status,200,"{path} {v}");
+        }
+        assert_eq!(request(&f.app,"harnesses/status",Some(json!({"deviceId":"a"}))).await.0,200);
+        assert_eq!(request(&f.app,"accounts/shell-scan",Some(json!({"deviceId":"a"}))).await.0,200);
+        drop(blocker);
+        assert_eq!(f.fake.audited.load(Ordering::SeqCst),1);
+        db.seed(&f.fake.store,&f.run.context,&f.run.fence,"DO $$ BEGIN IF EXISTS(SELECT FROM app.cli_environment_ops WHERE wid=app.current_wid()) OR EXISTS(SELECT FROM app.outbox WHERE wid=app.current_wid()) THEN RAISE EXCEPTION 'read wrote journal'; END IF; END $$;").await;
+    }).await
+}
+
+struct Directory {
+    socket: Uuid,
+    mode: AtomicUsize,
+}
+impl stats::Directory for Directory {
+    fn binding<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        _: &'a Call,
+    ) -> Pending<'a, Option<StatsBinding>> {
+        Box::pin(async move {
+            let mode = self.mode.load(Ordering::SeqCst);
+            if mode == 0 {
+                return Ok(None);
+            }
+            Ok(Some(StatsBinding {
+                wid: if mode == 2 { Uuid::new_v4() } else { ctx.wid() },
+                workspace: "w".into(),
+                user: if mode == 3 { "other" } else { "local-owner" }.into(),
+                subject: "subject".into(),
+                display: Some("Owner".into()),
+            }))
+        })
+    }
+    fn online(&self, _: Uuid, device: &str, socket: Uuid) -> bool {
+        device == "a" && self.socket == socket && self.mode.load(Ordering::SeqCst) == 1
+    }
+}
+
+#[tokio::test]
+async fn workspace_stats_require_matching_identity_and_live_connection() {
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        let directory = Arc::new(Directory {
+            socket: f.fake.socket,
+            mode: AtomicUsize::new(0),
+        });
+        let identity = stats::GatewayIdentity {
+            directory: directory.clone(),
+        };
+        let c = call();
+        let read = || identity.owner(&f.fake.store, &f.run.context, &c);
+        assert!(read().await.unwrap().is_none());
+        directory.mode.store(1, Ordering::SeqCst);
+        let owner = read().await.unwrap().unwrap();
+        assert_eq!(owner.devices[0]["online"], true);
+        assert_eq!(owner.subject, "subject");
+        assert_eq!(owner.display.as_deref(), Some("Owner"));
+        for mode in [2, 3] {
+            directory.mode.store(mode, Ordering::SeqCst);
+            assert!(matches!(read().await, Err(CoreError::Forbidden)));
+        }
+        directory.mode.store(4, Ordering::SeqCst);
+        assert_eq!(read().await.unwrap().unwrap().devices[0]["online"], false);
+        directory.mode.store(0, Ordering::SeqCst);
+        assert!(read().await.unwrap().is_none());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stats_follows_verified_owner_and_revocation() {
+    isolated(|db|async move{
+        let edge=db.edge_store().await;
+        let (ctx,_)=workspace(db.wid,1);
+        let ctx=&ctx;
+        let fence=ctx.claim(&edge,&call()).await.unwrap();
+        let read=||async {edge.read(ctx).await?.cli_stats_binding().await};
+        assert!(read().await.unwrap().is_none());
+        db.seed(&edge,ctx,&fence,&format!("
+          INSERT INTO control.users VALUES('{0}','local-owner','Owner','active',1,1,NULL,NULL);
+          INSERT INTO control.workspaces VALUES('{0}','w','core',1,'local-owner','test','active',1,1);
+          INSERT INTO control.external_identities VALUES('{0}','ext','local-owner','native-v1','https://example.test','subject','active',1,NULL);
+          INSERT INTO control.identity_provider VALUES('{0}',1,'nex-user','https://example.test','Test','ext',TRUE,1);",db.wid)).await;
+        let owner=read().await.unwrap().unwrap();
+        assert_eq!(owner.subject,"subject");
+        assert_eq!(owner.display.as_deref(),Some("Owner"));
+        assert_eq!(owner.wid,db.wid);
+        assert_eq!(owner.workspace,"w");
+        db.seed(&edge,ctx,&fence,"UPDATE control.identity_provider SET connected=false,version=2 WHERE wid=app.current_wid()").await;
+        assert!(read().await.unwrap().is_none());
+        db.seed(&edge,ctx,&fence,"
+          INSERT INTO control.external_identities VALUES(app.current_wid(),'next','local-owner','native-v1','https://example.test','replacement','active',2,NULL);
+          UPDATE control.identity_provider SET connected=true,external_identity_id='next',version=3 WHERE wid=app.current_wid();
+          UPDATE control.users SET display_name='Renamed',version=2 WHERE wid=app.current_wid() AND id='local-owner'").await;
+        let owner=read().await.unwrap().unwrap();
+        assert_eq!(owner.subject,"replacement");
+        assert_eq!(owner.display.as_deref(),Some("Renamed"));
+        db.seed(&edge,ctx,&fence,"INSERT INTO control.deleted_subjects VALUES(app.current_wid(),'https://example.test','replacement',3)").await;
+        assert!(read().await.unwrap().is_none());
+    }).await
+}
+
+#[tokio::test]
+async fn disconnection_before_send_cancels_the_install_reservation() {
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        f.fake.mode.store(9, Ordering::SeqCst);
+        assert_eq!(f.install().await["code"], "device_offline");
+        assert_eq!(f.fake.sent.load(Ordering::SeqCst), 0);
+        assert!(f.unresolved().await.is_empty());
+        f.fake.mode.store(0, Ordering::SeqCst);
+        assert_eq!(f.install().await["code"], "unknown");
+        assert_eq!(f.fake.sent.load(Ordering::SeqCst), 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn account_diagnostics_keep_safe_copy_and_strip_credentials() {
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        let (_, v) = request(
+            &f.app,
+            "accounts/remove",
+            Some(json!({"deviceId":"a","id":"same"})),
+        )
+        .await;
+        assert_eq!(v["error"], "目录与已有账号冲突");
+        let (status, v) = request(
+            &f.app,
+            "accounts/upsert",
+            Some(json!({"deviceId":"a","name":"test","engine":"codex",
+            "api":{"baseUrl":"https://example.test","key":"SYNTHETIC-INPUT"}})),
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert!(!v.to_string().contains("SYNTHETIC-INPUT"));
+    })
+    .await
+}

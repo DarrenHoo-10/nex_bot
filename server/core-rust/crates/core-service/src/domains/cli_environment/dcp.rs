@@ -378,18 +378,19 @@ pub async fn receive(input: Incoming<'_>, v: &Value) -> Result<Value> {
             );
         }
         "cli.auth" => {
-            let flow = accounts::flow(dev, &v["flow"])?;
-            let id = text(&flow["flowId"], 128)?;
+            let mut flow = accounts::flow(dev, &v["flow"])?;
+            let id = text(&flow["flowId"], 128)?.to_owned();
             let mut tx = state
                 .store()?
                 .write(ctx, fence.ok_or(CoreError::StaleFence)?)
                 .await?;
             tx.cli_environment_link(dev, socket).await?;
-            let changed = tx.cli_update_flow(dev, socket, &flow).await?;
+            let changed = tx.cli_update_flow(dev, socket, &mut flow).await?;
             tx.commit().await?;
             if changed {
                 input.ensure_current(&svc)?;
-                svc.flows.set(Key::new(ctx.wid(), dev, socket, id), &flow)?;
+                svc.flows
+                    .set(Key::new(ctx.wid(), dev, socket, &id), &flow)?;
                 svc.executor
                     .publish(ctx.wid(), dev, json!({"type":t,"flow":flow}));
             }
