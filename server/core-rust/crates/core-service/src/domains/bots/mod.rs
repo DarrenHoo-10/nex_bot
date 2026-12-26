@@ -219,7 +219,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: SWEEP,
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Cancel,
+    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
     run: |run| Box::pin(sweep(run)),
 }];
 
