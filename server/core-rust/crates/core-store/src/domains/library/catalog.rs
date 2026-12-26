@@ -57,6 +57,7 @@ impl<M: Send> PgTx<M> {
                 }
             }
         }
+        let mut withdrawn = Vec::new();
         for batch in positions.chunks(256) {
             let ids = batch
                 .iter()
@@ -75,23 +76,56 @@ impl<M: Send> PgTx<M> {
                 .into_iter()
                 .map(|(id, b, s, v, m)| (id, (b, s, v, m)))
                 .collect::<HashMap<_, _>>();
+            let mut missing = Vec::new();
             for &(bi, pi) in batch {
                 let b = &mut inv.books[bi];
                 let p = &mut b.pages[pi];
-                // A missing/invalidated projection cannot be filled from the
-                // body in a list request. Writers and the index job build it.
-                let (book, scope, version, raw) = map.remove(&p.id).ok_or_else(stale)?;
-                if book != b.id || scope != b.scope || version != p.version {
-                    return Err(stale());
+                let index = map
+                    .remove(&p.id)
+                    .filter(|(book, scope, version, _)| {
+                        *book == b.id && *scope == b.scope && *version == p.version
+                    })
+                    .and_then(|(_, _, _, raw)| serde_json::from_value::<PageIndex>(raw).ok())
+                    .filter(|index| b.legacy || index.chapters.len() == 1);
+                if let Some(index) = index {
+                    p.catalog = Some(Box::new(index));
+                } else {
+                    missing.push((bi, pi));
                 }
-                let index: PageIndex =
-                    serde_json::from_value(raw).map_err(|_| CoreError::Internal)?;
-                if !b.legacy && index.chapters.len() != 1 {
-                    return Err(CoreError::Internal);
+            }
+            // Use the same authorized read snapshot. Discard bodies immediately
+            // and leave persistent projection repair to the indexing worker.
+            for group in missing.chunks(32) {
+                let ids = group
+                    .iter()
+                    .map(|&(bi, pi)| inv.books[bi].pages[pi].id.clone())
+                    .collect::<Vec<_>>();
+                let mut docs = reader
+                    .pages(self, &ids)
+                    .await?
+                    .into_iter()
+                    .map(|d| (d.page.id.clone(), d))
+                    .collect::<HashMap<_, _>>();
+                for &(bi, pi) in group {
+                    let b = &mut inv.books[bi];
+                    let p = &b.pages[pi];
+                    let Some(d) = docs.remove(&p.id).filter(|d| verify(b, p, d).is_ok()) else {
+                        // A source withdrawn between header and body reads must
+                        // disappear from the result, including its old title.
+                        withdrawn.push((bi, pi));
+                        continue;
+                    };
+                    b.pages[pi].content = d.page.content;
+                    let index = page_index(b, &b.pages[pi]);
+                    b.pages[pi].content = String::new();
+                    b.pages[pi].catalog = Some(Box::new(index));
                 }
-                p.catalog = Some(Box::new(index));
             }
         }
+        for (bi, pi) in withdrawn.into_iter().rev() {
+            inv.books[bi].pages.remove(pi);
+        }
+        inv.books.retain(|b| !b.pages.is_empty());
         Ok(inv)
     }
     pub async fn library_load_pages(

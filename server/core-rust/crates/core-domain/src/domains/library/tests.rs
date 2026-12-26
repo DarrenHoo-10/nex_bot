@@ -263,6 +263,22 @@ fn legacy_instructions_input_and_owner_lines() {
     let checked = matters::validate(&item, Some(&p), &turns, &Rules).unwrap();
     assert_eq!(checked["content"], expected["edited"]);
     assert_eq!(checked["meta"]["edits"], expected["protected"]);
+    // Simulate a completed automatic write, then a second organization pass.
+    let mut next = p.clone();
+    next.content = string(&checked["content"]).into();
+    next.version += 1;
+    let mut meta = checked["meta"].clone();
+    meta["auto_version"] = json!(next.version);
+    meta["edits"]["fixedAt"] = json!(1000);
+    next.matter = Some(meta);
+    matters::protect(&mut next, None).unwrap();
+    let second = json!({"action":"update","slug":"guide","title":"过时标题","conclusion":"过时结论",
+        "edits":[{"op":"remove","at":"L2","reason":"删除"},{"op":"add","text":"新发现","turns":["T1"]}]});
+    let updated = matters::validate(&second, Some(&next), &turns, &Rules).unwrap();
+    assert_eq!(updated["title"], p.title);
+    assert_eq!(updated["summary"], p.summary);
+    assert!(string(&updated["content"]).contains("用户修改"));
+    assert!(string(&updated["content"]).contains("新发现"));
     let m = matters::manual("未改\n新内容", Some(&p), true, 2000).unwrap();
     assert!(string(&m["content"]).contains("- 未改\n- 新内容（用户定 01-01）"));
     assert!(!array(&m["meta"]["edits"]["kept"]).contains(&json!(matters::identity("- 未改"))));
@@ -395,4 +411,37 @@ fn legacy_folder_parallelism() {
         events.push(format!("end:{}", c.key))
     }
     assert_eq!(json!(events), legacy()["lanes"]);
+}
+
+#[test]
+fn private_notes_and_completed_reviews_do_not_leak_or_repeat() {
+    let mut inv = Inventory::default();
+    inv.source.notes = vec![
+        json!({"id":"private","scope":"bot","content":"隐藏的笔记"}),
+        json!({"id":"shared","scope":"project","content":"合成笔记"}),
+    ];
+    let shelf = inv.render(&Rules);
+    assert_eq!(shelf.entries.len(), 1);
+    assert!(shelf.search("隐藏的笔记", &[]).is_empty());
+    let cipher = WorkspaceCipher::from_root(&[5; 32], None).unwrap();
+    let mut r = reminders::Reminders::load(
+        1,
+        json!({"encryptedInterests":"","options":{"enabled":true,"audit":true,"hour":10}}),
+        &cipher,
+    )
+    .unwrap();
+    let at = 100 * 86400000 + 2 * 3600000;
+    r.set_offset("Asia/Shanghai", at, 28800);
+    let day = r.review_day(at).unwrap().unwrap();
+    r.state["reviewedDay"] = json!(day);
+    r.state["lastDay"] = json!(day);
+    let mut saved = reminders::Reminders::load(
+        2,
+        serde_json::from_str(&r.encode(&cipher).unwrap()).unwrap(),
+        &cipher,
+    )
+    .unwrap();
+    saved.set_offset("Asia/Shanghai", at + 60000, 28800);
+    assert!(saved.review_day(at + 60000).unwrap().is_none());
+    assert!(!saved.due(at + 60000).unwrap());
 }

@@ -274,10 +274,18 @@ pub fn candidates(
         .iter()
         .flat_map(|b| b.pages.iter().map(move |p| (b, p)))
         .collect::<Vec<_>>();
+    let mut best = HashMap::<&str, f64>::new();
+    for ((id, _), &score) in dense {
+        if score.is_finite() {
+            best.entry(id)
+                .and_modify(|v| *v = v.max(score))
+                .or_insert(score);
+        }
+    }
     let mut vectors = docs
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, p))| dense.get(&(p.id.clone(), -1)).map(|v| (i, *v)))
+        .filter_map(|(i, (_, p))| best.get(p.id.as_str()).map(|v| (i, *v)))
         .collect::<Vec<_>>();
     vectors.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut out = vec![];

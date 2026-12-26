@@ -117,6 +117,8 @@ struct Memory(
     Arc<std::sync::Mutex<Vec<Value>>>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
 impl Policy for Memory {
     fn sensitive_words(&self, s: &str) -> Vec<String> {
@@ -180,7 +182,24 @@ impl<T: Send> Sources<T> for Memory {
         _: &'a [String],
         _: &'a Vector,
     ) -> Reply<'a, Vec<search::PageVector>> {
-        Box::pin(async { Ok(vec![]) })
+        let rows = if self.4.load(Ordering::SeqCst) {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| p.slug == "index")
+                .map(|(_, p)| search::PageVector {
+                    id: p.id.clone(),
+                    digest: search::document_digest(&p.title, &p.content),
+                    model: "demo".into(),
+                    dims: 1,
+                    bytes: 0.8f32.to_le_bytes().to_vec(),
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        Box::pin(async move { Ok(rows) })
     }
     fn snapshot<'a>(&'a self, _: &'a mut T) -> Reply<'a, Snapshot> {
         Box::pin(async move {
@@ -199,6 +218,7 @@ impl<T: Send> Sources<T> for Memory {
                 .collect();
             Ok(Snapshot {
                 workspace: "w".into(),
+                owner_user_id: "local-owner".into(),
                 enabled: true,
                 bots: vec![json!({"id":"b","name":"Bot"})],
                 documents,
@@ -275,7 +295,13 @@ impl MemoryWrite<PgWrite> for Memory {
         v: &'a Value,
     ) -> Reply<'a, Value> {
         Box::pin(async move {
-            if !matches!(op, "project-merge-notes" | "project-move-notes") {
+            if !matches!(
+                op,
+                "project-merge-notes"
+                    | "project-move-notes"
+                    | "project-delete-notes"
+                    | "project-unmerge-notes"
+            ) {
                 return Err(CoreError::Invalid);
             }
             self.1.lock().unwrap().push(json!([op, v]));
@@ -317,6 +343,17 @@ impl Retrieval for Memory {
     }
     fn embed<'a>(&'a self, _: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
         self.2.fetch_add(1, Ordering::SeqCst);
+        if self.5.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(CoreError::Timeout) });
+        }
+        if self.4.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Ok(Some(vec![Vector {
+                    model: "demo".into(),
+                    values: vec![1.0],
+                }]))
+            });
+        }
         Box::pin(async {
             tokio::task::yield_now().await;
             Ok(None)

@@ -1,5 +1,5 @@
 use super::*;
-use core_domain::domains::library::shelf::number;
+use core_domain::domains::library::{projects, shelf::number};
 use core_domain::legacy_digest::hash;
 fn internal(k: &str) -> &str {
     if k == "@me" { "me" } else { k }
@@ -313,16 +313,38 @@ impl PgWrite {
                             .filter(|id| from.pages.iter().any(|p| &p.id == id))
                             .collect::<Vec<_>>();
                         if !ids.is_empty() {
+                            let historical = history["name"]
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or(key);
+                            let wanted = projects::plain_name(historical);
+                            let taken = wanted.is_empty()
+                                || wanted == "日常"
+                                || units(historical) > 24
+                                || inv.books.iter().any(|b| {
+                                    b.project_key.as_deref() != Some(key)
+                                        && projects::plain_name(projects::name(b)) == wanted
+                                })
+                                || inv.source.notes.iter().any(|n| {
+                                    n["scope"] == "project"
+                                        && n["project_key"] != key
+                                        && book_for(inv, string(&n["project_key"])).is_none()
+                                        && projects::plain_name(string(&n["project_key"])) == wanted
+                                });
                             let mut b = self
                                 .project_book(
                                     inv,
                                     key,
-                                    history["name"].as_str().unwrap_or(key),
+                                    if taken { key } else { historical },
                                     mem,
                                     at,
                                 )
                                 .await?;
-                            b.cover = history["cover"].as_str().map(String::from);
+                            if let Some(cover) =
+                                history["cover"].as_str().filter(|s| cover_valid(s))
+                            {
+                                b.cover = Some(cover.into());
+                            }
                             self.move_pages(inv, mem, from, &mut b, &ids, at).await?;
                         }
                     }
@@ -434,11 +456,16 @@ impl PgWrite {
                 {
                     return Err(error(400, "项目名须为 1 到 24 个字"));
                 }
-                let key = body["project"]
-                    .as_str()
-                    .map(internal)
-                    .map(String::from)
-                    .unwrap_or_else(|| slug(name, "item"));
+                let mut key = if let Some(raw) = body["project"].as_str() {
+                    internal(raw).to_owned()
+                } else {
+                    core_domain::domains::library::projects::named(inv, name, mem)
+                        .ok_or_else(|| error(400, "项目名须为 1 到 24 个字"))?
+                        .0
+                };
+                if body["name"].is_string() && self.library_retired(&key).await? {
+                    key = format!("{}-{}", clip(&key, 50), &hash(&format!("{key}{at}"))[..8]);
+                }
                 if !valid(&key) && !body["name"].is_string() {
                     return Err(error(404, "项目不存在"));
                 }

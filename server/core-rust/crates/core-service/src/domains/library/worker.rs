@@ -88,7 +88,7 @@ async fn process(
     }
     let source = svc.read(&mut tx).await?;
     drop(tx);
-    let Some((_, before)) = input(&source, t, &*svc.reader) else {
+    let Some((_, mut before)) = input(&source, t, &*svc.reader) else {
         let mut tx = state.store()?.write(ctx, fence).await?;
         let inv = svc.write(&mut tx).await?;
         if input(&inv, t, &*svc.memory).is_none() {
@@ -98,6 +98,33 @@ async fn process(
         tx.commit().await?;
         return Ok(());
     };
+    // A ticket is invalidated by every document or ACL change. Publish the
+    // catalog before the first external call, even if the provider is down.
+    if t.kind == "document"
+        && let Some((book, page)) = source
+            .books
+            .iter()
+            .find_map(|b| b.pages.iter().find(|p| p.id == t.id).map(|p| (b, p)))
+    {
+        let mut writer = state.store()?.write(ctx, fence).await?;
+        writer.library_lock().await?;
+        if !writer.library_current_locked(t).await? {
+            return Ok(());
+        }
+        writer
+            .library_cache_pages(book, std::slice::from_ref(page))
+            .await?;
+        writer.commit().await?;
+    }
+    let all_lines = (t.kind == "backfill").then(|| before.clone());
+    if all_lines.is_some() {
+        state
+            .store()?
+            .read(ctx)
+            .await?
+            .library_missing_lines(&t.id, &mut before)
+            .await?;
+    }
     let mut vectors = vec![];
     for (index, batch) in before.chunks(64).enumerate() {
         if index != 0 {
@@ -107,7 +134,9 @@ async fn process(
                 return Ok(());
             }
             let current = svc.read(&mut tx).await?;
-            if input(&current, t, &*svc.reader).is_none_or(|(_, lines)| lines != before) {
+            if input(&current, t, &*svc.reader)
+                .is_none_or(|(_, lines)| &lines != all_lines.as_ref().unwrap_or(&before))
+            {
                 return Ok(());
             }
         }
@@ -124,19 +153,10 @@ async fn process(
     let mut tx = state.store()?.write(ctx, fence).await?;
     let inv = svc.write(&mut tx).await?;
     if let Some((page, latest)) = input(&inv, t, &*svc.memory)
-        && latest == before
+        && &latest == all_lines.as_ref().unwrap_or(&before)
     {
-        if tx
-            .library_finish_index(t, page, &latest, &vectors, now(state)?)
-            .await?
-            && let Some(p) = page
-            && let Some(b) = inv
-                .books
-                .iter()
-                .find(|b| b.pages.iter().any(|q| q.id == p.id))
-        {
-            tx.library_cache_pages(b, std::slice::from_ref(p)).await?;
-        }
+        tx.library_finish_index(t, page, &before, &vectors, now(state)?)
+            .await?;
     } else {
         tx.library_retry(t, now(state)?).await?
     }
@@ -164,6 +184,11 @@ async fn index(r: Run) -> Result<Option<Instant>> {
         .await?
         .library_due(now(&r.state)?)
         .await?;
+    if tickets.is_empty() && store.read(&r.context).await?.library_needs_scan().await? {
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        tx.library_scan_missing(&*svc.memory).await?;
+        tx.commit().await?;
+    }
     for t in &tickets {
         if r.stop.is_cancelled() {
             break;
@@ -210,6 +235,7 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
         at,
     );
     let candidates = state.candidates(&s, &input, at);
+    let mut changed = false;
     if let Some(day) = state.review_day(at)? {
         let count = |kind: &str| {
             candidates
@@ -224,13 +250,20 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
         svc.publisher
             .review(&mut tx, &day, count("stale"), count("conflict"))
             .await?;
+        state.state["reviewedDay"] = json!(day);
+        changed = true;
     }
-    if let Some((source, content)) = state.digest(&candidates, input.unread_digest, at)?
+    let mut delivery = state.clone();
+    if let Some((source, content)) = delivery.digest(&candidates, input.unread_digest, at)?
         && svc
             .publisher
             .publish(&mut tx, &bot, &source, &content, at)
             .await?
     {
+        state = delivery;
+        changed = true;
+    }
+    if changed {
         tx.library_save_reminders(&mut state, &svc.cipher, at)
             .await?;
     }

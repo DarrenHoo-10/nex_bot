@@ -648,3 +648,199 @@ async fn prior_replay_releases_writer_and_rolls_back_candidate() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn legacy_document_and_chunk_only_recall_without_lexical_or_matter_rows() {
+    isolated(|db| async move {
+        let (state, m, ctx, fence) = setup(&db).await;
+        let args = json!({"title":"测试书","slug":"sample","body":"第一页"});
+        let book = Commands
+            .execute(&state, &ctx, &fence, command("kb.create-book", "b", &args))
+            .await
+            .unwrap();
+        let args = json!({"book":"sample","slug":"only","title":"第二页","body":"另一个段落"});
+        let page = Commands
+            .execute(&state, &ctx, &fence, command("kb.create", "p", &args))
+            .await
+            .unwrap();
+        let store = state.store().unwrap();
+        db.seed(store, &ctx, &fence, "DELETE FROM app.library_work")
+            .await;
+        for (id, body, similarity) in [
+            (&book.data["indexPage"]["id"], "第一页", 0.65f32),
+            (&page.data["page"]["id"], "另一个段落", 0.91f32),
+        ] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            let id = string(id);
+            tx.library_invalidate(id, false).await.unwrap();
+            let ticket = tx.library_ticket(id).await.unwrap().unwrap();
+            let p =
+                m.0.lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, p)| p.id == id)
+                    .unwrap()
+                    .1
+                    .clone();
+            tx.library_finish_index(
+                &ticket,
+                Some(&p),
+                &[work::Line {
+                    chunk: 0,
+                    line: 0,
+                    text: body.into(),
+                }],
+                &[Vector {
+                    model: "demo".into(),
+                    values: vec![similarity],
+                }],
+                1,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        m.4.store(true, Ordering::SeqCst);
+        let args = json!({"query":"语义相关"});
+        let req = command("kb.search", "", &args);
+        let result = Commands.execute(&state, &ctx, None, req).await.unwrap();
+        // origin/dev memory-find.ts bestChunkByDocKey fusion on synthetic data.
+        let expected: Value =
+            serde_json::from_str(include_str!("../../../../../fixtures/D26/recall.json")).unwrap();
+        assert_eq!(
+            json!(
+                array(&result.data["hits"])
+                    .iter()
+                    .map(|h| &h["pageSlug"])
+                    .collect::<Vec<_>>()
+            ),
+            expected
+        );
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "UPDATE app.document_chunk_vectors SET line_hash='obsolete'",
+        )
+        .await;
+        let result = Commands.execute(&state, &ctx, None, req).await.unwrap();
+        assert_eq!(array(&result.data["hits"]).len(), 1);
+        assert_eq!(result.data["hits"][0]["pageSlug"], "index");
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.library_scan_missing(&m).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(!read.library_needs_scan().await.unwrap());
+        let tickets = read.library_due(2).await.unwrap();
+        assert_eq!(tickets.len(), 2);
+        assert!(tickets.iter().all(|t| t.kind == "backfill"));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn opening_a_matter_acknowledges_only_intentional_owner_reads() {
+    use crate::http;
+    async fn get(app: &axum::Router, path: &str, headers: &[(&str, &str)]) -> Value {
+        let mut req = Request::get(path).header("authorization", "owner");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap()
+    }
+    async fn seen(db: &Database) -> String {
+        sqlx::query_scalar("SELECT seen_revision FROM app.library_reading WHERE wid=$1 AND saved")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap()
+    }
+    isolated(|db|async move{
+        let (state,m,ctx,fence)=setup(&db).await;
+        let writer=http::router(&[ROUTES],state.clone());
+        let (_,item)=send(&writer,"owner","/memory-add",json!({"text":"可查看的事项"})).await;
+        let url=format!("/api/memory/library/memory?id={}",string(&item["id"]));
+        let (status,_)=send(&writer,"owner","/memory-save",json!({"id":item["id"],"saved":true})).await;
+        assert_eq!(status,200);
+        db.seed(state.store().unwrap(),&ctx,&fence,
+            "UPDATE app.library_settings SET initialized=true; UPDATE app.library_reading SET seen_revision='older'").await;
+        let shadow=http::router(&[ROUTES],app(db.wid,db.shadow_store().await,&m));
+        let detail=get(&shadow,&url,&[]).await;
+        assert_eq!(seen(&db).await,"older");
+        for headers in [
+            vec![("purpose","Prefetch")],
+            vec![("sec-purpose","prefetch;prerender")],
+            vec![("sec-fetch-site","cross-site")],
+        ]{
+            assert_eq!(get(&writer,&url,&headers).await,detail);
+            assert_eq!(seen(&db).await,"older");
+        }
+        let mut blocked=db.admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM app.library_reading WHERE wid=$1 FOR UPDATE")
+            .bind(db.wid).execute(&mut *blocked).await.unwrap();
+        assert_eq!(get(&writer,&url,&[]).await,detail);
+        blocked.rollback().await.unwrap();
+        assert_eq!(seen(&db).await,"older");
+        assert_eq!(get(&writer,&url,&[]).await,detail);
+        let revision=seen(&db).await;
+        assert_ne!(revision,"older");
+        assert_eq!(get(&writer,&url,&[]).await,detail);
+        assert_eq!(seen(&db).await,revision);
+    }).await
+}
+
+#[tokio::test]
+async fn offline_embedding_does_not_block_catalog_or_shadow_reads() {
+    isolated(|db| async move {
+        let (state, m, ctx, fence) = setup(&db).await;
+        let args = json!({"title":"示例书","slug":"demo","body":"正文"});
+        let created = Commands
+            .execute(&state, &ctx, &fence, command("kb.create-book", "b", &args))
+            .await
+            .unwrap();
+        let id = string(&created.data["indexPage"]["id"]);
+        let store = state.store().unwrap();
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "DELETE FROM app.library_page_catalog; DELETE FROM app.document_chunks",
+        )
+        .await;
+        let shadow = app(db.wid, db.shadow_store().await, &m);
+        let args = json!({"book":"demo"});
+        let req = command("kb.toc", "", &args);
+        assert!(Commands.execute(&shadow, &ctx, None, req).await.unwrap().ok);
+        let count = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.library_page_catalog")
+                .fetch_one(&db.admin)
+        };
+        assert_eq!(count().await.unwrap(), 0);
+        m.5.store(true, Ordering::SeqCst);
+        let svc = state.service::<Services>().unwrap();
+        assert!(matches!(
+            worker::sync_page(&state, &svc, &ctx, &fence, id).await,
+            Err(CoreError::Timeout)
+        ));
+        assert_eq!(count().await.unwrap(), 1);
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_ticket(id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(Commands.replay(&shadow, &ctx, req).await.unwrap().ok);
+    })
+    .await
+}

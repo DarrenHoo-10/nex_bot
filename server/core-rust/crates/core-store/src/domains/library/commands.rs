@@ -27,7 +27,7 @@ impl<M: Send> PgTx<M> {
     }
 }
 pub(super) const LOCK_DELETE_BOOK: &str = "SELECT scope FROM app.kb_books
-     WHERE wid=$1 AND id=$2 AND owner_user_id='local-owner' AND status='active'
+     WHERE wid=$1 AND id=$2 AND status='active'
      FOR UPDATE";
 
 impl PgWrite {

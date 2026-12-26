@@ -35,6 +35,8 @@ pub trait Retrieval: Send + Sync {
 #[derive(Default)]
 pub struct Snapshot {
     pub workspace: String,
+    /// Verified by the source adapter for this workspace, never from the request.
+    pub owner_user_id: String,
     pub enabled: bool,
     pub finance_session: bool,
     /// D25 session-folder destinations in observed order. Empty destination
@@ -158,9 +160,15 @@ pub fn error(status: u16, message: impl Into<Cow<'static, str>>) -> CoreError {
         code: None,
     }
 }
-pub fn owner(ctx: &WorkspaceContext, finance: bool) -> Result<()> {
+pub fn owner(ctx: &WorkspaceContext, source: &Snapshot) -> Result<()> {
     match ctx.principal() {
-        Principal::User(id) if id == "local-owner" && !finance => Ok(()),
+        Principal::User(id)
+            if !source.owner_user_id.is_empty()
+                && id == &source.owner_user_id
+                && !source.finance_session =>
+        {
+            Ok(())
+        }
         _ => Err(error(403, "此账号没有查看知识库的权限")),
     }
 }

@@ -458,6 +458,11 @@ pub fn validate(
     {
         return Err(invalid());
     }
+    let title = old
+        .filter(|_| {
+            meta["edits"]["fixedAt"].is_number() && latest <= number(&meta["edits"]["fixedAt"])
+        })
+        .map_or(title, |p| p.title.as_str());
     if let Some(p) = old
         && (deleted.contains(&json!(identity(&format!("- {summary}"))))
             || meta["edits"]["fixedAt"].is_number() && latest <= number(&meta["edits"]["fixedAt"]))

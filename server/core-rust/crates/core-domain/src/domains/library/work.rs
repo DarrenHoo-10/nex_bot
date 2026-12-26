@@ -70,7 +70,7 @@ pub fn edition(c: &Chapter, raw: &Value, policy: &dyn Policy) -> Option<Vec<Valu
     }
     (covered.len() == c.sources.len()).then_some(out)
 }
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Line {
     pub chunk: i64,
     pub line: i64,

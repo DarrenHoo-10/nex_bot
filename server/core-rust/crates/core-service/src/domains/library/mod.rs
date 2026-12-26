@@ -69,8 +69,7 @@ pub const ROUTES: &[Route] = &[
     read_route!("/memories"),
     Route::new("/api/memory/library/memory", Timeout::Normal, || {
         get(detail)
-    })
-    .write(),
+    }),
     Route::new("/api/memory/library/shares", Timeout::Normal, || {
         get(read).post(write)
     })
@@ -142,7 +141,9 @@ async fn read(
     p: MatchedPath,
     LegacyQuery(q): LegacyQuery<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
     let svc = state.service::<Services>()?;
     let mut tx = state.store()?.read(&ctx).await?;
     let mut inv = if matches!(path(&p), "shelf" | "toc" | "book" | "collected") {
@@ -218,20 +219,64 @@ async fn read(
     };
     Ok(ok(output))
 }
-// As in memory-feed.ts, opening a matter acknowledges an existing bookmark.
+fn may_ack(method: &axum::http::Method, headers: &axum::http::HeaderMap) -> bool {
+    method == axum::http::Method::GET
+        && !["sec-purpose", "purpose"].iter().any(|k| {
+            headers.get_all(*k).iter().any(|h| {
+                h.to_str()
+                    .map_or(true, |v| v.to_ascii_lowercase().contains("prefetch"))
+            })
+        })
+        && !headers.get_all("sec-fetch-site").iter().any(|h| {
+            h.as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"cross-site")
+        })
+}
+
 async fn detail(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
+    Required(call): Required<core_domain::ports::Call>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     LegacyQuery(q): LegacyQuery<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
     let svc = state.service::<Services>()?;
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
-    let s = svc.write(&mut tx).await?.render(&*svc.memory);
-    let output = s.detail(&q["id"])?;
-    tx.library_mark_seen(&s, &q["id"], None).await?;
-    tx.commit().await?;
+    let store = state.store()?;
+    let mut tx = store.read(&ctx).await?;
+    let inv = svc.read(&mut tx).await?;
+    let shelf = inv.render(&*svc.reader);
+    let output = shelf.detail(&q["id"])?;
+    let entry = shelf.entry(&q["id"])?;
+    if may_ack(&method, &headers)
+        && entry["matter"] == true
+        && inv.initialized
+        && let Some(row) = inv.readings.get(string(&entry["chapter"]))
+        && row["saved"] == true
+        && let Some(chapter) = shelf
+            .views
+            .iter()
+            .flat_map(|v| array(&v["book"]["chapters"]))
+            .find(|c| c["id"] == entry["chapter"] && c["revision"] != row["seen_revision"])
+        && tx.library_writer_active().await.unwrap_or(false)
+    {
+        drop(tx);
+        // Legacy open-to-ack is best effort. Never overwrite a newer read
+        // or wait behind the workflow lock just to open an existing bookmark.
+        let _ = tokio::time::timeout(Duration::from_millis(150), async {
+            let fence = ctx.claim(store, &call).await?;
+            let mut writer = store.write(&ctx, &fence).await?;
+            writer
+                .library_ack_matter(chapter, row["seen_revision"].as_str())
+                .await?;
+            writer.commit().await
+        })
+        .await;
+    }
     Ok(ok(output))
 }
 async fn write(
@@ -241,7 +286,9 @@ async fn write(
     p: MatchedPath,
     input: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
     let svc = state.service::<Services>()?;
     let at = now(&state)?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
@@ -332,7 +379,9 @@ async fn lookup(
     p: MatchedPath,
     input: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
     let svc = state.service::<Services>()?;
     if path(&p) == "sources" {
         let id = string(&input.value["bookId"]);
@@ -454,10 +503,32 @@ impl Services {
             .collect::<Vec<_>>();
         let lexical = self.reader.lexical_pages(&mut tx, q, &ids).await?;
         let mut scan = search::PageScan::default();
+        // A legacy page can have chunk vectors without a document vector.
+        // Select it before fetching bodies. Recheck all line hashes below.
+        let mut chunk_rank = Vec::new();
         if let Some(vec) = vector {
             for batch in ids.chunks(128) {
                 let rows = self.reader.page_vectors(&mut tx, batch, vec).await?;
                 scan.batch(batch, rows, vec, &*self.retrieval);
+                let mut best = HashMap::<String, f64>::new();
+                for row in tx.library_vectors(batch, vec).await? {
+                    if let Some(score) = self
+                        .retrieval
+                        .similarity(vec, &row.bytes)
+                        .filter(|n| n.is_finite())
+                    {
+                        best.entry(row.id)
+                            .and_modify(|n| *n = n.max(score))
+                            .or_insert(score);
+                    }
+                }
+                chunk_rank.extend(
+                    batch
+                        .iter()
+                        .filter_map(|id| best.get(id).map(|score| (id.clone(), *score))),
+                );
+                chunk_rank.sort_by(|a, b| b.1.total_cmp(&a.1));
+                chunk_rank.truncate(50);
             }
         }
         let selected = lexical
@@ -465,6 +536,7 @@ impl Services {
             .take(40)
             .cloned()
             .chain(scan.ids().map(String::from))
+            .chain(chunk_rank.into_iter().map(|v| v.0))
             .collect();
         self.hydrate(&mut tx, &mut inv, &selected).await?;
         let mut dense = HashMap::<(String, i64), f64>::new();
@@ -489,8 +561,7 @@ impl Services {
                 })
                 .collect::<HashMap<_, _>>();
             for v in tx.library_vectors(&ids, vec).await? {
-                if v.chunk < 0 || expected.get(&(v.id.clone(), v.chunk, v.line)) != Some(&v.digest)
-                {
+                if expected.get(&(v.id.clone(), v.chunk, v.line)) != Some(&v.digest) {
                     continue;
                 }
                 if let Some(score) = self

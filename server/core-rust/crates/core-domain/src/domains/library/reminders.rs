@@ -11,6 +11,7 @@ use serde_json::json;
 use std::collections::HashSet;
 const DAY: i64 = 86400000;
 const KINDS: [&str; 5] = ["review", "todo", "chapter", "connection", "audit"];
+#[derive(Clone)]
 pub struct Reminders {
     pub version: i64,
     pub state: Value,
@@ -124,7 +125,10 @@ impl Reminders {
         if let Some(map) = state["options"].as_object() {
             opts.as_object_mut().unwrap().extend(map.clone())
         }
-        if let Some(raw) = state["encryptedInterests"].as_str() {
+        if let Some(raw) = state["encryptedInterests"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
             let private: Value = cipher.decrypt_json(raw)?;
             for k in ["focus", "muted", "mutedKinds"] {
                 if let Some(v) = private.get(k) {
@@ -429,7 +433,7 @@ impl Reminders {
             return Ok(None);
         }
         let (day, hour, _) = self.clock(at, string(&opts["timeZone"]))?;
-        Ok((opts["hour"] == hour).then_some(day))
+        Ok((opts["hour"] == hour && self.state["reviewedDay"] != day).then_some(day))
     }
     pub fn can_notify(
         &self,

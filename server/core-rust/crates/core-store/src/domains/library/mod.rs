@@ -29,13 +29,27 @@ fn parse(raw: &str) -> Result<Value> {
     serde_json::from_str(raw).map_err(|_| CoreError::Internal)
 }
 impl<M: Send> PgTx<M> {
+    /// A successful runtime read already checked this boot's active lease.
+    /// A shadow reader must never try to activate a writer.
+    pub async fn library_writer_active(&mut self) -> Result<bool> {
+        sqlx::query_scalar("SELECT control.allowed(app.current_wid(), ARRAY['runtime'])")
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
+    }
     pub async fn library_inventory(
         &mut self,
         mut input: Snapshot,
         cipher: &WorkspaceCipher,
     ) -> Result<Inventory> {
         let wid = self.context().wid();
-        if input.finance_session {
+        if matches!(
+            self.context().principal(),
+            core_domain::access::Principal::User(_)
+        ) {
+            owner(self.context(), &input)?;
+        }
+        if input.finance_session || input.owner_user_id.is_empty() {
             return Err(error(403, "此账号没有查看知识库的权限"));
         }
         let mut inv = Inventory::default();
@@ -80,8 +94,8 @@ impl<M: Send> PgTx<M> {
         }
         let keys = by_book.keys().cloned().collect::<Vec<_>>();
         for batch in keys.chunks(256) {
-            let rows:Vec<String>=sqlx::query_scalar("SELECT (to_jsonb(b)-'wid')::text FROM app.kb_books b WHERE wid=$1 AND workspace_id=$2 AND owner_user_id='local-owner' AND id=ANY($3) AND status='active' LIMIT 256")
-                .bind(wid).bind(&input.workspace).bind(batch).fetch_all(self.connection()).await.map_err(db_error)?;
+            let rows:Vec<String>=sqlx::query_scalar("SELECT (to_jsonb(b)-'wid')::text FROM app.kb_books b WHERE wid=$1 AND workspace_id=$2 AND owner_user_id=$4 AND id=ANY($3) AND status='active' LIMIT 256")
+                .bind(wid).bind(&input.workspace).bind(batch).bind(&input.owner_user_id).fetch_all(self.connection()).await.map_err(db_error)?;
             for raw in rows {
                 let mut b: Book = serde_json::from_str(&raw).map_err(|_| CoreError::Internal)?;
                 for d in by_book.remove(&b.id).unwrap_or_default() {
@@ -220,6 +234,17 @@ impl PgWrite {
                 .bind(wid).bind(string(&c["id"])).bind(string(&body["bookId"])).bind(body["saved"].as_bool()).bind((body["seen"]==true).then(||string(&c["revision"]))).bind((body["seen"]==true).then(||block_ids(c))).bind(position["blockId"].as_str()).bind(position["offset"].as_f64()).bind(position.is_object().then_some(now)).execute(self.connection()).await.map_err(db_error)?;
         }
         Ok(json!({"ok":true}))
+    }
+    pub async fn library_ack_matter(
+        &mut self,
+        chapter: &Value,
+        previous: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE app.library_reading SET seen_revision=$3, seen_blocks=$4
+            WHERE wid=$1 AND chapter_id=$2 AND saved AND seen_revision IS NOT DISTINCT FROM $5 AND seen_revision IS DISTINCT FROM $3")
+            .bind(self.context().wid()).bind(string(&chapter["id"])).bind(string(&chapter["revision"]))
+            .bind(block_ids(chapter)).bind(previous).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
     }
     pub async fn library_mark_seen(
         &mut self,
