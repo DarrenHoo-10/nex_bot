@@ -92,15 +92,17 @@ fn status(host: &Local<'_>, s: &State) {
         "total_bytes":total,"free_bytes":free,"admit":host.site.inventory.budget.check(total,free).is_ok()
     }));
     let processes = host.health(s).ok();
-    let db = postgres::run(async {
+    let (db, pg_error) = match postgres::run(async {
         postgres::status(&host.site.postgres.source.pool().await?, s).await
-    })
-    .ok();
+    }) {
+        Ok(view) => (Some(view), None),
+        Err(err) => (None, Some(err)),
+    };
     let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
     println!(
         "{}",
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
-        "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,
+        "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,"pg_error":pg_error,
         "disk":capacity,"daily":latest,"paused":s.paused,"backup_ms":s.backup_ms,"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
         "primary_window_ms":s.drain_ms.map(|t|s.work_live_ms.unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.public_ms.map(|t|s.public_live_ms.unwrap_or_else(now).saturating_sub(t))})

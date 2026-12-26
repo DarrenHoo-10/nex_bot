@@ -158,3 +158,122 @@ async fn public_and_primary_postgres_authority_are_atomic() {
     })
     .await
 }
+
+#[tokio::test]
+async fn controller_role_requires_bypassrls_and_permission_error_is_never_offline() {
+    use core_store::postgres::fixture::isolated;
+    use sqlx::{
+        Executor,
+        postgres::{PgConnectOptions, PgPoolOptions},
+    };
+    isolated(|db| async move {
+        let edge: Uuid = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        let system_id: i64 =
+            sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        let mut state = State::new(db.wid, edge, digest(b"release"), 2).unwrap();
+        state.pg_system_id = Some(system_id);
+
+        let edge_ev = digest(b"edge-seal");
+        let work_ev = digest(b"work-seal");
+        {
+            let mut tx = db.admin.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role = 'replica'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE control.authority SET phase='FROZEN', cut_id=$1, cut_epoch=$2 WHERE wid IN ($3,$4)")
+                .bind(state.cut_id)
+                .bind(state.cut_epoch as i64)
+                .bind(edge)
+                .bind(db.wid)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO control.protection_commit(wid,cut_id,operation_id,event_id,sealed) VALUES($1,$2,'op-e',$3,true)",
+            )
+            .bind(edge)
+            .bind(state.cut_id)
+            .bind(&edge_ev)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO app.protection_commit(wid,cut_id,operation_id,event_id,sealed) VALUES($1,$2,'op-w',$3,true)",
+            )
+            .bind(db.wid)
+            .bind(state.cut_id)
+            .bind(&work_ev)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let role = format!("switch_ctrl_{}", Uuid::new_v4().simple());
+        let pass = format!("p_{}", Uuid::new_v4().simple());
+        let db_name = db.admin.connect_options().get_database().unwrap().to_owned();
+        db.admin
+            .execute(format!("CREATE ROLE {role} LOGIN NOBYPASSRLS PASSWORD '{pass}'").as_str())
+            .await
+            .unwrap();
+        let grant_sql = format!(
+            "GRANT CONNECT ON DATABASE \"{db_name}\" TO {role};
+             GRANT USAGE ON SCHEMA app, control TO {role};
+             GRANT SELECT ON control.authority, control.lease, control.protection_commit,
+                             control.identity_effect, app.protection_commit, app.tasks, app.outbox TO {role};"
+        );
+        db.admin.execute(grant_sql.as_str()).await.unwrap();
+
+        let admin_opts = db.admin.connect_options();
+        let ctrl_opts = PgConnectOptions::new()
+            .host(admin_opts.get_host())
+            .port(admin_opts.get_port())
+            .database(&db_name)
+            .username(&role)
+            .password(&pass);
+        let ctrl_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(ctrl_opts)
+            .await
+            .unwrap();
+
+        // Reproduces P1-4: without BYPASSRLS, seals() and status() hit SQLSTATE 42501
+        // and MUST surface Failure::InvalidConfig instead of degrading to Ok(None)/offline.
+        let r_seals_before = postgres::seals(&ctrl_pool, &state).await;
+        let r_opt_before = host::optional_seals(r_seals_before.clone());
+        let r_status_before = postgres::status(&ctrl_pool, &state).await;
+
+        // Grant read-only BYPASSRLS and verify both seals() and status() succeed.
+        db.admin
+            .execute(format!("ALTER ROLE {role} BYPASSRLS").as_str())
+            .await
+            .unwrap();
+        let r_seals_after = postgres::seals(&ctrl_pool, &state).await;
+        let r_status_after = postgres::status(&ctrl_pool, &state).await;
+
+        ctrl_pool.close().await;
+        db.admin
+            .execute(format!("DROP OWNED BY {role}; DROP ROLE {role}").as_str())
+            .await
+            .unwrap();
+
+        assert_eq!(r_seals_before, Err(Failure::InvalidConfig));
+        assert_eq!(r_opt_before, Err(Failure::InvalidConfig));
+        assert_eq!(r_status_before.err(), Some(Failure::InvalidConfig));
+
+        let seals = r_seals_after.unwrap();
+        assert_eq!(seals, BTreeSet::from([edge_ev, work_ev]));
+        let view = r_status_after.unwrap();
+        assert_eq!(view.writers.len(), 2);
+        assert!(view.writers.iter().all(|row| row.1 == "FROZEN"));
+    })
+    .await
+}

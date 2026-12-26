@@ -44,7 +44,7 @@ impl Cluster {
             .acquire_timeout(Duration::from_secs(3))
             .connect_with(opts)
             .await
-            .map_err(|_| Failure::Postgres)
+            .map_err(pg)
     }
 }
 pub fn run<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -63,6 +63,10 @@ pub struct DbStatus {
 }
 pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
     let mut tx = pool.begin().await.map_err(pg)?;
+    sqlx::query("SET LOCAL row_security=off")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await
@@ -87,10 +91,61 @@ pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
         unknown,
     })
 }
-fn pg(error: sqlx::Error) -> Failure {
+pub async fn seals(pool: &PgPool, s: &State) -> Result<BTreeSet<String>> {
+    let mut tx = pool.begin().await.map_err(pg)?;
+    sqlx::query("SET LOCAL row_security=off")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
+    let system: i64 = sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg)?;
+    if s.pg_system_id != Some(system) {
+        return Err(Failure::Stale);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM control.authority WHERE wid IN ($1,$2)
+       AND phase='FROZEN' AND cut_id=$3 AND cut_epoch=$4",
+    )
+    .bind(s.edge)
+    .bind(s.wid)
+    .bind(s.cut_id)
+    .bind(s.cut_epoch as i64)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(pg)?;
+    if count != 2 {
+        return Err(Failure::Stale);
+    }
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT event_id FROM control.protection_commit WHERE wid=$1 AND cut_id=$3 AND sealed
+       UNION ALL SELECT event_id FROM app.protection_commit WHERE wid=$2 AND cut_id=$3 AND sealed",
+    )
+    .bind(s.edge)
+    .bind(s.wid)
+    .bind(s.cut_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(pg)?;
+    tx.commit().await.map_err(pg)?;
+    Ok(ids.into_iter().collect())
+}
+pub(super) fn pg(error: sqlx::Error) -> Failure {
     match error {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
             Failure::Postgres
+        }
+        sqlx::Error::Database(ref db)
+            if db
+                .code()
+                .is_some_and(|code| code == "42501" || code.starts_with("28")) =>
+        {
+            Failure::InvalidConfig
         }
         sqlx::Error::Database(ref db)
             if db.code().is_some_and(|code| {

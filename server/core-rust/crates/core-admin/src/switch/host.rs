@@ -268,6 +268,17 @@ fn terminate(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
+pub(super) fn optional_seals(
+    result: Result<BTreeSet<String>>,
+) -> Result<Option<BTreeSet<String>>> {
+    match result {
+        Ok(ids) => Ok(Some(ids)),
+        // Only genuine database connectivity/availability failures degrade to offline.
+        // Permission/RLS misconfigurations (42501/28*) must halt as InvalidConfig.
+        Err(Failure::Postgres) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
 impl ReturnProvider for Local<'_> {
     fn seals(&mut self, s: &State) -> Result<Option<BTreeSet<String>>> {
         if s.pg_offline && !s.preserved {
@@ -275,47 +286,9 @@ impl ReturnProvider for Local<'_> {
         }
         let result = run(async {
             let pool = self.site.postgres.source.pool().await?;
-            let mut tx = pool.begin().await.map_err(|_| Failure::Postgres)?;
-            sqlx::query("SET LOCAL row_security=off")
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Failure::Postgres)?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Failure::Postgres)?;
-            let system: i64 =
-                sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|_| Failure::Postgres)?;
-            if s.pg_system_id != Some(system) {
-                return Err(Failure::Stale);
-            }
-            let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM control.authority WHERE wid IN ($1,$2)
-               AND phase='FROZEN' AND cut_id=$3 AND cut_epoch=$4",
-            )
-            .bind(s.edge)
-            .bind(s.wid)
-            .bind(s.cut_id)
-            .bind(s.cut_epoch as i64)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| Failure::Postgres)?;
-            if count != 2 {
-                return Err(Failure::Stale);
-            }
-            let ids:Vec<String>=sqlx::query_scalar("SELECT event_id FROM control.protection_commit WHERE wid=$1 AND cut_id=$3 AND sealed
-               UNION ALL SELECT event_id FROM app.protection_commit WHERE wid=$2 AND cut_id=$3 AND sealed")
-               .bind(s.edge).bind(s.wid).bind(s.cut_id).fetch_all(&mut *tx).await.map_err(|_|Failure::Postgres)?;
-            tx.commit().await.map_err(|_| Failure::Postgres)?;
-            Ok(Some(ids.into_iter().collect()))
+            postgres::seals(&pool, s).await
         });
-        match result {
-            Err(Failure::Postgres) => Ok(None),
-            other => other,
-        }
+        optional_seals(result)
     }
     fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof> {
         let name = serde_json::to_value(domain).map_err(|_| Failure::InvalidConfig)?;
