@@ -219,6 +219,9 @@ impl PgWrite {
         args: &Value,
         zone: &str,
     ) -> Result<Value> {
+        if call["tool_name"] == "routine.list" {
+            return self.routine_list_tool(call).await;
+        }
         let now = self.routines_lock().await?;
         let wid = self.context().wid();
         let key = s(call, "id")?;
@@ -232,9 +235,6 @@ impl PgWrite {
             if digest != hash {
                 return Err(invalid("例行任务调用身份冲突"));
             }
-            if action == "list" {
-                return Ok(json!({"routines":self.routines().await?}));
-            }
             if let Some(id) = v["routine"]["id"].as_str()
                 && self
                     .plan(id)
@@ -245,9 +245,7 @@ impl PgWrite {
             }
             return Ok(v);
         }
-        let result = if action == "list" {
-            json!({"routines":self.routines().await?})
-        } else {
+        let result = {
             let mut input = args.clone();
             let id = if action == "save" && args["routineId"].is_null() {
                 format!("tool:{key}")
@@ -335,5 +333,26 @@ impl PgWrite {
                 WHERE o.wid=$1 AND o.task_id=ANY($2)
           )"#).bind(self.context().wid()).bind(task_ids).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn routine_list_tool(&mut self, call: &Value) -> Result<Value> {
+        trusted(self.context())?;
+        if call["tool_name"] != "routine.list" {
+            return Err(CoreError::Forbidden);
+        }
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT argument_hash FROM app.routine_tool_receipts WHERE wid=$1 AND call_id=$2",
+        )
+        .bind(self.context().wid())
+        .bind(s(call, "id")?)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if previous.is_some_and(|old| call["argument_hash"] != old) {
+            return Err(invalid("例行任务调用身份冲突"));
+        }
+        Ok(json!({"routines":self.routines().await?}))
     }
 }
