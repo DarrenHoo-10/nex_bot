@@ -613,7 +613,7 @@ impl PgWrite {
             now() - 60000
         );
         self.feishu_recover_profile().await?;
-        Ok(n == 256)
+        Ok(self.probe_feishu_inbound().await? || n == 256)
     }
 }
 pub enum Access {

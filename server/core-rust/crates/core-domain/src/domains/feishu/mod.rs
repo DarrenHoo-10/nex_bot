@@ -235,7 +235,7 @@ fn legacy_markdown_byte_vectors() {
 }
 pub fn report_body(s: &str) -> String {
     static FILE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(!\[[^\]]*\]|\[下载(图|视)(片|频)\])\(/api/attachments/[\w-]+\)").unwrap()
+        Regex::new(r"(!\[[^\]]*\]|\[(?:下载图片|下载视频)\])\(/api/attachments/[\w-]+\)").unwrap()
     });
     let mut body = FILE.replace_all(s, "").trim().to_string();
     while body.contains("\n\n\n") {
@@ -446,5 +446,16 @@ mod tests {
         assert!(official("https://accounts.larksuite.com/qr", false));
         assert!(official("https://cdn.feishucdn.com/i", true));
         assert!(!official("https://feishucdn.com.example.com/i", true));
+    }
+}
+
+#[test]
+fn report_body_only_strips_real_download_labels() {
+    for label in ["下载图频", "下载视片"] {
+        let link = format!("[{label}](/api/attachments/abc)");
+        assert_eq!(report_body(&link), link);
+    }
+    for label in ["下载图片", "下载视频"] {
+        assert!(!report_body(&format!("[{label}](/api/attachments/abc)")).contains(label));
     }
 }

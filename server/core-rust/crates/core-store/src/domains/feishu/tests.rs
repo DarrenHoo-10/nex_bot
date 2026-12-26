@@ -410,6 +410,22 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
             .await
             .unwrap();
         assert_eq!(first.receipt_id, second.receipt_id);
+        for (binding, identity, actor) in [(3, 1, "alice"), (4, 0, "alice"), (4, 1, "other")] {
+            let mut delayed = d.clone();
+            delayed.scope.binding_version = binding;
+            delayed.scope.identity_version = identity;
+            delayed.scope.actor_open_id = actor.into();
+            delayed.message_id = "delayed".into();
+            delayed.event["message"]["message_id"] = "delayed".into();
+            delayed.event["sender"]["sender_id"]["open_id"] = actor.into();
+            delayed.source_key = source(&delayed.scope, "message", "delayed");
+            delayed.digest = digest(&delayed);
+            assert!(matches!(
+                tx.accept_feishu(Some(&nonce()), &delayed, &Fixture).await,
+                Err(CoreError::Forbidden)
+            ));
+        }
+        assert!(tx.feishu_binding("shared", "chat").await.unwrap().as_ref() == Some(&d.scope));
         let mut forged = d.clone();
         forged.destination.wid = Uuid::new_v4();
         forged.digest = digest(&forged);
@@ -1737,6 +1753,124 @@ async fn shared_rotation_requires_gateway_proof_and_rejects_stale_lookup() {
             visible["parts"][0]["reconciliation"][0]["previous_uuid"],
             p.uuid
         );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn expired_pending_is_immediately_reconcilable() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.enqueue_feishu(&reply(0)).await.unwrap();
+        sqlx::query("UPDATE app.feishu_delivery_parts SET first_post_at=1,attempts=1,post_tracking_version=1").execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+        let list = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .feishu_deliveries()
+            .await
+            .unwrap();
+        let id = value(&list["parts"][0]["id"]);
+        assert_eq!(list["unresolvedIds"], json!([id]));
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.expire_feishu_part(id).await.unwrap();
+        let part = tx.feishu_close_candidate(id).await.unwrap();
+        let decision: Reconcile =
+            serde_json::from_value(json!({"id":id,"action":"cancel","evidence":"owner closed"}))
+                .unwrap();
+        tx.reconcile_feishu(&part, &decision, "local-owner")
+            .await
+            .unwrap();
+        assert!(tx.feishu_deliveries().await.unwrap()["unresolvedIds"] == json!([]));
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn parked_private_inbound_probes_twice_and_excludes_strangers() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload,attempts)
+            VALUES(app.current_wid(),'a','c','m','p2p','stranger',1,'pending','{}',9)").execute(tx.connection()).await.unwrap();
+        for attempt in 9..=11 {
+            let (msg, _) = tx.feishu_next_inbound().await.unwrap().unwrap();
+            assert_eq!(msg.attempts, attempt);
+            tx.feishu_inbound_failure(&msg, false).await.unwrap();
+            tx.probe_feishu_inbound().await.unwrap();
+            assert!(tx.feishu_next_inbound().await.unwrap().is_none());
+            sqlx::query("UPDATE app.personal_feishu_messages SET next_at=0")
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            tx.probe_feishu_inbound().await.unwrap();
+        }
+        assert!(tx.feishu_next_inbound().await.unwrap().is_none());
+        tx.resume_feishu_inbound().await.unwrap();
+        let (msg, _) = tx.feishu_next_inbound().await.unwrap().unwrap();
+        tx.route_feishu(&msg, None, None, &Fixture, &Local)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_chat_history")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn deleted_inline_topic_jev_names_and_avatar_digest() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
+ INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'bot','fixture','active','Assistant');
+ UPDATE app.personal_feishu_apps SET bot_name='AppName';
+ INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'gone','bot','fixture','deleted');
+ INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id) VALUES(app.current_wid(),'a','g','group','alice');
+ INSERT INTO app.feishu_group_settings(wid,app_id,chat_id,updated_at,trigger,conversation_id,avatar_url) VALUES(app.current_wid(),'a','g',1,'jev','gone','avatar');
+ INSERT INTO app.feishu_topic_aliases(wid,app_id,chat_id,alias,conversation_id,root_id) VALUES(app.current_wid(),'a','g','root','gone','root')").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let mut q = Query {
+            id: "connector".into(),
+            chat: "g".into(),
+            ..Default::default()
+        };
+        assert!(tx.feishu_avatar_url(&q).await.unwrap().is_none());
+        q.v = Some(hash("avatar")[..16].into());
+        assert_eq!(
+            tx.feishu_avatar_url(&q).await.unwrap().as_deref(),
+            Some("avatar")
+        );
+        for (id, name) in [("first", "Assistant"), ("second", "AppName")] {
+            let payload = json!({"message":{"message_type":"text","root_id":"root","content":json!({"text":format!("{name}, hello")}).to_string()}});
+            sqlx::query("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,payload) VALUES(app.current_wid(),'a','g',$1,'group','alice',1,$2)").bind(id).bind(payload.to_string()).execute(tx.connection()).await.unwrap();
+            let (msg, _) = tx.feishu_next_inbound().await.unwrap().unwrap();
+            let input = tx.feishu_judge_input(&msg).await.unwrap().unwrap();
+            assert_eq!(input["currentMessage"]["addressed_explicitly"], true);
+            tx.route_feishu(&msg, None, Some((&input, None)), &Fixture, &Local)
+                .await
+                .unwrap();
+        }
+        let topics:Vec<String>=sqlx::query_scalar("SELECT DISTINCT conversation_id FROM app.personal_feishu_messages WHERE state='routed'").fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(topics.len(), 1);
+        assert_ne!(topics[0], "gone");
         tx.commit().await.unwrap();
     }
     isolated(scenario).await

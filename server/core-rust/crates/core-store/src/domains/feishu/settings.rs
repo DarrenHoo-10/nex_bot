@@ -93,13 +93,14 @@ impl<M: Send> PgTx<M> {
     pub async fn feishu_avatar_url(&mut self, q: &Query) -> Result<Option<String>> {
         let w = self.context().wid();
         let a = self.feishu_group_app(&q.id).await?;
-        Ok(opt!(
+        let url: Option<String> = opt!(
             self,
             "SELECT avatar_url FROM app.feishu_group_settings WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND in_group=1 AND avatar_url IS NOT NULL",
             w,
             value(&a["app_id"]),
             &q.chat
-        ))
+        );
+        Ok(url.filter(|url| q.v.as_deref() == Some(&hash(url)[..16])))
     }
     pub async fn feishu_groups(
         &mut self,

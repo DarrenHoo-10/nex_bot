@@ -406,13 +406,38 @@ pub const TABLES: &[Mapping] = &[
 // snapshot. Keys are file names and are never expanded from absolute paths.
 static OBJECTS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 pub fn configure_images(root: &std::path::Path) -> crate::import::Result<()> {
-    if !root.is_absolute() || !root.is_dir() || root.canonicalize()? != root {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(crate::import::Error::Source);
     }
-    if OBJECTS.get_or_init(|| root.to_owned()) != root {
+    // Check every component before canonicalizing. Windows canonicalization
+    // adds a verbatim prefix even when the directory is a normal absolute path.
+    for dir in root.ancestors().take_while(|p| p.is_absolute()) {
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || reparse_point(&meta) {
+            return Err(crate::import::Error::Source);
+        }
+    }
+    let canonical = root.canonicalize()?;
+    if OBJECTS.get_or_init(|| canonical.clone()) != &canonical {
         return Err(crate::import::Error::Mapping);
     }
     Ok(())
+}
+fn reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
 }
 fn sticker_image(r: crate::import::RowView<'_>) -> crate::import::Result<crate::import::Value> {
     use crate::import::{Error, Value};
@@ -430,7 +455,8 @@ fn sticker_image(r: crate::import::RowView<'_>) -> crate::import::Result<crate::
         return Err(Error::Invalid);
     }
     let path = OBJECTS.get().ok_or(Error::Mapping)?.join(file);
-    if !path.symlink_metadata()?.is_file() {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || reparse_point(&meta) {
         return Err(Error::Source);
     }
     let mut opts = std::fs::OpenOptions::new();
@@ -468,6 +494,23 @@ mod tests {
                 let root = path.with_extension("objects");
                 std::fs::create_dir(&root).unwrap();
                 configure_images(&root).unwrap();
+                configure_images(&root.canonicalize().unwrap()).unwrap();
+                #[cfg(unix)]
+                {
+                    let alias = root.with_extension("alias");
+                    std::os::unix::fs::symlink(&root, &alias).unwrap();
+                    std::fs::create_dir(root.join("child")).unwrap();
+                    assert!(matches!(
+                        configure_images(&alias),
+                        Err(crate::import::Error::Source)
+                    ));
+                    assert!(matches!(
+                        configure_images(&alias.join("child")),
+                        Err(crate::import::Error::Source)
+                    ));
+                    std::fs::remove_file(alias).unwrap();
+                    std::fs::remove_dir(root.join("child")).unwrap();
+                }
                 let bytes = b"\x89PNG\r\n\x1a\n";
                 std::fs::write(root.join("st.png"), bytes).unwrap();
                 conn.execute("INSERT INTO feishu_stickers(id,name,local_path,content_hash,created_at,updated_at) VALUES('s','icon','st.png',?1,1,1)",[core_domain::domains::feishu::image_digest(bytes)]).unwrap();

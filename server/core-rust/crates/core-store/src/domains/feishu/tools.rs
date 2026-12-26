@@ -294,6 +294,7 @@ impl<M: Send> PgTx<M> {
             ),
             ("feishu_group_config", "decisions") => {
                 self.feishu_decisions(&Query {
+                    v: None,
                     id: m.connector.into(),
                     chat: value(&m.args["chat_id"]).into(),
                     limit: m.args.get("limit").map(|n| {

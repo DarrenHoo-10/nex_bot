@@ -493,7 +493,7 @@ async fn private(r: Run) -> Next {
         tokio::select! {
         _=r.stop.cancelled()=>{while sockets.next().await.is_some(){}return Ok(None)}
         _=refresh.tick()=>{}
-        Some(app)=sockets.next()=>{active.remove(&app);continue}
+        Some(app)=sockets.next()=>{active.remove(&app);}
         notice=changed.recv()=>{if notice.is_ok_and(|n|n.topic!=PRIVATE||n.wid!=r.context.wid()){continue}}
         }
         let ids = store.read(&r.context).await?.feishu_private_ids().await?;
@@ -510,40 +510,63 @@ async fn private(r: Run) -> Next {
             active.insert(app.clone(), cancel.clone());
             let cfg = cfg.clone();
             let run = &r;
-            sockets.push(async move{
- let result=tokio::select!{_=cancel.cancelled()=>Ok(()),result=serve_private(run,&cfg,&app,cancel.clone())=>result};
- if let Ok(mut tx)=write(run).await&&tx.feishu_connect_state(&app,if result.is_ok(){"idle"}else{"error"},None).await.is_ok(){let _=tx.commit().await;}
- app
- });
+            sockets.push(async move {
+                let result = serve_private(run, &cfg, &app, &cancel).await;
+                if let Ok(mut tx) = write(run).await
+                    && tx
+                        .feishu_connect_state(
+                            &app,
+                            if result.is_ok() { "idle" } else { "error" },
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                {
+                    let _ = tx.commit().await;
+                }
+                // Back off this app only. Other private sockets continue serving.
+                tokio::select! {
+                    _=cancel.cancelled()=>(),
+                    _=tokio::time::sleep(Duration::from_secs(2))=>(),
+                }
+                app
+            });
         }
     }
 }
-async fn serve_private(r: &Run, cfg: &Feishu, app: &str, cancel: CancellationToken) -> Result<()> {
+async fn serve_private(r: &Run, cfg: &Feishu, app: &str, cancel: &CancellationToken) -> Result<()> {
     let permit = cfg.permit(app)?;
-    let mut tx = write(r).await?;
-    let creds = tx.private_credentials(app, &cfg.cipher).await?;
-    tx.feishu_connect_state(app, "busy", None).await?;
-    tx.commit().await?;
-    let info = creds
-        .authenticate()
-        .await?
-        .get("/open-apis/bot/v3/info")
-        .await?;
-    if permit.is_cancelled() {
-        return Err(CoreError::Forbidden);
-    }
-    let connection = tokio::select! {
-    _=permit.cancelled()=>return Err(CoreError::StaleFence),
-    c=timeout(Duration::from_secs(30),creds.connect())=>c.map_err(|_|CoreError::Timeout)??
+    let stopped = async {
+        tokio::select! { _=permit.cancelled()=>(), _=cancel.cancelled()=>() }
+    };
+    tokio::pin!(stopped);
+    let dial = async {
+        let mut tx = write(r).await?;
+        let creds = tx.private_credentials(app, &cfg.cipher).await?;
+        tx.feishu_connect_state(app, "busy", None).await?;
+        tx.commit().await?;
+        let info = creds
+            .authenticate()
+            .await?
+            .get("/open-apis/bot/v3/info")
+            .await?;
+        let connection = timeout(Duration::from_secs(30), creds.connect())
+            .await
+            .map_err(|_| CoreError::Timeout)??;
+        Ok::<_, CoreError>((connection, info))
+    };
+    let (connection, info) = tokio::select! {
+        biased;
+        _=&mut stopped=>return Ok(()),
+        c=dial=>c?,
     };
     let mut tx = write(r).await?;
     tx.feishu_connect_state(app, "connected", Some(&info["bot"]))
         .await?;
     tx.commit().await?;
-    tokio::select! {
-    _=permit.cancelled()=>Err(CoreError::StaleFence),
-    result=connection.serve(cancel,|v|private_event(r,cfg,app,v))=>result
-    }
+    connection
+        .serve_until(stopped, |v| private_event(r, cfg, app, v))
+        .await
 }
 async fn private_event(r: &Run, cfg: &Feishu, app: &str, v: Value) -> Result<Option<Value>> {
     let card = match value(&v["header"]["event_type"]) {

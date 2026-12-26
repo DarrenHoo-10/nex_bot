@@ -63,15 +63,18 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         let rows=list!(self,"SELECT (to_jsonb(p)-ARRAY['wid','attempt','started_at','claim_epoch','binding','lookup_count']) ||
  jsonb_build_object('dedupUntil',p.first_post_at+3600000,'state',CASE WHEN p.state='unknown' OR
- (p.state='pending' AND p.operation='send' AND (p.first_post_at>$2 OR p.first_post_at<=$2-3600000)) THEN 'needs_reconciliation' ELSE p.state END,
+ (p.state='pending' AND p.operation='send' AND ((p.attempts>0 AND p.post_tracking_version=0) OR p.first_post_at>$2 OR p.first_post_at<=$2-3600000)) THEN 'needs_reconciliation' ELSE p.state END,
  'reconciliation',COALESCE((SELECT jsonb_agg(to_jsonb(h)-'id' ORDER BY h.recorded_at,h.id) FROM
  (SELECT action,actor,evidence,message_id,previous_uuid,recorded_at,id FROM app.feishu_delivery_reconciliations WHERE wid=p.wid AND part_id=p.id ORDER BY recorded_at,id) h),'[]'))
  FROM app.feishu_delivery_parts p JOIN app.feishu_destinations d USING(wid,app_id,chat_id)
  LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
  WHERE p.wid=$1 AND ((p.binding IS NULL AND a.owner_open_id=d.actor_open_id) OR (p.binding IS NOT NULL AND p.binding=d.binding AND p.binding->>'actorOpenId'=d.actor_open_id))
  ORDER BY p.created_at DESC,p.source_key,p.part,p.id",w,now());
-        let unresolved:Vec<String>=sqlx::query_scalar("SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND state IN ('unknown','needs_reconciliation') ORDER BY created_at DESC,id")
-            .bind(w).fetch_all(self.connection()).await.map_err(db_error)?;
+        let unresolved: Vec<_> = rows
+            .iter()
+            .filter(|p| p["state"] == "needs_reconciliation")
+            .map(|p| &p["id"])
+            .collect();
         Ok(json!({"parts":rows,"unresolvedIds":unresolved}))
     }
     pub async fn feishu_send_allowed(&mut self, p: &Part) -> Result<bool> {
@@ -152,6 +155,18 @@ impl PgWrite {
             self.notify_on_commit(SEND)
         }
         Ok(n == 1)
+    }
+    /// A user can act immediately on an expired part, even when hundreds of
+    /// earlier rows still await the background recovery batch.
+    pub async fn expire_feishu_part(&mut self, id: &str) -> Result<()> {
+        let w = self.context().wid();
+        if exec!(self,"UPDATE app.feishu_delivery_parts SET state='unknown',lookup_count=0,next_at=$3,
+          error=CASE WHEN post_tracking_version=0 THEN 'legacy_unknown_post_time' ELSE 'uuid_window_expired' END
+          WHERE wid=$1 AND id=$2 AND state='pending' AND operation='send' AND
+          ((attempts>0 AND post_tracking_version=0) OR first_post_at>$3 OR first_post_at<=$3-3600000)",w,id,now())>0 {
+            self.notify_on_commit("feishu.receipts");
+        }
+        Ok(())
     }
     pub async fn recover_feishu_parts(&mut self) -> Result<bool> {
         let w = self.context().wid();
@@ -383,7 +398,7 @@ impl PgWrite {
             let content = extract(&json!({"message_type":p.msg_type,"content":p.content}));
             if !content.is_empty() {
                 exec!(self,"INSERT INTO app.feishu_chat_history(wid,app_id,chat_id,message_id,sender_open_id,sender_name,is_bot,msg_type,text_content,parent_id,root_id,created_at)
- VALUES($1,$2,$3,$4,coalesce((SELECT bot_open_id FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2),$2),'助手',1,$5,$6,$7,$8,$9)
+ VALUES($1,$2,$3,$4,coalesce((SELECT bot_open_id FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2),(SELECT bot_open_id FROM app.feishu_shared_apps WHERE wid=$1 AND app_id=$2),$2),'助手',1,$5,$6,$7,$8,$9)
  ON CONFLICT(wid,app_id,chat_id,message_id) DO UPDATE SET text_content=excluded.text_content,legacy_seq=NULL,created_at=excluded.created_at",w,&p.app_id,&p.chat_id,mid,&p.msg_type,clip(&content,1200),&p.root_id,if p.inline==1{mid}else{p.root_id.as_deref().unwrap_or(mid)},now());
                 self.trim_feishu_history(&p.app_id, &p.chat_id).await?;
             }

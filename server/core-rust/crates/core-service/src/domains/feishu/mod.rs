@@ -148,16 +148,11 @@ fn ok(data: impl serde::Serialize) -> Response {
         body: data,
     })
 }
-fn owner(ctx: &WorkspaceContext, write: bool) -> Result<()> {
+fn owner(ctx: &WorkspaceContext, message: &'static str) -> Result<()> {
     if !matches!(ctx.principal(),Principal::User(s) if s=="local-owner") {
         return Err(CoreError::Legacy {
             status: 403,
-            message: if write {
-                "仅主人可处理投递对账"
-            } else {
-                "仅主人可查看投递对账"
-            }
-            .into(),
+            message: message.into(),
             code: None,
         });
     }
@@ -223,16 +218,21 @@ async fn read(
     uri: Uri,
     LegacyQuery(q): LegacyQuery<Query>,
 ) -> Reply {
+    owner(
+        &ctx,
+        if path(&uri) == "deliveries" {
+            "仅主人可查看投递对账"
+        } else {
+            "仅主人可查看飞书设置"
+        },
+    )?;
     let cfg = state.service::<Feishu>()?;
     let mut t = state.store()?.read(&ctx).await?;
     let configured = cfg.channels.configured();
     Ok(ok(match path(&uri) {
         "destinations" => t.feishu_destinations().await?,
         "subscriptions" => t.feishu_subscriptions().await?,
-        "deliveries" => {
-            owner(&ctx, false)?;
-            t.feishu_deliveries().await?
-        }
+        "deliveries" => t.feishu_deliveries().await?,
         "groups" => {
             let a = t.feishu_group_app(&q.id).await?;
             let cache = t.feishu_group_cache(value(&a["app_id"])).await?;
@@ -276,6 +276,7 @@ async fn write(
     uri: Uri,
     LegacyJson { value: v, .. }: LegacyJson<Value>,
 ) -> Reply {
+    owner(&ctx, "仅主人可管理飞书设置")?;
     let cfg = state.service::<Feishu>()?;
     let store = state.store()?;
     let action = path(&uri);
@@ -360,9 +361,13 @@ async fn reconcile(
     Required(call): Required<Call>,
     LegacyJson { value: r, .. }: LegacyJson<Reconcile>,
 ) -> Reply {
-    owner(&ctx, true)?;
+    owner(&ctx, "仅主人可处理投递对账")?;
     let cfg = state.service::<Feishu>()?;
     let store = state.store()?;
+    cfg.auth.recheck(&ctx, &call).await?;
+    let mut tx = store.write(&ctx, &fence).await?;
+    tx.expire_feishu_part(&r.id).await?;
+    tx.commit().await?;
     let cancel = r.action.trim() == "cancel";
     let p = if cancel {
         store
@@ -474,7 +479,11 @@ async fn receive(
     let link = &shared.link;
     let (env, d) =
         channel::verify::<Delivery>(&link.inbound, link.target, link.epoch, RECEIVE, &p)?;
-    cfg.verify_scope(&d.scope).await?;
+    // The signed body covers destination, scope (both versions) and event.
+    // Recheck the local generation atomically with consuming the nonce.
+    if d.scope.app_id != shared.app || d.destination != link.target {
+        return Err(CoreError::Forbidden.into());
+    }
     let store = state.store()?;
     let fence = local.0.claim(store, &call).await?;
     let mut tx = store.write(&local.0, &fence).await?;

@@ -29,11 +29,12 @@ impl<M: Send> PgTx<M> {
         ) else {
             return Ok(None);
         };
-        let Some((sender,assistant,open)):Option<(String,String,String)>=row!(self,"SELECT
+        let Some((sender,assistant,open,app_name)):Option<(String,String,String,Option<String>)>=row!(self,"SELECT
            coalesce(d.member_profiles->>$4::text,(SELECT name FROM app.feishu_users WHERE wid=$1 AND app_id=$2 AND open_id=$4),$4),
-           coalesce(a.bot_name,'助手'),coalesce(a.bot_open_id,b.bot_open_id,'')
+           coalesce(nullif(bot.name,''),nullif(a.bot_name,''),'助手'),coalesce(a.bot_open_id,b.bot_open_id,''),a.bot_name
            FROM app.feishu_destinations d LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
            LEFT JOIN app.feishu_shared_apps b USING(wid,app_id)
+           LEFT JOIN app.bots bot ON bot.wid=d.wid AND bot.id=coalesce(a.bot_id,b.bot_id)
            WHERE d.wid=$1 AND d.app_id=$2 AND d.chat_id=$3 AND d.enabled=1 AND d.chat_type='group'
            AND d.binding IS NOT DISTINCT FROM $5 AND (d.binding IS NOT NULL OR (a.owner_open_id=d.actor_open_id AND a.connection<>'disabled'))",
            w,&x.app_id,&x.chat_id,&x.sender_open_id,x.binding.as_ref().map(|s|json!(s))) else{return Ok(None)};
@@ -77,6 +78,12 @@ impl<M: Send> PgTx<M> {
         );
         let mut aliases = words(&cfg["aliases"], 20, 40);
         aliases.push(assistant.clone());
+        aliases.extend(app_name);
+        let aliases: Vec<_> = aliases
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
         let has_image = !image_keys(m).is_empty() || message_type(m) == "sticker";
         let pre = jev::precheck(
             &mentions(m, raw.clone(), Some(&open)),
@@ -88,7 +95,7 @@ impl<M: Send> PgTx<M> {
             &cfg,
         );
         Ok(Some(
-            json!({"groupName":name.unwrap_or_else(||x.chat_id.clone()),"assistantName":assistant,"aliases":cfg["aliases"],"recentMessages":recent,
+            json!({"groupName":name.unwrap_or_else(||x.chat_id.clone()),"assistantName":assistant,"aliases":aliases,"recentMessages":recent,
             "currentMessage":{"sender":sender,"text":mentions(m,raw,None),"mentions":names,"is_reply_to_assistant":reply,"addressed_explicitly":matches!(pre,Some((true,_))),"has_image":has_image},
             "skipJudge":matches!(pre,Some((false,_))),"version":version,"config":cfg}),
         ))
@@ -167,6 +174,42 @@ impl PgWrite {
             )
         {
             return Err(CoreError::Forbidden);
+        }
+        if env.is_some() {
+            if scope.binding_version <= 0 || scope.identity_version <= 0 {
+                return Err(CoreError::Forbidden);
+            }
+            // G signs the full scope. A delayed packet cannot roll back the
+            // local binding, reactivate a revoked generation, or change its owner.
+            let local: Option<(Option<Value>, i64, String, String)> = row!(
+                self,
+                "SELECT binding,enabled,actor_open_id,chat_type FROM app.feishu_destinations WHERE wid=$1 AND app_id=$2 AND chat_id=$3 FOR UPDATE",
+                w,
+                app,
+                chat
+            );
+            if let Some((stored, enabled, owner, kind)) = local {
+                if (kind == "group") != scope.group
+                    || (stored.is_none() && (enabled != 1 || owner != *actor))
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                if let Some(v) = stored {
+                    let prior: Scope =
+                        serde_json::from_value(v).map_err(|_| CoreError::Forbidden)?;
+                    if prior.tenant_key != scope.tenant_key
+                        || prior.app_id != *app
+                        || prior.chat_id != *chat
+                        || prior.group != scope.group
+                        || scope.identity_version < prior.identity_version
+                        || scope.binding_version < prior.binding_version
+                        || (scope.binding_version == prior.binding_version
+                            && (enabled != 1 || owner != *actor || prior.actor_open_id != *actor))
+                    {
+                        return Err(CoreError::Forbidden);
+                    }
+                }
+            }
         }
         let mut response = None;
         if d.kind == "claim" {
@@ -293,6 +336,15 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub(super) async fn probe_feishu_inbound(&mut self) -> Result<bool> {
+        let w = self.context().wid();
+        let n=exec!(self,"UPDATE app.personal_feishu_messages SET state='retry',next_at=0 WHERE wid=$1 AND ctid IN
+           (SELECT ctid FROM app.personal_feishu_messages WHERE wid=$1 AND state='parked' AND attempts<12 AND next_at<=$2 ORDER BY next_at LIMIT 32 FOR UPDATE SKIP LOCKED)",w,now());
+        if n > 0 {
+            self.notify_on_commit(RECEIVE_JOB);
+        }
+        Ok(n == 32)
+    }
     pub async fn resume_feishu_inbound(&mut self) -> Result<()> {
         let w = self.context().wid();
         exec!(
@@ -318,7 +370,11 @@ impl PgWrite {
             } else {
                 "retry"
             },
-            now() + (500_i64 << x.attempts.clamp(0, 7)).min(60000),
+            match x.attempts {
+                9 | 10 => now() + (1_200_000_i64 << (x.attempts - 9)),
+                11.. => i64::MAX,
+                _ => now() + (500_i64 << x.attempts.clamp(0, 7)).min(60000),
+            },
             if permanent { "revoked" } else { "routing" }
         );
         Ok(())
@@ -426,16 +482,12 @@ impl PgWrite {
         }
         let msg_type = message_type(m);
         let raw = parse(value(&m["content"]));
-        exec!(self,"INSERT INTO app.feishu_chat_history(wid,app_id,chat_id,message_id,sender_open_id,sender_name,msg_type,text_content,parent_id,root_id,thread_id,mentions_json,image_key,file_key,created_at)
- VALUES($1,$2,$3,$4,$5,COALESCE((SELECT name FROM app.feishu_users WHERE wid=$1 AND app_id=$2 AND open_id=$5),$5),$6,$7,$8,$9,$10,$11,$12,$13,$14)
- ON CONFLICT(wid,app_id,chat_id,message_id) DO UPDATE SET text_content=excluded.text_content,legacy_seq=NULL,created_at=excluded.created_at",w,app,chat,mid,actor,msg_type,clip(&body,1200),parent,root,thread,json!(mentions).to_string(),image_keys(m).first(),raw["file_key"].as_str(),now());
-        self.trim_feishu_history(app, chat).await?;
         let mut inline = false;
         let refs: Vec<&str> = [parent, root, thread, Some(mid)]
             .into_iter()
             .flatten()
             .collect();
-        let aliases:Vec<(String,String)>=sqlx::query_as("SELECT conversation_id,root_id FROM app.feishu_topic_aliases WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND alias=ANY($4) ORDER BY array_position($4,alias) LIMIT 4").bind(w).bind(app).bind(chat).bind(&refs).fetch_all(self.connection()).await.map_err(db_error)?;
+        let aliases:Vec<(String,String)>=sqlx::query_as("SELECT t.conversation_id,t.root_id FROM app.feishu_topic_aliases t JOIN app.conversations c ON c.wid=t.wid AND c.id=t.conversation_id AND c.status<>'deleted' WHERE t.wid=$1 AND t.app_id=$2 AND t.chat_id=$3 AND t.alias=ANY($4) ORDER BY array_position($4,alias) LIMIT 4").bind(w).bind(app).bind(chat).bind(&refs).fetch_all(self.connection()).await.map_err(db_error)?;
         let mut conv = aliases.first().map(|v| v.0.clone());
         let mut reason = "p2p".to_owned();
         let mut allow = !body.trim().is_empty();
@@ -465,17 +517,17 @@ impl PgWrite {
                 }
             }
         } else {
-            let owner = owner.ok_or(CoreError::Forbidden)?;
+            let owner = owner.as_ref().ok_or(CoreError::Forbidden)?;
             let claimed: bool = val!(
                 self,
                 "SELECT EXISTS(SELECT FROM app.feishu_destinations WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND actor_open_id=$4 AND enabled=1 AND chat_type='group')",
                 w,
                 app,
                 chat,
-                &owner
+                owner
             );
             if !claimed {
-                if actor != &owner || x.binding.is_some() {
+                if actor != owner || x.binding.is_some() {
                     return Err(CoreError::Forbidden);
                 }
                 self.bind_destination(app, chat, "group", actor, None)
@@ -487,7 +539,12 @@ impl PgWrite {
             let group:Value=opt!(self,"SELECT to_jsonb(s) FROM app.feishu_group_settings s WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND in_group=1 FOR UPDATE",w,app,chat).ok_or(CoreError::Forbidden)?;
             inline = group["kind"] != "topic" && thread.is_none() && group["reply_in_thread"] != 1;
             if inline {
-                conv = group["conversation_id"].as_str().map(str::to_owned)
+                conv = opt!(
+                    self,
+                    "SELECT id FROM app.conversations WHERE wid=$1 AND id=$2 AND status<>'deleted'",
+                    w,
+                    group["conversation_id"].as_str()
+                )
             }
             let trigger = value(&group["trigger"]);
             if trigger == "jev" {
@@ -510,10 +567,7 @@ impl PgWrite {
                         chat,
                         parent
                     );
-                let mut names = words(&config["aliases"], 20, 40);
-                if let Some(assistant) = input["assistantName"].as_str() {
-                    names.push(assistant.into())
-                }
+                let names = words(&input["aliases"], 22, 200);
                 let recent = input["recentMessages"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|v| v["is_assistant"] == true));
@@ -576,6 +630,14 @@ impl PgWrite {
                     trigger.into()
                 };
             }
+        }
+        // Record authorized group context even when the trigger stays quiet.
+        // Stranger DMs and binding codes must never enter chat history.
+        if group || owner.as_ref() == Some(actor) {
+            exec!(self,"INSERT INTO app.feishu_chat_history(wid,app_id,chat_id,message_id,sender_open_id,sender_name,msg_type,text_content,parent_id,root_id,thread_id,mentions_json,image_key,file_key,created_at)
+ VALUES($1,$2,$3,$4,$5,COALESCE((SELECT name FROM app.feishu_users WHERE wid=$1 AND app_id=$2 AND open_id=$5),$5),$6,$7,$8,$9,$10,$11,$12,$13,$14)
+ ON CONFLICT(wid,app_id,chat_id,message_id) DO UPDATE SET text_content=excluded.text_content,legacy_seq=NULL,created_at=excluded.created_at",w,app,chat,mid,actor,msg_type,clip(&body,1200),parent,root,thread,json!(mentions).to_string(),image_keys(m).first(),raw["file_key"].as_str(),now());
+            self.trim_feishu_history(app, chat).await?;
         }
         if !allow {
             exec!(
@@ -670,7 +732,9 @@ impl PgWrite {
         {
             exec!(
                 self,
-                "INSERT INTO app.feishu_topic_aliases(wid,app_id,chat_id,alias,conversation_id,root_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+                "INSERT INTO app.feishu_topic_aliases AS t(wid,app_id,chat_id,alias,conversation_id,root_id) VALUES($1,$2,$3,$4,$5,$6)
+                 ON CONFLICT(wid,app_id,chat_id,alias) DO UPDATE SET conversation_id=excluded.conversation_id,root_id=excluded.root_id,job_id=NULL
+                 WHERE NOT EXISTS(SELECT FROM app.conversations c WHERE c.wid=t.wid AND c.id=t.conversation_id AND c.status<>'deleted')",
                 w,
                 app,
                 chat,

@@ -65,6 +65,7 @@ pub struct Query {
     pub id: String,
     pub chat: String,
     pub limit: Option<String>,
+    pub v: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct Inbound {
