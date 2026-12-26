@@ -61,7 +61,8 @@ async fn context(wid: Uuid) -> WorkspaceContext {
 }
 const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active'),(app.current_wid(),'c','local-owner','active'),(app.current_wid(),'d','local-owner','active');";
+INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active'),(app.current_wid(),'c','local-owner','active'),(app.current_wid(),'d','local-owner','active');
+INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner');";
 
 struct Adapter;
 impl Runtime<PgWrite> for Adapter {
@@ -232,7 +233,11 @@ async fn imported_slot_cannot_dispatch_again_even_with_a_stale_cursor() {
         let fence = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(&store, &ctx, &fence, SEED).await;
         assert!(db.other.write(&ctx, &fence).await.is_err());
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+            VALUES(app.current_wid(),'old-conv','b','local-owner','open');
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+            VALUES(app.current_wid(),'old-task','b','local-owner','old-conv','succeeded',1,300002,300001);
+            INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
             VALUES(app.current_wid(),'legacy','b','plan','test','interval',300000,'UTC',1,300001,1,1,'monitor');
             INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
             VALUES(app.current_wid(),'slot','legacy',1,300001,'succeeded','old-task',300001,'plan','test','monitor','schedule',1,5);").await;

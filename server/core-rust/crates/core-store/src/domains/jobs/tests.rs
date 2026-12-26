@@ -60,7 +60,8 @@ async fn context(wid: Uuid) -> WorkspaceContext {
 }
 const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active'),(app.current_wid(),'c','local-owner','active'),(app.current_wid(),'d','local-owner','active');";
+INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active'),(app.current_wid(),'c','local-owner','active'),(app.current_wid(),'d','local-owner','active');
+INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner');";
 
 use core_domain::domains::todos::Pending;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -120,8 +121,29 @@ impl Runtime<PgWrite> for Adapter {
             Ok(())
         })
     }
-    fn publish<'a>(&'a self, _: &'a mut PgWrite, msg: Message<'a>) -> Pending<'a, String> {
-        Box::pin(async move { Ok(msg.source.into()) })
+    fn publish<'a>(&'a self, tx: &'a mut PgWrite, msg: Message<'a>) -> Pending<'a, String> {
+        Box::pin(async move {
+            // split_card uses the source as this fixture's stable message id.
+            sqlx::query_scalar(
+                "WITH slot AS (
+                    UPDATE app.inbox SET next_seq=next_seq+1 WHERE wid=$1 AND bot_id=$2
+                    RETURNING wid,bot_id,owner_id,next_seq-1 AS seq
+                )
+                INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,source_key,content,task_id,created_ms)
+                SELECT wid,$3,'personal',bot_id,owner_id,seq,$4,$5,$3,$6,$7,1 FROM slot
+                RETURNING id",
+            )
+            .bind(tx.context().wid())
+            .bind(msg.bot)
+            .bind(msg.source)
+            .bind(msg.role)
+            .bind(msg.kind)
+            .bind(msg.content)
+            .bind(msg.task)
+            .fetch_one(tx.connection())
+            .await
+            .map_err(db_error)
+        })
     }
     fn split_card<'a>(
         &'a self,

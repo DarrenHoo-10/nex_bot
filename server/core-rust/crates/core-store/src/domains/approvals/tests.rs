@@ -133,7 +133,22 @@ impl Reviewer<PgWrite> for Fixture {
 const SEED: &str =
     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');";
+INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');
+INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+    VALUES(app.current_wid(),'conv','b','local-owner','open');
+INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+    VALUES(app.current_wid(),'task','b','local-owner','conv','succeeded',1,10,3);
+INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
+    runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,
+    model_id,status,started_at,ended_at)
+    VALUES(app.current_wid(),'run','task','personal','local-owner','conv','b',
+        'session',1,'worker','connection',1,'model','ended',1,3);
+INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,
+    bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+    target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+    SELECT app.current_wid(),call_id,'task','run','personal','local-owner','conv',
+        'b','session','entry',call_id,'device.exec','1','device','dev','{}','{}',repeat('a',64),'awaiting_approval',2
+    FROM unnest(ARRAY['call','cancel','expired','changed','current','sensitive']) AS calls(call_id);";
 #[tokio::test]
 async fn click_race_revocation_expiry_and_interrupted_device() {
     async fn scenario(db: crate::postgres::fixture::Database) {
