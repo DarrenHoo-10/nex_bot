@@ -1,9 +1,9 @@
 // One group's conversation. It uses the private chat's transcript and composer styles; only the member strip,
 // the names above replies and the inline @ menu are its own.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronLeft, Copy, CornerUpLeft, FileText, MoreHorizontal, Plus, Square, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, Copy, CornerUpLeft, FileText, MoreHorizontal, Plus, Square, X } from "lucide-react";
 import type { BotCollaboration } from "../../shared/bot-collaboration";
-import type { GroupDelivery, GroupFile, GroupHistory, GroupMessage } from "../../shared/personal-groups";
+import type { GroupDelivery, GroupDiscuss, GroupFile, GroupHistory, GroupMessage } from "../../shared/personal-groups";
 import { useTranscriptScroll } from "../lib/bottom-follow";
 import { userErrorText } from "../lib/http-errors";
 import { RichText } from "./AgentDesktop";
@@ -11,12 +11,26 @@ import { str, type RecordRow } from "./api";
 import { useComposerAutosize } from "./cli-agents/composer-autosize";
 import { activeMemberName, openCollaborations, useCollaborations } from "./bot-collaborations";
 import { AgentAvatar } from "./components/AgentAvatar";
+import { useAnchoredPopover } from "./components/anchored-popover";
 import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { DictationButton } from "./dictation/DictationButton";
+import {
+  cleanGroupPreview,
+  handoffContent,
+  resolveAnswerers,
+  RESPOND_MESSAGE,
+  SUMMARY_PICK_LIMIT,
+  summaryActionState,
+  thinkingState,
+  type AnswerPlan,
+  type SummaryActionsPlan,
+  type WhoTarget,
+} from "./group-discuss";
 import { groupApi, GroupAvatar, refreshGroups, useGroupData, type Input } from "./GroupContacts";
 import { applyMention, mentionedMembers, mentionQuery } from "./group-mentions";
+import { approvalButton } from "./ui/overlay";
 import { PRIVACY_CHANGE } from "./workspace-sync";
 
 const MAX_FILES = 5;
@@ -112,8 +126,28 @@ function dayOf(at: number): string {
 }
 function joins(previous: GroupMessage | undefined, message: GroupMessage): boolean {
   if (!previous || previous.senderId !== message.senderId || !message.createdAt) return false;
+  if (previous.part || message.part || previous.discuss || message.discuss) return false;
   const gap = message.createdAt - previous.createdAt;
   return gap >= 0 && gap <= JOIN_MS && dayOf(previous.createdAt) === dayOf(message.createdAt);
+}
+
+function moveMenuFocus(container: HTMLElement | null, direction: 1 | -1 | "first" | "last") {
+  if (!container) return;
+  const items = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"], [role="menuitem"]'));
+  if (!items.length) return;
+  if (direction === "first") { items[0].focus(); return; }
+  if (direction === "last") { items[items.length - 1].focus(); return; }
+  const current = items.indexOf(document.activeElement as HTMLButtonElement);
+  const next = current < 0 ? (direction === 1 ? 0 : items.length - 1) : (current + direction + items.length) % items.length;
+  items[next].focus();
+}
+
+function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>, close: () => void) {
+  if (event.key === "ArrowDown") { event.preventDefault(); moveMenuFocus(event.currentTarget, 1); }
+  else if (event.key === "ArrowUp") { event.preventDefault(); moveMenuFocus(event.currentTarget, -1); }
+  else if (event.key === "Home") { event.preventDefault(); moveMenuFocus(event.currentTarget, "first"); }
+  else if (event.key === "End") { event.preventDefault(); moveMenuFocus(event.currentTarget, "last"); }
+  else if (event.key === "Tab") { close(); }
 }
 
 export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, initial, menu, edit, work, reply }: {
@@ -144,6 +178,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   const store = useCollaborations();
   const [live, setLive] = useState(false);
   const [sendPin, setSendPin] = useState(0);
+  const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const { active: actionMessage, toggle: toggleActions } = useMessageActions(id, !!selection);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before },
     { keepPreviousData: true, interval: live ? 1500 : 5000 });
@@ -232,7 +267,9 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
     return list;
   }, [data, olderPages, deleted, outgoing]);
   const open = useMemo(() => data?.deliveries.filter((d) => OPEN.includes(d.status)) ?? [], [data]);
-  useLayoutEffect(() => { scroll.applyLayout(); }, [messages.length, last, open.length, scroll.applyLayout]);
+  const thinking = useMemo(() => thinkingState(open), [open]);
+  useEffect(() => { if (!open.length) setThinkingExpanded(false); }, [open.length]);
+  useLayoutEffect(() => { scroll.applyLayout(); }, [messages.length, last, open.length, thinkingExpanded, scroll.applyLayout]);
   useLayoutEffect(() => { if (sendPin) scroll.pinToBottom("auto"); }, [sendPin, scroll.pinToBottom]);
   useEffect(() => {
     if (!jumpCollab || !data || data.group.id !== jumpCollab.groupId) return;
@@ -310,14 +347,15 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   const consenting = data.dispatchConsent;
   const failedCopy = new Map(outgoing.map((o) => [o.message.id, o]));
 
-  const send = (text: string, mentions: string[], files: GroupFile[]) => {
+  const send = (text: string, mentions: string[], files: GroupFile[], discuss?: GroupDiscuss) => {
     const clientId = crypto.randomUUID();
     const item: Outgoing = {
       clientId,
-      body: { content: text, mentions, quoteId: quote?.id, fileIds: files.map((file) => file.id) },
+      body: { content: text, mentions, ...(discuss ? { discuss } : {}), quoteId: quote?.id, fileIds: files.map((file) => file.id) },
       message: {
         id: `optimistic:${clientId}`, rootId: `optimistic:${clientId}`, seq: Number.MAX_SAFE_INTEGER, senderId: null, author: initial || "我",
-        content: text, mentions, quoteId: quote?.id ?? null, files, route: "sending", note: "", createdAt: Date.now(),
+        content: text, mentions, quoteId: quote?.id ?? null, files, route: discuss ? "discuss" : "sending", note: "", createdAt: Date.now(),
+        ...(discuss ? { discuss } : {}),
       },
     };
     setOutgoing((list) => [...list, item]);
@@ -325,6 +363,14 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
     newest();
     setSendPin((n) => n + 1);
     deliver(item);
+  };
+  const sendSummaryAction = async (body: Input) => {
+    // Refresh on refusal too: another device may have moved this round on.
+    try { await groupApi<{ id: string }>("send", { ...body, groupId: id }); }
+    catch (failure) { refreshGroups(); throw failure; }
+    newest();
+    setSendPin((n) => n + 1);
+    refreshGroups();
   };
   const retry = (item: Outgoing) => {
     setOutgoing((list) => list.map((o) => o.clientId === item.clientId ? { ...o, error: undefined } : o));
@@ -377,18 +423,54 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
     const roots = new Map(open.map((d) => [d.rootId, d.messageId]));
     void (async () => { for (const messageId of roots.values()) await control("stop", { messageId }); })();
   };
+  const atLatest = before === undefined;
+  const summaryActions = summaryActionState({
+    messages,
+    deliveries: data.deliveries,
+    open,
+    memberIds: members.map((bot) => str(bot.id)),
+    leadId: group.leadId,
+    archived: group.archived,
+    atLatest,
+    canDiscuss: data.canDiscuss,
+  });
   const row = (m: GroupMessage, index: number) => {
     const previous = messages[index - 1], next = messages[index + 1];
     const mine = !m.senderId, sent = !m.id.startsWith("optimistic:");
     const joined = joins(previous, m), ends = !next || !joins(m, next);
     const day = dayOf(m.createdAt), bot = botOf(m.senderId);
     const pending = failedCopy.get(m.id), actions = sent && actionMessage === m.id;
-    // Core quotes the message being answered. Repeating it is only useful when something came in between.
-    const quoted = m.quoteId && m.quoteId !== previous?.id ? messages.find((x) => x.id === m.quoteId) : undefined;
-    const showQuote = !!m.quoteId && m.quoteId !== previous?.id;
-    const unwritten = m.mentions.filter((member) => !m.content.includes(`@${nameOf(member)}`));
     const failures = data.deliveries.filter((d) => d.messageId === m.id && d.status === "failed");
+    if (mine && m.discuss === "respond") {
+      return <div key={m.id} id={`group-message-${m.id}`}>
+        {day && day !== dayOf(previous?.createdAt ?? 0) ? <div className="day-divider"><span>{day}</span></div> : null}
+        <SelectableMessage id={m.id} disabled={!sent} selection={selection} toggle={(key) => setSelection((current) => {
+          const nextSet = new Set(current);
+          if (!nextSet.delete(key)) nextSet.add(key);
+          return nextSet;
+        })}>
+          <div className="group-round-row" data-message-id={m.id} {...(sent && messageActionTarget(m.id, actions, toggleActions))}>
+            <span className="group-round-line">互相回应</span>
+            {pending?.error ? <div className="group-line is-error" role="alert"><span>{pending.error}</span><button type="button" onClick={() => retry(pending)}>重试</button><button type="button" onClick={() => setOutgoing((list) => list.filter((o) => o !== pending))}>删除</button></div> : null}
+            {failures.map((d) => <div className="group-line is-error" key={d.id}><span>{nameOf(d.botId)}{d.detail ? `：${d.detail}` : " 没有回复"}</span>{group.archived ? null : <button type="button" disabled={busy} onClick={() => void control("retry", { messageId: m.id, deliveryId: d.id })}>重试</button>}</div>)}
+            {actions ? <div className="message-meta">
+              {m.createdAt ? <time>{clock(m.createdAt)}</time> : null}
+              <span className="message-tools">
+                <button type="button" className="tool-link" onClick={() => void copy(m)}>{copied === m.id ? <><Check size={11}/>已复制</> : <><Copy size={11}/>复制</>}</button>
+              </span>
+            </div> : null}
+          </div>
+        </SelectableMessage>
+      </div>;
+    }
+    // Core quotes the message being answered. Repeating it is only useful when something came in between,
+    // and discussion replies already sit inside their round.
+    const quoted = m.quoteId && m.quoteId !== previous?.id ? messages.find((x) => x.id === m.quoteId) : undefined;
+    const suppressDiscussQuote = !!m.part && (!quoted || quoted.rootId === m.rootId);
+    const showQuote = !!m.quoteId && m.quoteId !== previous?.id && !suppressDiscussQuote;
+    const unwritten = m.mentions.filter((member) => !m.content.includes(`@${nameOf(member)}`));
     const item = workAt.get(m.id);
+    const showSummaryActions = summaryActions?.summaryId === m.id;
     return <div key={m.id} id={`group-message-${m.id}`}>
       {day && day !== dayOf(previous?.createdAt ?? 0) ? <div className="day-divider"><span>{day}</span></div> : null}
       <SelectableMessage id={m.id} disabled={!sent} selection={selection} toggle={(key) => setSelection((current) => {
@@ -399,8 +481,12 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
         <article className={`message ${mine ? "user" : "assistant"} ${joined ? "joined" : ""} ${ends ? "group-end" : ""}`} data-message-id={m.id}>
           {mine ? null : ends ? <button type="button" className="message-avatar-button" aria-label={`@${m.author}`} title={`@${m.author}`} disabled={!bot || group.archived} onClick={() => { if (bot) mention.current(bot); }}><AgentAvatar bot={bot} allBots={bots} size={26}/></button> : <span className="message-gutter" aria-hidden="true"/>}
           <div className="message-body" {...(sent && !item && messageActionTarget(m.id, actions, toggleActions))}>
-            {!mine && !joined ? <div className="group-sender"><strong>{m.author}</strong>{m.senderId === group.leadId ? <span className="group-lead">负责</span> : null}</div> : null}
-            {showQuote ? <button type="button" className="group-quote" onClick={() => void jump(m.quoteId!)}><CornerUpLeft size={11} aria-hidden="true"/><span>{quoted ? `${quoted.senderId ? quoted.author : "我"}：${quoted.content.replace(/\s+/g, " ").slice(0, 80)}` : "查看引用"}</span></button> : null}
+            {!mine && !joined ? <div className="group-sender">
+              <strong>{m.author}</strong>
+              {m.part === "summary" ? <span className="group-sender-note">收尾</span>
+                : !m.part && m.senderId === group.leadId ? <span className="group-lead">负责</span> : null}
+            </div> : null}
+            {showQuote ? <button type="button" className="group-quote" onClick={() => void jump(m.quoteId!)}><CornerUpLeft size={11} aria-hidden="true"/><span>{quoted ? `${quoted.senderId ? quoted.author : "我"}：${cleanGroupPreview(quoted.content).slice(0, 80)}` : "查看引用"}</span></button> : null}
             {item ? <BotCollaborationCard item={item}/> : <div className="bubble">
               {unwritten.length ? <div className="group-mentions">{unwritten.map((member) => <span key={member}>@{nameOf(member)}</span>)}</div> : null}
               {m.content ? <RichText value={m.content}/> : null}
@@ -409,13 +495,14 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
             {pending?.error ? <div className="group-line is-error" role="alert"><span>{pending.error}</span><button type="button" onClick={() => retry(pending)}>重试</button><button type="button" onClick={() => setOutgoing((list) => list.filter((o) => o !== pending))}>删除</button></div> : null}
             {failures.map((d) => <div className="group-line is-error" key={d.id}><span>{nameOf(d.botId)}{d.detail ? `：${d.detail}` : " 没有回复"}</span>{group.archived ? null : <button type="button" disabled={busy} onClick={() => void control("retry", { messageId: m.id, deliveryId: d.id })}>重试</button>}</div>)}
             {m.note ? <div className="group-line">{m.note}</div> : null}
-            {ends || actions ? <div className="message-meta">
+            {(ends && !m.part) || actions ? <div className="message-meta">
               {m.createdAt ? <time>{clock(m.createdAt)}</time> : null}
               {actions ? <span className="message-tools">
                 {group.archived ? null : <button type="button" className="tool-link" onClick={() => { setQuote(m); toggleActions(m.id); }}><CornerUpLeft size={11}/>引用</button>}
                 <button type="button" className="tool-link" onClick={() => void copy(m)}>{copied === m.id ? <><Check size={11}/>已复制</> : <><Copy size={11}/>复制</>}</button>
               </span> : null}
             </div> : null}
+            {showSummaryActions ? <SummaryActions key={m.id} summary={m} plan={summaryActions} bots={bots} botOf={botOf} nameOf={nameOf} onSendAction={sendSummaryAction}/> : null}
           </div>
         </article>
       </SelectableMessage>
@@ -435,7 +522,6 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
       </div>
     </article>;
   };
-  const atLatest = before === undefined;
   const unseen = awayFrom === undefined ? 0 : messages.filter((m) => m.senderId && m.seq > awayFrom && m.seq !== Number.MAX_SAFE_INTEGER).length;
   return <>
     <header>
@@ -468,7 +554,20 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
           {members.length ? null : <button type="button" className="group-add" onClick={() => edit(group)}>添加成员</button>}
         </div> : null}
         {messages.map(row)}
-        {atLatest ? open.map(working) : null}
+        {atLatest && open.length ? (
+          <div className="group-thinking-wrap">
+            {thinking.collapsible ? <>
+              <button type="button" className="group-thinking" aria-expanded={thinkingExpanded} onClick={() => setThinkingExpanded((value) => !value)}>
+                <span className="group-avatar-pack" aria-hidden="true">
+                  {thinking.botIds.slice(0, 5).map((botId) => <AgentAvatar key={botId} bot={botOf(botId)} allBots={bots} size={24} animate />)}
+                </span>
+                <span>{thinking.summarizing ? "在收尾" : "在想"}</span>
+                <span className="processing-dots" aria-hidden="true"><span/><span/><span/></span>
+              </button>
+              {thinkingExpanded ? open.map(working) : null}
+            </> : open.map(working)}
+          </div>
+        ) : null}
       </div>
     </div>
     <div className="composer-dock">
@@ -494,25 +593,202 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
             scroll.detach();
             card.scrollIntoView({ block: "center", behavior: "smooth" });
           }}/>
-          <GroupComposer key={id} composer={composer} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId} mention={mention}
+          <GroupComposer key={id} composer={composer} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId} canDiscuss={data.canDiscuss === true} mention={mention}
             quote={quote} clearQuote={() => setQuote(undefined)} onError={setError} onSend={send}
             onStop={open.length ? stopAll : undefined} stopping={busy}/></>}
     </div>
   </>;
 }
 
-function GroupComposer({ composer, groupId, name, members, bots, leadId, mention, quote, clearQuote, onSend, onStop, stopping, onError }: {
+function SummaryActions({ summary, plan, bots, botOf, nameOf, onSendAction }: {
+  summary: GroupMessage;
+  plan: SummaryActionsPlan;
+  bots: RecordRow[];
+  botOf(id: string | null): RecordRow | undefined;
+  nameOf(id: string): string;
+  onSendAction(body: Input): Promise<void>;
+}) {
+  const [pending, setPending] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const lockRef = useRef(false);
+  const opKeyRef = useRef<{ digest: string; key: string } | null>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const locked = !!pending;
+  const visible = plan.handoffIds.slice(0, SUMMARY_PICK_LIMIT);
+  const overflow = plan.handoffIds.slice(SUMMARY_PICK_LIMIT);
+
+  useAnchoredPopover(moreOpen, moreMenuRef, () => moreTriggerRef.current, () => [moreTriggerRef.current], () => setMoreOpen(false), "content", "start");
+  useEffect(() => {
+    if (!moreOpen) return;
+    const frame = window.requestAnimationFrame(() => { moveMenuFocus(moreMenuRef.current, "first"); });
+    return () => window.cancelAnimationFrame(frame);
+  }, [moreOpen]);
+
+  const run = async (tag: string, body: Input) => {
+    if (lockRef.current || locked) return;
+    lockRef.current = true;
+    setPending(tag);
+    setActionError("");
+    setMoreOpen(false);
+    const digest = JSON.stringify(body);
+    if (opKeyRef.current?.digest !== digest) opKeyRef.current = { digest, key: crypto.randomUUID() };
+    try {
+      await onSendAction({ ...body, clientId: opKeyRef.current.key });
+      opKeyRef.current = null;
+    } catch (failure) {
+      lockRef.current = false;
+      setPending("");
+      setActionError(userErrorText(failure, "发送失败"));
+    }
+  };
+  const handoff = (botId: string) => void run(`give:${botId}`, {
+    content: handoffContent(nameOf(botId)),
+    mentions: [botId],
+    quoteId: summary.id,
+    assign: true,
+  });
+  const respond = () => void run("respond", {
+    content: RESPOND_MESSAGE,
+    mentions: [],
+    quoteId: summary.id,
+    discuss: "respond",
+  });
+
+  return <div className="group-pick-wrap">
+    <div className="group-pickrow" role="group" aria-label="后续操作">
+      {visible.length ? <span className="group-pick-label">交给</span> : null}
+      {visible.map((botId) => {
+        const bot = botOf(botId);
+        const tag = `give:${botId}`;
+        return <button key={botId} type="button" className="group-pick" data-chosen={pending === tag ? "1" : undefined} {...approvalButton(locked)} onClick={() => handoff(botId)}>
+          <AgentAvatar bot={bot} allBots={bots} size={22}/>
+          <span>{nameOf(botId)}</span>
+        </button>;
+      })}
+      {overflow.length ? <>
+        <button ref={moreTriggerRef} type="button" className="group-pick is-plain" aria-haspopup="menu" aria-expanded={moreOpen} {...approvalButton(locked)} onClick={() => setMoreOpen((open) => !open)}>更多</button>
+        {moreOpen ? <div ref={moreMenuRef} popover="manual" className="composer-popover group-pick-more" role="menu" aria-label="更多成员" onKeyDown={(event) => handleMenuKeyDown(event, () => setMoreOpen(false))}>
+          {overflow.map((botId) => <button key={botId} type="button" role="menuitem" {...approvalButton(locked)} onClick={() => handoff(botId)}>
+            <AgentAvatar bot={botOf(botId)} allBots={bots} size={24}/>
+            <span className="group-whom-label">{nameOf(botId)}</span>
+          </button>)}
+        </div> : null}
+      </> : null}
+      {plan.canRespond ? <button type="button" className="group-pick is-plain" data-chosen={pending === "respond" ? "1" : undefined} {...approvalButton(locked)} onClick={respond}>再碰一轮</button> : null}
+    </div>
+    {actionError ? <p className="group-pick-error" role="alert">{actionError}</p> : null}
+  </div>;
+}
+
+function WhoMenu({ members, bots, leadId, canDiscuss, answer, onSelect, focusField }: {
+  members: RecordRow[];
+  bots: RecordRow[];
+  leadId: string | null;
+  canDiscuss: boolean;
+  answer: AnswerPlan;
+  onSelect(target: WhoTarget): void;
+  focusField(): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const lead = members.find((bot) => str(bot.id) === leadId);
+  const allowDiscuss = canDiscuss && members.length >= 2 && !!lead;
+  const answerBots = answer.displayIds.map((id) => members.find((bot) => str(bot.id) === id)).filter((bot): bot is RecordRow => !!bot);
+
+  useAnchoredPopover(open, menuRef, () => triggerRef.current, () => [triggerRef.current], () => setOpen(false), 290, "end");
+  useEffect(() => {
+    if (!open) return;
+    const frame = window.requestAnimationFrame(() => {
+      const checked = menuRef.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]');
+      if (checked) checked.focus();
+      else moveMenuFocus(menuRef.current, "first");
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, allowDiscuss]);
+
+  if (!members.length) return <span className="group-whom-spacer"/>;
+
+  const choose = (next: WhoTarget) => {
+    onSelect(next);
+    setOpen(false);
+    focusField();
+  };
+  const label = answer.mode === "all"
+    ? "大家都说说"
+    : answerBots.length > 2
+      ? `${answerBots.length} 位成员来答`
+      : answerBots.length
+        ? `${answerBots.map((bot) => str(bot.name)).join("、")}来答`
+        : "谁来答";
+
+  return <div className="group-whom-wrap">
+    <button
+      ref={triggerRef}
+      type="button"
+      className={`group-whom${answer.mode === "all" ? " is-all" : ""}`}
+      aria-label={`谁来答：${label}`}
+      aria-haspopup="menu"
+      aria-expanded={open}
+      onClick={() => setOpen((value) => !value)}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          setOpen(true);
+        }
+      }}
+    >
+      {answer.mode === "all" ? (
+        <span className="group-avatar-pack" aria-hidden="true">
+          {members.slice(0, 4).map((bot) => <AgentAvatar key={str(bot.id)} bot={bot} allBots={bots} size={20}/>)}
+        </span>
+      ) : answerBots.length ? (
+        <span className="group-avatar-pack" aria-hidden="true">
+          {answerBots.slice(0, 3).map((bot) => <AgentAvatar key={str(bot.id)} bot={bot} allBots={bots} size={20}/>)}
+        </span>
+      ) : null}
+      <span className="group-whom-text">{label}</span>
+      <ChevronDown size={13} className="group-whom-caret" aria-hidden="true"/>
+    </button>
+    {open ? <div ref={menuRef} popover="manual" className="composer-popover group-whom-menu" role="menu" aria-label="谁来答" onKeyDown={(event) => handleMenuKeyDown(event, () => setOpen(false))}>
+      {allowDiscuss ? <button type="button" role="menuitemradio" aria-checked={answer.mode === "all"} onClick={() => choose("all")}>
+        <span className="group-avatar-pack" aria-hidden="true">
+          {members.slice(0, 4).map((bot) => <AgentAvatar key={str(bot.id)} bot={bot} allBots={bots} size={22}/>)}
+        </span>
+        <span className="group-whom-copy">
+          <span className="group-whom-label">大家都说说</span>
+          <small>各说一条，{str(lead.name)}收尾</small>
+        </span>
+        {answer.mode === "all" ? <Check size={16} className="group-whom-check" aria-hidden="true"/> : null}
+      </button> : null}
+      {members.map((bot) => {
+        const botId = str(bot.id);
+        const checked = answer.mode === "members" && answer.displayIds.length === 1 && answer.displayIds[0] === botId;
+        return <button key={botId} type="button" role="menuitemradio" aria-checked={checked} onClick={() => choose(botId)}>
+          <AgentAvatar bot={bot} allBots={bots} size={26}/>
+          <span className="group-whom-copy"><span className="group-whom-label">{str(bot.name)}</span></span>
+          {checked ? <Check size={16} className="group-whom-check" aria-hidden="true"/> : null}
+        </button>;
+      })}
+    </div> : null}
+  </div>;
+}
+
+function GroupComposer({ composer, groupId, name, members, bots, leadId, canDiscuss, mention, quote, clearQuote, onSend, onStop, stopping, onError }: {
   composer: RefObject<HTMLTextAreaElement | null>;
-  groupId: string; name: string; members: RecordRow[]; bots: RecordRow[]; leadId: string | null;
+  groupId: string; name: string; members: RecordRow[]; bots: RecordRow[]; leadId: string | null; canDiscuss: boolean;
   /** Set here so an avatar in the conversation can put its name into the field. */
   mention: RefObject<(bot: RecordRow) => void>;
   quote?: GroupMessage; clearQuote(): void; onError(message: string): void;
-  onSend(text: string, mentions: string[], files: GroupFile[]): void; onStop?: () => void; stopping: boolean;
+  onSend(text: string, mentions: string[], files: GroupFile[], discuss?: GroupDiscuss): void; onStop?: () => void; stopping: boolean;
 }) {
   const field = composer, fileInput = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState("");
   const [caret, setCaret] = useState(0);
   const [picked, setPicked] = useState<string[]>([]);
+  const [target, setTarget] = useState<WhoTarget>("auto");
   const [choice, setChoice] = useState(0);
   const [dismissed, setDismissed] = useState("");
   const [files, setFiles] = useState<GroupFile[]>([]);
@@ -522,6 +798,7 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, mention
   const caretAfter = useRef<number | undefined>(undefined);
   useComposerAutosize(field, draft, groupId, "parent");
   const roster = useMemo(() => members.map((bot) => ({ id: str(bot.id), name: str(bot.name) })), [members]);
+  const memberIds = useMemo(() => roster.map((member) => member.id), [roster]);
   const query = mentionQuery(draft, caret, roster);
   const queryKey = query ? `${query.start}:${query.text}` : "";
   const matches = query && dismissed !== queryKey ? members.filter((bot) => str(bot.name).toLocaleLowerCase().includes(query.text.toLocaleLowerCase())) : [];
@@ -532,7 +809,15 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, mention
     field.current?.setSelectionRange(caretAfter.current, caretAfter.current);
     caretAfter.current = undefined;
   }, [draft]);
-  useEffect(() => { if (quote) field.current?.focus({ preventScroll: true }); }, [quote]);
+  useEffect(() => {
+    if (quote) {
+      setTarget("auto");
+      field.current?.focus({ preventScroll: true });
+    }
+  }, [quote]);
+  useEffect(() => {
+    if (target === "all" && (!canDiscuss || memberIds.length < 2 || !leadId)) setTarget("auto");
+  }, [target, canDiscuss, memberIds.length, leadId]);
 
   const place = (text: string, at: number) => {
     caretAfter.current = at;
@@ -560,19 +845,42 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, mention
     setDismissed(`${at}:${str(bot.name)} `);
     place(next.text, next.caret);
   };
-  // Who will answer, by the same rule Core uses: the names written, else the quoted Bot, else the lead.
+  // Who will answer, by the same rule Core uses: discuss or explicit choice, @mentions, quoted Bot, else lead.
   const written = mentionedMembers(draft, roster, picked);
-  const answering = (written.length ? written : [members.some((bot) => bot.id === quote?.senderId) ? quote!.senderId! : leadId ?? ""])
-    .map((id) => members.find((bot) => bot.id === id)).filter((bot): bot is RecordRow => !!bot);
+  const answer = resolveAnswerers({
+    target,
+    written,
+    quoteSenderId: quote?.senderId,
+    memberIds,
+    leadId,
+    canDiscuss,
+  });
+  const soloAnswerer = answer.mode === "members" && answer.displayIds.length === 1
+    ? members.find((bot) => str(bot.id) === answer.displayIds[0])
+    : undefined;
+  const placeholder = answer.mode === "all"
+    ? "说个想法，听听大家的…"
+    : soloAnswerer
+      ? `问 ${str(soloAnswerer.name)}…`
+      : `给 ${name} 发消息…`;
   const ready = (!!draft.trim() || files.length > 0) && !uploading && !dictating;
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     if (!ready) return;
     const text = draft.trim();
-    onSend(text, mentionedMembers(text, roster, picked), files);
+    const finalPlan = resolveAnswerers({
+      target,
+      written: mentionedMembers(text, roster, picked),
+      quoteSenderId: quote?.senderId,
+      memberIds,
+      leadId,
+      canDiscuss,
+    });
+    onSend(text, finalPlan.mentions, files, finalPlan.discuss);
     setDraft("");
     setCaret(0);
     setPicked([]);
+    setTarget("auto");
     setFiles([]);
   };
   const upload = async (list: FileList | null) => {
@@ -594,7 +902,7 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, mention
     }
   };
   return <div className="composer-area">
-    {quote ? <div className="quote-bar"><div><strong>引用 {quote.senderId ? quote.author : "我"}</strong><span>{quote.content.replace(/\s+/g, " ").slice(0, 140)}</span></div><button type="button" aria-label="取消引用" onClick={clearQuote}><X size={14}/></button></div> : null}
+    {quote ? <div className="quote-bar"><div><strong>引用 {quote.senderId ? quote.author : "我"}</strong><span>{cleanGroupPreview(quote.content).slice(0, 140)}</span></div><button type="button" aria-label="取消引用" onClick={clearQuote}><X size={14}/></button></div> : null}
     {matches.length ? <div className="at-menu" role="listbox" aria-label="群成员">{matches.map((bot, index) => <button type="button" role="option" aria-selected={index === selected} key={str(bot.id)} className={index === selected ? "selected" : ""} onMouseDown={(event) => { event.preventDefault(); pick(bot); }}>
       <AgentAvatar bot={bot} allBots={bots} size={28}/>
       <div><strong>{bot.name}{bot.id === leadId ? <span className="group-lead">负责</span> : null}</strong><span>{str(bot.instructions).split("\n")[0] || (bot.external_platform ? "外部 Bot" : "")}</span></div>
@@ -610,7 +918,7 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, mention
         </div>)}
         {uploading ? <div className="attachment-file-draft" role="listitem" aria-busy="true"><span>正在上传 {uploading} 个文件</span></div> : null}
       </div> : null}
-      <textarea ref={field} rows={1} value={draft} aria-label="群消息" placeholder={`给 ${name} 发消息…`}
+      <textarea ref={field} rows={1} value={draft} aria-label="群消息" placeholder={placeholder}
         onChange={(event) => { setDraft(event.target.value); setCaret(event.target.selectionStart); setDismissed(""); }}
         onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
         onPaste={(event) => { if (!event.clipboardData.files.length) return; event.preventDefault(); void upload(event.clipboardData.files); }}
@@ -634,10 +942,7 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, mention
           <button type="button" className="composer-add" aria-label="添加附件" disabled={files.length >= MAX_FILES} onClick={() => fileInput.current?.click()}><Plus size={20} aria-hidden="true"/></button>
           {members.length ? <button type="button" className="composer-add" aria-label="提及成员" onMouseDown={(event) => event.preventDefault()} onClick={startMention}><AtSign size={18} aria-hidden="true"/></button> : null}
         </div>
-        <span className="group-answering" aria-live="polite">{answering.length ? <>
-          {answering.slice(0, 3).map((bot) => <AgentAvatar key={str(bot.id)} bot={bot} allBots={bots} size={18}/>)}
-          <span>{answering.length > 2 ? `${answering.length} 位成员` : answering.map((bot) => str(bot.name)).join("、")}来回复</span>
-        </> : null}</span>
+        <WhoMenu members={members} bots={bots} leadId={leadId} canDiscuss={canDiscuss} answer={answer} onSelect={setTarget} focusField={() => field.current?.focus({ preventScroll: true })}/>
         <DictationButton field={field} change={setDraft} error={onError} activeChange={setDictating} send={submit} canSend={!uploading}/>
         {onStop && !draft.trim() && !files.length
           ? <button type="button" className="send stop" aria-label="停止回复" title="停止回复" disabled={stopping} onClick={onStop}><Square size={12} fill="currentColor" strokeWidth={0}/></button>

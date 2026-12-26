@@ -49,7 +49,6 @@ struct CreateHubSheet: View {
     // Group draft
     @State private var groupName = ""
     @State private var members: [String] = []
-    @State private var managers: [String] = []
     @State private var groupMutation = NativeGroupMutation()
     // Shared status
     @State private var saving = false
@@ -283,22 +282,25 @@ struct CreateHubSheet: View {
                 switchMode(.bot)
             }
 
-            entryTile(
-                title: "新建群组",
-                subtitle: "多助手协作",
-                tint: Color(hex: 0x23C590)
-            ) {
-                ZStack {
-                    AgentAvatar(appearance: .plush(.apricot), size: 52)
-                        .offset(x: -26, y: 4)
-                    AgentAvatar(appearance: .plush(.iris), size: 52)
-                        .offset(x: 26, y: 4)
-                    AgentAvatar(appearance: .plush(.green), size: 62, animated: !reduceMotion)
-                        .offset(y: -4)
+            // A group is for work that several lasting Bots follow together.
+            if workspace.bots.count >= 2 {
+                entryTile(
+                    title: "新建群组",
+                    subtitle: "几个 Bot 一起跟",
+                    tint: Color(hex: 0x23C590)
+                ) {
+                    ZStack {
+                        AgentAvatar(appearance: .plush(.apricot), size: 52)
+                            .offset(x: -26, y: 4)
+                        AgentAvatar(appearance: .plush(.iris), size: 52)
+                            .offset(x: 26, y: 4)
+                        AgentAvatar(appearance: .plush(.green), size: 62, animated: !reduceMotion)
+                            .offset(y: -4)
+                    }
+                    .frame(width: 112, height: 80)
+                } action: {
+                    switchMode(.group)
                 }
-                .frame(width: 112, height: 80)
-            } action: {
-                switchMode(.group)
             }
         }
         .padding(.horizontal, 18)
@@ -649,10 +651,8 @@ struct CreateHubSheet: View {
                                 bot: bot,
                                 appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                                 selected: members.contains(bot.id),
-                                isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,
-                                onToggleMember: { toggleMember(bot.id) },
-                                onToggleManager: { toggleManager(bot.id) }
+                                onToggleMember: { toggleMember(bot.id) }
                             )
                         }
                         if workspace.bots.isEmpty {
@@ -725,17 +725,8 @@ struct CreateHubSheet: View {
     private func toggleMember(_ id: String) {
         if let idx = members.firstIndex(of: id) {
             members.remove(at: idx)
-            managers.removeAll { $0 == id }
         } else {
             members.append(id)
-        }
-    }
-
-    private func toggleManager(_ id: String) {
-        if let idx = managers.firstIndex(of: id) {
-            managers.remove(at: idx)
-        } else {
-            managers.append(id)
         }
     }
 
@@ -785,7 +776,7 @@ struct CreateHubSheet: View {
         let fields: GroupFields = [
             "name": .string(String(trimmed.prefix(100))),
             "memberIds": .array(members.map(JSONValue.string)),
-            "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
+            "managerIds": .array([]),
             "rules": .null,
         ]
         let request = groupMutation.body("create", fields)
@@ -805,14 +796,15 @@ struct GroupMemberRosterRow: View {
     let appearance: AgentAppearance
     let selected: Bool
     var isLead = false
-    let isManager: Bool
+    var isManager = false
     var disabled = false
     var onLead: (() -> Void)?
     let onToggleMember: () -> Void
-    let onToggleManager: () -> Void
+    /// Left out while creating: a new group needs a name and members, nothing else.
+    var onToggleManager: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button(action: onToggleMember) {
                 HStack(spacing: 10) {
                     ZStack {
@@ -843,20 +835,13 @@ struct GroupMemberRosterRow: View {
                     chip("负责", on: isLead, action: onLead)
                         .accessibilityLabel(isLead ? "\(bot.name)，负责" : "由\(bot.name)负责")
                 }
-                chip(isManager ? "管理员" : "管理", symbol: "shield", on: isManager, action: onToggleManager)
-                    .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
+                if let onToggleManager {
+                    chip(isManager ? "管理员" : "管理", symbol: "shield", on: isManager, action: onToggleManager)
+                        .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            selected ? Theme.brand.opacity(0.06) : Theme.secondary.opacity(0.55),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(selected ? Theme.brand.opacity(0.42) : Theme.border, lineWidth: 1)
-        )
+        .frame(minHeight: 44)
     }
 
     private func chip(_ title: String, symbol: String? = nil, on: Bool, action: @escaping () -> Void) -> some View {
@@ -869,7 +854,7 @@ struct GroupMemberRosterRow: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(on ? Theme.primary : Theme.wash, in: Capsule())
-            .contentShape(Capsule())
+            .chatHitTarget()
         }
         .buttonStyle(.plain)
         .disabled(disabled)

@@ -178,6 +178,82 @@ function makeMockIpc(overrides: Partial<CoordinatorIpcHandle> = {}): Coordinator
 }
 
 describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () => {
+  it.each(["finish", "race", "stop", "login", "package", "profiles", "unreachable"] as const)(
+    "waits for Windows work outside draining and revalidates the original handoff: %s", async (scenario) => {
+      const root = makeTempDir("nex-win-idle-");
+      const profileDir = path.join(root, "working");
+      const locks = new ProfileLockManager(profileDir);
+      const lock = await locks.acquireRuntimeLock();
+      cleanups.push(() => { lock.release(); });
+      const profiles = [profileDir];
+      const events: string[] = [];
+      let busy = scenario !== "race";
+      let draining = false;
+      let current = true;
+      const ipc = makeMockIpc({
+        handoffStatus: async () => {
+          if (scenario === "unreachable") throw new Error("IPC closed");
+          const status = await makeMockIpc().handoffStatus();
+          return { ...status, draining, workload: { ...status.workload, activeCliSessions: +busy, activeTotal: +busy } };
+        },
+        enterDraining: async () => {
+          expect(busy).toBe(false);
+          events.push("drain");
+          draining = true;
+          return { ok: true, daemonPid: process.pid };
+        },
+        cancelDraining: async () => {
+          events.push("cancel");
+          draining = false;
+          return { ok: true };
+        },
+        prepareHandoff: async () => {
+          events.push("prepare");
+          if (scenario === "race" && !events.includes("wait")) return { ok: false, reason: "workload_not_drained" };
+          lock.release();
+          return { ok: true, handoffPrepared: true };
+        },
+      });
+      const result = await prepareWindowsUpdateHandoff({
+        daemonModule: { ProfileLockManager, isStopDesired, inspectInstallProfilesForHandoff, writeHandoffJournalAtomic },
+        installDir: root, localAppData: root, fallbackProfileDir: profileDir,
+        listProfilesStrict: () => ({ ok: true, profiles }),
+        connectIpc: async () => ipc,
+        launchInstaller: async () => { events.push("swap"); },
+        drainTimeoutMs: 0,
+        idleWait: {
+          pollIntervalMs: 1,
+          stillCurrent: () => current,
+          onWaiting: async () => {
+            expect(draining).toBe(false);
+            expect(events).not.toContain("wait");
+            events.push("wait");
+            busy = false;
+            if (scenario === "stop") await locks.submitStopIntent({ targetState: "stopped_by_user" });
+            if (scenario === "login") current = false;
+            if (scenario === "profiles") profiles.push(path.join(root, "new-profile"));
+          },
+          verifyInstaller: async () => { events.push("verify"); return scenario !== "package"; },
+        },
+      });
+      if (scenario === "finish" || scenario === "race") {
+        expect(result.ok).toBe(true);
+        expect(events).toEqual([
+          ...(scenario === "race" ? ["drain", "prepare", "cancel"] : []),
+          "wait", "verify", "drain", "prepare", "swap",
+        ]);
+      } else {
+        expect(result).toMatchObject({ ok: false, reason: {
+          stop: "stop_intent_preempted", package: "installer_changed", login: "handoff_changed",
+          profiles: "handoff_changed", unreachable: "handoff_status_unverified",
+        }[scenario] });
+        expect(events).not.toContain("drain");
+        expect(events).not.toContain("swap");
+        expect(lock.isHeld()).toBe(true);
+      }
+    },
+  );
+
   it("validates handoff-journal.json strictly and rejects symlinks, corrupt JSON, and invalid digests", () => {
     const dir = makeTempDir("nex-s3-journal-");
     const journalPath = path.join(dir, HANDOFF_JOURNAL_FILENAME);

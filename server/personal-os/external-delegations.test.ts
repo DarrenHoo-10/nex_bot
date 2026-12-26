@@ -178,6 +178,24 @@ it("applies the membership boundary to the external inbox and group reads", asyn
   expect(bots.inbox(f.ext).idle).toBe(true);
 });
 
+it("instructs external speakers in their inbox and disallows discussion handoffs", async () => {
+  const f = fixture(), { store, groups, bots } = f.current;
+  const act = (op: string, input: Record<string, unknown>) =>
+    groups.handle(op, { clientId: randomUUID(), ...input }, { session: store.session }) as { id: string };
+  const groupId = act("create", { name: "讨论", memberIds: [f.senderBotId, f.targetBotId] }).id;
+  act("send", { groupId, content: "周报怎么样？", discuss: "opinion" });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const chat = "group:" + groupId;
+  expect(bots.readMessages(f.ext, chat).messages).toMatchObject([
+    { text: expect.stringMatching(/做过的事.*一条意见[\s\S]*周报怎么样/), deliveryId: expect.any(String) },
+  ]);
+  expect(() => bots.sendMessage(f.ext, chat, { text: "转交", mentions: [f.senderBotId] })).toThrow(/点名/);
+  bots.sendMessage(f.ext, chat, { text: "可以试" });
+  expect(() => bots.sendMessage(f.ext, chat, { text: "重复" })).toThrow(/投递/);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(store.get("SELECT objective FROM tasks")?.objective).toContain("可以试");
+});
+
 it("keeps a real-time delegation open after its synchronous wait ends", async () => {
   vi.useFakeTimers();
   try {

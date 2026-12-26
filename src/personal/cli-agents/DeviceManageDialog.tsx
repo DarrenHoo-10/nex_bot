@@ -134,7 +134,9 @@ export function DeviceManageDialog({
   const [nexbot, setNexBot] = useState<DeviceNexBotInfo | undefined>(liveNexBot);
   const [nexbotLoading, setNexBotLoading] = useState(false);
   const [nexbotError, setNexBotError] = useState("");
-  const [confirmNexBotUpgrade, setConfirmNexBotUpgrade] = useState(false);
+  const [confirmNexBotUpgrade, setConfirmNexBotUpgrade] = useState<{ deviceId: string; repairFor?: string }>();
+  const repairFor = nexbot?.installKind === "windows-client" && nexbot.upgrade?.phase === "failed"
+    && nexbot.upgrade.canRepairDefaultProfile ? nexbot.upgrade.requestId : undefined;
   const [nexbotStarting, setNexBotStarting] = useState(false);
   const [nexbotLogOpen, setNexBotLogOpen] = useState(false);
   const [harnesses, setHarnesses] = useState<CliHarnessStatus[]>([]);
@@ -225,15 +227,19 @@ export function DeviceManageDialog({
   };
 
   const handleNexBotUpgrade = async () => {
-    setConfirmNexBotUpgrade(false);
-    if (nexbotUpgrading || nexbotLoading) return;
+    setConfirmNexBotUpgrade(undefined);
+    if (nexbotUpgrading || nexbotLoading || confirmNexBotUpgrade?.deviceId !== deviceId) return;
+    if (confirmNexBotUpgrade.repairFor !== repairFor) {
+      setNexBotError("升级状态已变化，请刷新后重试");
+      return;
+    }
     setNexBotStarting(true);
     setNexBotError("");
     setNexBotLogOpen(false);
     try {
       const res = await api<{ ok: boolean; alreadyCurrent?: boolean; nexbot?: DeviceNexBotInfo }>(
         "devices/nexbot/upgrade",
-        { deviceId },
+        { deviceId, ...(repairFor ? { confirmDefaultProfileFor: repairFor } : {}) },
       );
       if (res?.nexbot) setNexBot(res.nexbot);
     } catch (err) {
@@ -320,14 +326,16 @@ export function DeviceManageDialog({
         <ConfirmDialog
           open
           tone="primary"
-          title="后台升级 NexBot"
+          title={confirmNexBotUpgrade.repairFor ? "修复安装登记并升级" : "后台升级 NexBot"}
           description={
-            nexbot?.version && nexbot?.latestVersion
+            confirmNexBotUpgrade.repairFor
+              ? `「${deviceName}」上的 NexBot 是否一直只用默认数据目录？如用过 --profile 指定其他目录或不确定，请取消。`
+              : nexbot?.version && nexbot?.latestVersion
               ? `在「${deviceName}」后台将 NexBot 从 ${formatVersion(nexbot.version)} 升级至 ${formatVersion(nexbot.latestVersion)}？升级后服务将自动重启，运行中的 Agent 终端不受影响。`
               : `在「${deviceName}」后台升级 NexBot？升级后服务将自动重启，运行中的 Agent 终端不受影响。`
           }
-          confirmLabel="确认升级"
-          onClose={() => setConfirmNexBotUpgrade(false)}
+          confirmLabel={confirmNexBotUpgrade.repairFor ? "仅用默认目录，修复并升级" : "确认升级"}
+          onClose={() => setConfirmNexBotUpgrade(undefined)}
           onConfirm={handleNexBotUpgrade}
         />
       )}
@@ -449,10 +457,10 @@ export function DeviceManageDialog({
                               type="button"
                               className="na-acc-btn is-primary"
                               disabled={nexbotLoading}
-                              onClick={() => setConfirmNexBotUpgrade(true)}
+                              onClick={() => setConfirmNexBotUpgrade({ deviceId, repairFor })}
                             >
                               <ArrowUpCircle size={13} />
-                              <span>{up?.phase === "failed" ? "重试升级" : nexbot.updateAvailable ? "后台升级" : "检查并升级"}</span>
+                              <span>{repairFor ? "修复并升级" : up?.phase === "failed" ? "重试升级" : nexbot.updateAvailable ? "后台升级" : "检查并升级"}</span>
                             </button>
                           )}
                         </div>

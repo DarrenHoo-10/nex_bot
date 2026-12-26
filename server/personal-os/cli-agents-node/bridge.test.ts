@@ -1875,6 +1875,42 @@ describe("pause and detach", () => {
     expect(t.messages.length).toBe(before);
   });
 
+  it("keeps a running direct Codex terminal through Windows handoff and blocks unknown or relayed model paths", async () => {
+    const id = XID(1);
+    const file = codexRollout(id, "initial", 0, workDir, "0.177.3");
+    const first = setup({ platform: "win32" });
+    await first.start();
+    const resumed = await first.call("continue", { ref: `codex:${id}` });
+    expect(resumed.ok).toBe(true);
+    const { terminal: address } = resumed.result as { terminal: string };
+    const terminal = hc.terminals.get(address)!;
+    expect(terminal.labels["nexbot.relay"]).toBe("off");
+    terminal.status = { state: "working", app: "codex" };
+    appendFileSync(file, JSON.stringify({
+      type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_started", turn_id: "live" },
+    }) + "\n");
+    const running = (t: ReturnType<typeof setup>) => t.sessions().some((row) =>
+      row.nativeId === id && row.terminal === address && row.state === "running" && row.liveIn === "nexbot");
+    await until(() => running(first) && first.bridge.handoffActiveSessionCount() === 0);
+    expect(first.bridge.activeSessionCount()).toBeGreaterThan(0);
+    await first.bridge.detach();
+    expect(terminal.state).toBe("live");
+    expect(terminal.interrupts).toBe(0);
+
+    const second = setup({ platform: "win32" });
+    await second.start();
+    await until(() => running(second) && second.bridge.handoffActiveSessionCount() === 0);
+    expect(hc.runs).toHaveLength(1);
+    for (const relay of ["12345", undefined, "off"]) {
+      if (relay) terminal.labels["nexbot.relay"] = relay;
+      else delete terminal.labels["nexbot.relay"];
+      hc.emit("snapshot", await hc.list());
+      expect(second.bridge.handoffActiveSessionCount()).toBe(relay === "off" ? 0 : 1);
+    }
+    hc.emit("state", { status: "unavailable" });
+    expect(second.bridge.handoffActiveSessionCount()).toBe(1);
+  });
+
   it("finds its own terminals again after a restart", async () => {
     claudeTranscript(CID(1), "persisted");
     const first = setup();

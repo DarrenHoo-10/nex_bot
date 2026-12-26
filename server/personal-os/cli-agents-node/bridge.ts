@@ -1857,18 +1857,33 @@ export class CliAgentBridge {
     return this.activeSessionRefs.size + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + this.teamCallQueue.size + activeLaunches;
   }
 
-  /** Active NexBot-managed CLI sessions/operations count (drives update draining safepoint; ignores external desktop/terminal apps). */
+  /** Windows handoff detaches from herdr-core and reclaims it on boot. Only a verified
+   * live terminal with a direct model connection can keep streaming across that gap.
+   * applyTerminals sets seen + provenOwned after matching the persisted launch receipt. */
+  private survivesWindowsHandoff(row: CliSessionWire): boolean {
+    if (this.platform !== "win32" || this.detached || this.hcStatus !== "ready" || this.hc?.state().status !== "ready" ||
+        row.state !== "running" || row.liveIn !== "nexbot" || row.sendVia !== "terminal" ||
+        !row.terminal || (row.engine !== "codex" && row.engine !== "claude")) return false;
+    const info = this.terminals.get(row.terminal);
+    return !!info?.seen && !!info.provenOwned && !!info.launchId &&
+      info.hcGeneration === this.hcGeneration && info.scopeKey === this.getScopeKey() &&
+      info.engine === row.engine && info.nativeId === row.nativeId && info.relay === "off";
+  }
+
+  /** Work that needs the old daemon to stay alive. Keep counting operations and
+   * in-memory calls independently, even when their owning terminal can survive. */
   handoffActiveSessionCount(): number {
     let activeLaunches = 0;
     for (const bucket of this.activeLaunchesByScope.values()) activeLaunches += bucket.size;
     let managedSessions = 0;
     for (const ref of this.activeManagedSessionRefs) {
       const row = this.discovery.get(ref);
-      if (row && (row.state === "running" || row.state === "waiting") && isNexBotManagedSession(row)) {
-        managedSessions += 1;
-      }
+      if (row && (row.state !== "running" && row.state !== "waiting" || !isNexBotManagedSession(row))) continue;
+      if (!row || !this.survivesWindowsHandoff(row)) managedSessions += 1;
     }
-    return managedSessions + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + this.teamCallQueue.size + activeLaunches;
+    return managedSessions + this.inflight.size + this.lateInflight.size + activeLaunches +
+      this.pendingLaunchSettlements + this.pending.length + this.pendingTeamCalls.size + this.teamCallQueue.size +
+      this.pendingSecretCalls.size + this.pendingTodoCalls.size + this.pendingMemoryCalls.size + this.pendingKbCalls.size;
   }
 
   /** Whether this scope currently has live or persisted herdr-core managed terminals that rely on fixed relay/hook endpoints (R09). */

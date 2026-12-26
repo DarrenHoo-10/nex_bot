@@ -791,7 +791,8 @@ function defaultConnectProfileIpc({ daemonModule, profileDir, runtime, fixtureMo
  * Coordinates the pre-installer Stage 3 Windows handoff across ALL profiles registered for `installDir` (F03):
  * 1. Strictly enumerates ALL profiles via `listInstallProfilesStrict` (never skips because GUI is closed).
  * 2. Preserves the verified previous runtime & trusted manifest copy outside `$INSTDIR`.
- * 3. Drains every active profile to safepoint (`enter_draining` -> `handoff_status` -> `prepare_handoff`,
+ * 3. With idleWait, wait for busy profiles to finish while they still accept work. Then drain
+ *    every active profile to safepoint (`enter_draining` -> `handoff_status` -> `prepare_handoff`,
  *    keeping `herdr-core` terminals alive!) and verifies `runtime.lock` release before launching NSIS.
  * 4. On drain timeout, cancels draining (`cancel_draining`) so old Daemons continue running and defers update.
  * 5. On stop intent (`stopAll`/`logout`/`revoked`), aborts immediately without reviving or swapping.
@@ -814,6 +815,7 @@ export async function prepareWindowsUpdateHandoff({
   platform = process.platform,
   arch = process.arch,
   drainTimeoutMs = 30_000,
+  idleWait,
   lockReleaseTimeoutMs = 10_000,
   pollIntervalMs = 150,
   connectIpc,
@@ -907,141 +909,169 @@ export async function prepareWindowsUpdateHandoff({
     ipcByProfile.clear();
   };
   const cancelAllDraining = async () => {
+    let cancelled = true;
     for (const rec of activeRecords) {
       if (rec.phase !== "draining") continue;
       const handle = ipcByProfile.get(rec.profileDir);
       if (handle) {
-        try { await handle.cancelDraining(); } catch { /* ignore */ }
+        try { if (!(await handle.cancelDraining())?.ok) cancelled = false; } catch { cancelled = false; }
       }
       rec.phase = "deferred";
     }
+    return cancelled;
   };
   const connectFor = (profileDir) =>
     connectIpc
       ? connectIpc(profileDir, { role: "update_coordinator" })
       : defaultConnectProfileIpc({ daemonModule, profileDir, runtime, fixtureMode, requireCodeSignature, platform });
 
-  journal.phase = "draining";
-  persist();
+  const defer = async (reason, error) => {
+    await cancelAllDraining();
+    closeAllIpc();
+    journal.phase = journal.stopIntent ? "stop_preempted" : "deferred";
+    journal.error = error;
+    persist();
+    return { ok: false, status: journal.phase, reason, error, journalPath, journal };
+  };
+  const stop = (rec) => {
+    rec.phase = "stop_preempted";
+    journal.stopIntent = true;
+    return defer("stop_intent_preempted", "检测到停止后台或退出登录指令，已取消更新");
+  };
+  const changed = () => defer("handoff_changed", "登录或后台状态已变化，已取消更新");
+  const checkLedger = (rec) => {
+    const locks = new daemonModule.ProfileLockManager(rec.profileDir, { platform });
+    const result = locks.tryReadDesiredState();
+    if (!result.ok) return defer("profile_ledger_corrupt", "配置目录状态账本损坏，已延后更新");
+    if (daemonModule.isStopDesired(result.ledger)) return stop(rec);
+    if (idleWait && (result.ledger.commandSeq !== rec.initialCommandSeq || !idleWait.stillCurrent())) return changed();
+    return null;
+  };
+  const probe = async () => {
+    let busy = false;
+    for (const rec of activeRecords) {
+      const failure = checkLedger(rec);
+      if (failure) return { failure: await failure };
+      const status = await ipcByProfile.get(rec.profileDir).handoffStatus().catch(() => null);
+      const count = status?.workload?.activeTotal;
+      if (!Number.isSafeInteger(count) || count < 0 || status.runtimeLockHeld === false) {
+        return { failure: await defer("handoff_status_unverified", "无法核实后台任务状态，更新已延后") };
+      }
+      if (idleWait && (status.runtimeLockHeld !== true || status.draining !== (rec.phase === "draining") ||
+          (rec.previousDaemonPid && status.daemonPid !== rec.previousDaemonPid))) {
+        return { failure: await changed() };
+      }
+      if (count > 0) busy = true;
+    }
+    return { busy };
+  };
+
   try {
     for (const rec of activeRecords) {
-      const locks = new daemonModule.ProfileLockManager(rec.profileDir, { platform });
-      const ledgerRes = locks.tryReadDesiredState();
-      if (!ledgerRes.ok) {
-        await cancelAllDraining();
-        closeAllIpc();
-        journal.phase = "deferred";
-        journal.error = `配置目录状态账本损坏，已延后更新`;
-        persist();
-        return { ok: false, status: "deferred", reason: "profile_ledger_corrupt", error: journal.error, journalPath, journal };
-      }
-      if (daemonModule.isStopDesired(ledgerRes.ledger)) {
-        rec.phase = "stop_preempted";
-        journal.stopIntent = true;
-        await cancelAllDraining();
-        closeAllIpc();
-        journal.phase = "stop_preempted";
-        journal.error = "检测到停止后台或退出登录指令，已取消更新";
-        persist();
-        return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journalPath, journal };
-      }
-      let handle;
+      const failure = checkLedger(rec);
+      if (failure) return await failure;
       try {
-        handle = await connectFor(rec.profileDir);
+        ipcByProfile.set(rec.profileDir, await connectFor(rec.profileDir));
       } catch (error) {
-        await cancelAllDraining();
-        closeAllIpc();
-        journal.phase = "deferred";
-        journal.error = `无法连接后台服务进行安全排空，已延后更新（${error instanceof Error ? error.message : String(error)}）`;
-        persist();
-        return { ok: false, status: "deferred", reason: "ipc_connect_failed", error: journal.error, journalPath, journal };
+        return await defer("ipc_connect_failed", `无法连接后台服务进行安全排空，已延后更新（${error instanceof Error ? error.message : String(error)}）`);
       }
-      ipcByProfile.set(rec.profileDir, handle);
-      const drainRes = await handle.enterDraining().catch((err) => ({ ok: false, reason: err instanceof Error ? err.message : String(err) }));
-      if (!drainRes?.ok) {
-        if (drainRes?.reason === "stop_preempted") {
-          rec.phase = "stop_preempted";
-          journal.stopIntent = true;
-          await cancelAllDraining();
-          closeAllIpc();
-          journal.phase = "stop_preempted";
-          journal.error = "检测到停止后台或退出登录指令，已取消更新";
-          persist();
-          return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journalPath, journal };
-        }
-        await cancelAllDraining();
-        closeAllIpc();
-        journal.phase = "deferred";
-        journal.error = "后台暂无法进入排空状态，更新已延后";
-        persist();
-        return { ok: false, status: "deferred", reason: drainRes?.reason || "enter_draining_failed", error: journal.error, journalPath, journal };
-      }
-      if (typeof drainRes.daemonPid === "number") rec.previousDaemonPid = drainRes.daemonPid;
-      if (typeof drainRes.daemonCreateTime === "string") rec.previousDaemonCreateTime = drainRes.daemonCreateTime;
-      rec.phase = "draining";
-      persist();
     }
 
-    const drainDeadline = nowFn() + drainTimeoutMs;
-    for (;;) {
-      let allDrained = true;
-      for (const rec of activeRecords) {
-        const locks = new daemonModule.ProfileLockManager(rec.profileDir, { platform });
-        const ledgerRes = locks.tryReadDesiredState();
-        if (ledgerRes.ok && daemonModule.isStopDesired(ledgerRes.ledger)) {
-          rec.phase = "stop_preempted";
-          journal.stopIntent = true;
-          await cancelAllDraining();
-          closeAllIpc();
-          journal.phase = "stop_preempted";
-          journal.error = "检测到停止后台或退出登录指令，已取消更新";
-          persist();
-          return { ok: false, status: "stop_preempted", reason: "stop_intent_preempted", error: journal.error, journalPath, journal };
-        }
-        const status = await ipcByProfile.get(rec.profileDir)?.handoffStatus().catch(() => null);
-        if (!status || (status.workload?.activeTotal ?? 0) > 0) {
-          allDrained = false;
-        }
-      }
-      if (allDrained) break;
-      if (nowFn() >= drainDeadline) {
-        await cancelAllDraining();
-        closeAllIpc();
+    let waited = false;
+    const resumeWaiting = async () => {
+      // Safe only before the first prepare. Release every gate before sleeping so
+      // approvals, follow-ups and other sessions can continue on the old daemon.
+      if (!await cancelAllDraining()) return false;
+      if (journal.phase !== "deferred") {
         journal.phase = "deferred";
-        journal.error = "后台任务正在执行，更新已延后";
         persist();
-        return { ok: false, status: "deferred", reason: "drain_timeout", error: journal.error, journalPath, journal };
       }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs).unref?.());
-    }
-
-    for (const rec of activeRecords) {
-      const prep = await ipcByProfile.get(rec.profileDir).prepareHandoff().catch((err) => ({ ok: false, reason: err instanceof Error ? err.message : String(err) }));
-      if (!prep?.ok) {
-        if (prep?.reason === "stop_preempted") {
-          rec.phase = "stop_preempted";
-          journal.stopIntent = true;
+      waited = true;
+      await idleWait.onWaiting?.();
+      await new Promise((resolve) => setTimeout(resolve, idleWait.pollIntervalMs ?? 2_000));
+      return true;
+    };
+    handoff: for (;;) {
+      if (idleWait) {
+        const { busy, failure } = await probe();
+        if (failure) return failure;
+        if (busy) {
+          if (!await resumeWaiting()) return await changed();
           continue;
         }
-        const anyPrepared = activeRecords.some((r) => r.phase === "prepared");
-        if (!anyPrepared) {
+        if (waited) {
+          // A long wait may outlive the downloaded file, the login, or even the set
+          // of profiles sharing this installation. Revalidate before touching any daemon.
+          if (!await idleWait.verifyInstaller()) return await defer("installer_changed", "更新文件已丢失或损坏，请重新检查更新");
+          const current = await daemonModule.inspectInstallProfilesForHandoff({ listProfilesStrict, platform });
+          if (!current.canProceed || current.profiles.length !== inspection.profiles.length ||
+              !inspection.profiles.every((old) => current.profiles.some((p) =>
+                p.profileDir === old.profileDir && p.active === old.active && p.ownerPid === old.ownerPid &&
+                p.ownerCreateTime === old.ownerCreateTime && p.initialCommandSeq === old.initialCommandSeq &&
+                p.desiredState === old.desiredState))) return await changed();
+        }
+      }
+
+      journal.phase = "draining";
+      persist();
+      for (const rec of activeRecords) {
+        const failure = checkLedger(rec);
+        if (failure) return await failure;
+        const drainRes = await ipcByProfile.get(rec.profileDir).enterDraining().catch(() => null);
+        if (!drainRes?.ok) {
+          if (drainRes?.reason === "stop_preempted") return await stop(rec);
+          return await defer(drainRes?.reason || "enter_draining_failed", "后台暂无法进入排空状态，更新已延后");
+        }
+        if (typeof drainRes.daemonPid === "number") rec.previousDaemonPid = drainRes.daemonPid;
+        if (typeof drainRes.daemonCreateTime === "string") rec.previousDaemonCreateTime = drainRes.daemonCreateTime;
+        rec.phase = "draining";
+        persist();
+      }
+
+      const drainDeadline = nowFn() + drainTimeoutMs;
+      for (;;) {
+        const { busy, failure } = await probe();
+        if (failure) return failure;
+        if (!busy) break;
+        if (idleWait) {
+          if (!await resumeWaiting()) return await changed();
+          continue handoff;
+        }
+        if (nowFn() >= drainDeadline) return await defer("drain_timeout", "后台任务正在执行，更新已延后");
+        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs).unref?.());
+      }
+
+      for (const rec of activeRecords) {
+        if (idleWait && !idleWait.stillCurrent() && !activeRecords.some((r) => r.phase === "prepared")) {
+          return await changed();
+        }
+        const prep = await ipcByProfile.get(rec.profileDir).prepareHandoff().catch(() => null);
+        if (!prep?.ok) {
+          if (prep?.reason === "stop_preempted") {
+            rec.phase = "stop_preempted";
+            journal.stopIntent = true;
+            continue;
+          }
+          if (!activeRecords.some((r) => r.phase === "prepared")) {
+            if (idleWait && !journal.stopIntent && prep?.reason === "workload_not_drained") {
+              if (!await resumeWaiting()) return await changed();
+              continue handoff;
+            }
+            return await defer(prep?.reason || "prepare_handoff_failed", "旧后台未能完成安全交接准备，更新已延后");
+          }
           await cancelAllDraining();
           closeAllIpc();
-          journal.phase = "deferred";
-          journal.error = "旧后台未能完成安全交接准备，更新已延后";
+          journal.phase = "blocked_unverified";
+          journal.error = "部分后台未能安全释放运行锁，已阻塞更新";
           persist();
-          return { ok: false, status: "deferred", reason: prep?.reason || "prepare_handoff_failed", error: journal.error, journalPath, journal };
+          return { ok: false, status: "blocked_unverified", reason: prep?.reason || "prepare_handoff_failed", error: journal.error, journalPath, journal };
         }
-        closeAllIpc();
-        journal.phase = "blocked_unverified";
-        journal.error = "部分后台未能安全释放运行锁，已阻塞更新";
+        if (typeof prep.daemonPid === "number") rec.previousDaemonPid = prep.daemonPid;
+        if (typeof prep.daemonCreateTime === "string") rec.previousDaemonCreateTime = prep.daemonCreateTime;
+        rec.phase = "prepared";
         persist();
-        return { ok: false, status: "blocked_unverified", reason: prep?.reason || "prepare_handoff_failed", error: journal.error, journalPath, journal };
       }
-      if (typeof prep.daemonPid === "number") rec.previousDaemonPid = prep.daemonPid;
-      if (typeof prep.daemonCreateTime === "string") rec.previousDaemonCreateTime = prep.daemonCreateTime;
-      rec.phase = "prepared";
-      persist();
+      break;
     }
     closeAllIpc();
 
@@ -1079,6 +1109,7 @@ export async function prepareWindowsUpdateHandoff({
     await launchInstaller({ downloaded: downloadedInstaller, currentExe, pid, args: relaunchArgs });
     return { ok: true, status: "swapping", directSwap: false, relaunchArgs, journalPath, journal };
   } catch (error) {
+    await cancelAllDraining();
     closeAllIpc();
     journal.phase = "failed";
     journal.error = error instanceof Error ? error.message : String(error);

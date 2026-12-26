@@ -599,9 +599,13 @@ export class NexBotDesktopDaemon {
   private readonly subscribedGui = new Set<number>();
   private lastPublishedGuiStateJson = "";
   private lastPublishedPublicStateJson = "";
+  // Kept only by this daemon, including while a headless updater exits between attempts.
+  private repairableUpgrade: { requestId: string; targetVersion: string; login: string; expiresAt: number } | null = null;
   private pendingRemoteUpgrade: {
     requestId: string;
     targetVersion?: string;
+    login: string | null;
+    confirmDefaultProfileFor?: string;
     origin?: string;
     startedAt: number;
     delivered: boolean;
@@ -5182,22 +5186,38 @@ export class NexBotDesktopDaemon {
     this.pendingRemoteUpgrade = null;
   }
 
+  private upgradeLogin(): string | null {
+    const session = this.sessionRecord;
+    if (!session || this.sessionState !== "active" || session.revokeOnly || session.expiresAt <= this.nowFn()) return null;
+    return JSON.stringify([session.origin, session.coreId, session.sessionId, session.loginGeneration]);
+  }
+
   private deliverPendingRemoteUpgradeToGui(): void {
     const pending = this.pendingRemoteUpgrade;
     if (!pending || pending.delivered || this.subscribedGui.size === 0 || !this.ipc) return;
+    if (pending.confirmDefaultProfileFor && pending.login !== this.upgradeLogin()) {
+      this.clearPendingRemoteUpgrade();
+      this.runtime?.node.sendNexBotUpgradeStatus({
+        requestId: pending.requestId, phase: "failed", updatedAt: this.nowFn(), error: "登录状态已变化，请重新发起升级",
+      });
+      return;
+    }
     pending.delivered = true;
     this.ipc.broadcast(
       "remoteUpgradeRequested",
       {
         requestId: pending.requestId,
         ...(pending.targetVersion ? { targetVersion: pending.targetVersion } : {}),
+        ...(pending.confirmDefaultProfileFor ? {
+          confirmDefaultProfileFor: pending.confirmDefaultProfileFor, repairLoginGeneration: this.sessionRecord?.loginGeneration,
+        } : {}),
         ...(pending.origin ? { origin: pending.origin } : {}),
       },
       (conn) => conn.tier === "gui_trusted" && this.subscribedGui.has(conn.id),
     );
   }
 
-  private handleRemoteNexBotUpgrade(request: { requestId: string; targetVersion?: string }): void {
+  private handleRemoteNexBotUpgrade(request: { requestId: string; targetVersion?: string; confirmDefaultProfileFor?: string }): void {
     const info = this.getNexBotReportedInfo();
     const reportLocal = (status: DeviceNexBotUpgradeState) => {
       this.runtime?.node.sendNexBotUpgradeStatus(status);
@@ -5217,9 +5237,20 @@ export class NexBotDesktopDaemon {
       return;
     }
     const startedAt = this.nowFn();
+    const login = this.upgradeLogin();
+    const repairFor = request.confirmDefaultProfileFor;
+    const previous = this.repairableUpgrade;
+    if (repairFor && (!previous || previous.requestId !== repairFor || previous.requestId === request.requestId
+      || previous.targetVersion !== request.targetVersion || previous.expiresAt <= startedAt || previous.login !== login)) {
+      reportLocal({ phase: "failed", requestId: request.requestId, updatedAt: startedAt, error: "修复确认已失效，请刷新后重试" });
+      return;
+    }
+    this.repairableUpgrade = null;
     const pending = {
       requestId: request.requestId,
       targetVersion: request.targetVersion,
+      login,
+      ...(repairFor ? { confirmDefaultProfileFor: repairFor } : {}),
       origin: this.sessionRecord?.origin,
       startedAt,
       delivered: false,
@@ -5334,6 +5365,18 @@ export class NexBotDesktopDaemon {
         const parsed = parseDeviceNexBotUpgradeStatus(params, this.nowFn());
         if (!parsed) throw new Error("Invalid upgrade status");
         const active = this.pendingRemoteUpgrade;
+        if (parsed.canRepairDefaultProfile) {
+          if (this.platform === "win32" && this.options.profileName === "default" && active?.delivered
+            && active.login && active.login === this.upgradeLogin()
+            && active.requestId === parsed.requestId && active.targetVersion && active.targetVersion === parsed.targetVersion) {
+            this.repairableUpgrade = {
+              requestId: active.requestId, targetVersion: active.targetVersion, login: active.login,
+              expiresAt: this.nowFn() + 10 * 60_000,
+            };
+          } else {
+            delete parsed.canRepairDefaultProfile;
+          }
+        }
         if (active && (!parsed.requestId || parsed.requestId === active.requestId)) {
           if (active.timer) {
             clearTimeout(active.timer);

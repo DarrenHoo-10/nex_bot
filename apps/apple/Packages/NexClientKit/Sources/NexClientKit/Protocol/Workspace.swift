@@ -762,6 +762,7 @@ public struct DeviceTelemetry: Codable, Sendable, Equatable {
 
 public struct DeviceNexBotUpgradeState: Codable, Sendable, Equatable {
     public var phase: String
+    public var canRepairDefaultProfile: Bool?
     public var requestId: String?
     public var targetVersion: String?
     public var previousVersion: String?

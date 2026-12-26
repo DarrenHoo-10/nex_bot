@@ -29,6 +29,13 @@ export function publicGroupSession(store: CoreStore, key: string) {
   return !!group && (!store.get("SELECT 1 FROM native_groups WHERE id=?", group) || !!externalMembers(store, String(group)).length);
 }
 
+export const discussionOnly = "本轮只讨论，可查资料。请直接回复，等主人点名后再动手。";
+
+export function isDiscussion(store: CoreStore, task: unknown) {
+  return typeof task === "string" && !!store.get(`SELECT 1 FROM group_deliveries d
+    JOIN group_messages m ON m.id=d.message_id WHERE d.task_id=? AND m.route='discuss'`, task);
+}
+
 // Called at proposal and again after async device/input waits, immediately before mutation.
 export function checkGroupCli(store: CoreStore, task: unknown, action: string, args: Record<string, unknown>, changed: () => void) {
   const origin = executionOrigin(store, task);
@@ -37,6 +44,7 @@ export function checkGroupCli(store: CoreStore, task: unknown, action: string, a
     if (key && groupSession(store, key)) throw new Error("这是群协作会话，请交给本群负责助手");
     return;
   }
+  if (isDiscussion(store, task)) throw new Error(discussionOnly);
   const group = String(origin.group_id);
   const row = store.get(`SELECT d.group_id,g.dispatch_consent,d.bot_id,d.root_id,d.message_id,m.id owner_message
     FROM group_deliveries d JOIN native_groups g ON g.id=d.group_id

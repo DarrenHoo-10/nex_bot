@@ -1434,6 +1434,12 @@ struct DeviceManageSheet: View {
     @State private var nexbotLoading = false
     @State private var nexbotError: String?
     @State private var confirmNexBotUpgrade = false
+    @State private var confirmRepairFor: String?
+    private var repairFor: String? {
+        guard nexbot?.installKind == "windows-client", let up = nexbot?.upgrade,
+              up.phase == "failed", up.canRepairDefaultProfile == true else { return nil }
+        return up.requestId
+    }
     @State private var nexbotStarting = false
     @State private var nexbotLogExpanded = false
     @State private var harnesses: [CliHarnessStatus] = []
@@ -1584,13 +1590,18 @@ struct DeviceManageSheet: View {
             Text("在「\(deviceName)」上安装 \(cliAccountEngineLabel(engine))？")
         }
         .alert(
-            "后台升级 NexBot",
+            confirmRepairFor == nil ? "后台升级 NexBot" : "修复安装登记并升级",
             isPresented: $confirmNexBotUpgrade
         ) {
             Button("取消", role: .cancel) {}
-            Button("确认升级") { Task { await performNexBotUpgrade() } }
+            Button(confirmRepairFor == nil ? "确认升级" : "仅用默认目录，修复并升级") {
+                let confirmed = confirmRepairFor
+                Task { await performNexBotUpgrade(confirmed: confirmed) }
+            }
         } message: {
-            if let cur = nexbot?.version, !cur.isEmpty, let latest = nexbot?.latestVersion, !latest.isEmpty {
+            if confirmRepairFor != nil {
+                Text("「\(deviceName)」上的 NexBot 是否一直只用默认数据目录？如用过 --profile 指定其他目录或不确定，请取消。")
+            } else if let cur = nexbot?.version, !cur.isEmpty, let latest = nexbot?.latestVersion, !latest.isEmpty {
                 Text("在「\(deviceName)」后台将 NexBot 从 \(DevicePresentation.formatNexBotVersion(cur)) 升级至 \(DevicePresentation.formatNexBotVersion(latest))？升级后服务将自动重启，运行中的 Agent 终端不受影响。")
             } else {
                 Text("在「\(deviceName)」后台升级 NexBot？升级后服务将自动重启，运行中的 Agent 终端不受影响。")
@@ -1697,7 +1708,8 @@ struct DeviceManageSheet: View {
                                     .foregroundStyle(Theme.muted)
                                     .multilineTextAlignment(.trailing)
                             } else {
-                                Button(up?.phase == "failed" ? "重试升级" : (info.updateAvailable == true ? "后台升级" : "检查并升级")) {
+                                Button(repairFor != nil ? "修复并升级" : up?.phase == "failed" ? "重试升级" : (info.updateAvailable == true ? "后台升级" : "检查并升级")) {
+                                    confirmRepairFor = repairFor
                                     confirmNexBotUpgrade = true
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1801,14 +1813,18 @@ struct DeviceManageSheet: View {
         }
     }
 
-    private func performNexBotUpgrade() async {
+    private func performNexBotUpgrade(confirmed: String?) async {
         guard !nexbotUpgrading, !nexbotLoading else { return }
+        guard confirmed == repairFor else {
+            nexbotError = "升级状态已变化，请刷新后重试"
+            return
+        }
         nexbotStarting = true
         nexbotError = nil
         nexbotLogExpanded = false
         defer { nexbotStarting = false }
         do {
-            let res = try await client.upgradeDeviceNexBot(deviceID: deviceId)
+            let res = try await client.upgradeDeviceNexBot(deviceID: deviceId, confirmDefaultProfileFor: confirmed)
             if let info = res.nexbot {
                 nexbot = info
             }
