@@ -1,6 +1,10 @@
 import { COMPUTER_STREAM_PATH } from "../../shared/computer-preview.ts";
 import { DICTATION_PATH } from "../../shared/dictation.ts";
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { chmodSync, realpathSync } from "node:fs";
+import { configuredDictationProvider } from "./dictation/configuration.ts";
+import { NEX_USER_ORIGIN, type UpstreamSession } from "./identity-provider.ts";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -873,5 +877,293 @@ export async function createWorkspaceService(options: AppOptions) {
     return { ...primary, workspaces, feishuRouter, close: closeService };
   } catch (error) {
     await closeService(); throw error;
+  }
+}
+
+// The launcher supplies a private file and derived per-workspace keys. There
+// is no primary directory, vault key or fallback application in this mode.
+interface LegacyConfig {
+  primaryWid: string; primaryKey: string; publicCoreId: string; publicOrigin: string; issuer: string;
+  cutEpoch: number; keyFile: string; directory: string; socket?: string; port?: number;
+  accounts: Array<{ wid: string; key: string; keyFile: string }>;
+}
+interface LegacyEnvelope {
+  version: number; target: string; wid: string; cutEpoch: number; requestId: string; nonce: string;
+  deadline: number; route: string; sessionId?: string; sessionVersion?: number;
+}
+type LegacyEntry = { app: App; subject: string; key: string };
+type LegacyFeishu = (wid: string, action: string, data: Record<string, unknown>) => Promise<unknown>;
+const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const keyPattern = /^[0-9a-f]{64}$/;
+function requireLegacy(valid: unknown): asserts valid {
+  if (!valid) throw new IdentityError(403, "旧区授权无效");
+}
+function privateFile(file: string): Buffer {
+  requireLegacy(path.isAbsolute(file));
+  const stat = lstatSync(file);
+  requireLegacy(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || !(stat.mode & 0o077)));
+  return readFileSync(file);
+}
+function legacyKey(file: string) {
+  const key = privateFile(file);
+  requireLegacy(key.length === 32 && key.some(byte => byte !== 0));
+  return key;
+}
+function validateLegacyAccount(config: LegacyConfig, account: LegacyConfig["accounts"][number]) {
+  requireLegacy(uuidPattern.test(account.wid) && account.wid !== config.primaryWid &&
+    keyPattern.test(account.key) && account.key !== config.primaryKey);
+  const dir = path.join(config.directory, account.key), file = path.join(dir, "core.db");
+  requireLegacy(lstatSync(dir).isDirectory() && realpathSync(dir) === dir);
+  const stat = lstatSync(file);
+  requireLegacy(stat.isFile() && stat.nlink === 1);
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const row = db.prepare(`SELECT e.subject, w.core_id FROM identity_provider p
+      JOIN external_identities e ON e.id=p.external_identity_id JOIN workspaces w ON w.owner_user_id=e.user_id
+      WHERE p.connected=1 AND e.status='active' AND p.base_url=e.issuer AND e.issuer=?`).get(config.issuer);
+    requireLegacy(row && row.core_id !== config.publicCoreId && typeof row.subject === "string" &&
+      hash(JSON.stringify([config.issuer, row.subject])) === account.key);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_delete_intent'").get()
+      && db.prepare("SELECT 1 FROM legacy_delete_intent").get()) return undefined;
+    return { dir, subject: row.subject, material: legacyKey(account.keyFile) };
+  } finally { db.close(); }
+}
+
+function signedLegacyRequest(request: IncomingMessage, config: LegacyConfig, key: Buffer, apps: Map<string, LegacyEntry>) {
+  const encoded = request.headers["x-nex-route"], mac = request.headers["x-nex-signature"];
+  requireLegacy(typeof encoded === "string" && /^[\w-]{1,8192}$/.test(encoded) &&
+    typeof mac === "string" && /^[\w-]{43}$/.test(mac));
+  const bytes = Buffer.from(encoded, "base64url");
+  requireLegacy(timingSafeEqual(createHmac("sha256", key).update(bytes).digest(), Buffer.from(mac, "base64url")));
+  const env = JSON.parse(bytes.toString("utf8")) as LegacyEnvelope;
+  const entry = apps.get(env.wid), now = Date.now(), raw = request.url ?? "";
+  requireLegacy(entry && entry.key !== config.primaryKey && env.wid !== config.primaryWid && env.target === "N" &&
+    env.version === 1 && env.cutEpoch === config.cutEpoch && uuidPattern.test(env.requestId) &&
+    Number.isSafeInteger(env.deadline) && env.deadline > now && env.deadline <= now + 10_000 &&
+    env.route.startsWith(request.method + " /") && raw.startsWith("/") && !raw.startsWith("//") &&
+    /^[\w-]{43}(?:~[a-z_]+~[a-f0-9]{64}(?:~[0-9]+)?)?\.[a-f0-9]{64}$/.test(env.nonce) &&
+    env.nonce.endsWith("." + hash(raw)));
+  const pathname = new URL(raw, config.publicOrigin).pathname;
+  requireLegacy(raw.split("?")[0] === pathname && !pathname.includes("\\") && !pathname.includes("//"));
+  const salt = env.nonce.split(".")[0], [, kind, digest] = salt.split("~");
+  // The signature binds the exact path and query as well as the route template.
+  if (pathname.startsWith("/internal/")) {
+    requireLegacy(kind === "body" && request.method === "POST" && env.route === "POST " + pathname);
+  } else if (kind) {
+    const allowed: Record<string, boolean> = {
+      github: pathname.startsWith("/hooks/github/"), google_oauth: pathname === GOOGLE_CALLBACK,
+      github_oauth: pathname === GITHUB_CALLBACK, feishu_scan: pathname.startsWith("/feishu/s/"),
+      cli_image: !!cliImageId(pathname), site: pathname.startsWith(SITE_PREFIX),
+      device: pathname === "/dcp/v1/connect" || pathname === "/api/devices/hold-status",
+      device_pair: pathname === "/api/devices/claim", ext_pair: pathname === "/api/ext/v1/pair",
+      signal: pathname === "/api/ext/v1/signal", ext: pathname.startsWith("/api/ext/v1/"),
+    };
+    requireLegacy(allowed[kind] === true && !env.sessionId && !env.sessionVersion);
+  } else {
+    requireLegacy(pathname.startsWith("/api/") && !!env.sessionId && Number.isSafeInteger(env.sessionVersion)
+      && !["/api/account/delete", "/api/client/login", "/api/client/identity"].includes(pathname)
+      && (!pathname.startsWith("/api/auth/") || ["/api/auth/status", "/api/auth/logout", "/api/auth/refresh"].includes(pathname)));
+  }
+  entry.app.store.transaction(() => {
+    entry.app.store.run("DELETE FROM legacy_nonces WHERE deadline<=?", now);
+    requireLegacy(entry.app.store.run("INSERT OR IGNORE INTO legacy_nonces VALUES(?,?,?)", salt, env.requestId, env.deadline).changes === 1);
+  });
+  delete request.headers["x-nex-route"]; delete request.headers["x-nex-signature"];
+  return { entry, env, pathname, kind, digest };
+}
+type VerifiedLegacy = ReturnType<typeof signedLegacyRequest>;
+function verifyLegacySession(input: VerifiedLegacy, request: IncomingMessage, bodyToken?: string) {
+  const { entry, env, kind } = input;
+  if (kind) return;
+  const token = bodyToken ?? request.headers.authorization?.replace(/^Bearer /, "") ??
+    request.headers.cookie?.split(";").map(v => v.trim()).find(v => v.startsWith("nex="))?.slice(4) ?? "";
+  const session = entry.app.identity?.locallyAllowed(token);
+  // The dispatcher can be ahead of a SQLite logout or expiry. These
+  // endpoints must still return unauthenticated status or clear the cookie.
+  if (!session && ["/api/auth/status", "/api/auth/logout", "/api/client/logout", "/api/auth/refresh"].includes(input.pathname)) return;
+  if (!session || session.id !== env.sessionId || session.version !== env.sessionVersion) throw new IdentityError(401, "登录已失效，请重新登录");
+}
+function legacyJson(response: ServerResponse, status: number, data: unknown) {
+  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  response.end(JSON.stringify(data));
+}
+
+async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, response: ServerResponse,
+  isolate: () => Promise<void>, feishu?: LegacyFeishu) {
+  const { env, entry: { app, subject }, pathname, digest } = input;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length; requireLegacy(size <= 64_000); chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  requireLegacy(hash(raw) === digest && Date.now() < env.deadline);
+  const data = JSON.parse(raw) as Record<string, unknown>;
+  const { store, identity } = app;
+  requireLegacy(identity);
+  if (pathname === "/internal/legacy/accept") {
+    const grant = data.grantId, upstream = data.upstream as UpstreamSession;
+    requireLegacy(!env.sessionId && typeof grant === "string" && uuidPattern.test(grant) &&
+      upstream?.subject === subject && upstream.expiresAt > Date.now() && typeof data.name === "string" &&
+      (!data.instanceHash || typeof data.instanceHash === "string" && keyPattern.test(data.instanceHash)));
+    const name = data.name, instanceHash = data.instanceHash as string | undefined;
+    const login = store.transaction(() => {
+      // acceptVerified joins this transaction, including the receipt and the
+      // pending digest. A lost response must never issue another session.
+      const old = store.get("SELECT * FROM legacy_grants WHERE id=?", grant);
+      if (old) {
+        requireLegacy(old.request_hash === digest && Number(old.until_ms) > Date.now() && old.reply);
+        const saved = JSON.parse(store.decrypt(String(old.reply))) as { token: string };
+        requireLegacy(identity.locallyAllowed(saved.token));
+        return saved;
+      }
+      const result = identity.acceptVerified(upstream, { name, instanceHash });
+      store.run("UPDATE legacy_grants SET reply=NULL WHERE until_ms<=?", Date.now());
+      store.run("INSERT INTO legacy_grants VALUES(?,?,?,?,?,?)", grant, digest, result.sessionId, hash(result.token),
+        store.encrypt(JSON.stringify(result)), Math.min(result.expiresAt, Date.now() + 300_000));
+      return result;
+    });
+    app.runtime.startRecovered(); app.changed();
+    return legacyJson(response, 200, login);
+  }
+  if (pathname === "/internal/legacy/feishu" && feishu) {
+    return legacyJson(response, 200, await feishu(env.wid, "deliver", data));
+  }
+  requireLegacy(typeof data.token === "string" && !!env.sessionId);
+  const session = await identity.authenticate(data.token, true);
+  if (!session || session.id !== env.sessionId || session.version !== env.sessionVersion) throw new IdentityError(401, "登录已失效，请重新登录");
+  if (pathname === "/internal/legacy/revoke") {
+    if (typeof data.client !== "string" || !store.get("SELECT 1 FROM client_sessions WHERE session_id=?", data.client)) {
+      throw new IdentityError(404, "客户端会话不存在");
+    }
+    return legacyJson(response, 200, { ok: true });
+  }
+  const deletionId = data.deletionId;
+  requireLegacy(pathname === "/internal/legacy/delete" && typeof deletionId === "string" && uuidPattern.test(deletionId));
+  const secret = store.get("SELECT ciphertext FROM secrets WHERE id=?", session.upstream_session_ref);
+  requireLegacy(secret);
+  const upstream = JSON.parse(store.decrypt(String(secret.ciphertext))) as UpstreamSession;
+  requireLegacy(upstream.subject === subject);
+  const inventoryHash = store.transaction(() => {
+    const keys = new Set<string>();
+    for (const table of ["attachment_objects", "cli_agent_images", "bot_lifecycle_objects", "pending_attachment_deletions", "pending_attachment_uploads"]) {
+      for (const row of store.all(`SELECT object_key FROM ${table} WHERE object_key IS NOT NULL AND object_key<>''`)) keys.add(String(row.object_key));
+    }
+    const inventory = JSON.stringify([...keys].sort());
+    store.run("INSERT INTO legacy_delete_intent VALUES(?,?,?)", deletionId, store.encrypt(inventory), Date.now());
+    return hash(inventory);
+  });
+  await isolate();
+  return legacyJson(response, 200, { deletionId, inventoryHash, upstream });
+}
+/** Private listener. The launcher owns the root lock and supplies an explicit
+ * allowlist. Never discover workspaces by enumerating the old root. */
+export async function runLegacyService(
+  configFile: string,
+  lock: (dir: string) => () => void,
+  options: (dir: string, key: Buffer) => AppOptions,
+  feishu?: LegacyFeishu,
+) {
+  let config: LegacyConfig;
+  try { config = JSON.parse(privateFile(configFile).toString("utf8")) as LegacyConfig; }
+  catch { throw new Error("旧区配置无效"); }
+  const origin = new URL(config.publicOrigin);
+  requireLegacy(config.issuer === NEX_USER_ORIGIN && !!config.publicCoreId && origin.protocol === "https:" &&
+    origin.origin === config.publicOrigin && uuidPattern.test(config.primaryWid) && keyPattern.test(config.primaryKey) &&
+    Number.isSafeInteger(config.cutEpoch) && config.cutEpoch >= 0 && Array.isArray(config.accounts) &&
+    path.isAbsolute(config.directory) && realpathSync(config.directory) === config.directory);
+  const root = path.dirname(configFile);
+  requireLegacy(realpathSync(root) === root && root !== config.directory && !existsSync(path.join(root,"core.db")));
+  requireLegacy(process.platform === "win32" ? Number.isInteger(config.port) && config.port! > 0 && config.port! <= 65535 :
+    !!config.socket && path.dirname(config.socket) === root && !(lstatSync(root).mode & 0o077));
+  const signingKey = legacyKey(config.keyFile);
+  const ids = new Set<string>(), keys = new Set<string>();
+  const accounts = config.accounts.map(account => {
+    requireLegacy(!ids.has(account.wid) && !keys.has(account.key));
+    ids.add(account.wid); keys.add(account.key);
+    return { account, checked: validateLegacyAccount(config, account) };
+  });
+  const apps = new Map<string, LegacyEntry>();
+  const limit: DictationConcurrencyLimit = { active: 0, max: 8 };
+  const provider = configuredDictationProvider();
+  const closing = new Set<Promise<void>>();
+  const isolate = (wid: string) => {
+    const entry = apps.get(wid);
+    requireLegacy(entry);
+    apps.delete(wid);
+    const task = entry.app.close().finally(() => closing.delete(task));
+    closing.add(task);
+    return task;
+  };
+  const server = createServer((req, res) => {
+    void (async () => {
+      const verified = signedLegacyRequest(req, config, signingKey, apps);
+      if (verified.kind === "body") {
+        return legacyCommand(verified, req, res, () => isolate(verified.env.wid), feishu);
+      }
+      const sessionToken = verified.pathname === "/api/session" ? String((await requestBody(req)).token ?? "") : undefined;
+      verifyLegacySession(verified, req, sessionToken);
+      requireLegacy(apps.get(verified.env.wid) === verified.entry);
+      verified.entry.app.server.emit("request", req, res);
+    })().catch((error: unknown) => {
+      if (res.headersSent) res.destroy();
+      else legacyJson(res, error instanceof IdentityError ? error.status : 403, { error: "旧区授权无效" });
+    });
+  });
+  server.on("upgrade", (req, socket, head) => {
+    try {
+      const verified = signedLegacyRequest(req, config, signingKey, apps);
+      requireLegacy(verified.kind !== "body");
+      verifyLegacySession(verified, req);
+      verified.entry.app.handleUpgrade(req, socket, head);
+    } catch { socket.destroy(); }
+  });
+  const release = lock(root);
+  let stop!: () => void;
+  const stopped = new Promise<void>(resolve => { stop = resolve; });
+  const message = (value: unknown) => { if (value === "stop") stop(); };
+  process.once("SIGINT", stop); process.once("SIGTERM", stop); process.on("message", message);
+  try {
+    for (const { account, checked } of accounts) {
+      if (!checked) continue;
+      const { dir, material, subject } = checked;
+      requireLegacy(!timingSafeEqual(material, signingKey));
+      const app = await createPersonalApp({
+        ...options(dir, material), legacyOnly: true, accountWorkspaces: true, isAdmin: false, hostDevice: false, listen: false,
+        publicOrigin: origin.origin, serviceOrigin: origin.origin, publicCoreId: config.publicCoreId,
+        dictationGlobalLimit: limit, dictationProvider: provider ?? null,
+      });
+      apps.set(account.wid, { app, subject, key: account.key });
+      app.store.db.exec(`
+        CREATE TABLE IF NOT EXISTS legacy_nonces(nonce TEXT PRIMARY KEY, request_id TEXT UNIQUE, deadline INTEGER NOT NULL) STRICT;
+        CREATE INDEX IF NOT EXISTS legacy_nonce_expiry ON legacy_nonces(deadline);
+        CREATE TABLE IF NOT EXISTS legacy_grants(id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, session_id TEXT NOT NULL,
+          pending_hash TEXT NOT NULL, reply TEXT, until_ms INTEGER NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS legacy_delete_intent(id TEXT PRIMARY KEY, inventory TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;
+      `);
+      app.wecom.otherWorkspaces = () => [...apps.values()].filter(v => v.app !== app).map(v => v.app.wecom);
+      if (app.push) app.push.otherWorkspaces = () => [...apps.values()].filter(v => v.app !== app).map(v => v.app.store);
+      app.setFeishuAccounts((action, data) => {
+        if (!feishu) throw new IdentityError(503, "共享通道暂不可用");
+        return feishu(account.wid, action, data);
+      });
+    }
+    for (const { app } of apps.values()) { app.feishu.start(); app.wecom.start(); }
+    provider?.warmup?.();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      if (process.platform === "win32") server.listen(config.port!, "127.0.0.1", resolve);
+      else server.listen(config.socket!, resolve);
+    });
+    if (process.platform !== "win32") chmodSync(config.socket!, 0o600);
+    process.stdout.write(JSON.stringify({ type: "ready", pid: process.pid, legacyOnly: true, count: apps.size }) + "\n");
+    await stopped;
+  } finally {
+    process.off("SIGINT", stop); process.off("SIGTERM", stop); process.off("message", message);
+    server.close(); server.closeAllConnections();
+    try {
+      await Promise.allSettled([...closing, ...[...apps.values()].map(v => v.app.close())]);
+      await provider?.close?.();
+    } finally { signingKey.fill(0); release(); }
   }
 }
