@@ -1,4 +1,5 @@
 use super::*;
+mod erasure;
 use crate::http::{self, Config as HttpConfig, RequestAuth};
 use axum::{
     body::{Body, to_bytes},
@@ -155,6 +156,36 @@ async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
         }
     }
     impl ForgetHooks<PgWrite> for Owner {
+        fn redact_page<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            page: ForgetPage<'a>,
+        ) -> Reply<'a, ForgetBatch> {
+            Box::pin(async move {
+                match page.stage {
+                    ForgetStage::RoutineReceipts => {
+                        self.redact_routine_receipts(tx, &page.plan.tasks).await?
+                    }
+                    ForgetStage::JobReceipts => {
+                        self.redact_job_receipts(tx, &page.plan.tasks).await?
+                    }
+                    ForgetStage::Related => self.redact_related(tx, page.plan).await?,
+                }
+                Ok(ForgetBatch {
+                    affected: 0,
+                    next: None,
+                })
+            })
+        }
+        fn verify_forget<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: &'a ForgetPlan,
+        ) -> Reply<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
         fn redact_routine_receipts<'a>(
             &'a self,
             _: &'a mut PgWrite,
@@ -198,9 +229,14 @@ async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
                 tx.queue_forget(&JournalEntry{id:"pending".into(),plan}).await.unwrap();
                 tx.commit().await.unwrap();
             } else if phase=="completed" {
-                let mut tx=store.write(&ctx,&f).await.unwrap();
-                tx.apply_forget(OWNER,"pending",None,Some(&Owner)).await.unwrap();
-                tx.commit().await.unwrap();
+                for page in 1..=12 {
+                    let mut tx=store.write(&ctx,&f).await.unwrap();
+                    let state=tx.apply_forget(OWNER,"pending",None,Some(&Owner)).await.unwrap();
+                    tx.commit().await.unwrap();
+                    if state["status"]=="completed"{break;}
+                    assert_eq!(state["pages"],page);
+                    assert!(page<12,"mirror cleanup did not converge");
+                }
             }
             let res=app.clone().oneshot(get()).await.unwrap();
             let code=res.status().as_u16();

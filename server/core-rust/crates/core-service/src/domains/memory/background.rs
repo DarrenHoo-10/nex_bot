@@ -25,7 +25,7 @@ async fn journal(config: &Config) -> Result<Journal> {
 }
 /// The only stage that can fail before we commit a barrier. A temporary
 /// file is never a journal and is never replayed.
-async fn prepare(config: &Config, entries: &Journal) -> Result<PathBuf> {
+pub(super) async fn prepare(config: &Config, entries: &Journal) -> Result<PathBuf> {
     let encrypted = config.cipher.encrypt_json(entries)?;
     let temp = config
         .journal
@@ -50,7 +50,7 @@ async fn prepare(config: &Config, entries: &Journal) -> Result<PathBuf> {
 /// If the caller times out, the blocking writer still owns the workspace
 /// journal mutex through rename and directory sync. Ambiguous failures leave
 /// their SQL intent intact for replay, never unlocking a different generation.
-async fn publish(
+pub(super) async fn publish(
     config: &Config,
     guard: OwnedMutexGuard<()>,
     temp: PathBuf,
@@ -193,7 +193,7 @@ pub async fn forget(
         .apply_forget(
             OWNER,
             &entry.id,
-            Some(config.chat.as_deref().ok_or(CoreError::MissingService)?),
+            config.chat.as_deref(),
             config.erasers.as_deref(),
         )
         .await?;
@@ -232,28 +232,31 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         eprintln!("memory.due: journal replay deferred");
     }
     let mut tx = store.write(ctx, fence).await?;
-    let pending = tx.pending_forget().await?;
+    let pending = tx.pending_forget_pages().await?;
     tx.commit().await?;
-    let backlog = pending.len() == 16;
+    let mut backlog = pending.len() == 16;
     if !pending.is_empty() {
-        for key in pending {
-            let mut tx = store.write(ctx, fence).await?;
-            match tx
-                .apply_forget(
-                    OWNER,
-                    &key,
-                    Some(config.chat.as_deref().ok_or(CoreError::MissingService)?),
-                    config.erasers.as_deref(),
-                )
-                .await
-            {
-                Ok(_) => {
-                    tx.commit().await?;
-                }
+        for (key, observed) in pending {
+            let page = async {
+                let mut tx = store.write(ctx, fence).await?;
+                let progress = tx
+                    .apply_forget(
+                        OWNER,
+                        &key,
+                        config.chat.as_deref(),
+                        config.erasers.as_deref(),
+                    )
+                    .await?;
+                tx.commit().await?;
+                Ok::<_, CoreError>(progress["status"] == "cleaning")
+            }
+            .await;
+            match page {
+                Ok(more) => backlog |= more,
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
                 Err(_) => {
-                    drop(tx);
                     let mut retry = store.write(ctx, fence).await?;
-                    retry.defer_forget(&key).await?;
+                    retry.defer_forget_page(&key, observed).await?;
                     retry.commit().await?;
                     eprintln!("memory.due: forget replay failed");
                 }

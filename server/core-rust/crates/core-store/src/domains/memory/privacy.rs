@@ -416,319 +416,58 @@ impl PgWrite {
         Ok(false)
     }
     pub async fn pending_forget(&mut self) -> Result<Vec<String>> {
+        Ok(self
+            .pending_forget_pages()
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub async fn pending_forget_pages(&mut self) -> Result<Vec<(String, i64)>> {
         self.lock_workflow().await?;
         self.check_internal()?;
-        Ok(vals!(
-            self,
-            "SELECT f.id FROM app.memory_forget_rules f LEFT JOIN app.memory_forget_retry r ON f.wid=r.wid AND f.id=r.rule_id
-             WHERE NOT EXISTS(SELECT FROM app.memory_journal_intents j WHERE j.rule_id=f.id) AND f.status<>'completed' AND coalesce(r.attempts,0)<8 AND coalesce(r.due,0)<=$1 ORDER BY f.created_at,f.id LIMIT 16 FOR UPDATE OF f",now()
-        ))
-    }
-    pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
-        self.lock_workflow().await?;
-        self.check_internal()?;
-        exec!(self,"INSERT INTO app.memory_forget_retry(wid,rule_id,due) SELECT wid,id,$2::bigint+30000 FROM app.memory_forget_rules WHERE id=$1 AND status<>'completed'
-          ON CONFLICT(wid,rule_id) DO UPDATE SET attempts=least(memory_forget_retry.attempts+1,8),
-            due=$2::bigint+(30000::bigint<<least(memory_forget_retry.attempts,7))",key,now());
-        Ok(())
-    }
-    pub async fn apply_forget(
-        &mut self,
-        owner: &str,
-        key: &str,
-        hooks: Option<&Services>,
-        erasers: Option<&Erasers>,
-    ) -> Result<Value> {
-        self.lock_workflow().await?;
-        self.check_manager(owner)?;
-        let (raw, status): (String, String) = sqlx::query_as(
-            "SELECT plan_json,status FROM app.memory_forget_rules WHERE id=$1 FOR UPDATE",
+        sqlx::query_as(
+            "SELECT f.id,coalesce(p.pages,0) FROM app.memory_forget_rules f
+              LEFT JOIN app.memory_forget_retry r ON f.wid=r.wid AND f.id=r.rule_id
+              LEFT JOIN app.memory_erasure_progress p ON f.wid=p.wid AND f.id=p.rule_id
+              WHERE NOT EXISTS(SELECT FROM app.memory_journal_intents j WHERE j.rule_id=f.id)
+                AND f.status<>'completed' AND coalesce(r.attempts,0)<8 AND coalesce(r.due,0)<=$1
+              ORDER BY coalesce(p.updated_at,f.created_at),f.id LIMIT 16 FOR UPDATE OF f",
         )
-        .bind(key)
-        .fetch_optional(self.connection())
+        .bind(now())
+        .fetch_all(self.connection())
         .await
-        .map_err(db_error)?
-        .ok_or(CoreError::NotFound)?;
-        let p: ForgetPlan = serde_json::from_str(&raw).map_err(|_| CoreError::Invalid)?;
-        let response = json!({"id":key,"status":"completed","documents":p.documents.len(),"messages":p.messages.len(),"workspaceMemories":p.workspace_memories.len(),"kbBooks":p.kb_books.len()});
-        if status == "completed" {
-            return Ok(response);
-        }
-        if val!(
-            self,
-            "SELECT EXISTS(SELECT FROM app.memory_journal_intents WHERE rule_id=$1)",
-            key
-        ) {
-            return Err(CoreError::Busy);
-        }
-        let erasers = erasers.ok_or(CoreError::MissingService)?;
-        if !p.tasks.is_empty() {
-            erasers.redact_routine_receipts(self, &p.tasks).await?;
-            erasers.redact_job_receipts(self, &p.tasks).await?;
-            let remaining:bool=val!(self,"WITH calls AS (SELECT id,task_id,target_id,tool_name FROM app.tool_calls WHERE wid=app.current_wid()),
-                origins AS (SELECT routine_id FROM app.routine_origins WHERE task_id=ANY($1))
-                SELECT EXISTS(SELECT FROM app.routine_tool_receipts r JOIN calls c ON r.call_id=c.id WHERE
-                (c.task_id=ANY($1) OR (c.tool_name='routine.save' AND EXISTS(SELECT FROM origins o WHERE c.target_id=o.routine_id OR 'tool:'||c.id=o.routine_id)))
-                AND r.result_json::jsonb<>jsonb_build_object('forgotten',true))
-                OR EXISTS(SELECT FROM app.job_tool_receipts r JOIN calls c ON r.call_id=c.id WHERE c.task_id=ANY($1)
-                AND r.result_json::jsonb<>jsonb_build_object('forgotten',true))",&p.tasks);
-            if remaining {
-                return Err(CoreError::Conflict);
-            }
-        }
-        erasers.redact_related(self, &p).await?;
-        exec!(
-            self,
-            "INSERT INTO app.memory_privacy_maintenance VALUES(app.current_wid(),1,1) ON CONFLICT(wid,id) DO UPDATE SET active=1"
-        );
-        let notes = self
-            .chains(owner, &p.documents, &p.workspace_memories)
-            .await?;
-        exec!(
-            self,
-            "DELETE FROM app.memory_project_merges WHERE (history->'documents') ?| $1 OR (history->'notes') ?| $2 OR project_key IN (SELECT project_key FROM app.kb_books WHERE id=ANY($3))",
-            &p.documents,
-            &notes,
-            &p.kb_books
-        );
-        self.retract(&notes, true).await?;
-        for k in &p.documents {
-            self.invalidate_document(owner, k, true).await?;
-        }
-        exec!(
-            self,
-            "UPDATE app.memory_documents SET status='deleted',title='[已遗忘]',summary='',page_slug=NULL,version=version+(status='active')::int,updated_at=$2 WHERE id=ANY($1)",
-            &p.documents,
-            now()
-        );
-        exec!(
-            self,
-            "UPDATE app.memory_content SET content='' WHERE document_id=ANY($1)",
-            &p.documents
-        );
-        exec!(
-            self,
-            "UPDATE app.memory_document_versions SET title='[已遗忘]',content='' WHERE document_id=ANY($1)",
-            &p.documents
-        );
-        let library: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
-        if library {
-            exec!(
-                self,
-                "DELETE FROM app.kb_links WHERE from_document_id=ANY($1) OR to_document_id=ANY($1)",
-                &p.documents
-            );
-            exec!(
-                self,
-                "UPDATE app.kb_books b SET status='deleted',title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),index_document_id=NULL,version=version+1,updated_at=$2
-                  WHERE (id=ANY($1) OR id=ANY($3)) AND NOT EXISTS(SELECT FROM app.memory_documents d WHERE d.book_id=b.id AND d.status='active')",
-                &p.kb_books,now(),p.matched_books()
-            );
-            exec!(self,"UPDATE app.kb_books SET title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),version=version+1,updated_at=$2
-                        WHERE status='active' AND id=ANY($1)",p.matched_books(),now()
-            );
-            exec!(
-                self,
-                "UPDATE app.kb_books b SET index_document_id=(SELECT id FROM app.memory_documents d WHERE d.book_id=b.id AND d.status='active' ORDER BY page_order,created_at,legacy_seq LIMIT 1),updated_at=$2,version=version+1 WHERE index_document_id=ANY($1)",
-                &p.documents,
-                now()
-            );
-        } else if !p.kb_books.is_empty() || !p.matched_books().is_empty() {
-            return Err(CoreError::MissingService);
-        }
-        let episodes: Vec<String> = vals!(
-            self,
-            "DELETE FROM app.conversation_episodes WHERE bot_id=ANY($1) RETURNING 'episode:'||id",
-            &p.bots
-        );
-        let mut erased = p.messages.clone();
-        erased.extend_from_slice(&episodes);
-        let mut lost:Vec<String>=vals!(self,"SELECT DISTINCT id FROM (SELECT id,refs_json FROM app.assistant_memories UNION ALL SELECT id,refs_json FROM app.assistant_memory_versions) v
-      WHERE EXISTS(SELECT FROM jsonb_array_elements(v.refs_json::jsonb) ref WHERE ref->>'id'=ANY($1))",&erased);
-        lost.extend_from_slice(&p.memories);
-        let containers: Vec<String> = vals!(
-            self,
-            "SELECT topic_id FROM app.assistant_topics WHERE bot_id=ANY($1) AND owner='bot' AND role='container'",
-            &p.bots
-        );
-        lost.extend(containers);
-        exec!(
-            self,
-            "UPDATE app.assistant_topics SET parent_id=NULL,split_from=NULL WHERE bot_id=ANY($1) AND owner='bot'",
-            &p.bots
-        );
-        exec!(
-            self,
-            "DELETE FROM app.assistant_topic_organize WHERE bot_id=ANY($1) OR bot_id IN (SELECT 'user:'||unnest($1::text[]))",
-            &p.bots
-        );
-        exec!(
-            self,
-            "DELETE FROM app.topic_delegations WHERE target_bot_id=ANY($1) OR task_id IN (SELECT id FROM app.tasks WHERE bot_id=ANY($1))",
-            &p.bots
-        );
-        self.erase_automatic(&lost, true).await?;
-        self.drop_refs(&p.documents, &episodes).await?;
-        for table in [
-            "conversation_note_item_history",
-            "conversation_note_items",
-            "conversation_handovers",
-            "assistant_working_notes",
-            "assistant_memory_imports",
-            "assistant_memory_steps",
-            "assistant_topic_member_scan",
-            "assistant_topic_members",
-            "assistant_topic_moves",
-            "task_recall",
-            "user_topic_indexed",
-            "resident_shortened",
-            "memory_work",
-            "context_checkpoints",
-        ] {
-            exec!(
-                self,
-                &format!("DELETE FROM app.{table} WHERE bot_id=ANY($1)"),
-                &p.bots
-            );
-        }
-        exec!(
-            self,
-            "UPDATE app.assistant_memory_settings SET version=version+1,consolidated_at=0,profile_at=0 WHERE bot_id=ANY($1)",
-            &p.bots
-        );
-        exec!(
-            self,
-            "DELETE FROM app.user_topic_access WHERE principal=ANY($1)",
-            &p.bots
-        );
-        exec!(
-            self,
-            "DELETE FROM app.task_recall WHERE task_id=ANY($1)",
-            &p.tasks
-        );
-        exec!(
-            self,
-            "UPDATE app.user_topic_access SET quote='',task_id='' WHERE task_id=ANY($1)",
-            &p.tasks
-        );
-        if !p.bots.is_empty() {
-            exec!(self,"INSERT INTO app.user_topic_access(wid,topic_id,principal,role,granted_by_bot,task_id,quote,updated_at)
-              SELECT t.wid,t.topic_id,c.id,'steward','system','','',$3
-              FROM app.assistant_topics t JOIN app.assistant_memories m ON m.id=t.topic_id
-              CROSS JOIN LATERAL(
-                SELECT b.id FROM app.bots b LEFT JOIN app.user_topic_access u ON u.topic_id=t.topic_id AND u.principal=b.id
-                LEFT JOIN app.user_topic_access w ON w.topic_id=t.topic_id AND w.principal='*'
-                WHERE b.status='active' AND b.owner_user_id=$1 AND NOT b.id=ANY($2)
-                 AND (coalesce(u.role,w.role)='reader' OR (b.id=m.bot_id AND coalesce(u.role,w.role) IS NULL))
-                ORDER BY (coalesce(u.role,w.role)='reader') DESC NULLS LAST,
-                 (SELECT max(created_ms) FROM app.message WHERE bot_id=b.id AND role='user') DESC NULLS LAST,b.id LIMIT 1
-              ) c
-              WHERE t.owner='user' AND t.parent_id IS NULL AND m.status='active'
-                AND NOT EXISTS(SELECT FROM app.user_topic_access u WHERE u.topic_id=t.topic_id AND u.role='steward')
-              ON CONFLICT(wid,topic_id,principal) DO UPDATE SET role='steward',granted_by_bot='system',quote='',task_id='',updated_at=excluded.updated_at",owner,&p.bots,now());
-        }
-        if !p.tasks.is_empty() || !p.messages.is_empty() {
-            self.erase_tasks(&p, hooks).await?;
-        }
-        exec!(
-            self,
-            "DELETE FROM app.memory_forget_retry WHERE rule_id=$1",
-            key
-        );
-        exec!(
-            self,
-            "UPDATE app.memory_forget_rules SET status='completed',completed_at=$2 WHERE id=$1",
-            key,
-            now()
-        );
-        exec!(
-            self,
-            "UPDATE app.memory_privacy_maintenance SET active=0 WHERE id=1"
-        );
-        Ok(response)
+        .map_err(db_error)
     }
-    async fn erase_tasks(&mut self, p: &ForgetPlan, hooks: Option<&Services>) -> Result<()> {
-        let tasks = &p.tasks;
-        let active: Vec<String> = vals!(
-            self,
-            "SELECT id FROM app.tasks WHERE id=ANY($1) AND ended_at IS NULL ORDER BY id",
-            tasks
-        );
-        if !active.is_empty() {
-            self.stop_tasks(
-                &active,
-                "消息已撤回",
-                hooks.ok_or(CoreError::MissingService)?,
-            )
-            .await?;
-        }
+    #[cfg(test)]
+    pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
+        self.defer_forget_page(key, 0).await
+    }
+
+    /// An acknowledgement may have been lost after COMMIT, or a second
+    /// worker may have advanced the same rule. Never charge that as failure.
+    pub async fn defer_forget_page(&mut self, key: &str, expected_pages: i64) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_internal()?;
         exec!(
             self,
-            "INSERT INTO app.memory_forgotten_tasks SELECT app.current_wid(),id FROM app.tasks WHERE id=ANY($1) ON CONFLICT DO NOTHING",
-            tasks
-        );
-        exec!(
-            self,
-            "UPDATE app.message SET content='[已遗忘]' WHERE id=ANY($1) OR task_id=ANY($2)",
-            &p.messages,
-            tasks
-        );
-        exec!(
-            self,
-            "DELETE FROM app.conversation_handovers WHERE conversation_id IN (SELECT conversation_id FROM app.message WHERE id=ANY($1))",
-            &p.messages
-        );
-        // Drop all versions of a note touched by a forgotten editor,
-        // including the current row created by a different task.
-        exec!(self,"WITH affected AS MATERIALIZED (
-            SELECT conversation_id,item_id AS id FROM app.conversation_note_item_history
-              WHERE edited_by_task_id=ANY($1) OR task_id=ANY($1)
-            UNION SELECT conversation_id,id FROM app.conversation_note_items WHERE task_id=ANY($1) OR deleted_by_task_id=ANY($1)
-        ), history AS (DELETE FROM app.conversation_note_item_history h USING affected a WHERE h.conversation_id=a.conversation_id AND h.item_id=a.id)
-        DELETE FROM app.conversation_note_items n USING affected a WHERE n.conversation_id=a.conversation_id AND n.id=a.id",tasks);
-        for sql in [
-            "UPDATE app.session_checkpoint SET summary_id=NULL,first_kept=0,privacy_epoch=(SELECT privacy_epoch+1 FROM app.sync_head),
-       pending_input_ids=ARRAY(SELECT unnest(pending_input_ids) EXCEPT SELECT id FROM app.conversation_inputs WHERE task_id=ANY($1))
-       WHERE conversation_id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1))",
-    "UPDATE app.chat_dispatch SET stream_text='' WHERE task_id=ANY($1)",
-            "UPDATE app.tasks SET objective='[已遗忘]',result_summary='[已遗忘]' WHERE id=ANY($1)",
-            "UPDATE app.runtime_input_deliveries SET status='discarded',consumed_at=NULL WHERE input_id IN (SELECT id FROM app.conversation_inputs WHERE task_id=ANY($1))",
-            "UPDATE app.conversation_inputs SET content_json='{}',status='discarded',discarded_reason='privacy' WHERE task_id=ANY($1)",
-            "UPDATE app.transcript SET content='[已遗忘]',stream_progress=NULL WHERE task_id=ANY($1)",
-            "UPDATE app.agent_journal SET objective='[已遗忘]',result='[已遗忘]' WHERE task_id=ANY($1)",
-            "UPDATE app.a2a_messages SET payload='{}',result=NULL WHERE parent_task_id=ANY($1) OR child_task_id=ANY($1)",
-            "UPDATE app.tool_calls SET arguments_json='{}',canonical_envelope='{}',result_json='null',authorization_snapshot_json=NULL,result_artifact_id=NULL,retention_stage=2 WHERE task_id=ANY($1)",
-            "DELETE FROM app.conversation_handovers WHERE conversation_id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1))",
-            "UPDATE app.conversations SET title='[已遗忘]',version=version+1 WHERE id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1))",
-            "UPDATE app.agent_routines SET name='[已遗忘]',prompt='[已遗忘]',enabled=0,next_due_at=NULL,version=version+1 WHERE id IN(SELECT routine_id FROM app.routine_origins WHERE task_id=ANY($1))",
-            "UPDATE app.routine_occurrences SET name='[已遗忘]',prompt='[已遗忘]',reason=NULL,retry_at=NULL,status=CASE WHEN status IN ('pending','retrying','running') THEN 'cancelled' ELSE status END WHERE task_id=ANY($1) OR routine_id IN (SELECT routine_id FROM app.routine_origins WHERE task_id=ANY($1))",
-            "UPDATE app.routine_occurrence_attempts SET error=NULL WHERE task_id=ANY($1)",
-            "UPDATE app.agent_jobs SET title='[已遗忘]',brief_json='{}',progress=NULL,stopped_at=coalesce(stopped_at,created_at) WHERE conversation_id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1))",
-            "UPDATE app.agent_job_reports SET summary='[已遗忘]',question=CASE WHEN question IS NULL THEN NULL ELSE '[已遗忘]' END,detail=NULL WHERE task_id=ANY($1)",
-            "UPDATE app.job_splits SET title='[已遗忘]',stopped_at=coalesce(stopped_at,created_at) WHERE origin_task_id=ANY($1)",
-        ] {
-            exec!(self, sql, tasks);
-        }
-        exec!(
-            self,
-            "UPDATE app.agent_topic_inputs SET content='[已遗忘]',status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END WHERE task_id=ANY($1) OR message_id=ANY($2)",
-            tasks,
-            &p.messages
-        );
-        exec!(self,"UPDATE app.session_event e SET source_ref=NULL,kind='redaction',payload=jsonb_build_object('event_ids',jsonb_build_array(e.event_id),'reason','forgotten','privacy_epoch',(SELECT privacy_epoch+1 FROM app.sync_head))
-      WHERE kind NOT IN ('session_start','branch','redaction') AND (source_ref=ANY($2) OR source_ref IN(SELECT 'message:'||unnest($2::text[]))
-        OR EXISTS(SELECT FROM app.chat_provenance p WHERE p.task_id=ANY($1) AND p.conversation_id=e.conversation_id AND p.event_id=e.event_id)
-        OR (conversation_id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1)) AND (kind IN ('summary','handover')
-         OR NOT EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id))))",tasks,&p.messages);
-        exec!(
-            self,
-            "DELETE FROM app.pending_tool p USING app.session_event e WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id AND e.kind='redaction' AND p.conversation_id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1))",
-            tasks
+            "INSERT INTO app.memory_forget_retry(wid,rule_id,due,last_failure)
+            SELECT f.wid,f.id,$2::bigint+30000,$2 FROM app.memory_forget_rules f
+            LEFT JOIN app.memory_erasure_progress p ON p.wid=f.wid AND p.rule_id=f.id
+            WHERE f.id=$1 AND f.status<>'completed' AND coalesce(p.pages,0)=$3
+            ON CONFLICT(wid,rule_id) DO UPDATE SET attempts=least(memory_forget_retry.attempts+1,8),
+            last_failure=$2,due=$2::bigint+(30000::bigint<<least(memory_forget_retry.attempts,7))",
+            key,
+            now(),
+            expected_pages
         );
         Ok(())
     }
 }
 
+mod pages;
+mod steps;
 impl PgWrite {
     pub(super) async fn retire_memories(&mut self, keys: &[String]) -> Result<()> {
         if keys.is_empty() {
