@@ -1,0 +1,54 @@
+[
+  {
+    "directory": null,
+    "messages": [
+      {
+        "text": "",
+        "encrypted": "lEJsNcX4Eo3oYq8XuNkRWtvIozG2C66agMGP5A=="
+      },
+      {
+        "text": "ascii",
+        "encrypted": "aP4s8esWiqIxWVHJS1OGTi4tR75YYZTnzxAzPatpvd2Q"
+      },
+      {
+        "text": "AAEC/w==",
+        "encrypted": "2ro9d8mjXxQgTR0lOBJOU73j8X+zVBEsKI0+k1thksr8mszs"
+      },
+      {
+        "text": "中文🗝️\u0000\né é",
+        "encrypted": "4y4j6JkHcgSmAGaqOG78cyRe/s76diFhzoPMmVZugV3Ebkb5Ef2O0xplr/ogy2AupQ=="
+      },
+      {
+        "text": "{\"v\":1,\"item\":\"test\",\"values\":{\"x\":\"值\"}}",
+        "encrypted": "ZL5iYJOtFkP6bpF2W+3kN6HosO+anWg2gYbMHIjKe7kK83lyWzQhRQBQz+xTUjF3P+p2M0gsNK7i2ZS1NCfAnZWmb/sUGw=="
+      }
+    ],
+    "invalidUtf8": "vpO/uxVKFqRS7fKafUJdnhwVmnGOGy/hwqKUKj17"
+  },
+  {
+    "directory": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "messages": [
+      {
+        "text": "",
+        "encrypted": "fUTJNqiGaZq9N0Aj/+peoV2WmBoPgDZ2jzNUuw=="
+      },
+      {
+        "text": "ascii",
+        "encrypted": "HxofG2iM1Js1p9MUfgpuY9CgtBwftAUVJzkCuVusJLMI"
+      },
+      {
+        "text": "AAEC/w==",
+        "encrypted": "ZmYSoaTLhrcYurBUOdvIBczxP4CdH1D0O+2LG/UGAhn7Q9dK"
+      },
+      {
+        "text": "中文🗝️\u0000\né é",
+        "encrypted": "q3XUM8OzC8K4jB0wgsvXlV3B9gjiLGb+SEPjCb1MI6D7nHkA86a0AjthMdW0kBsm7w=="
+      },
+      {
+        "text": "{\"v\":1,\"item\":\"test\",\"values\":{\"x\":\"值\"}}",
+        "encrypted": "ShDTeh7kf1yjLJ+iQpuSFqJQfk7l4ZbxgsNeGdO8SHGhsbN7oUqn6WiSRFfcw8VK84XEE/ctfZ/5Oh6U1J3OxlQxQd44Fg=="
+      }
+    ],
+    "invalidUtf8": "H6goh8ipTH780ljR6vRiNnzhck0fGhVv11Y9PLGC"
+  }
+]

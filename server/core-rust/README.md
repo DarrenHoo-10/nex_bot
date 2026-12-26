@@ -50,6 +50,14 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 
 显式 `undefined` 用 `JsValue::Undefined` 构造，旧版 canonical 用 `value.canonical(locale)`。两种编码的根值为 `undefined` 时返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。用完整 ICU 的 Node 24 运行 `node scripts/generate-legacy-digest.mjs` 可从旧版生成固定对照样本。
 
+### 旧版工作区密文
+
+各域共用 `core_domain::legacy_crypto::WorkspaceCipher`。主工作区用 `WorkspaceCipher::from_root(root, None)?`，其他工作区传 `Some(directory)`，其中 `directory` 是服务端记录的旧目录键（64 位小写十六进制）。只收到已派生密钥的工作进程用 `from_workspace_key(key)?`，避免再次派生。密钥加载、签名和领域数据校验由调用方负责。
+
+`encrypt` 和 `decrypt` 处理旧版 UTF-8 文本，附件沿用原 Base64 文本。JSON 信封可用 `encrypt_json` 和 `decrypt_json`。解密结果中的版本、条目 ID 等仍须校验。`verify` 仅验证密文认证与 UTF-8，不返回明文。调用方负责清理输入密钥和反序列化后的敏感字段。
+
+固定样本来自 `node scripts/legacy-crypto.mjs --generate`，使用合成密钥和旧版随机 IV。保留旧 TypeScript 源码且安装 Node 24 时，用 `cargo test -p core-domain --test legacy_crypto -- --include-ignored` 额外验证旧版读取本次 Rust 输出并重新加密。
+
 ### 服务、提取器和后台任务
 
 在克隆状态、组装路由前，用 `state.with_service(Source("example"))` 注册具体类型。路由和后台任务通过 `state.service::<Source>()?` 取得同一个 `Arc<Source>`。相同类型后注册覆盖前者，需要多个同类客户端时用不同包装类型。缺失的服务返回 `CoreError::MissingService`，服务端记录类型，客户端收到脱敏的 500。
