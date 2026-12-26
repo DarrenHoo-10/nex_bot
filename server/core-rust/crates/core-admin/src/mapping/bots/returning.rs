@@ -1,27 +1,26 @@
 use crate::import::{Error, Result};
-use core_domain::domains::bots::{Cut, ReturnLedger};
+use core_domain::{CoreError, domains::bots::Cut};
+use core_store::domains::{
+    bots::ReturnLedger,
+    identity::protection::{Action, ProtectionLog, Record, Tail, scan},
+};
 use rusqlite::{Connection, Transaction, params};
+use std::{fs::File, path::Path};
 
-/// Apply last, to a *fresh* frozen SQLite copy while both writers are fenced.
-/// A complete PG snapshot is authoritative even if it is empty. Pass a journal
-/// only after the switch controller has validated its integrity and completeness.
-/// False means the affected bots are quarantined pending reconciliation.
-/// Missing evidence or conflicting cut identities stop the switch.
+/// Apply last to a fresh frozen SQLite copy after stopping both writers.
+/// A missing or damaged log stops the switch. Pass None only if PG is
+/// unavailable. An empty, successfully read snapshot is authoritative.
 pub fn prepare_return(
     copy: &mut Connection,
     target: Cut,
     pg: Option<&ReturnLedger>,
-    journal: Option<&ReturnLedger>,
+    dir: &Path,
     now: i64,
 ) -> Result<bool> {
-    let evidence = pg.or(journal).ok_or(Error::Integrity)?;
-    if target.wid.is_nil()
-        || target.cut_id.is_nil()
-        || evidence.cut != target
-        || journal.is_some_and(|l| l.cut != target)
-    {
+    if target.wid.is_nil() || target.cut_id.is_nil() || pg.is_some_and(|l| l.cut() != target) {
         return Err(Error::Integrity);
     }
+    let records = read_retirements(dir, target)?;
     let tx = copy.transaction()?;
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='bot_return_pending')",
@@ -33,36 +32,39 @@ pub fn prepare_return(
         // Rebuild from the immutable snapshot so a rolled-back operation can be undone.
         return Err(Error::Integrity);
     }
-    if pg.is_none() && !evidence.records.is_empty() {
+    if pg.is_none() && !records.is_empty() {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS bot_return_pending(
-            cut_id TEXT,wid TEXT,epoch INTEGER,operation_id TEXT,bot_id TEXT,action TEXT,version INTEGER,
-            PRIMARY KEY(cut_id,wid,epoch,operation_id,bot_id,action,version)) STRICT;")?;
+            cut_id TEXT,wid TEXT,epoch INTEGER,event_id TEXT,operation_id TEXT,bot_id TEXT,action TEXT,version INTEGER,
+            PRIMARY KEY(cut_id,wid,epoch,event_id)) STRICT;")?;
     }
     let mut changed = false;
-    for event in &evidence.records {
-        if event.operation.is_empty()
-            || event.bot.is_empty()
-            || event.version <= 0
-            || !matches!(event.action.as_str(), "archive" | "delete" | "reset_memory")
-        {
-            return Err(Error::Integrity);
-        }
-        let id = &event.bot;
-        if pg.is_none() {
+    for event in &records {
+        let operation = event.operation_id.as_deref().ok_or(Error::Integrity)?;
+        let id = &event.object;
+        if let Some(ledger) = pg {
+            // A retry may reuse an operation ID after rollback, even for a
+            // different bot. Only the exact event proves this specific intent.
+            match ledger.operation(&event.event_id) {
+                None => continue,
+                Some(committed) if committed != operation => return Err(Error::Integrity),
+                Some(_) => {}
+            }
+        } else {
             tx.execute(
-                "INSERT INTO bot_return_pending VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                "INSERT INTO bot_return_pending VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 params![
                     target.cut_id.to_string(),
                     target.wid.to_string(),
                     target.epoch,
-                    event.operation,
+                    event.event_id,
+                    operation,
                     id,
-                    event.action,
+                    event.action.name(),
                     event.version
                 ],
             )?;
         }
-        let n = if pg.is_some() && event.action != "archive" {
+        let n = if pg.is_some() && event.action != Action::BotArchive {
             tx.execute("UPDATE bots SET status='deleted',name='已删除助手',instructions='',model_connection_id=NULL,model_id=NULL,
                 memory_epoch=memory_epoch+1,version=max(version+1,?2)
                 WHERE workspace_id='personal' AND id=?1 AND status<>'deleted'",params![id,event.version])?
@@ -85,7 +87,44 @@ pub fn prepare_return(
         return Err(Error::Integrity);
     }
     tx.commit()?;
-    Ok(pg.is_some() || evidence.records.is_empty())
+    Ok(pg.is_some() || records.is_empty())
+}
+
+fn read_retirements(dir: &Path, target: Cut) -> Result<Vec<Record>> {
+    let scope = Some(target.wid);
+    let path = ProtectionLog::path(dir, target.cut_id, scope);
+    if !dir.is_absolute()
+        || !dir.symlink_metadata()?.is_dir()
+        || !path.symlink_metadata()?.is_file()
+    {
+        return Err(Error::Integrity);
+    }
+    // Check the complete file read-only before opening the shared log. Its
+    // normal writer startup may repair a torn tail, which we must not do here.
+    let mut file = File::open(&path)?;
+    file.try_lock_shared().map_err(|_| Error::Integrity)?;
+    let mut records = Vec::new();
+    let tail = scan(&mut file, target.cut_id, |record| {
+        if record.wid != scope || record.operation_id.is_none() || record.action.edge() {
+            return Err(CoreError::Invalid);
+        }
+        if matches!(
+            record.action,
+            Action::BotDelete | Action::BotArchive | Action::BotMemoryReset
+        ) {
+            records.push(record);
+        }
+        Ok(())
+    })
+    .map_err(|_| Error::Integrity)?;
+    if tail != Tail::Complete {
+        return Err(Error::Integrity);
+    }
+    // open_existing takes an exclusive file lock, also on Windows. No writer
+    // may be active between these two checks during a fenced return.
+    drop(file);
+    ProtectionLog::open_existing(dir, target.cut_id, scope).map_err(|_| Error::Integrity)?;
+    Ok(records)
 }
 
 fn disable(tx: &Transaction<'_>, bot: &str, now: i64) -> Result<()> {
@@ -108,7 +147,12 @@ fn disable(tx: &Transaction<'_>, bot: &str, now: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_domain::domains::bots::Retirement;
+    use core_store::{
+        Store,
+        domains::identity::protection::Protection,
+        postgres::fixture::{Database, call, isolated},
+    };
+    use std::io::Write;
     use uuid::Uuid;
     fn old() -> Connection {
         let c = Connection::open_in_memory().unwrap();
@@ -136,44 +180,100 @@ mod tests {
         );
     }
 
-    #[test]
-    fn return_uses_pg_or_quarantines_without_erasing_the_frozen_content() {
+    #[tokio::test]
+    async fn return_uses_pg_or_quarantines_without_erasing_the_frozen_content() {
+        isolated(check_return).await;
+    }
+
+    async fn check_return(db: Database) {
+        let dir = std::env::temp_dir().join(format!("d06-return-{}", Uuid::new_v4()));
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).unwrap();
         let cut = Cut {
-            wid: Uuid::new_v4(),
-            cut_id: Uuid::new_v4(),
+            wid: db.wid,
+            cut_id: db.cut,
             epoch: 1,
         };
-        let empty = ReturnLedger {
-            cut,
-            records: vec![],
-        };
-        let log = ReturnLedger {
-            cut,
-            records: ["delete", "archive", "reset_memory"]
-                .into_iter()
-                .map(|s| Retirement {
-                    bot: s.into(),
-                    action: s.into(),
-                    operation: format!("op-{s}"),
-                    version: 3,
-                })
-                .collect(),
-        };
+        let path = ProtectionLog::path(&dir, db.cut, Some(db.wid));
+        let store = db.store().await;
+        let ctx = core_store::test_support::workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let empty = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_return_ledger(db.cut)
+            .await
+            .unwrap();
+        let log = ProtectionLog::open_workspace(&dir, db.cut, db.wid).unwrap();
+        // Same operation ID as the next successful request, but another event.
+        let mut rolled_back = store.write(&ctx, &fence).await.unwrap();
+        rolled_back
+            .protect_changes(
+                &log,
+                "op",
+                vec![Protection::new(Action::BotDelete, "keep", 3)],
+            )
+            .await
+            .unwrap();
+        drop(rolled_back);
+        let changes = vec![
+            Protection::new(Action::BotDelete, "delete", 3),
+            Protection::new(Action::BotArchive, "archive", 3),
+            Protection::new(Action::BotMemoryReset, "reset_memory", 3),
+            Protection::new(Action::TopicForget, "keep", 3),
+        ];
+        let tx = store.write(&ctx, &fence).await.unwrap();
+        tx.commit_protected(&log, "op", changes).await.unwrap();
+        drop(log);
+        let committed = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_return_ledger(db.cut)
+            .await
+            .unwrap();
+
         let mut copy = old();
-        assert!(prepare_return(&mut copy, cut, None, None, 5).is_err());
-        assert!(prepare_return(&mut copy, Cut { epoch: 2, ..cut }, Some(&log), None, 5).is_err());
-        assert!(prepare_return(&mut copy, cut, Some(&empty), Some(&log), 5).unwrap());
+        assert!(
+            prepare_return(
+                &mut copy,
+                Cut { epoch: 2, ..cut },
+                Some(&committed),
+                &dir,
+                5
+            )
+            .is_err()
+        );
+        assert!(prepare_return(&mut copy, cut, Some(&empty), &dir, 5).unwrap());
         check(&copy, "SELECT count(*)=4 FROM bots WHERE status='active'");
-        assert!(!prepare_return(&mut copy, cut, None, Some(&log), 5).unwrap());
+        check(&copy, "SELECT privacy_epoch=2 FROM sync_state");
+        check(&copy, "SELECT enabled=1 FROM agent_routines WHERE id='r'");
+        assert!(!prepare_return(&mut copy, cut, None, &dir, 5).unwrap());
         check(
             &copy,
-            "SELECT count(*)=3 FROM bots WHERE status='archived' AND instructions='prompt' AND name='old' AND memory_epoch=1",
+            "SELECT count(*)=4 FROM bots WHERE status='archived' AND instructions='prompt' AND name='old' AND memory_epoch=1",
         );
-        check(&copy, "SELECT count(*)=3 FROM bot_return_pending");
-        assert!(prepare_return(&mut copy, cut, Some(&empty), None, 5).is_err());
+        check(
+            &copy,
+            "SELECT count(DISTINCT event_id)=4 AND count(DISTINCT operation_id)=1 FROM bot_return_pending",
+        );
+        assert!(prepare_return(&mut copy, cut, Some(&committed), &dir, 5).is_err());
         let mut copy = old();
         for _ in 0..2 {
-            assert!(prepare_return(&mut copy, cut, Some(&log), None, 5).unwrap());
+            assert!(prepare_return(&mut copy, cut, Some(&committed), &dir, 5).unwrap());
         }
         check(
             &copy,
@@ -198,5 +298,22 @@ mod tests {
         check(&copy, "SELECT sum(enabled)=1 FROM personal_connectors");
         check(&copy, "SELECT enabled=0 FROM personal_connector_monitors");
         check(&copy, "SELECT wake_status='disabled' FROM external_bots");
+
+        // Never silently trust only PG, or truncate a torn journal on a read.
+        let mut copy = old();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0, 1])
+            .unwrap();
+        let len = path.metadata().unwrap().len();
+        assert!(prepare_return(&mut copy, cut, Some(&committed), &dir, 5).is_err());
+        assert_eq!(path.metadata().unwrap().len(), len);
+        std::fs::remove_file(&path).unwrap();
+        assert!(prepare_return(&mut copy, cut, Some(&committed), &dir, 5).is_err());
+        assert!(!path.exists());
+        check(&copy, "SELECT count(*)=4 FROM bots WHERE status='active'");
+        std::fs::remove_dir(dir).unwrap();
     }
 }

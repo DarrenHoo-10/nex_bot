@@ -80,16 +80,6 @@ CREATE TABLE app.bot_lifecycle_operations (
 );
 SELECT control.protect('app.bot_lifecycle_operations'), control.guard('app.bot_lifecycle_operations');
 
--- The journal is written before COMMIT. This row proves the commit.
-CREATE TABLE app.bot_return_evidence(
-    wid uuid REFERENCES control.workspace, operation_id text, cut_id uuid NOT NULL,
-    cut_epoch bigint NOT NULL CHECK(cut_epoch>=0), action text NOT NULL CHECK(action IN ('archive','delete','reset_memory')),
-    version bigint NOT NULL CHECK(version>0), PRIMARY KEY(wid,operation_id),
-    FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id)
-);
-SELECT control.protect('app.bot_return_evidence'),control.guard('app.bot_return_evidence');
-CREATE TRIGGER preserve_bot_return BEFORE UPDATE OR DELETE ON app.bot_return_evidence FOR EACH ROW EXECUTE FUNCTION app.immutable();
-
 CREATE TABLE app.bot_lifecycle_objects (
   wid uuid NOT NULL REFERENCES control.workspace,
   operation_id text NOT NULL,
@@ -165,7 +155,6 @@ CREATE TABLE app.bot_skills (
 );
 SELECT control.protect('app.bot_skills'), control.guard('app.bot_skills');
 
-CREATE INDEX bot_return_cut ON app.bot_return_evidence(wid,cut_id,cut_epoch);
 CREATE INDEX bot_object_waiters ON app.bot_lifecycle_objects(wid,object_key,operation_id);
 CREATE INDEX bot_objects_due ON app.bot_lifecycle_objects(wid,enqueue_at,operation_id,object_key) WHERE enqueue_at IS NOT NULL;
 CREATE INDEX bot_projects_bot ON app.bot_projects(wid,bot_id);

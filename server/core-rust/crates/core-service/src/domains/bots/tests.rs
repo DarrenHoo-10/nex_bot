@@ -140,8 +140,7 @@ struct Partners {
     probes: AtomicUsize,
     confirmed: std::sync::atomic::AtomicBool,
     present: std::sync::atomic::AtomicBool,
-    journal: std::sync::Mutex<Vec<(Cut, Retirement)>>,
-    fail_append: std::sync::atomic::AtomicBool,
+    journal: Option<TestJournal>,
     stages: AtomicUsize,
     attachments: AtomicUsize,
     pending: AtomicUsize,
@@ -218,15 +217,6 @@ impl Cleaner<PgWrite> for Partners {
     }
 }
 impl Links<PgWrite> for Partners {
-    fn protect(&self, cut: Cut, event: Retirement) -> Pending<'_, ()> {
-        Box::pin(async move {
-            if self.fail_append.load(Ordering::Relaxed) {
-                return Err(CoreError::Busy);
-            }
-            self.journal.lock().unwrap().push((cut, event));
-            Ok(())
-        })
-    }
     fn authorize<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -290,10 +280,41 @@ impl Objects for Partners {
         })
     }
 }
+struct TestJournal(std::path::PathBuf);
+
+impl TestJournal {
+    fn open(db: &Database) -> (Self, ProtectionLog) {
+        let dir = std::env::temp_dir().join(format!("d06-bots-{}", Uuid::new_v4()));
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).unwrap();
+        let log = ProtectionLog::open_workspace(&dir, db.cut, db.wid).unwrap();
+        (Self(ProtectionLog::path(&dir, db.cut, Some(db.wid))), log)
+    }
+}
+
+impl Drop for TestJournal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
 async fn state(db: &Database) -> (AppState, WorkspaceContext, WriteFence, Arc<Partners>) {
     let (state, ctx, fence) = fixture(db).await;
-    let links = Arc::new(Partners::default());
+    let (journal, protection) = TestJournal::open(db);
+    let links = Arc::new(Partners {
+        journal: Some(journal),
+        ..Default::default()
+    });
     let state = state.with_service(Bots {
+        protection,
         cipher: Arc::new(WorkspaceCipher::from_root(&[7; 32], None).unwrap()),
         links: links.clone(),
         reads: links.clone(),
@@ -584,6 +605,7 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
         assert!(
             tx.execute_bot(
                 partners.as_ref(),
+                &state.service::<Bots>().unwrap().protection,
                 "old",
                 old["previewId"].as_str().unwrap(),
                 None
@@ -602,6 +624,7 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
             Arc::new(Auth(db.wid)),
         )
         .with_service(Bots {
+            protection: state.service::<Bots>().unwrap().protection.clone(),
             cipher: Arc::new(WorkspaceCipher::from_root(&[7; 32], None).unwrap()),
             links: partners.clone(),
             reads: partners.clone(),
@@ -960,7 +983,7 @@ async fn scope_writers_share_the_bot_but_retirement_fences_children() {
         assert_eq!(revision,2);
         let ticket=preview(&app,&bot,"delete").await;
         let mut retire=state.store().unwrap().write(&ctx,&fence).await.unwrap();
-        retire.execute_bot(partners.as_ref(),"retire",ticket["previewId"].as_str().unwrap(),None).await.unwrap();
+        retire.execute_bot(partners.as_ref(),&state.service::<Bots>().unwrap().protection,"retire",ticket["previewId"].as_str().unwrap(),None).await.unwrap();
         let mut late=writer().await;
         sqlx::query("SET LOCAL lock_timeout='150ms'").execute(&mut *late).await.unwrap();
         // No FK change, so only the scope trigger can enforce this barrier.
@@ -1234,26 +1257,36 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
         let store = state.store().unwrap();
         let id = create(&app, "one").await;
         let ticket = preview(&app, &id, "delete").await;
-        partners.fail_append.store(true, Ordering::Relaxed);
+        let service = state.service::<Bots>().unwrap();
+        service.protection.fail_once();
         assert_eq!(execute(&app, &ticket, "op-delete").await.0, 503);
-        partners.fail_append.store(false, Ordering::Relaxed);
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.archive_bot(partners.as_ref(), &id, &json!({"version":1}), "disk-only")
-            .await
-            .unwrap();
-        drop(tx); // Disk succeeded, transaction did not.
-        assert_eq!(partners.journal.lock().unwrap().len(), 1);
-        assert!(
-            store
-                .read(&ctx)
-                .await
-                .unwrap()
-                .bot_return_ledger(db.cut)
-                .await
-                .unwrap()
-                .records
-                .is_empty()
+        // Even a caller that ignores the failed sync cannot commit the archive.
+        let mut ignored = store.write(&ctx, &fence).await.unwrap();
+        service.protection.fail_once();
+        assert_eq!(
+            ignored
+                .archive_bot(
+                    partners.as_ref(),
+                    &service.protection,
+                    &id,
+                    &json!({"version":1}),
+                    "no-sync"
+                )
+                .await,
+            Err(CoreError::Busy)
         );
+        assert!(ignored.commit().await.is_err());
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.archive_bot(
+            partners.as_ref(),
+            &service.protection,
+            &id,
+            &json!({"version":1}),
+            "disk-only",
+        )
+        .await
+        .unwrap();
+        drop(tx); // Disk succeeded, transaction did not.
         for _ in 0..2 {
             assert_eq!(execute(&app, &ticket, "op-delete").await.0, 202);
         }
@@ -1280,25 +1313,50 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
             .await
             .unwrap();
         assert_eq!(
-            ledger.cut,
+            ledger.cut(),
             Cut {
                 wid: db.wid,
                 cut_id: db.cut,
                 epoch: ctx.cut_epoch()
             }
         );
-        assert_eq!(ledger.records.len(), 3);
-        let journal = partners.journal.lock().unwrap();
-        assert_eq!(journal.len(), 4);
+        // The Windows journal lock must be released before a read-only scan.
+        drop(service);
+        drop(app);
+        drop(state);
+        use core_store::domains::identity::protection::{Action as Protected, Tail, scan};
+        let mut file = std::fs::File::open(&partners.journal.as_ref().unwrap().0).unwrap();
+        let mut records = Vec::new();
+        assert_eq!(
+            scan(&mut file, db.cut, |event| {
+                records.push(event);
+                Ok(())
+            })
+            .unwrap(),
+            Tail::Complete
+        );
+        assert_eq!(records.len(), 4);
+        let aborted = records
+            .iter()
+            .find(|e| e.operation_id.as_deref() == Some("disk-only"))
+            .unwrap();
+        assert_eq!(ledger.operation(&aborted.event_id), None);
         for (id, action) in [
-            (id, "delete"),
-            (reset, "reset_memory"),
-            (archived, "archive"),
+            (id, Protected::BotDelete),
+            (reset, Protected::BotMemoryReset),
+            (archived, Protected::BotArchive),
         ] {
-            let entry = ledger.records.iter().find(|v| v.bot == id).unwrap();
-            assert_eq!(entry.action, action);
+            let entry = records
+                .iter()
+                .find(|v| v.object == id && v.action == action)
+                .unwrap();
+            assert_eq!(entry.wid, Some(db.wid));
             assert_eq!(entry.version, 2);
-            assert!(journal.contains(&(ledger.cut, entry.clone())));
+            assert_eq!(
+                ledger.operation(&entry.event_id),
+                entry.operation_id.as_deref()
+            );
+            assert!(entry.operation_id.is_some());
         }
     })
     .await;

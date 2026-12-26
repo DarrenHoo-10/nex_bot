@@ -17,6 +17,7 @@ use core_domain::{
 use core_store::{
     Store, WriteTx,
     domains::bots::{Cleaners, PreparedAvatar, SWEEP},
+    domains::identity::protection::ProtectionLog,
     postgres::{PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
@@ -26,6 +27,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 pub struct Bots {
+    /// Share the workspace writer opened once with ProtectionLog::open_workspace.
+    pub protection: ProtectionLog,
     pub cipher: Arc<WorkspaceCipher>,
     pub links: Arc<dyn Links<PgWrite>>,
     pub reads: Arc<dyn ReadLinks<PgRead>>,
@@ -289,7 +292,9 @@ async fn command(
         Action::Execute => {
             let request = text(&data["requestId"], 100)?;
             let preview = text(&data["previewId"], 100)?;
-            let status = tx.execute_bot(hooks, request, preview, None).await?;
+            let status = tx
+                .execute_bot(hooks, &service.protection, request, preview, None)
+                .await?;
             legacy(LegacyResponse {
                 status: 202,
                 body: json!(status),
@@ -302,11 +307,23 @@ async fn command(
                     Some(v) => text(v, 100)?.to_owned(),
                     None => Uuid::new_v4().to_string(),
                 };
-                tx.execute_bot(hooks, &request, text(ticket, 100)?, Some(id))
-                    .await?;
+                tx.execute_bot(
+                    hooks,
+                    &service.protection,
+                    &request,
+                    text(ticket, 100)?,
+                    Some(id),
+                )
+                .await?;
             } else {
-                tx.archive_bot(hooks, id, data, &Uuid::new_v4().to_string())
-                    .await?;
+                tx.archive_bot(
+                    hooks,
+                    &service.protection,
+                    id,
+                    data,
+                    &Uuid::new_v4().to_string(),
+                )
+                .await?;
             }
             ok(json!({"ok":true}))
         }

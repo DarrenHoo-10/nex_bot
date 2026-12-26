@@ -304,9 +304,6 @@ pub trait ReadLinks<R>: AttachmentStatus<R> {
     ) -> Pending<'a, Access>;
 }
 pub trait Links<W>: AttachmentStatus<W> {
-    /// This local hook must sync the shared protection journal before
-    /// returning. It cannot commit the PgWrite or call a network peer.
-    fn protect(&self, cut: Cut, event: Retirement) -> Pending<'_, ()>;
     fn authorize<'a>(
         &'a self,
         tx: &'a mut W,
@@ -368,22 +365,11 @@ pub fn policy(data: &Value) -> Result<Value> {
     Ok(json!({"tools":tools}))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Retirement {
-    pub operation: String,
-    pub bot: String,
-    pub action: String,
-    pub version: i64,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cut {
     pub wid: uuid::Uuid,
     pub cut_id: uuid::Uuid,
     pub epoch: u64,
-}
-pub struct ReturnLedger {
-    pub cut: Cut,
-    pub records: Vec<Retirement>,
 }
 
 #[cfg(test)]

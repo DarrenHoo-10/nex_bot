@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::identity::protection::{Action as ProtectionAction, Protection, ProtectionLog};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Construct at startup. Every phase is mandatory even when its tables are
@@ -146,6 +147,7 @@ impl PgWrite {
     pub async fn archive_bot(
         &mut self,
         links: &Ports,
+        log: &ProtectionLog,
         id: &str,
         data: &Value,
         operation: &str,
@@ -170,40 +172,35 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         self.archive_locked(links, &bot).await?;
-        self.protect_retirement(links, &bot, operation, "archive")
+        self.protect_retirement(log, &bot, operation, "archive")
             .await
     }
+    // Last operation before commit on both retirement paths. The shared
+    // journal seals the event in this same transaction after syncing the file.
     async fn protect_retirement(
         &mut self,
-        links: &Ports,
+        log: &ProtectionLog,
         bot: &Profile,
         operation: &str,
         action: &str,
     ) -> Result<()> {
-        let cut = Cut {
-            wid: self.context().wid(),
-            cut_id: self.fence().cut_id(),
-            epoch: self.context().cut_epoch(),
+        let kind = match action {
+            "archive" => ProtectionAction::BotArchive,
+            "delete" => ProtectionAction::BotDelete,
+            "reset_memory" => ProtectionAction::BotMemoryReset,
+            _ => return Err(CoreError::Invalid),
         };
-        let event = Retirement {
-            operation: operation.into(),
-            bot: bot.id.clone(),
-            action: action.into(),
-            version: bot.version.checked_add(1).ok_or(CoreError::Invalid)?,
-        };
-        sqlx::query(
-            "INSERT INTO app.bot_return_evidence(wid,operation_id,cut_id,cut_epoch,action,version)
-            VALUES(app.current_wid(),$1,$2,$3,$4,$5)",
+        let version = bot
+            .version
+            .checked_add(1)
+            .filter(|v| *v >= 1)
+            .ok_or(CoreError::Invalid)?;
+        self.protect_changes(
+            log,
+            operation,
+            vec![Protection::new(kind, &bot.id, version)],
         )
-        .bind(operation)
-        .bind(cut.cut_id)
-        .bind(i64::try_from(cut.epoch).map_err(|_| CoreError::Invalid)?)
-        .bind(action)
-        .bind(event.version)
-        .execute(self.connection())
         .await
-        .map_err(db_error)?;
-        links.protect(cut, event).await
     }
     async fn archive_locked(&mut self, links: &Ports, bot: &Profile) -> Result<()> {
         links.update(self, &bot.id, Update::Archive).await?;
@@ -220,6 +217,7 @@ impl PgWrite {
     pub async fn execute_bot(
         &mut self,
         links: &Ports,
+        log: &ProtectionLog,
         request: &str,
         ticket: &str,
         archive_id: Option<&str>,
@@ -320,8 +318,7 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         let result = self.bot_operation(request, links).await?;
-        self.protect_retirement(links, &bot, request, &action)
-            .await?;
+        self.protect_retirement(log, &bot, request, &action).await?;
         Ok(result)
     }
     async fn replace_bot(&mut self, links: &Ports, old: &Profile) -> Result<String> {
@@ -539,20 +536,38 @@ impl<M: Send> PgTx<M> {
     }
 }
 
+/// A complete snapshot of sealed events. An empty snapshot is distinct
+/// from an unavailable database. It never supplies the bot or the action.
+pub struct ReturnLedger {
+    cut: Cut,
+    events: BTreeMap<String, String>,
+}
+impl ReturnLedger {
+    pub fn cut(&self) -> Cut {
+        self.cut
+    }
+    pub fn operation(&self, event_id: &str) -> Option<&str> {
+        self.events.get(event_id).map(String::as_str)
+    }
+}
 impl crate::postgres::PgRead {
-    /// The snapshot excludes disk appends from rolled-back operations.
     pub async fn bot_return_ledger(&mut self, cut_id: Uuid) -> Result<ReturnLedger> {
         let cut = Cut {
             wid: self.context().wid(),
             cut_id,
             epoch: self.context().cut_epoch(),
         };
-        let records=sqlx::query_as::<_,(String,String,String,i64)>("SELECT e.operation_id,o.bot_id,e.action,e.version
-            FROM app.bot_return_evidence e JOIN app.bot_lifecycle_operations o ON (e.wid,e.operation_id)=(o.wid,o.id)
-            WHERE e.wid=app.current_wid() AND e.cut_id=$1 AND e.cut_epoch=$2 ORDER BY o.created_at,o.id")
-            .bind(cut.cut_id).bind(i64::try_from(cut.epoch).map_err(|_|CoreError::Invalid)?)
-            .fetch_all(self.connection()).await.map_err(db_error)?
-            .into_iter().map(|(operation,bot,action,version)|Retirement{operation,bot,action,version}).collect();
-        Ok(ReturnLedger { cut, records })
+        let events = sqlx::query_as::<_, (String, String)>(
+            "SELECT event_id,operation_id FROM app.protection_commit
+             WHERE wid=app.current_wid() AND cut_id=$1 AND sealed",
+        )
+        .bind(cut_id)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(ReturnLedger {
+            cut,
+            events: events.into_iter().collect(),
+        })
     }
 }

@@ -1,7 +1,7 @@
 //! D06. Cross-domain writers take the workflow lock before locking the
 //! bot row. A lifecycle ticket is checked under that same row lock.
 mod lifecycle;
-pub use lifecycle::{Cleaners, PreviewHistory, Work};
+pub use lifecycle::{Cleaners, PreviewHistory, ReturnLedger, Work};
 mod objects;
 mod profile;
 pub use profile::PreparedAvatar;
