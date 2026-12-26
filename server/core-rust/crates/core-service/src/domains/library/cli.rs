@@ -14,8 +14,19 @@ fn compact(v: &mut Value, names: &[&str], cap: usize, flag: &str) {
     }
     v[flag] = json!(truncated)
 }
-fn done(text: String, data: Value) -> Value {
-    json!({"ok":true,"text":text,"data":data})
+fn done(text: String, data: Value) -> CommandReply {
+    CommandReply {
+        ok: true,
+        text: Some(text),
+        data,
+        error: None,
+    }
+}
+fn book_snapshot(book: &Book) -> String {
+    let mut ids = book.pages.iter().map(|p| &p.id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    // Keep the opaque confirmation bounded even for a ten-thousand-page book.
+    json!({"kind":"book","pageIdsHash":hash(&json!(ids).to_string())}).to_string()
 }
 fn snapshot(b: &Book, key: &str) -> Result<Preview> {
     if b.scope != "workspace" {
@@ -25,8 +36,9 @@ fn snapshot(b: &Book, key: &str) -> Result<Preview> {
         ));
     }
     if !b.legacy && key.is_empty() {
-        let names = b
-            .pages
+        let mut sample_pages = b.pages.iter().collect::<Vec<_>>();
+        sample_pages.sort_unstable_by_key(|p| (p.page_order, &p.id));
+        let names = sample_pages
             .iter()
             .take(5)
             .map(|p| p.title.as_str())
@@ -39,6 +51,7 @@ fn snapshot(b: &Book, key: &str) -> Result<Preview> {
         };
         Ok(Preview {
             id: b.id.clone(),
+            snapshot: Some(book_snapshot(b)),
             version: b.version,
             summary: format!("删除知识库「{}」", b.title),
             detail: format!(
@@ -56,6 +69,7 @@ fn snapshot(b: &Book, key: &str) -> Result<Preview> {
             .map_or_else(|| units(&p.content), |c| c.units);
         Ok(Preview {
             id: p.id.clone(),
+            snapshot: None,
             version: p.version,
             summary: format!("删除知识库页面「{}」", p.title),
             detail: format!(
@@ -71,12 +85,18 @@ fn int(v: &Value, name: &str) -> Result<Option<i64>> {
     }
     v.as_f64()
         .or_else(|| {
-            let raw = v.as_str()?.trim();
+            // ECMAScript trim includes the BOM and excludes NEL.
+            let raw = v
+                .as_str()?
+                .trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()));
             if raw.is_empty() {
                 return Some(0.0);
             }
             for (prefix, base) in [("0x", 16), ("0b", 2), ("0o", 8)] {
                 if let Some(digits) = raw.to_lowercase().strip_prefix(prefix) {
+                    if digits.starts_with('+') {
+                        return None;
+                    }
                     return u64::from_str_radix(digits, base).ok().map(|v| v as f64);
                 }
             }
@@ -86,6 +106,14 @@ fn int(v: &Value, name: &str) -> Result<Option<i64>> {
         .map(|n| n as i64)
         .map(Some)
         .ok_or_else(|| error(400, format!("参数 {name} 必须为整数")))
+}
+fn version(args: &Value) -> Result<Option<i64>> {
+    int(
+        args.get("expectedVersion")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&args["version"]),
+        "version",
+    )
 }
 pub(super) fn validate(command: &str, args: &Value) -> Result<()> {
     let key = string(&args["book"]).trim();
@@ -118,22 +146,24 @@ pub(super) fn validate(command: &str, args: &Value) -> Result<()> {
     if let Some(usage) = usage {
         return Err(error(400, format!("用法: nex kb {usage}")));
     }
+    if command == "delete" {
+        version(args)?;
+    }
     Ok(())
 }
 pub(super) fn preview(inv: &Inventory, args: &Value) -> Result<Preview> {
     let key = string(&args["book"]).trim();
     let b = find_book(&inv.books, key, "")?
         .ok_or_else(|| error(400, format!("未找到知识库「{key}」")))?;
-    if inv.source.hidden_books.contains(&b.id) {
-        return Err(edit::stale());
-    }
     let target = snapshot(b, string(&args["page"]).trim())?;
-    if let Some(expected) = int(
-        args.get("expectedVersion")
-            .filter(|v| !v.is_null())
-            .unwrap_or(&args["version"]),
-        "version",
-    )? && expected != target.version
+    if target.snapshot.is_some() && inv.source.hidden_books.contains(&b.id) {
+        return Err(error(
+            409,
+            "该知识库存在待删除复核中的页面，请在复核完成后再执行整书删除",
+        ));
+    }
+    if let Some(expected) = version(args)?
+        && expected != target.version
     {
         return Err(error(
             409,
@@ -149,7 +179,7 @@ pub(super) async fn query(
     ctx: &WorkspaceContext,
     command: &str,
     args: &Value,
-) -> Result<Recorded> {
+) -> Result<CommandReply> {
     let key = string(&args["book"]).trim();
     let page = string(&args["page"]).trim();
     let query = string(&args["query"]).trim();
@@ -173,17 +203,14 @@ pub(super) async fn query(
         let total = books.len();
         books.truncate(250);
         if books.is_empty() {
-            return Recorded::capture(
-                &inv.books,
-                done(
-                    if q.is_empty() {
-                        "书架上暂无知识库文档。".into()
-                    } else {
-                        format!("没有匹配「{query}」的知识库。")
-                    },
-                    json!({"books":[]}),
-                ),
-            );
+            return Ok(done(
+                if q.is_empty() {
+                    "书架上暂无知识库文档。".into()
+                } else {
+                    format!("没有匹配「{query}」的知识库。")
+                },
+                json!({"books":[]}),
+            ));
         }
         let mut lines = books
             .iter()
@@ -202,13 +229,10 @@ pub(super) async fn query(
         if total > 250 {
             lines.push(format!("（仅显示前 250 / {total} 本）"))
         }
-        return Recorded::capture(
-            &inv.books,
-            done(
-                lines.join("\n"),
-                json!({"books":books,"total":total,"truncated":total>250}),
-            ),
-        );
+        return Ok(done(
+            lines.join("\n"),
+            json!({"books":books,"total":total,"truncated":total>250}),
+        ));
     }
     if command == "search" {
         if query.is_empty() {
@@ -223,9 +247,6 @@ pub(super) async fn query(
                 int(&args["limit"], "limit")?.unwrap_or(8).clamp(1, 30) as usize,
             )
             .await?;
-        let mut tx = state.store()?.read(ctx).await?;
-        let headers = svc.reader.catalog(&mut tx).await?;
-        let inv = tx.library_inventory(headers, &svc.cipher).await?;
         let lines = array(&result["hits"])
             .iter()
             .enumerate()
@@ -243,17 +264,14 @@ pub(super) async fn query(
                 )
             })
             .collect::<Vec<_>>();
-        return Recorded::capture(
-            &inv.books,
-            done(
-                if lines.is_empty() {
-                    format!("知识库中未找到与「{query}」相关的内容。")
-                } else {
-                    lines.join("\n")
-                },
-                result,
-            ),
-        );
+        return Ok(done(
+            if lines.is_empty() {
+                format!("知识库中未找到与「{query}」相关的内容。")
+            } else {
+                lines.join("\n")
+            },
+            result,
+        ));
     }
     if matches!(command, "toc" | "links" | "read") {
         let mut tx = state.store()?.read(ctx).await?;
@@ -309,10 +327,9 @@ pub(super) async fn query(
                 80,
                 "linksTruncated",
             );
-            return Recorded::capture(&inv.books, done(lines.join("\n"), json!({"page":value})));
+            return Ok(done(lines.join("\n"), json!({"page":value})));
         }
-        let response = toc_response(b.toc(), command == "links");
-        return Recorded::capture(&inv.books, response);
+        return Ok(toc_response(b.toc(), command == "links"));
     }
     Err(CoreError::Invalid)
 }
@@ -364,44 +381,93 @@ pub(super) async fn mutate(
     {
         body["order"] = json!(n)
     }
-    if matches!(command, "update" | "delete")
-        && let Some(n) = int(
-            args.get("expectedVersion")
-                .filter(|v| !v.is_null())
-                .unwrap_or(&args["version"]),
-            "version",
-        )?
+    if command == "update"
+        && let Some(n) = version(args)?
     {
         body["expectedVersion"] = json!(n)
     }
-    let source = svc.memory.snapshot(tx).await?;
+    let deletion = if command == "delete" {
+        let approval = approved.ok_or_else(|| error(403, "用户拒绝或删除审批超时，未执行删除"))?;
+        let whole = approval.snapshot.is_some();
+        if whole {
+            tx.library_lock_delete_book(approval.id).await?;
+        }
+        svc.memory
+            .lock_delete_target(tx, approval.id, whole)
+            .await?;
+        Some(approval)
+    } else {
+        None
+    };
+    // A whole-book delete only needs authorized row identities and
+    // versions. Never read every page body while holding the parent lock.
+    let source = if deletion.is_some_and(|a| a.snapshot.is_some()) {
+        svc.memory.catalog(tx).await?
+    } else {
+        svc.memory.snapshot(tx).await?
+    };
     let current = tx.library_inventory(source, &svc.cipher).await?;
     let mut deleted = None;
-    if command == "delete" {
-        let approval = approved.ok_or_else(|| error(403, "用户拒绝或删除审批超时，未执行删除"))?;
-        let target = preview(&current, args)?;
-        if approval.id != target.id || approval.version != target.version {
+    if let Some(approval) = deletion {
+        // Resolve the original arguments against the locked snapshot. Never
+        // allow a rebound slug or a change of target kind to authorize a delete.
+        let changed = || {
+            error(
+                409,
+                if approval.snapshot.is_some() {
+                    "审批期间知识库已发生变化，已中止删除，请重新发起确认"
+                } else {
+                    "审批期间页面版本已发生变化，已中止删除，请重新发起确认"
+                },
+            )
+        };
+        let b = find_book(&current.books, key, "")?.ok_or_else(changed)?;
+        let whole = !b.legacy && page.is_empty();
+        if whole != approval.snapshot.is_some() {
             return Err(error(
                 409,
-                "审批期间页面版本已发生变化，已中止删除，请重新发起确认",
+                "审批期间文档结构已发生变化（例如已升级为多页知识库），已中止删除，请重新发起确认",
             ));
         }
-        // Resolve the exact authorized row once, then use IDs even when the
-        // original request used an ambiguous title or a mutable slug.
-        let b = find_book(&current.books, key, "")?.ok_or_else(edit::stale)?;
-        let whole = !b.legacy && page.is_empty();
-        let title = if whole {
-            b.title.clone()
+        if b.scope != "workspace" {
+            return Err(error(
+                403,
+                "当前入口仅允许删除工作区共享知识库（scope=workspace）",
+            ));
+        }
+        let (id, live_version, title) = if whole {
+            (&b.id, b.version, &b.title)
         } else {
-            b.pages[b.resolve(page, false)?].title.clone()
+            let p = &b.pages[b.resolve(page, false).map_err(|_| changed())?];
+            (&p.id, p.version, &p.title)
         };
+        if id != approval.id
+            || live_version != approval.version
+            || version(args)?.is_some_and(|v| v != approval.version)
+        {
+            return Err(changed());
+        }
+        if whole && current.source.hidden_books.contains(&b.id) {
+            return Err(error(
+                409,
+                "该知识库存在待删除复核中的页面，已中止整书删除，请在复核完成后重试",
+            ));
+        }
+        if let Some(snapshot) = approval.snapshot
+            && snapshot != book_snapshot(b)
+        {
+            return Err(error(
+                409,
+                "审批期间知识库页面清单已变化，已中止删除，请重新发起确认",
+            ));
+        }
         body["book"] = json!(b.id);
         body["targetKind"] = json!(if b.legacy { "legacy_doc" } else { "book" });
         if !whole {
-            body["page"] = json!(target.id)
+            body["page"] = json!(approval.id)
         }
-        body["expectedVersion"] = json!(target.version);
-        deleted = Some(title);
+        body["expectedVersion"] = json!(approval.version);
+        deleted = Some(title.clone());
     }
     let actor = format!("cli-session:{session}");
     let result = tx
@@ -482,10 +548,10 @@ pub(super) async fn mutate(
             .iter()
             .map(|w| format!("提示: {}", string(w))),
     );
-    Recorded::capture(std::slice::from_ref(&b), done(lines.join("\n"), data))
+    Recorded::capture(&b, done(lines.join("\n"), data))
 }
 
-pub(super) fn toc_response(mut toc: Value, links: bool) -> Value {
+pub(super) fn toc_response(mut toc: Value, links: bool) -> CommandReply {
     let b = &toc["book"];
     let pages = array(&toc["pages"]);
     let orphans = array(&toc["orphanSlugs"]);

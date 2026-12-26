@@ -116,6 +116,7 @@ struct Memory(
     Arc<std::sync::Mutex<Vec<(String, Page)>>>,
     Arc<std::sync::Mutex<Vec<Value>>>,
     Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
 impl Policy for Memory {
     fn sensitive_words(&self, s: &str) -> Vec<String> {
@@ -207,6 +208,10 @@ impl<T: Send> Sources<T> for Memory {
     }
 }
 impl MemoryWrite<PgWrite> for Memory {
+    fn lock_delete_target<'a>(&'a self, tx: &'a mut PgWrite, _: &'a str, _: bool) -> Reply<'a, ()> {
+        // Fixture membership changes use the same workspace workflow lock.
+        Box::pin(async move { tx.lock_workflow().await })
+    }
     fn automatic_body<'a>(
         &'a self,
         _: &'a mut PgWrite,
@@ -230,6 +235,9 @@ impl MemoryWrite<PgWrite> for Memory {
                     book,
                     previous,
                 } => {
+                    if self.3.swap(false, Ordering::SeqCst) {
+                        return Err(CoreError::Busy);
+                    }
                     if let Some((_, old)) = docs.iter_mut().find(|(_, p)| p.id == page.id) {
                         if Some(old.version) != previous {
                             return Err(CoreError::Conflict);
@@ -627,9 +635,29 @@ async fn trusted(wid: Uuid, method: &str, path: &'static str) -> WorkspaceContex
         .await
         .unwrap()
 }
+// D24 is not in this baseline. Use a real transaction-bound delivery receipt
+// in the fixture so a rollback or takeover exercises PostgreSQL semantics.
+struct Dispatch(Option<&'static str>);
+impl CommandAcceptance<PgWrite> for Dispatch {
+    fn cli_accept_command<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        receipt: &'a str,
+    ) -> Reply<'a, Option<String>> {
+        use core_store::events::RequestHash;
+        Box::pin(tx.accept_delivery(
+            "d24-fixture",
+            self.0.unwrap_or(receipt),
+            RequestHash::of(b"fixture"),
+            receipt,
+        ))
+    }
+}
+
 fn command<'a>(wire_name: &'a str, receipt: &'a str, args: &'a Value) -> CommandRequest<'a> {
     CommandRequest {
         wire_name,
+        acceptance: &Dispatch(None),
         receipt,
         args,
         session: "device:e:s",
@@ -642,6 +670,7 @@ fn approved<'a>(req: CommandRequest<'a>, preview: &'a Preview) -> CommandRequest
         approved: Some(Approval {
             id: &preview.id,
             version: preview.version,
+            snapshot: preview.snapshot.as_deref(),
         }),
         ..req
     }
@@ -699,8 +728,8 @@ async fn organizer_recovery_and_cli_confirmation() {
             .execute(&state, &device, &fence, read_req)
             .await
             .unwrap();
-        assert_eq!(read["data"]["page"]["title"], "有效事项", "{read}");
-        assert!(string(&read["text"]).contains("采用试验数据"));
+        assert_eq!(read.data["page"]["title"], "有效事项", "{read:?}");
+        assert!(read.text.as_deref().unwrap().contains("采用试验数据"));
         let denied = Commands
             .execute(
                 &state,
@@ -713,7 +742,7 @@ async fn organizer_recovery_and_cli_confirmation() {
             )
             .await
             .unwrap();
-        assert_eq!(denied["ok"], false);
+        assert!(!denied.ok);
         let search = Commands
             .execute(
                 &state,
@@ -723,7 +752,7 @@ async fn organizer_recovery_and_cli_confirmation() {
             )
             .await
             .unwrap();
-        assert_eq!(search["data"]["hits"][0]["pageSlug"], "valid");
+        assert_eq!(search.data["hits"][0]["pageSlug"], "valid");
         let delete = command("kb.delete", "delete", &page);
         let pending = Commands.preview(&state, &device, delete).await.unwrap();
         assert_eq!(pending.version, 1);
@@ -740,20 +769,20 @@ async fn organizer_recovery_and_cli_confirmation() {
             )
             .await
             .unwrap();
-        assert_eq!(update["ok"], true, "{update}");
+        assert!(update.ok, "{update:?}");
         let conflict = Commands
             .execute(&state, &device, &fence, approved(delete, &pending))
             .await
             .unwrap();
-        assert_eq!(conflict["ok"], false);
+        assert!(!conflict.ok);
         let pending = Commands.preview(&state, &device, delete).await.unwrap();
         let removed = Commands
             .execute(&state, &device, &fence, approved(delete, &pending))
             .await
             .unwrap();
-        assert_eq!(removed["data"]["deleted"], true, "{removed}");
+        assert_eq!(removed.data["deleted"], true, "{removed:?}");
         let created=Commands.execute(&state,&device,&fence,command("kb.create","create",&json!({"book":"matters-repo","title":"示例","content":"撤回测试","slug":"withdraw"}))).await.unwrap();
-        assert_eq!(created["ok"], true, "{created}");
+        assert!(created.ok, "{created:?}");
         let hits = Commands
             .execute(
                 &state,
@@ -763,7 +792,7 @@ async fn organizer_recovery_and_cli_confirmation() {
             )
             .await
             .unwrap();
-        assert_eq!(hits["data"]["hits"], json!([]), "{hits}");
+        assert_eq!(hits.data["hits"], json!([]), "{hits:?}");
         assert!(
             !m.0.lock()
                 .unwrap()
@@ -786,10 +815,10 @@ fn legacy_cli_labels_and_truncation() {
         "orphanSlugs":(0..253).map(|i|format!("x{i}")).collect::<Vec<_>>()});
     for command in ["toc", "links"] {
         let res = cli::toc_response(toc.clone(), command == "links");
-        let t = &res["data"]["toc"];
+        let t = &res.data["toc"];
         assert_eq!(
             json!([
-                hash(string(&res["text"])),
+                hash(res.text.as_deref().unwrap()),
                 t["pagesTotal"],
                 t["brokenLinksTotal"],
                 array(&t["orphanSlugs"]).len(),

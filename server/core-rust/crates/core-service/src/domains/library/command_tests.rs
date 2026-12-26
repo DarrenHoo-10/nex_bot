@@ -34,6 +34,17 @@ async fn setup(db: &Database) -> (AppState, Memory, WorkspaceContext, WriteFence
     let m = Memory::default();
     (app(db.wid, store, &m), m, ctx, fence)
 }
+async fn counts(db: &Database) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM app.inbound_receipt WHERE wid=$1 AND source='d24-fixture'),
+                (SELECT count(*) FROM app.library_command_receipts WHERE wid=$1),
+                (SELECT count(*) FROM app.library_command_results WHERE wid=$1)",
+    )
+    .bind(db.wid)
+    .fetch_one(&db.admin)
+    .await
+    .unwrap()
+}
 fn old() -> Value {
     // Generated from parseNexKbArgs and handleKb on origin/dev a71917ef.
     serde_json::from_str(include_str!("../../../../../fixtures/D26/kb-expected.json")).unwrap()
@@ -42,43 +53,52 @@ fn old() -> Value {
 #[tokio::test]
 async fn legacy_wire_names_usage_and_read_commands() {
     isolated(|db| async move {
-        let (state, _, ctx, fence) = setup(&db).await;
+        let (state, memory, ctx, fence) = setup(&db).await;
         for v in array(&old()["examples"]) {
             let name = format!("kb.{}", string(&v[0]));
             let args = json!({});
             let req = command(&name, &name, &args);
             let result = Commands.execute(&state, &ctx, &fence, req).await.unwrap();
-            assert_eq!(result, v[2], "{name}")
+            assert_eq!(json!(result), v[2], "{name}")
         }
         let book = json!({"title":"合成书","slug":"demo","body":"目录"});
         let new = command("kb.create-book", "new", &book);
         assert!(Commands.preview(&state, &ctx, new).await.is_err());
         let created = Commands.execute(&state, &ctx, &fence, new).await.unwrap();
-        assert_eq!(created["text"], "已创建知识库「合成书」 (demo)");
+        assert_eq!(
+            created.text.as_deref().unwrap(),
+            "已创建知识库「合成书」 (demo)"
+        );
         assert_eq!(Commands.replay(&state, &ctx, new).await.unwrap(), created);
         let add = json!({"title":"示例","slug":"test","book":"demo","body":"正文 [[index]]"});
         let created = Commands
             .execute(&state, &ctx, &fence, command("kb.add", "add", &add))
             .await
             .unwrap();
-        assert_eq!(created["data"]["page"]["version"], 1);
+        assert_eq!(created.data["page"]["version"], 1);
+        let shadow = db.shadow_store().await;
+        assert!(matches!(
+            ctx.claim(&shadow, &call()).await,
+            Err(CoreError::Forbidden)
+        ));
+        let reader = app(db.wid, shadow, &memory);
         let page = json!({"book":"demo","page":"test"});
         let read = Commands
-            .execute(&state, &ctx, &fence, command("kb.read", "read", &page))
+            .execute(&reader, &ctx, None, command("kb.read", "read", &page))
             .await
             .unwrap();
-        assert_eq!(read["data"]["page"]["content"], "正文 [[index]]");
+        assert_eq!(read.data["page"]["content"], "正文 [[index]]");
         for alias in ["kb.get", "kb.show"] {
             assert_eq!(
                 Commands
-                    .execute(&state, &ctx, &fence, command(alias, alias, &page))
+                    .execute(&reader, &ctx, None, command(alias, alias, &page))
                     .await
                     .unwrap(),
                 read
             );
             assert_eq!(
                 Commands
-                    .replay(&state, &ctx, command("kb.read", alias, &page))
+                    .replay(&reader, &ctx, command("kb.read", alias, &page))
                     .await
                     .unwrap(),
                 read
@@ -86,32 +106,33 @@ async fn legacy_wire_names_usage_and_read_commands() {
         }
         let args = json!({"book":"demo"});
         let toc = Commands
-            .execute(&state, &ctx, &fence, command("kb.toc", "toc", &args))
+            .execute(&reader, &ctx, None, command("kb.toc", "toc", &args))
             .await
             .unwrap();
-        assert_eq!(toc["data"]["toc"]["pagesTotal"], 2);
+        assert_eq!(toc.data["toc"]["pagesTotal"], 2);
         for alias in ["kb.link", "kb.links"] {
             let links = Commands
-                .execute(&state, &ctx, &fence, command(alias, alias, &args))
+                .execute(&reader, &ctx, None, command(alias, alias, &args))
                 .await
                 .unwrap();
-            assert_eq!(links["data"], toc["data"]);
-            assert!(string(&links["text"]).contains("互链体检：共 2 页"));
+            assert_eq!(links.data, toc.data);
+            assert!(links.text.as_deref().unwrap().contains("互链体检：共 2 页"));
         }
         let input = json!({"query":"合成书"});
         let list = Commands
-            .execute(&state, &ctx, &fence, command("kb.list", "list", &input))
+            .execute(&reader, &ctx, None, command("kb.list", "list", &input))
             .await
             .unwrap();
-        assert_eq!(list["data"]["total"], 1);
+        assert_eq!(list.data["total"], 1);
         let search_args = json!({"query":"正文","limit":"1"});
         let req = command("kb.search", "search", &search_args);
-        let search = Commands.execute(&state, &ctx, &fence, req).await.unwrap();
-        assert_eq!(search["data"]["hits"][0]["pageSlug"], "test");
-        assert_eq!(Commands.replay(&state, &ctx, req).await.unwrap(), search);
+        let search = Commands.execute(&reader, &ctx, None, req).await.unwrap();
+        assert_eq!(search.data["hits"][0]["pageSlug"], "test");
+        assert_eq!(Commands.replay(&reader, &ctx, req).await.unwrap(), search);
+        assert_eq!(counts(&db).await, (2, 2, 2));
         let del = command("kb.rm", "rm", &page);
-        let preview = Commands.preview(&state, &ctx, del).await.unwrap();
-        assert_eq!(preview.id, created["data"]["page"]["id"]);
+        let preview = Commands.preview(&reader, &ctx, del).await.unwrap();
+        assert_eq!(preview.id, created.data["page"]["id"]);
         assert_eq!(preview.summary, "删除知识库页面「示例」");
         assert_eq!(
             preview.detail,
@@ -121,24 +142,22 @@ async fn legacy_wire_names_usage_and_read_commands() {
             .execute(&state, &ctx, &fence, approved(del, &preview))
             .await
             .unwrap();
-        assert_eq!(result, old()["approved"]);
-        assert_eq!(
-            Commands.replay(&state, &ctx, req).await,
-            Err(CoreError::Forbidden)
-        );
+        assert_eq!(json!(result), old()["approved"]);
+        let refreshed = Commands.replay(&reader, &ctx, req).await.unwrap();
+        assert_eq!(refreshed.data["hits"], json!([]));
         assert_eq!(
             Commands.replay(&state, &ctx, del).await,
             Err(CoreError::Forbidden)
         );
         let whole = command("kb.delete", "whole", &args);
-        let preview = Commands.preview(&state, &ctx, whole).await.unwrap();
-        assert_eq!(preview.id, created["data"]["book"]["id"]);
+        let preview = Commands.preview(&reader, &ctx, whole).await.unwrap();
+        assert_eq!(preview.id, created.data["book"]["id"]);
         assert_eq!(preview.summary, "删除知识库「合成书」");
         let result = Commands
             .execute(&state, &ctx, &fence, approved(whole, &preview))
             .await
             .unwrap();
-        assert_eq!(result["text"], "已删除知识库「合成书」（含 1 页）");
+        assert_eq!(result.text.unwrap(), "已删除知识库「合成书」（含 1 页）");
     })
     .await;
 }
@@ -158,7 +177,7 @@ async fn concurrent_receipt_restart_and_revocation() {
             Commands.execute(&state, &ctx, &fence, req)
         );
         let a = a.unwrap();
-        assert_eq!(a["ok"], true);
+        assert!(a.ok);
         assert_eq!(a, b.unwrap());
         assert_eq!(m.0.lock().unwrap().len(), 1);
         let add = json!({"book":"guide","title":"页","slug":"t","text":"甲"});
@@ -203,7 +222,7 @@ async fn concurrent_receipt_restart_and_revocation() {
         let modify = json!({"book":"guide","page":"t","content":"改过的正文","expectedVersion":1});
         let edit = command("kb.update", "edit", &modify);
         let update = Commands.execute(&state, &ctx, &fence, edit).await.unwrap();
-        assert_eq!(update["data"]["page"]["version"], 2);
+        assert_eq!(update.data["page"]["version"], 2);
         assert_eq!(
             Commands.execute(&state, &ctx, &fence, edit).await.unwrap(),
             update
@@ -251,40 +270,42 @@ async fn delete_never_trusts_args_or_rebound_slug() {
             )
             .await
             .unwrap();
-        let book_id = &created["data"]["book"]["id"];
+        let book_id = &created.data["book"]["id"];
         let target = json!({"book":"demo","page":"index","approved":true,"id":book_id,"version":1});
         let req = command("kb.delete", "remove", &target);
         let preview = Commands.preview(&state, &ctx, req).await.unwrap();
         assert_ne!(preview.id, *book_id);
         let denied = Commands.execute(&state, &ctx, &fence, req).await.unwrap();
-        assert_eq!(denied["ok"], false);
+        assert!(!denied.ok);
         let swapped = CommandRequest {
             approved: Some(Approval {
                 id: string(book_id),
                 version: 1,
+                snapshot: None,
             }),
             ..req
         };
-        assert_eq!(
-            Commands
+        assert!(
+            !Commands
                 .execute(&state, &ctx, &fence, swapped)
                 .await
-                .unwrap()["ok"],
-            false
+                .unwrap()
+                .ok
         );
         let stale_version = CommandRequest {
             approved: Some(Approval {
                 id: &preview.id,
                 version: 2,
+                snapshot: None,
             }),
             ..req
         };
-        assert_eq!(
-            Commands
+        assert!(
+            !Commands
                 .execute(&state, &ctx, &fence, stale_version)
                 .await
-                .unwrap()["ok"],
-            false
+                .unwrap()
+                .ok
         );
         let stale = json!({"book":"demo","page":"index","version":"3"});
         assert!(
@@ -294,12 +315,12 @@ async fn delete_never_trusts_args_or_rebound_slug() {
                 .is_err()
         );
         m.0.lock().unwrap()[0].1.id = "replacement".into();
-        assert_eq!(
-            Commands
+        assert!(
+            !Commands
                 .execute(&state, &ctx, &fence, approved(req, &preview))
                 .await
-                .unwrap()["ok"],
-            false
+                .unwrap()
+                .ok
         );
         assert_eq!(m.0.lock().unwrap()[0].1.id, "replacement");
     })
@@ -321,18 +342,18 @@ async fn bot_private_targets_are_read_only() {
         m.0.lock().unwrap().push(("private".into(),page));
         let args=json!({"book":"private","title":"新","content":"新正文","page":"index"});
         let req=command("kb.read","read",&args);
-        assert_eq!(Commands.execute(&state,&ctx,&fence,req).await.unwrap()["data"]["page"]["content"],"合成材料");
+        assert_eq!(Commands.execute(&state,&ctx,&fence,req).await.unwrap().data["page"]["content"],"合成材料");
         let del=command("kb.delete","delete",&args);
         assert!(Commands.preview(&state,&ctx,del).await.is_err());
         for op in ["kb.update","kb.create","kb.delete"]{
-            let request=CommandRequest{approved:Some(Approval{id:"doc",version:1}),..command(op,op,&args)};
+            let request=CommandRequest{approved:Some(Approval{id:"doc",version:1,snapshot:None}),..command(op,op,&args)};
             let result=Commands.execute(&state,&ctx,&fence,request).await.unwrap();
-            assert_eq!(result["ok"],false,"{result}");
+            assert!(!result.ok,"{result:?}");
         }
         let intent=json!({"scope":"bot","title":"测试","book":"new","content":"新正文"});
         for op in ["kb.create-book","kb.create","kb.update"]{
             let result=Commands.execute(&state,&ctx,&fence,command(op,op,&intent)).await.unwrap();
-            assert_eq!(result["ok"],false,"{result}");
+            assert!(!result.ok,"{result:?}");
         }
         assert_eq!(m.0.lock().unwrap().len(),1);
         assert_eq!(m.0.lock().unwrap()[0].1.content,"合成材料");
@@ -340,20 +361,290 @@ async fn bot_private_targets_are_read_only() {
 }
 
 #[tokio::test]
-async fn duplicate_search_and_replay_never_rerun_the_embedder() {
+async fn read_only_resends_query_without_a_writer_or_receipt() {
     isolated(|db| async move {
-        let (state, m, ctx, fence) = setup(&db).await;
+        let (state, m, ctx, _) = setup(&db).await;
         let args = json!({"query":"未命中"});
-        let request = command("kb.search", "duplicate", &args);
+        let request = command("kb.search", "", &args);
         let (first, second) = tokio::join!(
-            Commands.execute(&state, &ctx, &fence, request),
-            Commands.execute(&state, &ctx, &fence, request)
+            Commands.execute(&state, &ctx, None, request),
+            Commands.execute(&state, &ctx, None, request)
         );
         let first = first.unwrap();
-        assert_eq!(first["ok"], true);
+        assert!(first.ok);
         assert_eq!(first, second.unwrap());
         assert_eq!(first, Commands.replay(&state, &ctx, request).await.unwrap());
-        assert_eq!(m.2.load(Ordering::SeqCst), 1)
+        assert_eq!(m.2.load(Ordering::SeqCst), 3);
+        assert_eq!(counts(&db).await, (0, 0, 0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn candidate_rollback_and_concurrent_retries_use_one_committed_result() {
+    isolated(|db| async move {
+        let (state, m, ctx, fence) = setup(&db).await;
+        let args = json!({"title":"并发测试","slug":"retry"});
+        let req = CommandRequest {
+            acceptance: &Dispatch(Some("stable-command")),
+            ..command("kb.create-book", "first", &args)
+        };
+        assert_eq!(
+            Commands.execute(&state, &ctx, None, req).await,
+            Err(CoreError::StaleFence)
+        );
+        // Fail between the book INSERT and index-page creation. Neither the
+        // D24 acceptance nor the book can outlive the aborted transaction.
+        m.3.store(true, Ordering::SeqCst);
+        assert_eq!(
+            Commands.execute(&state, &ctx, &fence, req).await,
+            Err(CoreError::Busy)
+        );
+        assert_eq!(counts(&db).await, (0, 0, 0));
+        let books: i64 = sqlx::query_scalar("SELECT count(*) FROM app.kb_books WHERE wid=$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(books, 0);
+
+        let retry = CommandRequest {
+            receipt: "next",
+            ..req
+        };
+        let other = CommandRequest {
+            receipt: "other",
+            ..req
+        };
+        let (a, b) = tokio::join!(
+            Commands.execute(&state, &ctx, &fence, retry),
+            Commands.execute(&state, &ctx, &fence, other),
+        );
+        let a = a.unwrap();
+        assert!(a.ok);
+        assert_eq!(b.unwrap(), a);
+        assert_eq!(m.0.lock().unwrap().len(), 1);
+        assert_eq!(counts(&db).await, (1, 1, 1));
+        let recorded: String = sqlx::query_scalar(
+            "SELECT receipt_id FROM app.inbound_receipt
+             WHERE wid=$1 AND source='d24-fixture' AND event_key='stable-command'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(matches!(recorded.as_str(), "next" | "other"));
+        let prior = CommandRequest {
+            receipt: &recorded,
+            ..req
+        };
+        assert_eq!(Commands.replay(&state, &ctx, prior).await.unwrap(), a);
+        assert_eq!(
+            Commands.replay(&state, &ctx, req).await,
+            Err(CoreError::NotFound)
+        );
+        assert_eq!(
+            Commands.execute(&state, &ctx, &fence, req).await.unwrap(),
+            a
+        );
+        let different = json!({"title":"其他标题","slug":"retry"});
+        let changed = CommandRequest {
+            args: &different,
+            ..req
+        };
+        assert_eq!(
+            Commands.execute(&state, &ctx, &fence, changed).await,
+            Err(CoreError::InputMismatch)
+        );
+        assert_eq!(counts(&db).await, (1, 1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn approved_book_requires_locked_page_set_and_kind() {
+    isolated(|db| async move {
+        let (state, m, ctx, fence) = setup(&db).await;
+        let args = json!({"title":"合成书","slug":"guide"});
+        let reply = Commands
+            .execute(
+                &state,
+                &ctx,
+                &fence,
+                command("kb.create-book", "book", &args),
+            )
+            .await
+            .unwrap();
+        let page = json!({"book":"guide","title":"合成页面","slug":"more","content":"正文"});
+        Commands
+            .execute(&state, &ctx, &fence, command("kb.create", "page", &page))
+            .await
+            .unwrap();
+        let args = json!({"book":"guide","snapshot":"untrusted"});
+        let request = command("kb.rm", "remove", &args);
+        let preview = Commands.preview(&state, &ctx, request).await.unwrap();
+        assert_eq!(preview.id, reply.data["book"]["id"]);
+        let snapshot: Value = serde_json::from_str(preview.snapshot.as_deref().unwrap()).unwrap();
+        assert_eq!(snapshot["kind"], "book");
+        let req = approved(request, &preview);
+        for forged in [None, Some(""), Some(r#"{"kind":"page"}"#)] {
+            let unconfirmed = CommandRequest {
+                approved: Some(Approval {
+                    snapshot: forged,
+                    ..req.approved.unwrap()
+                }),
+                ..req
+            };
+            let denied = Commands
+                .execute(&state, &ctx, &fence, unconfirmed)
+                .await
+                .unwrap();
+            assert!(!denied.ok);
+        }
+
+        // Keep the same book version, page count and slugs, but exchange
+        // one ID while the delete is queued on the workspace lock.
+        let mut writer = state.store().unwrap().write(&ctx, &fence).await.unwrap();
+        writer.library_lock().await.unwrap();
+        let change = async {
+            tokio::task::yield_now().await;
+            let old = std::mem::replace(&mut m.0.lock().unwrap()[0].1.id, "another-page".into());
+            writer.commit().await.unwrap();
+            old
+        };
+        let (result, old) = tokio::join!(Commands.execute(&state, &ctx, &fence, req), change);
+        assert_eq!(
+            result.unwrap().error.as_deref(),
+            Some("审批期间知识库页面清单已变化，已中止删除，请重新发起确认")
+        );
+        assert_eq!(counts(&db).await, (2, 2, 2));
+        {
+            let mut pages = m.0.lock().unwrap();
+            assert_eq!(pages.len(), 2);
+            pages[0].1.id = old;
+            pages.reverse();
+        }
+        let refreshed = Commands.preview(&state, &ctx, request).await.unwrap();
+        assert_eq!(preview.snapshot, refreshed.snapshot);
+        let deleted = Commands.execute(&state, &ctx, &fence, req).await.unwrap();
+        assert_eq!(deleted.data["count"], 2);
+        assert!(m.0.lock().unwrap().is_empty());
+        assert_eq!(counts(&db).await, (3, 3, 0));
+        assert_eq!(
+            Commands.execute(&state, &ctx, &fence, req).await,
+            Err(CoreError::Forbidden)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_delete_version_errors_are_public_before_confirmation() {
+    // Synthetic version inputs run through origin/dev a71917ef handleKb,
+    // with previewDelete returning a workspace page at version 1.
+    let samples: Value = serde_json::from_str(include_str!(
+        "../../../../../fixtures/D26/kb-delete-versions.json"
+    ))
+    .unwrap();
+    isolated(|db| async move {
+        let (state, _, ctx, fence) = setup(&db).await;
+        let args = json!({"title":"示例","slug":"demo"});
+        Commands
+            .execute(
+                &state,
+                &ctx,
+                &fence,
+                command("kb.create-book", "book", &args),
+            )
+            .await
+            .unwrap();
+        for sample in array(&samples) {
+            let args = json!({"book":"demo","page":"index","version":sample[0]});
+            let result = Commands
+                .preview(&state, &ctx, command("kb.delete", "", &args))
+                .await;
+            match result {
+                Ok(p) => {
+                    assert!(sample[1].is_null(), "{sample}");
+                    assert_eq!(p.version, 1);
+                    assert_eq!(p.snapshot, None);
+                }
+                Err(e) => {
+                    let public = e.public();
+                    assert_eq!(public.message, sample[1], "{sample}");
+                    assert_eq!(
+                        public.status,
+                        if public.message.starts_with("参数 ") {
+                            400
+                        } else {
+                            409
+                        }
+                    );
+                }
+            }
+        }
+        let args = json!({"book":"missing","version":false});
+        let err = Commands
+            .preview(&state, &ctx, command("kb.delete", "", &args))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.public().message, "参数 version 必须为整数");
+        let args = json!({"book":"demo","page":"index","expectedVersion":1,"version":"bad"});
+        assert!(
+            Commands
+                .preview(&state, &ctx, command("kb.delete", "", &args))
+                .await
+                .is_ok()
+        );
+        assert_eq!(counts(&db).await, (1, 1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prior_replay_releases_writer_and_rolls_back_candidate() {
+    struct Prior;
+    impl CommandAcceptance<PgWrite> for Prior {
+        fn cli_accept_command<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            receipt: &'a str,
+        ) -> Reply<'a, Option<String>> {
+            Box::pin(async move {
+                // A sentinel in this transaction proves that accepting a
+                // prior result exits without committing even incidental writes.
+                Dispatch(None).cli_accept_command(tx, receipt).await?;
+                Ok(Some("initial".into()))
+            })
+        }
+    }
+    isolated(|db| async move {
+        let store = db.single_store().await;
+        let ctx = trusted(db.wid, "CLI", "/kb").await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let m = Memory::default();
+        let state = app(db.wid, store, &m);
+        let args = json!({"title":"回放","slug":"replay"});
+        let first = command("kb.create-book", "initial", &args);
+        let created = Commands.execute(&state, &ctx, &fence, first).await.unwrap();
+        let retry = CommandRequest {
+            receipt: "candidate",
+            acceptance: &Prior,
+            ..first
+        };
+        let replayed = Commands.execute(&state, &ctx, &fence, retry).await.unwrap();
+        assert!(created.ok);
+        assert_eq!(replayed, created);
+        assert_eq!(counts(&db).await, (1, 1, 1));
+        assert_eq!(m.0.lock().unwrap().len(), 1);
     })
     .await;
 }

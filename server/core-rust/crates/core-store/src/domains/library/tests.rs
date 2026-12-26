@@ -563,3 +563,65 @@ async fn command_replay_and_revocation_use_indexes() {
         }
     }).await;
 }
+
+#[tokio::test]
+async fn deletion_locks_only_the_approved_book_by_primary_key() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        for start in (0..10000).step_by(500) {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            sqlx::query(
+                "INSERT INTO app.kb_books
+                 (wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+                 SELECT app.current_wid(),'b'||i,'w','local-owner','s'||i,'合成书'||i,'','workspace','active',1,i,i
+                 FROM generate_series($1::int,$2::int) i",
+            )
+            .bind(start).bind(start+499).execute(tx.connection()).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        sqlx::query("ANALYZE app.kb_books")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let sql = format!(
+            "EXPLAIN (ANALYZE,FORMAT JSON) {}",
+            super::commands::LOCK_DELETE_BOOK
+        );
+        let plan: Value = sqlx::query_scalar(&sql)
+            .bind(db.wid)
+            // EXPLAIN ANALYZE acquires the lock too. Use another book so
+            // this query cannot mask a missing lock in the call below.
+            .bind("b1111")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        let plan = plan.to_string();
+        assert!(
+            plan.contains("kb_books_pkey") && !plan.contains("Seq Scan"),
+            "{plan}"
+        );
+        tx.library_lock_delete_book("b5555").await.unwrap();
+        let visible: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.kb_books WHERE wid=$1 AND id IN ('b5555','b5556')
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(visible, ["b5556"]);
+    }
+    isolated(scenario).await
+}

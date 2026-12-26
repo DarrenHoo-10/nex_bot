@@ -7,6 +7,16 @@ use serde_json::Value;
 use std::{borrow::Cow, future::Future, pin::Pin};
 
 pub type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+/// The D24 adapter binds the native request, including its stable key and
+/// digest. Only D24 can decide which candidate owns the command.
+pub trait CommandAcceptance<T>: Send + Sync {
+    fn cli_accept_command<'a>(
+        &'a self,
+        tx: &'a mut T,
+        receipt: &'a str,
+    ) -> Reply<'a, Option<String>>;
+}
+
 pub struct Vector {
     pub model: String,
     pub values: Vec<f32>,
@@ -85,9 +95,9 @@ pub enum Change<'a> {
         page: &'a wiki::Page,
         previous: Option<i64>,
     },
-    Delete {
-        page: &'a wiki::Page,
-    },
+    /// Whole-book deletion supplies the locked header only. Match the
+    /// live row by ID and version and never rely on the old body.
+    Delete { page: &'a wiki::Page },
     Share {
         page: &'a wiki::Page,
         level: &'a str,
@@ -110,6 +120,16 @@ impl Change<'_> {
     }
 }
 pub trait MemoryWrite<T>: Sources<T> {
+    /// Serialize D27 membership changes and lock the active documents before
+    /// taking the deletion snapshot. For a book, include pending/hidden pages
+    /// and hold the parent lock through commit. For a single page, lock by ID.
+    fn lock_delete_target<'a>(
+        &'a self,
+        tx: &'a mut T,
+        id: &'a str,
+        whole_book: bool,
+    ) -> Reply<'a, ()>;
+
     /// Called only for a live manually edited matter in this write transaction.
     fn automatic_body<'a>(
         &'a self,

@@ -29,7 +29,7 @@ mod cli;
 mod commands;
 mod regroup;
 mod worker;
-pub use commands::{Approval, CommandRequest, Commands, Preview};
+pub use commands::{Approval, CommandReply, CommandRequest, Commands, Preview};
 pub use worker::{JOBS, Workers};
 
 pub struct Services {
