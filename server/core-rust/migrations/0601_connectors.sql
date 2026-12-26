@@ -51,10 +51,7 @@ DO $$ DECLARE t regclass; BEGIN
     EXECUTE format('CREATE TRIGGER connector_state AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION app.state_event()',t);
   END LOOP;
 END $$;
--- Use the same temporary bridge as 0506 until shared sequence attachment lands.
-CREATE SEQUENCE control.g5_personal_connector_monitors MAXVALUE 9007199254740991;
-CREATE SEQUENCE control.g5_personal_connector_deliveries MAXVALUE 9007199254740991;
-CREATE TRIGGER g5_number BEFORE INSERT ON app.personal_connector_monitors FOR EACH ROW EXECUTE FUNCTION control.g5_number('legacy_seq','control.g5_personal_connector_monitors');
-CREATE TRIGGER g5_number BEFORE INSERT ON app.personal_connector_deliveries FOR EACH ROW EXECUTE FUNCTION control.g5_number('legacy_seq','control.g5_personal_connector_deliveries');
+SELECT control.attach_legacy_seq('app.personal_connector_monitors','legacy_seq');
+SELECT control.attach_legacy_seq('app.personal_connector_deliveries','legacy_seq');
 -- SQLite retains monitor targets after assistant retirement and historical task labels after cleanup.
 -- No outbound cross-domain FK in the old schema. D18-D21 attach their connector_id FKs to personal_connectors(wid,id).

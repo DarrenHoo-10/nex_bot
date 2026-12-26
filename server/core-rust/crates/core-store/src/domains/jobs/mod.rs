@@ -16,7 +16,7 @@ use uuid::Uuid;
 mod archive;
 mod rounds;
 mod settlement;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod tool;
 impl<M: Send> PgTx<M> {

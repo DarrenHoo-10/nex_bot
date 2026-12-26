@@ -40,6 +40,7 @@ pub const TABLES: &[Mapping] = &[
         "app.personal_connector_monitors",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("workspace_id", Kind::Text),
             Column::new("owner_user_id", Kind::Text),
@@ -75,6 +76,7 @@ pub const TABLES: &[Mapping] = &[
         "app.personal_connector_deliveries",
         &["monitor_id", "fingerprint"],
         &[
+            Column::legacy_seq(),
             Column::new("monitor_id", Kind::Text),
             Column::new("fingerprint", Kind::Text),
             Column::new("kind", Kind::Text),
@@ -156,7 +158,7 @@ CREATE TABLE personal_connector_deliveries (
             for seal in [false, true] {
                 let plan = Plan {
                     wid: db.wid,
-                    version: "connectors.1",
+                    version: "connectors.2",
                     chunk_size: 1,
                     secrets: Some(&secrets),
                     seal,

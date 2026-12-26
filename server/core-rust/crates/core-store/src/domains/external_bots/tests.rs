@@ -239,7 +239,7 @@ async fn pairing_signal_group_rejoin_and_revoke() {
  INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'s',0);
  INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
  VALUES(app.current_wid(),'old','g','root','owner','hidden','[]','quiet','',1,0);
- INSERT INTO app.group_members(wid,group_id,bot_id,manager) VALUES(app.current_wid(),'g','b',0);
+ INSERT INTO app.group_members(wid,group_id,bot_id,position,manager,external_join) VALUES(app.current_wid(),'g','b',1,0,0);
  INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
  VALUES(app.current_wid(),'new','g','root','owner','visible','[]','quiet','',2,0);").await;
         let mut tx = store.write(&bot, &f).await.expect("tx");
@@ -259,7 +259,7 @@ async fn pairing_signal_group_rejoin_and_revoke() {
             false
         );
         tx.commit().await.expect("page");
-        db.seed(&store,&bot,&f,"DELETE FROM app.group_members WHERE wid=app.current_wid();INSERT INTO app.group_members(wid,group_id,bot_id,manager) VALUES(app.current_wid(),'g','b',0);").await;
+        db.seed(&store,&bot,&f,"DELETE FROM app.group_members WHERE wid=app.current_wid();INSERT INTO app.group_members(wid,group_id,bot_id,position,manager,external_join) VALUES(app.current_wid(),'g','b',1,0,0);").await;
         let mut tx = store.write(&bot, &f).await.expect("tx");
         assert_eq!(
             json_response(tx.external_api(&svc, &token, &r).await.expect("rejoin"))["messages"],

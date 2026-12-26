@@ -201,3 +201,6 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
         Instant::now() + Duration::from_millis(if full { 1 } else { 5000 }),
     ))
 }
+
+#[cfg(test)]
+mod tests;

@@ -199,5 +199,5 @@ impl PgWrite {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;
