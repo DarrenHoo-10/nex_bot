@@ -197,13 +197,18 @@ impl PgWrite {
     ) -> Result<()> {
         let w = self.context().wid();
         let key = operation_key(kind, call, device)?;
-        if let Some((attempt_id,epoch))=sqlx::query_as::<_,(Uuid,i64)>("SELECT attempt_id,claim_epoch FROM app.outbox WHERE wid=$1 AND effect_key=$2 AND state='sending' FOR UPDATE")
- .bind(w).bind(key.as_str()).fetch_optional(self.connection()).await.map_err(db_error)?&&epoch==self.fence().epoch() as i64{
- let a=Attempt{key,attempt_id,kind:kind.into(),payload_ref:call.into()};
- self.finish(&a,receipt.map_or(Outcome::Unknown,Outcome::Sent)).await?;
- }else if let Some(hash)=receipt&&let Some(attempt)=self.unknown_attempt(&key).await?{
- self.reconcile(&key,attempt,"dcp-receipt",hash,Decision::ConfirmedSent(hash)).await?
- }
+        let epoch = self.fence().epoch() as i64;
+        // Reconnect can beat devices.recover. Fence the old sender before
+        // deciding the outcome, in this same receipt transaction.
+        sqlx::query("UPDATE app.outbox SET state='unknown',claim_until=NULL WHERE wid=$1 AND effect_key=$2 AND state='sending' AND claim_epoch<>$3")
+            .bind(w).bind(key.as_str()).bind(epoch).execute(self.connection()).await.map_err(db_error)?;
+        if let Some(attempt_id)=sqlx::query_scalar::<_,Uuid>("SELECT attempt_id FROM app.outbox WHERE wid=$1 AND effect_key=$2 AND state='sending' AND claim_epoch=$3 FOR UPDATE")
+            .bind(w).bind(key.as_str()).bind(epoch).fetch_optional(self.connection()).await.map_err(db_error)?{
+            let a=Attempt{key,attempt_id,kind:kind.into(),payload_ref:call.into()};
+            self.finish(&a,receipt.map_or(Outcome::Unknown,Outcome::Sent)).await?;
+        }else if let Some(hash)=receipt&&let Some(attempt)=self.unknown_attempt(&key).await?{
+            self.reconcile(&key,attempt,"dcp-receipt",hash,Decision::ConfirmedSent(hash)).await?
+        }
         Ok(())
     }
     pub async fn mark_interrupted(
@@ -258,9 +263,14 @@ impl PgWrite {
             self.save_proof(link, &op).await?
         }
         let f = self.fence().clone();
+        sqlx::query("INSERT INTO app.device_receipt_reviews(wid,call_id,device_id,argument_hash,source_cut,source_epoch,recorded_at)
+          SELECT p.wid,p.id,p.device_id,p.argument_hash,p.cut_id,p.cut_epoch,$5 FROM app.device_dispatch p
+          JOIN app.device_calls c USING(wid,id) WHERE p.wid=$1 AND p.device_id=$2 AND c.status='unknown'
+          AND (p.cut_id<>$3 OR p.cut_epoch<>$4) ON CONFLICT DO NOTHING")
+          .bind(w).bind(&link.device).bind(f.cut_id()).bind(f.cut_epoch() as i64).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         let rows=sqlx::query_as::<_,(String,String,String,Option<String>)>("SELECT c.id,p.argument_hash,coalesce(t.status,'unknown'),p.operation FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
- LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND c.status='unknown' AND p.credential_id=$3 AND p.cut_id=$4 AND p.cut_epoch=$5 ORDER BY c.created_at,c.id")
- .bind(w).bind(&link.device).bind(&link.credential).bind(f.cut_id()).bind(f.cut_epoch() as i64).fetch_all(self.connection()).await.map_err(db_error)?;
+ LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND c.status='unknown' AND p.cut_id=$3 AND p.cut_epoch=$4 ORDER BY c.created_at,c.id")
+ .bind(w).bind(&link.device).bind(f.cut_id()).bind(f.cut_epoch() as i64).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(rows
             .into_iter()
             .map(|(id, argument_hash, task_status, operation)| Outstanding {
@@ -277,96 +287,103 @@ impl PgWrite {
         proof: &ReceiptProof<'_>,
         result: Value,
         runtime: &dyn Runtime<PgWrite>,
-    ) -> Result<()> {
+    ) -> Result<ReceiptStatus> {
         self.lock_workflow().await?;
         self.guard_connection(link).await?;
         let f = self.fence().clone();
         if link.device != proof.device {
             return Err(CoreError::Forbidden);
         }
-        let row=sqlx::query("SELECT c.status,c.received_at,c.result_hash,c.wire_hash,p.argument_hash,p.credential_id,p.cut_id,p.cut_epoch,p.owner_epoch,p.connection FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id)
+        let row=sqlx::query("SELECT c.status,c.received_at,c.result_hash,c.wire_hash,p.argument_hash,p.cut_id,p.cut_epoch,p.owner_epoch,p.connection FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id)
  WHERE c.wid=$1 AND c.device_id=$2 AND c.id=$3 FOR UPDATE OF c")
  .bind(f.wid()).bind(proof.device).bind(proof.id).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(row) = row else {
             return if runtime.retired(self, proof).await? {
-                Ok(())
+                Ok(ReceiptStatus::Duplicate)
             } else {
                 Err(CoreError::Forbidden)
             };
         };
         let origin: Option<Uuid> = row.try_get("cut_id").map_err(db_error)?;
-        if let Some(cut) = origin {
-            let generation: i64 = row.try_get("owner_epoch").map_err(db_error)?;
-            let connection: Uuid = row.try_get("connection").map_err(db_error)?;
-            let status: String = row.try_get("status").map_err(db_error)?;
-            if cut != f.cut_id()
-                || row.try_get::<i64, _>("cut_epoch").map_err(db_error)? != f.cut_epoch() as i64
-                || generation > f.epoch() as i64
-                || (connection != link.socket || generation != f.epoch() as i64)
-                    && matches!(status.as_str(), "delivered" | "running")
-                || row
-                    .try_get::<String, _>("credential_id")
-                    .map_err(db_error)?
-                    != link.credential
-                || row
-                    .try_get::<String, _>("argument_hash")
-                    .map_err(db_error)?
-                    != proof.digest
+        if origin.is_some() {
+            if row
+                .try_get::<String, _>("argument_hash")
+                .map_err(db_error)?
+                != proof.digest
             {
                 return Err(CoreError::Forbidden);
             }
         } else {
-            // Imported completed calls may no longer have a live tool task.
-            // A matching receipt only needs an ACK on the bound device.
-            if row
-                .try_get::<Option<i64>, _>("received_at")
-                .map_err(db_error)?
-                .is_some()
-                && row
-                    .try_get::<Option<String>, _>("wire_hash")
-                    .map_err(db_error)?
-                    .or(row
-                        .try_get::<Option<String>, _>("result_hash")
-                        .map_err(db_error)?)
-                    .as_deref()
-                    == Some(proof.wire_hash)
-            {
-                return Ok(());
+            // A retired proof can be verified after D08 has pruned a task.
+            if runtime.retired(self, proof).await? {
+                return Ok(ReceiptStatus::Duplicate);
             }
             let original = runtime.prepare(self, proof.id).await?;
-            if original.device != link.device || original.digest != proof.digest {
+            if original.device != link.device
+                || original.id != proof.id
+                || original.digest != proof.digest
+            {
                 return Err(CoreError::Forbidden);
             }
         }
-        let old: Option<String> = row.try_get("wire_hash").map_err(db_error)?;
-        if let Some(old) = old {
-            return if old == proof.wire_hash {
-                Ok(())
-            } else {
-                Err(CoreError::Conflict)
-            };
-        }
-        let masked = runtime.masked(self, proof.id, result).await?;
-        let encoded = device_result_json(&masked.to_string())?;
-        let stored = hash(&encoded);
         if row
             .try_get::<Option<i64>, _>("received_at")
             .map_err(db_error)?
             .is_some()
         {
-            let digest: String = row.try_get("result_hash").map_err(db_error)?;
-            if digest != stored && digest != proof.wire_hash {
-                return Err(CoreError::Conflict);
+            // ACK of a committed result is independent of credential rotation
+            // and writer cut. Never rewrite wire_hash, task or outbox here.
+            if let Some(old) = row
+                .try_get::<Option<String>, _>("wire_hash")
+                .map_err(db_error)?
+            {
+                return if old == proof.wire_hash {
+                    Ok(ReceiptStatus::Duplicate)
+                } else {
+                    Err(CoreError::Conflict)
+                };
             }
-            sqlx::query("UPDATE app.device_calls SET wire_hash=$3 WHERE wid=$1 AND id=$2")
-                .bind(f.wid())
-                .bind(proof.id)
-                .bind(proof.wire_hash)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            return Ok(());
+            let stored: String = row.try_get("result_hash").map_err(db_error)?;
+            if stored != proof.wire_hash {
+                let masked = runtime.masked(self, proof.id, result).await?;
+                if hash(&device_result_json(&masked.to_string())?) != stored {
+                    return Err(CoreError::Conflict);
+                }
+            }
+            return Ok(ReceiptStatus::Duplicate);
         }
+        if let Some(cut) = origin {
+            let source_epoch: i64 = row.try_get("cut_epoch").map_err(db_error)?;
+            if cut != f.cut_id() || source_epoch != f.cut_epoch() as i64 {
+                let status: String = row.try_get("status").map_err(db_error)?;
+                if status == "cancelled" {
+                    let reviewed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_receipt_reviews WHERE wid=$1 AND call_id=$2 AND resolved_at IS NOT NULL AND wire_hash=$3)")
+                        .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).fetch_one(self.connection()).await.map_err(db_error)?;
+                    return Ok(if reviewed {
+                        ReceiptStatus::Duplicate
+                    } else {
+                        ReceiptStatus::NeedsReview
+                    });
+                }
+                sqlx::query("INSERT INTO app.device_receipt_reviews AS r(wid,call_id,device_id,argument_hash,source_cut,source_epoch,wire_hash,recorded_at)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(wid,call_id) DO UPDATE SET wire_hash=excluded.wire_hash WHERE r.wire_hash IS NULL AND r.resolved_at IS NULL")
+                    .bind(f.wid()).bind(proof.id).bind(proof.device).bind(proof.digest).bind(cut).bind(source_epoch)
+                    .bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+                return Ok(ReceiptStatus::NeedsReview);
+            }
+            let generation: i64 = row.try_get("owner_epoch").map_err(db_error)?;
+            let connection: Uuid = row.try_get("connection").map_err(db_error)?;
+            let status: String = row.try_get("status").map_err(db_error)?;
+            if generation > f.epoch() as i64
+                || ((connection != link.socket || generation != f.epoch() as i64)
+                    && status != "unknown")
+            {
+                return Err(CoreError::Forbidden);
+            }
+        }
+        let masked = runtime.masked(self, proof.id, result).await?;
+        let encoded = device_result_json(&masked.to_string())?;
+        let stored = hash(&encoded);
         let shared = runtime.settle(self, proof, &masked).await?;
         self.notify_on_commit("device.steps");
         sqlx::query("UPDATE app.device_calls SET status=$3,result_json=$4,result_in_tool=$5,result_hash=$6,wire_hash=$7,received_at=$8,version=version+1 WHERE wid=$1 AND id=$2")
@@ -379,7 +396,8 @@ impl PgWrite {
             proof.id,
             Some(proof.wire_hash),
         )
-        .await
+        .await?;
+        Ok(ReceiptStatus::Settled)
     }
     pub async fn upgrade_ack(&mut self, device: &str, id: &str) -> Result<()> {
         self.device_outcome("device.upgrade", device, id, Some("device-status"))
@@ -397,8 +415,30 @@ impl PgWrite {
  WHERE c.wid=$1 AND p.task_id=$2 AND c.received_at IS NULL AND c.status IN ('delivered','running','unknown') FOR UPDATE OF c")
  .bind(wid).bind(task).fetch_all(self.connection()).await.map_err(db_error)?;
         for (device, id, digest) in rows {
-            self.mark_interrupted(Some(&device), Some(&id), true, runtime)
-                .await?;
+            sqlx::query("SAVEPOINT cancel_call")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            let interrupted = self
+                .mark_interrupted(Some(&device), Some(&id), true, runtime)
+                .await;
+            if let Err(e) = interrupted {
+                if matches!(
+                    e,
+                    CoreError::StaleFence | CoreError::Timeout | CoreError::Busy
+                ) {
+                    return Err(e);
+                }
+                sqlx::query("ROLLBACK TO SAVEPOINT cancel_call")
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                eprintln!("WARN: device status update deferred to recovery");
+            }
+            sqlx::query("RELEASE SAVEPOINT cancel_call")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
             let key = operation_key("device.cancel", &id, &device)?;
             if self.effect_state(&key).await?.is_none() {
                 self.device_intent("device.cancel", &id, &device).await?;
@@ -478,5 +518,85 @@ impl<M: Send> PgTx<M> {
     pub async fn device_effect(&mut self, device: &str, call: &str) -> Result<Option<EffectState>> {
         self.effect_state(&operation_key("device.call", call, device)?)
             .await
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn pending_device_reviews(&mut self, owner: &Owner) -> Result<Vec<ReceiptReview>> {
+        let w = self.context().wid();
+        let rows=sqlx::query("SELECT r.* FROM app.device_receipt_reviews r JOIN app.device_calls c ON c.wid=r.wid AND c.id=r.call_id AND c.device_id=r.device_id
+            WHERE r.wid=$1 AND c.workspace_id=$2 AND c.owner_user_id=$3 AND c.status='unknown' AND r.resolved_at IS NULL
+            ORDER BY r.recorded_at,r.call_id LIMIT 100")
+            .bind(w).bind(&owner.workspace).bind(&owner.user).fetch_all(self.connection()).await.map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(ReceiptReview {
+                    device: row.try_get("device_id").map_err(db_error)?,
+                    call: row.try_get("call_id").map_err(db_error)?,
+                    argument_hash: row.try_get("argument_hash").map_err(db_error)?,
+                    wire_hash: row.try_get("wire_hash").map_err(db_error)?,
+                    source_cut: row.try_get("source_cut").map_err(db_error)?,
+                    source_epoch: row.try_get("source_epoch").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+}
+impl PgWrite {
+    /// CAS the exact evidence presented to the owner. A later offline result
+    /// invalidates a previously reviewed empty receipt. Closing never requeues.
+    pub async fn resolve_device_review(
+        &mut self,
+        owner: &Owner,
+        review: &ReceiptReview,
+        resolution: Resolution,
+        evidence: &str,
+        runtime: &dyn Runtime<PgWrite>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        let fence = self.fence().clone();
+        let reviewer = core_domain::domains::sync_push::session(self.context())?;
+        let reviewer = hash(reviewer);
+        if evidence.trim().is_empty() {
+            return Err(CoreError::Invalid);
+        }
+        let evidence = hash(evidence);
+        let label = match resolution {
+            Resolution::NotExecuted => "confirmed_not_executed",
+            Resolution::Stopped => "confirmed_stopped",
+        };
+        let n=sqlx::query("UPDATE app.device_receipt_reviews r SET decision=$10,reviewer_hash=$11,evidence_hash=$12,resolved_at=$13
+            FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
+            WHERE r.wid=$1 AND r.call_id=$2 AND r.device_id=$3 AND r.source_cut=$4 AND r.source_epoch=$5 AND r.argument_hash=$6
+              AND r.wire_hash IS NOT DISTINCT FROM $7 AND r.resolved_at IS NULL AND c.wid=r.wid AND c.id=r.call_id
+              AND c.device_id=r.device_id AND c.status='unknown' AND c.received_at IS NULL AND c.workspace_id=$8 AND c.owner_user_id=$9
+              AND p.argument_hash=r.argument_hash AND p.cut_id=r.source_cut AND p.cut_epoch=r.source_epoch")
+           .bind(fence.wid()).bind(&review.call).bind(&review.device).bind(review.source_cut).bind(review.source_epoch)
+           .bind(&review.argument_hash).bind(&review.wire_hash).bind(&owner.workspace).bind(&owner.user)
+           .bind(label).bind(reviewer).bind(&evidence).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if n != 1 {
+            return Err(CoreError::Conflict);
+        }
+        runtime.reviewed(self, review, resolution).await?;
+        self.device_outcome("device.call", &review.device, &review.call, None)
+            .await?;
+        let key = operation_key("device.call", &review.call, &review.device)?;
+        if let Some(attempt) = self.unknown_attempt(&key).await? {
+            self.reconcile(
+                &key,
+                attempt,
+                "device-owner-review",
+                &evidence,
+                match resolution {
+                    Resolution::NotExecuted => Decision::ConfirmedNotExecuted { retry: false },
+                    Resolution::Stopped => Decision::ConfirmedSent("confirmed-stopped"),
+                },
+            )
+            .await?;
+        }
+        sqlx::query("UPDATE app.device_calls SET status='cancelled',version=version+1 WHERE wid=$1 AND id=$2 AND status='unknown'")
+           .bind(fence.wid()).bind(&review.call).execute(self.connection()).await.map_err(db_error)?;
+        self.notify_on_commit("device.steps");
+        Ok(())
     }
 }

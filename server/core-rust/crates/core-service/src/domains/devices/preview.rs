@@ -18,6 +18,7 @@ enum Picture {
     Offline,
 }
 struct Viewer {
+    task: String,
     calls: Vec<String>,
     sender: watch::Sender<Option<Picture>>,
     generation: u64,
@@ -69,16 +70,31 @@ impl Feed {
         let _ = c.frame(frame);
     }
 }
+struct SessionViewers {
+    slots: Arc<tokio::sync::Semaphore>,
+    revoked: CancellationToken,
+}
+impl Gateway {
+    /// D02 calls this after committing logout/session deletion.
+    pub fn close_session(&self, id: &str) {
+        if let Ok(mut sessions) = self.preview.sessions.lock()
+            && let Some(session) = sessions.remove(id)
+        {
+            session.revoked.cancel()
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Hub {
     feeds: Mutex<HashMap<String, Feed>>,
-    sessions: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    sessions: Mutex<HashMap<String, SessionViewers>>,
 }
 impl Hub {
     fn subscribe(
         &self,
         c: &Arc<Connection>,
         viewer: Uuid,
+        task: &str,
         calls: &[String],
         sender: &watch::Sender<Option<Picture>>,
         resync: bool,
@@ -97,17 +113,44 @@ impl Hub {
             if !feed.socket.ptr_eq(&Arc::downgrade(c)) {
                 return;
             }
+            // The feed is socket-specific. Reuse only an authorized frame
+            // from this task and current call set, never another task's image.
+            let cached = if feed.viewers.contains_key(&viewer) {
+                None
+            } else {
+                feed.viewers
+                    .values()
+                    .filter(|v| v.task == task)
+                    .find_map(|v| match &v.cached {
+                        Some(
+                            frame @ Picture::Frame {
+                                call,
+                                data: Some(_),
+                                ..
+                            },
+                        ) if calls.iter().take(32).any(|id| id == call) => {
+                            Some((v.generation, frame.clone()))
+                        }
+                        _ => None,
+                    })
+            };
             let entry = feed.viewers.entry(viewer).or_insert_with(|| Viewer {
+                task: task.to_owned(),
                 calls: vec![],
                 sender: sender.clone(),
                 generation: 0,
                 cached: None,
             });
             entry.calls = calls.iter().take(32).cloned().collect();
-            if resync
-                || matches!(&entry.cached,Some(Picture::Frame{call,..}) if !entry.calls.contains(call))
+            if matches!(&entry.cached,Some(Picture::Frame{call,..}) if !entry.calls.contains(call))
             {
-                entry.cached = None
+                entry.cached = None;
+                sender.send_replace(None);
+            }
+            if let Some((generation, frame)) = cached {
+                entry.generation = generation;
+                entry.cached = Some(frame.clone());
+                sender.send_replace(Some(frame));
             }
             feed.control(resync)
         }
@@ -314,6 +357,7 @@ struct Guard {
     g: Arc<Gateway>,
     id: Uuid,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    revoked: CancellationToken,
 }
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -329,18 +373,25 @@ pub(super) async fn connect(
 ) -> Reply {
     let id = session(&ctx)?;
     let g = app.service::<Gateway>()?;
-    g.ports.identity.owner(&ctx, &stream.operation()).await?;
-    let permit = {
+    let (permit, revoked) = {
         let mut sessions = g.preview.sessions.lock().map_err(|_| CoreError::Internal)?;
-        sessions.retain(|_, s| s.available_permits() < 4);
-        sessions
-            .entry(id.into())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(4)))
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| CoreError::RateLimited)?
+        sessions.retain(|_, s| s.slots.available_permits() < 4);
+        let session = sessions.entry(id.into()).or_insert_with(|| SessionViewers {
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            revoked: CancellationToken::new(),
+        });
+        (
+            session
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CoreError::RateLimited)?,
+            session.revoked.clone(),
+        )
     };
+    g.ports.identity.owner(&ctx, &stream.operation()).await?;
     let guard = Guard {
+        revoked,
         g,
         id: Uuid::new_v4(),
         _permit: permit,
@@ -351,7 +402,12 @@ pub(super) async fn connect(
         stream.clone(),
         move |ws| {
             Box::pin(async move {
-                match view(&app, &ctx, &guard, &stream, &task, ws).await {
+                let result = tokio::select! {
+                    biased;
+                    ()=guard.revoked.cancelled()=>Err(CoreError::Unauthorized),
+                    result=view(&app,&ctx,&guard,&stream,&task,ws)=>result,
+                };
+                match result {
                     Ok(()) => {}
                     Err(CoreError::Unauthorized | CoreError::Forbidden) => {
                         end(ws, &task, "session_lost", 4401).await
@@ -405,9 +461,11 @@ async fn view(
     let mut last = Instant::now();
     let mut resync = None;
     let mut resync_due: Option<Instant> = None;
+    let mut snapshot = None;
     loop {
         let mut force = false;
         let picture = tokio::select! {
+        biased;
         _=check.tick()=>None,
         _=tokio::time::sleep_until(resync_due.unwrap_or_else(Instant::now)),if resync_due.is_some()=>{resync_due=None;force=true;None},
         notice=notices.recv()=>match notice{
@@ -431,48 +489,55 @@ async fn view(
         },
         change=rx.changed()=>{if change.is_err(){break}rx.borrow_and_update().clone()}
         };
-        let call = stream.operation();
-        let view = timeout_at(call.deadline, async {
-            g.ports.identity.owner(ctx, &call).await?;
-            g.ports
-                .views
-                .preview(&mut app.store()?.read(ctx).await?, task)
-                .await
-        })
-        .await
-        .map_err(|_| CoreError::Timeout)??;
-        if let Some(reason) = view.ended {
-            end(ws, task, reason, 1000).await;
-            break;
+        let refresh = snapshot.is_none() || (picture.is_none() && !force);
+        if refresh {
+            let call = stream.operation();
+            let view = timeout_at(call.deadline, async {
+                g.ports.identity.owner(ctx, &call).await?;
+                g.ports
+                    .views
+                    .preview(&mut app.store()?.read(ctx).await?, task)
+                    .await
+            })
+            .await
+            .map_err(|_| CoreError::Timeout)??;
+            if let Some(reason) = view.ended {
+                end(ws, task, reason, 1000).await;
+                break;
+            }
+            snapshot = Some(view);
         }
+        let view = snapshot.as_ref().ok_or(CoreError::Internal)?;
         let mut state = json!({"type":"state","taskId":task,"status":"waiting"});
         let mut image = None;
         let mut steps = vec![];
         let mut recent = HashMap::new();
-        for mut step in view.steps.into_iter().take(5) {
-            let Some(id) = step["callId"].as_str().map(str::to_owned) else {
-                continue;
-            };
-            let phase = step["status"].as_str().unwrap_or_default().to_owned();
-            if history.get(&id) != Some(&phase) {
-                // Only a live completion on the current device can carry a pointer.
-                if (initial
-                    || phase != "done"
-                    || !view.calls.contains(&id)
-                    || !["x", "y"].iter().all(|key| {
-                        step["pointer"][key]
-                            .as_f64()
-                            .is_some_and(|n| (0.0..=1.0).contains(&n))
-                    }))
-                    && let Some(obj) = step.as_object_mut()
-                {
-                    obj.remove("pointer");
+        if refresh {
+            for mut step in view.steps.iter().take(5).cloned() {
+                let Some(id) = step["callId"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                let phase = step["status"].as_str().unwrap_or_default().to_owned();
+                if history.get(&id) != Some(&phase) {
+                    // Only a live completion on the current device can carry a pointer.
+                    if (initial
+                        || phase != "done"
+                        || !view.calls.contains(&id)
+                        || !["x", "y"].iter().all(|key| {
+                            step["pointer"][key]
+                                .as_f64()
+                                .is_some_and(|n| (0.0..=1.0).contains(&n))
+                        }))
+                        && let Some(obj) = step.as_object_mut()
+                    {
+                        obj.remove("pointer");
+                    }
+                    steps.push(step);
                 }
-                steps.push(step);
+                recent.insert(id, phase);
             }
-            recent.insert(id, phase);
+            history = recent;
         }
-        history = recent;
         if let Some(device) = &view.device {
             let Some(c) = g.connection(device) else {
                 end(ws, task, "device_offline", 1000).await;
@@ -484,16 +549,16 @@ async fn view(
                 current = Some(c.link.socket)
             }
             state["deviceId"] = json!(device);
-            if let Some(name) = view.name {
+            if let Some(name) = &view.name {
                 state["deviceName"] = json!(name)
             }
-            if let Some(platform) = view.platform {
+            if let Some(platform) = &view.platform {
                 state["devicePlatform"] = json!(platform)
             }
             if !c.live.lock().is_ok_and(|l| l.preview) {
                 state["status"] = json!("unsupported")
             } else {
-                if force
+                if (force || changed)
                     && let Ok(feeds) = g.preview.feeds.lock()
                     && let Some(feed) = feeds.get(device)
                     && feed.resync.elapsed() < Duration::from_secs(1)
@@ -501,8 +566,10 @@ async fn view(
                     resync_due = Some(feed.resync + Duration::from_secs(1));
                     force = false;
                 }
-                g.preview
-                    .subscribe(&c, guard.id, &view.calls, &sender, force || changed);
+                if refresh || changed || force {
+                    g.preview
+                        .subscribe(&c, guard.id, task, &view.calls, &sender, force || changed);
+                }
                 match picture {
                     Some(Picture::Offline) => {
                         end(ws, task, "device_offline", 1000).await;
@@ -565,7 +632,7 @@ async fn view(
             if rx.has_changed().unwrap_or(true) {
                 continue;
             }
-            // Mark consumed keyframes only after the authorization recheck.
+            // Preserve a pending pause or replacement picture.
             if let Message::Binary(ref bytes) = img {
                 sender.send_if_modified(|p| {
                     if matches!(p, Some(Picture::Frame { data: Some(now), .. }) if now.as_ptr()==bytes.as_ptr()) {
