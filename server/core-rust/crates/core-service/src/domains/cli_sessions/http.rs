@@ -27,6 +27,29 @@ pub const ROUTES: &[Route] = &[
         get(super::stream::connect)
     }),
     read!(""),
+    read!("/file"),
+    write!("file/site"),
+    write!("uploads/prepare"),
+    write!("uploads/complete"),
+    Route::new("/api/cli-agents/file/raw", Timeout::Long, || {
+        get(files::raw)
+    }),
+    Route::new("/api/cli-agents/site/{*path}", Timeout::Long, || {
+        get(files::site)
+    }),
+    Route::new("/api/cli-agents/images/{id}", Timeout::Long, || {
+        get(files::image)
+    }),
+    Route::new("/api/cli-agents/attach", Timeout::Upload, || {
+        post(files::upload)
+    })
+    .body_limit(8388608)
+    .write(),
+    Route::new("/api/cli-agents/images", Timeout::Upload, || {
+        post(files::upload)
+    })
+    .body_limit(26214400)
+    .write(),
     read!("/items"),
     read!("/queue"),
     read!("/send-receipt"),
@@ -160,6 +183,7 @@ impl Hub {
                     json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?}),
                 )
             }
+            "file" => self.file_view(ctx, call, &q).await,
             "queue" => Ok(json!({"queue":read().await?.cli_queue(string(&q,"key")?,c).await?})),
             "requests" => Ok(json!({"requests":read().await?.cli_requests(key,c).await?})),
             "send-receipt" => {
@@ -275,6 +299,10 @@ impl Hub {
         let key = b["key"].as_str().unwrap_or("").to_owned();
         let c = &self.0.cipher;
         match path {
+            "file/site" => self.issue_site(ctx, call, &b).await,
+            "uploads/prepare" | "uploads/complete" => {
+                self.direct(ctx, &b, path.ends_with("prepare"), call).await
+            }
             "open-local" => Err(CoreError::Legacy {
                 status: 410,
                 code: Some("unsupported"),

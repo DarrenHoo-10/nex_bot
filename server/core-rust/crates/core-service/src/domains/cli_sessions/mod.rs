@@ -1,5 +1,8 @@
 //! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
+mod files;
 mod http;
+mod media;
+pub use files::{Files, Resources};
 mod link;
 mod stream;
 mod terminal;
@@ -43,6 +46,7 @@ pub trait Extensions: Send + Sync {
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
+    files: OnceLock<Files>,
     store: PgStore,
     terms: Mutex<terminal::Terminals>,
     streams: Mutex<stream::Streams>,
@@ -104,6 +108,7 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         Ok(Self(Arc::new(Inner {
+            files: OnceLock::new(),
             store,
             terms: Mutex::default(),
             streams: Mutex::default(),
@@ -250,9 +255,14 @@ impl Hub {
             Reservation::Replay(v) => return Ok(v),
             Reservation::New(id) => id,
         };
+        let mut args = args;
+        if matches!(op, "send" | "steer") {
+            self.deliver_media(&mut tx, device, &mut args).await?
+        }
         let mut notify = self.0.receipts.subscribe();
         tx.commit().await?;
         call.check()?;
+        self.register_images(&args).await?;
         self.dispatch(
             Dispatch {
                 device: device.into(),
@@ -329,11 +339,13 @@ impl Hub {
             (l.socket, s["sendVia"].as_str().map(str::to_owned))
         };
         let mut tx = self.write(&self.0.job, &self.call()).await?;
-        if let Some(op) = tx
+        if let Some(mut op) = tx
             .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
             .await?
         {
+            self.deliver_media(&mut tx, d, &mut op.args).await?;
             tx.commit().await?;
+            self.register_images(&op.args).await?;
             self.dispatch(op, socket)?;
         }
         Ok(())
@@ -418,42 +430,82 @@ impl Sessions for Hub {
     }
 }
 
-pub const JOBS: &[jobs::Job] = &[jobs::Job {
-    name: "cli.queue",
-    owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Every(Duration::from_secs(1)),
-    stop: jobs::Stop::Cancel,
-    run: |run| {
-        Box::pin(async move {
-            let h = run.state.service::<Hub>()?;
-            loop {
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                let more = tx
-                    .cli_recover(matches!(run.phase, jobs::Phase::Recover))
-                    .await?;
-                tx.commit().await?;
-                if !more {
-                    break;
+pub const JOBS: &[jobs::Job] = &[
+    jobs::Job {
+        name: "cli.image_sweep",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                loop {
+                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                    let more = tx.cli_clean_images().await?;
+                    tx.commit().await?;
+                    if !more {
+                        break;
+                    }
                 }
-            }
-            let devices = h
-                .links()?
-                .iter()
-                .filter(|(_, l)| l.ready)
-                .map(|(d, _)| d.clone())
-                .collect::<Vec<_>>();
-            for key in
-                h.0.store
-                    .read(&run.context)
-                    .await?
-                    .cli_heads(&devices)
-                    .await?
-            {
-                if h.pump(&key).await.is_err() {
-                    eprintln!("CLI queue dispatch deferred")
-                }
-            }
-            Ok(None)
-        })
+                Ok(None)
+            })
+        },
     },
-}];
+    jobs::Job {
+        name: "cli.requests",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(30)),
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                loop {
+                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                    let more = tx.cli_expire().await?;
+                    tx.commit().await?;
+                    if !more {
+                        break;
+                    }
+                }
+                Ok(None)
+            })
+        },
+    },
+    jobs::Job {
+        name: "cli.queue",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(1)),
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                let h = run.state.service::<Hub>()?;
+                loop {
+                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                    let more = tx
+                        .cli_recover(matches!(run.phase, jobs::Phase::Recover))
+                        .await?;
+                    tx.commit().await?;
+                    if !more {
+                        break;
+                    }
+                }
+                let devices = h
+                    .links()?
+                    .iter()
+                    .filter(|(_, l)| l.ready)
+                    .map(|(d, _)| d.clone())
+                    .collect::<Vec<_>>();
+                for key in
+                    h.0.store
+                        .read(&run.context)
+                        .await?
+                        .cli_heads(&devices)
+                        .await?
+                {
+                    if h.pump(&key).await.is_err() {
+                        eprintln!("CLI queue dispatch deferred")
+                    }
+                }
+                Ok(None)
+            })
+        },
+    },
+];

@@ -168,3 +168,5 @@ pub use ops::*;
 mod queue;
 pub use queue::*;
 mod events;
+mod media;
+pub use media::*;
