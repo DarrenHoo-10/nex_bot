@@ -26,9 +26,10 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 mod cli;
+mod commands;
 mod regroup;
 mod worker;
-pub use cli::{CliContext, kb};
+pub use commands::{Approval, CommandRequest, Commands, Preview};
 pub use worker::{JOBS, Workers};
 
 pub struct Services {

@@ -115,6 +115,7 @@ impl RequestAuth for Auth {
 struct Memory(
     Arc<std::sync::Mutex<Vec<(String, Page)>>>,
     Arc<std::sync::Mutex<Vec<Value>>>,
+    Arc<std::sync::atomic::AtomicUsize>,
 );
 impl Policy for Memory {
     fn sensitive_words(&self, s: &str) -> Vec<String> {
@@ -188,8 +189,8 @@ impl<T: Send> Sources<T> for Memory {
                 .unwrap()
                 .iter()
                 .map(|(id, p)| Document {
-                    scope: "workspace".into(),
-                    bot_id: None,
+                    scope: if id == "private" { "bot" } else { "workspace" }.into(),
+                    bot_id: (id == "private").then(|| "b".into()),
                     bot_name: None,
                     book_id: Some(id.clone()),
                     page: p.clone(),
@@ -307,7 +308,11 @@ impl Retrieval for Memory {
         Some(f32::from_le_bytes(stored.try_into().ok()?) as f64)
     }
     fn embed<'a>(&'a self, _: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
-        Box::pin(async { Ok(None) })
+        self.2.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            Ok(None)
+        })
     }
     fn rerank<'a>(&'a self, q: &'a str, texts: &'a [String]) -> Reply<'a, Option<Vec<f64>>> {
         Box::pin(async move {
@@ -622,6 +627,25 @@ async fn trusted(wid: Uuid, method: &str, path: &'static str) -> WorkspaceContex
         .await
         .unwrap()
 }
+fn command<'a>(wire_name: &'a str, receipt: &'a str, args: &'a Value) -> CommandRequest<'a> {
+    CommandRequest {
+        wire_name,
+        receipt,
+        args,
+        session: "device:e:s",
+        public_group: false,
+        approved: None,
+    }
+}
+fn approved<'a>(req: CommandRequest<'a>, preview: &'a Preview) -> CommandRequest<'a> {
+    CommandRequest {
+        approved: Some(Approval {
+            id: &preview.id,
+            version: preview.version,
+        }),
+        ..req
+    }
+}
 #[tokio::test]
 async fn organizer_recovery_and_cli_confirmation() {
     async fn scenario(db: core_store::postgres::fixture::Database) {
@@ -669,63 +693,74 @@ async fn organizer_recovery_and_cli_confirmation() {
         assert_eq!(model.model.load(Ordering::SeqCst), 1);
         assert_eq!(model.inbox.load(Ordering::SeqCst), 2);
         let device = trusted(db.wid, "CLI", "/kb").await;
-        let cli = |approved| CliContext {
-            context: &device,
-            fence: &fence,
-            session: "device:e:s",
-            public_group: false,
-            approved,
-        };
         let page = json!({"book":"matters-repo","page":"valid"});
-        let read = kb(&state, cli(None), "read", &page).await.unwrap();
+        let read_req = command("kb.read", "read", &page);
+        let read = Commands
+            .execute(&state, &device, &fence, read_req)
+            .await
+            .unwrap();
         assert_eq!(read["data"]["page"]["title"], "有效事项", "{read}");
         assert!(string(&read["text"]).contains("采用试验数据"));
-        let denied = kb(
-            &state,
-            CliContext {
-                public_group: true,
-                ..cli(None)
-            },
-            "read",
-            &page,
-        )
-        .await
-        .unwrap();
+        let denied = Commands
+            .execute(
+                &state,
+                &device,
+                &fence,
+                CommandRequest {
+                    public_group: true,
+                    ..read_req
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(denied["ok"], false);
-        let search = kb(&state, cli(None), "search", &json!({"query":"试验"}))
+        let search = Commands
+            .execute(
+                &state,
+                &device,
+                &fence,
+                command("kb.search", "find", &json!({"query":"试验"})),
+            )
             .await
             .unwrap();
         assert_eq!(search["data"]["hits"][0]["pageSlug"], "valid");
-        let pending = kb(&state, cli(None), "delete", &page).await.unwrap();
-        assert_eq!(pending["confirmation"]["version"], 1);
-        let update = kb(
-            &state,
-            cli(None),
-            "update",
-            &json!({"book":"matters-repo","page":"valid","content":"修改后","version":1}),
-        )
-        .await
-        .unwrap();
+        let delete = command("kb.delete", "delete", &page);
+        let pending = Commands.preview(&state, &device, delete).await.unwrap();
+        assert_eq!(pending.version, 1);
+        let update = Commands
+            .execute(
+                &state,
+                &device,
+                &fence,
+                command(
+                    "kb.update",
+                    "update",
+                    &json!({"book":"matters-repo","page":"valid","content":"修改后","version":1}),
+                ),
+            )
+            .await
+            .unwrap();
         assert_eq!(update["ok"], true, "{update}");
-        let conflict = kb(&state, cli(Some(&pending["confirmation"])), "delete", &page)
+        let conflict = Commands
+            .execute(&state, &device, &fence, approved(delete, &pending))
             .await
             .unwrap();
         assert_eq!(conflict["ok"], false);
-        let pending = kb(&state, cli(None), "delete", &page).await.unwrap();
-        let removed = kb(&state, cli(Some(&pending["confirmation"])), "delete", &page)
+        let pending = Commands.preview(&state, &device, delete).await.unwrap();
+        let removed = Commands
+            .execute(&state, &device, &fence, approved(delete, &pending))
             .await
             .unwrap();
         assert_eq!(removed["data"]["deleted"], true, "{removed}");
-        let created = kb(
-            &state,
-            cli(None),
-            "create",
-            &json!({"book":"matters-repo","title":"示例","content":"撤回测试","slug":"withdraw"}),
-        )
-        .await
-        .unwrap();
+        let created=Commands.execute(&state,&device,&fence,command("kb.create","create",&json!({"book":"matters-repo","title":"示例","content":"撤回测试","slug":"withdraw"}))).await.unwrap();
         assert_eq!(created["ok"], true, "{created}");
-        let hits = kb(&state, cli(None), "search", &json!({"query":"撤回测试"}))
+        let hits = Commands
+            .execute(
+                &state,
+                &device,
+                &fence,
+                command("kb.search", "withdraw-search", &json!({"query":"撤回测试"})),
+            )
             .await
             .unwrap();
         assert_eq!(hits["data"]["hits"], json!([]), "{hits}");
@@ -739,6 +774,8 @@ async fn organizer_recovery_and_cli_confirmation() {
     isolated(scenario).await
 }
 
+#[path = "command_tests.rs"]
+mod command_tests;
 #[test]
 fn legacy_cli_labels_and_truncation() {
     let reference: Value =
