@@ -1,0 +1,365 @@
+use super::*;
+use monitor::{Event, accepted};
+impl PgWrite {
+    async fn monitor_row(&mut self, id: &str) -> Result<Value> {
+        sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m WHERE m.wid=$1 AND id=$2 FOR UPDATE")
+ .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("监视配置不存在"))
+    }
+    pub async fn monitor_command(
+        &mut self,
+        svc: &Services<'_>,
+        action: &str,
+        v: &Value,
+    ) -> Result<Value> {
+        let session = subject(self)?;
+        let wid = self.context().wid();
+        let now = self.connector_lock().await?;
+        if !svc.port.session(self, &session.0, session.1).await? {
+            return Err(CoreError::Unauthorized);
+        }
+        if action == "list" {
+            let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m WHERE wid=$1 ORDER BY created_at,legacy_seq").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+            return Ok(json!({"monitors":rows.iter().map(monitor::view).collect::<Vec<_>>()}));
+        }
+        let prev = if action == "save" && (v["id"].is_null() || v["id"] == "") {
+            Value::Null
+        } else {
+            self.monitor_row(text(&v["id"], 100)?).await?
+        };
+        if !prev.is_null() && prev["version"] != v["version"] {
+            return Err(invalid(MONITOR_STALE));
+        }
+        let mid = prev["id"].as_str().map_or_else(id, str::to_owned);
+        match action {
+            "delete" => {
+                svc.port
+                    .route(self, RouteChange::Monitor(&mid, false))
+                    .await?;
+                sqlx::query("DELETE FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2")
+                    .bind(wid)
+                    .bind(&mid)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                svc.port.audit(self, "monitor.delete", &mid).await?;
+            }
+            "toggle" => {
+                let enabled = v["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| invalid(MONITOR_STALE))?;
+                sqlx::query("UPDATE app.personal_connector_monitors SET enabled=$3,version=version+1 WHERE wid=$1 AND id=$2").bind(wid).bind(&mid).bind(i64::from(enabled)).execute(self.connection()).await.map_err(db_error)?;
+                svc.port
+                    .route(
+                        self,
+                        RouteChange::Monitor(&mid, enabled && prev["secret_enc"].is_string()),
+                    )
+                    .await?;
+                svc.port.audit(self, "monitor.toggle", &mid).await?;
+            }
+            "save" => {
+                if prev.is_null()
+                    && sqlx::query_scalar::<_, i64>(
+                        "SELECT count(*) FROM app.personal_connector_monitors WHERE wid=$1",
+                    )
+                    .bind(wid)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?
+                        >= 20
+                {
+                    return Err(invalid("最多可建 20 个监视配置"));
+                }
+                let field =
+                    |k: &str, old: &str| v.get(k).filter(|x| !x.is_null()).unwrap_or(&prev[old]);
+                let connector = text(field("connectorId", "connector_id"), 100)?;
+                if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.personal_connectors WHERE wid=$1 AND id=$2 AND enabled=1 AND provider='github')").bind(wid).bind(connector).fetch_one(self.connection()).await.map_err(db_error)?{return Err(invalid("监视必须挂在已启用的 GitHub 连接器上"))}
+                let bot = text(field("botId", "bot_id"), 100)?;
+                if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND owner_user_id='local-owner' AND status='active' FOR SHARE)").bind(wid).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?{return Err(invalid("投递目标助手不存在"))}
+                let name = field("name", "name");
+                let name = if name.is_null() {
+                    "GitHub 监视"
+                } else {
+                    text(name, 80)?
+                };
+                let repos = monitor::repos(&v["repos"]);
+                if repos.is_empty() {
+                    return Err(invalid("请至少指定一个要监听的仓库（owner/name）"));
+                }
+                let muted = monitor::repos(&v["mutedRepos"]);
+                let branches = monitor::branches(&v["ignoreBranches"]);
+                let ci = v["ciMode"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "mine" | "off" | "all" | "default_branch"))
+                    .unwrap_or("mine");
+                let mode = if v["delivery"] == "task" {
+                    "task"
+                } else {
+                    "notify"
+                };
+                let interval = core_domain::domains::external_bots::clamp(
+                    &v["intervalSeconds"],
+                    300,
+                    60,
+                    3600,
+                );
+                let generate = v["regenerateWebhookSecret"] == true
+                    || prev.is_null() && v["enableWebhook"] == true;
+                let secret = if generate {
+                    Some(core_domain::domains::external_bots::secret()?[..40].to_string())
+                } else {
+                    None
+                };
+                let encrypted = secret.as_ref().map(|s| svc.key.encrypt(s)).transpose()?;
+                sqlx::query("INSERT INTO app.personal_connector_monitors AS m(wid,id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,interval_seconds,secret_enc,created_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(wid,id) DO UPDATE SET connector_id=$3,bot_id=$4,name=$5,repos_json=$6,ci_mode=$7,muted_repos_json=$8,ignore_branches_json=$9,delivery=$10,interval_seconds=$11,secret_enc=coalesce($12,m.secret_enc),version=m.version+1")
+ .bind(wid).bind(&mid).bind(connector).bind(bot).bind(name).bind(json!(repos).to_string()).bind(ci).bind(json!(muted).to_string()).bind(json!(branches).to_string()).bind(mode).bind(interval).bind(encrypted).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                let mut out = monitor::view(&self.monitor_row(&mid).await?);
+                svc.port
+                    .route(
+                        self,
+                        RouteChange::Monitor(
+                            &mid,
+                            out["enabled"] == true && out["webhookConfigured"] == true,
+                        ),
+                    )
+                    .await?;
+                svc.port.audit(self, "monitor.save", &mid).await?;
+                if let Some(secret) = secret {
+                    out["webhookSecret"] = json!(secret);
+                    out["webhookPath"] = json!(format!("/hooks/github/{mid}"))
+                }
+                self.notify_on_commit(TICK);
+                return Ok(out);
+            }
+            _ => return Err(CoreError::NotFound),
+        }
+        Ok(json!({"ok":true}))
+    }
+}
+
+impl<M: Send> crate::postgres::PgTx<M> {
+    pub async fn monitor_history(&mut self, connector: &str, mid: &str) -> Result<Vec<Value>> {
+        core_domain::domains::routines::trusted(self.context())?;
+        // Verify ownership and read the bounded history in the same snapshot.
+        // A lookup must not take the configuration row ahead of a workflow.
+        let (owner,rows):(String,Vec<Value>)=sqlx::query_as(
+            "SELECT m.connector_id, ARRAY(
+               SELECT jsonb_build_object('kind',d.kind,'summary',d.summary,'recordedAt',d.delivered_at)
+               FROM app.personal_connector_deliveries d
+               WHERE d.wid=m.wid AND d.monitor_id=m.id AND m.connector_id=$3
+               ORDER BY d.delivered_at DESC,d.legacy_seq DESC LIMIT 50)
+             FROM app.personal_connector_monitors m WHERE m.wid=$1 AND m.id=$2"
+        ).bind(self.context().wid()).bind(mid).bind(connector)
+        .fetch_optional(self.connection()).await.map_err(db_error)?
+        .ok_or_else(||invalid("监视配置不存在"))?;
+        if owner != connector {
+            return Err(invalid("监视不属于此连接器"));
+        }
+        Ok(rows)
+    }
+}
+impl PgWrite {
+    async fn record_delivery(
+        &mut self,
+        mid: &str,
+        fingerprint: &str,
+        kind: &str,
+        summary: &str,
+        now: i64,
+    ) -> Result<bool> {
+        Ok(sqlx::query("INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
+ VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(wid,monitor_id,fingerprint) DO NOTHING")
+ .bind(self.context().wid()).bind(mid).bind(fingerprint).bind(kind).bind(summary).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1)
+    }
+    async fn deliver_monitor(
+        &mut self,
+        svc: &Services<'_>,
+        m: &Value,
+        e: Event,
+        hook: bool,
+        now: i64,
+    ) -> Result<()> {
+        let wid = self.context().wid();
+        let mid = get(m, "id")?;
+        let bot = get(m, "botId")?;
+        let task = m["delivery"] == "task";
+        let (summary, body) = e.content(task);
+        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='active' AND owner_user_id='local-owner' FOR SHARE)").bind(wid).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
+        if let Some(identity)=&e.shared&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.connector_matches WHERE wid=$1 AND monitor_id=$2 AND identity=$3 AND fingerprint=$4 AND paired)")
+            .bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
+        if !self
+            .record_delivery(mid, &e.fingerprint, e.kind, &summary, now)
+            .await?
+        {
+            return Ok(());
+        }
+        if let Some(identity) = &e.shared {
+            // Old hook and poll fingerprints can differ. Match each opposite-source observation
+            // at most once, without merging later independent comments on the same pull request.
+            let paired=sqlx::query("UPDATE app.connector_matches SET paired=true WHERE wid=$1 AND monitor_id=$2 AND identity=$3 AND fingerprint=(
+ SELECT fingerprint FROM app.connector_matches WHERE wid=$1 AND monitor_id=$2 AND identity=$3 AND via_hook<>$4 AND NOT paired AND seen_at>=$5 ORDER BY seen_at LIMIT 1 FOR UPDATE)")
+ .bind(wid).bind(mid).bind(identity).bind(hook).bind(now-(m["intervalSeconds"].as_i64().unwrap_or(300)+15)*1000).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
+            if paired {
+                sqlx::query("INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at,paired) VALUES($1,$2,$3,$4,$5,$6,true)
+                ON CONFLICT(wid,monitor_id,identity,fingerprint) DO UPDATE SET seen_at=$6,paired=true").bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).bind(hook).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                sqlx::query("DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3").bind(wid).bind(mid).bind(&e.fingerprint).execute(self.connection()).await.map_err(db_error)?;
+                return Ok(());
+            }
+            sqlx::query("INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(wid,monitor_id,identity,fingerprint) DO UPDATE SET paired=false,seen_at=$6,via_hook=$5")
+ .bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).bind(hook).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        }
+        let accepted = svc
+            .port
+            .deliver(
+                self,
+                Delivery {
+                    bot,
+                    source: &format!("github-monitor:{mid}:{}", e.fingerprint),
+                    title: &format!("GitHub {}", e.label()),
+                    content: &body,
+                    task,
+                },
+            )
+            .await?;
+        if let Some(task) = accepted {
+            sqlx::query("UPDATE app.personal_connector_deliveries SET task_id=$4 WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3").bind(wid).bind(mid).bind(e.fingerprint).bind(task).execute(self.connection()).await.map_err(db_error)?;
+        }
+        Ok(())
+    }
+}
+impl<M: Send> crate::postgres::PgTx<M> {
+    pub async fn known_hook(&mut self, id: &str) -> Result<bool> {
+        if !matches!(self.context().principal(),Principal::Callback(s) if s==&format!("github.hook:{id}"))
+        {
+            return Err(CoreError::Forbidden);
+        }
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (m.wid,m.connector_id)=(c.wid,c.id) WHERE m.wid=$1 AND m.id=$2 AND m.enabled=1 AND m.secret_enc IS NOT NULL AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL)")
+ .bind(self.context().wid()).bind(id).fetch_one(self.connection()).await.map_err(db_error)
+    }
+}
+impl PgWrite {
+    pub async fn github_hook(
+        &mut self,
+        svc: &Services<'_>,
+        h: &Hook<'_>,
+    ) -> Result<monitor::HookResult> {
+        let now = self.connector_lock().await?;
+        let mid = h.monitor;
+        if !self.known_hook(mid).await? {
+            return Ok(Err("unknown monitor"));
+        }
+        let row = self.monitor_row(mid).await?;
+        let m = monitor::view(&row);
+        let p = match monitor::payload(h, svc.key.decrypt(get(&row, "secret_enc")?)?.as_bytes()) {
+            Ok(p) => p,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let repo = clipped(&p["repository"]["full_name"], 250);
+        if !monitor::watched(&m, &repo) {
+            return Ok(Ok(accepted("repo not watched")));
+        }
+        let fingerprint = format!(
+            "webhook:{}",
+            sha(if h.delivery.is_empty() {
+                std::str::from_utf8(h.raw).unwrap_or_default()
+            } else {
+                h.delivery
+            })
+        );
+        let kind = format!("webhook.{}", prefix(h.event, 64));
+        let summary = json!({"repo":repo,"deliveryId":prefix(h.delivery,100),"hookId":h.hook,"outcome":if h.event=="ping"{"received"}else{"processed"}});
+        if h.event != "ping" {
+            let c = self.connector(get(&row, "connector_id")?).await?;
+            let state = decode(&row, "state_json");
+            let login = c["account"]
+                .as_str()
+                .or_else(|| state["accountLogin"].as_str())
+                .unwrap_or("");
+            let e = match monitor::webhook(&m, h, &p, &repo, login) {
+                Ok(e) => e,
+                Err(reason) => return Ok(Ok(accepted(reason))),
+            };
+            if !self
+                .record_delivery(mid, &fingerprint, &kind, &summary.to_string(), now)
+                .await?
+            {
+                return Ok(Ok(accepted("")));
+            }
+            self.deliver_monitor(svc, &m, e, true, now).await?;
+        } else {
+            self.record_delivery(mid, &fingerprint, &kind, &summary.to_string(), now)
+                .await?;
+        }
+        Ok(Ok(accepted("")))
+    }
+    pub async fn connector_tick(&mut self, svc: &Services<'_>) -> Result<()> {
+        job(self)?;
+        let now = self.connector_lock().await?;
+        let wid = self.context().wid();
+        self.recover_effects().await?;
+        self.expire_connectors(svc, now).await?;
+        for sql in [
+            "DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND delivered_at<$2",
+            "DELETE FROM app.connector_matches WHERE wid=$1 AND seen_at<$2",
+        ] {
+            sqlx::query(sql)
+                .bind(wid)
+                .bind(now - 604800000)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (c.wid,c.id)=(m.wid,m.connector_id)
+ WHERE m.wid=$1 AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL AND m.enabled=1 AND (m.last_run_at IS NULL OR m.last_run_at+m.interval_seconds*1000<=$2)
+ AND NOT EXISTS(SELECT FROM app.connector_work w WHERE w.wid=m.wid AND w.operation='scan' AND w.target=m.id AND w.result IS NULL)
+ ORDER BY m.last_run_at NULLS FIRST,m.legacy_seq LIMIT 20 FOR UPDATE OF m").bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        for m in rows {
+            let mid = get(&m, "id")?;
+            let c = self.connector(get(&m, "connector_id")?).await?;
+            let data = json!({"monitor":monitor::view(&m),"state":decode(&m,"state_json"),"connector":c["id"],"version":c["version"]});
+            self.queue_connector(
+                svc,
+                work::Intent {
+                    op: "scan",
+                    target: mid,
+                    version: num(&m, "version")?,
+                    stamp: stamp(&c),
+                    provider: "github",
+                    args: &data,
+                },
+                now,
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE app.personal_connector_monitors SET last_run_at=$3 WHERE wid=$1 AND id=$2",
+            )
+            .bind(wid)
+            .bind(mid)
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
+        Ok(())
+    }
+    pub(super) async fn apply_scan(
+        &mut self,
+        svc: &Services<'_>,
+        m: &Value,
+        mut scan: monitor::Scan,
+        now: i64,
+    ) -> Result<()> {
+        let wid = self.context().wid();
+        let mid = get(m, "id")?;
+        for fingerprint in scan.clear {
+            sqlx::query("DELETE FROM app.connector_matches WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3").bind(wid).bind(mid).bind(&fingerprint).execute(self.connection()).await.map_err(db_error)?;
+            sqlx::query("DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3").bind(wid).bind(mid).bind(fingerprint).execute(self.connection()).await.map_err(db_error)?;
+        }
+        for event in scan.events {
+            self.deliver_monitor(svc, m, event, false, now).await?
+        }
+        scan.state["accountLogin"] = json!(scan.login);
+        sqlx::query("UPDATE app.personal_connector_monitors SET last_error=NULL,state_json=$3 WHERE wid=$1 AND id=$2 AND version=$4").bind(wid).bind(mid).bind(scan.state.to_string()).bind(num(m,"version")?).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+}

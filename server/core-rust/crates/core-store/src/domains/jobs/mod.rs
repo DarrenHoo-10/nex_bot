@@ -16,7 +16,7 @@ use uuid::Uuid;
 mod archive;
 mod rounds;
 mod settlement;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod tool;
 impl<M: Send> PgTx<M> {
@@ -212,13 +212,7 @@ impl<M: Send> PgTx<M> {
 impl PgWrite {
     async fn job_lock(&mut self) -> Result<i64> {
         trusted(self.context())?;
-        // Todo.start already holds this lock. Always use the same order for settlement.
-        self.todo_lock().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('jobs:'||$1::uuid::text,0))")
-            .bind(self.context().wid())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await

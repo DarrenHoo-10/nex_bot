@@ -196,7 +196,9 @@ impl Book {
         let reasoning = choice(input)?
             .or_else(|| saved["reasoning"].as_str().filter(|s| EFFORT.contains(s)))
             .unwrap_or("high");
-        let image_input = c.options[model]["imageInput"].as_bool().unwrap_or(true);
+        let image_input = c.options[&scope.model]["imageInput"]
+            .as_bool()
+            .unwrap_or(true);
         Ok(Resolved {
             connection: c,
             image_input,
