@@ -193,7 +193,7 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
             collect_indexes(root,&mut indexes);
             eprintln!("D07 page plan analyzed={analyzed} rows={} indexes={indexes:?} ms={}",root["Actual Rows"],plan[0]["Execution Time"]);
             if analyzed {
-                assert!(indexes.iter().any(|s|s.starts_with("message_")));
+                assert!(bounded_message_page(root), "page indexes {indexes:?}");
             }
         }
         macro_rules! measured {($name:literal,$r:ident.$method:ident($($arg:expr),*))=>{{let mut $r=store.read(&c).await.unwrap();let t=Instant::now();let v=$r.$method($($arg),*).await.unwrap();eprintln!("D07 10001 {} {:?}",$name,t.elapsed());v}}}
@@ -248,7 +248,7 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
         collect_indexes(&plan[0]["Plan"],&mut indexes);
         eprintln!("D07 sparse 50/10051 page indexes={indexes:?} ms={}",plan[0]["Execution Time"]);
         assert_eq!(plan[0]["Plan"]["Actual Rows"],41);
-        assert!(indexes.iter().any(|s|s.starts_with("message_")||*s=="chat_message_scope"));
+        assert!(bounded_message_page(&plan[0]["Plan"]), "sparse page indexes {indexes:?}");
     }).await;
 }
 
@@ -493,6 +493,25 @@ async fn history_entry_projects_withdrawals_and_omits_group_executions() {
             INSERT INTO app.group_task_origins SELECT wid,id,'root','dissolved',1 FROM app.tasks").await;
         assert_eq!(store.read(&c).await.unwrap().search_history("b","entry:res",&Local).await.unwrap(),json!([]));
     }).await;
+}
+
+// D06 also indexes the visible (wid, bot_id, seq) range. Both the dense
+// and sparse fixtures must stop on the first page of the message index.
+fn bounded_message_page(node: &Value) -> bool {
+    if node["Relation Name"] == "message"
+        && node["Index Name"].is_string()
+        && node["Index Cond"]
+            .as_str()
+            .is_some_and(|cond| cond.contains("seq"))
+        && node["Actual Loops"] == 1
+        && node["Actual Rows"] == 41
+        && node["Rows Removed by Filter"].as_u64().unwrap_or_default() == 0
+    {
+        return true;
+    }
+    node["Plans"]
+        .as_array()
+        .is_some_and(|plans| plans.iter().any(bounded_message_page))
 }
 
 fn collect_indexes<'a>(node: &'a Value, out: &mut Vec<&'a str>) {

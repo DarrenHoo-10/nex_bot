@@ -64,7 +64,13 @@ async fn old_inbox_orders_deadlock_but_workflow_first_serializes() {
                 (workflow,"SELECT id FROM app.bots WHERE id='b' FOR UPDATE")
             } else {
                 sqlx::query(bot).execute(b.connection()).await.unwrap();
-                ("UPDATE app.conversations SET version=version+1 WHERE bot_id='b'",inbox)
+                // The combined D06 trigger now uses KEY SHARE. Verify that
+                // ordinary updates coexist with the other reader, then
+                // reproduce the old trigger's exclusive bot lock explicitly.
+                let updated=sqlx::query("UPDATE app.conversations SET version=version+1 WHERE bot_id='b'")
+                    .execute(a.connection()).await.unwrap();
+                assert_eq!(updated.rows_affected(),1);
+                ("SELECT id FROM app.bots WHERE id='b' FOR UPDATE",inbox)
             };
             let (l,r)=tokio::join!(sqlx::query(left).execute(a.connection()),sqlx::query(right).execute(b.connection()));
             assert_ne!(l.is_ok(),r.is_ok());

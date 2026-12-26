@@ -164,20 +164,41 @@ async fn external_caller_cannot_manage_owner_job_but_can_stop_external_round() {
 fn explain(sql: &str) -> String {
     format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}")
 }
+// D08's covering index uses the same ordering as a backwards scan of
+// D07's task_history. In both plans the lateral lookup must stop at one row.
+fn latest_round_index(node: &Value) -> Option<&str> {
+    if node["Relation Name"] == "tasks"
+        && node["Actual Rows"] == 1
+        && node["Index Cond"]
+            .as_str()
+            .is_some_and(|c| c.contains("conversation_id"))
+        && matches!(
+            (node["Index Name"].as_str(), node["Scan Direction"].as_str()),
+            (Some("task_history"), Some("Backward")) | (Some("runtime_last_end"), Some("Forward"))
+        )
+    {
+        return node["Index Name"].as_str();
+    }
+    node["Plans"]
+        .as_array()?
+        .iter()
+        .find_map(latest_round_index)
+}
+
 fn plan(label: &str, explain: Value) {
     let root = &explain[0];
     let node = &root["Plan"];
-    let raw = explain.to_string();
+    let latest = latest_round_index(node);
     eprintln!(
         "G5_PLAN {label} ms={} rows={} hit={} read={} latest_index={}",
         root["Execution Time"],
         node["Actual Rows"],
         node["Shared Hit Blocks"],
         node["Shared Read Blocks"],
-        raw.contains("task_history")
+        latest.unwrap_or("none")
     );
     if label == "page" {
-        assert!(raw.contains("task_history"));
+        assert!(latest.is_some());
         assert_eq!(node["Actual Rows"], 26);
     }
 }
