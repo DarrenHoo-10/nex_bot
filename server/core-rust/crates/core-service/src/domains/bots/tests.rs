@@ -201,8 +201,10 @@ fn domain_cleaners(links: &Arc<Partners>, integrated: bool) -> Cleaners {
     }
     Cleaners::new(domains.into_iter().map(|d| {
         let cleaner: Arc<dyn Cleaner<PgWrite>> = if integrated
-            && matches!(d, CleanupOwner::D07 | CleanupOwner::D08 | CleanupOwner::D11)
-        {
+            && matches!(
+                d,
+                CleanupOwner::D07 | CleanupOwner::D08 | CleanupOwner::D11 | CleanupOwner::D27
+            ) {
             Arc::new(core_store::domains::bots::fixture::FixtureCleaner(d))
         } else {
             links.clone()
@@ -1395,16 +1397,25 @@ async fn all_bot_relations_have_a_declared_cleanup_policy() {
 }
 
 #[tokio::test]
-async fn storage_refuses_empty_and_foreign_bot_workspaces() {
-    isolated(|db|async move{
-        let (_,_,fence,_)=state(&db).await;
-        for scope in ["","foreign"]{
+async fn bot_workspace_defaults_to_personal_only_when_omitted() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        db.seed(
+            state.store().unwrap(), &ctx, &fence,
+            "INSERT INTO app.bots(wid,id,owner_user_id,status)
+             VALUES(app.current_wid(),'omitted','local-owner','active')",
+        ).await;
+        let workspace: String = sqlx::query_scalar(
+            "SELECT workspace_id FROM app.bots WHERE wid=$1 AND id='omitted'"
+        ).bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(workspace, "personal");
+        for (scope, code) in [(None, "23502"), (Some(""), "23514"), (Some("foreign"), "23514")] {
             let mut tx=db.runtime.begin().await.unwrap();
             sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.unwrap();
             sqlx::query("SELECT control.bind_writer($1,1,$2,1)").bind(db.cut).bind(fence.owner_boot()).execute(&mut *tx).await.unwrap();
             let err=sqlx::query("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES($1,'bad',$2,'local-owner','active')")
                 .bind(db.wid).bind(scope).execute(&mut *tx).await.unwrap_err();
-            assert_eq!(err.as_database_error().unwrap().code().as_deref(),Some("23514"));
+            assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some(code));
             tx.rollback().await.unwrap();
         }
     }).await;
@@ -2032,6 +2043,7 @@ async fn preview_rejects_a_scope_change_between_count_and_ticket() {
     .await;
 }
 
+mod memory;
 mod plans;
 mod retirement;
 mod scope;
