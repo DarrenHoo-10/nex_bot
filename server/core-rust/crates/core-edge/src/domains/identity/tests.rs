@@ -2516,6 +2516,11 @@ async fn image_ports_forward_the_original_transaction_and_result() {
     use core_domain::domains::models::{Change as ModelChange, Links, network::Network};
 
     struct Images;
+    impl core_domain::domains::models::SessionCheck for Images {
+        fn recheck<'a>(&'a self, _: &'a WorkspaceContext) -> Pending<'a, ()> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+    }
     impl ModelEvents for Images {
         fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
             Box::pin(async { Err(CoreError::MissingService) })
@@ -2562,6 +2567,7 @@ async fn image_ports_forward_the_original_transaction_and_result() {
     }
     isolated(|db| async move {
         let links = ModelLinks {
+            auth: Arc::new(Images),
             events: Images,
             network: Network::Local,
         };
@@ -2621,6 +2627,7 @@ async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants()
     isolated(|db| async move {
         let f = fixture(&db).await;
         let links = ModelLinks {
+            auth: f.auth.clone(),
             network: Network::Public { exceptions: vec![] },
             events: Unused,
         };
@@ -2693,6 +2700,7 @@ async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants()
                 native
             );
             assert!(identity.phone_active(&ctx, "s", &call()).await.unwrap());
+            links.recheck(&ctx).await.unwrap();
             let mut read = db.other.read(&ctx).await.unwrap();
             let user = links.authorize_read(&mut read, None).await.unwrap();
             assert!(user.owner);
@@ -2705,6 +2713,27 @@ async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants()
             let fence = ctx.claim(&db.other, &call()).await.unwrap();
             let mut tx = db.other.write(&ctx, &fence).await.unwrap();
             assert!(links.authorize(&mut tx, None).await.unwrap() == user);
+            drop(tx);
+            if internal {
+                run(
+                    &f.public,
+                    req("/api/auth/logout", "synthetic", Some(json!({}))),
+                    200,
+                )
+                .await;
+                // Even a still-current W projection cannot authorize a late model result.
+                assert_eq!(
+                    db.other
+                        .read(&ctx)
+                        .await
+                        .unwrap()
+                        .projected_version("s")
+                        .await
+                        .unwrap(),
+                    Some(9)
+                );
+                assert_eq!(links.recheck(&ctx).await, Err(CoreError::Unauthorized));
+            }
         }
     })
     .await

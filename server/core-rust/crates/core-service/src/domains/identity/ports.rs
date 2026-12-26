@@ -56,6 +56,17 @@ impl Identity for DeviceIdentity {
         })
     }
 }
+impl core_domain::domains::models::SessionCheck for WorkspaceAuth {
+    fn recheck<'a>(&'a self, ctx: &'a WorkspaceContext) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let call = Call {
+                deadline: Instant::now() + Duration::from_millis(TTL as u64),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            WorkspaceAuth::recheck(self, ctx, &call).await
+        })
+    }
+}
 impl core_store::domains::identity::ConnectorSessionCheck for WorkspaceAuth {
     fn active<'a>(
         &'a self,

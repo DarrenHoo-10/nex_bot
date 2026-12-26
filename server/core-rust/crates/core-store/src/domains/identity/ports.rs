@@ -24,10 +24,14 @@ pub trait ModelEvents: Send + Sync {
     fn changed<'a>(&'a self, tx: &'a mut PgWrite, event: m::Change<'a>) -> Pending<'a, ()>;
 }
 pub struct ModelLinks<T> {
+    pub auth: std::sync::Arc<dyn m::SessionCheck>,
     pub events: T,
     pub network: m::network::Network,
 }
 impl<T: ModelEvents> m::Links<PgWrite, PgRead> for ModelLinks<T> {
+    fn recheck<'a>(&'a self, ctx: &'a core_domain::access::WorkspaceContext) -> Pending<'a, ()> {
+        self.auth.recheck(ctx)
+    }
     fn image_task<'a>(&'a self, tx: &'a mut PgWrite, operation: &'a str) -> Pending<'a, String> {
         self.events.image_task(tx, operation)
     }
