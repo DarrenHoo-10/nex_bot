@@ -1,0 +1,423 @@
+use super::*;
+pub struct Attempt {
+    pub part: Part,
+    pub attempt: Uuid,
+}
+pub struct Intent<'a> {
+    pub source: &'a str,
+    pub app: &'a str,
+    pub chat: &'a str,
+    pub conversation: &'a str,
+    pub actor: &'a str,
+    pub audience: &'a str,
+    pub root: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub job: Option<&'a str>,
+    pub subscription: Option<(&'a str, i64)>,
+    pub kind: Option<&'a str>,
+    pub scenario: &'a str,
+    pub inline: bool,
+    pub part: i64,
+    pub content: String,
+    pub msg_type: &'a str,
+}
+fn part(v: Value) -> Result<Part> {
+    serde_json::from_value(v).map_err(|_| CoreError::Internal)
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn feishu_part(&mut self, id: &str) -> Result<Part> {
+        let w = self.context().wid();
+        let data:Value=opt!(self,"SELECT to_jsonb(p) FROM app.feishu_delivery_parts p JOIN app.feishu_destinations d USING(wid,app_id,chat_id)
+ LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
+ WHERE p.wid=$1 AND p.id=$2 AND ((p.binding IS NULL AND a.owner_open_id=d.actor_open_id)
+ OR (p.binding IS NOT NULL AND d.binding=p.binding AND p.binding->>'actorOpenId'=d.actor_open_id))",w,id).ok_or(error("没有管理此投递的权限"))?;
+        let mut p = part(data)?;
+        if p.part > 0 && p.root_id.is_none() {
+            p.root_id = opt!(
+                self,
+                "SELECT message_id FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=0 AND state='sent' AND message_id IS NOT NULL",
+                w,
+                &p.source_key,
+                &p.app_id,
+                &p.chat_id
+            );
+        }
+        Ok(p)
+    }
+    pub async fn feishu_deliveries(&mut self) -> Result<Value> {
+        let w = self.context().wid();
+        let rows=list!(self,"SELECT (to_jsonb(p)-ARRAY['wid','attempt','started_at','claim_epoch','binding']) ||
+ jsonb_build_object('dedupUntil',p.first_post_at+3600000,'state',CASE WHEN p.state='unknown' OR
+ (p.state='pending' AND p.operation='send' AND (p.first_post_at>$2 OR p.first_post_at<=$2-3600000)) THEN 'needs_reconciliation' ELSE p.state END,
+ 'reconciliation',COALESCE((SELECT jsonb_agg(to_jsonb(h)-'id' ORDER BY h.recorded_at,h.id) FROM
+ (SELECT action,actor,evidence,message_id,recorded_at,id FROM app.feishu_delivery_reconciliations WHERE wid=p.wid AND part_id=p.id ORDER BY recorded_at,id LIMIT 200) h),'[]'))
+ FROM app.feishu_delivery_parts p JOIN app.feishu_destinations d USING(wid,app_id,chat_id)
+ LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
+ WHERE p.wid=$1 AND ((p.binding IS NULL AND a.owner_open_id=d.actor_open_id) OR (p.binding IS NOT NULL AND p.binding=d.binding AND p.binding->>'actorOpenId'=d.actor_open_id))
+ ORDER BY p.created_at DESC,p.source_key,p.part,p.id LIMIT 1000",w,now());
+        Ok(json!({"parts":rows}))
+    }
+    pub async fn feishu_send_allowed(&mut self, p: &Part) -> Result<bool> {
+        let w = self.context().wid();
+        Ok(val!(self,"SELECT EXISTS(SELECT FROM app.feishu_destinations d LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
+ WHERE d.wid=$1 AND d.app_id=$2 AND d.chat_id=$3 AND d.enabled=1 AND
+ ((d.binding IS NULL AND $4::jsonb IS NULL AND a.connection<>'disabled' AND a.owner_open_id=d.actor_open_id)
+ OR ($4 IS NOT NULL AND d.binding=$4 AND d.actor_open_id=$4->>'actorOpenId'))
+ AND (($5='private' AND d.chat_type='p2p' AND d.actor_open_id=$6) OR ($5='public' AND d.chat_type='group'))
+ AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.wid=d.wid AND c.id=$7 AND c.status='deleted')
+ AND CASE WHEN $8::text IS NOT NULL THEN EXISTS(SELECT FROM app.feishu_subscriptions s WHERE s.wid=d.wid AND s.id=$8 AND s.app_id=d.app_id AND s.chat_id=d.chat_id AND s.enabled=1 AND s.audience=$5
+ AND s.kinds_json::jsonb ? $9 AND s.scenarios_json::jsonb ?| ARRAY['all',$10])
+ WHEN d.chat_type='group' THEN COALESCE((SELECT bool_or(s.audience='public' AND COALESCE(s.kinds_json::jsonb ? $9,false)) FROM app.feishu_subscriptions s WHERE s.wid=d.wid AND s.app_id=d.app_id AND s.chat_id=d.chat_id AND s.enabled=1 AND s.scenarios_json::jsonb ?| ARRAY['all','conversation']),true)
+ ELSE true END)",w,&p.app_id,&p.chat_id,p.binding.as_ref().map(|b|json!(b)),&p.audience,&p.actor_open_id,&p.conversation_id,&p.subscription_id,&p.content_kind,&p.scenario))
+    }
+    pub async fn feishu_next_send(&mut self) -> Result<i64> {
+        let w = self.context().wid();
+        Ok(opt!(self,"SELECT next_at FROM app.feishu_delivery_parts WHERE wid=$1 AND state='pending' ORDER BY next_at LIMIT 1",w).unwrap_or(now()+30000))
+    }
+}
+impl PgWrite {
+    pub async fn enqueue_feishu(&mut self, m: &Intent<'_>) -> Result<bool> {
+        let w = self.context().wid();
+        let key = part_key(m.source, m.app, m.chat, m.part);
+        let n=exec!(self,"INSERT INTO app.feishu_delivery_parts(wid,id,source_key,app_id,chat_id,conversation_id,root_id,job_id,content,msg_type,part,operation,target_id,uuid,actor_open_id,audience,subscription_id,subscription_version,content_kind,scenario,created_at,post_tracking_version,inline,binding)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,1,$22,binding FROM app.feishu_destinations WHERE wid=$1 AND app_id=$4 AND chat_id=$5 AND enabled=1 ON CONFLICT DO NOTHING",
+ w,&key,m.source,m.app,m.chat,m.conversation,m.root,m.job,&m.content,m.msg_type,m.part,if m.target.is_some(){"patch"}else{"send"},m.target,&key[..32],m.actor,m.audience,m.subscription.map(|t|t.0),m.subscription.map(|t|t.1),m.kind,m.scenario,now(),i64::from(m.inline));
+        if n == 1 {
+            exec!(
+                self,
+                "INSERT INTO app.personal_feishu_outbound(wid,source_key,app_id,chat_id,created_at,job_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+                w,
+                m.source,
+                m.app,
+                m.chat,
+                now(),
+                m.job
+            );
+            self.notify_on_commit(SEND)
+        }
+        Ok(n == 1)
+    }
+    pub async fn recover_feishu_parts(&mut self) -> Result<bool> {
+        let w = self.context().wid();
+        let n=exec!(self,"WITH batch AS (SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND
+ ((state='sending' AND (claim_epoch IS DISTINCT FROM $2 OR started_at<$3-60000))
+ OR (state='pending' AND operation='send' AND ((attempts>0 AND post_tracking_version=0) OR first_post_at>$3 OR first_post_at<=$3-3600000)))
+ LIMIT 64 FOR UPDATE SKIP LOCKED)
+ UPDATE app.feishu_delivery_parts p SET state='unknown',error=CASE WHEN state='sending' THEN 'interrupted' WHEN post_tracking_version=0 THEN 'legacy_unknown_post_time' ELSE 'uuid_window_expired' END WHERE wid=$1 AND id IN (SELECT id FROM batch)",w,self.fence().epoch() as i64,now());
+        Ok(n == 64)
+    }
+    pub async fn claim_feishu_part(&mut self) -> Result<Option<Attempt>> {
+        let w = self.context().wid();
+        let at = now();
+        let raw: Option<Value> = opt!(
+            self,
+            "SELECT to_jsonb(p) FROM app.feishu_delivery_parts p WHERE wid=$1 AND state='pending' AND next_at<=$2 ORDER BY next_at,created_at,part,id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            w,
+            at
+        );
+        let Some(v) = raw else { return Ok(None) };
+        let mut p = part(v)?;
+        let expired = p.operation == "send"
+            && (p
+                .first_post_at
+                .is_some_and(|t| !(t..t.saturating_add(3600000)).contains(&at))
+                || (p.attempts > 0
+                    && p.first_post_at.is_none()
+                    && p.state == "pending"
+                    && val!(
+                        self,
+                        "SELECT post_tracking_version=0 FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2",
+                        w,
+                        &p.id
+                    )));
+        if expired || !self.feishu_send_allowed(&p).await? {
+            exec!(
+                self,
+                "UPDATE app.feishu_delivery_parts SET state=$3,error=$4 WHERE wid=$1 AND id=$2",
+                w,
+                &p.id,
+                if expired || p.first_post_at.is_some() {
+                    "unknown"
+                } else {
+                    "cancelled"
+                },
+                if expired {
+                    "uuid_window_expired"
+                } else {
+                    "rules_changed"
+                }
+            );
+            return Ok(None);
+        }
+        if p.part > 0 {
+            let prev: Option<String> = opt!(
+                self,
+                "SELECT state FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=$5",
+                w,
+                &p.source_key,
+                &p.app_id,
+                &p.chat_id,
+                p.part - 1
+            );
+            if prev.as_deref() != Some("sent") {
+                exec!(
+                    self,
+                    "UPDATE app.feishu_delivery_parts SET next_at=$3 WHERE wid=$1 AND id=$2",
+                    w,
+                    &p.id,
+                    at + 30000
+                );
+                return Ok(None);
+            }
+            if p.root_id.is_none() {
+                p.root_id = self.feishu_part(&p.id).await?.root_id;
+                if p.root_id.is_none() {
+                    exec!(
+                        self,
+                        "UPDATE app.feishu_delivery_parts SET state='unknown',error='missing_first_part' WHERE wid=$1 AND id=$2",
+                        w,
+                        &p.id
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        let attempt = Uuid::new_v4();
+        exec!(
+            self,
+            "UPDATE app.feishu_delivery_parts SET state='sending',attempt=$3,claim_epoch=$4,started_at=$5,attempts=attempts+1,root_id=$6,first_post_at=CASE WHEN operation='send' THEN coalesce(first_post_at,$5) ELSE first_post_at END,post_tracking_version=1 WHERE wid=$1 AND id=$2",
+            w,
+            &p.id,
+            attempt,
+            self.fence().epoch() as i64,
+            at,
+            &p.root_id
+        );
+        Ok(Some(Attempt { part: p, attempt }))
+    }
+    async fn record_delivery(&mut self, p: &Part, mid: &str) -> Result<()> {
+        if mid.is_empty() {
+            return Err(CoreError::Invalid);
+        }
+        let w = self.context().wid();
+        if p.msg_type == "upload_image" {
+            let meta = parse(&p.content);
+            let key = text(&meta["sticker"], 100)?;
+            let n=exec!(self,"INSERT INTO app.feishu_sticker_keys(wid,sticker_id,app_id,image_key,updated_at)
+ SELECT wid,id,$3,$4,$5 FROM app.feishu_stickers WHERE wid=$1 AND id=$2 AND content_hash=$6
+ ON CONFLICT(wid,sticker_id,app_id) DO UPDATE SET image_key=excluded.image_key,updated_at=excluded.updated_at",w,key,&p.app_id,mid,now(),value(&meta["digest"]));
+            if n != 1 {
+                return Err(CoreError::Forbidden);
+            }
+            exec!(
+                self,
+                "UPDATE app.feishu_delivery_parts SET msg_type='image',content=$3,first_post_at=NULL,next_at=0,attempts=0,state='pending',error=NULL WHERE wid=$1 AND id=$2",
+                w,
+                &p.id,
+                json!({"image_key":mid}).to_string()
+            );
+            self.notify_on_commit(SEND);
+            return Ok(());
+        }
+        if p.msg_type != "reaction" {
+            let root = if p.inline == 1 {
+                mid
+            } else {
+                p.root_id.as_deref().unwrap_or(mid)
+            };
+            let n=exec!(self,"INSERT INTO app.feishu_topic_aliases AS a(wid,app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES($1,$2,$3,$4,$5,$6,$7)
+ ON CONFLICT(wid,app_id,chat_id,alias) DO UPDATE SET root_id=excluded.root_id,job_id=excluded.job_id WHERE a.conversation_id=excluded.conversation_id",w,&p.app_id,&p.chat_id,mid,&p.conversation_id,root,&p.job_id);
+            if n != 1 {
+                return Err(CoreError::Conflict);
+            }
+        }
+        exec!(
+            self,
+            "UPDATE app.feishu_delivery_parts SET state='sent',message_id=$3,root_id=$4,error=NULL WHERE wid=$1 AND id=$2",
+            w,
+            &p.id,
+            mid,
+            &p.root_id
+        );
+        exec!(
+            self,
+            "UPDATE app.personal_feishu_outbound SET message_id=COALESCE(message_id,$5) WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4",
+            w,
+            &p.source_key,
+            &p.app_id,
+            &p.chat_id,
+            mid
+        );
+        exec!(
+            self,
+            "UPDATE app.feishu_delivery_parts SET next_at=0 WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=$5 AND state='pending' AND attempts=0",
+            w,
+            &p.source_key,
+            &p.app_id,
+            &p.chat_id,
+            p.part + 1
+        );
+        if let Some(call) = p.source_key.strip_prefix("tool:") {
+            exec!(
+                self,
+                "UPDATE app.feishu_task_actions SET message_id=$3 WHERE wid=$1 AND id=$2",
+                w,
+                call,
+                mid
+            );
+        }
+        if !p.source_key.starts_with("placeholder:") && p.msg_type != "reaction" {
+            let content = extract(&json!({"message_type":p.msg_type,"content":p.content}));
+            if !content.is_empty() {
+                exec!(self,"INSERT INTO app.feishu_chat_history(wid,app_id,chat_id,message_id,sender_open_id,sender_name,is_bot,msg_type,text_content,parent_id,root_id,created_at)
+ VALUES($1,$2,$3,$4,coalesce((SELECT bot_open_id FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2),$2),'助手',1,$5,$6,$7,$8,$9)
+ ON CONFLICT(wid,app_id,chat_id,message_id) DO UPDATE SET text_content=excluded.text_content,legacy_seq=NULL,created_at=excluded.created_at",w,&p.app_id,&p.chat_id,mid,&p.msg_type,clip(&content,1200),&p.root_id,if p.inline==1{mid}else{p.root_id.as_deref().unwrap_or(mid)},now());
+                self.trim_feishu_history(&p.app_id, &p.chat_id).await?;
+            }
+        }
+        self.notify_on_commit(SEND);
+        self.notify_on_commit(PUBLISH);
+        Ok(())
+    }
+    pub async fn settle_feishu(&mut self, a: &Attempt, outcome: &Outcome) -> Result<()> {
+        let w = self.context().wid();
+        let p = &a.part;
+        let found: Option<i64> = opt!(
+            self,
+            "SELECT attempts FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND state='sending' AND attempt=$3 AND claim_epoch=$4 AND uuid=$5 FOR UPDATE",
+            w,
+            &p.id,
+            a.attempt,
+            self.fence().epoch() as i64,
+            &p.uuid
+        );
+        let attempts = found.ok_or(CoreError::StaleFence)?;
+        if outcome.state == "sent"
+            && let Some(mid) = &outcome.message_id
+        {
+            return self.record_delivery(p, mid).await;
+        }
+        let state = match outcome.state.as_str() {
+            "failed" => "failed",
+            "retry" if attempts < 8 => "pending",
+            "retry" => "failed",
+            _ => "unknown",
+        };
+        exec!(
+            self,
+            "UPDATE app.feishu_delivery_parts SET state=$3,next_at=$4,error=$5 WHERE wid=$1 AND id=$2",
+            w,
+            &p.id,
+            state,
+            now() + (500_i64 << attempts.clamp(0, 7)).min(60000),
+            &outcome.evidence
+        );
+        if state == "pending" {
+            self.notify_on_commit(SEND)
+        }
+        Ok(())
+    }
+    pub async fn reconcile_feishu(
+        &mut self,
+        prior: &Part,
+        r: &Reconcile,
+        actor: &str,
+    ) -> Result<Value> {
+        let mid = validate_reconciliation(r)?;
+        let w = self.context().wid();
+        let lock: Option<String> = opt!(
+            self,
+            "SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND uuid=$3 AND state IN ('unknown','needs_reconciliation') FOR UPDATE",
+            w,
+            &r.id,
+            &prior.uuid
+        );
+        if lock.is_none() {
+            return Err(error("此分段当前无需对账，请刷新状态"));
+        }
+        let p = self.feishu_part(&r.id).await?;
+        if request(&p).content != prior.content
+            || p.binding != prior.binding
+            || p.root_id != prior.root_id
+        {
+            return Err(error("投递状态或权限已改变，请刷新"));
+        }
+        let state = if let Some(mid) = mid {
+            if p.part > 0 && p.root_id.is_none() {
+                return Err(error("首段尚未确认送达，无法核验后续分段话题"));
+            }
+            self.record_delivery(&p, mid).await?;
+            "sent"
+        } else {
+            if !self.feishu_send_allowed(&p).await? {
+                return Err(error("当前投递规则不允许重试，请先核对目的地与订阅"));
+            }
+            // Manual evidence unlocks the same operation. Never mint a second UUID.
+            exec!(
+                self,
+                "UPDATE app.feishu_delivery_parts SET state='pending',first_post_at=NULL,post_tracking_version=1,next_at=0,error=NULL WHERE wid=$1 AND id=$2",
+                w,
+                &r.id
+            );
+            self.notify_on_commit(SEND);
+            "pending"
+        };
+        exec!(
+            self,
+            "INSERT INTO app.feishu_delivery_reconciliations(wid,id,part_id,action,actor,evidence,message_id,previous_uuid,first_post_at,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            w,
+            id(),
+            &r.id,
+            r.action.trim(),
+            actor,
+            r.evidence.trim(),
+            mid,
+            &p.uuid,
+            p.first_post_at,
+            now()
+        );
+        Ok(json!({"id":p.id,"state":state}))
+    }
+}
+
+impl PgWrite {
+    /// An interrupted W send may already have completed on G. Only ask for
+    /// its receipt. No caller of this function is allowed to start a new send.
+    pub async fn feishu_lookup_due(&mut self) -> Result<Option<Part>> {
+        let w = self.context().wid();
+        let row:Option<Value>=opt!(self,"WITH due AS (SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND state='unknown' AND binding IS NOT NULL AND next_at<=$2 ORDER BY next_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE app.feishu_delivery_parts p SET next_at=$2+60000 WHERE wid=$1 AND id IN (SELECT id FROM due) RETURNING to_jsonb(p)",w,now());
+        row.map(part).transpose()
+    }
+    pub async fn feishu_accept_lookup(&mut self, p: &Part, o: &Outcome) -> Result<()> {
+        let w = self.context().wid();
+        let Some(mid) = o.message_id.as_deref().filter(|_| o.state == "sent") else {
+            return Ok(());
+        };
+        if let Some(_id) = opt!(
+            self,
+            "SELECT id::text FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND state='unknown' AND uuid=$3 AND binding=$4 FOR UPDATE",
+            w,
+            &p.id,
+            &p.uuid,
+            json!(p.binding)
+        ) as Option<String>
+        {
+            self.record_delivery(p, mid).await?;
+            exec!(
+                self,
+                "INSERT INTO app.feishu_delivery_reconciliations(wid,id,part_id,action,actor,evidence,message_id,previous_uuid,first_post_at,recorded_at) VALUES($1,$2,$3,'delivered','gateway',$4,$5,$6,$7,$8)",
+                w,
+                id(),
+                &p.id,
+                o.evidence.as_deref().unwrap_or("gateway_receipt"),
+                mid,
+                &p.uuid,
+                p.first_post_at,
+                now()
+            );
+        }
+        Ok(())
+    }
+}

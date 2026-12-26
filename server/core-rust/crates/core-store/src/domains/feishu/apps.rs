@@ -1,0 +1,576 @@
+use super::*;
+use core_domain::domains::identity::random;
+
+impl<M: Send> PgTx<M> {
+    pub async fn feishu_scan(&mut self, token: &str) -> Result<Option<String>> {
+        if !valid_token(token) {
+            return Ok(None);
+        }
+        let w = self.context().wid();
+        let url: Option<String> = opt!(
+            self,
+            "SELECT url FROM app.feishu_flows WHERE wid=$1 AND kind='register' AND stage IN ('qr','sending') AND scan_digest=$2 AND expires_at>$3 AND url IS NOT NULL",
+            w,
+            hash(token),
+            now()
+        );
+        Ok(url.filter(|u| official(u, false)))
+    }
+    pub async fn feishu_flow_state(&mut self, cipher: &WorkspaceCipher) -> Result<Value> {
+        let w = self.context().wid();
+        let rows = list!(
+            self,
+            "SELECT to_jsonb(f)-ARRAY['wid','payload','scan_digest'] FROM app.feishu_flows f WHERE wid=$1 LIMIT 2",
+            w
+        );
+        let mut out = json!({});
+        for row in rows {
+            let registration = row["kind"] == "register";
+            let stage = match value(&row["stage"]) {
+                "sending" | "preparing" if !registration => "polling",
+                "sending" if row["url"].is_string() => "qr",
+                "sending" => "preparing",
+                "unknown" => "error",
+                s => s,
+            };
+            let mut state = json!({"stage":stage});
+            if !registration {
+                state["id"] = row["owner_id"].clone()
+            }
+            if row["url"].is_string() {
+                state["url"] = row["url"].clone();
+                state["expiresAt"] = row["expires_at"].clone()
+            }
+            if stage == "qr"
+                && let Some(token) = row["scan_cipher"].as_str()
+            {
+                state["scanPath"] = format!("/feishu/s/{}", cipher.decrypt(token)?.as_str()).into()
+            }
+            if stage == "error" {
+                state["error"] = if registration {
+                    "飞书连接失败，请稍后重试"
+                } else {
+                    "飞书授权失败，请稍后重试"
+                }
+                .into()
+            }
+            out[if registration { "job" } else { "userAuth" }] = state;
+        }
+        Ok(out)
+    }
+    pub async fn feishu_private_ids(&mut self) -> Result<Vec<String>> {
+        let w = self.context().wid();
+        sqlx::query_scalar("SELECT app_id FROM app.personal_feishu_apps WHERE wid=$1 AND connection<>'disabled' ORDER BY created_at,connector_id LIMIT 128").bind(w).fetch_all(self.connection()).await.map_err(db_error)
+    }
+    pub async fn next_feishu_flow(&mut self) -> Result<i64> {
+        let w = self.context().wid();
+        Ok(opt!(self,"SELECT next_at FROM app.feishu_flows WHERE wid=$1 AND stage IN ('preparing','qr','polling','sending') ORDER BY next_at LIMIT 1",w).unwrap_or(now()+60000))
+    }
+}
+impl PgWrite {
+    pub async fn feishu_manage(
+        &mut self,
+        action: &str,
+        v: &Value,
+        cipher: &WorkspaceCipher,
+        shared: Option<&str>,
+        hooks: &Services,
+    ) -> Result<Value> {
+        let w = self.context().wid();
+        if action == "save" {
+            let app = text(&v["appId"], 100)?;
+            let secret = text(&v["appSecret"], 300)?;
+            let bot = text(&v["botId"], 100)?;
+            let brand = if v["brand"] == "lark" {
+                "lark"
+            } else {
+                "feishu"
+            };
+            if !app.starts_with("cli_") {
+                return Err(error("App ID 无效"));
+            }
+            if shared == Some(app) {
+                return Err(error(
+                    "共享飞书应用由主工作区统一管理，不能在此工作区单独添加",
+                ));
+            }
+            if val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2)",
+                w,
+                app
+            ) {
+                return Err(error("该应用已添加"));
+            }
+            let connector = id();
+            hooks
+                .connector(
+                    self,
+                    Connector::Create {
+                        id: &connector,
+                        bot,
+                        brand,
+                    },
+                )
+                .await?;
+            exec!(
+                self,
+                "INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,app_secret,bot_id,brand,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
+                w,
+                &connector,
+                app,
+                cipher.encrypt(secret)?,
+                bot,
+                brand,
+                now()
+            );
+            self.notify_on_commit(PRIVATE);
+            return Ok(json!({"id":connector}));
+        }
+        if let Some((kind, op)) = action.split_once('/')
+            && matches!(kind, "register" | "user-auth")
+        {
+            if op == "cancel" {
+                exec!(
+                    self,
+                    "DELETE FROM app.feishu_flows WHERE wid=$1 AND kind=$2",
+                    w,
+                    kind
+                );
+                return Ok(json!({"ok":true}));
+            }
+            let owner = if kind == "register" {
+                let bot = text(&v["botId"], 100)?;
+                hooks.connector(self, Connector::ValidateBot(bot)).await?;
+                bot
+            } else {
+                let id = text(&v["id"], 100)?;
+                self.feishu_app(id).await?;
+                id
+            };
+            let n = exec!(
+                self,
+                "INSERT INTO app.feishu_flows AS f(wid,kind,generation,stage,owner_id) VALUES($1,$2,$3,'preparing',$4) ON CONFLICT(wid,kind) DO UPDATE SET generation=excluded.generation,owner_id=excluded.owner_id,stage='preparing',payload=NULL,scan_digest=NULL,scan_cipher=NULL,url=NULL,expires_at=NULL,next_at=0,error=NULL WHERE f.stage IN ('done','error','unknown')",
+                w,
+                kind,
+                Uuid::new_v4(),
+                owner
+            );
+            if n != 1 {
+                return Err(error(if kind == "register" {
+                    "已有进行中的扫码，请先取消"
+                } else {
+                    "已有进行中的授权，请先取消"
+                }));
+            }
+            self.notify_on_commit(AUTHORIZE);
+            return Ok(json!({"started":true}));
+        }
+        let connector = text(&v["id"], 100)?;
+        let a = self.feishu_app(connector).await?;
+        let app = value(&a["app_id"]);
+        if action == "bind/start" {
+            let code = format!("{}", 100000 + u32::from_le_bytes(random()?) % 900000);
+            if exec!(
+                self,
+                "UPDATE app.personal_feishu_apps SET bind_code=$3,bind_expires_at=$4 WHERE wid=$1 AND connector_id=$2 AND owner_open_id IS NULL",
+                w,
+                connector,
+                hash(&code),
+                now() + 600000
+            ) != 1
+            {
+                return Err(error("已绑定主人"));
+            }
+            return Ok(json!({"code":code}));
+        }
+        let changed = error("连接器已变化，请刷新后重试");
+        let version = number(&v["version"]).ok_or_else(|| changed.clone())?;
+        match action {
+            "receiver" => {
+                let bot = text(&v["botId"], 100)?;
+                hooks
+                    .connector(
+                        self,
+                        Connector::Receiver {
+                            id: connector,
+                            version,
+                            bot,
+                        },
+                    )
+                    .await?;
+                if a["bot_id"] != bot {
+                    exec!(
+                        self,
+                        "UPDATE app.personal_feishu_apps SET bot_id=$3,profile_revision=profile_revision+1,profile_status='pending' WHERE wid=$1 AND connector_id=$2",
+                        w,
+                        connector,
+                        bot
+                    );
+                    self.notify_on_commit(PROFILE)
+                }
+            }
+            "toggle" => {
+                let enabled = v["enabled"].as_bool().ok_or(changed)?;
+                hooks
+                    .connector(
+                        self,
+                        Connector::Toggle {
+                            id: connector,
+                            version,
+                            enabled,
+                        },
+                    )
+                    .await?;
+                exec!(
+                    self,
+                    "UPDATE app.personal_feishu_apps SET connection=$3,error=NULL WHERE wid=$1 AND connector_id=$2",
+                    w,
+                    connector,
+                    if enabled { "idle" } else { "disabled" }
+                );
+            }
+            "delete" => {
+                for table in [
+                    "personal_feishu_messages",
+                    "personal_feishu_outbound",
+                    "feishu_group_settings",
+                    "feishu_users",
+                    "feishu_chat_history",
+                    "feishu_jev_decisions",
+                    "feishu_task_actions",
+                    "feishu_sticker_keys",
+                    "feishu_topic_aliases",
+                    "feishu_destinations",
+                    "feishu_subscriptions",
+                ] {
+                    exec!(
+                        self,
+                        &format!("DELETE FROM app.{table} WHERE wid=$1 AND app_id=$2"),
+                        w,
+                        app
+                    );
+                }
+                exec!(
+                    self,
+                    "DELETE FROM app.feishu_delivery_reconciliations WHERE wid=$1 AND part_id IN (SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2)",
+                    w,
+                    app
+                );
+                exec!(
+                    self,
+                    "DELETE FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2",
+                    w,
+                    app
+                );
+                exec!(
+                    self,
+                    "DELETE FROM app.feishu_flows WHERE wid=$1 AND kind='user-auth' AND owner_id=$2",
+                    w,
+                    connector
+                );
+                exec!(
+                    self,
+                    "DELETE FROM app.personal_feishu_apps WHERE wid=$1 AND connector_id=$2",
+                    w,
+                    connector
+                );
+                hooks
+                    .connector(
+                        self,
+                        Connector::Delete {
+                            id: connector,
+                            version,
+                        },
+                    )
+                    .await?;
+            }
+            _ => return Err(CoreError::Invalid),
+        }
+        self.notify_on_commit(PRIVATE);
+        Ok(json!({"ok":true}))
+    }
+    pub async fn feishu_connect_state(
+        &mut self,
+        app: &str,
+        status: &str,
+        info: Option<&Value>,
+    ) -> Result<()> {
+        let w = self.context().wid();
+        if exec!(
+            self,
+            "UPDATE app.personal_feishu_apps SET connection=$3,bot_open_id=COALESCE($4,bot_open_id),bot_name=COALESCE($5,bot_name),bot_avatar=COALESCE($6,bot_avatar) WHERE wid=$1 AND app_id=$2 AND connection<>'disabled'",
+            w,
+            app,
+            status,
+            info.and_then(|i| i["open_id"].as_str()),
+            info.and_then(|i| i["app_name"].as_str()),
+            info.and_then(|i| i["avatar_url"].as_str())
+        ) != 1
+        {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
+    pub async fn claim_feishu_flow(&mut self, cipher: &WorkspaceCipher) -> Result<Option<Flow>> {
+        let w = self.context().wid();
+        exec!(
+            self,
+            "UPDATE app.feishu_flows SET stage='unknown',payload=NULL,scan_digest=NULL,url=NULL WHERE wid=$1 AND stage='sending' AND next_at<=$2",
+            w,
+            now()
+        );
+        type FlowRow = (String, String, Uuid, Option<String>, Option<i64>);
+        let next: Option<FlowRow> = row!(
+            self,
+            "WITH due AS (SELECT kind FROM app.feishu_flows WHERE wid=$1 AND stage IN ('qr','preparing','polling') AND next_at<=$2 ORDER BY next_at,kind LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE app.feishu_flows SET stage='sending',next_at=$2+60000 WHERE wid=$1 AND kind IN (SELECT kind FROM due) RETURNING kind,owner_id,generation,payload,expires_at",
+            w,
+            now()
+        );
+        let Some((kind, owner, generation, payload, expires)) = next else {
+            return Ok(None);
+        };
+        Ok(Some(Flow {
+            kind,
+            owner,
+            generation,
+            payload: payload.map(|s| cipher.decrypt_json(&s)).transpose()?,
+            expires,
+        }))
+    }
+    pub async fn settle_feishu_flow(
+        &mut self,
+        flow: &Flow,
+        step: Result<Step>,
+        token: Option<&str>,
+        cipher: &WorkspaceCipher,
+        shared: Option<&str>,
+        hooks: &Services,
+    ) -> Result<()> {
+        let w = self.context().wid();
+        let row: Option<Uuid> = opt!(
+            self,
+            "SELECT generation FROM app.feishu_flows WHERE wid=$1 AND kind=$2 AND generation=$3 AND stage='sending' FOR UPDATE",
+            w,
+            &flow.kind,
+            flow.generation
+        );
+        if row.is_none() {
+            return Ok(());
+        }
+        let stage = match step {
+            Ok(Step::Wait {
+                payload,
+                url,
+                until,
+                delay,
+            }) => {
+                exec!(
+                    self,
+                    "UPDATE app.feishu_flows SET stage=$3,payload=$4,url=COALESCE($5,url),expires_at=$6,next_at=$7,scan_digest=COALESCE($8,scan_digest),scan_cipher=COALESCE($9,scan_cipher) WHERE wid=$1 AND kind=$2",
+                    w,
+                    &flow.kind,
+                    if flow.kind == "register" {
+                        "qr"
+                    } else {
+                        "polling"
+                    },
+                    cipher.encrypt_json(&payload)?,
+                    url,
+                    until,
+                    now() + delay,
+                    token.map(hash),
+                    token.map(|s| cipher.encrypt(s)).transpose()?
+                );
+                return Ok(());
+            }
+            Ok(Step::Registered {
+                app,
+                secret,
+                brand,
+                owner,
+            }) => {
+                self.feishu_manage(
+                    "save",
+                    &json!({"appId":app,"appSecret":secret,"botId":flow.owner,"brand":brand}),
+                    cipher,
+                    shared,
+                    hooks,
+                )
+                .await?;
+                exec!(
+                    self,
+                    "UPDATE app.personal_feishu_apps SET owner_open_id=$3 WHERE wid=$1 AND app_id=$2",
+                    w,
+                    app,
+                    owner
+                );
+                "done"
+            }
+            Ok(Step::Authorized { actor, grant }) => {
+                if exec!(
+                    self,
+                    "UPDATE app.personal_feishu_apps SET owner_open_id=$3,user_token=$4,user_scopes_json=$5,user_token_expires_at=$6,refresh_state=NULL,refresh_attempt=NULL,bind_code=NULL,bind_expires_at=NULL WHERE wid=$1 AND connector_id=$2 AND (owner_open_id IS NULL OR owner_open_id=$3)",
+                    w,
+                    &flow.owner,
+                    &actor,
+                    cipher.encrypt_json(&grant)?,
+                    grant["scope"].to_string(),
+                    number(&grant["expiresAt"])
+                ) == 1
+                {
+                    "done"
+                } else {
+                    "error"
+                }
+            }
+            Err(CoreError::UnknownEffect) => "unknown",
+            Err(_) => "error",
+        };
+        exec!(
+            self,
+            "UPDATE app.feishu_flows SET stage=$3,payload=NULL,url=NULL,expires_at=NULL,scan_digest=NULL,scan_cipher=NULL WHERE wid=$1 AND kind=$2",
+            w,
+            &flow.kind,
+            stage
+        );
+        Ok(())
+    }
+    pub async fn feishu_queue_profile(&mut self, bot: &str) -> Result<()> {
+        let w = self.context().wid();
+        exec!(
+            self,
+            "UPDATE app.personal_feishu_apps SET profile_status='pending',profile_revision=profile_revision+1 WHERE wid=$1 AND bot_id=$2",
+            w,
+            bot
+        );
+        self.notify_on_commit(PROFILE);
+        Ok(())
+    }
+    pub async fn feishu_claim_profile(&mut self) -> Result<Option<(String, String, String, i64)>> {
+        let w = self.context().wid();
+        Ok(row!(self,"WITH due AS (SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND profile_status='pending' AND connection<>'disabled' ORDER BY created_at,connector_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE app.personal_feishu_apps SET profile_status='sending' WHERE wid=$1 AND connector_id IN (SELECT connector_id FROM due) RETURNING connector_id,app_id,bot_id,profile_revision",w))
+    }
+    pub async fn feishu_profile_finish(
+        &mut self,
+        id: &str,
+        revision: i64,
+        status: &str,
+    ) -> Result<()> {
+        let w = self.context().wid();
+        exec!(
+            self,
+            "UPDATE app.personal_feishu_apps SET profile_status=$4 WHERE wid=$1 AND connector_id=$2 AND profile_revision=$3 AND profile_status='sending'",
+            w,
+            id,
+            revision,
+            status
+        );
+        Ok(())
+    }
+    pub async fn feishu_recover_profile(&mut self) -> Result<()> {
+        let w = self.context().wid();
+        exec!(
+            self,
+            "UPDATE app.personal_feishu_apps SET profile_status='unknown' WHERE wid=$1 AND profile_status='sending'",
+            w
+        );
+        Ok(())
+    }
+}
+
+impl PgWrite {
+    /// D17 calls on demand before an owner-only operation. Hold no database
+    /// locks while exchanging a rotating refresh token. A lost reply requires
+    /// reauthorization and never causes an automatic second exchange.
+    pub async fn feishu_user_access(
+        &mut self,
+        app: &str,
+        task: &str,
+        other_group: bool,
+        cipher: &WorkspaceCipher,
+    ) -> Result<Access> {
+        self.feishu_authorize_tool(task, true, other_group, None)
+            .await?;
+        let w = self.context().wid();
+        let record: Option<(String, Option<String>)> = row!(
+            self,
+            "SELECT user_token,refresh_state FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND owner_open_id IS NOT NULL AND user_token IS NOT NULL AND connection<>'disabled' FOR UPDATE",
+            w,
+            app
+        );
+        let (stored, status) = record.ok_or(error("主人尚未完成飞书授权"))?;
+        let v: Value = cipher.decrypt_json(&stored)?;
+        if number(&v["refreshExpiresAt"]).is_some_and(|x| x <= now())
+            || status.as_deref() == Some("unknown")
+        {
+            return Err(error("主人尚未完成飞书授权"));
+        }
+        if number(&v["expiresAt"]).is_some_and(|x| x > now() + 300000) {
+            return Ok(Access::Ready(text(&v["accessToken"], 16384)?.to_owned()));
+        }
+        if status.as_deref() == Some("sending") {
+            return Err(CoreError::Busy);
+        }
+        let attempt = Uuid::new_v4();
+        exec!(
+            self,
+            "UPDATE app.personal_feishu_apps SET refresh_state='sending',refresh_attempt=$3,refresh_epoch=$4,refresh_at=$5 WHERE wid=$1 AND app_id=$2",
+            w,
+            app,
+            attempt,
+            self.fence().epoch() as i64,
+            now()
+        );
+        Ok(Access::Refresh {
+            attempt,
+            token: text(&v["refreshToken"], 16384)?.to_owned(),
+        })
+    }
+    pub async fn feishu_refresh_result(
+        &mut self,
+        app: &str,
+        attempt: Uuid,
+        cipher: &WorkspaceCipher,
+        result: Result<&Value>,
+    ) -> Result<()> {
+        let w = self.context().wid();
+        let state = match result {
+            Ok(_) => "done",
+            Err(CoreError::Unauthorized) => "denied",
+            Err(_) => "unknown",
+        };
+        let v = result.ok();
+        let n=exec!(self,"UPDATE app.personal_feishu_apps SET refresh_state=$5,
+ user_token=CASE WHEN $5='unknown' THEN user_token ELSE $6 END,
+ user_token_expires_at=CASE WHEN $5='unknown' THEN user_token_expires_at ELSE $7 END,
+ user_scopes_json=CASE WHEN $5='unknown' THEN user_scopes_json ELSE $8 END
+ WHERE wid=$1 AND app_id=$2 AND refresh_state='sending' AND refresh_attempt=$3 AND refresh_epoch=$4",w,app,attempt,self.fence().epoch() as i64,state,v.map(|x|cipher.encrypt_json(x)).transpose()?,v.and_then(|x|number(&x["expiresAt"])),v.map_or("[]".into(),|x|x["scope"].to_string()));
+        if n != 1 {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
+    pub async fn feishu_maintenance(&mut self) -> Result<bool> {
+        let w = self.context().wid();
+        let n = exec!(
+            self,
+            "DELETE FROM app.feishu_nonce WHERE wid=$1 AND nonce IN (SELECT nonce FROM app.feishu_nonce WHERE wid=$1 AND deadline<=$2 ORDER BY deadline LIMIT 256)",
+            w,
+            now()
+        );
+        exec!(
+            self,
+            "UPDATE app.personal_feishu_apps SET refresh_state='unknown' WHERE wid=$1 AND refresh_state='sending' AND (refresh_epoch<>$2 OR refresh_at<$3)",
+            w,
+            self.fence().epoch() as i64,
+            now() - 60000
+        );
+        Ok(n == 256)
+    }
+}
+pub enum Access {
+    Ready(String),
+    Refresh { attempt: Uuid, token: String },
+}

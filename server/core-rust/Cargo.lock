@@ -355,6 +355,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "core-wire",
+ "flate2",
  "futures-util",
  "icu_collator",
  "icu_locale_core",
