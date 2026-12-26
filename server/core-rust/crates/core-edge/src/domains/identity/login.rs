@@ -377,7 +377,12 @@ impl Gateway {
         let mut p = self
             .read()
             .await?
-            .pending_login(Some(id), None, &self.vault)
+            .pending_login(
+                Some(id),
+                None,
+                &self.vault,
+                poll.then_some(hash(binding).as_str()),
+            )
             .await?;
         if p.secret.purpose == "link"
             && (bootstrap.is_none()
@@ -394,22 +399,29 @@ impl Gateway {
             if p.state.is_none() || p.kind != "browser" {
                 return Err(invalid_challenge());
             }
-            if let Some(c) = p.secret.choice.take() {
-                self.close(id, call).await?;
-                return self.offer_choice(p, c, ip, call).await;
-            }
-            let Some(mut s) = p.secret.upstream.take() else {
+            if p.secret.choice.is_none() && p.secret.upstream.is_none() {
                 return Ok(reply(202, json!({"status":"pending"})));
-            };
-            self.close(id, call).await?;
-            let user = self.provider.status(&s).await?;
-            if user.subject != s.subject {
-                return Err(error(410, "该账号已注销，请重新注册"));
             }
-            s.display_name = user.display;
-            s.email = user.email.or(s.email);
-            s.is_internal = user.is_internal;
-            return self.finish(p, s, None, call).await;
+            self.close(id, call).await?;
+            let result = async {
+                if let Some(c) = p.secret.choice.take() {
+                    return self.offer_choice(p, c, ip, call).await;
+                }
+                let mut s = p.secret.upstream.take().ok_or_else(invalid_challenge)?;
+                let user = self.provider.status(&s).await?;
+                if user.subject != s.subject {
+                    return Err(error(410, "该账号已注销，请重新注册"));
+                }
+                s.display_name = user.display;
+                s.email = user.email.or(s.email);
+                s.is_internal = user.is_internal;
+                self.finish(p, s, None, call).await
+            }
+            .await;
+            return match result {
+                Err(e) => Err(self.terminal(id, e, false, call).await?),
+                ok => ok,
+            };
         }
         if p.step != text(&data["stepId"], 100)? {
             return Err(invalid_challenge());
@@ -469,6 +481,42 @@ impl Gateway {
             }
         }
     }
+    // A browser client stops polling only on a terminal 4xx. Preserve
+    // the classified result across retries and process restarts.
+    async fn terminal(
+        &self,
+        id: &str,
+        failure: CoreError,
+        callback: bool,
+        call: &Call,
+    ) -> Result<CoreError> {
+        let (status, message) = match failure {
+            CoreError::Identity {
+                status, message, ..
+            } => {
+                let status = match status {
+                    400 | 401 | 403 | 409 | 410 => status,
+                    _ if callback => 401,
+                    503 | 429 => 409,
+                    _ => 400,
+                };
+                (status, message)
+            }
+            _ if callback => (401, "登录验证失败，请稍后重试".into()),
+            _ => (400, "登录未能完成，请重试".into()),
+        };
+        let mut tx = self.write(call).await?;
+        if callback {
+            tx.close_login(id).await?;
+        }
+        tx.terminal_login(id, status, &message).await?;
+        tx.commit().await?;
+        Ok(CoreError::Identity {
+            status,
+            message,
+            code: None,
+        })
+    }
     async fn redeem(
         &self,
         mut p: PendingLogin,
@@ -499,8 +547,7 @@ impl Gateway {
             Ok(Verified::Choice(c)) => p.secret.choice = Some(c),
             Ok(Verified::Session(u)) => p.secret.upstream = Some(u),
             Err(e) => {
-                self.close(&p.id, call).await?;
-                return Err(e);
+                return Err(self.terminal(&p.id, e, true, call).await?);
             }
         }
         let mut tx = self.write(call).await?;
@@ -523,7 +570,7 @@ impl Gateway {
             let pending = self
                 .read()
                 .await?
-                .pending_login(None, Some(&hash(&state)), &self.vault)
+                .pending_login(None, Some(&hash(&state)), &self.vault, None)
                 .await;
             if let Ok(p) = pending {
                 app = p.secret.app_return;

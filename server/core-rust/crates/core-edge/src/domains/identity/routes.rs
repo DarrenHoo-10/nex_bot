@@ -313,14 +313,7 @@ pub(super) async fn handle(
             path,
             "/api/auth/status" | "/api/auth/start" | "/api/auth/respond"
         )
-        && let Some(value) = req
-            .headers()
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|h| {
-                h.split(';')
-                    .find_map(|s| s.trim().strip_prefix("nex-bootstrap="))
-            })
+        && let Some(value) = auth::cookie(req.headers(), "nex-bootstrap")
     {
         let digest = hash(value);
         if g.read().await?.desktop_bootstrap(&digest).await? {
@@ -449,6 +442,27 @@ pub(super) async fn handle(
         )
         .into());
     }
+    if delete {
+        let (parts, body) = req.into_parts();
+        let data =
+            LegacyJson::<Value>::from_request(Request::from_parts(parts.clone(), body), &state)
+                .await?;
+        if data.value["confirm"] != "DELETE" {
+            return Err(error(400, "请确认注销").into());
+        }
+        let token = auth::credential(&parts.headers).map_err(|_| expired())?;
+        return match g.resolve_token(token, true, &call).await {
+            Ok(Resolved::Old(l)) => Ok(g.delete(l, token, ip, &call).await?),
+            Ok(Resolved::Main(..)) => {
+                Err(error(403, "这是这台 NexBot 的主账号，不能在这里注销").into())
+            }
+            Err(CoreError::Unauthorized) => Err(expired().into()),
+            Err(e) => Err(e.into()),
+        };
+    }
+    if account && !g.provider.attested() {
+        return Err(error(404, "账号绑定暂未开放").into());
+    }
     let old = auth::credential(req.headers())
         .unwrap_or_default()
         .to_owned();
@@ -473,13 +487,6 @@ pub(super) async fn handle(
         }
         Err(e) => return Err(e.into()),
         Ok(Resolved::Old(l)) => {
-            if delete {
-                let data = LegacyJson::<Value>::from_request(req, &state).await?;
-                if data.value["confirm"] != "DELETE" {
-                    return Err(error(400, "请确认注销").into());
-                }
-                return Ok(g.delete(l, &old, ip, &call).await?);
-            }
             if path == "/api/clients/revoke" {
                 let (parts, body) = req.into_parts();
                 let data = LegacyJson::<Value>::from_request(
@@ -543,12 +550,6 @@ pub(super) async fn handle(
                     let profile = tx.identity_rename(&s.session, &data["nickname"]).await?;
                     tx.commit().await?;
                     reply(200, profile)
-                }
-                "/api/account/delete" => {
-                    if data["confirm"] != "DELETE" {
-                        return Err(error(400, "请确认注销").into());
-                    }
-                    return Err(error(403, "这是这台 NexBot 的主账号，不能在这里注销").into());
                 }
                 _ => g.account(path, &data, &s, &u, ip, &call).await?,
             }

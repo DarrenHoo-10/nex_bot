@@ -37,32 +37,34 @@ impl Resolved {
     }
 }
 pub fn credential(headers: &HeaderMap) -> Result<&str> {
-    let mut values = headers.get_all("authorization").iter();
-    let auth = values
-        .next()
-        .map(|v| v.to_str().map_err(|_| CoreError::Unauthorized))
-        .transpose()?
-        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v));
-    if values.next().is_some() {
+    // IncomingMessage keeps the first Authorization, including an empty
+    // value. Only the absence of that field enables Cookie selection.
+    let selected = if let Some(v) = headers.get("authorization") {
+        let raw = std::str::from_utf8(v.as_bytes()).map_err(|_| CoreError::Unauthorized)?;
+        let raw = raw.trim_matches([' ', '\t']);
+        raw.strip_prefix("Bearer ").unwrap_or(raw)
+    } else {
+        cookie(headers, "nex").ok_or(CoreError::Unauthorized)?
+    };
+    if selected.is_empty() || selected.encode_utf16().count() > 200 {
         return Err(CoreError::Unauthorized);
     }
-    let mut found = auth;
+    Ok(selected)
+}
+pub(super) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     for h in headers.get_all("cookie") {
-        for value in h
-            .to_str()
-            .map_err(|_| CoreError::Unauthorized)?
-            .split(';')
-            .filter_map(|s| s.trim().strip_prefix("nex="))
-        {
-            if found.is_some_and(|s| s != value) {
-                return Err(CoreError::Unauthorized);
+        for pair in h.as_bytes().split(|&b| b == b';') {
+            let Ok(s) = std::str::from_utf8(pair) else {
+                continue;
+            };
+            if let Some((k, v)) = s.trim().split_once('=')
+                && k == name
+            {
+                return Some(v);
             }
-            found = Some(value)
         }
     }
-    found
-        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 200)
-        .ok_or(CoreError::Unauthorized)
+    None
 }
 impl Gateway {
     pub async fn write(&self, call: &Call) -> Result<PgWrite> {

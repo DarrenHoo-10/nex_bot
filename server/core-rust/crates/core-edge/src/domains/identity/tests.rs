@@ -509,7 +509,8 @@ async fn node_and_workspace_have_disjoint_credentials_and_failure_boundaries() {
         conflict
             .headers_mut()
             .insert("cookie", "nex=synthetic".parse().unwrap());
-        run(&f.public, conflict, 401).await;
+        let (_, selected) = run(&f.public, conflict, 200).await;
+        assert_eq!(selected["node"], true);
         run(&f.public, req(path, "unknown", None), 401).await;
         let (_, r) = run(&f.public, bearer(), 200).await;
         assert_eq!(r["node"], true);
@@ -698,6 +699,192 @@ async fn avatar_version_and_owner_context_across_private_socket() {
                 .unwrap();
         assert_eq!(wid, f.g.network.primary);
         assert_ne!(wid, db.wid);
+    })
+    .await
+}
+
+#[test]
+fn node_header_selection() {
+    for (authorization, cookie, expected) in [
+        (None, "a=x; nex=first ; nex=second", Some("first")),
+        (None, "NEX=a; neX=b", None),
+        (None, "nex=; nex=second", None),
+        (None, " nex=  spaces  ;nex=b", Some("  spaces")),
+        (Some(""), "nex=a", None),
+        (Some("Bearer old"), "nex=new", Some("old")),
+        (Some("bearer lower"), "nex=a", Some("bearer lower")),
+        (Some("Bearer  two"), "nex=a", Some(" two")),
+        (Some(" Bearer abc  "), "nex=b", Some("abc")),
+        (Some("raw"), "nex=b", Some("raw")),
+        (Some("Bearer "), "nex=b", Some("Bearer")),
+        (Some("Bearer\tabc"), "nex=b", Some("Bearer\tabc")),
+    ] {
+        let mut h = HeaderMap::new();
+        if let Some(value) = authorization {
+            h.append("authorization", value.parse().unwrap());
+            h.append("authorization", "Bearer second".parse().unwrap());
+        }
+        h.append("cookie", cookie.parse().unwrap());
+        assert_eq!(auth::credential(&h).ok(), expected);
+    }
+    let mut h = HeaderMap::new();
+    h.append("cookie", "other=x".parse().unwrap());
+    h.append("cookie", "nex=a;nex=b".parse().unwrap());
+    assert_eq!(auth::credential(&h), Ok("a"));
+}
+
+#[tokio::test]
+async fn invalid_credentials_and_route_specific_errors() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let r = &f.public;
+        let empty = || Some(json!({}));
+        for (path, body, status, message) in [
+            ("/api/client/identity", None, 200, ""),
+            ("/api/auth/status", None, 200, ""),
+            (
+                "/api/auth/start",
+                Some(json!({"account":"a@example.org"})),
+                200,
+                "",
+            ),
+            (
+                "/api/auth/respond",
+                Some(json!({"transactionId":"invalid","bindingToken":"x","stepId":"x"})),
+                401,
+                "登录事务无效或已过期，请重新登录",
+            ),
+            (
+                "/api/auth/poll",
+                Some(json!({"transactionId":"invalid","bindingToken":"x"})),
+                401,
+                "登录事务无效或已过期，请重新登录",
+            ),
+            ("/api/auth/callback", None, 200, ""),
+            ("/api/auth/refresh", empty(), 401, "登录已失效，请重新登录"),
+            ("/api/auth/logout", empty(), 200, ""),
+            ("/api/client/logout", empty(), 200, ""),
+            ("/api/client/login", empty(), 410, "请使用 NexorAI 账号登录"),
+            ("/api/auth/register", empty(), 400, "请输入有效的邮箱地址"),
+            (
+                "/api/auth/register/code",
+                empty(),
+                400,
+                "请输入有效的邮箱地址",
+            ),
+            (
+                "/api/session",
+                Some(json!({"token":"unknown"})),
+                401,
+                "登录已过期，请重新登录",
+            ),
+            ("/api/account/delete", empty(), 400, "请确认注销"),
+            (
+                "/api/account/delete",
+                Some(json!({"confirm":"DELETE"})),
+                401,
+                "登录已失效，请重新登录",
+            ),
+            (
+                "/api/account/link/start",
+                empty(),
+                401,
+                "登录已失效，请重新登录",
+            ),
+            (
+                "/api/account/link/poll",
+                empty(),
+                401,
+                "登录已失效，请重新登录",
+            ),
+            (
+                "/api/account/link/confirm",
+                empty(),
+                401,
+                "登录已失效，请重新登录",
+            ),
+            (
+                "/api/account/methods",
+                empty(),
+                401,
+                "登录已失效，请重新登录",
+            ),
+            ("/api/clients", None, 401, "登录已过期，请重新登录"),
+            (
+                "/api/clients/invite",
+                empty(),
+                401,
+                "登录已过期，请重新登录",
+            ),
+            (
+                "/api/clients/revoke",
+                empty(),
+                401,
+                "登录已过期，请重新登录",
+            ),
+            ("/api/user/avatar", empty(), 401, "登录已过期，请重新登录"),
+            ("/api/user/nickname", empty(), 401, "登录已过期，请重新登录"),
+            ("/api/user/profile", None, 401, "登录已过期，请重新登录"),
+            ("/api/thing/42", None, 401, "登录已过期，请重新登录"),
+        ] {
+            let mut request = req(path, "synthetic", body);
+            request
+                .headers_mut()
+                .insert("authorization", "Bearer invalid".parse().unwrap());
+            let (h, v) = run(r, request, status).await;
+            if status >= 400 {
+                assert_eq!(v["error"], message, "{path}")
+            }
+            if path.ends_with("/status") {
+                assert_eq!(v["authenticated"], false)
+            }
+            if path.ends_with("/logout") {
+                assert!(h["set-cookie"].to_str().unwrap().ends_with("Max-Age=0"))
+            }
+        }
+        let mut request = req("/api/user/profile", "expired", None);
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer synthetic".parse().unwrap());
+        run(r, request, 200).await;
+        let mut request = req("/api/user/profile", "synthetic", None);
+        request
+            .headers_mut()
+            .insert("authorization", "".parse().unwrap());
+        run(r, request, 401).await;
+        let mut request = req("/api/user/profile", "synthetic", None);
+        request
+            .headers_mut()
+            .append("cookie", "nex=stale".parse().unwrap());
+        run(r, request, 200).await;
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn denied_browser_poll_is_terminal_and_only_visible_with_binding() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (_, mut p) = run(
+            &f.public,
+            req(
+                "/api/auth/start",
+                "",
+                Some(json!({"method":"browser","provider":"google"})),
+            ),
+            200,
+        )
+        .await;
+        let url = url::Url::parse(p["authorizeUrl"].as_str().unwrap()).unwrap();
+        let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1;
+        let uri = format!("/api/auth/callback?state={state}&code=abcdefghijklmnop");
+        run(&f.public, req(&uri, "", None), 200).await;
+        for _ in 0..2 {
+            let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 401).await;
+            assert_eq!(v["error"], "该登录方式暂未开放");
+        }
+        p["bindingToken"] = json!("bad");
+        let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p)), 401).await;
+        assert_eq!(v["error"], "登录事务无效或已过期，请重新登录");
     })
     .await
 }

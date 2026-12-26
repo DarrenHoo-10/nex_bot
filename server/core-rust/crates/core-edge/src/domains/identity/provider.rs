@@ -109,14 +109,10 @@ fn failure(path: &str, s: u16, code: &str) -> CoreError {
             400 | 401 => expired(),
             409 if path == APPLE => error(409, "该邮箱已注册，请先用原来的方式登录"),
             429 => error(429, "尝试次数过多，请稍后重试"),
-            403 | 404 => error(
-                503,
-                if path == APPLE {
-                    "Apple 登录暂未开放"
-                } else {
-                    "该登录方式暂未开放"
-                },
-            ),
+            403 | 404 if path == EXCHANGE => error(503, "该登录方式暂未开放"),
+            _ if path == APPLE && (s == 403 || s == 404 || code == "apple_login_unavailable") => {
+                error(503, "Apple 登录暂未开放")
+            }
             _ => unavailable,
         };
     }
