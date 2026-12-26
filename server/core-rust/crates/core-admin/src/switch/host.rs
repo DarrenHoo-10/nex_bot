@@ -19,6 +19,7 @@ pub struct Site {
     pub initial_epoch: u64,
     pub supervisor: PathBuf,
     pub supervisor_sha256: String,
+    pub operations_sha256: String,
     pub protection: ProtectionDirs,
     pub inventory: backup::Inventory,
     pub postgres: Pg,
@@ -52,6 +53,7 @@ impl Site {
         site.protection.validate()?;
         if !(1..=60_000).contains(&site.public_timeout_ms)
             || !(1000..=60_000).contains(&site.return_timeout_ms)
+            || !valid_hash(&site.operations_sha256)
             || !valid_hash(&site.release)
             || !valid_hash(&site.supervisor_sha256)
             || site.wid == site.edge
@@ -268,6 +270,9 @@ impl Platform for Local<'_> {
         })
     }
     fn reconcile_jobs(&mut self, s: &State) -> Result<()> {
+        if matches!(s.next, Step::StopAll | Step::StopNode) && !self.call::<bool>("capture", s)? {
+            return Err(Failure::Uncertain);
+        }
         mac::reconcile(s)
     }
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>> {

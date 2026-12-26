@@ -4,6 +4,7 @@
   "release": "REPLACE_WITH_RELEASE_MANIFEST_SHA256",
   "initial_epoch": 1,
   "supervisor": "/Users/Shared/nexbot-local/ops/core-site",
+  "operations_sha256": "REPLACE_WITH_OPERATIONS_JSON_SHA256",
   "supervisor_sha256": "REPLACE_WITH_CORE_SITE_SHA256",
   "protection": {
     "edge": {
@@ -15,11 +16,12 @@
       "user": "_nex_work"
     }
   },
-  "public_timeout_ms": 15000,
+  "public_timeout_ms": 60000,
   "return_timeout_ms": 10000,
   "inventory": {
     "main": "/Users/Shared/nexbot-local/source/core.db",
     "runtime": "/Users/Shared/nexbot-local/source/runtime.db",
+    "forget_journal": "/Users/Shared/nexbot-local/source/forget-journal.json",
     "accounts": {
       "30000000-0000-4000-8000-000000000001": "/Users/Shared/nexbot-local/source/example01/core.db",
       "30000000-0000-4000-8000-000000000002": "/Users/Shared/nexbot-local/source/example02/core.db",

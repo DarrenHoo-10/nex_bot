@@ -1,0 +1,364 @@
+//! Independent local hook entry point. Nothing here is registered with HTTP.
+use crate::switch::{
+    host::{Health, Process, Site, Traffic},
+    *,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+mod actions;
+mod export;
+mod install;
+mod system;
+use system::{Mac, Machine};
+
+pub const COMMAND: crate::Command = crate::Command {
+    name: "site",
+    run: entry,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: u8,
+    scope: String,
+    command: String,
+    root: PathBuf,
+    state: State,
+    epoch: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Program {
+    path: PathBuf,
+    sha256: String,
+}
+impl Program {
+    fn verify(&self) -> Result<()> {
+        if !self.path.is_absolute()
+            || !valid_hash(&self.sha256)
+            || files::hash(&self.path)? != self.sha256
+        {
+            return Err(Failure::Permission);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = self
+                .path
+                .symlink_metadata()
+                .map_err(|_| Failure::Permission)?;
+            if m.uid() != 0 || m.mode() & 0o7777 != 0o700 {
+                return Err(Failure::Permission);
+            }
+        }
+        Ok(())
+    }
+    fn raw(
+        &self,
+        action: &str,
+        config: Option<&Path>,
+        input: &Value,
+        limit: u64,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.verify()?;
+        let data = if config.is_none() {
+            serde_json::to_vec(input).map_err(|_| Failure::InvalidConfig)?
+        } else {
+            Vec::new()
+        };
+        let mut child = Command::new(&self.path)
+            .arg(action)
+            .args(config)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Failure::Process)?;
+        let mut stdin = child.stdin.take().ok_or(Failure::Process)?;
+        let stdout = child.stdout.take().ok_or(Failure::Process)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Zeroizing::new(Vec::new());
+            let written = stdin.write_all(&data);
+            drop(stdin);
+            let res = written.and_then(|()| stdout.take(limit + 1).read_to_end(&mut out));
+            let _ = tx.send((res, out));
+        });
+        let end = Instant::now() + Duration::from_secs(if action == "primary" { 560 } else { 30 });
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err(Failure::Process),
+                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(15)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Failure::Uncertain);
+                }
+            }
+        }
+        let (read, out) = rx
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .map_err(|_| Failure::Uncertain)?;
+        if read.map_err(|_| Failure::Process)? as u64 > limit {
+            return Err(Failure::Process);
+        }
+        Ok(out)
+    }
+    fn call<T: DeserializeOwned>(&self, action: &str, input: &Value) -> Result<T> {
+        serde_json::from_slice(&self.raw(action, None, input, 16 * 1024 * 1024)?)
+            .map_err(|_| Failure::Uncertain)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Operations {
+    uid: u32,
+    label: String,
+    plist: PathBuf,
+    data: PathBuf,
+    node: PathBuf,
+    legacy_socket: PathBuf,
+    work_socket: PathBuf,
+    vault: PathBuf,
+    edge_root: PathBuf,
+    routing_key: PathBuf,
+    legacy_directory: PathBuf,
+    export_key: PathBuf,
+    export_directory: PathBuf,
+    export_role: String,
+    pg_data: PathBuf,
+    issuer: String,
+    primary_account: String,
+    accounts: BTreeMap<Uuid, String>,
+    importer: Program,
+    exporter: Program,
+    cleaner: Program,
+    probes: Program,
+}
+impl Operations {
+    fn load(root: &Path, site: &Site) -> Result<Self> {
+        let path = root.join("operations.json");
+        if files::hash(&path)? != site.operations_sha256 {
+            return Err(Failure::Stale);
+        }
+        let cfg: Self = files::json(&path)?;
+        let inv = &site.inventory;
+        if cfg.uid == 0
+            || cfg.label.is_empty()
+            || !cfg
+                .label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+            || cfg.issuer.is_empty()
+            || !valid_hash(&cfg.primary_account)
+            || cfg.accounts.keys().ne(inv.accounts.keys())
+            || cfg.accounts.values().any(|v| !valid_hash(v))
+            || cfg.data.join("core.db") != inv.main
+            || cfg.data.join("runtime.db") != inv.runtime
+            || cfg.data.join("forget-journal.json") != inv.forget_journal
+            || [
+                &cfg.node,
+                &cfg.plist,
+                &cfg.legacy_socket,
+                &cfg.work_socket,
+                &cfg.legacy_directory,
+            ]
+            .iter()
+            .any(|p| !p.is_absolute())
+        {
+            return Err(Failure::InvalidConfig);
+        }
+        files::private(&cfg.data, true)?;
+        Ok(cfg)
+    }
+}
+
+struct Session<'a> {
+    req: &'a Request,
+    ops: &'a Operations,
+    site: &'a Site,
+    dir: PathBuf,
+    machine: &'a dyn Machine,
+}
+
+impl Session<'_> {
+    fn current(&self, periodic: bool) -> Result<()> {
+        let state = Journal::read(&self.req.root)?;
+        let s = &self.req.state;
+        self.site.bind(&state)?;
+        self.site.bind(s)?;
+        if (state.cut_id, state.epoch(), state.boot, state.rollback_id)
+            != (s.cut_id, s.epoch(), s.boot, s.rollback_id)
+            || self.req.epoch != state.epoch()
+        {
+            return Err(Failure::Stale);
+        }
+        if periodic {
+            if !state.switched || state.rollback_id.is_some() {
+                return Err(Failure::Stale);
+            }
+        } else if self.req.command != "status" {
+            let mut authorized = state.clone();
+            // The driver adds only these two probe results between intent and commit.
+            if state.next == Step::Freeze {
+                authorized.pg_offline = s.pg_offline;
+            }
+            if state.next == Step::Sanitize {
+                authorized.supplement = s.supplement.clone();
+            }
+            if !state.pending
+                || serde_json::to_value(authorized).ok() != serde_json::to_value(s).ok()
+            {
+                return Err(Failure::Stale);
+            }
+        }
+        Ok(())
+    }
+    fn context(&self) -> Value {
+        let s = &self.req.state;
+        json!({"version":2,"root":self.req.root,"cut_id":s.cut_id,"cut_epoch":s.cut_epoch,"wid":s.wid,
+          "edge":s.edge,"release":s.release,"batch_root":self.dir,"rollback_id":s.rollback_id,"epoch":s.epoch(),
+          "step":s.next,"pg_system_id":s.pg_system_id,"primary_started":s.work_live_ms.is_some(),"snapshot":s.primary})
+    }
+}
+
+fn hook(step: Step, verb: &str) -> Result<&'static str> {
+    use Step::*;
+    match (verb, step) {
+        ("status", _) => Ok("inspect"),
+        ("capture", StopNode | StopAll) => Ok("node-fence"),
+        ("supplement", Sanitize) => Ok("offline"),
+        ("probe" | "perform", step) => match step {
+            ImportPublic | ImportPrimary => Ok("import"),
+            Preflight | ActivatePublic | ActivatePrimary | Observe => Ok("evidence"),
+            StopNode | Snapshot => Ok("node-fence"),
+            StartPublic | StartPrimary => Ok("traffic"),
+            StopAll | Freeze | Restore | Sanitize | VerifyReturn => Ok("offline"),
+            StartNode => Ok("node-return"),
+            _ => Err(Failure::Usage),
+        },
+        _ => Err(Failure::Usage),
+    }
+}
+fn execute(args: &[OsString]) -> Result<Value> {
+    if !cfg!(target_os = "macos") {
+        return Err(Failure::Permission);
+    }
+    let [name, verb, step] = args else {
+        return Err(Failure::Usage);
+    };
+    let periodic = name == "export" && verb == "--root";
+    let req = if periodic {
+        let root = PathBuf::from(step);
+        let state = Journal::read(&root)?;
+        if !state.switched || state.rollback_id.is_some() {
+            return Ok(Value::Null);
+        }
+        Request {
+            version: 2,
+            scope: "first-cut".into(),
+            command: "export".into(),
+            root,
+            epoch: state.epoch(),
+            state,
+        }
+    } else {
+        let parsed: Request = serde_json::from_reader(std::io::stdin().lock().take(1_048_576))
+            .map_err(|_| Failure::Usage)?;
+        if parsed.version != 2
+            || parsed.scope != "first-cut"
+            || verb != parsed.command.as_str()
+            || name != hook(parsed.state.next, &parsed.command)?
+            || serde_json::to_value(parsed.state.next)
+                .map_err(|_| Failure::Usage)?
+                .as_str()
+                != step.to_str()
+        {
+            return Err(Failure::Usage);
+        }
+        parsed
+    };
+    let site = Site::load(&req.root)?;
+    let ops = Operations::load(&req.root, &site)?;
+    let session = Session {
+        req: &req,
+        ops: &ops,
+        site: &site,
+        dir: req.root.join(req.state.cut_id.to_string()),
+        machine: &Mac,
+    };
+    session.current(periodic)?;
+    if periodic {
+        session.export(true)?;
+        return Ok(Value::Null);
+    }
+    session.dispatch()
+}
+fn entry(args: &[OsString]) -> ExitCode {
+    match execute(args) {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{}", json!({"error":e}));
+            ExitCode::from(20)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hooks_and_command_allowlist_match_the_installed_dispatcher() {
+        let dispatcher = include_str!("../../../../ops/core-site");
+        for (verb, step, expected) in [
+            ("probe", Step::StopNode, "node-fence"),
+            ("perform", Step::ImportPublic, "import"),
+            ("perform", Step::ImportPrimary, "import"),
+            ("probe", Step::Preflight, "evidence"),
+            ("probe", Step::StartPublic, "traffic"),
+            ("perform", Step::StartNode, "node-return"),
+            ("supplement", Step::Sanitize, "offline"),
+            ("status", Step::Complete, "inspect"),
+        ] {
+            assert_eq!(hook(step, verb).unwrap(), expected);
+            assert!(dispatcher.contains(&format!("program={expected}")));
+        }
+        assert!(hook(Step::StartNode, "supplement").is_err());
+        assert!(hook(Step::Complete, "perform").is_err());
+    }
+    #[test]
+    fn examples_declare_the_same_twelve_accounts_and_primary_files() {
+        let site: Site =
+            serde_json::from_str(include_str!("../../../../ops/site.example.json")).unwrap();
+        let ops: Operations =
+            serde_json::from_str(include_str!("../../../../ops/operations.example.json")).unwrap();
+        assert_eq!(ops.accounts.len(), 12);
+        assert!(ops.accounts.keys().eq(site.inventory.accounts.keys()));
+        assert_eq!(site.inventory.main, ops.data.join("core.db"));
+        assert_eq!(site.inventory.runtime, ops.data.join("runtime.db"));
+        assert_eq!(
+            site.inventory.forget_journal,
+            ops.data.join("forget-journal.json")
+        );
+        assert_eq!(site.public_timeout_ms, 60_000);
+    }
+}

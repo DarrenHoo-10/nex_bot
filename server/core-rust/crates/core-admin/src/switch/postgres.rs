@@ -163,7 +163,7 @@ pub async fn seals(pool: &PgPool, s: &State) -> Result<ScopedSeals> {
         workspace: work_rows.into_iter().collect(),
     })
 }
-pub(super) fn pg(error: sqlx::Error) -> Failure {
+pub(crate) fn pg(error: sqlx::Error) -> Failure {
     match error {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
             Failure::Postgres

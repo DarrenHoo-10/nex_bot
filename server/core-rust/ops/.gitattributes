@@ -1,0 +1,4 @@
+core-launch text eol=lf
+core-site text eol=lf
+core-switch text eol=lf
+hooks/* text eol=lf

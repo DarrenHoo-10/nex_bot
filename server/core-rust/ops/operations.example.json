@@ -1,0 +1,49 @@
+{
+  "uid": 501,
+  "label": "example.core",
+  "plist": "/absolute/path/example.core.plist",
+  "data": "/Users/Shared/nexbot-local/source",
+  "node": "/absolute/path/node",
+  "legacy_socket": "/Users/Shared/nexbot-local/run/legacy.sock",
+  "work_socket": "/Users/Shared/nexbot-local/run/workspace.sock",
+  "vault": "/Users/Shared/nexbot-local/source/vault-key.bin",
+  "edge_root": "/Users/Shared/nexbot-local/config/edge-root.bin",
+  "routing_key": "/Users/Shared/nexbot-local/config/routes.bin",
+  "legacy_directory": "/Users/Shared/nexbot-local/legacy/legacy-directory.db",
+  "export_key": "/Users/Shared/nexbot-local/control/independent-export.bin",
+  "issuer": "https://example.invalid",
+  "primary_account": "REPLACE_WITH_APPROVED_SHA256",
+  "accounts": {
+    "30000000-0000-4000-8000-000000000001": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000002": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000003": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000004": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000005": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000006": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000007": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000008": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000009": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000010": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000011": "REPLACE_WITH_APPROVED_SHA256",
+    "30000000-0000-4000-8000-000000000012": "REPLACE_WITH_APPROVED_SHA256"
+  },
+  "importer": {
+    "path": "/Users/Shared/nexbot-local/ops/providers/importer",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "exporter": {
+    "path": "/Users/Shared/nexbot-local/ops/core-admin",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "cleaner": {
+    "path": "/Users/Shared/nexbot-local/ops/providers/cleaner",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "probes": {
+    "path": "/Users/Shared/nexbot-local/ops/providers/probes",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "export_directory": "/Users/Shared/nexbot-local/control/return-exports",
+  "export_role": "nex_return_reader",
+  "pg_data": "/Users/Shared/nexbot-local/postgres/data"
+}

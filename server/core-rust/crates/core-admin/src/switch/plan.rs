@@ -101,7 +101,7 @@ pub struct State {
     pub supplement: Option<Supplement>,
     pub boot: Uuid,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Supplement {
     pub cut_id: Uuid,

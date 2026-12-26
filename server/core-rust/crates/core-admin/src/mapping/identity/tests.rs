@@ -219,6 +219,25 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
             2
         );
         let stage = prepare(&out, &snapshots[1..], &approved).unwrap();
+        let stopped = out.join("stopped");
+        std::fs::create_dir(&stopped).unwrap();
+        let live = super::directory::prepare_stopped_directory(
+            &stopped,
+            &snapshots[0],
+            &snapshots[1..],
+            &approved,
+            "issuer",
+            100,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&stopped).unwrap().count(), 2);
+        assert_eq!(live.counts.sessions, stage.counts.sessions);
+        assert_eq!(live.counts.resources, stage.counts.resources);
+        assert_eq!(
+            sha(&std::fs::read(live.directory).unwrap()),
+            sha(&std::fs::read(&stage.directory).unwrap())
+        );
         assert_eq!(stage.counts.sessions, 12);
         assert_eq!(stage.counts.resources, 65);
         assert_eq!((stage.counts.expired, stage.counts.missing), (1, 3));
