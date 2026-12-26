@@ -110,6 +110,8 @@ impl PgWrite {
                 let job = self.job(port, job_id).await?;
                 let v = job.view;
                 if v["botId"] != bot
+                    || (ctx.from_external_bot && !job.facts.from_external_bot)
+                    || job.raw["hidden"] == true
                     || (!ctx.private
                         && (!v["archivedAt"].is_null()
                             || ctx.topic.is_some() && ctx.topic != job.facts.topic

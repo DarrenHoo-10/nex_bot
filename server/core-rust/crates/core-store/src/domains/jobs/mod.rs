@@ -14,11 +14,35 @@ use core_domain::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 mod archive;
+mod recovery;
 mod rounds;
 mod settlement;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod tool;
+
+// Scope fragments are static SQL. Keep identity filters inside the latest-round
+// lookups and only construct JSON for rows selected by the outer page.
+fn selection(scope: &'static str, tail: &'static str) -> String {
+    let facts = include_str!("facts.sql").replace("/*scope*/", scope);
+    format!("{facts}\n{tail}")
+}
+fn page_query() -> String {
+    selection("AND j.bot_id=$2 AND ($3::text IS NULL OR EXISTS(SELECT FROM app.agent_topic_children ch
+        WHERE ch.wid=j.wid AND ch.root_conversation_id=$3 AND ch.conversation_id=j.conversation_id))",
+        "SELECT to_jsonb(j)-'wid' FROM jobs j WHERE NOT hidden AND ($4='all' OR history=($4='history'))
+        AND ($5='' OR CASE WHEN stage='queued' AND task_id=ANY($10::text[]) THEN 'running' ELSE stage END=$5) AND activity>=$6 AND activity<$7
+        ORDER BY coalesce(archived_at,activity) DESC,legacy_seq DESC LIMIT $8 OFFSET $9")
+}
+fn snapshot_query() -> String {
+    selection("",", cards AS (
+        (SELECT * FROM jobs WHERE NOT history AND NOT hidden)
+        UNION ALL (SELECT * FROM jobs WHERE history AND NOT hidden ORDER BY created_at DESC,legacy_seq DESC LIMIT 50)
+    )
+    SELECT ARRAY(SELECT to_jsonb(c)-'wid' FROM cards c ORDER BY created_at DESC,legacy_seq DESC),
+           ARRAY(SELECT bot_id FROM jobs WHERE history AND NOT hidden GROUP BY bot_id ORDER BY max(created_at) DESC,bot_id)")
+}
+
 impl<M: Send> PgTx<M> {
     async fn jobs(
         &mut self,
@@ -28,7 +52,9 @@ impl<M: Send> PgTx<M> {
         split: Option<&str>,
     ) -> Result<Vec<Job>> {
         trusted(self.context())?;
-        let rows: Vec<Value> = sqlx::query_scalar(include_str!("facts.sql"))
+        let rows: Vec<Value> = sqlx::query_scalar(&selection(
+            "AND ($2::text IS NULL OR j.bot_id=$2) AND ($3::text IS NULL OR j.id=$3) AND ($4::text IS NULL OR j.split_id=$4)",
+            "SELECT to_jsonb(f)-'wid' FROM facts f ORDER BY split_position,legacy_seq"))
             .bind(self.context().wid())
             .bind(bot)
             .bind(id)
@@ -36,7 +62,14 @@ impl<M: Send> PgTx<M> {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-        let mut jobs = Vec::new();
+        self.project_jobs(port, rows).await
+    }
+    async fn project_jobs(
+        &mut self,
+        port: &dyn Reader<Self>,
+        rows: Vec<Value>,
+    ) -> Result<Vec<Job>> {
+        let mut jobs = Vec::with_capacity(rows.len());
         for r in rows {
             let facts = port
                 .facts(
@@ -48,9 +81,7 @@ impl<M: Send> PgTx<M> {
                 .await?;
             jobs.push(project(r, facts)?);
         }
-        if split.is_some() {
-            jobs.sort_by_key(|j| j.raw["split_position"].as_i64())
-        }
+
         Ok(jobs)
     }
     pub async fn job(&mut self, port: &dyn Reader<Self>, id: &str) -> Result<Job> {
@@ -60,25 +91,19 @@ impl<M: Send> PgTx<M> {
             .ok_or_else(|| invalid(MISSING))
     }
     pub async fn job_snapshot(&mut self, port: &dyn Reader<Self>) -> Result<Value> {
-        let mut history = Vec::new();
-        let mut jobs = Vec::new();
-        let mut recent = 0;
-        for job in self.jobs(port, None, None, None).await? {
-            if job.history {
-                if job.raw["hidden"] == true {
-                    continue;
-                }
-                if !history.contains(&job.view["botId"]) {
-                    history.push(job.view["botId"].clone())
-                }
-                if recent >= 50 {
-                    continue;
-                }
-                recent += 1;
-            }
-            jobs.push(job.view)
-        }
-        Ok(json!({"jobs":jobs,"historyBotIds":history}))
+        trusted(self.context())?;
+        let (rows, history): (Vec<Value>, Vec<String>) = sqlx::query_as(&snapshot_query())
+            .bind(self.context().wid())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+        let views = self
+            .project_jobs(port, rows)
+            .await?
+            .into_iter()
+            .map(|j| j.view)
+            .collect::<Vec<_>>();
+        Ok(json!({"jobs":views,"historyBotIds":history}))
     }
     pub async fn job_page(
         &mut self,
@@ -113,33 +138,41 @@ impl<M: Send> PgTx<M> {
         } else {
             text(&args["stage"], 24)?
         };
-        let mut jobs = self.jobs(port, Some(bot), None, None).await?;
-        jobs.retain(|j| {
-            j.raw["hidden"] != true
-                && (scope == "all" || j.history == (scope == "history"))
-                && (stage.is_empty() || j.view["stage"] == stage)
-                && j.raw["activity"]
-                    .as_i64()
-                    .is_some_and(|at| (since..until).contains(&at))
-                && topic.is_none_or(|t| j.facts.topic.as_deref() == Some(t))
-        });
-        jobs.sort_by_key(|j| {
-            std::cmp::Reverse((
-                j.raw["archived_at"].as_i64().or(j.raw["activity"].as_i64()),
-                j.raw["legacy_seq"].as_i64(),
-            ))
-        });
-        let next = (jobs.len() > offset + limit).then_some(offset + limit);
-        let items = jobs
+        trusted(self.context())?;
+        let workers = if matches!(stage, "queued" | "running") {
+            port.worker_tasks(self).await?
+        } else {
+            vec![]
+        };
+        let mut rows: Vec<Value> = sqlx::query_scalar(&page_query())
+            .bind(self.context().wid())
+            .bind(bot)
+            .bind(topic)
+            .bind(scope)
+            .bind(stage)
+            .bind(since)
+            .bind(until)
+            .bind((limit + 1) as i64)
+            .bind(offset as i64)
+            .bind(workers)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        let next = (rows.len() > limit).then_some(offset + limit);
+        rows.truncate(limit);
+        let items = self
+            .project_jobs(port, rows)
+            .await?
             .into_iter()
-            .skip(offset)
-            .take(limit)
             .map(|j| j.view)
             .collect::<Vec<_>>();
         Ok(json!({"jobs":items,"nextOffset":next}))
     }
     pub async fn job_detail(&mut self, port: &dyn Reader<Self>, id: &str) -> Result<Value> {
         let job = self.job(port, id).await?;
+        if job.raw["hidden"] == true {
+            return Err(invalid(MISSING));
+        }
         let conversation = get(&job.raw, "conversation_id")?;
         let mut detail = port.transcript(self, conversation).await?;
         let ids:Vec<String>=sqlx::query_scalar("SELECT t.id FROM app.tasks t WHERE t.wid=$1 AND t.conversation_id=$2
