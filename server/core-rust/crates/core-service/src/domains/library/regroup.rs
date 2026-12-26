@@ -164,6 +164,10 @@ pub(super) async fn regroup(
         let result = poll(tx, w, &mut flight).await?;
         match result {
             Answer::Pending => Answer::Pending,
+            Answer::Dropped => {
+                tx.library_finish_sort(&flight, at).await?;
+                return Ok(true);
+            }
             _ if flight.source_hash != hash(&bot) => {
                 tx.library_finish_sort(&flight, at).await?;
                 return Ok(true);

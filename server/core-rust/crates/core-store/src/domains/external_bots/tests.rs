@@ -59,8 +59,12 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
         .expect("authorized")
 }
 
+mod desk;
 struct Adapter;
 impl Runtime<PgWrite> for Adapter {
+    fn organizer(&self, _domain: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+        Some(self)
+    }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, v: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match v {
@@ -162,10 +166,6 @@ async fn seed<'a>(
     platform: &str,
     key: &'a VaultKey,
 ) -> (Value, Services<'a>, crate::postgres::PgStore) {
-    sqlx::query("ALTER TABLE app.bots ADD COLUMN name text")
-        .execute(&db.admin)
-        .await
-        .expect("fixture D06");
     let ctx = context(db.wid, Principal::User("local-owner".into())).await;
     let store = db.store().await;
     let f = ctx.claim(&store, &call()).await.expect("claim");

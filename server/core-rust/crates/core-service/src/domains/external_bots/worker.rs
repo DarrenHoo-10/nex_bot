@@ -73,6 +73,22 @@ pub const JOBS: &[jobs::Job] = &[
             })
         },
     },
+    jobs::Job {
+        name: organizer::JOB,
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Due,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        run: |run| {
+            Box::pin(async move {
+                let port = run.state.service::<External>()?;
+                let key = run.state.service::<VaultKey>()?;
+                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                let next = tx.organizer_tick(&port.services(&key)).await?;
+                tx.commit().await?;
+                Ok(Some(Instant::now() + next))
+            })
+        },
+    },
 ];
 async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     let store = run.state.store()?;

@@ -75,7 +75,11 @@ impl RequestAuth for Owner {
         Box::pin(async move { Ok(context(self.0, self.1.clone()).await) })
     }
 }
+mod organizer_flow;
 impl Runtime<PgWrite> for Fake {
+    fn organizer(&self, _: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+        Some(self)
+    }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, _: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
@@ -211,7 +215,13 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
             stop: CancellationToken::new(),
             phase: jobs::Phase::Tick,
         };
-        (JOBS[2].run)(run).await.expect("mock webhook");
+        (JOBS
+            .iter()
+            .find(|job| job.name == WAKE)
+            .expect("wake worker")
+            .run)(run)
+        .await
+        .expect("mock webhook");
         let mut tx = store.write(&ctx, &f).await.expect("read");
         let response = tx
             .external_fetch_result(&ext.services(&key), &fetch_ticket, &sha("nbext_fixture"))

@@ -27,6 +27,7 @@ use std::{
 };
 mod cli;
 mod commands;
+mod organizer;
 mod regroup;
 mod worker;
 use commands::CommandReply;

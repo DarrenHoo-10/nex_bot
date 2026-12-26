@@ -139,7 +139,7 @@ impl PgWrite {
         )
         .await
     }
-    pub async fn external_task_wake(
+    pub(super) async fn external_task_wake(
         &mut self,
         svc: &Services<'_>,
         bot: &str,
@@ -273,6 +273,9 @@ impl PgWrite {
         }
         if job.kind == "hold" {
             return self.hold_live(&job.bot, &v).await;
+        }
+        if let Some(task) = v["chatId"].as_str().and_then(|s| s.strip_prefix("task:")) {
+            return Ok(self.organizer_unread(&job.bot).await?.as_deref() == Some(task));
         }
         if let Some(group) = v["groupId"].as_str() {
             let keys:Vec<(String,String,i64)>=sqlx::query_as("SELECT o.effect_key,d.id,d.attempt FROM app.outbox o JOIN app.group_deliveries d ON (o.wid,o.payload_ref)=(d.wid,d.id)

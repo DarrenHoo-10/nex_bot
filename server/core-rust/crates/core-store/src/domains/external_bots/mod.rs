@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod api;
 mod chat;
 mod delegate;
+mod desk;
 mod fetch;
 mod holds;
 mod pairing;
@@ -135,15 +136,26 @@ impl PgWrite {
  FROM app.external_bots e JOIN app.bots b ON b.wid=e.wid AND b.id=e.bot_id WHERE e.wid=$1 AND b.status<>'deleted' ORDER BY e.created_at,e.bot_id")
  .bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)
     }
+}
+
+impl<M: Send> crate::postgres::PgTx<M> {
     pub async fn external_reachable(&mut self, bot: &str) -> Result<bool> {
         trusted(self.context())?;
-        let Some(r) = self.ext_row(bot).await? else {
+        let row:Option<(Value,i64)> = sqlx::query_as("SELECT jsonb_build_object(
+            'status',b.status,'wake_url',e.wake_url,'wake_status',e.wake_status,
+            'wake_failures',e.wake_failures,'last_wake_at',e.last_wake_at,
+            'signal_key_hash',e.signal_key_hash IS NOT NULL,'checkin_every_minutes',e.checkin_every_minutes,
+            'last_seen_at',e.last_seen_at,'signal_last_seen_at',e.signal_last_seen_at),
+            floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+            FROM app.external_bots e JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id)
+            WHERE e.wid=$1 AND e.bot_id=$2 AND b.owner_user_id='local-owner'")
+            .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((r, now)) = row else {
             return Ok(false);
         };
-        let now = self.external_now().await?;
         Ok(r["status"] == "active"
             && ((r["wake_url"].is_string() && r["wake_status"] == "active" && wake::due(&r, now))
-                || ((!r["signal_key_hash"].is_null() || !r["checkin_every_minutes"].is_null())
+                || ((r["signal_key_hash"] == true || !r["checkin_every_minutes"].is_null())
                     && now
                         - r["last_seen_at"]
                             .as_i64()

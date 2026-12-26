@@ -6,6 +6,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 pub mod mcp;
 pub mod net;
+pub mod organizer;
 pub const SIGNAL: &str = "external.signal";
 pub const SWEEP: &str = "external.sweep";
 pub const WAKE: &str = "external.wake";
@@ -287,11 +288,6 @@ pub enum Mail<'a> {
         content: &'a str,
         notice: bool,
     },
-    Organize {
-        chat: &'a str,
-        limit: i64,
-        answer: Option<&'a Value>,
-    },
     Start {
         client: &'a str,
         content: &'a str,
@@ -317,6 +313,11 @@ pub struct Resource<'a> {
     pub input: &'a Value,
 }
 pub trait Runtime<T>: Send + Sync {
+    /// Domain-specific resolvers are injected by the workspace composition.
+    /// An absent provider cannot expose material or accept an answer.
+    fn organizer(&self, _domain: organizer::Domain) -> Option<&dyn organizer::Sources<T>> {
+        None
+    }
     fn directory<'a>(&'a self, tx: &'a mut T, change: Directory<'a>) -> Pending<'a, ()>;
     fn lifecycle<'a>(
         &'a self,

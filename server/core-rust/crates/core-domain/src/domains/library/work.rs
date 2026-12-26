@@ -133,14 +133,30 @@ pub enum Answer {
     Unavailable,
     /// A definitive terminal failure or authoritative proof of non-execution.
     Failed,
+    /// Revoked input or cancelled attempt. Never use a model for this data.
+    Dropped,
     Ready(Value),
 }
 pub struct Request<'a> {
+    /// The Core start time of this flight distinguishes successive attempts
+    /// over the same immutable input digest.
+    pub version: i64,
     pub instruction: &'a str,
     pub purpose: &'static str,
     pub key: &'a str,
     pub bot: &'a str,
     pub data: &'a Value,
+}
+pub fn organizer_source(
+    key: &str,
+    version: i64,
+) -> crate::domains::external_bots::organizer::Source {
+    use crate::domains::external_bots::organizer::{Domain, Source};
+    Source {
+        domain: Domain::Library,
+        id: key.to_owned(),
+        version,
+    }
 }
 pub trait Organizer<T>: Send + Sync {
     /// The adapter only queues work. Independent external lanes may have
@@ -154,6 +170,10 @@ pub trait Organizer<T>: Send + Sync {
     /// here. Ready results must stay immutable across restart and pagination.
     /// Unknown delivery remains Pending until the provider reconciles it.
     fn receipt<'a>(&'a self, tx: &'a mut T, key: &'a str, external: bool) -> Reply<'a, Answer>;
+    /// A queue with versioned attempts must match both the key and version.
+    fn receipt_for<'a>(&'a self, tx: &'a mut T, flight: &'a Flight) -> Reply<'a, Answer> {
+        self.receipt(tx, &flight.key, flight.external)
+    }
     /// D25 supplies visible, sanitized turns ordered by (at, turnId). The
     /// retry upper bound is inclusive. A batch must address a single project.
     fn turns<'a>(&'a self, tx: &'a mut T, cursor: &'a Cursor) -> Reply<'a, Option<Batch>>;

@@ -1,0 +1,499 @@
+//! D22 owns the serial queue, timers and acknowledgements. No prompt,
+//! generated text, external credential or untrusted error is bound to SQL.
+use super::*;
+use crate::postgres::PgTx;
+use organizer::{Domain, JOB, Material, Receipt, Source};
+use std::time::Duration;
+mod chat;
+
+fn receipt(state: &str) -> Result<Receipt> {
+    Ok(match state {
+        "waiting" | "open" => Receipt::Pending,
+        "skipped" | "failed" => Receipt::TaskUndelivered,
+        "dropped" => Receipt::RequestDropped,
+        "accepted" => Receipt::Accepted,
+        _ => return Err(CoreError::Internal),
+    })
+}
+
+struct Task {
+    id: String,
+    bot: String,
+    created: i64,
+    first: Option<i64>,
+    last: i64,
+    position: i64,
+    errors: Vec<String>,
+}
+impl Task {
+    fn deadline(&self) -> (i64, &'static str) {
+        organizer::deadline(self.created, self.first, self.last)
+    }
+}
+
+struct Item {
+    bot: String,
+    source: Source,
+    hash: String,
+    slot: organizer::Slot,
+    tokens: i64,
+    serial: i64,
+    open: bool,
+    tries: i32,
+}
+
+impl<M: Send> PgTx<M> {
+    /// The caller owns the choice of bot. This query never takes a row lock.
+    pub async fn organizer_available(&mut self, bot: &str) -> Result<bool> {
+        trusted(self.context())?;
+        let resting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.organizer_state
+            WHERE wid=$1 AND rest_until>extract(epoch FROM clock_timestamp())*1000)",
+        )
+        .bind(self.context().wid())
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if resting {
+            return Ok(false);
+        }
+        self.external_reachable(bot).await
+    }
+
+    /// Missing is distinct from failed. A lookup never dispatches a request.
+    pub async fn organizer_receipt(&mut self, source: &Source) -> Result<Option<Receipt>> {
+        trusted(self.context())?;
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM app.organizer_requests
+            WHERE wid=$1 AND domain=$2 AND source_id=$3 AND version=$4",
+        )
+        .bind(self.context().wid())
+        .bind(source.domain.name())
+        .bind(&source.id)
+        .bind(source.version)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        state.as_deref().map(receipt).transpose()
+    }
+}
+
+impl PgWrite {
+    /// Called by the source domain in the same transaction as its work row.
+    /// Replays are resolved before checking reachability or the rest clock.
+    pub async fn organizer_enqueue(
+        &mut self,
+        port: &Port,
+        bot: &str,
+        source: &Source,
+        material: &Material,
+    ) -> Result<Receipt> {
+        trusted(self.context())?;
+        let now = self.ext_lock().await?;
+        let wid = self.context().wid();
+        if source.version < 0
+            || source.id.is_empty()
+            || source.id.len() > 128
+            || !source
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        {
+            return Err(CoreError::Invalid);
+        }
+        let hash = material.digest();
+        let prior: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT status,bot_id,material_hash FROM app.organizer_requests
+            WHERE wid=$1 AND domain=$2 AND source_id=$3 AND version=$4",
+        )
+        .bind(wid)
+        .bind(source.domain.name())
+        .bind(&source.id)
+        .bind(source.version)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some((state, target, digest)) = prior {
+            if target != bot || digest != hash {
+                return Err(CoreError::Conflict);
+            }
+            return receipt(&state);
+        }
+        if port.organizer(source.domain).is_none() {
+            return Err(CoreError::MissingService);
+        }
+        if !self.organizer_available(bot).await? {
+            return Ok(Receipt::TaskUndelivered);
+        }
+        sqlx::query(
+            "WITH seq AS (
+            INSERT INTO app.organizer_state(wid,serial) VALUES($1,1)
+            ON CONFLICT(wid) DO UPDATE SET serial=app.organizer_state.serial+1 RETURNING serial)
+            INSERT INTO app.organizer_requests(wid,serial,bot_id,domain,source_id,version,
+               material_hash,instruction_hash,parts,tokens,status)
+            SELECT $1,serial,$2,$3,$4,$5,$6,$7,$8,$9,'waiting' FROM seq",
+        )
+        .bind(wid)
+        .bind(bot)
+        .bind(source.domain.name())
+        .bind(&source.id)
+        .bind(source.version)
+        .bind(hash)
+        .bind(sha(&material.instruction))
+        .bind(material.parts() as i32)
+        .bind(material.size())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.schedule_organizer(now, false).await?;
+        Ok(Receipt::Pending)
+    }
+
+    /// None is the settings-change path. A single abort leaves siblings alone.
+    pub async fn organizer_cancel(&mut self, source: Option<&Source>) -> Result<()> {
+        trusted(self.context())?;
+        let now = self.ext_lock().await?;
+        let wid = self.context().wid();
+        if source.is_none() {
+            sqlx::query("UPDATE app.organizer_state SET failures=0,rest_until=0 WHERE wid=$1")
+                .bind(wid)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        self.withdraw(source, None, now).await
+    }
+    pub async fn organizer_release(&mut self, bot: &str) -> Result<()> {
+        trusted(self.context())?;
+        let now = self.ext_lock().await?;
+        self.withdraw(None, Some(bot), now).await
+    }
+    async fn withdraw(
+        &mut self,
+        source: Option<&Source>,
+        bot: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        let wid = self.context().wid();
+        let closed:Vec<(String,String)>=sqlx::query_as("UPDATE app.organizer_requests SET status=$6
+            WHERE wid=$1 AND status IN ('waiting','open') AND ($2::text IS NULL OR bot_id=$2)
+            AND ($3::text IS NULL OR (domain=$3 AND source_id=$4 AND version=$5)) RETURNING domain,source_id")
+            .bind(wid).bind(bot).bind(source.map(|s|s.domain.name())).bind(source.map(|s|&s.id))
+            .bind(source.map(|s|s.version)).bind(if bot.is_some(){"failed"}else{"dropped"})
+            .fetch_all(self.connection()).await.map_err(db_error)?;
+        if closed.is_empty() {
+            return Ok(());
+        }
+        // A settings change can release the entire backlog. Wake all
+        // corresponding cursors with a fixed number of database statements.
+        let keys = closed
+            .iter()
+            .filter(|(domain, _)| domain == "library")
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>();
+        if keys.len() != closed.len() {
+            self.notify_on_commit("memory.due")
+        }
+        if !keys.is_empty() {
+            self.library_reconciled_many(&keys).await?;
+        }
+        if let Some(t) = self.active_task().await?
+            && !self.has_open(&t).await?
+        {
+            return self.finish_task(&t, "dropped", now).await;
+        }
+        self.schedule_organizer(now, false).await
+    }
+    async fn resume_owner(&mut self, domain: &str, id: &str) -> Result<()> {
+        if domain == "library" {
+            self.library_reconciled(id).await?;
+        } else {
+            self.notify_on_commit("memory.due");
+        }
+        Ok(())
+    }
+    async fn schedule_organizer(&mut self, now: i64, reset: bool) -> Result<()> {
+        let wid = self.context().wid();
+        // Only the first ten affect the timer, even on a large backlog.
+        let (count,size,first):(i64,i64,Option<i64>)=sqlx::query_as("SELECT count(*),
+            coalesce(sum(tokens),0)::bigint,(SELECT waiting_since FROM app.organizer_state WHERE wid=$1)
+            FROM (SELECT tokens FROM app.organizer_requests WHERE wid=$1 AND status='waiting' ORDER BY serial LIMIT 10) q")
+            .bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
+        let first = (count > 0).then_some(if reset { now } else { first.unwrap_or(now) });
+        let due = first.map(|at| {
+            organizer::gather(
+                at,
+                now,
+                count >= organizer::REQUESTS as i64 || size >= organizer::TOKENS,
+            )
+        });
+        sqlx::query("UPDATE app.organizer_state SET waiting_since=$2,gather_at=$3 WHERE wid=$1")
+            .bind(wid)
+            .bind(first)
+            .bind(due)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        self.notify_on_commit(JOB);
+        Ok(())
+    }
+    async fn active_task(&mut self) -> Result<Option<Task>> {
+        Ok(sqlx::query_as(
+            "SELECT id,bot_id,created_at,first_at,last_at,position,errors
+            FROM app.organizer_tasks WHERE wid=$1 AND outcome IS NULL",
+        )
+        .bind(self.context().wid())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .map(|(id, bot, created, first, last, position, errors)| Task {
+            id,
+            bot,
+            created,
+            first,
+            last,
+            position,
+            errors,
+        }))
+    }
+    async fn has_open(&mut self, t: &Task) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.organizer_requests WHERE wid=$1 AND task_id=$2 AND status='open')")
+            .bind(self.context().wid()).bind(&t.id).fetch_one(self.connection()).await.map_err(db_error)
+    }
+    pub(super) async fn organizer_unread(&mut self, bot: &str) -> Result<Option<String>> {
+        let now = self.external_now().await?;
+        let row:Option<(String,i64,Option<i64>,i64)>=sqlx::query_as("SELECT id,created_at,first_at,last_at
+            FROM app.organizer_tasks WHERE wid=$1 AND bot_id=$2 AND outcome IS NULL AND NOT is_read")
+            .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
+        Ok(row.and_then(|(id, created, first, last)| {
+            (organizer::deadline(created, first, last).0 > now).then_some(id)
+        }))
+    }
+    async fn finish_task(&mut self, t: &Task, outcome: &str, now: i64) -> Result<()> {
+        let wid = self.context().wid();
+        let (requests, tokens, accepted, skipped): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*),sum(tokens)::bigint,
+            count(*) FILTER(WHERE status='accepted'),count(*) FILTER(WHERE status='skipped')
+            FROM app.organizer_requests WHERE wid=$1 AND task_id=$2",
+        )
+        .bind(wid)
+        .bind(&t.id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        let report = json!({"taskId":t.id,"outcome":outcome,"requests":requests,"tokens":tokens,
+            "accepted":accepted,"skipped":skipped,"errors":t.errors,
+            "pickedUpMs":t.first.map(|at|at-t.created),"tookMs":now-t.created});
+        sqlx::query(
+            "UPDATE app.organizer_tasks SET outcome=$3,report=$4,errors=$5,first_at=$6,last_at=$7
+            WHERE wid=$1 AND id=$2 AND outcome IS NULL",
+        )
+        .bind(wid)
+        .bind(&t.id)
+        .bind(outcome)
+        .bind(report)
+        .bind(&t.errors)
+        .bind(t.first)
+        .bind(t.last)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        let failed = accepted == 0 && outcome != "dropped" && (outcome != "done" || skipped == 0);
+        if accepted > 0 || failed {
+            let n: i64 =
+                sqlx::query_scalar("SELECT failures FROM app.organizer_state WHERE wid=$1")
+                    .bind(wid)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+            sqlx::query("UPDATE app.organizer_state SET failures=$2,rest_until=$3 WHERE wid=$1")
+                .bind(wid)
+                .bind(if failed { n + 1 } else { 0 })
+                .bind(if failed { now + organizer::rest(n) } else { 0 })
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        self.schedule_organizer(now, false).await
+    }
+}
+
+impl Item {
+    fn from_row(row: Value) -> Result<Self> {
+        let domain = match get(&row, "domain")? {
+            "library" => Domain::Library,
+            "memory" => Domain::Memory,
+            _ => return Err(CoreError::Internal),
+        };
+        Ok(Self {
+            bot: get(&row, "bot_id")?.to_owned(),
+            source: Source {
+                domain,
+                id: get(&row, "source_id")?.to_owned(),
+                version: num(&row, "version")?,
+            },
+            hash: get(&row, "material_hash")?.to_owned(),
+            slot: organizer::Slot {
+                instruction_hash: get(&row, "instruction_hash")?.to_owned(),
+                parts: num(&row, "parts")? as usize,
+                material: None,
+            },
+            tokens: num(&row, "tokens")?,
+            serial: num(&row, "serial")?,
+            open: matches!(get(&row, "status")?, "open" | "waiting"),
+            tries: num(&row, "tries")? as i32,
+        })
+    }
+    async fn save(&mut self, tx: &mut PgWrite, status: &str, answer: Option<String>) -> Result<()> {
+        let result=sqlx::query("UPDATE app.organizer_requests SET status=$3,tries=$4,answer_hash=$5
+             WHERE wid=$1 AND serial=$2 AND status IN ('open','waiting') AND domain=$6 AND source_id=$7 AND version=$8")
+            .bind(tx.context().wid()).bind(self.serial).bind(status).bind(self.tries).bind(answer)
+            .bind(self.source.domain.name()).bind(&self.source.id).bind(self.source.version)
+            .execute(tx.connection()).await.map_err(db_error)?;
+        if result.rows_affected() != 1 {
+            return Err(CoreError::Conflict);
+        }
+        if status != "open" {
+            self.open = false;
+            self.slot.material = None;
+            tx.resume_owner(self.source.domain.name(), &self.source.id)
+                .await?;
+        }
+        Ok(())
+    }
+    async fn refresh(&mut self, tx: &mut PgWrite, port: &Port) -> Result<()> {
+        if !self.open {
+            return Ok(());
+        }
+        let Some(owner) = port.organizer(self.source.domain) else {
+            return self.save(tx, "failed", None).await;
+        };
+        match owner.material(tx, &self.bot, &self.source).await? {
+            Some(m) if m.digest() == self.hash => self.slot.material = Some(m),
+            _ => self.save(tx, "dropped", None).await?,
+        }
+        Ok(())
+    }
+}
+
+impl PgWrite {
+    async fn organizer_items(&mut self, task: Option<&str>) -> Result<Vec<Item>> {
+        let rows: Vec<Value> = if let Some(id) = task {
+            sqlx::query_scalar(
+                "SELECT to_jsonb(r) FROM app.organizer_requests r
+                WHERE wid=$1 AND task_id=$2 ORDER BY item",
+            )
+            .bind(self.context().wid())
+            .bind(id)
+            .fetch_all(self.connection())
+            .await
+        } else {
+            sqlx::query_scalar(
+                "SELECT to_jsonb(r) FROM app.organizer_requests r
+                WHERE wid=$1 AND status='waiting' ORDER BY serial LIMIT 10",
+            )
+            .bind(self.context().wid())
+            .fetch_all(self.connection())
+            .await
+        }
+        .map_err(db_error)?;
+        rows.into_iter().map(Item::from_row).collect()
+    }
+    async fn open_items(&mut self, port: &Port, t: &Task, now: i64) -> Result<Vec<Item>> {
+        let mut items = self.organizer_items(Some(&t.id)).await?;
+        for item in &mut items {
+            if item.bot != t.bot {
+                return Err(CoreError::Conflict);
+            }
+            item.refresh(self, port).await?;
+        }
+        if !items.iter().any(|i| i.open) {
+            self.finish_task(t, "dropped", now).await?;
+            return Ok(vec![]);
+        }
+        if now >= t.deadline().0 {
+            for item in items.iter_mut().filter(|i| i.open) {
+                item.save(self, "failed", None).await?;
+            }
+            let outcome = match t.first {
+                None => "missed",
+                Some(first) if now - first >= organizer::ANSWER => "overdue",
+                _ => "quiet",
+            };
+            self.finish_task(t, outcome, now).await?;
+            return Ok(vec![]);
+        }
+        Ok(items)
+    }
+
+    /// Bounded to one task per transaction. The wake effect is delivered by
+    /// external.wake after commit. Recovery never queues a second wake.
+    #[doc(hidden)]
+    pub async fn organizer_tick(&mut self, svc: &Services<'_>) -> Result<Duration> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            return Err(CoreError::Forbidden);
+        }
+        let now = self.ext_lock().await?;
+        let wid = self.context().wid();
+        let delay = |due: i64| Duration::from_millis((due - now).max(1) as u64);
+        if let Some(t) = self.active_task().await? {
+            if now < t.deadline().0 {
+                return Ok(delay(t.deadline().0));
+            }
+            self.open_items(svc.port, &t, now).await?;
+            return Ok(delay(now));
+        }
+        let gather: Option<i64> = sqlx::query_scalar(
+            "SELECT gather_at FROM app.organizer_state
+            WHERE wid=$1 AND gather_at IS NOT NULL",
+        )
+        .bind(wid)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        // A lost notification cannot strand the first request.
+        let Some(due) = gather else {
+            return Ok(Duration::from_secs(15));
+        };
+        if due > now {
+            return Ok(delay(due));
+        }
+        let mut waiting = self.organizer_items(None).await?;
+        let mut chosen: Option<String> = None;
+        let mut size = 0;
+        let mut selected = vec![];
+        for item in &mut waiting {
+            item.refresh(self, svc.port).await?;
+            if !item.open {
+                continue;
+            }
+            if let Some(bot) = &chosen {
+                if &item.bot != bot || size + item.tokens > organizer::TOKENS {
+                    break;
+                }
+            } else {
+                chosen = Some(item.bot.clone());
+            }
+            size += item.tokens;
+            selected.push(item.serial);
+        }
+        let Some(bot) = chosen else {
+            self.schedule_organizer(now, false).await?;
+            return Ok(delay(now));
+        };
+        if !self.organizer_available(&bot).await? {
+            self.withdraw(None, Some(&bot), now).await?;
+            return Ok(delay(now));
+        }
+        let id = organizer::new_task()?;
+        sqlx::query("INSERT INTO app.organizer_tasks(wid,id,bot_id,created_at,last_at) VALUES($1,$2,$3,$4,$4)")
+            .bind(wid).bind(&id).bind(&bot).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.organizer_requests SET task_id=$2,status='open',item=array_position($3::bigint[],serial)
+            WHERE wid=$1 AND status='waiting' AND serial=ANY($3)")
+            .bind(wid).bind(&id).bind(&selected).execute(self.connection()).await.map_err(db_error)?;
+        self.schedule_organizer(now, true).await?;
+        self.external_task_wake(svc, &bot, &format!("task:{id}"))
+            .await?;
+        Ok(delay(now + organizer::PICKUP))
+    }
+}

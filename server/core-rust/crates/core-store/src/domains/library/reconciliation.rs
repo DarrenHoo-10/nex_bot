@@ -1,4 +1,5 @@
 use super::*;
+use core_domain::domains::{external_bots::organizer::Receipt, library::work::organizer_source};
 use core_domain::{
     domains::library::work::{Answer, Flight, Organizer},
     legacy_digest::hash,
@@ -13,7 +14,7 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        let answer = match w.receipt(self, &f.key, f.external).await {
+        let answer = match w.receipt_for(self, f).await {
             Ok(Answer::Unavailable) => Answer::Pending,
             Ok(v) => v,
             Err(e @ (CoreError::StaleFence | CoreError::Unauthorized | CoreError::Forbidden)) => {
@@ -32,6 +33,31 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         Ok(answer)
+    }
+
+    pub async fn library_drop_draft(&mut self, chapter: &str, ticket: Uuid, at: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.library_drafts SET inflight='{}',review_cipher='',next_at=$4
+            WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
+        )
+        .bind(self.context().wid())
+        .bind(chapter)
+        .bind(ticket)
+        .bind(at + 15000)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Leave the covered cursor intact. Rebuild from currently authorized
+    /// inputs in a later pass, with a fresh attempt version.
+    pub async fn library_drop_flight(&mut self, folder: &str, f: &Flight, at: i64) -> Result<()> {
+        sqlx::query("UPDATE app.matter_state SET inflight='{}',next_at=$5,last_error=NULL
+            WHERE wid=$1 AND project_key=$2 AND inflight->>'key'=$3 AND (inflight->>'started')::bigint=$4")
+            .bind(self.context().wid()).bind(folder).bind(&f.key).bind(f.started).bind(at+15000)
+            .execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
     }
 
     /// The workflow and cursor rows are already locked. Save the request
@@ -132,16 +158,19 @@ impl PgWrite {
     /// Called by D15/D22 in the transaction that records a terminal result.
     /// This is a wake-up only, never authorization to resend or trust a reply.
     pub async fn library_reconciled(&mut self, key: &str) -> Result<bool> {
+        self.library_reconciled_many(&[key]).await
+    }
+    pub(crate) async fn library_reconciled_many(&mut self, keys: &[&str]) -> Result<bool> {
         let wid = self.context().wid();
         let mut resumed = false;
         for q in [
-            "UPDATE app.matter_state SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=$2",
-            "UPDATE app.matter_sorting SET next_at=0 WHERE wid=$1 AND inflight->>'key'=$2",
-            "UPDATE app.library_sort_wait SET next_at=0 WHERE wid=$1 AND inflight->>'key'=$2",
+            "UPDATE app.matter_state SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=ANY($2)",
+            "UPDATE app.matter_sorting SET next_at=0 WHERE wid=$1 AND inflight->>'key'=ANY($2)",
+            "UPDATE app.library_sort_wait SET next_at=0 WHERE wid=$1 AND inflight->>'key'=ANY($2)",
         ] {
             resumed |= sqlx::query(q)
                 .bind(wid)
-                .bind(key)
+                .bind(keys)
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?
@@ -151,8 +180,8 @@ impl PgWrite {
         if resumed {
             self.notify_on_commit("library.matters");
         }
-        let draft=sqlx::query("UPDATE app.library_drafts SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=$2")
-            .bind(wid).bind(key).execute(self.connection()).await.map_err(db_error)?.rows_affected()>0;
+        let draft=sqlx::query("UPDATE app.library_drafts SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=ANY($2)")
+            .bind(wid).bind(keys).execute(self.connection()).await.map_err(db_error)?.rows_affected()>0;
         if draft {
             self.notify_on_commit("library.drafts");
         }
@@ -185,6 +214,13 @@ impl PgWrite {
             .pop()
             .ok_or(CoreError::NotFound)?;
         let kind = string(&row["kind"]);
+        if kind != "index" {
+            let source =
+                organizer_source(key, row["startedAt"].as_i64().ok_or(CoreError::Internal)?);
+            if self.organizer_receipt(&source).await? == Some(Receipt::Pending) {
+                self.organizer_cancel(Some(&source)).await?;
+            }
+        }
         let sql=match kind {
             // Retire just this revision. Keeping its zero-content marker
             // prevents backfill from silently resending a closed batch.

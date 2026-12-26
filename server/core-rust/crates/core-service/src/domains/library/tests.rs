@@ -625,6 +625,7 @@ struct Model {
     saved: Arc<std::sync::Mutex<String>>,
     second: Arc<std::sync::atomic::AtomicBool>,
     unavailable: Arc<std::sync::atomic::AtomicBool>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
     error: Arc<std::sync::atomic::AtomicBool>,
     lookups: Arc<std::sync::atomic::AtomicUsize>,
     pending: Arc<std::sync::atomic::AtomicBool>,
@@ -679,6 +680,9 @@ impl work::Organizer<PgWrite> for Model {
     ) -> Reply<'a, work::Answer> {
         assert!(external);
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.dropped.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(work::Answer::Dropped) });
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Box::pin(async { Ok(work::Answer::Unavailable) });
         }

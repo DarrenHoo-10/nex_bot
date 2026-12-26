@@ -83,6 +83,7 @@ impl PgWrite {
                 if self.ext_row(b).await?.is_none() {
                     return Err(error(404, "外部 Bot 不存在"));
                 }
+                self.organizer_release(b).await?;
                 svc.port.directory(self, Directory::Revoke(b)).await?;
                 svc.port.lifecycle(self, Lifecycle::Remove(b)).await?;
                 sqlx::query("DELETE FROM app.external_bots WHERE wid=$1 AND bot_id=$2")

@@ -341,6 +341,7 @@ pub(super) async fn draft_step(
             ..Default::default()
         });
         let req = || Request {
+            version: at,
             instruction: &instruction,
             purpose,
             bot,
@@ -358,6 +359,10 @@ pub(super) async fn draft_step(
         } else {
             delivery(w.0.model(tx, req()).await)?
         };
+        if matches!(answer, Answer::Dropped) {
+            tx.library_drop_draft(&c.id, ticket, at).await?;
+            return Ok(None);
+        }
         if f.external
             && !matches!(&answer, Answer::Pending)
             && !matches!(&answer,Answer::Ready(v) if valid(v))
@@ -451,6 +456,7 @@ pub(super) async fn dispatch(
     let instruction = prompts::instruction(purpose, data);
     f.key = hash(&json!([purpose, bot, stamp, &instruction, data]).to_string());
     let request = || Request {
+        version: f.started,
         instruction: &instruction,
         purpose,
         bot,
@@ -460,6 +466,7 @@ pub(super) async fn dispatch(
     if f.external {
         match delivery(w.0.inbox(tx, request()).await)? {
             Answer::Pending => return Ok(Answer::Pending),
+            Answer::Dropped => return Ok(Answer::Dropped),
             Answer::Ready(v) if v[field].is_array() => return Ok(Answer::Ready(v)),
             _ => f.external = false,
         }
@@ -600,6 +607,10 @@ async fn organize(
             flight.defer(at);
             tx.library_save_flight(Some(&c.key), &flight).await?;
             return Ok(Outcome::Waiting);
+        }
+        if matches!(answer, Answer::Dropped) {
+            tx.library_drop_flight(&c.key, &flight, at).await?;
+            return Ok(Outcome::Idle);
         }
         reply = Some(answer);
     }

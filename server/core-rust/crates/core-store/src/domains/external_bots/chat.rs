@@ -81,9 +81,9 @@ impl PgWrite {
             )
         }
         let mut task = String::new();
-        if let Some(t) = dm["task"].as_str().and_then(|s| s.strip_prefix("task:")) {
+        if let Some(t) = self.organizer_unread(bot).await? {
             task = format!(":{t}");
-            chats.push(json!({"chatId":dm["task"],"kind":"task","name":"后台整理任务","unread":1}))
+            chats.push(json!({"chatId":format!("task:{t}"),"kind":"task","name":"后台整理任务","unread":1}))
         }
         if signal {
             let wake = !chats.is_empty();
@@ -183,19 +183,8 @@ impl PgWrite {
         let bot = get(row, "bot_id")?;
         let wid = self.context().wid();
         let limit = limit.clamp(1, 100);
-        if chat.starts_with("task:") {
-            return svc
-                .port
-                .mail(
-                    self,
-                    bot,
-                    Mail::Organize {
-                        chat,
-                        limit,
-                        answer: None,
-                    },
-                )
-                .await;
+        if let Some(id) = chat.strip_prefix("task:") {
+            return self.read_organizer(svc.port, bot, id, limit as usize).await;
         }
         let mut messages = vec![];
         let mut view = json!({"chatId":chat,"kind":"dm"});
@@ -287,18 +276,11 @@ impl PgWrite {
         chat: &str,
         v: &Value,
     ) -> Result<Value> {
-        if chat.starts_with("task:") {
-            return svc
-                .port
-                .mail(
-                    self,
-                    &bot.id,
-                    Mail::Organize {
-                        chat,
-                        limit: 0,
-                        answer: Some(v.get("text").filter(|t| !t.is_null()).unwrap_or(v)),
-                    },
-                )
+        if let Some(id) = chat.strip_prefix("task:") {
+            let key = optional(&v["opKey"], 120)?;
+            let body = v.get("text").filter(|t| !t.is_null()).unwrap_or(v);
+            return self
+                .submit_organizer(svc.port, &bot.id, id, key, body)
                 .await;
         }
         let files = attachments(v)?;
