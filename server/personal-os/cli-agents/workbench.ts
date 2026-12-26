@@ -2579,10 +2579,22 @@ export class CliAgentWorkbench {
     return this.queueForWorkbench(workbenchId);
   }
 
+  // A resolved but unconfirmed input with messages behind it needs an explicit
+  // Resume. Persist this on the queue, not in individual encrypted messages.
+  private retainUncertainPause(workbenchId: string): void {
+    this.store.run(`UPDATE cli_agent_queue_state SET pause_reason='uncertain_retained',updated_at=?
+      WHERE workbench_id=? AND paused=1 AND pause_reason IN ('failed','uncertain')
+      AND EXISTS (SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND status='pending')`,
+      now(), workbenchId, workbenchId);
+  }
+
   private clearResolvedPause(workbenchId: string): void {
     this.store.run(`UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=?
-      WHERE workbench_id=? AND pause_reason IN ('failed','uncertain')
-      AND NOT EXISTS (SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND ${BLOCKING_ISSUE})`, now(), workbenchId, workbenchId);
+      WHERE workbench_id=? AND (pause_reason IN ('failed','uncertain')
+        OR (pause_reason='uncertain_retained' AND NOT EXISTS (
+          SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND status='pending')))
+      AND NOT EXISTS (SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND ${BLOCKING_ISSUE})`,
+      now(), workbenchId, workbenchId, workbenchId);
   }
 
   /** Edits a pending or definitively failed entry. A paused queue still needs to be resumed. */
@@ -2635,7 +2647,7 @@ export class CliAgentWorkbench {
       } catch { /* ignore */ }
     }
     this.clearStaleStoppedPause(workbenchId);
-    if (row.status !== "pending") this.clearResolvedPause(workbenchId);
+    if (row.status !== "pending" || !this.headEntry(workbenchId)) this.clearResolvedPause(workbenchId);
     this.pushQueue(workbenchId);
     if ((isCompact(row) || row.status !== "pending" || wasRetryingThis || wasBusyRetryingThis) && !this.queueState(workbenchId).paused) this.pump(workbenchId);
     return this.entryView(this.entryRow(input.entryId));
@@ -2806,7 +2818,8 @@ export class CliAgentWorkbench {
   private queueState(workbenchId: string): { paused: boolean; pauseReason?: string } {
     const row = this.store.get("SELECT paused,pause_reason FROM cli_agent_queue_state WHERE workbench_id=?", workbenchId);
     if (!row) return { paused: false };
-    return { paused: row.paused === 1, ...(row.pause_reason !== null ? { pauseReason: String(row.pause_reason) } : {}) };
+    const reason = row.pause_reason === "uncertain_retained" ? "uncertain" : row.pause_reason;
+    return { paused: row.paused === 1, ...(reason !== null ? { pauseReason: String(reason) } : {}) };
   }
 
   private hasQueuedEntries(workbenchId: string): boolean {
@@ -2832,7 +2845,9 @@ export class CliAgentWorkbench {
     this.store.run(
       `INSERT INTO cli_agent_queue_state(workbench_id,session_key,paused,pause_reason,next_seq,updated_at)
        VALUES(?,?,1,?,1,?)
-       ON CONFLICT(workbench_id) DO UPDATE SET paused=1,pause_reason=excluded.pause_reason,updated_at=excluded.updated_at`,
+       ON CONFLICT(workbench_id) DO UPDATE SET paused=1,pause_reason=excluded.pause_reason,updated_at=excluded.updated_at
+       WHERE excluded.pause_reason NOT IN ('failed','uncertain')
+          OR COALESCE(cli_agent_queue_state.pause_reason,'') NOT IN ('stopped','switching','uncertain_retained')`,
       workbenchId, key, reason, now(),
     );
   }
@@ -3373,30 +3388,29 @@ export class CliAgentWorkbench {
       );
       if (!Number(result.changes)) return false;
       settleMail();
-      if (this.queueState(workbenchId).pauseReason === "uncertain") this.clearResolvedPause(workbenchId);
+      if (outcome === "unverified") this.retainUncertainPause(workbenchId);
+      this.clearResolvedPause(workbenchId);
       return true;
     });
     if (!changed) return false;
     this.pushQueue(workbenchId);
-    if (!this.queueState(workbenchId).paused) this.pump(workbenchId);
+    if (outcome !== "unverified" && !this.queueState(workbenchId).paused) this.pump(workbenchId);
     return true;
   }
 
-  /** Clears a queue pause caused by a resolved team-mail entry when no uncertain/failed entries remain. */
+  /** Clears a queue pause caused by a resolved team-mail entry when no uncertain/failed entries or retained pauses remain. */
   clearTeamPause(key: string, reason: "uncertain" | "failed"): boolean {
     const row = this.store.get("SELECT id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", key);
     if (!row) return false;
     const workbenchId = String(row.id);
     const state = this.queueState(workbenchId);
     if (!state.paused || state.pauseReason !== reason) return false;
-    const blocking = Number(
-      this.store.get(`SELECT COUNT(*) n FROM cli_agent_outbox WHERE workbench_id=? AND ${BLOCKING_ISSUE}`, workbenchId)?.n ?? 0,
-    );
-    if (blocking > 0) return false;
-    this.store.run("UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=? WHERE workbench_id=?", now(), workbenchId);
+    this.clearResolvedPause(workbenchId);
+    const after = this.queueState(workbenchId);
+    if (after.paused && after.pauseReason === reason) return false;
     this.pushQueue(workbenchId);
-    this.pump(workbenchId);
-    return true;
+    if (!after.paused) this.pump(workbenchId);
+    return !after.paused;
   }
 
   private handleAbandonedStartSettled(event: CliOpSettledEvent): boolean {
@@ -3477,6 +3491,9 @@ export class CliAgentWorkbench {
           "UPDATE cli_agent_outbox SET status=?,error_code=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=? AND status='uncertain'",
           settled, op.status === "failed" ? op.error_code : null, op.status === "succeeded" ? acknowledged : null, now(), row.id,
         ).changes);
+        if (updated && settled === "sent" && isHumanSendActor(this.entryActor(row))) {
+          this.retainUncertainPause(workbenchId);
+        }
         if (updated && op.status === "succeeded" && row.op_id !== null) {
           committedHandoff = this.commitPendingHandoffInTx(workbenchId, {
             entryId: String(row.id),
