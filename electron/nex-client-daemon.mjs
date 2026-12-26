@@ -1600,6 +1600,21 @@ export class ClientDaemonController {
     return this.locks.readDesiredState().commandSeq;
   }
 
+  // A fast bind can publish a newer state between the snapshot taken by
+  // set_session / resume_active and delivery of its IPC reply.
+  applySessionReplyState(reply, before) {
+    const snapshot = reply?.state;
+    if (!snapshot) return;
+    const current = this.lastState;
+    if (current !== before && current.daemonPid === snapshot.daemonPid &&
+        current.commandSeq >= snapshot.commandSeq && isSessionVersionNewerOrEqual(current, snapshot)) {
+      reply.state = current;
+      return;
+    }
+    this.lastState = snapshot;
+    this.onState(snapshot);
+  }
+
   async setSession(
     session,
     { interactive = true, isNewLogin = false, autoRelaunch = false, expectedCommandSeq, loginGeneration, tokenVersion } = {},
@@ -1623,6 +1638,7 @@ export class ClientDaemonController {
     ) {
       capturedSeq = this.lastUnscopedDeadlockRecovery.toSeq;
     }
+    const before = this.lastState;
     const res = await cli.call(
       "set_session",
       {
@@ -1636,7 +1652,7 @@ export class ClientDaemonController {
       },
       15_000,
     );
-    if (res?.state) { this.lastState = res.state; this.onState(res.state); }
+    this.applySessionReplyState(res, before);
     // CRITICAL (S2.34): Verify acceptance AND exact `(origin, coreId, sessionId)` identity BEFORE mutating
     // `this.lastSession` or firing `onSessionChanged` so rejected/mismatched replies NEVER pollute GUI state/cookies!
     if (!res || res.accepted === false) {
@@ -1692,6 +1708,7 @@ export class ClientDaemonController {
     ) {
       capturedSeq = this.lastUnscopedDeadlockRecovery.toSeq;
     }
+    const before = this.lastState;
     const res = await cli.call(
       "resume_active",
       {
@@ -1701,7 +1718,7 @@ export class ClientDaemonController {
       },
       15_000,
     );
-    if (res?.state) { this.lastState = res.state; this.onState(res.state); }
+    this.applySessionReplyState(res, before);
     if (!res || res.resumed === false) {
       return {
         ...(res && typeof res === "object" ? res : {}),

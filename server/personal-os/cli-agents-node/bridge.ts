@@ -3710,20 +3710,29 @@ export class CliAgentBridge {
     return this.link_?.json(message) ?? false;
   }
 
-  private sendReply(opId: string, reply: StoredReply): void {
+  // Receipts survive reconnects and restarts. Only the wire uses the Core's bare opId.
+  private scopedOpId(opId: string): string {
+    return `${this.getScopeKey()}:op:${opId}`;
+  }
+
+  private sendReply(opId: string, reply: StoredReply, epoch = this.scopeEpoch): void {
+    // A scope change invalidates the old delivery path, including offline buffering.
+    // A dropped link within the same scope does not.
+    if (epoch !== this.scopeEpoch || this.detached) return;
     const sent = this.sendJson({
       type: "cli.reply",
       opId,
       ok: reply.ok,
       ...(reply.ok ? { result: reply.result ?? {} } : { error: reply.error as { code: CliErrorCode; message?: string } }),
     });
+    if (epoch !== this.scopeEpoch || this.detached) return;
     if (sent) {
       this.pendingReplies.delete(opId);
       return;
     }
     // Never cache a temporary timeout `unknown` for a `start` still running in `lateInflight`:
     // on reconnect `reconcileOps` reports explicit `in_flight` until the real final outcome arrives (S1.08).
-    if (this.lateInflight.has(opId)) return;
+    if (this.lateInflight.has(this.scopedOpId(opId))) return;
     if (!this.pendingReplies.has(opId) && this.pendingReplies.size >= 200) {
       const oldest = this.pendingReplies.keys().next().value;
       if (oldest !== undefined) this.pendingReplies.delete(oldest);
@@ -3733,8 +3742,11 @@ export class CliAgentBridge {
 
   private flushPendingReplies(): void {
     if (!this.link_ || this.pendingReplies.size === 0) return;
+    const epoch = this.scopeEpoch;
     for (const [opId, reply] of Array.from(this.pendingReplies.entries())) {
-      if (this.inflight.has(opId) || this.lateInflight.has(opId)) {
+      if (epoch !== this.scopeEpoch) return;
+      const id = this.scopedOpId(opId);
+      if (this.inflight.has(id) || this.lateInflight.has(id)) {
         this.pendingReplies.delete(opId);
         continue;
       }
@@ -3745,15 +3757,18 @@ export class CliAgentBridge {
 
   private reconcileOps(opIds: string[], reportMissing = false): CliReconcileUnknown[] {
     const missing: CliReconcileUnknown[] = [];
+    const epoch = this.scopeEpoch;
     for (const opId of opIds) {
-      if (this.inflight.has(opId) || this.lateInflight.has(opId)) {
+      if (epoch !== this.scopeEpoch) break;
+      const id = this.scopedOpId(opId);
+      if (this.inflight.has(id) || this.lateInflight.has(id)) {
         // Explicitly account for still-executing ops in the batch so Core can verify completeness and settle later (S1.08).
         if (reportMissing) {
           missing.push({ opId, status: "unknown", reason: "in_flight" });
         }
         continue;
       }
-      const entry = this.store.isClosed ? null : this.store.opEntry(opId);
+      const entry = this.store.isClosed ? null : this.store.opEntry(id);
       if (entry?.state === "done") {
         this.pendingReplies.delete(opId);
         this.sendReply(opId, entry.reply);
@@ -5071,42 +5086,49 @@ export class CliAgentBridge {
 
   private async runOp(message: Extract<CoreCliMessage, { type: "cli.op" }>): Promise<void> {
     const { opId } = message;
-    const running = this.inflight.get(opId);
+    const epoch = this.scopeEpoch;
+    const id = this.scopedOpId(opId);
+    const running = this.inflight.get(id);
     if (running) {
-      this.sendReply(opId, await running);
+      this.sendReply(opId, await running, epoch);
       return;
     }
     // A reconnect can assign another op id before the first durable receipt exists.
     const send = message.op === "send" ? message.args : undefined;
-    const key = send?.clientMessageId && send.ref.startsWith("codex:") ? JSON.stringify([send.ref, send.clientMessageId]) : undefined;
+    const key = send?.clientMessageId && send.ref.startsWith("codex:") ? JSON.stringify([this.getScopeKey(), send.ref, send.clientMessageId]) : undefined;
     const previous = key ? this.codexSends.get(key) : undefined;
-    const work = this.execute(message, previous);
+    const work = this.execute(message, id, previous);
     if (key && send && !previous) this.codexSends.set(key, { text: send.text, reply: work });
-    this.inflight.set(opId, work);
+    this.inflight.set(id, work);
     this.options.onActivityChange?.();
     try {
-      this.sendReply(opId, await work);
+      this.sendReply(opId, await work, epoch);
     } finally {
-      this.inflight.delete(opId);
+      this.inflight.delete(id);
       if (key && this.codexSends.get(key)?.reply === work) this.codexSends.delete(key);
       this.options.onActivityChange?.();
     }
   }
 
-  private async execute(message: Extract<CoreCliMessage, { type: "cli.op" }>, active?: { text: string; reply: Promise<StoredReply> }): Promise<StoredReply> {
+  private async execute(message: Extract<CoreCliMessage, { type: "cli.op" }>, id: string, active?: { text: string; reply: Promise<StoredReply> }): Promise<StoredReply> {
     const { opId, op } = message;
+    const epoch = this.scopeEpoch;
     const mutating = CLI_OP_MUTATING.has(op);
     const sendArgs = op === "send" ? message.args as CliOpArgs["send"] : undefined;
+    const receiptRef = sendArgs?.clientMessageId ? `${sendArgs.ref}:${this.getScopeKey()}` : undefined;
     if (mutating) {
-      const entry = this.store.beginOp(opId, op);
-      if (entry.state === "done") return entry.reply;
-      if (entry.state === "running") return { ok: false, error: { code: "unknown", message: CLI_ERROR_TEXT.unknown } };
+      // A bare pre-upgrade ID can prevent duplicate execution, but cannot prove who owns its reply.
+      const entry = this.store.opEntry(opId) ? this.store.opEntry(id) : this.store.beginOp(id, op);
+      if (entry?.state === "done") return entry.reply;
+      if (entry?.state !== "new") return { ok: false, error: { code: "unknown", message: CLI_ERROR_TEXT.unknown } };
     }
-    if (sendArgs?.clientMessageId) {
-      const previous = this.store.clientMessage(sendArgs.ref, sendArgs.clientMessageId, sendArgs.text)
-        ?? (active && (active.text === sendArgs.text ? await active.reply : { ok: false, error: { code: "conflict" } }));
+    if (sendArgs?.clientMessageId && receiptRef) {
+      const previous: StoredReply | undefined = this.store.clientMessage(receiptRef, sendArgs.clientMessageId, sendArgs.text)
+        ?? (this.store.clientMessage(sendArgs.ref, sendArgs.clientMessageId, sendArgs.text)
+          ? { ok: false, error: { code: "unknown", message: CLI_ERROR_TEXT.unknown } }
+          : active && (active.text === sendArgs.text ? await active.reply : { ok: false, error: { code: "conflict" } }));
       if (previous) {
-        if (mutating && !this.store.isClosed) this.store.finishOp(opId, previous);
+        if (mutating && !this.store.isClosed) this.store.finishOp(id, previous);
         return previous;
       }
     }
@@ -5129,7 +5151,7 @@ export class CliAgentBridge {
           // Keep `start` running in the local store so its real outcome is persisted and pushed once it finishes.
           keepRunningInStore = true;
           handedOffToLateTask = trackStoreSettlement;
-          this.lateInflight.add(opId);
+          this.lateInflight.add(id);
           this.options.onActivityChange?.();
           const lateTask = work.then(
             (res) => {
@@ -5142,19 +5164,19 @@ export class CliAgentBridge {
           ).then((late) => {
             // Remove from `lateInflight` BEFORE `sendReply` so if offline right now, the real final outcome
             // IS cached in `pendingReplies` for delivery on next reconnect (S1.08).
-            this.lateInflight.delete(opId);
+            this.lateInflight.delete(id);
             try {
               if (!this.store.isClosed) {
-                this.store.finishOp(opId, late);
+                this.store.finishOp(id, late);
               }
               if (!this.detached) {
-                this.sendReply(opId, late);
+                this.sendReply(opId, late, epoch);
               }
             } catch (err) {
               this.log("debug", `late start settlement failed: ${String(err)}`);
             }
           }, () => undefined).finally(() => {
-            this.lateInflight.delete(opId);
+            this.lateInflight.delete(id);
             if (!this.detached) this.options.onActivityChange?.();
             if (handedOffToLateTask) {
               this.pendingLaunchSettlements -= 1;
@@ -5169,10 +5191,10 @@ export class CliAgentBridge {
         reply = { ok: false, error: this.failure(error) };
         if (!(error instanceof OpFailure) && !(error instanceof DeadlineError)) this.log("warn", `${op} failed: ${error instanceof Error ? error.message : String(error)}`);
       }
-      if (sendArgs?.clientMessageId && (reply.ok || reply.error?.code === "unknown") && !this.store.isClosed) {
-        this.store.rememberClientMessage(sendArgs.ref, sendArgs.clientMessageId, sendArgs.text, reply);
+      if (sendArgs?.clientMessageId && receiptRef && (reply.ok || reply.error?.code === "unknown") && !this.store.isClosed) {
+        this.store.rememberClientMessage(receiptRef, sendArgs.clientMessageId, sendArgs.text, reply);
       }
-      if (mutating && !keepRunningInStore && !this.store.isClosed) this.store.finishOp(opId, reply);
+      if (mutating && !keepRunningInStore && !this.store.isClosed) this.store.finishOp(id, reply);
       return reply;
     } finally {
       if (trackStoreSettlement && !handedOffToLateTask) {
@@ -7411,10 +7433,10 @@ export class CliAgentBridge {
   private async opStart(args: CliOpArgs["start"], budget: number): Promise<CliOpResult["start"]> {
     const requestId = args.worktree?.requestId;
     if (!requestId) return this.runStart(args, budget);
-    const inflight = this.activeStarts.get(requestId);
+    const storedKey = `${this.getScopeKey()}:start-req:${requestId}`;
+    const inflight = this.activeStarts.get(storedKey);
     if (inflight) return inflight;
-    const storedKey = `start-req:${requestId}`;
-    const cached = this.store.opEntry(storedKey);
+    const cached = this.store.opEntry(storedKey) ?? this.store.opEntry(`start-req:${requestId}`);
     if (cached?.state === "done" && cached.reply.ok && cached.reply.result) {
       const parsed = parseCliOpResult("start", cached.reply.result);
       if (
@@ -7431,9 +7453,9 @@ export class CliAgentBridge {
       this.store.finishOp(storedKey, { ok: true, result: result as Record<string, unknown> });
       return result;
     }).finally(() => {
-      if (this.activeStarts.get(requestId) === task) this.activeStarts.delete(requestId);
+      if (this.activeStarts.get(storedKey) === task) this.activeStarts.delete(storedKey);
     });
-    this.activeStarts.set(requestId, task);
+    this.activeStarts.set(storedKey, task);
     return task;
   }
 

@@ -45,6 +45,12 @@ async function until(check: () => boolean, label = "condition", timeoutMs = 8000
   }
 }
 
+function seedSendReceipt(bridge: CliAgentBridge, opId: string, result: Record<string, unknown>) {
+  const key = bridge["scopedOpId"](opId);
+  bridge["store"].beginOp(key, "send");
+  bridge["store"].finishOp(key, { ok: true, result });
+}
+
 interface SeededTaskFixture {
   botId: string;
   convId: string;
@@ -54,7 +60,7 @@ interface SeededTaskFixture {
   grantId: string;
 }
 
-function ensureTaskFixture(store: CoreStore, deviceId: string, baseTs: number): SeededTaskFixture {
+function ensureTaskFixture(store: CoreStore, deviceId: string, baseTs: number, status: "running" | "needs_reconciliation" = "needs_reconciliation"): SeededTaskFixture {
   if (!store.defaultConnection()) {
     store.saveConnection({
       name: "Test Provider",
@@ -66,46 +72,14 @@ function ensureTaskFixture(store: CoreStore, deviceId: string, baseTs: number): 
     });
   }
   const botId = store.createBot("Sync Test Bot");
-  const convId = id();
-  const runtimeSessionId = id();
-  const taskId = id();
+  const convId = store.createConversation(botId, "sync-test");
+  const taskId = store.accept(convId, "sync protocol test", id());
+  const runtimeSessionId = String(store.get("SELECT id FROM runtime_sessions WHERE conversation_id=? AND status='active'", convId)!.id);
+  const model = store.modelConfig(botId);
   const runId = id();
   const grantId = id();
   store.transaction(() => {
-    store.insert("conversations", {
-      id: convId,
-      ...store.scope(),
-      bot_id: botId,
-      title: "sync-test",
-      status: "open",
-      created_at: baseTs,
-    });
-    store.insert("runtime_sessions", {
-      id: runtimeSessionId,
-      ...store.scope(),
-      conversation_id: convId,
-      bot_id: botId,
-      storage_key: `rt-${runtimeSessionId}`,
-      sdk_version: "1",
-      format_version: "1",
-      status: "active",
-      created_at: baseTs,
-    });
-    store.insert("tasks", {
-      id: taskId,
-      ...store.scope(),
-      conversation_id: convId,
-      bot_id: botId,
-      initiated_by_session_id: store.session,
-      authorized_session_id: store.session,
-      objective: "sync protocol test",
-      status: "needs_reconciliation",
-      max_model_calls: 10,
-      max_tool_calls: 200,
-      token_budget: 100_000,
-      deadline_at: baseTs + 3_600_000,
-      created_at: baseTs,
-    });
+    store.run("UPDATE tasks SET status=?, created_at=? WHERE id=?", status, baseTs, taskId);
     store.insert("task_runs", {
       id: runId,
       task_id: taskId,
@@ -115,9 +89,9 @@ function ensureTaskFixture(store: CoreStore, deviceId: string, baseTs: number): 
       runtime_session_id: runtimeSessionId,
       run_no: 1,
       worker_instance_id: "worker-sync-test",
-      model_connection_id: "default",
-      model_connection_version: 1,
-      model_id: "gpt-4o",
+      model_connection_id: model.connectionId,
+      model_connection_version: model.version,
+      model_id: model.model,
       status: "active",
       started_at: baseTs,
     });
@@ -407,11 +381,9 @@ describe("Stage 1: syncProtocol=2 pagination, synced gate, collector.identity, a
 
     // Pre-seed 1 local settled CLI op receipt conforming to `parseCliOpResult("send")` (S1.16)
     client.node.syncBridge();
-    const localBridgeStore = (client.node.bridge as unknown as {
-      store: { beginOp(opId: string, op: string): void; finishOp(opId: string, reply: unknown): void };
-    }).store;
-    localBridgeStore.beginOp(cliOpIds[0]!, "send");
-    localBridgeStore.finishOp(cliOpIds[0]!, { ok: true, result: { turn: 1, started: true } });
+    const coreId = String(stack.store.get("SELECT core_id FROM workspaces")!.core_id);
+    client.node.bridge!.setScope(stack.origin, coreId, { deviceId: pair.deviceId });
+    seedSendReceipt(client.node.bridge!, cliOpIds[0]!, { turn: 1, started: true });
 
     client.node.configure({ origin: stack.origin, token: pair.token, root: stack.root, exec: true });
     await until(() => client.node.connectionState === "synced" && client.node.status === "已连接", "node synced");
@@ -466,7 +438,7 @@ describe("Stage 1: syncProtocol=2 pagination, synced gate, collector.identity, a
   it("advances both first-batch and final-batch DCP sync when a slow in-flight call finishes after reconnect without disconnecting, executing strictly once (R2.01)", async () => {
     const stack = await startCoreStack();
     const pair = stack.gateway.pair("InFlight DCP Machine");
-    const fixture = ensureTaskFixture(stack.store, pair.deviceId, now() - 50_000);
+    const fixture = ensureTaskFixture(stack.store, pair.deviceId, now() - 50_000, "running");
 
     let callToolExecutions = 0;
     let enteredSlowCall!: () => void;
@@ -1668,13 +1640,10 @@ describe("Stage 1: syncProtocol=2 pagination, synced gate, collector.identity, a
     });
     const outboxLegacyBeforeReconnect = stack.store.get("SELECT status, version, op_id FROM cli_agent_outbox WHERE id=?", outboxLegacyCodexId)!;
     const bridgeInternals = client.node.bridge as unknown as {
-      store: { beginOp(opId: string, op: string): void; finishOp(opId: string, reply: unknown): void };
       discovery: { refresh(opts?: { flush?: boolean }): Promise<unknown> };
     };
-    bridgeInternals.store.beginOp(opLegacyCodex, "send");
-    bridgeInternals.store.finishOp(opLegacyCodex, { ok: true, result: { turn: 0, started: false, delivery: "unconfirmed" } });
-    bridgeInternals.store.beginOp(opPersistMalformed, "send");
-    bridgeInternals.store.finishOp(opPersistMalformed, { ok: true, result: { accepted: true } });
+    seedSendReceipt(client.node.bridge!, opLegacyCodex, { turn: 0, started: false, delivery: "unconfirmed" });
+    seedSendReceipt(client.node.bridge!, opPersistMalformed, { accepted: true });
 
     // 2. Sub-case A (Disconnect -> terminal exits OFFLINE -> reconnect `cli.sessions(full: true)` arrives FIRST reporting `stopped` / no liveIn / no sendVia -> THEN `cli.resync` reconciles!):
     holdCliResyncUntilFullSessions = true;

@@ -7909,7 +7909,8 @@ export class CliAgentTeamScheduler {
     try {
       for (const req of this.hub.requests(sessionKey, { includeHidden: true })) {
         if (!req.tool.startsWith("nexbot:")) {
-          try { void this.hub.answer(actor, req.id, "deny", undefined, reason).catch(() => undefined); }
+          // Each answer and the subsequent interrupt need the same session lock.
+          try { await this.hub.answer(actor, req.id, "deny", undefined, reason); }
           catch { /* Already closed or disconnected. */ }
         }
       }
