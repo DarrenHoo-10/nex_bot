@@ -1,3 +1,89 @@
-//! D11 · routines (group 5).
-
-pub const ROUTES: &[crate::http::Route] = &[];
+use crate::http::{
+    ApiError, AppState, LegacyJson, LegacyQuery, Required, Route, Timeout, jobs, legacy,
+};
+use axum::{
+    extract::{MatchedPath, State},
+    response::Response,
+    routing::{MethodRouter, get, post},
+};
+use core_domain::{
+    access::{WorkspaceContext, WriteFence},
+    domains::{
+        routines::*,
+        todos::{owner, text},
+    },
+};
+use core_store::{
+    Store, WriteTx,
+    postgres::{PgRead, PgWrite},
+};
+use core_wire::public::LegacyResponse;
+use serde_json::Value;
+use std::time::Duration;
+pub struct Services {
+    pub runtime: Box<dyn Runtime<PgWrite>>,
+    pub reader: Box<dyn Reader<PgRead>>,
+    pub local_zone: String,
+}
+fn writes() -> MethodRouter<AppState> {
+    post(change).put(change).patch(change).delete(change)
+}
+pub const ROUTES: &[Route] = &[
+    Route::new("/api/routines", Timeout::Normal, writes),
+    Route::new("/api/routines/run", Timeout::Normal, writes),
+    Route::new("/api/routines/toggle", Timeout::Normal, writes),
+    Route::new("/api/routines/delete", Timeout::Normal, writes),
+    Route::new("/api/routines/occurrence", Timeout::Normal, || get(detail)),
+];
+async fn detail(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    LegacyQuery(query): LegacyQuery<Value>,
+) -> Result<Response, ApiError> {
+    owner(&ctx)?;
+    let svc = state.service::<Services>()?;
+    let body = state
+        .store()?
+        .read(&ctx)
+        .await?
+        .occurrence(text(&query["id"], 256)?, &*svc.reader)
+        .await?;
+    Ok(legacy(LegacyResponse { status: 200, body }))
+}
+async fn change(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    path: MatchedPath,
+    input: LegacyJson<Value>,
+) -> Result<Response, ApiError> {
+    owner(&ctx)?;
+    let svc = state.service::<Services>()?;
+    let action = path
+        .as_str()
+        .strip_prefix("/api/routines/")
+        .unwrap_or("save");
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let body = tx
+        .change_routine(&*svc.runtime, action, &input.value, &svc.local_zone)
+        .await?;
+    tx.commit().await?;
+    Ok(legacy(LegacyResponse { status: 200, body }))
+}
+pub const JOBS: &[jobs::Job] = &[jobs::Job {
+    name: DUE,
+    owner: jobs::Owner::Workspace,
+    schedule: jobs::Schedule::Due,
+    stop: jobs::Stop::Cancel,
+    run: |run| {
+        Box::pin(async move {
+            let svc = run.state.service::<Services>()?;
+            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            let delay = tx.tick_routines(&*svc.runtime).await?;
+            tx.commit().await?;
+            Ok(Some(
+                tokio::time::Instant::now() + Duration::from_millis(delay),
+            ))
+        })
+    },
+}];
