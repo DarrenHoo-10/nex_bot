@@ -21,12 +21,14 @@ pub(super) struct Item {
     effects: usize,
     topics: BTreeSet<&'static str>,
     workflow: bool,
+    busy: u32,
 }
 
 impl PgWrite {
     /// Start one item. Items may nest. Finish each with `end_item`, otherwise
     /// the transaction refuses to commit.
     pub async fn begin_item(&mut self) -> Result<()> {
+        self.enter()?;
         sqlx::query("SAVEPOINT batch_item")
             .execute(&mut *self.sql)
             .await
@@ -36,16 +38,21 @@ impl PgWrite {
             effects: self.mode.effects.len(),
             topics: self.mode.topics.clone(),
             workflow: self.mode.workflow,
+            busy: self.mode.busy,
         });
+        self.mode.broken = false;
         Ok(())
     }
 
     /// Keep the item on `Ok`, undo it on `Err`, and hand its result back. An
-    /// outer error means the whole transaction is lost and must be dropped.
+    /// outer error means the whole transaction is lost: drop it. It refuses to
+    /// commit, also when this call was cancelled halfway.
     pub async fn end_item<T>(&mut self, result: Result<T>) -> Result<Result<T>> {
+        self.enter()?;
         let item = self.mode.items.pop().ok_or(CoreError::Internal)?;
         let Err(error) = result else {
             self.release_item().await?;
+            self.mode.broken = false;
             return Ok(result);
         };
         if error == CoreError::StaleFence {
@@ -57,7 +64,13 @@ impl PgWrite {
             .await
         {
             // The server already ended a transaction that ran out of time.
-            return Err(if busy { error } else { db_error(lost) });
+            return Err(if self.mode.revoked.is_cancelled() {
+                CoreError::StaleFence
+            } else if busy {
+                error
+            } else {
+                db_error(lost)
+            });
         }
         self.release_item().await?;
         self.mode.pending = item.pending;
@@ -65,8 +78,12 @@ impl PgWrite {
         self.mode.topics = item.topics;
         // An advisory lock taken inside the item went with it.
         self.mode.workflow = item.workflow;
-        self.mode.busy += u32::from(busy);
+        // An inner item may have counted this one already.
+        if busy && self.mode.busy == item.busy {
+            self.mode.busy += 1;
+        }
         self.limit_again().await?;
+        self.mode.broken = false;
         Ok(Err(error))
     }
 
@@ -74,6 +91,15 @@ impl PgWrite {
     /// continue from its cursor in a new transaction. Ask before each item.
     pub fn batch_full(&self) -> bool {
         self.mode.busy >= BATCH_BUSY || self.mode.started.elapsed() >= BATCH_TIME
+    }
+
+    /// From here until the caller clears it, an early return or a cancelled
+    /// future leaves the transaction unable to commit.
+    fn enter(&mut self) -> Result<()> {
+        if std::mem::replace(&mut self.mode.broken, true) {
+            return Err(CoreError::Internal);
+        }
+        Ok(())
     }
 
     async fn release_item(&mut self) -> Result<()> {
@@ -93,13 +119,13 @@ impl PgWrite {
         if left.as_millis() == 0 {
             return Err(CoreError::Busy);
         }
-        for limit in ["0".to_owned(), format!("{}ms", left.as_millis())] {
-            sqlx::query("SELECT set_config('transaction_timeout',$1,true)")
-                .bind(limit)
-                .execute(&mut *self.sql)
-                .await
-                .map_err(db_error)?;
-        }
+        sqlx::query(
+            "SELECT set_config('transaction_timeout','0',true),set_config('transaction_timeout',$1,true)",
+        )
+        .bind(format!("{}ms", left.as_millis()))
+        .execute(&mut *self.sql)
+        .await
+        .map_err(db_error)?;
         Ok(())
     }
 }
