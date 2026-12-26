@@ -1,4 +1,5 @@
-export const registerUrl = "https://user.nexorai.com.cn/register/nexbot";
+export const registerUrl = "https://bot.nexorai.com.cn/#register";
+export const inviteRegistrationUrl = "https://user.nexorai.com.cn/register/nexbot";
 export const DEFAULT_PRIVACY_URL = "https://bot.nexorai.com.cn/privacy.html";
 export const DEFAULT_TERMS_URL = "https://bot.nexorai.com.cn/terms.html";
 

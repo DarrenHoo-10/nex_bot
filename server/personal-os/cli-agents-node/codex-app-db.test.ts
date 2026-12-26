@@ -101,10 +101,29 @@ describe("CodexAppDb.scan", () => {
       { id: ID2, originator: "nexbot", name: "手动命名", title: "另一条首发消息" },
     ]);
     const writes = new Map<string, string>();
-    const scanner = new CodexScanner(home, { updateNames: async (_, names) => { for (const [id, title] of names) writes.set(id, title); } });
+    const scanner = new CodexScanner(home, { updateNames: async (_, names) => { for (const [id, change] of names) writes.set(id, change.title); } });
     const rows = await scanner.scan({ now: NOW });
     expect(Object.fromEntries(rows.map(row => [row.nativeId, row.title]))).toEqual({ [ID]: "修复会话排序", [ID2]: "手动命名" });
     expect(Object.fromEntries(writes)).toEqual({ [ID]: "修复会话排序" });
+  });
+  it("recovers memory-prefixed first messages from the App database even when the preview is truncated", async () => {
+    const message = `<nexbot-memory-context>\n${"参考信息".repeat(30)}\n</nexbot-memory-context>\n\n核对下载链接`;
+    const oldName = message.replace(/\s+/g, " ").slice(0, 60);
+    makeState(5, [
+      { id: ID, originator: "nexbot", name: oldName, title: oldName },
+      { id: ID2, originator: "nexbot", name: "NexAgent 新会话", title: message },
+    ], ", first_user_message TEXT, preview TEXT");
+    const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
+    db.prepare("UPDATE threads SET first_user_message = ?, preview = ? WHERE id = ?").run(message, oldName, ID);
+    db.close();
+    const writes: unknown[] = [];
+    const scanner = new CodexScanner(home, { updateNames: async (_, names) => { writes.push(Object.fromEntries(names)); } });
+    const rows = await scanner.scan({ now: NOW });
+    expect(rows.map(row => row.title)).toEqual(["核对下载链接", "核对下载链接"]);
+    expect(writes).toEqual([{
+      [ID]: { expected: oldName, title: "核对下载链接" },
+      [ID2]: { expected: "NexAgent 新会话", title: "核对下载链接" },
+    }]);
   });
   it("reports an App-only turn as running and clears it when the history ends it", async () => {
     makeState(5, [{ id: ID }]);

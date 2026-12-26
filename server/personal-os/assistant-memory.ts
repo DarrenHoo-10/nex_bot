@@ -97,6 +97,12 @@ export class AssistantMemory {
   external?: (signal: AbortSignal) => Promise<unknown>;
   private readonly externalStop = new AbortController();
   composeLibrary?: (settings: Row, signal: AbortSignal) => Promise<void>;
+  composeWorkspace?: (botIds: readonly string[], signal: AbortSignal) => Promise<void>;
+  /** Avoid re-scanning unchanged embeddings/chunks every 30s across all bots when nothing changed. */
+  private readonly cleanEmbed = new Map<string, { changes: number; version: unknown; fingerprint: string }>();
+  private cleanChunkEmbed?: { changes: number; version: unknown; fingerprint: string };
+  /** Bots that finished cleanly with no pending work: skipped in pump() until DB/config changes or a timer matures. */
+  private readonly idleBots = new Map<string, { changes: number; version: unknown; settingsVersion: unknown; fingerprint: string; organized: boolean; nextDueAt: number }>();
   constructor(readonly store: CoreStore, readonly changed: () => void = () => {}) {
     store.run("UPDATE assistant_usage SET status='unknown',finished_at=? WHERE status='running'", now());
     // Recalled: topics, and the facts no topic covers (a fact is covered while it is evidence of an active topic).
@@ -374,14 +380,14 @@ export class AssistantMemory {
   start() { if (!this.timer) this.timer = setInterval(() => { void this.flush(); }, 5000); }
   flush() {
     if (this.closing) return this.pending ?? Promise.resolve();
-    const before = this.store.totalChanges;
+    const before = this.store.contentChanges;
     // A newly raised health alert can create a todo even when the memory pump has no work.
     try { this.health?.check(); } catch { /* checked again on a later tick */ }
     void this.health?.watch().catch(() => {});
     if (this.pending) return this.pending;
     this.pending = this.pump().catch(() => {}).finally(() => {
       this.pending = undefined;
-      if (!this.closing && this.store.totalChanges !== before) this.changed();
+      if (!this.closing && this.store.contentChanges !== before) this.changed();
     });
     return this.pending;
   }
@@ -395,20 +401,57 @@ export class AssistantMemory {
     const organized = !!this.organizer?.ready();
     // The bot was lost: what it still has is given back first.
     if (!organized && this.lanes.size) return;
+    const at = now();
+    const allEnabled = this.store.all("SELECT s.* FROM assistant_memory_settings s JOIN bots b ON b.id=s.bot_id WHERE s.enabled=1 AND b.status='active' ORDER BY COALESCE(s.last_success,0)");
+    const enabledBotIds: string[] = [];
+    for (const candidate of allEnabled) {
+      const botId = String(candidate.bot_id);
+      if (this.enabled(botId)) enabledBotIds.push(botId);
+    }
+    if (!enabledBotIds.length) return;
+    // Workspace-shared upkeep (document chunk vectors & reading-edition shelf composition) runs once per workspace, not once per bot.
+    try { await this.embedWorkspaceChunks(enabledBotIds[0]!, this.externalStop.signal); } catch { /* retried on next tick */ }
+    if (this.closing) return;
+    try { await this.composeWorkspace?.(enabledBotIds, this.externalStop.signal); } catch { /* retried on next tick */ }
+    if (this.closing) return;
+    const changes = this.store.contentChanges, dataVersion = this.store.get('PRAGMA data_version')!.data_version;
+    const fingerprint = this.retrieval.config.embeddingFingerprint() ?? '';
     let moved = false;
-    for (const candidate of this.store.all("SELECT s.* FROM assistant_memory_settings s JOIN bots b ON b.id=s.bot_id WHERE s.enabled=1 AND b.status='active' AND s.next_attempt<=? ORDER BY COALESCE(s.last_success,0)", now())) {
-      const settings = this.settings(String(candidate.bot_id));
-      const botId = String(settings.bot_id);
-      if (!this.enabled(botId) || this.lanes.has(botId)) continue;
-      // An external bot gets the work of all assistants together, once their one-time moves are done.
-      if (organized) {
-        if (!this.moving(botId)) this.lane(botId, () => this.pass(settings));
-        else if (!moved) { moved = true; await this.pass(settings); }
+    for (const candidate of allEnabled) {
+      if (Number(candidate.next_attempt ?? 0) > at) continue;
+      const botId = String(candidate.bot_id);
+      if (!enabledBotIds.includes(botId) || this.lanes.has(botId)) continue;
+      const settings = this.settings(botId);
+      const idle = this.idleBots.get(botId);
+      if (idle && idle.changes === changes && idle.version === dataVersion && idle.settingsVersion === settings.version && idle.fingerprint === fingerprint && idle.organized === organized && at < idle.nextDueAt) {
         continue;
       }
-      await this.pass(settings);
+      this.idleBots.delete(botId);
+      // An external bot gets the work of all assistants together, once their one-time moves are done.
+      if (organized) {
+        if (!this.moving(botId)) this.lane(botId, () => this.pass(settings, true));
+        else if (!moved) { moved = true; await this.pass(settings, false); }
+        continue;
+      }
+      await this.pass(settings, false);
       break; // One bank per tick; round-robin by last_success.
     }
+  }
+  /** Earliest future timestamp when an idle bot needs to wake up even without any DB write. */
+  private nextBotDueAt(settings: Row, at: number, organized: boolean): number {
+    const botId = String(settings.bot_id);
+    let next = this.topics.nextIndexDueAt(botId);
+    const stepNext = this.store.get('SELECT MIN(next_at) n FROM assistant_memory_steps WHERE bot_id=? AND next_at>?', botId, at)?.n;
+    if (stepNext != null) next = Math.min(next, Number(stepNext));
+    if (organized) {
+      const cursor = Number(settings.cursor_seq ?? 0), offset = Number(settings.cursor_offset ?? 0);
+      const heldMsg = this.store.get("SELECT MIN(created_at) n FROM visible_agent_messages WHERE bot_id=? AND seq>=? AND role IN ('user','assistant','peer') AND source_key NOT LIKE 'stock-history:%'", botId, cursor + (offset ? 0 : 1))?.n;
+      if (heldMsg != null) next = Math.min(next, Number(heldMsg) + GATHER_WAIT_MS);
+      const epCursor = Number(settings.episode_cursor ?? 0);
+      const heldEp = this.store.get(`SELECT MIN(created_at) n FROM conversation_episodes WHERE bot_id=? AND created_at>? AND ${KEPT_EPISODE}`, botId, epCursor)?.n;
+      if (heldEp != null) next = Math.min(next, Number(heldEp) + GATHER_WAIT_MS);
+    }
+    return next;
   }
   /**
    * Whether a one-time move from an earlier memory version (to topics, and the cleanup after it) is due. The model does these,
@@ -418,13 +461,27 @@ export class AssistantMemory {
     const step = this.topics.begin(botId).state !== 'done' ? 'migrate' : this.cleanup.pending(botId) ? 'cleanup' : undefined;
     return !!step && Number(this.store.get('SELECT next_at FROM assistant_memory_steps WHERE bot_id=? AND step=?', botId, step)?.next_at ?? 0) <= now();
   }
-  private async pass(settings: Row) {
+  private async pass(settings: Row, organized = false) {
     const botId = String(settings.bot_id), controller = new AbortController(), { signal } = controller;
+    const beforeContent = this.store.contentChanges;
     this.active.set(controller, botId);
     try {
-      await this.process(settings, signal);
+      await this.process(settings, signal, false);
       // A failed reading edition must not roll back the extraction checkpoint or trigger extraction backoff.
-      if (!signal.aborted && !this.closing) await this.composeLibrary?.(settings, signal).catch(() => {});
+      if (!signal.aborted && !this.closing && !this.composeWorkspace) await this.composeLibrary?.(settings, signal).catch(() => {});
+      if (!signal.aborted && !this.closing && this.store.contentChanges === beforeContent) {
+        const latest = this.settings(botId);
+        if (latest.last_error == null && this.topics.migrated(botId) && !this.cleanup.pending(botId)) {
+          this.idleBots.set(botId, {
+            changes: this.store.contentChanges,
+            version: this.store.get('PRAGMA data_version')!.data_version,
+            settingsVersion: latest.version,
+            fingerprint: this.retrieval.config.embeddingFingerprint() ?? '',
+            organized,
+            nextDueAt: this.nextBotDueAt(latest, now(), organized),
+          });
+        }
+      }
     }
     catch (error) { this.store.run('UPDATE assistant_memory_settings SET last_error=?,next_attempt=? WHERE bot_id=? AND version=?', signal.aborted ? null : error instanceof Error ? error.message : '记忆整理失败', now()+60000, botId, settings.version); }
     finally { this.active.delete(controller); }
@@ -432,11 +489,11 @@ export class AssistantMemory {
   /** Starts work the pump does not wait for, unless the same work is still going on. */
   lane(name: string, run: () => Promise<unknown>) {
     if (this.closing || this.lanes.has(name)) return;
-    const before = this.store.totalChanges;
+    const before = this.store.contentChanges;
     // It begins on the next turn, so that it finds itself in its lane.
     this.lanes.set(name, Promise.resolve().then(run).then(() => {}, () => {}).finally(() => {
       this.lanes.delete(name);
-      if (!this.closing && this.store.totalChanges !== before) this.changed();
+      if (!this.closing && this.store.contentChanges !== before) this.changed();
     }));
   }
   busy(name: string) { return this.lanes.has(name); }
@@ -709,9 +766,12 @@ export class AssistantMemory {
     const waiting = rows.map(row => Number(row.next_at)).filter(next => next > at);
     const next = waiting.length >= active.length ? Math.min(...waiting) : at + 30000;
     const error = rows.find(row => row.error)?.error ?? null;
+    const before = this.store.totalChanges;
     this.store.run('UPDATE assistant_memory_settings SET last_success=COALESCE(?,last_success),last_error=?,next_attempt=? WHERE bot_id=? AND version=?', error === null ? at : null, error, next, botId, settings.version);
+    // An idle tick that only bumps last_success/next_attempt with the same error state must neither invalidate caches nor trigger SSE broadcasts.
+    if (error === (settings.last_error ?? null)) this.store.noteBookkeepingChanges(this.store.totalChanges - before);
   }
-  async process(settings: Row, signal: AbortSignal) {
+  async process(settings: Row, signal: AbortSignal, includeWorkspaceChunks = true) {
     const botId = String(settings.bot_id), lane = this.lanes.has(botId);
     if (!lane) {
       // The one-time migration takes the memories that exist now, so it begins before anything new is extracted under the stricter rules.
@@ -721,7 +781,8 @@ export class AssistantMemory {
     }
     await this.step(settings, 'retain', signal, (markProgress, resetProgress) => this.retainPending(settings, signal, markProgress, resetProgress));
     // New facts get their vectors first: the closest topic is found by them.
-    await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
+    await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal, includeWorkspaceChunks));
+    const beforePostEmbed = this.store.contentChanges;
     // The regular merge waits for the assistant's one-time migration; and outside a lane for no other's merge, which can take long.
     if (this.topics.migrated(botId) && (lane || !this.lanes.size)) {
       await this.step(settings, 'consolidate', signal, (markProgress) => this.merging(async () => {
@@ -733,8 +794,38 @@ export class AssistantMemory {
       try { this.tree.fitResidents(botId); } catch { /* a resident topic is fitted on a later pass */ }
     }
     // Topics written or changed above are vectorized in the same pass.
-    await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
+    if (this.store.contentChanges !== beforePostEmbed) {
+      await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal, includeWorkspaceChunks));
+    }
     this.finish(settings);
+  }
+  /** Embeds workspace-shared document chunk lines once per workspace instead of once per assistant. */
+  private async embedWorkspaceChunks(accountingBotId: string, signal: AbortSignal, limit = EMBED_BATCH * EMBED_BATCHES_PER_PASS) {
+    const embedding = this.retrieval.config.embedding();
+    if (!embedding || limit <= 0) return;
+    const startFingerprint = this.retrieval.config.embeddingFingerprint(embedding);
+    const chunkChanges = this.store.contentChanges, chunkVersion = this.store.get('PRAGMA data_version')!.data_version;
+    const chunkClean = this.cleanChunkEmbed
+      && this.cleanChunkEmbed.changes === chunkChanges
+      && this.cleanChunkEmbed.version === chunkVersion
+      && this.cleanChunkEmbed.fingerprint === startFingerprint;
+    const pendingLines = chunkClean ? [] : pendingChunkLineEmbeddings(this.store, embedding.model, embedding.dimensions, limit);
+    if (!pendingLines.length) {
+      this.cleanChunkEmbed = { changes: chunkChanges, version: chunkVersion, fingerprint: startFingerprint };
+      return;
+    }
+    this.cleanChunkEmbed = undefined;
+    if (signal.aborted || this.closing || !this.enabled(accountingBotId)) return;
+    if (!MEMORY_DAILY_BUDGET_UNLIMITED && this.retrieval.embeddedToday(accountingBotId) >= EMBED_DAILY_TOKENS) throw new Error(EMBED_BUDGET_EXHAUSTED);
+    const controller = new AbortController();
+    const job = embedPendingChunkLines(this.retrieval, embedding, pendingLines, {
+      botId: accountingBotId,
+      signal: AbortSignal.any([signal, controller.signal]),
+      expectedFingerprint: startFingerprint,
+    });
+    this.requests.set(controller, { botId: accountingBotId, job });
+    try { await job; } finally { this.requests.delete(controller); }
+    if (controller.signal.aborted) throw new Error('记忆请求已取消');
   }
   /**
    * Vectors for the memories, episode archives and documents of this assistant that have none under the configured
@@ -743,11 +834,17 @@ export class AssistantMemory {
    * budget of the language-model steps: embedding bills a small fraction of generation, a hard cap of its own bounds
    * a runaway, and a spent maintenance budget must not stop the index from keeping up with new memories.
    */
-  async embedPending(settings: Row, signal: AbortSignal) {
+  async embedPending(settings: Row, signal: AbortSignal, includeWorkspaceChunks = true) {
     const botId = String(settings.bot_id), embedding = this.retrieval.config.embedding();
     if (!embedding) return;
     const startFingerprint = this.retrieval.config.embeddingFingerprint(embedding);
-    const pending = this.retrieval.pending(botId, embedding, EMBED_BATCH * EMBED_BATCHES_PER_PASS);
+    const changes = this.store.contentChanges, dataVersion = this.store.get('PRAGMA data_version')!.data_version;
+    const prevBot = this.cleanEmbed.get(botId);
+    const pending = prevBot && prevBot.changes === changes && prevBot.version === dataVersion && prevBot.fingerprint === startFingerprint
+      ? []
+      : this.retrieval.pending(botId, embedding, EMBED_BATCH * EMBED_BATCHES_PER_PASS);
+    if (!pending.length) this.cleanEmbed.set(botId, { changes, version: dataVersion, fingerprint: startFingerprint });
+    else this.cleanEmbed.delete(botId);
     for (const request of embedRequests(pending)) {
       this.check(settings, signal);
       if (this.retrieval.config.embeddingFingerprint() !== startFingerprint) break;
@@ -759,21 +856,8 @@ export class AssistantMemory {
       if (controller.signal.aborted) throw new Error('记忆请求已取消');
     }
     const remainingBudget = Math.max(0, EMBED_BATCH * EMBED_BATCHES_PER_PASS - pending.length);
-    if (remainingBudget > 0 && this.retrieval.config.embeddingFingerprint() === startFingerprint) {
-      const pendingLines = pendingChunkLineEmbeddings(this.store, embedding.model, embedding.dimensions, remainingBudget);
-      if (pendingLines.length) {
-        this.check(settings, signal);
-        if (!MEMORY_DAILY_BUDGET_UNLIMITED && this.retrieval.embeddedToday(botId) >= EMBED_DAILY_TOKENS) throw new Error(EMBED_BUDGET_EXHAUSTED);
-        const controller = new AbortController();
-        const job = embedPendingChunkLines(this.retrieval, embedding, pendingLines, {
-          botId,
-          signal: AbortSignal.any([signal, controller.signal]),
-          expectedFingerprint: startFingerprint,
-        });
-        this.requests.set(controller, { botId, job });
-        try { await job; } finally { this.requests.delete(controller); }
-        if (controller.signal.aborted) throw new Error('记忆请求已取消');
-      }
+    if (includeWorkspaceChunks && remainingBudget > 0 && this.retrieval.config.embeddingFingerprint() === startFingerprint) {
+      await this.embedWorkspaceChunks(botId, signal, remainingBudget);
     }
   }
   async retainPending(settings: Row, signal: AbortSignal, onProgress?: () => void, resetProgress?: () => void) {

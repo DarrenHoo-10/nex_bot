@@ -162,7 +162,7 @@ export class CoreStore {
     if (existsSync(marker) && JSON.parse(readFileSync(marker, "utf8")).backend !== "personal-os") throw new Error("Incompatible data directory");
     writeFileSync(marker, JSON.stringify({ backend: "personal-os", format: 1 }), { mode: 0o600 });
     this.db = new DatabaseSync(path.join(this.dir, "core.db"));
-    this.db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
+    this.db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-32000;");
     this.db.exec("CREATE TABLE IF NOT EXISTS model_limit_overrides (provider TEXT NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL, context_window INTEGER, max_output_tokens INTEGER, PRIMARY KEY(provider,endpoint,model))");
     const sql = readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
     if (!this.get("SELECT name FROM sqlite_master WHERE name='schema_migrations'")) this.db.exec(sql);
@@ -1523,7 +1523,11 @@ CREATE TABLE personal_connector_deliveries (
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
   all(sql: string, ...args: SQLInputValue[]): Row[] { return this.db.prepare(sql).all(...args) as Row[]; }
   run(sql: string, ...args: SQLInputValue[]) { return this.db.prepare(sql).run(...args); }
+  private bookkeepingChanges = 0;
   get totalChanges() { return Number(this.get('SELECT total_changes() AS n')!.n); }
+  /** Writes on this connection excluding idle background bookkeeping (e.g. next_attempt heartbeats). */
+  get contentChanges() { return this.totalChanges - this.bookkeepingChanges; }
+  noteBookkeepingChanges(delta: number) { if (delta > 0) this.bookkeepingChanges += delta; }
   insert(table: string, data: Record<string, SQLInputValue>) {
     const fields = Object.keys(data);
     this.run(`INSERT INTO ${table}(${fields.join(",")}) VALUES(${fields.map(() => "?").join(",")})`, ...Object.values(data));

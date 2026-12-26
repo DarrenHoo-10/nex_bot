@@ -302,6 +302,7 @@ export async function createPersonalApp(options: AppOptions) {
   const reminders = new KnowledgeReminders(store, bookshelf, agents);
   if (push) push.allowReminder = (botId, source) => reminders.canNotify(botId, source);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
+  runtime.memory.personal.composeWorkspace = (botIds, signal) => bookshelf.composer.processWorkspace(botIds, signal);
   // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
   // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
   const bridge = options.isAdmin === false ? undefined : bridgeFromEnvironment();
@@ -389,7 +390,8 @@ export async function createPersonalApp(options: AppOptions) {
       json(response, error.status, { error: error.message, code: error.code, quota: error.quota });
       return;
     }
-    json(response, error instanceof IdentityError || error instanceof TodoConflict || error instanceof VaultError ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}), ...(error instanceof VaultError && error.code ? { code: error.code } : {}) });
+    const identityCode = error instanceof IdentityError ? (error.code ?? (error.status === 503 ? "identity_unavailable" : undefined)) : undefined;
+    json(response, error instanceof IdentityError || error instanceof TodoConflict || error instanceof VaultError ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(identityCode ? { code: identityCode } : {}), ...(error instanceof VaultError && error.code ? { code: error.code } : {}) });
   }); });
   // Keep idle HTTP/1.1 connections open longer than reverse-proxy keepalive pools (e.g. nginx 60s)
   // so reused upstream sockets do not race with Node's default 5s keepAliveTimeout and cause 502s.
@@ -958,8 +960,8 @@ export async function createPersonalApp(options: AppOptions) {
   /** One budget for every credential exchange: password login and session
    * refresh both spend from it, because both are attempts to turn a secret on
    * the wire into a session. */
-  function throttleLogin(remoteAddress: string) {
-    consumeRateLimit(loginAttempts, remoteAddress, 20, "登录尝试过多，请稍后重试");
+  function throttleLogin(remoteAddress: string, message = "登录尝试过多，请稍后重试") {
+    consumeRateLimit(loginAttempts, remoteAddress, 20, message);
   }
   function throttlePollIp(remoteAddress: string) {
     consumeRateLimit(pollIpAttempts, remoteAddress, 600, "轮询请求过多，请稍后重试");
@@ -1552,6 +1554,18 @@ export async function createPersonalApp(options: AppOptions) {
       const login = await identity.respondLogin(data, bootstrap, clientContext);
       if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
+    }
+    if (identity && ["/api/auth/register/code", "/api/auth/register"].includes(url.pathname) && request.method === "POST") {
+      const requestingCode = url.pathname === "/api/auth/register/code";
+      throttleLogin(remoteAddress, requestingCode ? "验证码发送太频繁，请稍后再试" : "注册尝试过多，请稍后重试");
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号注册须使用 HTTPS Core 地址");
+      const data = await body(request);
+      if (requestingCode) {
+        json(response, 202, await identity.requestRegisterCode(data, clientContext));
+        return;
+      }
+      json(response, 201, await identity.register(data, clientContext));
+      return;
     }
     if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
       // Two-tier poll budget: wide exit-IP cap for NATs plus tight per-transaction cap.

@@ -1,6 +1,10 @@
 const main = document.querySelector("main"), form = document.getElementById("connection"), button = document.getElementById("connect"), error = document.getElementById("error"), retry = document.getElementById("retry");
 const checking = document.getElementById("checking"), tabs = document.getElementById("tabs"), others = document.getElementById("others"), waiting = document.getElementById("waiting"), reopen = document.getElementById("reopen");
+const emailInput = document.getElementById("email"), passwordInput = document.getElementById("password"), togglePassword = document.getElementById("toggle-password");
+const eyeIcon = togglePassword.querySelector(".icon-eye"), eyeOffIcon = togglePassword.querySelector(".icon-eye-off");
 const smsForm = document.getElementById("sms"), phone = document.getElementById("phone"), code = document.getElementById("code"), sendButton = document.getElementById("send-code"), smsButton = document.getElementById("sms-login");
+const SUPPORTED_METHODS = ["password", "sms", "browser:google", "browser:apple"];
+const REGISTER_URL = "https://bot.nexorai.com.cn/#register";
 const PROVIDER_NAMES = { google: "Google", apple: "Apple" };
 const heading = main.querySelector("h1"), choicePanel = document.getElementById("account-choice"), linkForm = document.getElementById("link-account");
 const linkEmail = document.getElementById("link-email"), linkPassword = document.getElementById("link-password"), verifiedPhone = document.getElementById("verified-phone");
@@ -9,12 +13,24 @@ let choice, choiceTimer;
 // `methods` stays undefined until Core's sign-in choices arrive; `attempt` retires a browser sign-in that was cancelled or replaced.
 let methods, active, busy = "", sent, waitingFor, attempt = 0, ticker, canRetry = false;
 function setResuming(on) { main.classList.toggle("resuming", on); }
+function shownMethods(list) {
+  const offered = Array.isArray(list) ? list : [];
+  const shown = SUPPORTED_METHODS.filter((method) => offered.includes(method));
+  return shown.length ? shown : ["password"];
+}
+function setPasswordVisible(visible) {
+  passwordInput.type = visible ? "text" : "password";
+  togglePassword.setAttribute("aria-pressed", String(visible));
+  togglePassword.setAttribute("aria-label", visible ? "隐藏密码" : "显示密码");
+  eyeIcon.toggleAttribute("hidden", visible);
+  eyeOffIcon.toggleAttribute("hidden", !visible);
+}
 // ipcRenderer wraps a main-process throw; Core's own wording is shown as is.
 function message(e, fallback) { return String(e?.message ?? "").replace(/^Error invoking remote method '[^']*':\s*(?:Error:\s*)?/, "").trim() || fallback; }
 function isCancelled(e) { return message(e, "") === "已取消"; }
 function target() { return { origin: document.getElementById("origin").value, name: document.getElementById("name").value }; }
 function render() {
-  const forms = methods ? ["sms", "password"].filter((method) => methods.includes(method)) : [];
+  const forms = methods ? ["password", "sms"].filter((method) => methods.includes(method)) : [];
   const current = forms.includes(active) ? active : forms[0];
   const providers = methods ? ["google", "apple"].filter((provider) => methods.includes(`browser:${provider}`)) : [];
   const away = !!waitingFor || !!choice, wait = sent ? Math.max(0, Math.ceil((sent.resendAt - Date.now()) / 1000)) : 0;
@@ -27,28 +43,28 @@ function render() {
   checking.hidden = !!methods;
   tabs.hidden = away || forms.length < 2;
   for (const tab of tabs.querySelectorAll("button")) { tab.setAttribute("aria-pressed", String(tab.dataset.method === current)); tab.disabled = !!busy; }
-  smsForm.hidden = away || current !== "sms";
   form.hidden = away || current !== "password";
+  smsForm.hidden = away || current !== "sms";
+  if (form.hidden && passwordInput.type !== "password") setPasswordVisible(false);
   others.hidden = away || !providers.length;
   document.getElementById("divider").hidden = !forms.length;
   for (const provider of others.querySelectorAll("[data-provider]")) { provider.hidden = !providers.includes(provider.dataset.provider); provider.disabled = !!busy; }
   waiting.hidden = !waitingFor;
   retry.hidden = !canRetry || away;
   if (waitingFor) { document.getElementById("waiting-text").textContent = `请在浏览器中完成 ${PROVIDER_NAMES[waitingFor.provider]} 登录`; reopen.hidden = waitingFor.opened; }
-  document.getElementById("signup").hidden = away || current === "sms";
-  document.getElementById("sms-note").hidden = away || current !== "sms";
+  document.getElementById("signup").hidden = away;
   sendButton.disabled = !!busy || wait > 0;
   sendButton.textContent = busy === "send" ? "正在发送…" : wait > 0 ? `${wait} 秒后重发` : sent ? "重新获取" : "获取验证码";
   smsButton.textContent = busy === "sms" ? "正在登录…" : "登录";
   button.textContent = busy === "password" ? "正在登录…" : "登录";
-  smsButton.disabled = button.disabled = retry.disabled = !!busy;
+  togglePassword.disabled = smsButton.disabled = button.disabled = retry.disabled = !!busy;
   clearTimeout(ticker);
   if (wait > 0) ticker = setTimeout(render, (sent.resendAt - Date.now()) % 1000 || 1000);
 }
 async function connect(value) {
   error.textContent = ""; busy = value.resume ? "resume" : "password"; render(); setResuming(!!value.resume);
   try { await window.nex.connect(value); } catch (e) { if (!e.message.includes("已取消")) error.textContent = message(e, "登录失败，请重试"); setResuming(false); }
-  finally { document.getElementById("password").value = ""; busy = ""; render(); }
+  finally { passwordInput.value = ""; setPasswordVisible(false); busy = ""; render(); }
 }
 async function sendCode() {
   if (busy || !phone.reportValidity()) return;
@@ -83,15 +99,16 @@ function leaveChoice(notice = "") {
   error.textContent = notice === true ? "验证已过期，请重新登录" : (typeof notice === "string" ? notice : "");
   void window.nex.cancelLogin();
   render();
-  if (!smsForm.hidden) phone.focus();
-  else if (!form.hidden) document.getElementById("email").focus();
+  if (!form.hidden) emailInput.focus();
+  else if (!smsForm.hidden) phone.focus();
   else others.querySelector("button:not([hidden])")?.focus();
 }
 function handleVerified(result, account) {
   if (result?.status !== "choose_account" && result?.status !== "expired") return;
   waitingFor = undefined;
   busy = "";
-  document.getElementById("password").value = "";
+  passwordInput.value = "";
+  setPasswordVisible(false);
   if (account) { sent = undefined; code.value = ""; }
   if (result.status === "expired" || result.expiresAt <= Date.now()) { leaveChoice(true); return; }
   choice = result;
@@ -141,7 +158,8 @@ async function startBrowser(provider) {
   }
   catch (e) { if (current !== attempt) return; waitingFor = undefined; if (!isCancelled(e)) error.textContent = message(e, "登录未完成，请重试"); render(); }
 }
-form.addEventListener("submit", (event) => { event.preventDefault(); void connect({ origin: document.getElementById("origin").value, name: document.getElementById("name").value, email: document.getElementById("email").value, password: document.getElementById("password").value }); });
+form.addEventListener("submit", (event) => { event.preventDefault(); void connect({ origin: document.getElementById("origin").value, name: document.getElementById("name").value, email: emailInput.value, password: passwordInput.value }); });
+togglePassword.addEventListener("click", () => { if (!busy) setPasswordVisible(passwordInput.type === "password"); });
 smsForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (busy) return;
@@ -157,9 +175,13 @@ choicePanel.addEventListener("keydown", (event) => { if (event.key === "Escape" 
 linkForm.addEventListener("submit", (event) => { event.preventDefault(); void submitChoice("link"); });
 confirmRegister.addEventListener("click", () => void submitChoice("register"));
 sendButton.addEventListener("click", () => void sendCode());
-phone.addEventListener("input", () => { if (sent && phone.value.trim() !== sent.phone) { sent = undefined; render(); } });
+phone.addEventListener("input", () => {
+  const value = phone.value.replace(/^\+86\s*/, "");
+  if (value !== phone.value) phone.value = value;
+  if (sent && value.trim() !== sent.phone) { sent = undefined; code.value = ""; render(); }
+});
 code.addEventListener("input", () => { const digits = code.value.replace(/[^0-9]/g, "").slice(0, 6); if (digits !== code.value) code.value = digits; });
-for (const tab of tabs.querySelectorAll("button")) tab.addEventListener("click", () => { active = tab.dataset.method; error.textContent = ""; render(); });
+for (const tab of tabs.querySelectorAll("button")) tab.addEventListener("click", () => { active = tab.dataset.method; if (active !== "password") setPasswordVisible(false); error.textContent = ""; render(); });
 for (const provider of others.querySelectorAll("[data-provider]")) provider.addEventListener("click", () => void startBrowser(provider.dataset.provider));
 reopen.addEventListener("click", () => { if (waitingFor) void window.nex.openExternal(waitingFor.url).catch(() => { error.textContent = "无法打开登录页，请稍后重试"; }); });
 document.getElementById("cancel-browser").addEventListener("click", () => { attempt++; waitingFor = undefined; render(); void window.nex.cancelLogin(); });
@@ -181,7 +203,7 @@ function privacyUrl() {
   } catch { /* fallback */ }
   return "https://bot.nexorai.com.cn/privacy.html";
 }
-document.getElementById("register").addEventListener("click", () => { void window.nex.openExternal("https://user.nexorai.com.cn/register/nexbot").catch(() => { error.textContent = "无法打开注册页，请稍后重试"; }); });
+document.getElementById("register").addEventListener("click", () => { void window.nex.openExternal(REGISTER_URL).catch(() => { error.textContent = "无法打开注册页，请稍后重试"; }); });
 document.getElementById("privacy").addEventListener("click", () => { void window.nex.openExternal(privacyUrl()).catch(() => { error.textContent = "无法打开隐私政策，请稍后重试"; }); });
 void window.nex.connection().then((info) => {
   document.getElementById("origin").value = info.origin || "https://bot.nexorai.com.cn"; document.getElementById("name").value = info.name ?? "我的电脑"; canRetry = !!info.saved; error.textContent = info.error ?? "";
@@ -189,5 +211,5 @@ void window.nex.connection().then((info) => {
 }).finally(() => {
   render(); document.body.classList.add("ready");
   // An old or unreachable Core keeps email and password.
-  void window.nex.loginMethods(document.getElementById("origin").value).catch(() => ["password"]).then((list) => { methods = Array.isArray(list) && list.length ? list : ["password"]; render(); });
+  void window.nex.loginMethods(document.getElementById("origin").value).catch(() => ["password"]).then((list) => { methods = shownMethods(list); render(); });
 });

@@ -16,6 +16,12 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
     google: false, apple: false, appleNative: false, browserSubject: "synthetic-owner-uid", browserDeny: false,
     codes2: new Map<string, { subject: string; challenge: string; redirectUri: string }>(),
     deletedSubjects: new Set<string>(), deleteCount: 0,
+    registerCodes: new Map<string, string>(),
+    registeredUsers: new Map<string, { subject: string; displayName: string; password: string }>(),
+    registerCodeCount: 0,
+    registerCount: 0,
+    registerRequests: [] as Array<{ route: string; body: Record<string, unknown>; cookie?: string; csrf?: string; origin?: string }>,
+    registerError: undefined as { status: number; error: string } | undefined,
   };
   const server = createServer((request, response) => {
     void (async () => {
@@ -76,10 +82,76 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
       }
       if (route === "/v1/login" && request.method === "POST") {
         const data = await readBody(); state.loginCount++;
+        const normalizedEmail = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+        const registered = state.registeredUsers.get(normalizedEmail);
+        if (registered && data.password === registered.password) {
+          const csrf = issue(registered.subject);
+          send(200, { user: { userId: registered.subject, displayName: registered.displayName, email: normalizedEmail, ...(includeRole ? { role: "user", handle: registered.subject } : {}) }, csrfToken: csrf }); return;
+        }
         if (!["owner@example.test", "other@example.test"].includes(data.email) || data.password !== " synthetic password ") { send(401); return; }
         const subject = data.email === "owner@example.test" ? "synthetic-owner-uid" : "synthetic-other-uid";
         const csrf = issue(subject);
         send(200, { user: { userId: subject, displayName, ...(includeRole ? {role:"user",handle:subject} : {}) }, csrfToken: csrf }); return;
+      }
+      if (scoped && route === "/v1/register/code" && request.method === "POST") {
+        const data = await readBody();
+        state.registerCodeCount++;
+        state.registerRequests.push({
+          route: request.url!,
+          body: data,
+          cookie: request.headers.cookie,
+          csrf: header("x-csrf-token") || undefined,
+          origin: header("origin") || undefined,
+        });
+        if (state.registerError) { send(state.registerError.status, { error: state.registerError.error }); return; }
+        const email = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+        if (Object.keys(data).some((key) => key !== "email") || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          send(400, { error: "invalid_request" }); return;
+        }
+        if (!["owner@example.test", "other@example.test"].includes(email) && !state.registeredUsers.has(email)) {
+          state.registerCodes.set(email, String(randomInt(0, 1_000_000)).padStart(6, "0"));
+        }
+        send(202, { status: "accepted" }); return;
+      }
+      if (scoped && route === "/v1/register" && request.method === "POST") {
+        const data = await readBody();
+        state.registerCount++;
+        state.registerRequests.push({
+          route: request.url!,
+          body: data,
+          cookie: request.headers.cookie,
+          csrf: header("x-csrf-token") || undefined,
+          origin: header("origin") || undefined,
+        });
+        if (state.registerError) { send(state.registerError.status, { error: state.registerError.error }); return; }
+        const allowedKeys = new Set(["email", "displayName", "code", "password"]);
+        const email = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+        const regName = typeof data.displayName === "string" ? data.displayName.trim() : "";
+        const regCode = typeof data.code === "string" ? data.code.trim() : "";
+        const regPassword = typeof data.password === "string" ? data.password : "";
+        if (
+          Object.keys(data).some((key) => !allowedKeys.has(key)) ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+          !regName || Array.from(regName).length > 80 ||
+          Buffer.byteLength(regPassword, "utf8") < 8 || Buffer.byteLength(regPassword, "utf8") > 128
+        ) {
+          send(400, { error: "invalid_request" }); return;
+        }
+        if (!state.registerCodes.has(email) || state.registerCodes.get(email) !== regCode) {
+          send(401, { error: "invalid_credentials" }); return;
+        }
+        state.registerCodes.delete(email);
+        if (["owner@example.test", "other@example.test"].includes(email) || state.registeredUsers.has(email)) {
+          send(409, { error: "conflict" }); return;
+        }
+        const subject = "synthetic-reg-" + randomBytes(4).toString("hex");
+        state.registeredUsers.set(email, { subject, displayName: regName, password: regPassword });
+        // Mirrors nex_user nexbotRegister: issues a browser user_session cookie and csrfToken that Core must NOT forward.
+        const browserToken = randomBytes(32).toString(hexCookies ? "hex" : "base64url");
+        const csrf = randomBytes(24).toString("base64url");
+        sessions.set(browserToken, { subject, csrf, active: true });
+        response.setHeader("Set-Cookie", `user_session=${browserToken}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${state.maxAge}`);
+        send(201, { status: "registered", csrfToken: csrf }); return;
       }
       if (scoped && (route === "/v1/sms/code" || route === "/v1/login/sms") && request.method === "POST") {
         if (!state.coreSecret) { send(503, { error: "phone_login_unavailable" }); return; }
@@ -143,7 +215,8 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
       if (route === "/v1/session") {
         if (state.status !== 200) { send(state.status); return; }
         if (!session?.active) { send(401); return; }
-        send(200, { user: { userId: session.subject, displayName, ...(includeRole ? {role:"user",handle:session.subject} : {}) }, csrfToken: session.csrf }); return;
+        const registeredEntry = [...state.registeredUsers.entries()].find(([, entry]) => entry.subject === session.subject);
+        send(200, { user: { userId: session.subject, displayName: registeredEntry?.[1].displayName ?? displayName, ...(registeredEntry ? { email: registeredEntry[0] } : {}), ...(includeRole ? {role:"user",handle:session.subject} : {}) }, csrfToken: session.csrf }); return;
       }
       if (scoped && route === "/v1/account/delete" && request.method === "POST") {
         if (!attested) { send(403, { error: "client_attestation_required" }); return; }

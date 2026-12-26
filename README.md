@@ -4,7 +4,7 @@
 
 NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手协作（NexBot）**与**跨设备远程编程会话（NexAgent）**。全端采用 **Bot / Agent / 我的** 三 Tab 主导航，同一账号在电脑、手机与网页间无缝衔接。
 
-[打开网页版](https://bot.nexorai.com.cn) · [下载客户端](https://bot.nexorai.com.cn/#platforms) · [注册账号](https://user.nexorai.com.cn/register/nexbot) · [查看版本发布](https://github.com/DarrenHoo-10/nex_bot/releases)
+[打开网页版](https://bot.nexorai.com.cn) · [下载客户端](https://bot.nexorai.com.cn/#platforms) · [注册账号](https://bot.nexorai.com.cn/#register) · [查看版本发布](https://github.com/DarrenHoo-10/nex_bot/releases)
 
 ![NexBot 对话界面](doc/ui/account-menu-light.png)
 

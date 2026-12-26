@@ -23,6 +23,44 @@ const CAPABILITIES_TTL_MS = 5 * 60_000, CAPABILITIES_RETRY_MS = 30_000;
 const MAX_PENDING_PER_CLIENT = 10;
 type Challenge = "password" | "sms_otp" | "browser" | "apple_id_token" | "account_choice";
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+function parseRegisterEmail(value: unknown): string {
+  if (typeof value !== "string" || value.length > 254 || hasControlChars(value)) {
+    throw new IdentityError(400, "请输入有效的邮箱地址");
+  }
+  const email = value.trim().toLowerCase();
+  if (!looksLikeEmail(email)) throw new IdentityError(400, "请输入有效的邮箱地址");
+  return email;
+}
+function parseRegisterDisplayName(value: unknown): string {
+  if (typeof value !== "string" || value.length > 320) throw new IdentityError(400, "请输入有效昵称");
+  if (hasControlChars(value)) throw new IdentityError(400, "昵称不能包含换行或控制字符");
+  const displayName = value.trim();
+  if (!displayName) throw new IdentityError(400, "请输入昵称");
+  if (Array.from(displayName).length > 80) throw new IdentityError(400, "昵称不能超过 80 个字符");
+  return displayName;
+}
+function parseRegisterCode(value: unknown): string {
+  if (typeof value !== "string" || value.length > 32 || hasControlChars(value)) {
+    throw new IdentityError(400, "请输入 6 位验证码");
+  }
+  const code = value.trim();
+  if (!/^[0-9]{6}$/.test(code)) throw new IdentityError(400, "请输入 6 位验证码");
+  return code;
+}
+function parseRegisterPassword(value: unknown): string {
+  if (typeof value !== "string") throw new IdentityError(400, "密码至少 8 个字符");
+  if (value.length > 512 || Buffer.byteLength(value, "utf8") > 128) throw new IdentityError(400, "密码过长，请缩短后重试");
+  if (Array.from(value).length < 8) throw new IdentityError(400, "密码至少 8 个字符");
+  return value;
+}
+
 interface LoginClient { name: string; instanceHash?: string }
 interface LoginSecret extends LoginClient {
   account: string; nonce: string; version: number; purpose: "login" | "link"; operator?: string; method?: "password" | "sms" | "browser" | "apple";
@@ -151,6 +189,21 @@ export class CoreIdentity {
     if (purpose === "link" && (this.connected() || operator?.id !== this.store.session)) throw new IdentityError(403, "账号关联必须由主设备 owner 发起");
     if (purpose === "login" && !this.connected()) throw new IdentityError(409, "请先在主设备关联账号");
     return this.openTransaction(data, config, purpose, "password", 5 * 60_000, operator, {}, undefined, client);
+  }
+  /** Requests an email registration code from the configured user center without creating local state. */
+  async requestRegisterCode(data: Record<string, unknown>, client?: ClientContext) {
+    const config = this.linkedForLogin();
+    const email = parseRegisterEmail(data.email);
+    return this.provider(config).requestRegisterCode(email, client);
+  }
+  /** Registers an email account through the configured user center without signing the client in. */
+  async register(data: Record<string, unknown>, client?: ClientContext) {
+    const config = this.linkedForLogin();
+    const email = parseRegisterEmail(data.email);
+    const displayName = parseRegisterDisplayName(data.displayName);
+    const code = parseRegisterCode(data.code);
+    const password = parseRegisterPassword(data.password);
+    return this.provider(config).register({ email, displayName, code, password }, client);
   }
   /**
    * Texts a login code to `data.account`, then opens a transaction whose one

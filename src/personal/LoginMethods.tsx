@@ -1,7 +1,9 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api, desktop } from "./api";
-import { registerUrl } from "./privacy-url";
+import { inviteRegistrationUrl, registerUrl } from "./privacy-url";
+import { BrandMark } from "./components/BrandMark";
+import { PasswordField, RegistrationForm } from "./RegistrationForm";
 
 export interface LoginSession { token: string; coreId: string; sessionId: string; expiresAt: number }
 interface LoginTransaction { transactionId: string; bindingToken: string; stepId: string }
@@ -15,9 +17,9 @@ type LoginResult = LoginSession | AccountChoice;
 export type LoginMethod = "sms" | "password" | "browser:google" | "browser:apple";
 
 /** What this UI offers, in display order. Native `apple` belongs to the Apple apps only. */
-const SUPPORTED: readonly LoginMethod[] = ["sms", "password", "browser:google", "browser:apple"];
+const SUPPORTED: readonly LoginMethod[] = ["password", "sms", "browser:google", "browser:apple"];
 const PASSWORD_ONLY: readonly LoginMethod[] = ["password"];
-const PROVIDER_LABELS: Record<Provider, string> = { google: "使用 Google 账号登录", apple: "通过 Apple 登录" };
+const PROVIDER_LABELS: Record<Provider, string> = { google: "使用 Google 继续", apple: "使用 Apple 继续" };
 export const PROVIDER_NAMES: Record<LinkProvider, string> = { phone: "手机号", google: "Google", apple: "Apple" };
 
 /** Core's `loginMethods` narrowed to the ones shown here; an old or unreachable Core keeps email and password. */
@@ -58,7 +60,25 @@ function browserClientInstanceId(): string | undefined {
 }
 
 export function SignupLink({ setError }: { setError(message: string): void }) {
-  return <div className="login-signup">没有账号？<a href={registerUrl} target="_blank" rel="noopener noreferrer" onClick={(event) => { if (desktop?.openExternal) { event.preventDefault(); void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开注册页，请稍后重试")); } }}>去注册</a></div>;
+  return <div className="login-signup">没有账号？<a href={desktop ? registerUrl : "#register"} onClick={(event) => { if (desktop?.openExternal) { event.preventDefault(); void desktop.openExternal(registerUrl).catch(() => setError("无法打开注册页，请稍后重试")); } }}>去注册</a></div>;
+}
+
+export function RegistrationPage({ available, finish, privacyLink }: {
+  available: boolean; finish(session: LoginSession): Promise<void>; privacyLink: ReactNode;
+}) {
+  const [registered, setRegistered] = useState(false);
+  const [error, setError] = useState("");
+  return <main className="login-screen registration-screen">
+    <section className="login-card">
+      <BrandMark size={40}/><h1>{registered ? "注册成功" : "注册 NexBot"}</h1>
+      {registered ? <>
+        <p role="status">现在可以用邮箱和密码登录 NexBot 了。</p>
+        <a className="primary" href="#login">返回 NexBot 登录</a>
+      </> : available ? <LoginMethods passwordOnly={false} finish={finish} error={error} setError={setError} onRegistered={() => setRegistered(true)}/>
+        : <a className="primary" href={inviteRegistrationUrl}>前往用户中心注册</a>}
+      {privacyLink}
+    </section>
+  </main>;
 }
 
 function GoogleMark() {
@@ -184,10 +204,12 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
  * system-browser sign-in through the user center. Every path ends in `finish`
  * with the same Core login result.
  */
-export function LoginMethods({ passwordOnly, error, setError, finish }: { passwordOnly: boolean; error: string; setError(message: string): void; finish(session: LoginSession): Promise<void> }) {
+export function LoginMethods({ passwordOnly, error, setError, finish, onRegistered }: {
+  passwordOnly: boolean; error: string; setError(message: string): void; finish(session: LoginSession): Promise<void>; onRegistered?(): void;
+}) {
   const [offered, setOffered] = useState<readonly LoginMethod[]>();
   const [tab, setTab] = useState<"sms" | "password">();
-  const [busy, setBusy] = useState<"" | "send" | "login" | "browser">("");
+  const [busy, setBusy] = useState<"" | "send" | "login" | "browser" | "email-code" | "register">("");
   const [phone, setPhone] = useState(""), [code, setCode] = useState(""), [sent, setSent] = useState<SentCode>();
   const [clock, setClock] = useState(() => Date.now());
   const [waiting, setWaiting] = useState<{ provider: Provider; url: string; opened: boolean }>();
@@ -212,7 +234,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: { passwo
   }, [wait, clock]);
 
   const methods = passwordOnly ? PASSWORD_ONLY : offered;
-  const forms = methods ? (["sms", "password"] as const).filter((method) => methods.includes(method)) : [];
+  const forms = methods ? (["password", "sms"] as const).filter(method => methods.includes(method)) : [];
   const active = tab && forms.includes(tab) ? tab : forms[0];
   useEffect(() => {
     if (!methods || waiting || choice) return;
@@ -238,7 +260,9 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: { passwo
   }
 
   function submitPassword(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); const form = event.currentTarget, data = new FormData(form); setBusy("login"); setError("");
+    event.preventDefault();
+    if (busy || active !== "password") return;
+    const form = event.currentTarget, data = new FormData(form); setBusy("login"); setError("");
     void (async () => {
       try {
         const transaction = await api<LoginTransaction>("auth/start", { account: data.get("email"), name: clientName(), clientInstanceId: browserClientInstanceId() });
@@ -344,24 +368,32 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: { passwo
     </>;
   }
   return <>
-    {forms.length > 1 && <div className="login-tabs" role="group" aria-label="登录方式">
+    {forms.length > 1 && <div className="login-tabs" role="group" aria-label={onRegistered ? "注册方式" : "登录方式"}>
       {forms.map((method) => <button key={method} type="button" aria-pressed={active === method} disabled={!!busy} onClick={() => { setTab(method); setError(""); }}>{method === "sms" ? "手机号" : "邮箱"}</button>)}
     </div>}
     {active === "sms" && <form className="login-form" onSubmit={submitSms}>
-      <label className="field">手机号<input ref={phoneInput} disabled={!!busy} name="phone" type="tel" inputMode="tel" autoComplete="tel" required maxLength={20} placeholder="输入手机号" value={phone} onChange={(event) => { const value = event.target.value; setPhone(value); if (sent && value.trim() !== sent.phone) setSent(undefined); }}/></label>
-      <div className="field"><label htmlFor={codeId}>验证码</label><div className="login-code">
-        <input ref={codeInput} id={codeId} name="code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="输入验证码" value={code} onChange={(event) => setCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6))}/>
+      <label className="field">手机号<span className="login-phone"><span>+86</span><input ref={phoneInput} disabled={!!busy} name="phone" type="tel" inputMode="tel" autoComplete="tel-national" required maxLength={20} placeholder="输入手机号" value={phone} onChange={(event) => {
+        const value = event.target.value.replace(/^\+86\s*/, "");
+        setPhone(value);
+        if (sent && value.trim() !== sent.phone) { setSent(undefined); setCode(""); }
+      }}/></span></label>
+      <div className="field"><label htmlFor={codeId}>短信验证码</label><div className="login-code">
+        <input ref={codeInput} id={codeId} name="code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="输入 6 位验证码" value={code} onChange={(event) => setCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6))}/>
         <button type="button" disabled={!!busy || wait > 0} onClick={() => void sendCode()}>{busy === "send" ? "正在发送…" : wait > 0 ? `${wait} 秒后重发` : sent ? "重新获取" : "获取验证码"}</button>
       </div></div>
-      <button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "登录"}</button>
-      {methods.includes("password") && <div className="login-signup"><button type="button" disabled={!!busy} onClick={() => { setTab("password"); setError(""); }}>已有邮箱账号？用邮箱登录</button></div>}
+      <button className="primary" disabled={!!busy}>{onRegistered ? "继续" : busy === "login" ? "正在登录…" : "登录"}</button>
     </form>}
-    {active === "password" && <form className="login-form" onSubmit={submitPassword}><label className="field">邮箱<input ref={emailInput} name="email" type="email" required maxLength={254} autoComplete="username" disabled={!!busy} placeholder="输入你的邮箱"/></label><label className="field">密码<input name="password" type="password" required maxLength={4096} autoComplete="current-password" disabled={!!busy} placeholder="输入密码"/></label><button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "登录"}</button></form>}
+    {onRegistered && methods.includes("password") && <RegistrationForm active={active === "password"} disabled={!!busy} setBusy={setBusy} complete={onRegistered}/>}
+    {!onRegistered && methods.includes("password") && <form hidden={active !== "password"} className="login-form" onSubmit={submitPassword}>
+      <label className="field">邮箱<input ref={emailInput} name="email" type="email" required maxLength={254} autoComplete="username" disabled={!!busy || active !== "password"} placeholder="输入邮箱地址"/></label>
+      <PasswordField disabled={!!busy || active !== "password"}/>
+      <button className="primary" disabled={!!busy || active !== "password"}>{busy === "login" ? "正在登录…" : "登录"}</button>
+    </form>}
     {providers.length > 0 && <>
       {forms.length > 0 && <div className="login-divider">或</div>}
       <div className="login-providers">{providers.map((provider) => <button key={provider} type="button" className="login-provider" disabled={!!busy} onClick={() => void startBrowser(provider)}><ProviderMark provider={provider}/>{PROVIDER_LABELS[provider]}</button>)}</div>
     </>}
     {errorLine}
-    {active !== "sms" && <SignupLink setError={setError}/>}
+    {onRegistered ? <div className="login-signup">已有账号？<a href="#login">直接登录</a></div> : <SignupLink setError={setError}/>}
   </>;
 }
