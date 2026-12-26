@@ -1509,6 +1509,17 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(dispatchShotsSchema);
       this.insert("schema_migrations", { version: 141, checksum: hash(dispatchShotsSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=142")) this.transaction(() => {
+      // Move only the old top setting and open runs at that ceiling. Keep
+      // historical limits, lower preferences and future explicit choices of 10.
+      const upgrade = `
+        UPDATE cli_team_settings SET settings_json=json_set(settings_json,'$.maxWorkers',20)
+        WHERE json_valid(settings_json) AND json_extract(settings_json,'$.maxWorkers')=10;
+        UPDATE cli_team_runs SET limits_json=json_set(limits_json,'$.maxWorkers',20)
+        WHERE status IN ('active','paused') AND json_valid(limits_json) AND json_extract(limits_json,'$.maxWorkers')=10;`;
+      this.db.exec(upgrade);
+      this.insert("schema_migrations", { version: 142, checksum: hash(upgrade), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

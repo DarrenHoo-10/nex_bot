@@ -147,7 +147,7 @@ export interface CliTeamWorkerView extends CliTeamTaskLink, CliTeamReviewView {
   /** Oldest request visible to the user, excluding approvals held for the lead. */
   pendingRequest?: CliTeamPendingRequest;
   /** Ended without ever receiving its task or reporting (e.g. a held-then-cancelled start, a session lost before
-   * delivery). It neither takes a place under the worker limit nor appears in any list. */
+   * delivery). This controls history visibility independently of slot accounting. */
   unused?: boolean;
   summary?: string;
   findingsCount?: number;
@@ -180,6 +180,13 @@ export const CLI_NETWORK_PROXY_MODES: readonly CliNetworkProxyMode[] = ["system"
 export const CLI_NETWORK_PROXY_LABEL: Record<CliNetworkProxyMode, string> = { system: "跟随系统代理", off: "不干预" };
 
 export const MAX_TEAM_SCRIPT_CHARS = 16_000;
+export const MAX_TEAM_WORKERS = 20;
+
+export function teamWorkerLimit(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(1, Math.min(MAX_TEAM_WORKERS, Math.round(value)))
+    : DEFAULT_TEAM_SETTINGS.maxWorkers;
+}
 
 export interface CliTeamSettings {
   dispatchMode: CliTeamDispatchMode;
@@ -1689,7 +1696,7 @@ export function parseTeamRun(value: unknown): CliTeamRunView | null {
     ? row.status as CliTeamRunStatus
     : "finished";
   const workers = Array.isArray(row.workers)
-    ? row.workers.slice(0, 100).map(parseTeamWorker).filter((entry): entry is CliTeamWorkerView => entry !== null)
+    ? row.workers.map(parseTeamWorker).filter((entry): entry is CliTeamWorkerView => entry !== null)
     : [];
   if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
   for (const worker of workers) {
@@ -1703,7 +1710,7 @@ export function parseTeamRun(value: unknown): CliTeamRunView | null {
     leadKey: row.leadKey,
     title: typeof row.title === "string" && row.title.trim() ? row.title.trim().slice(0, 200) : "协作",
     status,
-    limit: typeof row.limit === "number" && Number.isFinite(row.limit) && row.limit >= 1 ? Math.min(20, Math.round(row.limit)) : 5,
+    limit: teamWorkerLimit(row.limit),
     ...(typeof row.limitHit === "string" && row.limitHit.trim() ? { limitHit: row.limitHit.trim().slice(0, 300) } : {}),
     ...(typeof row.heldCount === "number" && Number.isFinite(row.heldCount) && row.heldCount > 0 ? { heldCount: Math.round(row.heldCount) } : {}),
     ...(typeof row.summary === "string" && row.summary.trim() ? { summary: row.summary.trim().slice(0, 4000) } : {}),
@@ -1724,9 +1731,7 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
   const dispatchMode = typeof row.dispatchMode === "string" && (CLI_TEAM_DISPATCH_MODES as readonly string[]).includes(row.dispatchMode)
     ? row.dispatchMode as CliTeamDispatchMode
     : DEFAULT_TEAM_SETTINGS.dispatchMode;
-  const maxWorkers = typeof row.maxWorkers === "number" && Number.isFinite(row.maxWorkers)
-    ? Math.max(1, Math.min(10, Math.round(row.maxWorkers)))
-    : DEFAULT_TEAM_SETTINGS.maxWorkers;
+  const maxWorkers = teamWorkerLimit(row.maxWorkers);
   const allowNexInAsk = typeof row.allowNexInAsk === "boolean"
     ? row.allowNexInAsk
     : typeof row.allowNexagentInAsk === "boolean"
