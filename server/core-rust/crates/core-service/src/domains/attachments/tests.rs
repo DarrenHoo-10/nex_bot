@@ -1229,6 +1229,8 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
     isolated(run).await
 }
 
+#[path = "batch_tests.rs"]
+mod batch_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
 #[path = "lifecycle_tests.rs"]

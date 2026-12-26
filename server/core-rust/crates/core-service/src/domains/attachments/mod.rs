@@ -121,12 +121,10 @@ async fn save(
                 .map(|o| o.key(&data.file.id))
                 .transpose()?;
 
-            if data.part.as_ref().is_none_or(|p| p.index == 0) {
-                for row in tx.sweep_attachments(now_ms(), false).await? {
-                    if !files.references.retained(&mut tx, &row).await? {
-                        tx.withdraw_attachment(&row.file.id).await?
-                    }
-                }
+            if data.part.as_ref().is_none_or(|p| p.index == 0)
+                && objects::sweep_page(&mut tx, &files, now_ms(), None).await?
+            {
+                tx.notify_on_commit("attachments.archive");
             }
             let cli = files.references.cli_bytes(&mut tx).await?;
             tx.save_attachment(data, id, cli, key.as_deref()).await?
