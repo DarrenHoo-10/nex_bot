@@ -30,6 +30,21 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// D24 supplies an allowlisted audit projection, never the raw CLI arguments.
+pub struct Audit;
+impl crate::domains::cli_environment::Audit for Audit {
+    fn record<'a>(
+        &'a self,
+        tx: &'a mut core_store::postgres::PgWrite,
+        action: &'static str,
+        entity: &'static str,
+        id: &'a str,
+        info: serde_json::Value,
+    ) -> core_domain::domains::conversations::Pending<'a, ()> {
+        Box::pin(tx.audit_run(action, entity, id, info))
+    }
+}
+
 pub const ROUTES: &[Route] = &[
     Route::new("/api/cancel", Timeout::Normal, || post(control)),
     Route::new("/api/resume", Timeout::Normal, || post(control)),
@@ -477,7 +492,7 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
                 .and_then(Result::ok)
                 .unwrap_or(Dispatch::Unknown);
             let mut tx = lane.store.write(&lane.ctx, &lane.fence).await?;
-            tx.settle_effect(&attempt, &op, result, ports).await?;
+            tx.settle_tool_effect(&attempt, &op, result, ports).await?;
             tx.commit().await?;
             Ok::<(), CoreError>(())
         });

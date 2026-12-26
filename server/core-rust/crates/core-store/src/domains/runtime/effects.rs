@@ -343,7 +343,7 @@ impl PgWrite {
         .await?;
         Ok(Some(op))
     }
-    pub async fn settle_effect(
+    pub async fn settle_tool_effect(
         &mut self,
         attempt: &Attempt,
         op: &Operation,
@@ -398,7 +398,7 @@ impl PgWrite {
         )
         .await
     }
-    async fn write_result(&mut self, result: &ToolResult) -> Result<()> {
+    pub(super) async fn write_result(&mut self, result: &ToolResult) -> Result<()> {
         let content = result.result.to_string();
         let status = match result.outcome {
             ToolOutcome::Succeeded => "succeeded",
@@ -476,8 +476,19 @@ impl PgWrite {
         exec!(self,"INSERT INTO app.call_reconciliations(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,decision_key,expected_call_version,source,outcome,evidence_json,created_at)
              SELECT wid,$1,id,workspace_id,owner_user_id,argument_hash,$2,$3,'tool_receipt',$4,$5,$6 FROM app.tool_calls WHERE id=$7",
              id(),decision,op.version,if masked.outcome==ToolOutcome::Succeeded{"confirmed_succeeded"}else{"confirmed_failed"},json!({"ref":proof}).to_string(),now(),&op.call_id);
-        exec!(self,"UPDATE app.tasks SET status='queued',version=version+1 WHERE id=$1 AND status='needs_reconciliation' AND NOT EXISTS(
-              SELECT FROM app.tool_calls WHERE task_id=$1 AND status='unknown')",&op.task);
+        self.wake_reviewed_task(&op.task).await
+    }
+
+    pub(super) async fn wake_reviewed_task(&mut self, task: &str) -> Result<()> {
+        exec!(
+            self,
+            "UPDATE app.tasks SET status=CASE WHEN EXISTS(
+              SELECT FROM app.tool_calls WHERE task_id=$1 AND status='awaiting_approval')
+              THEN 'awaiting_approval' ELSE 'queued' END,version=version+1,result_summary=NULL
+              WHERE id=$1 AND status='needs_reconciliation' AND ended_at IS NULL AND NOT EXISTS(
+              SELECT FROM app.tool_calls WHERE task_id=$1 AND status IN ('unknown','executing'))",
+            task
+        );
         self.notify_on_commit(DISPATCH);
         Ok(())
     }

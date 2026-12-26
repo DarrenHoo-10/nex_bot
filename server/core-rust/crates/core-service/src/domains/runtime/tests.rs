@@ -419,7 +419,7 @@ async fn mutation_unknown_not_reissued_and_reconciled_only_once() {
         let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.settle_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
+        tx.settle_tool_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
         tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
@@ -544,7 +544,7 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.settle_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await.unwrap();
+        tx.settle_tool_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1050)).await;
         let mut tx=d.tx().await;
@@ -556,7 +556,7 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         let op=tx.begin_effect(&second,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.settle_effect(&second,&op,Dispatch::Delivered(ToolResult{call_id:"call".into(),outcome:ToolOutcome::Succeeded,result:json!({"ok":true}),media:vec![]}),&Fake).await.unwrap();
+        tx.settle_tool_effect(&second,&op,Dispatch::Delivered(ToolResult{call_id:"call".into(),outcome:ToolOutcome::Succeeded,result:json!({"ok":true}),media:vec![]}),&Fake).await.unwrap();
         assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap(),0);
         tx.commit().await.unwrap();
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.tasks SET ended_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint,status='succeeded' WHERE id='t';DELETE FROM app.pending_tool;
@@ -831,7 +831,7 @@ async fn crash_between_ack_and_intent_reauthorizes_once_and_expiry_blocks_late_r
         let mut tx=d.tx().await;
         tx.reap_expired_runs(&Fake).await.unwrap();
         tx.commit().await.unwrap();
-        assert!(matches!(d.tx().await.settle_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await,Err(CoreError::StaleFence)));
+        assert!(matches!(d.tx().await.settle_tool_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await,Err(CoreError::StaleFence)));
         let row:(String,String,String)=sqlx::query_as("SELECT t.status,c.status,o.state FROM app.tasks t JOIN app.tool_calls c ON c.task_id=t.id JOIN app.outbox o USING(effect_key)").fetch_one(&db.admin).await.unwrap();
         assert_eq!(row,("needs_reconciliation".into(),"unknown".into(),"unknown".into()));
     }).await;
@@ -1144,5 +1144,54 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
         tx.commit().await.unwrap();
         let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.runtime_batch_retry").fetch_one(&db.admin).await.unwrap();
         assert_eq!(remaining,0);
+    }).await;
+}
+
+#[tokio::test]
+async fn device_review_is_atomic_idempotent_and_never_resends() {
+    use crate::domains::cli_environment::Audit as _;
+    use devices::Runtime as _;
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run,intent) = proposal(&d,"device.wake").await;
+        let mut tx=d.tx().await;
+        tx.propose(&run,&intent,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+        let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.settle_tool_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
+        tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let peer=bridge();
+        let mut review=devices::ReceiptReview{
+            call:op.call_id,device:"wrong".into(),argument_hash:op.hash,
+            source_cut:db.cut,source_epoch:1,wire_hash:None,
+        };
+        let stopped=devices::Resolution::Stopped;
+        let mut tx=d.tx().await;
+        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        review.device=op.target;
+        peer.reviewed(&mut tx,&review,devices::Resolution::NotExecuted).await.unwrap();
+        Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
+        drop(tx);
+        let mut tx=d.tx().await;
+        for _ in 0..2 {
+            peer.reviewed(&mut tx,&review,stopped).await.unwrap();
+        }
+        assert!(peer.reviewed(&mut tx,&review,devices::Resolution::NotExecuted).await.is_err());
+        assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
+        Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
+        tx.commit().await.unwrap();
+        let result:(String,String,i64,i64,i64)=sqlx::query_as("SELECT t.status,c.status,
+            (SELECT count(*) FROM app.call_reconciliations WHERE outcome='confirmed_stopped'),
+            (SELECT count(*) FROM app.audit_records WHERE action='tool.reviewed'),
+            (SELECT count(*) FROM app.audit_records WHERE action='cli.test' AND actor_user_id='fixture')
+            FROM app.tasks t JOIN app.tool_calls c ON t.id=c.task_id WHERE c.id='call'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(result,("queued".into(),"cancelled".into(),1,1,1));
     }).await;
 }

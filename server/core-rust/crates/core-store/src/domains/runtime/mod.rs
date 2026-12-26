@@ -48,6 +48,9 @@ pub use effects::Reply;
 mod compact;
 
 impl PgWrite {
+    /// Shared append-only audit entry for all workspace domains. Supply only
+    /// the domain's safe projection. Actor, workspace and time come from Core.
+    /// The caller holds the workflow lock for a transition and owns commit.
     pub async fn audit_run(
         &mut self,
         action: &str,
