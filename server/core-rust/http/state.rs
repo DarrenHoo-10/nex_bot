@@ -7,13 +7,13 @@ use std::{sync::Arc, time::SystemTime};
 
 /// Trusted composition-root adapter. G resolves a credential. W verifies the
 /// signed method/template, target, nonce, revocation and session via Authorize.
-/// The exact payload is available for webhook and envelope verification.
+/// No body is available at this stage. Public credential exchanges and webhooks
+/// that depend on the body use BoundedBody in their handler.
 pub trait RequestAuth: Send + Sync {
     fn authorize<'a>(
         &'a self,
         route: RouteId,
         parts: &'a Parts,
-        body: &'a [u8],
         call: &'a Call,
     ) -> BoxFuture<'a, Result<WorkspaceContext>>;
 }
@@ -76,10 +76,9 @@ impl AppState {
         &self,
         route: RouteId,
         parts: &Parts,
-        bytes: &[u8],
         call: &Call,
     ) -> Result<WorkspaceContext> {
         let services = self.configured.as_ref().ok_or(CoreError::Unauthorized)?;
-        services.auth.authorize(route, parts, bytes, call).await
+        services.auth.authorize(route, parts, call).await
     }
 }

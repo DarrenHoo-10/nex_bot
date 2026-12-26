@@ -38,6 +38,11 @@ async fn lost_ack_replays_original_receipt_once() -> Result<()> {
     let hash = RequestHash::of(b"input");
     let mut tx = store.write(&ctx, &fence).await?;
     assert!(tx.reserve_input(input(), hash).await? == ReceiptState::Reserved);
+    assert!(matches!(
+        tx.reserve_input(input(), RequestHash::of(b"changed before commit"))
+            .await,
+        Err(CoreError::InputMismatch)
+    ));
     tx.complete_input(&input(), accepted()).await?;
     assert_eq!(
         tx.append_event(Change {
@@ -63,7 +68,7 @@ async fn lost_ack_replays_original_receipt_once() -> Result<()> {
     assert!(matches!(
         tx.reserve_input(input(), RequestHash::of(b"different"))
             .await,
-        Err(CoreError::Conflict)
+        Err(CoreError::InputMismatch)
     ));
     Ok(())
 }

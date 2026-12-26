@@ -15,3 +15,12 @@ pub const REGISTRY: &[&[crate::http::Route]] = &[
     wecom::ROUTES,
     finance::ROUTES,
 ];
+
+pub const INTERNAL_REGISTRY: &[&[crate::http::Route]] = &[
+    identity::INTERNAL_ROUTES,
+    sync_push::INTERNAL_ROUTES,
+    dictation::INTERNAL_ROUTES,
+    shared_feishu::INTERNAL_ROUTES,
+    wecom::INTERNAL_ROUTES,
+    finance::INTERNAL_ROUTES,
+];

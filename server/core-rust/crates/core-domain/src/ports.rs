@@ -86,7 +86,9 @@ pub trait Directory: Send + Sync {
 pub trait Authorize: Send + Sync {
     fn check(
         &self,
-        envelope: &RouteEnvelope,
+        signed: crate::access::SignedEnvelope<'_>,
+        method: &str,
+        route: core_wire::public::RouteId,
         call: &Call,
     ) -> impl Future<Output = Result<WorkspaceContext>> + Send;
 }

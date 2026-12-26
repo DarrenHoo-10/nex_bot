@@ -9,7 +9,7 @@ use crate::Store;
 use crate::events::{Cursor, EffectKey, InputKey, RequestHash};
 use core_domain::{
     CoreError, Result,
-    access::{Lease, LeaseAuthority, WorkspaceContext, WriteFence},
+    access::{Lease, LeaseAuthority, LeaseClaim, WorkspaceContext, WriteFence},
     ports::Call,
 };
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
@@ -190,7 +190,8 @@ impl PgStore {
 }
 
 impl LeaseAuthority for PgStore {
-    async fn claim(&self, ctx: &WorkspaceContext, call: &Call) -> Result<Lease> {
+    async fn claim(&self, claim: LeaseClaim<'_>, call: &Call) -> Result<Lease> {
+        let ctx = claim.context();
         call.check()?;
         let mut tx = self.begin(ctx, false).await?;
         let known = self.generation.get().copied();
@@ -230,13 +231,11 @@ impl LeaseAuthority for PgStore {
         if self.permit.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
         }
-        Ok(Lease {
-            wid: ctx.wid(),
-            cut_epoch: ctx.cut_epoch(),
-            cut_id: self.permit.cut_id,
-            owner_boot: self.boot,
-            epoch: epoch.try_into().map_err(|_| CoreError::StaleFence)?,
-        })
+        Ok(claim.issue(
+            self.permit.cut_id,
+            self.boot,
+            epoch.try_into().map_err(|_| CoreError::StaleFence)?,
+        ))
     }
 }
 

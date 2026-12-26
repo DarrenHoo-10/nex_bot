@@ -26,10 +26,12 @@ pub struct RouteEnvelope {
     pub wid: Uuid,
     /// Method and route template are bound to the authorization.
     pub route: String,
-    pub session_id: String,
-    pub session_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_version: Option<u64>,
     pub cut_epoch: u64,
-    pub request_id: String,
+    pub request_id: Uuid,
     /// Unix milliseconds.
     pub deadline: i64,
     pub nonce: String,

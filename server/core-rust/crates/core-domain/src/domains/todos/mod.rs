@@ -10,7 +10,7 @@ pub fn owner(ctx: &WorkspaceContext) -> Result<&str> {
         Principal::User(id) if id == "local-owner" => Ok(id),
         _ => Err(CoreError::Legacy {
             status: 403,
-            message: "此账号没有管理待办的权限",
+            message: "此账号没有管理待办的权限".into(),
             code: None,
         }),
     }

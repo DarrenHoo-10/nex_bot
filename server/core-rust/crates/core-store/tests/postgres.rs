@@ -206,7 +206,12 @@ async fn input_replay_and_crash_recovery() {
         );
         assert!(matches!(
             tx.reserve_input(key, RequestHash::of(b"other")).await,
-            Err(CoreError::Conflict)
+            Err(CoreError::InputMismatch)
+        ));
+        assert!(matches!(
+            tx.accept_delivery("hook", "id", RequestHash::of(b"other"), "b")
+                .await,
+            Err(CoreError::InputMismatch)
         ));
         let attempt = tx
             .claim_due("post", 1)
@@ -398,4 +403,21 @@ async fn common_triggers_rollback_and_record_only_ids() {
         );
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sqlx_binds_and_decodes_timestamptz_and_jsonb() {
+    use sqlx::types::{Json, time::OffsetDateTime};
+    isolated(|db| async move {
+        let expected = (OffsetDateTime::UNIX_EPOCH, Json(serde_json::json!({"v":1})));
+        let actual: (OffsetDateTime, Json<serde_json::Value>) =
+            sqlx::query_as("SELECT $1::timestamptz, $2::jsonb")
+                .bind(expected.0)
+                .bind(&expected.1)
+                .fetch_one(&db.runtime)
+                .await
+                .expect("typed round trip");
+        assert_eq!(actual, expected);
+    })
+    .await;
 }

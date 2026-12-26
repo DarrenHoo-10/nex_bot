@@ -1,14 +1,14 @@
 //! D10 · GET /api/todos, also the reference protected read route.
 use crate::{
     WorkspaceState,
-    http::{ApiError, Route, legacy},
+    http::{ApiError, Route, Timeout, legacy},
 };
 use axum::{Extension, extract::State, response::Response, routing::get};
 use core_domain::access::WorkspaceContext;
 use core_store::Store;
 use core_wire::public::LegacyResponse;
 
-pub const ROUTES: &[Route] = &[Route::new("/api/todos", || get(list))];
+pub const ROUTES: &[Route] = &[Route::new("/api/todos", Timeout::Normal, || get(list))];
 
 async fn list(
     State(state): State<WorkspaceState>,

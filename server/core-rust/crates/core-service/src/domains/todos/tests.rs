@@ -1,5 +1,5 @@
 use crate::{
-    http::{self, AppState, Config, RequestAuth, Route, jobs},
+    http::{self, AppState, Config, RequestAuth, Route, Timeout, jobs},
     router,
 };
 use axum::{
@@ -10,7 +10,10 @@ use axum::{
 };
 use core_domain::{
     CoreError, Result,
-    access::{Grant, GrantVerifier, Principal, WorkspaceContext, WriteFence},
+    access::{
+        Grant, GrantVerifier, Principal, Session, SignedEnvelope, Verification, WorkspaceContext,
+        WriteFence,
+    },
     ports::{Authorize, Call},
 };
 use core_store::{
@@ -34,23 +37,33 @@ use uuid::Uuid;
 struct Auth(Uuid);
 
 impl GrantVerifier for Auth {
-    async fn verify(&self, env: &RouteEnvelope, _: &Call) -> Result<Grant> {
-        let id = match env.session_id.as_str() {
+    async fn verify(&self, request: Verification<'_>, _: &Call) -> Result<Grant> {
+        if request.signed.signature != b"fixture" {
+            return Err(CoreError::Unauthorized);
+        }
+        let session_id = request
+            .envelope
+            .session_id
+            .as_deref()
+            .ok_or(CoreError::Unauthorized)?;
+        let id = match session_id {
             "owner" => "local-owner",
             "member" => "member",
             _ => return Err(CoreError::Unauthorized),
         };
-        Ok(Grant {
-            destination: RouteTarget {
+        Ok(request.grant(
+            RouteTarget {
                 wid: self.0,
                 target: Target::Workspace,
             },
-            principal: Principal::User(id.into()),
-            capabilities: Default::default(),
-            cut_epoch: 1,
-            session_id: env.session_id.clone(),
-            session_version: 1,
-        })
+            Principal::User(id.into()),
+            Default::default(),
+            1,
+            Some(Session {
+                id: session_id.into(),
+                version: 1,
+            }),
+        ))
     }
 }
 impl RequestAuth for Auth {
@@ -58,7 +71,6 @@ impl RequestAuth for Auth {
         &'a self,
         route: RouteId,
         parts: &'a Parts,
-        _: &'a [u8],
         call: &'a Call,
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
         Box::pin(async move {
@@ -67,19 +79,26 @@ impl RequestAuth for Auth {
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .ok_or(CoreError::Unauthorized)?;
+            let raw = serde_json::to_vec(&RouteEnvelope {
+                version: ROUTE_VERSION,
+                wid: self.0,
+                target: Target::Workspace,
+                route: format!("{} {}", parts.method, route.0),
+                session_id: Some(session_id.into()),
+                session_version: Some(1),
+                cut_epoch: 1,
+                request_id: Uuid::from_u128(42),
+                deadline: i64::MAX,
+                nonce: "fixture".into(),
+            })
+            .map_err(|_| CoreError::Internal)?;
             self.check(
-                &RouteEnvelope {
-                    version: ROUTE_VERSION,
-                    wid: self.0,
-                    target: Target::Workspace,
-                    route: format!("{} {}", parts.method, route.0),
-                    session_id: session_id.into(),
-                    session_version: 1,
-                    cut_epoch: 1,
-                    request_id: "fixture".into(),
-                    deadline: i64::MAX,
-                    nonce: "fixture".into(),
+                SignedEnvelope {
+                    raw: &raw,
+                    signature: b"fixture",
                 },
+                parts.method.as_str(),
+                route,
                 call,
             )
             .await
@@ -120,6 +139,7 @@ async fn authorized_list_projects_legacy_fields() {
         let request = |id: &str| {
             Request::get("/api/todos")
                 .header("authorization", id)
+                .header("x-request-id", "spoofed")
                 .body(Body::empty())
                 .expect("fixture")
         };
@@ -127,7 +147,6 @@ async fn authorized_list_projects_legacy_fields() {
             .authorize(
                 RouteId("/api/todos"),
                 &request("owner").into_parts().0,
-                &[],
                 &call(),
             )
             .await
@@ -137,6 +156,12 @@ async fn authorized_list_projects_legacy_fields() {
         for (user, status) in [("", 401), ("member", 403), ("owner", 200)] {
             let reply = app.clone().oneshot(request(user)).await.expect("reply");
             assert_eq!(reply.status().as_u16(), status);
+            let id = &reply.headers()["x-request-id"];
+            assert_ne!(id, "spoofed");
+            assert_eq!(
+                id == Uuid::from_u128(42).to_string().as_str(),
+                status != 401
+            );
             let bytes = to_bytes(reply.into_body(), 8192).await.expect("bounded");
             let body: Value = serde_json::from_slice(&bytes).expect("JSON");
             if status == 403 {
@@ -153,11 +178,15 @@ async fn authorized_list_projects_legacy_fields() {
             }
         }
         let writes = http::router(
-            &[&[Route::new("/write", || {
-                post(|Extension(fence): Extension<WriteFence>| async move {
-                    assert_eq!(fence.epoch(), 1);
-                    StatusCode::NO_CONTENT
-                })
+            &[&[Route::new("/write", Timeout::Normal, || {
+                post(
+                    |Extension(fence): Extension<WriteFence>,
+                     Extension(id): Extension<http::RequestId>| async move {
+                        assert_eq!(id.0, Uuid::from_u128(42));
+                        assert_eq!(fence.epoch(), 1);
+                        StatusCode::NO_CONTENT
+                    },
+                )
             })]],
             state.clone(),
         );

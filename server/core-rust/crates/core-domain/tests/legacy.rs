@@ -1,5 +1,5 @@
 use core_domain::{CoreError, error::cli_error};
-use core_wire::public::{CliErrorCode, NicknameQuota, QuotaWindow, RouteId};
+use core_wire::public::{CliErrorCode, NicknameQuota, QuotaWindow};
 use serde_json::{json, to_value};
 
 #[test]
@@ -72,7 +72,6 @@ fn device_copy_is_filtered_and_only_busy_can_carry_switch_signals() {
 
 #[test]
 fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Result<()> {
-    let route = RouteId::UNKNOWN;
     let cases = [
         (
             CoreError::Unauthorized,
@@ -96,14 +95,14 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
         ),
         (CoreError::Internal, 400, json!({"error":"请求失败"})),
         (
-            CoreError::TodoConflict("待办已变化，请刷新"),
+            CoreError::TodoConflict("待办已变化，请刷新".into()),
             409,
             json!({"error":"待办已变化，请刷新"}),
         ),
         (
             CoreError::Vault {
                 status: 404,
-                message: "密钥不存在",
+                message: "密钥不存在".into(),
                 code: None,
             },
             404,
@@ -112,7 +111,7 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
         (
             CoreError::Vault {
                 status: 409,
-                message: "密钥已变化",
+                message: "密钥已变化".into(),
                 code: Some("conflict"),
             },
             409,
@@ -121,7 +120,7 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
         (
             CoreError::Identity {
                 status: 503,
-                message: "邮件暂时无法发送，请稍后重试",
+                message: "邮件暂时无法发送，请稍后重试".into(),
                 code: None,
             },
             503,
@@ -130,7 +129,7 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
         (
             CoreError::Identity {
                 status: 503,
-                message: "服务正在重启",
+                message: "服务正在重启".into(),
                 code: Some("restart"),
             },
             503,
@@ -139,7 +138,7 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
         (
             CoreError::Identity {
                 status: 401,
-                message: "登录已失效",
+                message: "登录已失效".into(),
                 code: None,
             },
             401,
@@ -148,7 +147,7 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
         (
             CoreError::Legacy {
                 status: 410,
-                message: "「在电脑上打开」已下线，请使用远程终端并更新客户端",
+                message: "「在电脑上打开」已下线，请使用远程终端并更新客户端".into(),
                 code: Some("unsupported"),
             },
             410,
@@ -167,7 +166,7 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
         ),
     ];
     for (error, status, body) in cases {
-        let public = error.public(route);
+        let public = error.public();
         assert_eq!(public.status, status);
         assert_eq!(to_value(public)?, body);
     }
@@ -175,56 +174,47 @@ fn json_failure_paths_match_final_response_not_throw_site() -> serde_json::Resul
 }
 
 #[test]
-fn route_specific_overflow_errors() {
-    for (route, limit, status, message, code) in [
-        ("/api/attachments/archive", 8_390_656, 400, "请求过大", None),
+fn dynamic_copy_is_filtered_and_keeps_control_signals() {
+    let id = String::from("a-7");
+    for (error, status, message) in [
         (
-            "/api/feishu/stickers/create",
-            15_000_000,
+            CoreError::Cli {
+                code: CliErrorCode::Busy,
+                message: format!("handoff_start_unknown:{id}").into(),
+            },
+            409,
+            "handoff_start_unknown:a-7",
+        ),
+        (
+            CoreError::Cli {
+                code: CliErrorCode::Invalid,
+                message: "模型或推理强度不可用".into(),
+            },
             400,
-            "图片不能超过 10 MB",
-            None,
+            "模型或推理强度不可用",
         ),
         (
-            "/api/bots/avatars",
-            15_000_000,
+            CoreError::Vault {
+                status: 409,
+                code: Some("duplicate_scene"),
+                message: format!("已有同名场景 {id}").into(),
+            },
+            409,
+            "已有同名场景 a-7",
+        ),
+        (
+            CoreError::Legacy {
+                status: 400,
+                code: None,
+                message: format!("异常 token: {id}").into(),
+            },
             400,
-            "图片不能超过 10 MB",
-            None,
+            "请求失败，请稍后重试",
         ),
-        ("/api/groups/upload", 36_000_000, 400, "请求过大", None),
-        ("/api/attachments", 36_000_000, 400, "请求过大", None),
-        (
-            "/api/feishu/stickers/import",
-            36_000_000,
-            400,
-            "请求过大",
-            None,
-        ),
-        ("/api/secrets", 64_000, 413, "请求体过大", None),
-        ("/api/secret-requests/{id}", 64_000, 413, "请求体过大", None),
-        (
-            "/api/cli-agents/images",
-            26_214_400,
-            413,
-            "视频不能超过 25 MB",
-            Some("too_large"),
-        ),
-        (
-            "/api/cli-agents/attach",
-            8_388_608,
-            413,
-            "附件不能超过 8 MB",
-            Some("too_large"),
-        ),
-        ("/api/agents/input", 256_000, 400, "请求过大", None),
+        (CoreError::InputMismatch, 400, "同一消息 ID 的内容不同"),
+        (CoreError::Conflict, 409, "请求失败，请稍后重试"),
     ] {
-        let id = RouteId(route);
-        let public = CoreError::TooLarge.public(id);
-        assert_eq!(id.body_limit(), limit);
-        assert_eq!(
-            (public.status, public.message.as_str(), public.code),
-            (status, message, code)
-        );
+        let public = error.public();
+        assert_eq!((public.status, public.message.as_str()), (status, message));
     }
 }

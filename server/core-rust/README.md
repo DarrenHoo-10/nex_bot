@@ -1,6 +1,14 @@
 # Rust Core
 
-Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `core-service`。两者共用 `http/` 的 Axum 适配器，各自加载域路由。未挂载的 API 返回旧版 404。G 默认监听回环 8800，W 在 Unix 使用私有目录中的 `CORE_SERVICE_SOCKET`，Windows 开发使用回环 8801。
+Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `core-service`。两个进程共用 `http/` 的 Axum 适配器，分别加载状态、授权、存储与路由。
+
+| 入口 | Unix | Windows 开发 |
+|---|---|---|
+| G 公网 | `CORE_EDGE_ADDR`，默认 `127.0.0.1:8800` | 同左 |
+| G 内部 | `CORE_EDGE_INTERNAL_SOCKET` | `CORE_EDGE_INTERNAL_ADDR`，默认 `127.0.0.1:8802` |
+| W | `CORE_SERVICE_SOCKET` | `CORE_SERVICE_ADDR`，默认 `127.0.0.1:8801` |
+
+地址使用 IP 和端口，Windows 两个私有入口只允许回环。Unix 私有入口必须指定不同的绝对路径，父目录须为私有目录（如 0700）。启动持目录锁探测旧 socket，仅在连接明确被拒且设备号和 inode 仍相同时清理。已有监听器、符号链接或其他文件均阻止启动。
 
 ## 写入边界
 
@@ -20,24 +28,92 @@ Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `c
 
 ## 接入一个域
 
-G 与 W 分别持有 `EdgeState` 和 `WorkspaceState`。组合根用 `AppState::new(shutdown, config, store, auth)` 注入配置、时钟、每区独立的 `PgStore` 与受信的 `RequestAuth`。G 解析凭据，W 通过组 2 的 `GrantVerifier` 复验原始签名、目标 W、方法、路由模板、有效期、nonce、会话版本和撤销。没有配置这两个适配器时，两个入口都用 `AppState::locked` 拒绝受保护请求。禁止从客户端头直接构造 `WorkspaceContext`。
+G 的公网请求依次匹配各域 `ROUTES`、D02 `identity::PROXY_ROUTES`、未命中的 `/api/*` 鉴权与 404、D01 `public_assets::STATIC_ROUTES`。代理和静态层可分别注册通配路由。匹配后即归该处理器，即使返回 404 也不会换后端。G 的本机入口只装载 `INTERNAL_REGISTRY` 中各域的 `INTERNAL_ROUTES`。W 使用自身 `ROUTES`。组 2 负责实现代理、静态资源和实际签名授权，未接线时 `AppState::locked` 拒绝受保护请求。
+
+### 授权与请求号
+
+组合根用 `AppState::new(shutdown, config, store, auth)` 注入 `EdgeState` 或 `WorkspaceState`。`RequestAuth::authorize(route, parts, call)` 只能访问请求头、方法、URI 和扩展。G 丢弃外来 `x-request-id`，签发时从 `parts.extensions.get::<RequestId>()` 取新 UUID。W 的授权适配器取出原始信封和签名，调用 `verifier.check(SignedEnvelope { raw, signature }, parts.method.as_str(), route, call).await`。`route` 是本次匹配的 `RouteId`，信封内 `route` 为 `GET /api/things/{id}` 这样的“方法 空格 模板”。
+
+`GrantVerifier::verify(request, call)` 必须对 `request.signed.raw` 和 `request.signed.signature` 验签，再核对本地目标、nonce、撤销与实时权限。用目录事实调用 `request.grant(destination, principal, capabilities, cut_epoch, session)`。用户传 `Some(Session { id, version })`，设备、外部 Bot、无会话回调分别用 `Principal::Device`、`ExternalBot`、`Callback` 和 `None`。公共校验拒绝会话字段缺半、空 ID、版本不符或主体类型不符。成功后 `ctx.session()` 保留会话，W 的 `Extension<RequestId>` 与响应头沿用已验证的 `ctx.request_id()`。不得从客户端头直接构造上下文或写权。
+
+### 读、写与流式接口
+
+以下为 W 的注册示例，分别放在 D10、D25 对应域。读接口见 `core-service/src/domains/todos/mod.rs`。写入示例的 `SaveTodo`、`save_todo` 和流示例的 `serve_cli` 由域实现。
 
 ```rust
-use crate::http::Route;
-use axum::routing::{get, post};
+use crate::{WorkspaceState, http::{self, ApiError, Drain, LegacyJson, Route, StreamContext, Timeout, legacy}};
+use axum::{Extension, extract::{State, ws::WebSocketUpgrade}, response::Response, routing::{get, post}};
+use core_domain::access::{WorkspaceContext, WriteFence};
+use core_store::{Store, WriteTx};
+use core_wire::public::LegacyResponse;
 
 pub const ROUTES: &[Route] = &[
-    Route::new("/api/todos", || get(list)),
-    Route::new("/api/todos/save", || post(save)),
+    Route::new("/api/todos", Timeout::Normal, || get(list)),
+    Route::new("/api/todos/save", Timeout::Normal, || post(save))
+        .body_limit(256_000).errors(http::errors::api),
+    Route::new("/api/cli-agents/stream", Timeout::Stream, || get(stream))
+        .errors(http::errors::cli),
 ];
+
+async fn list(
+    State(state): State<WorkspaceState>,
+    Extension(ctx): Extension<WorkspaceContext>,
+) -> Result<Response, ApiError> {
+    let owner = core_domain::domains::todos::owner(&ctx)?;
+    let today = core_domain::domains::todos::today((state.config()?.now)())?;
+    let mut tx = state.store()?.read(&ctx).await?;
+    let items = tx.list_todos(owner, &today).await?;
+    Ok(legacy(LegacyResponse { status: 200, body: serde_json::json!({"items":items}) }))
+}
+
+async fn save(
+    State(state): State<WorkspaceState>,
+    Extension(ctx): Extension<WorkspaceContext>,
+    Extension(fence): Extension<WriteFence>,
+    input: LegacyJson<SaveTodo>,
+) -> Result<Response, ApiError> {
+    let owner = core_domain::domains::todos::owner(&ctx)?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let saved = tx.save_todo(owner, input.value).await?;
+    tx.notify_on_commit("todos");
+    tx.commit().await?;
+    Ok(legacy(LegacyResponse { status: 200, body: saved }))
+}
+
+async fn stream(
+    upgrade: WebSocketUpgrade,
+    Extension(ctx): Extension<WorkspaceContext>,
+    Extension(connection): Extension<StreamContext>,
+    Extension(drain): Extension<Drain>,
+) -> Response {
+    http::websocket(upgrade, connection.clone(), drain, move |socket| {
+        Box::pin(serve_cli(socket, ctx, connection))
+    })
+}
 ```
 
-- 未标注的路由先鉴权，非 GET/HEAD/OPTIONS 还要先得到有效写权。用 `.write()` 标记也需要写权的读方法。公开路由必须单独调用 `.public()`，不能和私有方法放在同一个声明。Webhook 仍需验签。
-- 参考 `core-service/src/domains/todos/mod.rs`。通过 `State(state): State<WorkspaceState>`、`Extension(ctx): Extension<WorkspaceContext>`、`Extension(fence): Extension<WriteFence>`、`Extension(call): Extension<Call>` 按需提取。处理器调用 `state.store()?.read(&ctx).await?` 或 `write(&ctx, &fence)`。D10 按旧版校验 local-owner，单次查询投影附件、日志、任务与遗忘，按上海日期补空日期。返回 `legacy(...)` 或 `ApiError`。
+### 每条路由的策略
+
+- `Route::new(path, timeout, methods)` 默认鉴权，非 GET/HEAD/OPTIONS 还需写权。`.write()` 让读方法也领取写权，`.authenticate_only()` 适用于已鉴权且不在本地写入的代理。`.public()` 明确跳过鉴权，独立声明，禁止混入私有方法。以正文为凭据的公开入口仍须在域内完成校验。
+- `Timeout::Normal` 首响应 90 秒，`Long` 330 秒（给 300 秒上游操作留余量），`Upload` 600 秒。这三类从 `Extension<Call>` 取期限。`Stream` 限握手或首响应 90 秒，只注入 `Extension<StreamContext>`。SSE 和 WS 循环内每次复验都重新调用 `connection.operation()` 得到 5 秒的 `Call`。停机或流关闭取消挂起操作，SSE 自动结束，WS 发送 Close，15 秒未排空则警告后正常退出。
+- 鉴权和跨站检查先于读体。旧版检查 JSON 类型的写接口显式加 `.csrf(http::Csrf::Json("无效的账号请求"))`，只拒绝跨站的接口用 `.csrf(http::Csrf::SameSite("无效的跨站请求"))`。按原接口填写 403 文案，英文通用错误可传空串。`LegacyJson<T>` 忽略 Content-Type，只接受 JSON 对象，保留 `value` 和 `raw`。Vault 的可选正文用 `VaultJson<T>`，空白按 `{}` 处理。路径和查询使用 `LegacyPath<T>`、`LegacyQuery<T>`。原始正文用 `BoundedBody`，先核对监视器或凭据，再 `body.read().await?`。GitHub 用原始字节验签。
+- `.body_limit(字节数)` 默认 256000，分块和原始流同样受限。`.errors(fn(CoreError) -> Response)` 默认 `http::errors::api`，可传本域函数。处理器用 `Result<Response, ApiError>` 和 `?`，显式响应（含纯文本）原样保留。`CoreError::InputMismatch` 返回 400，`Conflict` 返回 409。`CoreError::Cli { code, message }` 允许设备文案或空串，动态文案用 `.into()`，禁止传入诊断或凭据。
+
+| 旧接口 | 上限（字节） | `http::errors` 中的函数 |
+|---|---:|---|
+| 普通 / Bot 输入、会话输入、话题输入 | 256000 | `api`、`conversation_input`、`topic_input` |
+| 附件归档、群上传 / 附件 / 飞书贴纸导入 | 8390656、36000000 | `api` |
+| Bot 头像、飞书贴纸创建 | 15000000 | `image_upload` |
+| Vault | 64000 | `vault` |
+| CLI 操作、图片读取 | 256000 | `cli`、`cli_image` |
+| CLI 附件、媒体上传 | 8388608、26214400 | `cli_attachment`、`cli_media_upload` |
+| GitHub Webhook | 256000 | `github`，失败统一返回 `accepted: false` 和 `reason` |
+
+### 事务和任务
+
 - 仓库只在 core-store 内对 `PgTx<M: Send>` 添加读方法，对 `PgWrite` 添加写方法。查询用 `&mut *self.sql`，显式绑定 `self.context().wid()`。SQLx 错误经 `postgres::db_error` 脱敏。跨域传同一个 `&mut PgWrite`，由最外层依次 reserve_input、调用各域、complete_input、append_event（触发器已写则只读 cursor）、enqueue、commit、ACK。事务内不等网络。
 - `tx.notify_on_commit("todos")` 在提交成功后唤醒 `state.store()?.subscribe()` 的本进程订阅者。按 wid 过滤，通知丢失或滞后时重读数据库。跨进程副作用靠带稳定键的 outbox 和回执恢复。
 - 每域可声明 `&[http::jobs::Job]`，控制器用受信任务授权调用 `jobs::start(&state, &ctx, jobs)` 并持有返回的 JoinSet。写明 Owner、Every 或 Due、取消或限时排空。回调先执行 Recover 核对未决意图，再执行 Tick。Due 每次返回下一唤醒时间。控制器每 5 秒调用 `PgStore::renew`，失去本机授权或续约失败须取消 Permit 与流。每个任务在启动、唤醒和运行期间校验写权，不能派生无人监管的工作。
-- 90 秒只限制首响应。SSE 自动在停机时结束，WebSocket 用 `http::websocket(upgrade, call, drain, |socket| Box::pin(...))`，从 `Extension<http::Drain>` 取 drain，在关闭时发送 Close 并等待升级任务退出。长流内按会话重新授权，使用独立的操作期限。
 
 ## PostgreSQL 17
 

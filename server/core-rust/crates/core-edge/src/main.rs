@@ -1,15 +1,20 @@
-use core_edge::{http, router};
+use core_edge::{http, internal_router, router};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 8800)).await?;
+    let public = TcpListener::bind(http::listen_addr("CORE_EDGE_ADDR", 8800)?).await?;
+    #[cfg(unix)]
+    let (private, _socket) = http::private_socket::bind("CORE_EDGE_INTERNAL_SOCKET").await?;
+    #[cfg(not(unix))]
+    let private = http::local_listener("CORE_EDGE_INTERNAL_ADDR", 8802).await?;
+
     let shutdown = CancellationToken::new();
-    http::serve(
-        listener,
-        router(http::AppState::locked(shutdown.clone())),
-        shutdown,
-    )
-    .await
+    let state = http::AppState::locked(shutdown.clone());
+    tokio::try_join!(
+        http::serve(public, router(state.clone()), shutdown.clone()),
+        http::serve(private, internal_router(state), shutdown),
+    )?;
+    Ok(())
 }

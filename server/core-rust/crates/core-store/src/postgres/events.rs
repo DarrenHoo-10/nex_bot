@@ -49,7 +49,7 @@ impl<M: Send> ReadTx for PgTx<M> {
         .await
         .map_err(db_error)?;
         match row {
-            Some((stored, _, _, _)) if stored != hash.bytes() => Err(CoreError::Conflict),
+            Some((stored, _, _, _)) if stored != hash.bytes() => Err(CoreError::InputMismatch),
             Some((_, task_id, conversation_id, message_id)) => Ok(Some(InputReceipt {
                 task_id,
                 conversation_id,
@@ -83,8 +83,12 @@ impl<M: Send> ReadTx for PgTx<M> {
 impl WriteTx for PgWrite {
     async fn reserve_input(&mut self, key: InputKey, hash: RequestHash) -> Result<ReceiptState> {
         let (kind, id) = parts(&key)?;
-        if self.mode.pending.contains_key(&key) {
-            return Err(CoreError::Conflict);
+        if let Some(reserved) = self.mode.pending.get(&key) {
+            return Err(if *reserved != hash {
+                CoreError::InputMismatch
+            } else {
+                CoreError::Conflict
+            });
         }
         // Serialize missing keys too. Collisions only introduce contention;
         // the full key and digest are checked again in a fresh statement snapshot.

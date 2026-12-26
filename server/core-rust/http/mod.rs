@@ -1,7 +1,7 @@
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    extract::{DefaultBodyLimit, Request, State},
+    body::Body,
+    extract::{Request, State},
     http::{HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -10,7 +10,7 @@ use axum::{
 use core_domain::{CoreError, ports::Call};
 use core_wire::public::{LegacyResponse, PublicError, RouteId};
 use serde::Serialize;
-use std::{error::Error, io, time::Duration};
+use std::{io, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -18,31 +18,91 @@ use uuid::Uuid;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+pub mod errors;
+mod extract;
 pub mod jobs;
+#[cfg(unix)]
+pub mod private_socket;
+pub use extract::{BoundedBody, LegacyJson, LegacyPath, LegacyQuery, VaultJson};
 mod state;
 mod streams;
 pub use state::{AppState, Config, RequestAuth};
-pub use streams::{Drain, websocket};
+pub use streams::{Drain, StreamContext, websocket};
 
 #[derive(Clone, Copy)]
 enum Access {
     Protected,
+    AuthenticateOnly,
     Write,
     Public,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timeout {
+    Normal,
+    Long,
+    Upload,
+    Stream,
+}
+impl Timeout {
+    fn initial(self) -> Duration {
+        match self {
+            Self::Normal | Self::Stream => REQUEST_TIMEOUT,
+            // Allow the upstream 300 s timeout plus transport and cleanup.
+            Self::Long => Duration::from_secs(330),
+            Self::Upload => Duration::from_secs(600),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Csrf {
+    SameSite(&'static str),
+    Json(&'static str),
+}
+
+#[derive(Clone, Copy)]
 pub struct Route {
     path: &'static str,
     methods: fn() -> MethodRouter<AppState>,
     access: Access,
+    timeout: Timeout,
+    limit: usize,
+    csrf: Option<Csrf>,
+    render: fn(CoreError) -> Response,
 }
 impl Route {
-    pub const fn new(path: &'static str, methods: fn() -> MethodRouter<AppState>) -> Self {
+    pub const fn new(
+        path: &'static str,
+        timeout: Timeout,
+        methods: fn() -> MethodRouter<AppState>,
+    ) -> Self {
         Self {
             path,
             methods,
             access: Access::Protected,
+            timeout,
+            limit: 256_000,
+            csrf: None,
+            render: errors::api,
         }
+    }
+    pub const fn body_limit(mut self, bytes: usize) -> Self {
+        self.limit = bytes;
+        self
+    }
+    pub const fn errors(mut self, render: fn(CoreError) -> Response) -> Self {
+        self.render = render;
+        self
+    }
+    pub const fn csrf(mut self, policy: Csrf) -> Self {
+        self.csrf = Some(policy);
+        self
+    }
+    /// For authenticated forwarding or rejection without a local mutation.
+    pub const fn authenticate_only(mut self) -> Self {
+        self.access = Access::AuthenticateOnly;
+        self
     }
     pub const fn public(mut self) -> Self {
         self.access = Access::Public;
@@ -67,7 +127,7 @@ impl From<CoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        // The route layer supplies the template before rendering this error.
+        // Only this typed marker opts into the route renderer.
         let mut response = StatusCode::BAD_REQUEST.into_response();
         response.extensions_mut().insert(self.0);
         response
@@ -94,39 +154,42 @@ pub fn public_error(error: PublicError) -> Response {
     legacy(error.into())
 }
 
-async fn missing(uri: Uri) -> Response {
+pub(crate) async fn missing(uri: Uri) -> Response {
     if uri.path().starts_with("/api/") {
-        public_error(CoreError::NotFound.public(RouteId::UNKNOWN))
+        errors::api(CoreError::NotFound)
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
 }
 
 pub fn router(registry: &[&[Route]], state: AppState) -> Router {
+    with_request_ids(routes(registry, &state).fallback(missing))
+}
+
+pub(crate) fn routes(registry: &[&[Route]], state: &AppState) -> Router {
     let mut app = Router::new();
-    for route in registry.iter().flat_map(|routes| routes.iter()) {
-        let id = RouteId(route.path);
-        let methods = (route.methods)()
-            .route_layer(DefaultBodyLimit::max(id.body_limit()))
-            .route_layer(middleware::from_fn_with_state(
-                (id, route.access, state.clone()),
-                bounded,
-            ));
+    for &route in registry.iter().flat_map(|routes| routes.iter()) {
+        let methods = (route.methods)().layer(middleware::from_fn_with_state(
+            (route, state.clone()),
+            bounded,
+        ));
         app = app.route(route.path, methods);
     }
     app.method_not_allowed_fallback(missing)
-        .fallback(missing)
-        .layer(middleware::from_fn(request_id))
-        .with_state(state)
+        .with_state(state.clone())
+}
+
+pub(crate) fn with_request_ids(app: Router) -> Router {
+    app.layer(middleware::from_fn(request_id))
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response {
     let id = Uuid::new_v4();
-    let value = HeaderValue::from_str(&id.to_string());
     request.extensions_mut().insert(RequestId(id));
     request.headers_mut().remove("x-request-id");
     let mut response = next.run(request).await;
-    if let Ok(value) = value {
+    let RequestId(id) = response.extensions_mut().remove().unwrap_or(RequestId(id));
+    if let Ok(value) = HeaderValue::from_str(&id.to_string()) {
         response.headers_mut().insert("x-request-id", value);
     }
     response.headers_mut().insert(
@@ -137,122 +200,143 @@ async fn request_id(mut request: Request, next: Next) -> Response {
 }
 
 async fn bounded(
-    State((route, access, state)): State<(RouteId, Access, AppState)>,
-    mut request: Request,
+    State((route, state)): State<(Route, AppState)>,
+    request: Request,
     next: Next,
 ) -> Response {
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let cancel = state.shutdown.child_token();
-    let guard = cancel.clone().drop_guard();
     let call = Call {
-        deadline,
-        cancel: cancel.clone(),
+        deadline: Instant::now() + route.timeout.initial(),
+        cancel: state.shutdown.child_token(),
     };
-    request.extensions_mut().insert(call.clone());
-    request.extensions_mut().insert(route);
-    // Limit acquisition of the initial response only. Never buffer, re-encode
-    // or append an error to an already started upgrade, download or SSE stream.
-    match timeout_at(
-        deadline,
-        dispatch(route, access, &state, &call, request, next),
+    let guard = call.cancel.clone().drop_guard();
+    let mut verified_id = None;
+    let mut response = match timeout_at(
+        call.deadline,
+        dispatch(route, &state, &call, request, next, &mut verified_id),
     )
     .await
     {
-        Ok(response) => {
-            guard.disarm();
-            streams::close_sse(response, cancel)
+        Ok(Ok(mut response)) => {
+            if let Some(error) = response.extensions_mut().remove::<CoreError>() {
+                (route.render)(error)
+            } else {
+                guard.disarm();
+                streams::close_sse(response, call.cancel)
+            }
         }
-        Err(_) => public_error(CoreError::Timeout.public(route)),
+        Ok(Err(error)) => (route.render)(error),
+        Err(_) => (route.render)(CoreError::Timeout),
+    };
+    if let Some(id) = verified_id {
+        response.extensions_mut().insert(id);
     }
-}
-
-fn oversized(route: RouteId) -> Response {
-    if route.0.starts_with("/hooks/github/") {
-        return legacy(LegacyResponse {
-            status: 413,
-            body: serde_json::json!({"accepted":false, "reason":"payload too large"}),
-        });
-    }
-    public_error(CoreError::TooLarge.public(route))
+    response
 }
 
 async fn dispatch(
-    route: RouteId,
-    access: Access,
+    route: Route,
     state: &AppState,
     call: &Call,
     request: Request,
     next: Next,
-) -> Response {
-    let limit = route.body_limit();
+    verified_id: &mut Option<RequestId>,
+) -> core_domain::Result<Response> {
+    use axum::http::Method;
     let (mut parts, body) = request.into_parts();
-    if let Some(size) = parts.headers.get(header::CONTENT_LENGTH) {
-        match size.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
-            Some(n) if n > limit as u64 => return oversized(route),
-            None => return public_error(CoreError::Invalid.public(route)),
-            _ => {}
+    let id = RouteId(route.path);
+    let mutating = !matches!(parts.method, Method::GET | Method::HEAD);
+    let context = if matches!(route.access, Access::Public) {
+        None
+    } else {
+        let ctx = state.authorize(id, &parts, call).await?;
+        if crate::OWNER == jobs::Owner::Workspace {
+            let trusted = RequestId(ctx.request_id());
+            parts.extensions.insert(trusted);
+            *verified_id = Some(trusted);
+        }
+        Some(ctx)
+    };
+    if mutating && let Some(policy) = route.csrf {
+        let cross_site = parts
+            .headers
+            .get_all("sec-fetch-site")
+            .iter()
+            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"cross-site"));
+        let json = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+        if cross_site || (matches!(policy, Csrf::Json(_)) && !json) {
+            let (Csrf::Json(message) | Csrf::SameSite(message)) = policy;
+            return Err(CoreError::Legacy {
+                status: 403,
+                message: message.into(),
+                code: None,
+            });
         }
     }
-    // Also enforce the cap on chunked requests. Replay exactly the signed bytes.
-    let bytes = match to_bytes(body, limit).await {
-        Ok(bytes) => bytes,
-        Err(error)
-            if error
-                .source()
-                .is_some_and(|e| e.is::<http_body_util::LengthLimitError>()) =>
+    if let Some(ctx) = context {
+        if matches!(route.access, Access::Write)
+            || (matches!(route.access, Access::Protected)
+                && mutating
+                && parts.method != Method::OPTIONS)
         {
-            return oversized(route);
-        }
-        Err(_) => return public_error(CoreError::Invalid.public(route)),
-    };
-    if !matches!(access, Access::Public) {
-        let ctx = match state.authorize(route, &parts, &bytes, call).await {
-            Ok(ctx) => ctx,
-            Err(error) => return public_error(error.public(route)),
-        };
-        if matches!(access, Access::Write)
-            || !matches!(
-                parts.method,
-                axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-            )
-        {
-            let claim = async { ctx.claim(state.store()?, call).await };
-            match claim.await {
-                Ok(fence) => {
-                    parts.extensions.insert(fence);
-                }
-                Err(error) => return public_error(error.public(route)),
-            }
+            parts
+                .extensions
+                .insert(ctx.claim(state.store()?, call).await?);
         }
         parts.extensions.insert(ctx);
     }
-    let mut response = next
-        .run(Request::from_parts(parts, Body::from(bytes)))
-        .await;
-    if let Some(error) = response.extensions_mut().remove::<CoreError>() {
-        return public_error(error.public(route));
+    if route.timeout == Timeout::Stream {
+        parts
+            .extensions
+            .insert(StreamContext::new(call.cancel.clone()));
+    } else {
+        parts.extensions.insert(call.clone());
     }
-    // Axum extractor errors can echo request data. Only intentional legacy
-    // responses keep their own code (including the CLI translation 422).
-    if response.status().is_client_error() || response.status().is_server_error() {
-        let plain = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"));
-        if plain {
-            return match response.status() {
-                StatusCode::PAYLOAD_TOO_LARGE => oversized(route),
-                status if status.is_server_error() => {
-                    public_error(CoreError::Internal.public(route))
-                }
-                StatusCode::UNPROCESSABLE_ENTITY
-                | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                | StatusCode::BAD_REQUEST => public_error(CoreError::Invalid.public(route)),
-                _ => response,
-            };
-        }
+    parts.extensions.insert(id);
+    parts.extensions.insert(extract::BodyLimit(route.limit));
+    // Enforce the same cap for streaming proxies and buffered extractors.
+    // Limited checks each frame lazily, without polling the body here.
+    let body = Body::new(http_body_util::Limited::new(body, route.limit));
+    Ok(next.run(Request::from_parts(parts, body)).await)
+}
+
+pub fn listen_addr(variable: &'static str, default_port: u16) -> io::Result<std::net::SocketAddr> {
+    parse_addr(variable, default_port, std::env::var(variable))
+}
+
+fn parse_addr(
+    variable: &'static str,
+    default_port: u16,
+    configured: Result<String, std::env::VarError>,
+) -> io::Result<std::net::SocketAddr> {
+    match configured {
+        Ok(addr) => addr
+            .parse()
+            .map_err(|_| io::Error::other(format!("invalid {variable}"))),
+        Err(std::env::VarError::NotPresent) => Ok(([127, 0, 0, 1], default_port).into()),
+        Err(_) => Err(io::Error::other(format!("invalid {variable}"))),
     }
-    response
+}
+
+#[cfg(not(unix))]
+pub async fn local_listener(
+    variable: &'static str,
+    port: u16,
+) -> io::Result<tokio::net::TcpListener> {
+    let addr = listen_addr(variable, port)?;
+    bind_loopback(addr).await
+}
+
+#[cfg(not(unix))]
+async fn bind_loopback(addr: std::net::SocketAddr) -> io::Result<tokio::net::TcpListener> {
+    if !addr.ip().is_loopback() {
+        return Err(io::Error::other(
+            "private listener requires a loopback address",
+        ));
+    }
+    tokio::net::TcpListener::bind(addr).await
 }
 
 pub async fn serve<L>(listener: L, router: Router, shutdown: CancellationToken) -> io::Result<()>
@@ -266,19 +350,34 @@ where
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();
     tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => { result?; shutdown.cancel(); return timeout(DRAIN_TIMEOUT,drain.recv()).await.map(|_|()).map_err(|_|io::ErrorKind::TimedOut.into()); },
-        result = stop_signal() => result?,
-        () = shutdown.cancelled() => {}
-    }
+    let completed = tokio::select! {
+        result = &mut server => Some(result),
+        result = stop_signal() => { result?; None },
+        () = shutdown.cancelled() => None,
+    };
     shutdown.cancel();
-    timeout(DRAIN_TIMEOUT, async {
-        server.await?;
+    drain_until_timeout(async {
+        match completed {
+            Some(result) => result?,
+            None => server.await?,
+        }
         drain.recv().await;
         Ok(())
     })
     .await
-    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+async fn drain_until_timeout(work: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    match timeout(DRAIN_TIMEOUT, work).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!(
+                "WARN: HTTP shutdown drain timed out after {}s",
+                DRAIN_TIMEOUT.as_secs()
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn stop_signal() -> io::Result<()> {

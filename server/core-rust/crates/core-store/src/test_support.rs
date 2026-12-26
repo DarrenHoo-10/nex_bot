@@ -125,7 +125,7 @@ impl ReadTx for MemoryRead {
 
     async fn receipt(&mut self, key: &InputKey, hash: RequestHash) -> Result<Option<InputReceipt>> {
         match self.snapshot.receipts.get(key) {
-            Some((existing, _)) if *existing != hash => Err(CoreError::Conflict),
+            Some((existing, _)) if *existing != hash => Err(CoreError::InputMismatch),
             Some((_, receipt)) => Ok(Some(receipt.clone())),
             None => Ok(None),
         }
@@ -156,8 +156,12 @@ impl WriteTx for MemoryWrite {
         if let Some(receipt) = self.receipt(&key, hash).await? {
             return Ok(ReceiptState::Replay(receipt));
         }
-        if self.pending.contains_key(&key) {
-            return Err(CoreError::Conflict);
+        if let Some(reserved) = self.pending.get(&key) {
+            return Err(if *reserved != hash {
+                CoreError::InputMismatch
+            } else {
+                CoreError::Conflict
+            });
         }
         self.pending.insert(key, hash);
         Ok(ReceiptState::Reserved)

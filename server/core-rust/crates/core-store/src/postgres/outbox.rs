@@ -53,7 +53,7 @@ impl PgWrite {
         .fetch_optional(&mut *self.sql)
         .await
         .map_err(db_error)?;
-        original.map(Some).ok_or(CoreError::Conflict)
+        original.map(Some).ok_or(CoreError::InputMismatch)
     }
 
     pub async fn recover_effects(&mut self) -> Result<u64> {
