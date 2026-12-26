@@ -47,6 +47,22 @@ function make(file: string, engine: "claude" | "codex" | "agy", extra: Partial<T
 }
 
 describe("TranscriptReader initial page", () => {
+  it("serializes immediate polls behind startup without replaying a v1 Codex history", async () => {
+    const file = path.join(dir, "rollout.jsonl");
+    const line = (id: string) => JSON.stringify({
+      timestamp: "2026-12-26T12:02:11.506Z", type: "event_msg",
+      payload: { type: "task_complete", turn_id: id, error: { message: "failed to load workspace requirements: invalid data" } },
+    }) + "\n";
+    writeFileSync(file, line("history"));
+    const { reader, items } = make(file, "codex", { chunkBytes: 64 });
+    const [page] = await Promise.all([reader.start(), reader.poll(), reader.poll()]);
+    expect(page.items.map(item => item.id)).toEqual(["history:codex-turn-error", "history:ended"]);
+    expect(items).toEqual([]);
+    appendFileSync(file, line("fresh"));
+    await reader.poll();
+    expect(items.flat().map(item => item.id)).toEqual(["fresh:codex-turn-error", "fresh:ended"]);
+  });
+
   it("resolves an AGY step cursor with a fresh reader and shows only the wrapped user request", async () => {
     const file = path.join(dir, "steps.jsonl");
     const content = "<USER_REQUEST>hi，测试一下新建会话</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>model</USER_SETTINGS_CHANGE>";
@@ -537,5 +553,35 @@ describe("TranscriptReader Codex", () => {
     expect(resets).toHaveLength(1);
     expect(items).toHaveLength(0);
     expect(resets[0].items.some((item) => item.kind === "user" && item.text === "again")).toBe(true);
+  });
+
+  it("seeks <segment>:<offset>:codex-turn-error directly during cold paging when turn_id is absent", async () => {
+    const file = path.join(dir, "cold-codex.jsonl");
+    const firstLine = JSON.stringify({
+      timestamp: "2026-11-15T10:00:00.000Z",
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "before failure" }] },
+    }) + "\n";
+    const secondLine = JSON.stringify({
+      timestamp: "2026-11-15T10:00:01.000Z",
+      type: "event_msg",
+      payload: {
+        type: "task_complete",
+        last_agent_message: null,
+        error: { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" },
+      },
+    }) + "\n";
+    writeFileSync(file, firstLine + secondLine);
+    const warm = make(file, "codex").reader;
+    const newest = await warm.page({ limit: 2 });
+    expect(newest.items).toMatchObject([
+      { kind: "notice", id: `cold-codex:${Buffer.byteLength(firstLine)}:codex-turn-error`, level: "error", text: "Codex 无法加载工作区要求" },
+      { kind: "turn", id: `cold-codex:${Buffer.byteLength(firstLine)}`, phase: "ended" },
+    ]);
+    // A brand-new cold reader has an empty id cache and must still seek directly by offset.
+    const cold = make(file, "codex").reader;
+    const older = await cold.page({ before: newest.items[0].id, limit: 10 });
+    expect(older.more).toBe(false);
+    expect(older.items).toMatchObject([{ kind: "user", text: "before failure" }]);
   });
 });

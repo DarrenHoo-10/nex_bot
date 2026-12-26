@@ -72,12 +72,12 @@ interface ItemRow {
   type?: string;
 }
 
-function makeHistory(n: number, threadId: string, turns: Array<{ id: string; status: string; startedAt: number; completedAt: number | null }>, items: ItemRow[], itemClock = NOW): void {
+function makeHistory(n: number, threadId: string, turns: Array<{ id: string; status: string; startedAt: number; completedAt: number | null; errorJson?: string | null }>, items: ItemRow[], itemClock = NOW): void {
   const db = new DatabaseSync(path.join(home, `thread_history_${n}.sqlite`));
   db.exec("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, error_json TEXT, started_at INTEGER, completed_at INTEGER, rollout_end_ordinal INTEGER)");
   db.exec("CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT, updated_at_ordinal INTEGER)");
-  const turnInsert = db.prepare("INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?)");
-  turns.forEach((turn, index) => turnInsert.run(threadId, turn.id, index, turn.status, turn.startedAt, turn.completedAt));
+  const turnInsert = db.prepare("INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, error_json, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+  turns.forEach((turn, index) => turnInsert.run(threadId, turn.id, index, turn.status, turn.errorJson ?? null, turn.startedAt, turn.completedAt));
   const itemInsert = db.prepare("INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
   for (const item of items) itemInsert.run(threadId, item.turn, item.id, item.ordinal, itemClock - 5000 + item.ordinal, JSON.stringify(item.json), item.type ?? null, item.ordinal);
   db.close();
@@ -227,6 +227,45 @@ describe("CodexAppDb.scan", () => {
 });
 
 describe("CodexAppDb.page", () => {
+  it("retains a failure immediately before its native turn boundary across pages", async () => {
+    makeHistory(1, ID, [{ id: "t", status: "failed", startedAt: NOW - 1000, completedAt: NOW }], []);
+    const db = new CodexAppDb(home, { exclude });
+    const page = await db.page(ID, { limit: 2 });
+    expect(page.items).toMatchObject([
+      { kind: "notice", level: "error", text: "Codex 执行失败" }, { kind: "turn", phase: "ended" },
+    ]);
+    expect((await db.page(ID, { before: page.items[0].id })).items).toMatchObject([{ kind: "turn", phase: "started" }]);
+  });
+
+  it("shows failure for completed turns with valid error_json while ignoring empty error_json", async () => {
+    makeHistory(1, ID, [
+      { id: "t-ok-empty", status: "completed", startedAt: NOW - 4000, completedAt: NOW - 3500, errorJson: "{}" },
+      { id: "t-ok-null", status: "completed", startedAt: NOW - 3000, completedAt: NOW - 2500, errorJson: "null" },
+      {
+        id: "t-completed-err",
+        status: "completed",
+        startedAt: NOW - 2000,
+        completedAt: NOW - 1500,
+        errorJson: JSON.stringify({ message: "failed to load workspace requirements: invalid data", codex_error_info: "other" }),
+      },
+      { id: "t-failed-empty", status: "failed", startedAt: NOW - 1000, completedAt: NOW - 500, errorJson: "{}" },
+    ], []);
+    const db = new CodexAppDb(home, { exclude });
+    const all = await db.page(ID, { limit: 20 });
+    expect(all.items).toMatchObject([
+      { kind: "turn", id: "t-ok-empty:started", phase: "started" },
+      { kind: "turn", id: "t-ok-empty:ended", phase: "ended" },
+      { kind: "turn", id: "t-ok-null:started", phase: "started" },
+      { kind: "turn", id: "t-ok-null:ended", phase: "ended" },
+      { kind: "turn", id: "t-completed-err:started", phase: "started" },
+      { kind: "notice", id: "t-completed-err:codex-turn-error", level: "error", text: "Codex 无法加载工作区要求" },
+      { kind: "turn", id: "t-completed-err:ended", phase: "ended" },
+      { kind: "turn", id: "t-failed-empty:started", phase: "started" },
+      { kind: "notice", id: "t-failed-empty:codex-turn-error", level: "error", text: "Codex 执行失败" },
+      { kind: "turn", id: "t-failed-empty:ended", phase: "ended" },
+    ]);
+  });
+
   it("seeks within a long turn without renumbering items that share a rollout ordinal", async () => {
     const rows = Array.from({ length: 512 }, (_, index) => ({
       turn: "long", id: `step-${String(index).padStart(4, "0")}`, ordinal: Math.floor(index / 2),

@@ -2180,7 +2180,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_stop", command: "stop", description: "停止指定工人（仅主会话可用）。",
+    name: "nex_stop", command: "stop", description: "主会话停止指定工人。停止已完成的工人可释放名额并保留结果和历史，自动审查请等验收后再释放。",
     inputSchema: {
       type: "object",
       properties: { worker: { type: "string" }, reason: { type: "string" } },

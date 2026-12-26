@@ -20,6 +20,7 @@ import {
   isCliEffort,
   isCliEngine,
   isCliModel,
+  isExternalCliSession,
   isSafeCliArg,
   parseCliKey,
   utf8ByteLength,
@@ -43,6 +44,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import {
   DEFAULT_TEAM_SETTINGS,
+  MAX_TEAM_WORKERS,
   buildTeamReportBrief,
   buildTeamTaskBrief,
   extractTeamBlockerInfo,
@@ -52,6 +54,7 @@ import {
   isWorkerVisible,
   parseTeamSettings,
   teamReviewView,
+  teamWorkerLimit,
   type CliTeamCardKind,
   type CliTeamDeviceConfig,
   type CliTeamFinding,
@@ -64,6 +67,7 @@ import {
   type CliTeamWorkerStatus,
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
+import { projectConversation } from "../cli-conversation.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { cwdKey } from "./bot-links.ts";
 import { classifyError } from "./supervisor.ts";
@@ -121,7 +125,30 @@ export interface TeamSchedulerTuning {
 }
 
 const DEFAULT_MAX_PENDING_PER_RECIPIENT = 10;
+
+// A pull can mark mail read before submit returns its outbox ID. The send
+// request and outbox are created atomically, so both lookups use primary keys.
+// Check the same candidates on startup, on delivery scans and on late replies.
+const MAIL_NEEDS_RECONCILIATION = `(
+  m.status='queued'
+  OR (m.status='held' AND m.hold_reason='uncertain' AND m.outbox_id IS NOT NULL)
+  OR (m.status='read' AND (m.hold_reason IS NULL OR m.hold_reason='uncertain')
+    AND (m.outbox_id IS NOT NULL OR m.delivery_request_id IS NOT NULL)
+    AND EXISTS (
+      SELECT 1 FROM cli_agent_outbox o
+      JOIN cli_agent_workbench b ON b.id=o.workbench_id AND b.deleted_at IS NULL AND b.session_key=o.session_key
+      WHERE o.id=COALESCE(m.outbox_id, (
+        SELECT outbox_id FROM cli_agent_send_requests WHERE request_id=m.delivery_request_id
+      ))
+      AND (o.request_id LIKE 'team-mail:%' OR o.request_id LIKE 'team-steer:%')
+      AND (o.status IN ('pending','claimed','uncertain','failed')
+        OR m.delivered_at IS NULL OR m.hold_reason='uncertain')
+    ))
+)`;
+
 const STRUCTURED_MAX_BYTES = 8 * 1024;
+// Allow the transcript and late op reply to catch up after a witnessed turn end.
+const STEER_RECEIPT_GRACE_MS = 30_000;
 const PULL_MAX_BYTES = 8 * 1024;
 const STATUS_POLL_WINDOW_MS = 15_000;
 const STATUS_POLL_WARN_COUNT = 3;
@@ -292,6 +319,16 @@ function asRec(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+const WORKER_LIMIT_HIT = "已达到单次协作工人上限";
+const REVIEW_LIMIT_HIT = "自动审查需要两个工人名额";
+
+function workerLimitError(limit: number, occupied: number, review: boolean): string | undefined {
+  const remaining = Math.max(0, limit - occupied);
+  if (remaining >= (review ? 2 : 1)) return;
+  return review ? `${REVIEW_LIMIT_HIT}（实现者和审查者各一个），当前剩余 ${remaining} 个`
+    : `${WORKER_LIMIT_HIT}（${limit} 个）`;
+}
+
 function asStr(value: unknown, max = 32_000): string {
   return typeof value === "string" ? value.slice(0, max) : "";
 }
@@ -400,6 +437,7 @@ export class CliAgentTeamScheduler {
   private readonly workerGit = new Map<string, { at: number; changes?: CliTeamWorkerStats["changes"]; unavailable?: boolean }>();
   private readonly advancing = new Set<string>();
   private readonly delivering = new Set<string>();
+  private readonly redeliver = new Set<string>();
   /** Active in-memory mutating `cli.team.call` keys (`callerKey\0command\0requestId`) protected from re-entrant `recover()`. */
   private readonly activeCallReceipts = new Set<string>();
   /** Active in-memory `launchTask` dispatch IDs protected from re-entrant `recover()`. */
@@ -466,6 +504,7 @@ export class CliAgentTeamScheduler {
     this.deliveryTimers.clear();
     this.pushRouteBroken.clear();
     this.leadUnavailable.clear();
+    this.redeliver.clear();
     this.activeCallReceipts.clear();
     this.activeLaunchingDispatches.clear();
     for (const entry of this.leadHeldApprovals.values()) {
@@ -544,38 +583,229 @@ export class CliAgentTeamScheduler {
     return false;
   }
 
-  private findOutboxForTeamMail(mail: Row, outboxSnapshots: Map<string, Row>): Row | undefined {
+  private isTeamOutboxForMail(outbox: Row, mail: Row, expectedSessionKey?: string | null): boolean {
+    if (expectedSessionKey && String(outbox.session_key) !== expectedSessionKey) return false;
+    if (mail.delivery_request_id && outbox.request_id !== mail.delivery_request_id) return false;
+    const expectedActor = `team:${String(mail.run_id)}:${mail.recipient === "lead" ? "lead" : "worker"}`;
+    return this.decryptJson<{ actor?: string }>(outbox.body)?.actor === expectedActor;
+  }
+
+  private resolveMailSessionKey(mail: Row): string | null {
+    const runId = String(mail.run_id);
+    const recipient = String(mail.recipient);
+    if (recipient === "lead") {
+      const run = this.store.get("SELECT lead_key FROM cli_team_runs WHERE id=?", runId);
+      return run?.lead_key ? String(run.lead_key) : null;
+    }
+    if (recipient.startsWith("worker:")) {
+      const workerId = recipient.slice("worker:".length);
+      const worker = this.store.get("SELECT session_key FROM cli_team_workers WHERE id=? AND run_id=?", workerId, runId);
+      return worker?.session_key ? String(worker.session_key) : null;
+    }
+    return null;
+  }
+
+  private findOutboxForTeamMail(mail: Row, outboxSnapshots: Map<string, Row>, expectedSessionKey?: string | null): Row | undefined {
     const mailId = String(mail.id);
-    const outboxId = mail.outbox_id ? String(mail.outbox_id) : "";
+    const boundId = mail.outbox_id ?? (mail.delivery_request_id
+      ? this.store.get("SELECT outbox_id FROM cli_agent_send_requests WHERE request_id=?", mail.delivery_request_id)?.outbox_id
+      : null);
+    const outboxId = boundId ? String(boundId) : "";
+    const selectCols = "o.id, o.session_key, o.workbench_id, o.status, o.error_code, o.op_id, o.version, o.updated_at, o.body, o.delivery, o.request_id";
     if (outboxId) {
-      const cached = outboxSnapshots.get(outboxId);
-      if (cached) return cached;
-      const byId = this.store.get(
-        "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE id=?",
-        outboxId,
-      );
-      if (byId) {
-        outboxSnapshots.set(String(byId.id), byId);
-        return byId;
+      let byId = outboxSnapshots.get(outboxId);
+      if (!byId) {
+        byId = this.store.get(
+          `SELECT ${selectCols} FROM cli_agent_outbox o
+           JOIN cli_agent_workbench b ON b.id = o.workbench_id AND b.deleted_at IS NULL
+           WHERE o.id=?`,
+          outboxId,
+        );
+        if (byId) outboxSnapshots.set(String(byId.id), byId);
       }
+      if (byId && this.isTeamOutboxForMail(byId, mail, expectedSessionKey)) return byId;
+      return undefined;
     }
     const deliveryReqId = mail.delivery_request_id ? String(mail.delivery_request_id) : null;
-    const byReq = deliveryReqId
-      ? this.store.get(
-          "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE request_id=? ORDER BY created_at DESC LIMIT 1",
+    const candidates = deliveryReqId
+      ? this.store.all(
+          `SELECT ${selectCols} FROM cli_agent_outbox o
+           JOIN cli_agent_workbench b ON b.id = o.workbench_id AND b.deleted_at IS NULL
+           WHERE o.request_id=? ORDER BY o.created_at DESC LIMIT 5`,
           deliveryReqId,
         )
-      : this.store.get(
-          "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE request_id=? OR request_id LIKE ? ORDER BY created_at DESC LIMIT 1",
+      : this.store.all(
+          `SELECT ${selectCols} FROM cli_agent_outbox o
+           JOIN cli_agent_workbench b ON b.id = o.workbench_id AND b.deleted_at IS NULL
+           WHERE o.request_id=? OR o.request_id LIKE ? ORDER BY o.created_at DESC LIMIT 5`,
           `team-mail:${mailId}`,
           `team-mail:${mailId}+%`,
         );
+    const byReq = candidates.find((row) => this.isTeamOutboxForMail(row, mail, expectedSessionKey));
     if (byReq) {
       const idKey = String(byReq.id);
       if (!outboxSnapshots.has(idKey)) outboxSnapshots.set(idKey, byReq);
       return outboxSnapshots.get(idKey);
     }
     return undefined;
+  }
+
+  private notifyLeadSteerFailedOnce(mail: Row, errCode: string): void {
+    const runId = String(mail.run_id);
+    const mailId = String(mail.id);
+    const recipient = String(mail.recipient);
+    if (!recipient.startsWith("worker:")) return;
+    const run = this.store.get("SELECT status FROM cli_team_runs WHERE id=?", runId);
+    if (!run || run.status !== "active") return;
+    if (this.store.get("SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND type='notice' AND reply_to=? LIMIT 1", runId, mailId)) {
+      return;
+    }
+    const workerId = recipient.slice("worker:".length);
+    const worker = this.store.get("SELECT name FROM cli_team_workers WHERE id=? AND run_id=?", workerId, runId);
+    const workerName = worker?.name ? String(worker.name) : "工人";
+    const reason = this.describeSteerError(null, errCode);
+    this.enqueueMail({
+      runId,
+      sender: "nex",
+      recipient: "lead",
+      type: "notice",
+      replyTo: mailId,
+      subject: `${workerName} 直接引导未送达`,
+      body: `向 ${workerName} 发送的直接引导未送达（${reason}），未自动重发。`,
+      payload: { workerName, mailId },
+    });
+  }
+
+  /** Reconciles a `read` team mail that is still bound to a team outbox entry (e.g. pulled via inbox/task
+   * or marked read by legacy report cleanup). Preserves real pull `delivered_at`, never fakes delivery on
+   * cleanup-read rows, withdraws settled failed/unsent team outbox rows, and never resends. */
+  private reconcileReadMailWithOutbox(
+    mail: Row,
+    outbox: Row,
+    sessionKey: string,
+    ts: number,
+    withdrawnOutboxIds: Set<string>,
+    options: { notifyActiveLead: boolean },
+  ): { changed: boolean; stillPending: boolean } {
+    const mailId = String(mail.id);
+    const runId = String(mail.run_id);
+    const resolvedOutboxId = String(outbox.id);
+    const status = String(outbox.status);
+    const alreadyDelivered = mail.delivered_at !== null;
+    const isSteer = this.isStrictSteerMail(mail);
+
+    if (status === "sent" || status === "confirmed") {
+      const res = this.store.run(
+        `UPDATE cli_team_mail
+         SET hold_reason=NULL, outbox_id=?, delivered_at=COALESCE(delivered_at, ?)
+         WHERE id=? AND status='read' AND (delivered_at IS NULL OR hold_reason='uncertain' OR outbox_id IS NULL)`,
+        resolvedOutboxId,
+        Number(outbox.updated_at) || ts,
+        mailId,
+      );
+      const clearedPause = Boolean(sessionKey && this.workbench.clearTeamPause(sessionKey, "uncertain"));
+      return { changed: Number(res.changes) > 0 || clearedPause, stillPending: false };
+    }
+
+    if (status === "withdrawn") {
+      const nextHold = alreadyDelivered ? null : "withdrawn";
+      const res = this.store.run(
+        `UPDATE cli_team_mail
+         SET hold_reason=?, outbox_id=NULL
+         WHERE id=? AND status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')`,
+        nextHold,
+        mailId,
+      );
+      return { changed: Number(res.changes) > 0, stillPending: false };
+    }
+
+    if (status === "failed") {
+      const errCode = String(outbox.error_code ?? "failed");
+      const withdrewNow = !withdrawnOutboxIds.has(resolvedOutboxId);
+      if (withdrewNow) {
+        withdrawnOutboxIds.add(resolvedOutboxId);
+        this.withdrawFailedOutboxAndClearPause(sessionKey, resolvedOutboxId);
+      }
+      const nextHold = alreadyDelivered ? null : errCode;
+      const res = this.store.run(
+        `UPDATE cli_team_mail
+         SET hold_reason=?, outbox_id=NULL
+         WHERE id=? AND status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')`,
+        nextHold,
+        mailId,
+      );
+      if (isSteer && !alreadyDelivered && options.notifyActiveLead) {
+        this.notifyLeadSteerFailedOnce(mail, errCode);
+      }
+      return { changed: Number(res.changes) > 0 || withdrewNow, stillPending: false };
+    }
+
+    if (status === "pending") {
+      if (!outbox.op_id) {
+        const hasUnreadSibling = !isSteer && Boolean(this.store.get(
+          `SELECT 1 FROM cli_team_mail
+           WHERE run_id=? AND id<>? AND status IN ('queued','pending')
+             AND (outbox_id=? OR (outbox_id IS NULL AND delivery_request_id=?))
+           LIMIT 1`,
+          runId,
+          mailId,
+          resolvedOutboxId,
+          String(outbox.request_id),
+        ));
+        if (!hasUnreadSibling) {
+          const withdrewNow = !withdrawnOutboxIds.has(resolvedOutboxId);
+          if (withdrewNow) {
+            try {
+              this.workbench.withdrawEntry({ entryId: resolvedOutboxId, expectedVersion: Number(outbox.version) });
+              withdrawnOutboxIds.add(resolvedOutboxId);
+            } catch {
+              return { changed: false, stillPending: true };
+            }
+          }
+          const nextHold = alreadyDelivered ? null : "withdrawn";
+          const res = this.store.run(
+            `UPDATE cli_team_mail
+             SET hold_reason=?, outbox_id=NULL
+             WHERE id=? AND status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')`,
+            nextHold,
+            mailId,
+          );
+          return { changed: Number(res.changes) > 0 || withdrewNow, stillPending: false };
+        }
+        return { changed: false, stillPending: false };
+      }
+      const nextHold = isSteer && !alreadyDelivered ? "uncertain" : mail.hold_reason;
+      const res = this.store.run(
+        `UPDATE cli_team_mail
+         SET hold_reason=?, outbox_id=?
+         WHERE id=? AND status='read' AND (outbox_id IS NULL OR (hold_reason IS NULL AND ? IS NOT NULL))`,
+        nextHold,
+        resolvedOutboxId,
+        mailId,
+        nextHold,
+      );
+      return { changed: Number(res.changes) > 0, stillPending: true };
+    }
+
+    if (status === "uncertain") {
+      // A pull proves the worker read the mail, but the outstanding operation
+      // still owns its pause until the outbox settles.
+      const res = this.store.run(
+        `UPDATE cli_team_mail
+         SET hold_reason='uncertain', outbox_id=?
+         WHERE id=? AND status='read' AND (outbox_id IS NULL OR hold_reason IS NULL)`,
+        resolvedOutboxId,
+        mailId,
+      );
+      return { changed: Number(res.changes) > 0, stillPending: ts - Number(mail.created_at) < this.maxHoldMs };
+    }
+
+    const res = this.store.run(
+      "UPDATE cli_team_mail SET outbox_id=? WHERE id=? AND status='read' AND outbox_id IS NULL",
+      resolvedOutboxId,
+      mailId,
+    );
+    return { changed: Number(res.changes) > 0, stillPending: true };
   }
 
   /** Reconciles a queued/uncertain team mail whose backing outbox row is missing.
@@ -755,18 +985,22 @@ export class CliAgentTeamScheduler {
     // Reconcile any previously `unknown` (or stopped-without-session-key) dispatches whose `start_op_id` already settled.
     this.reconcileUnknownDispatches();
 
-    // 2. Reconcile mails left in `queued` (or held as `uncertain`) against `cli_agent_outbox` so none are stuck, prematurely delivered, or double-sent.
+    // 2. Reconcile mails left in `queued`, `held/uncertain`, or `read` while still bound to a team outbox entry
+    //    so none are stuck, prematurely delivered, blocking pause recovery, or double-sent.
     const queuedMails = this.store.all(
-      "SELECT * FROM cli_team_mail WHERE status='queued' OR (status='held' AND hold_reason='uncertain' AND outbox_id IS NOT NULL)",
+      `SELECT m.* FROM cli_team_mail m JOIN cli_team_runs r ON r.id=m.run_id
+       WHERE (m.status!='read' OR r.status IN ('active','paused')) AND ${MAIL_NEEDS_RECONCILIATION}
+       ORDER BY m.seq ASC`,
     );
     const outboxSnapshots = new Map<string, Row>();
     const refreshedOutboxIds = new Set<string>();
     const withdrawnOutboxIds = new Set<string>();
     for (const mail of queuedMails) {
       const mailId = String(mail.id);
-      const outbox = this.findOutboxForTeamMail(mail, outboxSnapshots);
+      const expectedKey = this.resolveMailSessionKey(mail);
+      const outbox = this.findOutboxForTeamMail(mail, outboxSnapshots, expectedKey);
       if (!outbox) {
-        this.reconcileMissingOutboxForMail(mail, ts);
+        if (mail.status !== "read") this.reconcileMissingOutboxForMail(mail, ts);
         continue;
       }
       const resolvedOutboxId = String(outbox.id);
@@ -776,8 +1010,16 @@ export class CliAgentTeamScheduler {
         if (outbox.status === "uncertain" && outbox.session_key) {
           this.workbench.reconcileUncertainForSession(String(outbox.session_key));
         }
-        freshOutbox = this.store.get("SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE id=?", resolvedOutboxId) ?? outbox;
+        freshOutbox = this.store.get(
+          "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at, body, delivery, request_id FROM cli_agent_outbox WHERE id=?",
+          resolvedOutboxId,
+        ) ?? outbox;
         outboxSnapshots.set(resolvedOutboxId, freshOutbox);
+      }
+      const sessionKey = freshOutbox.session_key ? String(freshOutbox.session_key) : (expectedKey ?? "");
+      if (mail.status === "read") {
+        this.reconcileReadMailWithOutbox(mail, freshOutbox, sessionKey, ts, withdrawnOutboxIds, { notifyActiveLead: true });
+        continue;
       }
       const outboxStatus = String(freshOutbox.status);
       if (outboxStatus === "sent" || outboxStatus === "confirmed") {
@@ -787,6 +1029,7 @@ export class CliAgentTeamScheduler {
           Number(freshOutbox.updated_at) || ts,
           mailId,
         );
+        if (sessionKey) this.workbench.clearTeamPause(sessionKey, "uncertain");
       } else if (outboxStatus === "uncertain") {
         if (mail.status === "queued") {
           this.store.run("UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
@@ -801,7 +1044,6 @@ export class CliAgentTeamScheduler {
         );
       } else if (outboxStatus === "failed") {
         const errCode = String(freshOutbox.error_code ?? "failed");
-        const sessionKey = freshOutbox.session_key ? String(freshOutbox.session_key) : "";
         const withdrawOnce = () => {
           if (withdrawnOutboxIds.has(resolvedOutboxId)) return;
           withdrawnOutboxIds.add(resolvedOutboxId);
@@ -833,6 +1075,9 @@ export class CliAgentTeamScheduler {
               errCode,
               mailId,
             );
+            if (this.isStrictSteerMail(mail) && mail.delivered_at === null) {
+              this.notifyLeadSteerFailedOnce(mail, errCode);
+            }
           }
         }
       } else if (mail.status === "queued") {
@@ -1131,8 +1376,13 @@ export class CliAgentTeamScheduler {
   private runViewFromRow(row: Row): CliTeamRunView {
     const runId = String(row.id);
     const link = teamDispatchLink(this.store, runId);
+    const live = isRunLive(String(row.status) as CliTeamRunStatus);
     const limits = this.parseLimits(row.limits_json);
     const workerRows = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=? ORDER BY created_at, rowid", runId);
+    let limitHit = row.limit_hit ? String(row.limit_hit) : undefined;
+    if (live && (limitHit?.startsWith(WORKER_LIMIT_HIT) || limitHit?.startsWith(REVIEW_LIMIT_HIT))) {
+      limitHit = workerLimitError(limits.maxWorkers, this.occupiedWorkerSlots(runId, workerRows), limitHit.startsWith(REVIEW_LIMIT_HIT));
+    }
     const workers = workerRows.map((workerRow) => this.workerView(workerRow, link));
     const heldCount = Number(
       this.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND status='held' AND (hold_reason IS NULL OR hold_reason!='withdrawn')", runId)?.n ?? 0,
@@ -1145,7 +1395,7 @@ export class CliAgentTeamScheduler {
       title: String(row.title),
       status: String(row.status) as CliTeamRunStatus,
       limit: limits.maxWorkers,
-      ...(row.limit_hit ? { limitHit: String(row.limit_hit) } : {}),
+      ...(limitHit ? { limitHit } : {}),
       ...(heldCount > 0 ? { heldCount } : {}),
       ...(summary ? { summary } : {}),
       workers,
@@ -1319,9 +1569,21 @@ export class CliAgentTeamScheduler {
     );
   }
 
-  /** Ended without ever being used: takes no place under the worker limit and is hidden everywhere. */
-  private workerUnused(row: Row): boolean {
-    return String(row.status) === "stopped" && !this.workerEngaged(String(row.run_id), String(row.id));
+  /** Reported workers remain available for follow-up until stopped. An open
+   * review keeps both slots, including the seat of a reviewer being replaced. */
+  private occupiedWorkerSlots(runId: string, workers = this.store.all("SELECT id, status FROM cli_team_workers WHERE run_id=?", runId)): number {
+    const reserved = new Set<string>();
+    for (const gate of this.store.all("SELECT implementer, reviewer, phase FROM cli_team_reviews WHERE run_id=?", runId)) {
+      if (terminal(gate)) continue;
+      reserved.add(String(gate.implementer));
+      reserved.add(String(gate.reviewer));
+    }
+    return workers.filter(w => (w.status !== "failed" && w.status !== "stopped") || reserved.has(String(w.id))).length;
+  }
+
+  private workerLimitForLead(leadKey: string | undefined, settings: CliTeamSettings): number {
+    const run = leadKey && this.activeRunRow(leadKey);
+    return run ? this.parseLimits(run.limits_json).maxWorkers : settings.maxWorkers;
   }
 
   private notifyRun(runId: string): void {
@@ -1999,6 +2261,7 @@ export class CliAgentTeamScheduler {
     callerSession: CliSessionView | null = null,
   ): TeamCallResult {
     const current = this.settings();
+    const maxWorkers = this.workerLimitForLead(isWorker ? undefined : callerKey, current);
     const pushable = isWorker || !callerSession || this.leadPushable(callerSession);
     const trimmedScript = !isWorker ? current.script.trim() : "";
     let scriptBlock = "";
@@ -2074,7 +2337,7 @@ export class CliAgentTeamScheduler {
       "- `nex reply <消息ID> --text <答复>` — 回答工人的提问",
       "- `nex approve <请求ID> [--deny|--escalate] [--always] [--reason <原因>]` — 审批工人的权限请求（默认允许；判定为高危操作时加 `--escalate` 转交用户）",
       "- `nex read <工人> [--limit n]` — 读取工人最近对话记录",
-      "- `nex stop <工人> [--reason <原因>]` — 停止工人",
+      "- `nex stop <工人> [--reason <原因>]` — 停止已完成的工人可释放名额，保留交付结果、汇报和对话记录。停止未完成的工人会中断任务，自动审查请等验收后再释放。",
       "- `nex done --file <交付摘要文件>` — 所有工人结算且闭环完成后声明协作完成",
       "",
       "## 常见组合示例（并非固定流程，按用户要求灵活安排）",
@@ -2084,7 +2347,7 @@ export class CliAgentTeamScheduler {
       "",
       "## 规则",
       triggerRule,
-      `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）；多轮评审请用 \`nex send <工人>\` 复用已有工人。`,
+      `- 用户提出协作后由你安排分工，不用每一步都问用户。同时最多占用 ${maxWorkers} 个工人名额。已汇报的工人默认保留，可用 \`nex send <工人>\` 复用。无需跟进时可用 \`nex stop <工人>\` 释放名额，再用 \`nex start\` 派新工人。`,
       "- **严禁绕过协作模式**：不要在终端/PowerShell 直接执行 `claude`/`codex`/`agy` CLI 来做评审或协作；跨仓库或已有工作树请传 `--cwd <本机绝对目录>`。",
       "- **跨设备派发**：先用 `nex devices` 查看同账号在线设备，再用 `nex agents --device <设备>` / `nex models --device <设备>` 确认目标设备的工具与模型，最后用 `nex start <agent> --device <设备> --cwd \"<目标目录>\"` 派发（`--in here|worktree` 均可用，`--in <工人>` 跟随该工人的设备与目录）。跨设备工人看不到主会话本机文件，任务说明要写全所需背景与上下文，不要假设目标电脑上有本机未提交文件。",
       "- 所有协作工人均以最高权限（full）启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则软约束为只读，仅阅读与分析代码，不得修改代码。",
@@ -2102,7 +2365,7 @@ export class CliAgentTeamScheduler {
       text,
       data: {
         dispatchMode: current.dispatchMode,
-        maxWorkers: current.maxWorkers,
+        maxWorkers,
         pushable,
         ...(scriptInjected ? { script: trimmedScript } : {}),
       },
@@ -2322,6 +2585,7 @@ export class CliAgentTeamScheduler {
       }
     }
     const scriptBlock = leadKey ? this.consumeUnseenScript(leadKey, current) : "";
+    const maxWorkers = this.workerLimitForLead(leadKey, current);
     const deviceHeader = isRemote ? `设备 ${JSON.stringify(targetDeviceName)} · ` : "";
     const nextStep = dispatchOff
       ? "当前设置已关闭协作派活（用户可在 设置 -> 协作 中开启）。"
@@ -2331,7 +2595,7 @@ export class CliAgentTeamScheduler {
     return {
       ok: true,
       text: [
-        `可派活 Agent（${deviceHeader}上限 ${current.maxWorkers}，模式 ${current.dispatchMode}）：`,
+        `可派活 Agent（${deviceHeader}上限 ${maxWorkers}，模式 ${current.dispatchMode}）：`,
         ...lines,
         nextStep,
         ...(scriptBlock ? ["", scriptBlock] : []),
@@ -2340,7 +2604,7 @@ export class CliAgentTeamScheduler {
         ...(isRemote ? { deviceId: targetDeviceId, deviceName: targetDeviceName } : {}),
         agents: rows.map(({ terminalReady: _t, supportsFull: _s, ...rest }) => rest),
         dispatchMode: current.dispatchMode,
-        maxWorkers: current.maxWorkers,
+        maxWorkers,
       },
     };
   }
@@ -2392,7 +2656,7 @@ export class CliAgentTeamScheduler {
     const inTarget = asStr(args.in, 120).trim() || "here";
     const hasRawCwd = args.cwd !== undefined;
     const explicitCwd = asStr(args.cwd, 4096).trim() || undefined;
-    const afterNames = parseStringList(args.after, 20);
+    const afterNames = parseStringList(args.after, MAX_TEAM_WORKERS);
     const requestedModel = asStr(args.model, 200).trim() || undefined;
     const effort = asStr(args.effort, 32).trim() || undefined;
     const explicitGoal = asStr(args.goal, 400).trim() || undefined;
@@ -2710,17 +2974,10 @@ export class CliAgentTeamScheduler {
       }
       const existingWorkers = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=?", runId);
       const failedWorkers = existingWorkers.filter((w) => String(w.status) === "failed").length;
-      // Failed starts and workers that ended without ever being used do not take a place under the limit.
-      const liveOrSettledWorkers = existingWorkers.filter(w => {
-        if (w.status !== "failed" && !this.workerUnused(w)) return true;
-        const gate = reviewFor(this.store, String(w.id));
-        return gate && !terminal(gate); // A decision still owns its replacement seat.
-      });
-      if (liveOrSettledWorkers.length + (review ? 2 : 1) > limits.maxWorkers) {
-        limitHitReason = review ? `自动审查需要两个工人名额（实现者和审查者各一个），当前剩余 ${limits.maxWorkers - liveOrSettledWorkers.length} 个`
-          : `已达到单次协作工人上限（${limits.maxWorkers} 个）`;
+      limitHitReason = workerLimitError(limits.maxWorkers, this.occupiedWorkerSlots(runId, existingWorkers), Boolean(review)) ?? null;
+      if (limitHitReason) {
         this.store.run("UPDATE cli_team_runs SET limit_hit=?, updated_at=? WHERE id=?", limitHitReason, ts, runId);
-        validationError = `${limitHitReason}。请复用已有工人（\`nex send <工人>\`）或先完成当前协作（\`nex done\`）。`;
+        validationError = `${limitHitReason}。可用 \`nex stop <工人>\` 释放已完成工人的名额，或用 \`nex send <工人>\` 复用已有工人。`;
         return;
       }
       const maxFailedAttempts = Math.max(6, limits.circuitBreakerFailures * 3);
@@ -2766,8 +3023,9 @@ export class CliAgentTeamScheduler {
       }
 
       // Allocate unique worker name `<engine>-<n>` atomically inside the transaction
+      const names = new Set(existingWorkers.map(w => String(w.name)));
       let index = 1;
-      while (existingWorkers.some((w) => String(w.name) === `${engine}-${index}`)) index++;
+      while (names.has(`${engine}-${index}`)) index++;
       workerName = `${engine}-${index}`;
       unmetDeps = pendingDeps;
       if (retry?.worktree) {
@@ -2816,7 +3074,7 @@ export class CliAgentTeamScheduler {
           phase: unmetDeps.length ? "waiting" : "implementing", action: "baseline", updated_at: ts,
         });
       }
-      this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+      this.touchWorkerSlots(runId, ts);
       if (retry) {
         const notice = `用户重试了 ${retry.sourceName}，新工人 ${workerName}（${engine}/${model ?? "默认模型"}）`;
         if (!review) this.enqueueMail({ runId, sender: "nex", recipient: "lead", type: "notice", subject: notice, body: notice });
@@ -3501,10 +3759,10 @@ export class CliAgentTeamScheduler {
         : "\n注意：检测到频繁轮询。汇报不会自动唤醒本会话：启用钩子时下轮自动附带，否则请运行 `nex inbox` 查看。")
       : "";
 
-    const visibleWorkers = view.workers.filter(isWorkerVisible);
+    const occupied = isRunLive(view.status) ? this.occupiedWorkerSlots(view.id) : 0;
     const failedCount = view.workers.filter(worker => !isWorkerVisible(worker) && worker.phase !== "failed").length;
     const lines = [
-      `协作：${view.title}（${view.status}，有效工人 ${visibleWorkers.length}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 个未生效的工人已隐藏` : ""}）`,
+      `协作：${view.title}（${view.status}，有效工人 ${occupied}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 个未生效的工人已隐藏` : ""}）`,
       ...(view.limitHit ? [`限制提示：${view.limitHit}`] : []),
       ...(view.heldCount ? [`待投递/待确认消息：${view.heldCount} 条`] : []),
       ...view.workers.filter(worker => isWorkerVisible(worker) || worker.phase === "failed").map((worker) => {
@@ -3747,15 +4005,69 @@ export class CliAgentTeamScheduler {
     return { ok: true, data: { runId, acked: ackedIds.length, ids: ackedIds } };
   }
 
-  // A manual read can precede the delivery scan that observes a workbench withdrawal.
+  // A manual read or report guard can precede the delivery scan that observes a workbench withdrawal.
   private settleWithdrawnBeforeRead(runId: string, recipient: string): void {
-    const result = this.store.run(
-      `UPDATE cli_team_mail SET status='read', hold_reason='withdrawn', outbox_id=NULL, read_at=?
-       WHERE run_id=? AND recipient=? AND status='queued' AND read_at IS NULL
-         AND EXISTS (SELECT 1 FROM cli_agent_outbox o WHERE o.id=cli_team_mail.outbox_id AND o.status='withdrawn')`,
-      this.clock(), runId, recipient,
+    const queued = this.store.all(
+      "SELECT * FROM cli_team_mail WHERE run_id=? AND recipient=? AND status='queued' AND read_at IS NULL",
+      runId,
+      recipient,
     );
-    if (Number(result.changes)) this.notifyRun(runId);
+    if (!queued.length) return;
+    const targetKey = this.resolveRecipientKey(runId, recipient);
+    const snapshots = new Map<string, Row>();
+    const ts = this.clock();
+    let changed = false;
+    for (const mail of queued) {
+      const outbox = this.findOutboxForTeamMail(mail, snapshots, targetKey);
+      if (outbox?.status !== "withdrawn") continue;
+      const res = this.store.run(
+        "UPDATE cli_team_mail SET status='read', hold_reason='withdrawn', outbox_id=NULL, read_at=? WHERE id=? AND status='queued' AND read_at IS NULL",
+        ts,
+        String(mail.id),
+      );
+      if (Number(res.changes) > 0) changed = true;
+    }
+    if (changed) this.notifyRun(runId);
+  }
+
+  /** Withdraws unsent `pending` team outbox rows once every bound mail in the batch has been pulled,
+   * and triggers a delivery scan so any settled/failed bound outbox rows reconcile promptly. */
+  private withdrawUnsentPendingOutboxForReadMails(runId: string, recipient: string, rows: Row[]): void {
+    const bound = rows.filter((row) => row.outbox_id !== null || row.delivery_request_id !== null);
+    if (!bound.length) return;
+    const targetKey = this.resolveRecipientKey(runId, recipient);
+    const snapshots = new Map<string, Row>();
+    const withdrawnIds = new Set<string>();
+    for (const mail of bound) {
+      const outbox = this.findOutboxForTeamMail(mail, snapshots, targetKey);
+      if (!outbox || String(outbox.status) !== "pending" || outbox.op_id !== null) continue;
+      const resolvedOutboxId = String(outbox.id);
+      const isSteer = this.isStrictSteerMail(mail);
+      const hasUnreadSibling = !isSteer && Boolean(this.store.get(
+        `SELECT 1 FROM cli_team_mail
+         WHERE run_id=? AND id<>? AND status IN ('queued','pending')
+           AND (outbox_id=? OR (outbox_id IS NULL AND delivery_request_id=?))
+         LIMIT 1`,
+        runId,
+        String(mail.id),
+        resolvedOutboxId,
+        String(outbox.request_id),
+      ));
+      if (hasUnreadSibling) continue;
+      if (!withdrawnIds.has(resolvedOutboxId)) {
+        try {
+          this.workbench.withdrawEntry({ entryId: resolvedOutboxId, expectedVersion: Number(outbox.version) });
+          withdrawnIds.add(resolvedOutboxId);
+        } catch {
+          continue;
+        }
+      }
+      this.store.run(
+        "UPDATE cli_team_mail SET hold_reason=NULL, outbox_id=NULL WHERE id=? AND status='read' AND delivered_at IS NOT NULL",
+        String(mail.id),
+      );
+    }
+    this.scheduleDeliveryScan();
   }
 
   private cmdInbox(callerKey: CliSessionKey, workerIdentity: { worker: Row; run: Row } | null): TeamCallResult {
@@ -3785,6 +4097,7 @@ export class CliAgentTeamScheduler {
         this.store.run("UPDATE cli_team_mail SET status='read', read_at=?, delivered_at=COALESCE(delivered_at, ?) WHERE id=?", ts, ts, mailId);
       }
     });
+    this.withdrawUnsentPendingOutboxForReadMails(runId, recipient, rows);
     const messages = rows.map((row) => {
       const payload = (row.payload_json ? this.parseJson<Record<string, unknown>>(row.payload_json) : null) ?? {};
       const body = this.decryptText(row.body);
@@ -3849,6 +4162,9 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) return { ok: false, error: `找不到工人 ${workerName}` };
     if (worker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
+    if (worker.status === "stopped" || worker.status === "failed") {
+      return { ok: false, error: `工人 ${workerName} 已停止，请用 \`nex start\` 重新派活` };
+    }
     if (!worker.session_key) return { ok: false, error: `工人 ${workerName} 尚未启动完成，无法发送消息` };
 
     const workerId = String(worker.id);
@@ -4035,11 +4351,26 @@ export class CliAgentTeamScheduler {
       return fail("目标会话正在投递中，请稍后重试");
     }
 
+    const attentionEnd = !deliverDirectIdle && session.engine === "codex"
+      ? this.store.get("SELECT turn_ended_at, turn_device_ended_at FROM cli_session_attention WHERE session_key=?", targetKey)
+      : undefined;
+    const knownDeviceEnd = !deliverDirectIdle && session.engine === "codex"
+      ? Math.max(this.hub.lastTurn(targetKey)?.endedAt ?? 0, Number(attentionEnd?.turn_device_ended_at ?? 0))
+      : 0;
+    if (!deliverDirectIdle && session.engine === "codex" && knownDeviceEnd > 0 && knownDeviceEnd >= session.lastActivityAt) {
+      return fail("目标会话当前轮次已结束，状态尚未同步");
+    }
+
     const ts = this.clock();
     const mailId = id();
     const subject = deliverDirectIdle
       ? (needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`)
       : `直接引导 · ${taskTitle}`;
+    // Compare rollout timestamps to the device's clock, even after a Core restart.
+    if (!deliverDirectIdle && session.engine === "codex") {
+      payload.steerActivityAt = session.lastActivityAt;
+      if (knownDeviceEnd > 0) payload.previousEnd = knownDeviceEnd;
+    }
     let batchRequestId = `team-steer:${mailId}`;
     let attempt = 1;
     while (this.store.get("SELECT 1 FROM cli_agent_send_requests WHERE request_id=?", batchRequestId)) {
@@ -4100,6 +4431,15 @@ export class CliAgentTeamScheduler {
       });
       const deliveredAt = this.clock();
 
+      // stop can release this seat while submit is awaiting the device. A late
+      // receipt must never reopen the assignment or consume a replacement's seat.
+      if (needsFollowUp && !this.store.get(
+        `SELECT 1 FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+         WHERE w.id=? AND w.status='active' AND r.status IN ('active','paused')`, workerId,
+      )) {
+        withdrawSteerOutbox(submitted.messageId);
+        return { ok: false, error: `${workerName} 已停止，未开启跟进任务。` };
+      }
       if (submitted.status === "sent" || submitted.status === "confirmed") {
         this.leadDispatchedAt.set(leadKey, deliveredAt);
         this.store.transaction(() => {
@@ -4107,7 +4447,10 @@ export class CliAgentTeamScheduler {
             this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
           }
           this.store.run(
-            "UPDATE cli_team_mail SET status='delivered', hold_reason=NULL, outbox_id=?, delivered_at=? WHERE id=? AND status='queued'",
+            `UPDATE cli_team_mail
+             SET status=CASE WHEN status='read' THEN 'read' ELSE 'delivered' END,
+                 hold_reason=NULL, outbox_id=?, delivered_at=COALESCE(delivered_at, ?)
+             WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
             submitted.messageId,
             deliveredAt,
             mailId,
@@ -4145,7 +4488,9 @@ export class CliAgentTeamScheduler {
             this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
           }
           this.store.run(
-            "UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'",
+            `UPDATE cli_team_mail
+             SET hold_reason='uncertain', outbox_id=?
+             WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
             submitted.messageId,
             mailId,
           );
@@ -4160,6 +4505,8 @@ export class CliAgentTeamScheduler {
           ...(isNative ? { native: true } : {}),
         });
         this.notifyRun(runId);
+        // The idle delta / turn end may have arrived while submit held the recipient lock.
+        this.scheduleDeliveryScan();
         return {
           ok: false,
           status: "unknown",
@@ -4185,6 +4532,9 @@ export class CliAgentTeamScheduler {
       return fail(this.describeSteerError(error));
     } finally {
       this.delivering.delete(targetKey);
+      if (!this.closed && this.redeliver.delete(targetKey)) {
+        this.scheduleImmediateRetry(targetKey);
+      }
     }
   }
 
@@ -4214,7 +4564,7 @@ export class CliAgentTeamScheduler {
       }
     }
     if (worker.status === "stopped" || worker.status === "failed") {
-      return { ok: false, error: `工人 ${String(worker.name)} 已停止，如需继续请使用 \`nex send ${String(worker.name)}\`` };
+      return { ok: false, error: `工人 ${String(worker.name)} 已停止，请用 \`nex start\` 重新派活` };
     }
 
     this.enforceRecipientQueueLimit(runId, sender, String(worker.name), false);
@@ -4424,9 +4774,12 @@ export class CliAgentTeamScheduler {
     const reason = asStr(args.reason, 400).trim() || "主会话停止";
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) return { ok: false, error: `找不到工人 ${workerName}` };
-    const link = this.taskLink(runId, this.workerTask(runId, String(worker.id)), args);
+    const task = this.workerTask(runId, String(worker.id));
+    const link = this.taskLink(runId, task, args);
+    const gate = reviewFor(this.store, String(worker.id));
+    const released = worker.status === "active" && task?.status === "succeeded" && (!gate || terminal(gate));
     await this.stopWorkerInternal(`team:${runId}:lead`, runId, worker, reason, false, isNative, callRequestId);
-    return { ok: true, text: `已停止 ${workerName}（${reason}）。`, data: { ...link, worker: workerName, status: "stopped" } };
+    return { ok: true, text: `已停止 ${workerName}（${reason}）。${released ? "已释放名额，交付结果已保留。" : ""}`, data: { ...link, worker: workerName, status: "stopped" } };
   }
 
 
@@ -4871,12 +5224,16 @@ export class CliAgentTeamScheduler {
     if (unreadRows.length) {
       this.store.transaction(() => {
         for (const mail of unreadRows) {
-          this.store.run("UPDATE cli_team_mail SET status='read', read_at=? WHERE id=?", ts, String(mail.id));
+          this.store.run(
+            "UPDATE cli_team_mail SET status='read', read_at=?, delivered_at=COALESCE(delivered_at, ?) WHERE id=?",
+            ts, ts, String(mail.id),
+          );
           if (mail.type !== "task") {
             followups.push(`[${String(mail.type)}] ${String(mail.subject)}\n${this.decryptText(mail.body)}`);
           }
         }
       });
+      this.withdrawUnsentPendingOutboxForReadMails(runId, recipient, unreadRows);
     }
 
     const isReview = REVIEW_ROLE_RE.test(String(worker.role ?? ""));
@@ -5013,6 +5370,21 @@ export class CliAgentTeamScheduler {
       if ((!reviewer || outcome === "failed") && args.verdict !== undefined) {
         return { ok: false, error: "仅完成审查后可给出 --verdict" };
       }
+      // A successful report closes this assignment. Settle withdrawn items first and
+      // give the worker a chance to pull unread pending/queued supplements before cleanup,
+      // without waiting for an in-flight steer ACK.
+      if (outcome === "succeeded" && run.status === "active" && !this.hub.automationPaused()) {
+        const workerRecipient = `worker:${workerId}`;
+        this.settleWithdrawnBeforeRead(runId, workerRecipient);
+        if (this.store.get(`SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient=? AND sender='lead'
+            AND type='message' AND status IN ('pending','queued') AND read_at IS NULL
+            AND (delivery_request_id IS NULL OR delivery_request_id NOT LIKE 'team-steer:%')
+            AND (hold_reason IS NULL OR hold_reason NOT IN ('denied','cancelled','withdrawn'))
+            AND (payload_json IS NULL OR NOT json_valid(payload_json) OR COALESCE(json_extract(payload_json,'$.deliveryMode'),'')!='steer')
+            LIMIT 1`, runId, workerRecipient)) {
+          return { ok: false, error: "主会话还有排队的补充消息，请先用 nex inbox 读取并处理，再提交汇报。", data: { retryable: true } };
+        }
+      }
     }
     this.enforceMailRateLimit(run);
 
@@ -5075,9 +5447,11 @@ export class CliAgentTeamScheduler {
         this.store.run("UPDATE cli_team_dispatches SET review_result=? WHERE id=?", this.store.encrypt(JSON.stringify({
           ...storedResult, phase: gate.phase, round: gate.round, version: gate.version_json,
         })), task.assignment_id);
-        // A pull may beat the push. Never deliver old task/nudge mail into a later assignment.
-        this.store.run(`UPDATE cli_team_mail SET status='read', read_at=? WHERE run_id=? AND recipient=?
-          AND status IN ('pending','queued','held')`, ts, runId, `worker:${workerId}`);
+        // Never deliver old task/nudge mail into a later assignment. A report
+        // isn't a receipt for an in-flight steer, which cannot be requeued.
+        this.store.run(`UPDATE cli_team_mail SET read_at=COALESCE(read_at, ?), status=CASE
+          WHEN delivery_request_id LIKE 'team-steer:%' AND (status='queued' OR hold_reason='uncertain') THEN status
+          ELSE 'read' END WHERE run_id=? AND recipient=? AND status IN ('pending','queued','held')`, ts, runId, `worker:${workerId}`);
         if (outcome === "failed" && workerId === gate.reviewer) {
           mailId = this.reviewerErrorTx(gate, rawBlocker || summary, String(task.assignment_id));
           return;
@@ -5367,6 +5741,8 @@ export class CliAgentTeamScheduler {
     const workerName = String(worker.name);
     const freshWorker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId) ?? worker;
     if (freshWorker.review_replaced_by) throw new CliOpError("conflict", "审查工人已被替换");
+    const gate = reviewFor(this.store, workerId);
+    if (freshWorker.status === "stopped" && (!notifyLead || !gate || terminal(gate))) return;
     const unsettledDispatch = this.store.get(
       "SELECT id FROM cli_team_dispatches WHERE worker_id=? AND status IN ('starting','running','unknown') LIMIT 1",
       workerId,
@@ -5375,7 +5751,6 @@ export class CliAgentTeamScheduler {
       "SELECT id FROM cli_team_tasks WHERE worker_id=? AND status IN ('waiting','ready','running') LIMIT 1",
       workerId,
     );
-    const gate = reviewFor(this.store, workerId);
     // An explicit user stop still cancels the pair. A lead can retire
     // just the reviewer without discarding work in progress or its result.
     if (!notifyLead && gate?.reviewer === workerId && !terminal(gate)) {
@@ -5438,7 +5813,7 @@ export class CliAgentTeamScheduler {
         "UPDATE cli_team_mail SET status='read', hold_reason='cancelled', outbox_id=NULL, read_at=COALESCE(read_at, ?) WHERE run_id=? AND recipient=? AND status IN ('pending','held','queued')",
         ts, runId, `worker:${workerId}`,
       );
-      this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+      this.touchWorkerSlots(runId, ts);
       if (hadUnsettled) {
         this.applyWorkerSettledTx(runId, workerName, "stopped");
         if (notifyLead) {
@@ -5467,7 +5842,7 @@ export class CliAgentTeamScheduler {
     }
     if (sessionKey) {
       if (hadUnsettled) this.refreshWorkerGit(freshWorker, true);
-      await this.stopWorkerSession(actor, sessionKey, reason);
+      await this.stopWorkerSession(actor, sessionKey, reason, !hadUnsettled && freshWorker.status === "active");
     }
     this.flushSyncAbsenceGraceForWorker(workerId, sessionKey);
 
@@ -5561,6 +5936,16 @@ export class CliAgentTeamScheduler {
     this.scheduleRetryAfter(targetKey, this.deliveryRetryMs);
   }
 
+  private scheduleImmediateRetry(targetKey: string): void {
+    if (this.closed) return;
+    const prev = this.deliveryTimers.get(targetKey);
+    if (prev) {
+      clearTimeout(prev);
+      this.deliveryTimers.delete(targetKey);
+    }
+    this.scheduleRetryAfter(targetKey, 0);
+  }
+
   private scheduleRetryAfter(targetKey: string, delayMs: number): void {
     if (this.closed || this.deliveryTimers.has(targetKey)) return;
     const timer = setTimeout(() => {
@@ -5578,12 +5963,9 @@ export class CliAgentTeamScheduler {
       void this.advanceReview(gate).catch(() => this.scheduleDeliveryScan(this.deliveryRetryMs));
     }
     const rows = this.store.all(
-      `SELECT DISTINCT m.run_id, m.recipient FROM cli_team_mail m
-       JOIN cli_team_runs r ON r.id = m.run_id
-       WHERE r.status='active' AND (
-         m.status IN ('pending','queued')
-         OR (m.status='held' AND m.hold_reason='uncertain' AND m.outbox_id IS NOT NULL)
-       )`,
+      `SELECT DISTINCT m.run_id, m.recipient FROM cli_team_runs r
+       JOIN cli_team_mail m ON m.run_id=r.id
+       WHERE r.status='active' AND (m.status='pending' OR ${MAIL_NEEDS_RECONCILIATION})`,
     );
     for (const row of rows) {
       const targetKey = this.resolveRecipientKey(String(row.run_id), String(row.recipient));
@@ -5605,10 +5987,19 @@ export class CliAgentTeamScheduler {
   }
 
   private async deliverForTarget(targetKey: string): Promise<void> {
-    if (this.closed || this.delivering.has(targetKey)) return;
+    if (this.closed) return;
+    if (this.delivering.has(targetKey)) {
+      this.redeliver.add(targetKey);
+      return;
+    }
     this.delivering.add(targetKey);
     try {
       // First reconcile any mail already handed to `cli_agent_outbox` (`status='queued'` or `held/uncertain`).
+      this.workbench.reconcileUncertainForSession(targetKey);
+      if (parseCliKey(targetKey)?.engine === "codex") {
+        await this.reconcileCodexSteers(targetKey);
+        if (this.closed) return;
+      }
       const stillQueued = this.reconcileQueuedMailsForSession(targetKey);
       if (stillQueued) {
         this.scheduleRetryFor(targetKey);
@@ -5793,7 +6184,10 @@ export class CliAgentTeamScheduler {
           this.store.transaction(() => {
             for (const idItem of claimedIds) {
               this.store.run(
-                "UPDATE cli_team_mail SET status='delivered', hold_reason=NULL, outbox_id=?, delivered_at=? WHERE id=? AND status='queued'",
+                `UPDATE cli_team_mail
+                 SET status=CASE WHEN status='read' THEN 'read' ELSE 'delivered' END,
+                     hold_reason=NULL, outbox_id=?, delivered_at=COALESCE(delivered_at, ?)
+                 WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
                 submitted.messageId,
                 deliveredAt,
                 idItem,
@@ -5807,7 +6201,9 @@ export class CliAgentTeamScheduler {
           this.store.transaction(() => {
             for (const idItem of claimedIds) {
               this.store.run(
-                "UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'",
+                `UPDATE cli_team_mail
+                 SET hold_reason='uncertain', outbox_id=?
+                 WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
                 submitted.messageId,
                 idItem,
               );
@@ -5818,7 +6214,11 @@ export class CliAgentTeamScheduler {
           // Transient busy (e.g. hc_draft) or device_offline inside workbench: record outbox_id and re-pump on retry without duplicating.
           this.store.transaction(() => {
             for (const idItem of claimedIds) {
-              this.store.run("UPDATE cli_team_mail SET outbox_id=? WHERE id=? AND status='queued'", submitted.messageId, idItem);
+              this.store.run(
+                "UPDATE cli_team_mail SET outbox_id=? WHERE id=? AND (status='queued' OR (status='read' AND outbox_id IS NULL))",
+                submitted.messageId,
+                idItem,
+              );
             }
           });
           this.scheduleRetryFor(targetKey);
@@ -5828,7 +6228,11 @@ export class CliAgentTeamScheduler {
           this.store.transaction(() => {
             for (const idItem of claimedIds) {
               this.store.run(
-                "UPDATE cli_team_mail SET status='read', hold_reason='withdrawn', outbox_id=NULL, read_at=COALESCE(read_at, ?) WHERE id=? AND status='queued'",
+                `UPDATE cli_team_mail
+                 SET status='read',
+                     hold_reason=CASE WHEN delivered_at IS NOT NULL THEN NULL ELSE 'withdrawn' END,
+                     outbox_id=NULL, read_at=COALESCE(read_at, ?)
+                 WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
                 deliveredAt,
                 idItem,
               );
@@ -5861,6 +6265,9 @@ export class CliAgentTeamScheduler {
       }
     } finally {
       this.delivering.delete(targetKey);
+      if (!this.closed && this.redeliver.delete(targetKey)) {
+        this.scheduleImmediateRetry(targetKey);
+      }
     }
   }
 
@@ -5981,19 +6388,130 @@ export class CliAgentTeamScheduler {
     this.notifyRun(runId);
   }
 
-  /** Reconciles queued (or held-uncertain) team mails that already have an outbox entry. Returns true if an entry is still awaiting resolution. */
+  /** Older reports marked even unreceived steers read. Follow the actual
+   * outbox/op binding, including those rows, but never an idle --steer (send),
+   * human input with a lookalike request ID, or another session. */
+  private uncertainCodexSteers(key: string): Row[] {
+    return this.store.all(
+      `SELECT m.id, m.run_id, m.payload_json, m.delivered_at, m.created_at, w.name, o.id AS entry_id,
+              o.version, o.body, p.created_at AS sent_at
+       FROM cli_agent_workbench b JOIN cli_agent_outbox o ON o.workbench_id=b.id AND o.session_key=b.session_key
+       JOIN cli_team_mail m ON m.delivery_request_id=o.request_id AND (m.outbox_id IS NULL OR m.outbox_id=o.id)
+       JOIN cli_team_runs r ON r.id=m.run_id AND r.status='active'
+       JOIN cli_team_workers w ON w.run_id=r.id AND w.session_key=b.session_key AND m.recipient='worker:' || w.id
+       JOIN cli_agent_ops p ON p.id=o.op_id AND p.session_key=b.session_key AND p.op='steer'
+       WHERE b.session_key=? AND b.deleted_at IS NULL AND w.status='active'
+         AND o.delivery='steer' AND o.status='uncertain' AND o.request_id LIKE 'team-steer:%'
+         AND p.created_by='team:' || r.id || ':worker'
+         AND (p.status='unknown' OR (p.status='failed' AND p.error_code='unknown'))
+         AND m.status IN ('queued','held','read') AND (m.hold_reason IS NULL OR m.hold_reason='uncertain')`, key,
+    );
+  }
+
+  private async reconcileCodexSteers(key: string): Promise<void> {
+    const idle = () => {
+      if (this.closed || !this.hub.isSessionSyncedOnCurrentLink(key) || this.hub.busy(key)) return false;
+      const session = this.hub.session(key);
+      return session?.online && !session.archived && session.state === "idle" && !this.hub.requests(key, { includeHidden: true }).length;
+    };
+    if (!idle()) return;
+    const steers = this.uncertainCodexSteers(key);
+    if (!steers.length) return;
+    const deviceId = parseCliKey(key)!.deviceId;
+    const link = this.hub.linkGen(deviceId);
+    const turn = this.hub.lastTurn(key);
+    // The cache can lack the whole turn for an unwatched worker. Conversation
+    // pages keep all user inputs of each turn together, even in long tool runs.
+    const page = steers.every(m => m.delivered_at !== null) ? null
+      : await this.hub.items(`team:${steers[0].run_id}:lead`, key, undefined, { view: "conversation", requireLive: true }).catch(() => null);
+    if (!idle()) return;
+    if (link !== this.hub.linkGen(deviceId) || turn !== this.hub.lastTurn(key)) {
+      if (this.uncertainCodexSteers(key).length > 0) this.scheduleImmediateRetry(key);
+      return;
+    }
+    const items = !page ? [] : page.view === "conversation" ? page.items
+      : projectConversation(page.items, false).flatMap(t => t.items);
+    const latest = items.findLast(i => i.turnInfo)?.turnInfo;
+    const ended = this.store.get("SELECT turn_ended_at, turn_device_ended_at FROM cli_session_attention WHERE session_key=?", key);
+    const ts = this.clock();
+    // A late op receipt, cancellation, inbox pull or reassignment can race the read.
+    for (const mail of this.uncertainCodexSteers(key)) {
+      if (!steers.some(m => m.entry_id === mail.entry_id && m.version === mail.version)) continue;
+      const payload = this.parseJson<{ steerActivityAt?: number; previousEnd?: number }>(mail.payload_json);
+      const steerPrefix = `<!-- nexagent-team:{"steerId":"${mail.id}",`;
+      const outboxText = this.decryptJson<{ text?: string }>(mail.body)?.text;
+      const hasAnchor = typeof payload?.steerActivityAt === "number" &&
+        typeof outboxText === "string" && outboxText.trimStart().startsWith(steerPrefix);
+      // Legacy rows without steerActivityAt/steerId must never compare Core sent_at
+      // to device timestamps or classify by strict text match.
+      const delivered = mail.delivered_at !== null || (hasAnchor && items.some(
+        i => i.kind === "user" && !i.queued && i.text.trimStart().startsWith(steerPrefix),
+      ));
+      // An idle list delta can precede the native end marker. Neither a failed
+      // read nor a truncated/stale page is negative evidence.
+      const since = hasAnchor ? payload!.steerActivityAt! : 0;
+      const previousEnd = hasAnchor ? (payload?.previousEnd ?? 0) : 0;
+      const complete = Boolean(
+        hasAnchor && page && latest?.nativeComplete && latest.state !== "running" &&
+        (latest.endedAt ?? 0) >= since && (latest.endedAt ?? 0) > previousEnd &&
+        (!page.more || (items[0]?.turnInfo?.startedAt ?? Infinity) <= since),
+      );
+      // The steer cannot carry over to another turn. If a fresh cli.turn was
+      // persisted on the same clock source but delivery cannot be confirmed,
+      // retire it as unverified after the grace period without asserting delivery
+      // or failure. Elapsed wall time alone never releases a steer.
+      const endAt = Number(ended?.turn_ended_at ?? 0);
+      const deviceEnd = Number(ended?.turn_device_ended_at ?? 0);
+      const mailCreatedAt = Number(mail.created_at);
+      const sentAt = Number(mail.sent_at);
+      const turnEndedForSteer = hasAnchor
+        ? endAt > 0 && deviceEnd > 0 &&
+          endAt >= Math.min(mailCreatedAt, sentAt) &&
+          deviceEnd > previousEnd && deviceEnd >= since
+        : endAt > 0 && deviceEnd > 0 && endAt >= sentAt;
+      const graceBase = Math.max(endAt, sentAt);
+      const expired = latest?.state !== "running" && turnEndedForSteer && ts - graceBase >= STEER_RECEIPT_GRACE_MS;
+      if (!delivered && !complete && !expired) {
+        this.scheduleRetryFor(key);
+        continue;
+      }
+      const runId = String(mail.run_id);
+      const outcome = delivered ? "confirmed" : complete ? "undelivered" : "unverified";
+      const entry = { entryId: String(mail.entry_id), expectedVersion: Number(mail.version) };
+      const changed = this.workbench.settleTeamSteer(key, entry, outcome, () => {
+        if (delivered) {
+          this.store.run(`UPDATE cli_team_mail SET status=CASE WHEN read_at IS NULL THEN 'delivered' ELSE 'read' END,
+            delivered_at=COALESCE(delivered_at,?), hold_reason=NULL, outbox_id=? WHERE id=?`, ts, mail.entry_id, mail.id);
+        } else {
+          this.store.run(`UPDATE cli_team_mail SET status='read', read_at=COALESCE(read_at,?), hold_reason=?,
+            outbox_id=? WHERE id=?`, ts, `steer_${outcome}`, mail.entry_id, mail.id);
+          if (!this.store.get("SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND type='notice' AND reply_to=? LIMIT 1", runId, mail.id)) {
+            const issue = complete ? "直接引导未送达" : "无法确认直接引导是否送达";
+            this.enqueueMail({
+              runId, sender: "nex", recipient: "lead", type: "notice", replyTo: String(mail.id),
+              subject: `${mail.name} 本轮已结束，${issue}`,
+              body: `${mail.name} 本轮已结束，${issue}，未自动重发。`,
+              payload: { workerName: mail.name, mailId: mail.id },
+            });
+          }
+        }
+      });
+      if (changed) {
+        this.notifyRun(runId);
+        this.scheduleDeliveryScan();
+      }
+    }
+  }
+
+  /** Reconciles queued, held-uncertain, or outbox-bound read team mails. Returns true if an entry is still awaiting resolution. */
   private reconcileQueuedMailsForSession(targetKey: string): boolean {
-    this.workbench.reconcileUncertainForSession(targetKey);
     const queued = this.store.all(
       `SELECT m.* FROM cli_team_mail m
        JOIN cli_team_runs r ON r.id = m.run_id
        WHERE r.status='active' AND (
-         m.status='queued'
-         OR (m.status='held' AND m.hold_reason='uncertain' AND m.outbox_id IS NOT NULL)
-       ) AND (
          (r.lead_key=? AND m.recipient='lead')
          OR EXISTS (SELECT 1 FROM cli_team_workers w WHERE w.run_id = r.id AND w.session_key=? AND w.status='active' AND m.recipient=('worker:' || w.id))
-       )
+       ) AND ${MAIL_NEEDS_RECONCILIATION}
        ORDER BY m.seq ASC`,
       targetKey,
       targetKey,
@@ -6003,13 +6521,23 @@ export class CliAgentTeamScheduler {
     let stillPending = false;
     const runsTouched = new Set<string>();
     const outboxSnapshots = new Map<string, Row>();
-    const selfWithdrawnOutbox = new Map<string, "failed" | "requeue_lead">();
+    const selfWithdrawnOutbox = new Map<string, "failed" | "requeue_lead" | "read_withdrawn">();
+    const readWithdrawnIds = new Set<string>();
     for (const mail of queued) {
       const mailId = String(mail.id);
       const runId = String(mail.run_id);
-      const outbox = this.findOutboxForTeamMail(mail, outboxSnapshots);
+      const outbox = this.findOutboxForTeamMail(mail, outboxSnapshots, targetKey);
       if (!outbox) {
-        if (this.reconcileMissingOutboxForMail(mail, ts)) runsTouched.add(runId);
+        if (mail.status !== "read" && this.reconcileMissingOutboxForMail(mail, ts)) runsTouched.add(runId);
+        continue;
+      }
+      if (mail.status === "read") {
+        const res = this.reconcileReadMailWithOutbox(mail, outbox, targetKey, ts, readWithdrawnIds, { notifyActiveLead: true });
+        if (readWithdrawnIds.has(String(outbox.id)) && !selfWithdrawnOutbox.has(String(outbox.id))) {
+          selfWithdrawnOutbox.set(String(outbox.id), String(outbox.status) === "failed" ? "failed" : "read_withdrawn");
+        }
+        if (res.changed) runsTouched.add(runId);
+        if (res.stillPending) stillPending = true;
         continue;
       }
       const resolvedOutboxId = String(outbox.id);
@@ -6049,6 +6577,7 @@ export class CliAgentTeamScheduler {
         const withdrawOnce = () => {
           if (selfWithdrawnOutbox.has(resolvedOutboxId)) return;
           selfWithdrawnOutbox.set(resolvedOutboxId, "failed");
+          readWithdrawnIds.add(resolvedOutboxId);
           this.withdrawFailedOutboxAndClearPause(targetKey, resolvedOutboxId);
         };
         if (this.canRequeue(mail, targetKey, errCode)) {
@@ -6082,6 +6611,9 @@ export class CliAgentTeamScheduler {
               errCode,
               mailId,
             );
+            if (this.isStrictSteerMail(mail) && mail.delivered_at === null) {
+              this.notifyLeadSteerFailedOnce(mail, errCode);
+            }
           }
           runsTouched.add(runId);
         }
@@ -6139,10 +6671,14 @@ export class CliAgentTeamScheduler {
           this.workbench.pump(String(outbox.workbench_id));
         }
       } else {
+        if (!mail.outbox_id && mail.status === "queued") {
+          this.store.run("UPDATE cli_team_mail SET outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
+        }
         stillPending = true;
       }
     }
     for (const runId of runsTouched) this.notifyRun(runId);
+    if (runsTouched.size > 0) this.scheduleDeliveryScan();
     return stillPending;
   }
 
@@ -6315,6 +6851,8 @@ export class CliAgentTeamScheduler {
         ? `${workerName ?? senderLabel}${payload.role ? ` · ${String(payload.role)}` : ""}`
         : `主会话 → ${assignee ?? ENGINE_DISPLAY[session.engine]}${payload.role ? ` · ${String(payload.role)}` : ""}`;
       const cardMeta: Record<string, unknown> = {
+        // Identical text from a previous turn (or an answer) isn't a receipt.
+        ...(payload.steerActivityAt !== undefined && { steerId: first.id }),
         kind: cardKind,
         heading,
         subtitle: String(first.subject),
@@ -6374,6 +6912,9 @@ export class CliAgentTeamScheduler {
       const compactText = buildTeamEnvelope(compactMeta, pointerLine);
       if (utf8ByteLength(compactText) <= maxBytes) {
         return { text: compactText, coalesceAll: true };
+      }
+      if (cardMeta.steerId) {
+        return { text: buildTeamEnvelope({ steerId: first.id, kind: cardKind }, pointerLine), coalesceAll: true };
       }
     }
 
@@ -6538,7 +7079,9 @@ export class CliAgentTeamScheduler {
         },
       };
     }
-    if (status === "queued" || status === "pending" || (status === "held" && (holdReason === "uncertain" || holdReason === "unknown"))) {
+    if (status === "queued" || status === "pending" || holdReason === "steer_unverified" ||
+        (status === "read" && mail.delivered_at === null && (holdReason === null || holdReason === "uncertain")) ||
+        (status === "held" && (holdReason === "uncertain" || holdReason === "unknown"))) {
       return {
         status: "unknown",
         result: {
@@ -6550,6 +7093,10 @@ export class CliAgentTeamScheduler {
           requestId,
         },
       };
+    }
+    if (holdReason === "steer_undelivered") {
+      return { status: "done", result: { ok: false, error: `${workerName || "工人"} 本轮已结束，直接引导未送达，未自动重发。`,
+        data: { ...link, mailId, worker: workerName, mode: "steer", delivered: false }, requestId } };
     }
     const reason = holdReason === "withdrawn"
       ? "引导请求已被取消"
@@ -7909,7 +8456,14 @@ export class CliAgentTeamScheduler {
     }
   }
 
-  private async stopWorkerSession(actor: string, sessionKey: string, reason: string): Promise<void> {
+  private touchWorkerSlots(runId: string, ts: number): void {
+    // Keep unrelated warnings such as the mail rate limit and launch breaker.
+    this.store.run(`UPDATE cli_team_runs SET updated_at=?,
+      limit_hit=CASE WHEN limit_hit LIKE ? OR limit_hit LIKE ? THEN NULL ELSE limit_hit END
+      WHERE id=?`, ts, WORKER_LIMIT_HIT + "%", REVIEW_LIMIT_HIT + "%", runId);
+  }
+
+  private async stopWorkerSession(actor: string, sessionKey: string, reason: string, retire = false): Promise<void> {
     // Deny any pending device approval/question cards on the worker so blocked hooks/prompts unwind cleanly.
     try {
       for (const req of this.hub.requests(sessionKey, { includeHidden: true })) {
@@ -7920,6 +8474,17 @@ export class CliAgentTeamScheduler {
         }
       }
     } catch { /* Continue stopping even if the session disappeared. */ }
+    // Interrupt alone leaves idle worker processes alive for the rest of the
+    // run. Close only the managed session, keeping the workbench and transcript.
+    if (retire) {
+      const session = this.hub.session(sessionKey);
+      if (!session?.online || session.state === "stopped" || isExternalCliSession(session)) return;
+      if (session.state === "idle") {
+        try {
+          if ((await this.hub.stopSession(actor, sessionKey)).stopped) return;
+        } catch { /* Older devices only support interrupt. */ }
+      }
+    }
     try {
       await this.workbench.stop(actor, sessionKey);
     } catch {
@@ -7983,7 +8548,7 @@ export class CliAgentTeamScheduler {
   private leadReportFooter(runId: string, workerId: string, workerName: string, isReview: boolean): string {
     if (reviewFor(this.store, workerId)) return "\n\n主控提示（审查流程）：请核对最终结果和其他工人状态后再用 nex done 收尾。";
     const peers = this.store.all(
-      "SELECT id, name, role, title, status FROM cli_team_workers WHERE run_id=? AND status!='failed' ORDER BY created_at DESC, rowid DESC",
+      "SELECT id, name, role, title, status FROM cli_team_workers WHERE run_id=? AND status='active' ORDER BY created_at DESC, rowid DESC",
       runId,
     );
     const others = peers.filter((row) => String(row.id) !== workerId && String(row.name) !== workerName);
@@ -8015,7 +8580,7 @@ export class CliAgentTeamScheduler {
   private parseLimits(raw: unknown): { maxWorkers: number; mailPerHour: number; idlePauseHours: number; circuitBreakerFailures: number } {
     const parsed = this.parseJson<Record<string, unknown>>(raw);
     return {
-      maxWorkers: typeof parsed?.maxWorkers === "number" ? parsed.maxWorkers : DEFAULT_TEAM_SETTINGS.maxWorkers,
+      maxWorkers: teamWorkerLimit(parsed?.maxWorkers),
       mailPerHour: typeof parsed?.mailPerHour === "number" ? parsed.mailPerHour : DEFAULT_TEAM_SETTINGS.limits.mailPerHour,
       idlePauseHours: typeof parsed?.idlePauseHours === "number" ? parsed.idlePauseHours : DEFAULT_TEAM_SETTINGS.limits.idlePauseHours,
       circuitBreakerFailures: typeof parsed?.circuitBreakerFailures === "number" ? parsed.circuitBreakerFailures : DEFAULT_TEAM_SETTINGS.limits.circuitBreakerFailures,

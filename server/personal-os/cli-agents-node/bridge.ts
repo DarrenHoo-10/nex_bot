@@ -63,6 +63,7 @@ import {
   type CliSessionRef,
   type CliSessionWire,
   type CliTeamDeviceConfig,
+  type CliTurnReason,
   type CoreCliMessage,
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
@@ -143,7 +144,7 @@ import {
   type TeamGuardPaths,
 } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
-import { clipUnits, type LocalSession } from "./items.ts";
+import { CODEX_TURN_FAILURE, clipUnits, codexTurnIdFromItem, isCodexFailureNotice, type LocalSession } from "./items.ts";
 import { latestClaudeFailure } from "./claude.ts";
 import { TurnLedger } from "./turn-ledger.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
@@ -294,6 +295,8 @@ export interface CliAgentBridgeOptions {
   hookNode?: string;
   /** How long a Claude session must stay idle before the status fallback reports a turn end. Default 3 s. */
   turnFallbackMs?: number;
+  /** How long a detail-less Codex daemon turn completion waits for a tailed rollout to supply a specific error. Default 250 ms. */
+  codexDaemonDetailGraceMs?: number;
   /** Directory of the hook socket on Unix and the open request lifetime; tests override them. */
   hookSocketDir?: string;
   /** Optional gate checked before accepting new mutating CLI ops or writable streams (F01 desired-state stop gate). */
@@ -738,9 +741,24 @@ export class CliAgentBridge {
   private readonly pendingKbCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
-  private readonly observeErrorsSince = Date.now();
+  private observeErrorsSince: number;
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
-  private readonly codexTails = new Map<string, TranscriptReader>();
+  private readonly codexTails = new Map<string, {
+    reader: TranscriptReader;
+    file: string;
+    address: string;
+    scopeEpoch: number;
+    checkTail: (page: ReaderPage) => void;
+  }>();
+  private readonly pendingCodexDaemonTurns = new Map<string, {
+    ref: CliSessionRef;
+    reason: CliTurnReason;
+    endedAt: number;
+    error?: string;
+    turnId?: string;
+    scopeEpoch: number;
+    timer: NodeJS.Timeout;
+  }>();
   private readonly codexDaemons: CodexDaemons;
   private readonly codexDesktopQueue: Pick<CodexDesktopQueue, "refresh" | "supports" | "send"> | undefined;
   private readonly screens: ScreenPrompts;
@@ -824,7 +842,8 @@ export class CliAgentBridge {
         this.sendJson({ type: "cli.auth", flow });
       },
     });
-    this.turns = new TurnTracker((message) => this.sendJson(message));
+    this.observeErrorsSince = this.now();
+    this.turns = new TurnTracker((message) => this.sendJson(message), options.now);
     this.git = new DeviceGit({ platform: this.platform, ...(options.env ? { env: options.env } : {}) });
     // Placeholder until setScope() binds the authenticated scopeKey (prevents cross-binding relay restoration, P1.07).
     this.streamObserver = new StreamObserver({
@@ -958,7 +977,9 @@ export class CliAgentBridge {
       linked: () => this.isReadyToEmitRequests(),
       ...(options.now ? { now: options.now } : {}),
       onLost: () => this.discovery.reapply({ flush: true }),
-      onTurnCompleted: (ref, reason, endedAt) => { this.turns.report(ref, reason, "codex", { endedAt }); },
+      onTurnCompleted: (ref, reason, endedAt, error, turnId, hasErrorDetail) => {
+        this.handleCodexDaemonTurn(ref, reason, endedAt, error, turnId, hasErrorDetail);
+      },
       log: (level, message) => this.log(level, `codex daemon: ${message}`),
       ...options.codexDaemon,
     });
@@ -1575,6 +1596,12 @@ export class CliAgentBridge {
     this.screens.clear();
     this.codexQuestions.clear();
     this.codexQuestionReads.clear();
+    this.clearCodexTailTracking();
+    this.states.clear();
+    for (const timer of this.fallbackTimers.values()) clearTimeout(timer);
+    this.fallbackTimers.clear();
+    this.turns.clear();
+    this.observeErrorsSince = this.now();
     this.agy.clearRequestsForScopeSwitch();
     this.codexDaemons.clearRequests();
     this.zcode.clearRequestsForScopeSwitch();
@@ -2078,6 +2105,7 @@ export class CliAgentBridge {
     }
     this.screens.relink();
     this.codexQuestions.relink();
+    this.recheckCodexTails();
   }
 
   /** Core accepted the device: report every session and start watching terminals. */
@@ -2326,8 +2354,7 @@ export class CliAgentBridge {
     this.screens.clear();
     this.codexQuestions.clear();
     this.codexQuestionReads.clear();
-    for (const reader of this.codexTails.values()) reader.close();
-    this.codexTails.clear();
+    this.clearCodexTailTracking();
     const hooks = this.hooks;
     this.hooks = null;
     this.hooksStarting = null;
@@ -3986,8 +4013,107 @@ export class CliAgentBridge {
   private dropObserved(ref: string): void {
     this.states.delete(ref);
     this.cancelFallback(ref);
-    this.codexTails.get(ref)?.close();
+    this.flushPendingCodexDaemonTurns(ref);
+    this.codexTails.get(ref)?.reader.close();
     this.codexTails.delete(ref);
+  }
+
+  private clearCodexTailTracking(): void {
+    for (const pending of this.pendingCodexDaemonTurns.values()) clearTimeout(pending.timer);
+    this.pendingCodexDaemonTurns.clear();
+    for (const tail of this.codexTails.values()) tail.reader.close();
+    this.codexTails.clear();
+  }
+
+  private flushCodexDaemonTurn(key: string): void {
+    const pending = this.pendingCodexDaemonTurns.get(key);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingCodexDaemonTurns.delete(key);
+    if (!this.detached && pending.scopeEpoch === this.scopeEpoch) {
+      this.turns.report(pending.ref, pending.reason, "codex", pending);
+    }
+  }
+
+  private flushPendingCodexDaemonTurns(ref: string): void {
+    for (const [key, pending] of this.pendingCodexDaemonTurns) {
+      if (pending.ref === ref) this.flushCodexDaemonTurn(key);
+    }
+  }
+
+  private reportCodexTurn(ref: CliSessionRef, reason: CliTurnReason, endedAt: number, error?: string, turnId?: string): void {
+    const key = JSON.stringify([ref, turnId ?? endedAt]);
+    const pending = this.pendingCodexDaemonTurns.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingCodexDaemonTurns.delete(key);
+      // A plain end marker carries no diagnostic. It must not turn a known
+      // daemon failure into success while we wait for rollout details.
+      if (reason === "end" && pending.reason === "error") {
+        reason = "error";
+        error = pending.error;
+      }
+    }
+    this.turns.report(ref, reason, "codex", { endedAt, error, turnId });
+  }
+
+  private handleCodexDaemonTurn(
+    ref: CliSessionRef,
+    reason: CliTurnReason,
+    endedAt: number,
+    error?: string,
+    turnId?: string,
+    hasErrorDetail?: boolean,
+  ): void {
+    if (this.detached || this.turns.hasReportedTurn(ref, turnId)) return;
+    const specificFailure = hasErrorDetail && error && error !== CODEX_TURN_FAILURE;
+    const graceMs = this.options.codexDaemonDetailGraceMs ?? 250;
+    if (graceMs > 0 && (reason === "end" || (reason === "error" && !specificFailure))) {
+      if (!this.codexTails.has(ref)) {
+        const mine = this.nexbotTerminals();
+        if (mine.has(ref)) this.syncCodexTails(mine);
+      }
+      const tail = this.codexTails.get(ref);
+      if (tail) {
+        const key = JSON.stringify([ref, turnId ?? endedAt]);
+        const existing = this.pendingCodexDaemonTurns.get(key);
+        if (existing) {
+          if (reason === "error") {
+            existing.reason = reason;
+            existing.error = error;
+          }
+          return;
+        }
+        if (this.pendingCodexDaemonTurns.size >= 256) {
+          const oldest = this.pendingCodexDaemonTurns.keys().next().value;
+          if (oldest !== undefined) this.flushCodexDaemonTurn(oldest);
+        }
+        const timer = setTimeout(() => this.flushCodexDaemonTurn(key), graceMs);
+        timer.unref?.();
+        this.pendingCodexDaemonTurns.set(key, { ref, reason, endedAt, error, turnId, scopeEpoch: this.scopeEpoch, timer });
+        void tail.reader.poll();
+        return;
+      }
+    }
+    this.reportCodexTurn(ref, reason, endedAt, error, turnId);
+  }
+
+  private recheckCodexTails(): void {
+    if (this.detached || !this.link_) return;
+    const mine = this.nexbotTerminals();
+    this.syncCodexTails(mine);
+    for (const [ref, tail] of Array.from(this.codexTails)) {
+      if (!mine.has(ref) || tail.scopeEpoch !== this.scopeEpoch) continue;
+      this.track(
+        tail.reader
+          .poll()
+          .then(() => (this.codexTails.get(ref) === tail && !this.detached && this.scopeEpoch === tail.scopeEpoch ? tail.reader.page() : null))
+          .then((page) => {
+            if (page) tail.checkTail(page);
+          })
+          .catch(() => undefined),
+      );
+    }
   }
 
   private cancelFallback(ref: string): void {
@@ -4022,34 +4148,94 @@ export class CliAgentBridge {
 
   /** Follows the rollout of every Codex session in a nex_bot terminal for its turn ends and aborts. */
   private syncCodexTails(mine: ReadonlyMap<string, string>): void {
-    for (const [ref, reader] of Array.from(this.codexTails)) {
-      if (mine.has(ref)) continue;
-      reader.close();
+    for (const [ref, tail] of Array.from(this.codexTails)) {
+      if (mine.has(ref) && tail.scopeEpoch === this.scopeEpoch) continue;
+      this.flushPendingCodexDaemonTurns(ref);
+      tail.reader.close();
       this.codexTails.delete(ref);
     }
-    for (const ref of mine.keys()) {
+    for (const [ref, address] of mine) {
       const parsed = parseCliRef(ref);
-      if (!parsed || !harnessFor(parsed.engine)?.features.transcriptTurnTails || this.codexTails.has(ref)) continue;
+      if (!parsed || !harnessFor(parsed.engine)?.features.transcriptTurnTails) continue;
       const file = this.discovery.transcriptFor(ref);
       if (!file) continue;
+      const existing = this.codexTails.get(ref);
+      if (existing && existing.file === file && existing.address === address && existing.scopeEpoch === this.scopeEpoch) continue;
+      if (existing) {
+        existing.reader.close();
+        this.codexTails.delete(ref);
+      }
+      const info = this.terminals.get(address);
+      // Use the terminal's real launch time so fast failures before rollout discovery are caught,
+      // while restored terminals (`registeredAt === 0`) and resumed sessions never replay old history.
+      const observingSince = info && info.registeredAt > 0 ? info.registeredAt : this.observeErrorsSince;
+      const segment = path.basename(file).replace(/\.jsonl$/i, "");
+      const tailScopeEpoch = this.scopeEpoch;
+      let tailEntry: {
+        reader: TranscriptReader;
+        file: string;
+        address: string;
+        scopeEpoch: number;
+        checkTail: (page: ReaderPage) => void;
+      };
+      // Recover an unemitted terminal failure within the observation window on startup, format-switch
+      // reset, reader rebuild, or reconnect, without attributing a stale failure to a newer turn.
+      const checkTail = ({ items }: ReaderPage): void => {
+        if (this.detached || this.scopeEpoch !== tailScopeEpoch || this.codexTails.get(ref) !== tailEntry) return;
+        let endedTurn: { ts: number; turnId?: string } | null = null;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const item = items[i]!;
+          if (isCodexFailureNotice(item)) {
+            const turnId = codexTurnIdFromItem(item, segment);
+            if (endedTurn && (endedTurn.turnId || turnId ? endedTurn.turnId !== turnId : endedTurn.ts !== item.ts)) break;
+            const endedAt = endedTurn ? endedTurn.ts : item.ts;
+            if (endedAt >= observingSince) {
+              this.reportCodexTurn(ref as CliSessionRef, "error", endedAt, item.text, turnId ?? endedTurn?.turnId);
+            }
+            break;
+          }
+          if (item.kind === "turn") {
+            if (endedTurn) break;
+            if (item.phase !== "ended" || item.ts < observingSince) break;
+            endedTurn = { ts: item.ts, turnId: codexTurnIdFromItem(item, segment) };
+            continue;
+          }
+          if (item.kind === "user" && !item.queued) break;
+        }
+      };
       const reader = new TranscriptReader({
         path: file,
         engine: parsed.engine,
+        onReset: checkTail,
         onItems: (items) => {
+          if (this.detached || this.scopeEpoch !== tailScopeEpoch || this.codexTails.get(ref) !== tailEntry) return;
           for (const item of items) {
+            // The notice precedes its native end marker. TurnTracker deduplicates
+            // by native turnId (or endedAt when absent), even if split across batches.
+            if (isCodexFailureNotice(item)) {
+              this.reportCodexTurn(ref as CliSessionRef, "error", item.ts, item.text, codexTurnIdFromItem(item, segment));
+              continue;
+            }
             if (item.kind !== "turn" || item.phase === "started") continue;
-            this.turns.report(ref as CliSessionRef, item.phase === "aborted" ? "interrupted" : "end", "codex", { endedAt: item.ts });
+            this.reportCodexTurn(
+              ref as CliSessionRef,
+              item.phase === "aborted" ? "interrupted" : "end",
+              item.ts,
+              undefined,
+              codexTurnIdFromItem(item, segment),
+            );
           }
         },
         ...(this.options.readerPollMs === undefined ? {} : { pollMs: this.options.readerPollMs }),
       });
-      this.codexTails.set(ref, reader);
+      tailEntry = { reader, file, address, scopeEpoch: tailScopeEpoch, checkTail };
+      this.codexTails.set(ref, tailEntry);
       this.track(
         reader.start().then(
-          () => undefined,
+          checkTail,
           (error) => {
             this.log("warn", `following ${ref} for turn ends failed: ${String(error)}`);
-            if (this.codexTails.get(ref) === reader) this.codexTails.delete(ref);
+            if (this.codexTails.get(ref) === tailEntry) this.codexTails.delete(ref);
             reader.close();
           },
         ),
@@ -4563,7 +4749,7 @@ export class CliAgentBridge {
     if (expectedGen !== undefined && expectedGen !== this.hcGeneration) return;
     if (expectedScope !== undefined && expectedScope !== activeScopeKey) return;
     const live = new Set<string>();
-    const now = Date.now();
+    const now = this.now();
     const syntheticPidMode = Boolean(this.options.endProcess && !this.options.readProcessCreateTime);
     for (const terminal of terminals) {
       if (terminal.state !== "live") continue;
@@ -4854,7 +5040,7 @@ export class CliAgentBridge {
 
   private tryClaims(): void {
     if (this.pending.length === 0) return;
-    const now = Date.now();
+    const now = this.now();
     const activeScopeKey = this.getScopeKey();
     const limit = this.options.codexClaimMs ?? 10 * 60_000;
     const mapped = new Set(this.observedTerminals().keys());
@@ -7246,13 +7432,13 @@ export class CliAgentBridge {
     cwd: string,
     accountId?: string | null,
     launchOptions?: CliLaunchOptions,
-    ownership?: { launchId: string; scopeKey: string; processCreateTime: string | null; configDir: string; hcGeneration?: number; launchSettingsFile?: string },
+    ownership?: { launchId: string; scopeKey: string; processCreateTime: string | null; configDir: string; hcGeneration?: number; launchSettingsFile?: string; launchedAt?: number },
   ): TerminalInfo {
     const { permissions, effort } = launchOptions ?? {};
     for (const [address, lost] of this.lostTerminals) {
       if (address === terminal.address || (lost.owner.engine === engine && lost.owner.nativeId === nativeId)) this.lostTerminals.delete(address);
     }
-    const now = Date.now();
+    const now = this.now();
     const syntheticPidMode = Boolean(this.options.endProcess && !this.options.readProcessCreateTime);
     // Only mark provenOwned when complete launch receipt (address, valid pid, and OS createTime in non-synthetic mode) is present (P1.06).
     const hasCompleteReceipt = Boolean(
@@ -7270,7 +7456,7 @@ export class CliAgentBridge {
       engine,
       nativeId,
       cwd,
-      registeredAt: now,
+      registeredAt: ownership?.launchedAt ?? now,
       seen: false,
       usedAt: now,
       accountId: accountId ?? null,
@@ -7786,7 +7972,7 @@ export class CliAgentBridge {
     if (!claudeSettingsWritten) {
       launchSettingsFile = await this.writeClaudeLaunchSettings(args.engine, plan, overrides, accountSettings?.dir);
     }
-    const launchedAt = Date.now();
+    const launchedAt = this.now();
     const launchConfigDir = targetConfigDir ?? codexHome ?? "";
     if (this.stoppingScopes.has(scopeKey) || this.scopeEpoch !== startScopeEpoch) throw new OpFailure("paused", "正在停止本机后台任务");
     let spawnedHcGen = this.hcGeneration;
@@ -7865,6 +8051,7 @@ export class CliAgentBridge {
               processCreateTime,
               configDir: launchConfigDir,
               hcGeneration: runResult.hcGeneration,
+              launchedAt,
               ...(launchSettingsFile ? { launchSettingsFile } : {}),
             });
           }
@@ -8055,6 +8242,7 @@ export class CliAgentBridge {
           throw new OpFailure("hc_unavailable", "终端管理器端点正被其他实例占用，请稍后重试");
         }
         let runResult: { terminal: HcTerminal; hc: HcLike; hcGeneration: number };
+        let launchedAt = this.now();
         this.pendingLaunchSettlements += 1;
         try {
           try {
@@ -8093,6 +8281,7 @@ export class CliAgentBridge {
               registeredGen: this.hcRegisteredGen,
               holdsCrossLock: Boolean(releaseCross),
             };
+            launchedAt = this.now();
             this.store.recordLaunchIntent({
               launchId,
               scopeKey,
@@ -8101,6 +8290,7 @@ export class CliAgentBridge {
               accountId: resolvedContinueAccount?.row.id ?? null,
               cwd: plan.cwd,
               configDir: launchConfigDir,
+              createdAt: launchedAt,
             });
             try {
               runResult = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows), hcContext);
@@ -8134,6 +8324,7 @@ export class CliAgentBridge {
               processCreateTime,
               configDir: launchConfigDir,
               hcGeneration: runResult.hcGeneration,
+              launchedAt,
               ...(launchSettingsFile ? { launchSettingsFile } : {}),
             });
           }

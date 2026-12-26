@@ -60,6 +60,7 @@ export class TranscriptReader {
 
   private closed = false;
   private started = false;
+  private starting: Promise<ReaderPage> | null = null;
   private generation = 0;
   private alternateFormat = false;
   private turnMarkers = false;
@@ -108,7 +109,16 @@ export class TranscriptReader {
   async start(previous?: TranscriptReader["checkpoint"]): Promise<ReaderPage> {
     if (this.started) throw new Error("reader already started");
     this.started = true;
-    const page = await this.load(previous);
+    this.starting = this.load(previous);
+    let page: ReaderPage;
+    try {
+      page = await this.starting;
+    } catch (error) {
+      this.close();
+      throw error;
+    } finally {
+      this.starting = null;
+    }
     if (this.closed) return page;
     if (this.opts.watch !== false) {
       try {
@@ -148,6 +158,10 @@ export class TranscriptReader {
     }
     this.polling = (async () => {
       try {
+        // Reconnect and daemon notifications can poll in the same tick as
+        // start(). Until load sets the tail offset, byte zero is history.
+        if (this.starting) await this.starting;
+        if (this.closed) return;
         do {
           this.pollAgain = false;
           await this.pollOnce();
@@ -381,7 +395,7 @@ export class TranscriptReader {
       const line = this.lineAtOffset(known);
       if (line >= 0) return line;
     }
-    const own = new RegExp(`^${this.segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+)(?::\\d+)?$`).exec(id);
+    const own = new RegExp(`^${this.segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+)(?::(?:\\d+|codex-turn-error))?$`).exec(id);
     if (own) {
       const line = this.lineAtOffset(Number(own[1]));
       if (line >= 0) return line;

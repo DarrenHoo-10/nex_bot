@@ -1777,14 +1777,14 @@ export class BotLinks {
       "SELECT * FROM bot_cli_dispatches WHERE id=? AND session_key=? AND status='running' AND after_turn=? AND sent_at=?",
       dispatchId, key, expected.afterTurn, expected.sentAt,
     );
-    if (!row || this.hasActiveTeamRun(dispatchId)) return;
+    if (!row || this.checkTrustQueue(key) || this.hasActiveTeamRun(dispatchId)) return;
 
     // Keep the same token through paging, Git evidence, automatic checks and the input guard.
     // A newer turn or follow-up invalidates it even when the dispatch id stays the same.
     const token = Symbol();
     this.recovering.set(dispatchId, token);
     const current = () => {
-      if (this.closed || this.recovering.get(dispatchId) !== token || this.hasActiveTeamRun(dispatchId)) return false;
+      if (this.closed || this.recovering.get(dispatchId) !== token || this.checkTrustQueue(key) || this.hasActiveTeamRun(dispatchId)) return false;
       if (event) {
         const last = this.hub.lastTurn(key);
         return !last || (last.turn === event.turn && last.endedAt === event.endedAt);
@@ -1794,8 +1794,13 @@ export class BotLinks {
     };
     try {
       if (!current()) return;
-      const claudeFailure = event?.reason === "error" && parseCliKey(key)?.engine === "claude" && this.counts(row, event)
-        ? event.error || "模型请求失败" : undefined;
+      const engine = parseCliKey(key)?.engine;
+      const terminalFailure = event?.reason === "error"
+        && (engine === "claude" || engine === "codex")
+        && this.counts(row, event)
+        && (row.base_ended_at === null || row.base_ended_at === undefined || event.endedAt >= Number(row.base_ended_at))
+        ? event.error || (engine === "codex" ? "Codex 执行失败" : "模型请求失败")
+        : undefined;
       const expectedHash = typeof row.prompt_hash === "string" && row.prompt_hash ? row.prompt_hash : null;
       // An observed turn can use a verified cache. Reconnects and identical consecutive
       // automatic rework prompts need a fresh read to avoid accepting an earlier reply.
@@ -1812,8 +1817,8 @@ export class BotLinks {
           result = await this.readTranscriptForDispatch(row, key, expectedHash, current, !event, event?.endedAt);
         } catch {
           if (!current()) return;
-          if (claudeFailure && cached?.status !== "mismatch") {
-            this.failDispatch(row, claudeFailure, event?.turn);
+          if (terminalFailure && cached?.status !== "mismatch") {
+            this.failDispatch(row, terminalFailure, event?.turn);
             return;
           }
           // Only legacy turn events without a prompt hash may fall back to cached output.
@@ -1824,8 +1829,8 @@ export class BotLinks {
           result = cached;
         }
         if (!current() || result?.status === "mismatch") return;
-        if (claudeFailure && result?.status === "unverified") {
-          this.failDispatch(row, claudeFailure, event?.turn);
+        if (terminalFailure && result?.status === "unverified") {
+          this.failDispatch(row, terminalFailure, event?.turn);
           return;
         }
         if (!result || result.status === "pending" || (result.status === "unverified" && (expectedHash || !event))) {

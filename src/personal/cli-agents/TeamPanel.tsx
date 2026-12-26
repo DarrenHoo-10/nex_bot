@@ -185,7 +185,8 @@ function WorkerRow({
   const tone = workerTone(worker.status);
   const ctx = contextPercent(worker);
   const stats = formatWorkerStats(worker.stats);
-  const canStop = allowStop && isWorkerLive(worker.status);
+  const completed = worker.status === "reported" && (!worker.phase || worker.phase === "accepted");
+  const canStop = allowStop && (isWorkerLive(worker.status) || completed);
   const stopping = busyKey === `stop:${runId}:${worker.name}`;
   const permLabel = cliPermissionLabel(worker.engine, worker.permissions);
   const reason = worker.status === "failed" ? failedReason(worker) : null;
