@@ -122,23 +122,30 @@ impl PgWrite {
         let keys = folders.iter().map(|v| &v.0).collect::<Vec<_>>();
         sqlx::query("INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn)
         SELECT $1,unnest($2::text[]),$3,$4,0,0,0,'' ON CONFLICT DO NOTHING").bind(wid).bind(&keys).bind(legacy.0).bind(&legacy.1).execute(self.connection()).await.map_err(db_error)?;
-        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64)>("SELECT project_key,covered_until,covered_turn,retry_until,retry_turn,failures,coalesce(last_success,0) FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2) AND next_at<=$3 ORDER BY coalesce(last_success,0),project_key LIMIT 32 FOR UPDATE")
+        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64,Value)>("SELECT project_key,covered_until,covered_turn,retry_until,retry_turn,failures,coalesce(last_success,0),inflight FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2) AND next_at<=$3 ORDER BY coalesce(last_success,0),project_key LIMIT 32 FOR UPDATE")
          .bind(wid).bind(keys).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(key, start, first, end, last, failures, last_success)| {
-                let bot = folders.iter().find(|v| v.0 == key)?.1.clone();
-                Some(Cursor {
-                    key,
-                    bot,
-                    last_success,
-                    covered: (start, first),
-                    retry: (end, last),
-                    failures,
-                    limit: if failures >= 3 { 1 } else { 12 },
-                })
-            })
-            .collect())
+        rows.into_iter()
+            .map(
+                |(key, start, first, end, last, failures, last_success, raw)| {
+                    let bot = folders
+                        .iter()
+                        .find(|v| v.0 == key)
+                        .ok_or(CoreError::Invalid)?
+                        .1
+                        .clone();
+                    Ok(Cursor {
+                        flight: flight(raw)?,
+                        key,
+                        bot,
+                        last_success,
+                        covered: (start, first),
+                        retry: (end, last),
+                        failures,
+                        limit: if failures >= 3 { 1 } else { 12 },
+                    })
+                },
+            )
+            .collect()
     }
     pub async fn library_progress(
         &mut self,
@@ -175,7 +182,7 @@ impl PgWrite {
                 },
             )
         };
-        let n=sqlx::query("UPDATE app.matter_state SET covered_until=$3,covered_turn=$4,failures=$5,retry_until=$6,retry_turn=$7,next_at=$8,last_error=$9,last_success=CASE WHEN $10 THEN last_success ELSE $11 END
+        let n=sqlx::query("UPDATE app.matter_state SET inflight='{}',covered_until=$3,covered_turn=$4,failures=$5,retry_until=$6,retry_turn=$7,next_at=$8,last_error=$9,last_success=CASE WHEN $10 THEN last_success ELSE $11 END
          WHERE wid=$1 AND project_key=$2 AND (covered_until,covered_turn,failures)=($12,$13,$14)")
          .bind(wid).bind(&c.key).bind(next.0).bind(next.1).bind(n).bind(retry.0).bind(retry.1).bind(due).bind(msg).bind(failure).bind(at).bind(c.covered.0).bind(&c.covered.1).bind(c.failures).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n != 1 {
@@ -202,12 +209,15 @@ impl PgWrite {
     pub async fn library_apply_matters(
         &mut self,
         mem: &dyn MemoryWrite<Self>,
-        cipher: &WorkspaceCipher,
+        inv: &mut Inventory,
         batch: &Batch,
         available: &HashMap<String, (Page, bool)>,
         changes: &[Value],
         at: i64,
     ) -> Result<Option<String>> {
+        if changes.len() > WRITE_BATCH {
+            return Err(CoreError::Invalid);
+        }
         let mut errors = vec![];
         for (i, v) in changes.iter().enumerate() {
             sqlx::query("SAVEPOINT library_page")
@@ -215,8 +225,6 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
             let result: Result<()> = async {
-                let src = mem.snapshot(self).await?;
-                let inv = self.library_inventory(src, cipher).await?;
                 let (old, data) = matters::check(v, batch, available, mem)?;
                 let mut key = batch.project.clone();
                 if let Some(p) = old {
@@ -242,15 +250,17 @@ impl PgWrite {
                     }
                 } else if key.is_empty() {
                     key = core_domain::domains::library::projects::named(
-                        &inv,
+                        inv,
                         string(&v["project"]),
                         mem,
                     )
                     .map(|v| v.0)
                     .unwrap_or_else(|| "日常".into())
                 }
-                self.write_matter(&inv, mem, &key, old, data, ("nexagent-matters", at))
+                let (_, book) = self
+                    .write_matter(inv, mem, &key, old, data, ("nexagent-matters", at))
                     .await?;
+                replace_book(inv, book);
                 Ok(())
             }
             .await;
@@ -262,6 +272,7 @@ impl PgWrite {
                 if matches!(
                     e,
                     CoreError::StaleFence
+                        | CoreError::Timeout
                         | CoreError::Busy
                         | CoreError::Forbidden
                         | CoreError::Internal
@@ -279,7 +290,18 @@ impl PgWrite {
     }
 }
 
+fn flight(raw: Value) -> Result<Option<Flight>> {
+    if raw == json!({}) {
+        Ok(None)
+    } else {
+        serde_json::from_value(raw)
+            .map(Some)
+            .map_err(|_| CoreError::Internal)
+    }
+}
+
 pub struct Sorting {
+    pub flight: Option<Flight>,
     pub since: i64,
     pub failures: i64,
     pub cursor: String,
@@ -288,14 +310,18 @@ pub struct Sorting {
 }
 impl PgWrite {
     pub async fn library_sorting(&mut self, at: i64) -> Result<Option<Sorting>> {
-        let row=sqlx::query_as::<_,(i64,i64,String,bool,bool)>("SELECT since,failures,page_cursor,done_at IS NOT NULL,next_at<=$2 FROM app.matter_sorting WHERE wid=$1 AND id=1 FOR UPDATE").bind(self.context().wid()).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
-        Ok(row.map(|(since, failures, cursor, finished, due)| Sorting {
-            since,
-            failures,
-            cursor,
-            finished,
-            due,
-        }))
+        let row=sqlx::query_as::<_,(i64,i64,String,bool,bool,Value)>("SELECT since,failures,page_cursor,done_at IS NOT NULL,next_at<=$2,inflight FROM app.matter_sorting WHERE wid=$1 AND id=1 FOR UPDATE").bind(self.context().wid()).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
+        row.map(|(since, failures, cursor, finished, due, raw)| {
+            Ok(Sorting {
+                flight: flight(raw)?,
+                since,
+                failures,
+                cursor,
+                finished,
+                due,
+            })
+        })
+        .transpose()
     }
     pub async fn library_sorted(
         &mut self,
@@ -310,7 +336,7 @@ impl PgWrite {
             3 => at + 21600000,
             _ => 0,
         };
-        sqlx::query("UPDATE app.matter_sorting SET page_cursor=$2,failures=$3,next_at=$4,done_at=$5 WHERE wid=$1 AND id=1")
+        sqlx::query("UPDATE app.matter_sorting SET inflight='{}',page_cursor=$2,failures=$3,next_at=$4,done_at=$5 WHERE wid=$1 AND id=1")
           .bind(self.context().wid()).bind(cursor).bind(failures).bind(next).bind(done.then_some(at)).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
@@ -324,7 +350,7 @@ impl PgWrite {
     pub async fn library_sort_move(
         &mut self,
         mem: &dyn MemoryWrite<Self>,
-        cipher: &WorkspaceCipher,
+        inv: &mut Inventory,
         id: &str,
         target: &str,
         name: &str,
@@ -335,8 +361,6 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         let result = async {
-            let src = mem.snapshot(self).await?;
-            let inv = self.library_inventory(src, cipher).await?;
             let Some(from) = inv
                 .books
                 .iter()
@@ -347,9 +371,12 @@ impl PgWrite {
             if from.project_key.as_deref() == Some(target) {
                 return Ok(false);
             }
-            let mut to = self.project_book(&inv, target, name, mem, at).await?;
-            self.move_pages(&inv, mem, from, &mut to, &[id.into()], at)
+            let mut to = self.project_book(inv, target, name, mem, at).await?;
+            let source = self
+                .move_pages(inv, mem, from, &mut to, &[id.into()], at)
                 .await?;
+            replace_book(inv, source);
+            replace_book(inv, to);
             Ok(true)
         }
         .await;
@@ -368,5 +395,61 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         Ok(moved)
+    }
+}
+
+fn replace_book(inv: &mut Inventory, book: Book) {
+    if let Some(i) = inv.books.iter().position(|b| b.id == book.id) {
+        if book.pages.is_empty() {
+            inv.books.remove(i);
+        } else {
+            inv.books[i] = book;
+        }
+    } else if !book.pages.is_empty() {
+        inv.books.push(book);
+    }
+}
+
+impl PgWrite {
+    /// The workflow and cursor rows are already locked. Save the request
+    /// together with outbox acceptance or the last successfully applied slice.
+    pub async fn library_save_flight(&mut self, folder: Option<&str>, f: &Flight) -> Result<()> {
+        let wid = self.context().wid();
+        let due = if f.unknown { i64::MAX } else { 0 };
+        let result=if let Some(folder)=folder {
+            sqlx::query("UPDATE app.matter_state SET inflight=$3,next_at=$4,last_error=$5 WHERE wid=$1 AND project_key=$2")
+            .bind(wid).bind(folder).bind(json!(f)).bind(due).bind(f.unknown.then_some("整理结果待核实")).execute(self.connection()).await
+        }else{
+            sqlx::query("UPDATE app.matter_sorting SET inflight=$2,next_at=$3 WHERE wid=$1 AND id=1")
+            .bind(wid).bind(json!(f)).bind(due).execute(self.connection()).await
+        }.map_err(db_error)?;
+        if result.rows_affected() != 1 {
+            return Err(stale());
+        }
+        Ok(())
+    }
+    /// D15/D22 calls this after reconciling an unknown outcome. Wake only
+    /// the exact parked key. The worker may only poll its durable receipt.
+    pub async fn library_reconciled(&mut self, key: &str) -> Result<bool> {
+        let wid = self.context().wid();
+        let mut resumed = false;
+        for q in [
+            "UPDATE app.matter_state SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=$2 AND next_at=$3",
+            "UPDATE app.matter_sorting SET next_at=0 WHERE wid=$1 AND inflight->>'key'=$2 AND next_at=$3",
+        ] {
+            resumed |= sqlx::query(q)
+                .bind(wid)
+                .bind(key)
+                .bind(i64::MAX)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?
+                .rows_affected()
+                > 0;
+        }
+        if resumed {
+            self.notify_on_commit("library.matters");
+        }
+        Ok(resumed)
     }
 }

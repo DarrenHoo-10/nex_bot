@@ -1,7 +1,7 @@
 use super::*;
 use core_store::postgres::{PgStore, fixture::Database};
 
-fn app(wid: Uuid, store: PgStore, m: &Memory) -> AppState {
+pub(super) fn app(wid: Uuid, store: PgStore, m: &Memory) -> AppState {
     AppState::new(
         CancellationToken::new(),
         Config {

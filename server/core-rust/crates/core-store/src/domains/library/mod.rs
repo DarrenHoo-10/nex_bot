@@ -39,8 +39,28 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn library_inventory(
         &mut self,
-        mut input: Snapshot,
+        input: Snapshot,
         cipher: &WorkspaceCipher,
+    ) -> Result<Inventory> {
+        self.load_inventory(input, Some(cipher)).await
+    }
+    // Organizing matters needs neither decrypted drafts nor unrelated bodies.
+    pub async fn library_projects(&mut self, reader: &dyn Sources<Self>) -> Result<Inventory> {
+        let input = reader.catalog(self).await?;
+        let mut inv = self.load_inventory(input, None).await?;
+        for b in inv
+            .books
+            .iter_mut()
+            .filter(|b| b.project_key.is_some() && !inv.source.hidden_books.contains(&b.id))
+        {
+            self.library_load_pages(reader, b, 0..b.pages.len()).await?;
+        }
+        Ok(inv)
+    }
+    async fn load_inventory(
+        &mut self,
+        mut input: Snapshot,
+        cipher: Option<&WorkspaceCipher>,
     ) -> Result<Inventory> {
         let wid = self.context().wid();
         if matches!(
@@ -137,7 +157,9 @@ impl<M: Send> PgTx<M> {
                 break;
             }
         }
-        if inv.compose {
+        if inv.compose
+            && let Some(cipher) = cipher
+        {
             let mut cursor = None::<String>;
             loop {
                 let rows=sqlx::query_as::<_,(String,String,String)>("SELECT chapter_id,fingerprint,ciphertext FROM app.library_drafts WHERE wid=$1 AND ciphertext IS NOT NULL AND ($2::text IS NULL OR chapter_id>$2) ORDER BY chapter_id LIMIT 128").bind(wid).bind(&cursor).fetch_all(self.connection()).await.map_err(db_error)?;

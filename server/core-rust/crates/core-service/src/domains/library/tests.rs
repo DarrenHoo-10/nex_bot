@@ -576,12 +576,31 @@ async fn library_owner_http_and_conflicting_edits() {
         )
         .await;
         assert_eq!(status, 200, "{res}");
+        let old_key = res["project"].clone();
+        let (status, res) = send(&app, "owner", "/project-delete", json!({"key":old_key})).await;
+        assert_eq!(status, 200, "{res}");
+        let (status, res) = send(&app, "owner", "/memory-add", json!({"text":"新建事项"})).await;
+        assert_eq!(status, 200, "{res}");
+        let (status, moved) = send(
+            &app,
+            "owner",
+            "/memory-move",
+            json!({"id":res["id"],"name":"开发"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{moved}");
+        assert_ne!(moved["project"], old_key);
+        assert!(string(&moved["project"]).starts_with("开发-"));
     }
     isolated(scenario).await;
 }
 
 #[derive(Default, Clone)]
 struct Model {
+    saved: Arc<std::sync::Mutex<String>>,
+    pending: Arc<std::sync::atomic::AtomicBool>,
+    ready: Arc<std::sync::Mutex<Option<Value>>>,
+    more: Arc<std::sync::atomic::AtomicBool>,
     inbox: Arc<std::sync::atomic::AtomicUsize>,
     model: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -595,6 +614,11 @@ impl work::Organizer<PgWrite> for Model {
     }
     fn inbox<'a>(&'a self, _: &'a mut PgWrite, r: work::Request<'a>) -> Reply<'a, work::Answer> {
         assert_eq!(r.purpose, "nexagent-matters");
+        *self.saved.lock().unwrap() = r.key.into();
+        if self.pending.load(Ordering::SeqCst) {
+            self.inbox.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async { Ok(work::Answer::Pending) });
+        }
         if r.instruction == prompts::REGROUP {
             assert!(array(&r.data["items"]).is_empty());
             assert_eq!(array(&r.data["projects"]).len(), 3);
@@ -617,6 +641,25 @@ impl work::Organizer<PgWrite> for Model {
                 work::Answer::Failed
             })
         })
+    }
+    fn receipt<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        key: &'a str,
+        external: bool,
+    ) -> Reply<'a, work::Answer> {
+        assert!(external);
+        assert_eq!(*self.saved.lock().unwrap(), key);
+        let answer = if self.pending.load(Ordering::SeqCst) {
+            work::Answer::Pending
+        } else {
+            self.ready
+                .lock()
+                .unwrap()
+                .clone()
+                .map_or(work::Answer::Failed, work::Answer::Ready)
+        };
+        Box::pin(async move { Ok(answer) })
     }
     fn model<'a>(&'a self, _: &'a mut PgWrite, _: work::Request<'a>) -> Reply<'a, work::Answer> {
         self.model.fetch_add(1, Ordering::SeqCst);
@@ -641,7 +684,16 @@ impl work::Organizer<PgWrite> for Model {
         c: &'a work::Cursor,
     ) -> Reply<'a, Option<work::Batch>> {
         Box::pin(async move {
-            Ok((c.covered.0==0).then(||work::Batch{project:"repo".into(),turns:vec![json!({"turnId":"t","ref":"cli:d:e:s:t","at":123,"speaker":"user","prompt":"采用试验数据"})]}))
+            let mut turns = vec![
+                json!({"turnId":"t","ref":"cli:d:e:s:t","at":123,"speaker":"user","prompt":"采用试验数据"}),
+            ];
+            if self.more.load(Ordering::SeqCst) {
+                turns.push(json!({"turnId":"u","ref":"cli:d:e:s:u","at":124,"speaker":"user","prompt":"另一轮"}));
+            }
+            Ok((c.covered.0 == 0).then(|| work::Batch {
+                project: "repo".into(),
+                turns,
+            }))
         })
     }
 }
@@ -757,7 +809,7 @@ async fn organizer_recovery_and_cli_confirmation() {
         scheduler(run(Phase::Tick)).await.unwrap();
         scheduler(run(Phase::Recover)).await.unwrap();
         assert_eq!(model.model.load(Ordering::SeqCst), 1);
-        assert_eq!(model.inbox.load(Ordering::SeqCst), 2);
+        assert_eq!(model.inbox.load(Ordering::SeqCst), 1);
         let device = trusted(db.wid, "CLI", "/kb").await;
         let page = json!({"book":"matters-repo","page":"valid"});
         let read_req = command("kb.read", "read", &page);
@@ -942,13 +994,13 @@ async fn regroup_merges_only_eligible_copies_and_reassigns_notes() {
         inv.source.compose_bot=Some("b".into());
         inv.source.folder_targets.insert("branch".into(),vec!["atlas".into()]);
         inv.source.notes=vec![json!({"scope":"project","project_key":"branch","created_at":120,"id":"n1"})];
-        assert!(regroup::regroup(&mut tx,&svc,&workers,&inv,200).await.unwrap());
+        assert!(regroup::regroup(&mut tx,&svc,&workers,&mut inv,200).await.unwrap());
         let moved=m.1.lock().unwrap().remove(0);
         assert_eq!(moved[0],"project-move-notes");
         assert_eq!(moved[1]["notes"],json!(["n1"]));
         assert_eq!(moved[1]["into"],"atlas");
         inv.source.notes.clear();
-        assert!(regroup::regroup(&mut tx,&svc,&workers,&inv,201).await.unwrap());
+        assert!(regroup::regroup(&mut tx,&svc,&workers,&mut inv,201).await.unwrap());
         tx.commit().await.unwrap();
         let inv=svc.read(&mut store.read(&ctx).await.unwrap()).await.unwrap();
         assert_eq!(inv.books.len(),2);
@@ -960,5 +1012,154 @@ async fn regroup_merges_only_eligible_copies_and_reassigns_notes() {
         let call=m.1.lock().unwrap().remove(0);
         assert_eq!(call[0],"project-merge-notes");
         assert_eq!(call[1]["documents"],json!(["doc-atlas-copy"]));
+        // The old display name is already held by another active project.
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let mut inv=svc.write(&mut tx).await.unwrap();
+        inv.source.merge_history.insert("atlas-copy".into(),json!({"name":"other","cover":"","documents":["doc-atlas-copy"],"aliases":[]}));
+        tx.library_memory(&inv,&m,"project-unmerge",&json!({"key":"atlas-copy"}),300).await.unwrap();
+        tx.commit().await.unwrap();
+        let inv=svc.read(&mut store.read(&ctx).await.unwrap()).await.unwrap();
+        let restored=projects::existing(&inv,"atlas-copy").unwrap();
+        assert_eq!(projects::name(restored),"atlas-copy");
+        assert!(restored.pages.iter().any(|p|p.id=="doc-atlas-copy"));
+    }).await
+}
+
+fn synthetic_page(i: usize) -> Value {
+    json!({"action":"create","slug":format!("page-{i}"),"title":format!("有效事项{i}"),"conclusion":"用户已定","aliases":[],"open":"","ongoing":false,"facts":[{"text":"采用试验数据","turns":["T1"],"label":"用户定","quote":"采用试验数据","section":"已定的"}]})
+}
+
+#[tokio::test]
+async fn pending_turns_survive_restart_and_split_mixed_reply() {
+    use crate::http::jobs::{Phase, Run};
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+        INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+         VALUES(app.current_wid(),'repo','w','local-owner','repo','事项 · repo','','workspace','active',1,1,1,'repo');
+        INSERT INTO app.matter_pages VALUES(app.current_wid(),'doc','repo','[]','',false,1,'[]','[]',1,'{}',1);").await;
+        let m=Memory::default();
+        m.0.lock().unwrap().push(("repo".into(),Page{id:"doc".into(),slug:"manual".into(),version:1,title:"已定事项".into(),content:"原始内容".into(),..Default::default()}));
+        let model=Model::default();
+        model.pending.store(true,Ordering::SeqCst);
+        let scheduler=JOBS.iter().find(|j|j.name=="library.matters").unwrap().run;
+        let run=|| Run{
+            state:command_tests::app(db.wid,store.clone(),&m).with_service(Workers(Box::new(model.clone()))),
+            context:ctx.clone(),fence:fence.clone(),phase:Phase::Recover,stop:CancellationToken::new()
+        };
+        let cursor=||sqlx::query_as::<_,(i64,Value,Option<String>)>("SELECT covered_until,inflight,last_error FROM app.matter_state WHERE project_key='repo'").fetch_one(&db.admin);
+        scheduler(run()).await.unwrap();
+        let (_,f,_)=cursor().await.unwrap();
+        assert_eq!(f["end"],json!([123,"t"]));
+        assert!(!f.to_string().contains("原始内容"));
+        model.more.store(true,Ordering::SeqCst);
+        {
+            let mut docs=m.0.lock().unwrap();
+            docs[0].1.version=2;
+            docs[0].1.title="手改".into();
+        }
+        scheduler(run()).await.unwrap();
+        assert_eq!(cursor().await.unwrap().1,f);
+        db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET inflight=jsonb_set(inflight,'{started}','1')").await;
+        scheduler(run()).await.unwrap();
+        assert_eq!(cursor().await.unwrap().1["unknown"],true);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(!tx.library_reconciled("other").await.unwrap());
+        assert!(tx.library_reconciled(string(&f["key"])).await.unwrap());
+        tx.commit().await.unwrap();
+        model.pending.store(false,Ordering::SeqCst);
+        let mut pages=vec![json!({"action":"update","slug":"manual","title":"旧回复"})];
+        pages.extend((1..=10).map(synthetic_page));
+        *model.ready.lock().unwrap()=Some(json!({"pages":pages}));
+        scheduler(run()).await.unwrap();
+        let (covered,f,_)=cursor().await.unwrap();
+        assert_eq!(covered,0);
+        assert_eq!(f["offset"],8);
+        assert_eq!(m.0.lock().unwrap().len(),8);
+        scheduler(run()).await.unwrap();
+        let (covered,f,error)=cursor().await.unwrap();
+        assert_eq!(covered,123);
+        assert_eq!(f,json!({}));
+        assert!(error.unwrap().contains("第1页"));
+        assert_eq!(m.0.lock().unwrap().len(),11);
+        assert_eq!(m.0.lock().unwrap()[0].1.title,"手改");
+        assert_eq!(model.inbox.load(Ordering::SeqCst),1);
+        assert_eq!(model.model.load(Ordering::SeqCst),0);
+    }).await;
+}
+
+#[tokio::test]
+async fn regroup_receipt_preserves_numbers_and_commits_eight_at_a_time() {
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+           INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
+           INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+           VALUES(app.current_wid(),'src','w','local-owner','src','事项 · src','','workspace','active',1,1,1,'src');
+           INSERT INTO app.matter_pages SELECT app.current_wid(),'p'||n,'src','[]','',false,1,'[]','[]',1,'{}',1 FROM generate_series(0,9)n;").await;
+        let m=Memory::default();
+        for i in 0..10 {
+            m.0.lock().unwrap().push(("src".into(),Page{id:format!("p{i}"),version:1,slug:format!("item-{i}"),title:format!("测试{i}"),content:"示例".into(),..Default::default()}));
+        }
+        let model=Model::default();
+        let workers=Workers(Box::new(model.clone()));
+        model.pending.store(true,Ordering::SeqCst);
+        let app=command_tests::app(db.wid,store.clone(),&m);
+        let svc=app.service::<Services>().unwrap();
+        for pass in 0..4{
+            if pass==1{
+                m.0.lock().unwrap()[0].1.version+=1;
+            }
+            if pass==2{
+                *model.ready.lock().unwrap()=Some(json!({"items":(1..=10).map(|i|json!({"id":i,"project":"target"})).collect::<Vec<_>>() }));
+                model.pending.store(false,Ordering::SeqCst);
+            }
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            let mut inv=tx.library_projects(&m).await.unwrap();
+            inv.source.compose_bot=Some("b".into());
+            regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass).await.unwrap();
+            tx.commit().await.unwrap();
+            let moved=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.matter_pages WHERE project_key='target'").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(moved,[0,0,7,9][pass as usize]);
+        }
+        assert_eq!(model.inbox.load(Ordering::SeqCst),1);
+        assert_eq!(m.0.lock().unwrap()[0].0,"src");
+        let cursor:(String,Value)=sqlx::query_as("SELECT page_cursor,inflight FROM app.matter_sorting").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(cursor,("p9".into(),json!({})));
+    }).await;
+}
+
+#[tokio::test]
+async fn ten_thousand_page_organizer_write_lock() {
+    use std::time::Instant;
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+           INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+           VALUES(app.current_wid(),'atlas','w','local-owner','atlas','合成书','','workspace','active',1,1,1);").await;
+        let m=Memory::default();
+        m.0.lock().unwrap().extend((0..10000).map(|i|("atlas".into(),Page{id:format!("d{i}"),version:1,slug:format!("doc-{i}"),title:format!("合成示例{i}"),content:"示例".repeat(128),..Default::default()})));
+        let batch=work::Batch{project:"repo".into(),turns:vec![json!({"at":123,"turnId":"t","ref":"cli:d:e:s:t","speaker":"user","prompt":"采用试验数据"})]};
+        let changes=(0..8).map(synthetic_page).collect::<Vec<_>>();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let start=Instant::now();
+        tx.library_lock().await.unwrap();
+        let mut inv=tx.library_projects(&m).await.unwrap();
+        assert_eq!(inv.books[0].pages.len(),10000);
+        let loaded=start.elapsed();
+        let errors=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&changes,200).await.unwrap();
+        assert_eq!(errors,None);
+        assert_eq!(projects::existing(&inv,"repo").unwrap().pages.len(),9);
+        tx.commit().await.unwrap();
+        eprintln!("D26 10000 pages organizer lock through commit={:?}, headers={loaded:?}, 8 writes",start.elapsed());
+        let internal:i64=sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgname='library_state' AND tgrelid NOT IN ('app.kb_books'::regclass,'app.matter_pages'::regclass,'app.library_settings'::regclass,'app.library_reading'::regclass,'app.matter_aliases'::regclass)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(internal,0);
     }).await
 }

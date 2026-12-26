@@ -146,6 +146,10 @@ pub trait Organizer<T>: Send + Sync {
 
     fn inbox<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
     fn model<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
+    /// Look up a previously committed D22/D15 request only. Never enqueue
+    /// here. Ready results must stay immutable across restart and pagination.
+    /// Unknown delivery remains Pending until the provider reconciles it.
+    fn receipt<'a>(&'a self, tx: &'a mut T, key: &'a str, external: bool) -> Reply<'a, Answer>;
     /// D25 supplies visible, sanitized turns ordered by (at, turnId). The
     /// retry upper bound is inclusive. A batch must address a single project.
     fn turns<'a>(&'a self, tx: &'a mut T, cursor: &'a Cursor) -> Reply<'a, Option<Batch>>;
@@ -157,7 +161,50 @@ pub trait Organizer<T>: Send + Sync {
         limit: i64,
     ) -> Reply<'a, Vec<(String, String)>>;
 }
-#[derive(Default)]
+pub const WRITE_BATCH: usize = 8;
+/// No prompts, page bodies or replies are retained in D26. The adapter owns
+/// the durable response. Match numbered references against the original IDs.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Flight {
+    pub key: String,
+    pub external: bool,
+    pub started: i64,
+    pub end: (i64, String),
+    pub source_hash: String,
+    pub pages: Vec<PageRef>,
+    pub offset: usize,
+    pub errors: Option<String>,
+    pub result_hash: String,
+    pub groups_done: bool,
+    pub merge: Option<(String, String, Vec<String>)>,
+    pub last: bool,
+    pub unknown: bool,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PageRef {
+    pub id: String,
+    pub version: i64,
+    pub binding: String,
+    pub numbered: bool,
+}
+impl PageRef {
+    pub fn new(p: &Page, project: &str, numbered: bool) -> Self {
+        Self {
+            id: p.id.clone(),
+            version: p.version,
+            binding: crate::legacy_digest::hash(
+                &json!([project, p.slug, p.access_level]).to_string(),
+            ),
+            numbered,
+        }
+    }
+    pub fn matches(&self, p: &Page, project: &str) -> bool {
+        self.id == p.id
+            && self.version == p.version
+            && self.binding == Self::new(p, project, false).binding
+    }
+}
+#[derive(Default, Clone)]
 pub struct Cursor {
     pub key: String,
     pub bot: String,
@@ -166,6 +213,7 @@ pub struct Cursor {
     pub failures: i64,
     pub last_success: i64,
     pub limit: usize,
+    pub flight: Option<Flight>,
 }
 /// The first outstanding folder per single-project lane runs concurrently.
 /// Ambiguous and unassigned folders wait for all such lanes to finish.
@@ -174,7 +222,7 @@ pub fn lanes(
     snapshot: &Snapshot,
     external: bool,
 ) -> (Vec<Vec<Cursor>>, Vec<Cursor>) {
-    queue.sort_by_key(|c| c.last_success);
+    queue.sort_by_key(|c| (c.flight.is_none(), c.last_success));
     let mut lanes = indexmap::IndexMap::<&str, Vec<Cursor>>::new();
     let mut serial = Vec::new();
     for c in queue {

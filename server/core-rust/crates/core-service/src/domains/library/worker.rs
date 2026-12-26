@@ -367,24 +367,80 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     tx.commit().await?;
     Ok(None)
 }
+
+/// New delivery and lookup are separate operations. Request data is never
+/// reconstructed for a pending receipt. Only definitive failure can switch
+/// an external request to the model lane.
+pub(super) async fn dispatch(
+    tx: &mut PgWrite,
+    w: &Workers,
+    bot: &str,
+    data: &Value,
+    stamp: &Value,
+    f: &mut Flight,
+    field: &str,
+) -> Result<Answer> {
+    let purpose = "nexagent-matters";
+    let instruction = prompts::instruction(purpose, data);
+    f.key = hash(&json!([purpose, bot, stamp, &instruction, data]).to_string());
+    let request = || Request {
+        instruction: &instruction,
+        purpose,
+        bot,
+        data,
+        key: &f.key,
+    };
+    if f.external {
+        match w.0.inbox(tx, request()).await? {
+            Answer::Pending => return Ok(Answer::Pending),
+            Answer::Ready(v) if v[field].is_array() => return Ok(Answer::Ready(v)),
+            _ => f.external = false,
+        }
+    }
+    w.0.model(tx, request()).await
+}
+pub(super) async fn poll(
+    tx: &mut PgWrite,
+    w: &Workers,
+    flight: &mut Flight,
+    folder: Option<&str>,
+    at: i64,
+) -> Result<Answer> {
+    let reply = w.0.receipt(tx, &flight.key, flight.external).await?;
+    // A reconciled reply can span more than one committed slice.
+    flight.unknown = false;
+    if matches!(reply, Answer::Pending) && at.saturating_sub(flight.started) >= 1_800_000 {
+        flight.unknown = true;
+        tx.library_save_flight(folder, flight).await?;
+    }
+    Ok(reply)
+}
+
+enum Outcome {
+    Idle,
+    Waiting,
+    Applied(usize),
+    More,
+}
+
 async fn matters_job(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
     let w = r.state.service::<Workers>()?;
     let at = now(&r.state)?;
     let mut tx = store.write(&r.context, &r.fence).await?;
-    let inv = svc.write(&mut tx).await?;
+    tx.library_lock().await?;
+    let mut inv = tx.library_projects(&*svc.memory).await?;
     let mut again = tx.library_gc(at).await?;
     if !inv.source.enabled {
         tx.commit().await?;
         return Ok(next(again));
     }
-    if super::regroup::regroup(&mut tx, &svc, &w, &inv, at).await? {
+    if super::regroup::regroup(&mut tx, &svc, &w, &mut inv, at).await? {
         tx.commit().await?;
         return Ok(next(true));
     }
     let organized = w.0.organized("matters");
-    let deadline = Instant::now() + Duration::from_secs(if organized { 1800 } else { 300 });
     let mut after = String::new();
     let mut queue = vec![];
     loop {
@@ -405,143 +461,35 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
             break;
         }
     }
+
     let (lanes, serial) = work::lanes(queue, &inv.source, organized);
-    // The external worker reads the outbox after commit. Queue one request
-    // per independent project. A pending receipt blocks only its own lane.
     let mut pending = false;
-    let mut fresh = inv;
     let n = lanes.len();
-    for (i, lane) in lanes.into_iter().chain([serial]).enumerate() {
+    let mut budget = WRITE_BATCH;
+    'jobs: for (i, lane) in lanes.into_iter().chain([serial]).enumerate() {
         if i == n && pending {
             break;
         }
         'lane: for mut c in lane {
             for pass in 0..3 {
-                if r.stop.is_cancelled() || Instant::now() >= deadline {
-                    break 'lane;
+                if r.stop.is_cancelled() {
+                    break 'jobs;
                 }
-                let Some(mut batch) = w.0.turns(&mut tx, &c).await? else {
-                    break;
-                };
-                batch.end(&c)?;
-                let loose = batch.project.is_empty();
-                let all = fresh
-                    .books
-                    .iter()
-                    .filter(|b| {
-                        projects::visible(&fresh, b)
-                            && (loose || b.project_key.as_deref() == Some(&batch.project))
-                    })
-                    .flat_map(|b| &b.pages)
-                    .filter(|p| p.matter.is_some())
-                    .collect::<Vec<_>>();
-                let mut related = prompts::related(&all, &batch.turns, &*svc.retrieval);
-                if loose {
-                    let mut seen = std::collections::HashSet::new();
-                    related.retain(|p| seen.insert(&p.slug));
-                }
-                let pages = if loose { &related } else { &all };
-                let names = loose.then(|| {
-                    fresh
-                        .books
-                        .iter()
-                        .filter(|b| projects::visible(&fresh, b))
-                        .map(projects::name)
-                        .chain(
-                            fresh
-                                .source
-                                .repositories
-                                .iter()
-                                .take(40)
-                                .map(String::as_str),
-                        )
-                        .filter(|s| {
-                            *s != "日常"
-                                && !svc.memory.looks_secret(s)
-                                && !svc.memory.permission_memory(s)
-                        })
-                        .take(60)
-                        .map(String::from)
-                        .collect()
-                });
-                let Some(data) = prompts::model_input(
-                    &batch.turns,
-                    pages,
-                    &related,
-                    &*svc.memory,
-                    names,
-                    w.0.window(&c.bot),
-                ) else {
-                    break;
-                };
-                batch.turns.truncate(array(&data["turns"]).len());
-                let end = batch.end(&c)?;
-                let stamp = json!([
-                    c.key,
-                    c.covered,
-                    c.failures,
-                    end,
-                    batch.project,
-                    batch.turns.iter().map(|v| &v["ref"]).collect::<Vec<_>>(),
-                    pages.iter().map(|p| (&p.id, p.version)).collect::<Vec<_>>()
-                ]);
-                let mut available = HashMap::new();
-                let shown = array(&data["index"])
-                    .iter()
-                    .chain(array(&data["details"]))
-                    .map(|v| string(&v["slug"]))
-                    .collect::<std::collections::HashSet<_>>();
-                for p in pages {
-                    if !shown.contains(p.slug.as_str()) {
-                        continue;
-                    }
-                    let numbered = array(&data["details"]).iter().any(|v| v["slug"] == p.slug);
-                    match tx.library_protected(&*svc.memory, p).await {
-                        Ok(protected) => {
-                            available.insert(p.slug.clone(), (protected, numbered));
-                        }
-                        // Refuse this page without blocking other project lanes.
-                        Err(CoreError::Legacy { status: 409, .. }) => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                let valid = |v: &Value| {
-                    v["pages"].as_array().is_some_and(|items| {
-                        items.iter().all(|item| {
-                            matters::check(item, &batch, &available, &*svc.memory).is_ok()
-                        })
-                    })
-                };
-                match answer(
-                    &mut tx,
-                    &w,
-                    &c.bot,
-                    "nexagent-matters",
-                    &data,
-                    &stamp,
-                    valid,
-                )
-                .await?
-                {
-                    Answer::Pending | Answer::Unavailable => {
+                match organize(&mut tx, &svc, &w, &mut inv, &c, at, budget).await? {
+                    Outcome::Idle => break,
+                    Outcome::Waiting => {
                         pending = true;
                         break 'lane;
                     }
-                    Answer::Ready(v) if v["pages"].is_array() => {
-                        let errors = tx
-                            .library_apply_matters(
-                                &*svc.memory,
-                                &svc.cipher,
-                                &batch,
-                                &available,
-                                array(&v["pages"]),
-                                at,
-                            )
-                            .await?;
-                        tx.library_progress(&c, end, at, false, errors).await?;
-                        if !array(&v["pages"]).is_empty() {
-                            let source = svc.memory.snapshot(&mut tx).await?;
-                            fresh = tx.library_inventory(source, &svc.cipher).await?;
+                    Outcome::More => {
+                        again = true;
+                        break 'jobs;
+                    }
+                    Outcome::Applied(n) => {
+                        budget -= n;
+                        if budget == 0 {
+                            again = true;
+                            break 'jobs;
                         }
                         if pass == 2 {
                             again = true;
@@ -550,7 +498,7 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
                         let Some(next) = tx
                             .library_folders(
                                 &[(c.key.clone(), c.bot.clone())],
-                                &fresh.source.legacy_cursor,
+                                &inv.source.legacy_cursor,
                                 at,
                             )
                             .await?
@@ -558,11 +506,7 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
                         else {
                             break;
                         };
-                        c = next
-                    }
-                    _ => {
-                        tx.library_progress(&c, end, at, true, None).await?;
-                        break;
+                        c = next;
                     }
                 }
             }
@@ -570,4 +514,237 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
     }
     tx.commit().await?;
     Ok(next(again))
+}
+
+fn source_hash(bot: &str, batch: &Batch) -> String {
+    hash(&json!([bot, batch.project, batch.turns]).to_string())
+}
+
+async fn organize(
+    tx: &mut PgWrite,
+    svc: &Services,
+    w: &Workers,
+    fresh: &mut Inventory,
+    c: &Cursor,
+    at: i64,
+    budget: usize,
+) -> Result<Outcome> {
+    let mut flight = c.flight.clone().unwrap_or_default();
+    let mut reply = None;
+    if c.flight.is_some() {
+        let answer = poll(tx, w, &mut flight, Some(&c.key), at).await?;
+        if matches!(answer, Answer::Pending) {
+            return Ok(Outcome::Waiting);
+        }
+        reply = Some(answer);
+    }
+    let bounded = Cursor {
+        retry: if reply.is_some() {
+            flight.end.clone()
+        } else {
+            c.retry.clone()
+        },
+        ..c.clone()
+    };
+    let Some(mut batch) = w.0.turns(tx, &bounded).await? else {
+        if reply.is_some() {
+            tx.library_progress(c, flight.end, at, false, Some("整理来源已撤回".into()))
+                .await?;
+        }
+        return Ok(Outcome::Idle);
+    };
+    if reply.is_some() {
+        batch.turns.retain(|t| {
+            (shelf::number(&t["at"]), string(&t["turnId"])) <= (flight.end.0, flight.end.1.as_str())
+        });
+        if batch.turns.is_empty()
+            || batch.end(&bounded)? != flight.end
+            || source_hash(&c.bot, &batch) != flight.source_hash
+        {
+            tx.library_progress(c, flight.end, at, false, Some("整理来源已变化".into()))
+                .await?;
+            return Ok(Outcome::Idle);
+        }
+    }
+    batch.end(c)?;
+    let fallback = flight.external
+        && flight.result_hash.is_empty()
+        && reply
+            .as_ref()
+            .is_some_and(|a| !matches!(a,Answer::Ready(v) if v["pages"].is_array()));
+    let result = if let Some(answer) = reply.filter(|_| !fallback) {
+        answer
+    } else {
+        let loose = batch.project.is_empty();
+        let all = fresh
+            .books
+            .iter()
+            .filter(|b| {
+                projects::visible(fresh, b)
+                    && (loose || b.project_key.as_deref() == Some(&batch.project))
+            })
+            .flat_map(|b| &b.pages)
+            .filter(|p| p.matter.is_some())
+            .collect::<Vec<_>>();
+        let mut related = prompts::related(&all, &batch.turns, &*svc.retrieval);
+        if loose {
+            let mut seen = std::collections::HashSet::new();
+            related.retain(|p| seen.insert(&p.slug));
+        }
+        let pages = if loose { &related } else { &all };
+        let names = loose.then(|| {
+            fresh
+                .books
+                .iter()
+                .filter(|b| projects::visible(fresh, b))
+                .map(projects::name)
+                .chain(
+                    fresh
+                        .source
+                        .repositories
+                        .iter()
+                        .take(40)
+                        .map(String::as_str),
+                )
+                .filter(|s| {
+                    *s != "日常" && !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s)
+                })
+                .take(60)
+                .map(String::from)
+                .collect()
+        });
+        let Some(data) = prompts::model_input(
+            &batch.turns,
+            pages,
+            &related,
+            &*svc.memory,
+            names,
+            w.0.window(&c.bot),
+        ) else {
+            return Ok(Outcome::Idle);
+        };
+        batch.turns.truncate(array(&data["turns"]).len());
+        let end = batch.end(c)?;
+        let stamp = json!([
+            c.key,
+            c.covered,
+            c.failures,
+            end,
+            batch.project,
+            batch.turns.iter().map(|v| &v["ref"]).collect::<Vec<_>>(),
+            pages.iter().map(|p| (&p.id, p.version)).collect::<Vec<_>>()
+        ]);
+
+        let shown = array(&data["index"])
+            .iter()
+            .chain(array(&data["details"]))
+            .map(|v| string(&v["slug"]))
+            .collect::<std::collections::HashSet<_>>();
+        let bindings = fresh
+            .books
+            .iter()
+            .filter_map(|b| b.project_key.as_deref().map(|k| (b, k)))
+            .flat_map(|(b, k)| b.pages.iter().map(move |p| (p.id.as_str(), k)))
+            .collect::<HashMap<_, _>>();
+        flight = Flight {
+            external: !fallback && w.0.organized("matters"),
+            started: at,
+            end,
+            source_hash: source_hash(&c.bot, &batch),
+            pages: pages
+                .iter()
+                .filter(|p| shown.contains(p.slug.as_str()))
+                .map(|p| {
+                    PageRef::new(
+                        p,
+                        bindings[p.id.as_str()],
+                        array(&data["details"]).iter().any(|v| v["slug"] == p.slug),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        dispatch(tx, w, &c.bot, &data, &stamp, &mut flight, "pages").await?
+    };
+    match result {
+        Answer::Pending => {
+            tx.library_save_flight(Some(&c.key), &flight).await?;
+            Ok(Outcome::Waiting)
+        }
+        Answer::Ready(v) if v["pages"].is_array() => {
+            let changes = array(&v["pages"]);
+            let end = changes.len().min(flight.offset + budget);
+            let digest = hash(&v.to_string());
+            if !flight.result_hash.is_empty() && flight.result_hash != digest || flight.offset > end
+            {
+                return Err(CoreError::Invalid);
+            }
+            let refs = flight
+                .pages
+                .iter()
+                .map(|r| (r.id.as_str(), r))
+                .collect::<HashMap<_, _>>();
+            let mut available = HashMap::new();
+            let wanted = changes[flight.offset..end]
+                .iter()
+                .map(|v| slug(string(&v["slug"]), "item"))
+                .collect::<std::collections::HashSet<_>>();
+            for b in fresh.books.iter().filter(|b| projects::visible(fresh, b)) {
+                let key = b.project_key.as_deref().unwrap();
+                for p in b
+                    .pages
+                    .iter()
+                    .filter(|p| p.matter.is_some() && wanted.contains(&p.slug))
+                {
+                    let Some(r) = refs.get(p.id.as_str()).filter(|r| r.matches(p, key)) else {
+                        continue;
+                    };
+                    match tx.library_protected(&*svc.memory, p).await {
+                        Ok(protected) => {
+                            available.insert(p.slug.clone(), (protected, r.numbered));
+                        }
+                        Err(CoreError::Legacy { status: 409, .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            let applied = end - flight.offset;
+            if let Some(err) = tx
+                .library_apply_matters(
+                    &*svc.memory,
+                    fresh,
+                    &batch,
+                    &available,
+                    &changes[flight.offset..end],
+                    at,
+                )
+                .await?
+            {
+                flight.errors = Some(match flight.errors {
+                    Some(prev) => format!("{prev}，{err}"),
+                    None => err,
+                });
+            }
+            if end < changes.len() {
+                flight.result_hash = digest;
+                flight.offset = end;
+                tx.library_save_flight(Some(&c.key), &flight).await?;
+                return Ok(Outcome::More);
+            }
+            tx.library_progress(c, flight.end, at, false, flight.errors)
+                .await?;
+            Ok(Outcome::Applied(applied))
+        }
+        _ if !flight.result_hash.is_empty() => {
+            // A missing receipt cannot authorize a second dispatch of pages
+            // already committed. Keep the original key for reconciliation.
+            flight.unknown = true;
+            tx.library_save_flight(Some(&c.key), &flight).await?;
+            Ok(Outcome::Waiting)
+        }
+        _ => {
+            tx.library_progress(c, flight.end, at, true, None).await?;
+            Ok(Outcome::Idle)
+        }
+    }
 }

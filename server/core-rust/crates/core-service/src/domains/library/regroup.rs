@@ -1,6 +1,6 @@
-use super::worker::answer;
+use super::worker::{dispatch, poll};
 use super::*;
-use core_domain::domains::library::work::Answer;
+use core_domain::domains::library::work::{Answer, Flight, PageRef, WRITE_BATCH};
 /// Only imported books that still carry their folder name may be regrouped.
 /// Model requests expose titles and conclusions with transient numbered IDs.
 /// Any new project needs at least two votes from distinct live pages.
@@ -8,30 +8,32 @@ pub(super) async fn regroup(
     tx: &mut PgWrite,
     svc: &Services,
     w: &Workers,
-    inv: &Inventory,
+    inv: &mut Inventory,
     at: i64,
 ) -> Result<bool> {
     let Some(state) = tx.library_sorting(at).await? else {
         return Ok(false);
     };
-    let Some(bot) = inv.source.compose_bot.as_deref() else {
+    let Some(bot) = inv.source.compose_bot.clone() else {
         return Ok(false);
     };
     let safe = |s: &str| !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s);
     let mut pages = vec![];
     let mut former_count = 0;
-    for (folder, targets) in &inv.source.folder_targets {
-        let Some(target) = projects::repository(folder, targets).filter(|s| safe(s)) else {
-            continue;
-        };
-        let old = projects::existing(inv, folder);
-        if old.is_some_and(|b| !projects::visible(inv, b) || !projects::former(b, state.since))
-            || tx.library_retired(target).await?
-        {
-            continue;
-        }
-        if move_folder(tx, svc, inv, folder, target, None, at).await? {
-            return Ok(true);
+    if state.flight.is_none() {
+        for (folder, targets) in &inv.source.folder_targets.clone() {
+            let Some(target) = projects::repository(folder, targets).filter(|s| safe(s)) else {
+                continue;
+            };
+            let old = projects::existing(inv, folder);
+            if old.is_some_and(|b| !projects::visible(inv, b) || !projects::former(b, state.since))
+                || tx.library_retired(target).await?
+            {
+                continue;
+            }
+            if move_folder(tx, svc, inv, folder, target, None, at).await? {
+                return Ok(true);
+            }
         }
     }
     if state.finished || !state.due {
@@ -102,7 +104,10 @@ pub(super) async fn regroup(
             .take(40)
             .map(|key| json!({"key":key})),
     );
-    if pages.is_empty() && (!state.cursor.is_empty() || former_count < 2 || projects.len() < 2) {
+    if state.flight.is_none()
+        && pages.is_empty()
+        && (!state.cursor.is_empty() || former_count < 2 || projects.len() < 2)
+    {
         return finish(tx, svc, inv, state.since, at).await;
     }
     let items = pages
@@ -126,13 +131,53 @@ pub(super) async fn regroup(
             .map(|(p, _, _)| (&p.id, p.version))
             .collect::<Vec<_>>()
     ]);
-    let response = answer(tx, w, bot, "nexagent-matters", &data, &stamp, |v| {
-        v["items"].is_array()
-    })
-    .await?;
+    let mut flight = state.flight.unwrap_or_default();
+    let current = || Flight {
+        started: at,
+        external: w.0.organized("matters"),
+        end: (
+            state.since,
+            pages.last().map_or_else(String::new, |v| v.0.id.clone()),
+        ),
+        last: done,
+        source_hash: hash(&bot),
+        pages: pages
+            .iter()
+            .map(|(p, key, loose)| PageRef::new(p, key, *loose))
+            .collect(),
+        ..Default::default()
+    };
+    let response = if flight.key.is_empty() {
+        flight = current();
+        dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
+    } else {
+        let result = poll(tx, w, &mut flight, None, at).await?;
+        match result {
+            Answer::Pending => return Ok(false),
+            _ if flight.source_hash != hash(&bot) => {
+                tx.library_sorted(&flight.end.1, 0, flight.last, at).await?;
+                return Ok(true);
+            }
+            Answer::Ready(ref v) if v["items"].is_array() => result,
+            _ if flight.external && flight.result_hash.is_empty() => {
+                flight = current();
+                flight.external = false;
+                dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
+            }
+            _ => result,
+        }
+    };
     let reply = match response {
-        Answer::Pending | Answer::Unavailable => return Ok(false),
+        Answer::Pending => {
+            tx.library_save_flight(None, &flight).await?;
+            return Ok(false);
+        }
         Answer::Ready(v) if v["items"].is_array() => v,
+        _ if !flight.result_hash.is_empty() => {
+            flight.unknown = true;
+            tx.library_save_flight(None, &flight).await?;
+            return Ok(false);
+        }
         _ if state.failures < 3 => {
             tx.library_sorted(&state.cursor, state.failures + 1, false, at)
                 .await?;
@@ -140,54 +185,99 @@ pub(super) async fn regroup(
         }
         _ => json!({"items":[]}),
     };
+    let digest = hash(&reply.to_string());
+    if !flight.result_hash.is_empty() && flight.result_hash != digest {
+        return Err(CoreError::Invalid);
+    }
+    flight.result_hash = digest;
+    // Preserve the numbered items across edits, reordering and prior batches.
+    // Ignore moved, deleted and manually changed pages rather than renumbering.
+    let live = inv
+        .books
+        .iter()
+        .filter(|b| projects::visible(inv, b) && projects::former(b, state.since))
+        .flat_map(|b| {
+            b.pages
+                .iter()
+                .filter(|p| p.matter.is_some())
+                .map(move |p| (p.id.as_str(), (b, p)))
+        })
+        .collect::<HashMap<_, _>>();
+    let eligible = flight
+        .pages
+        .iter()
+        .map(|r| {
+            live.get(r.id.as_str()).is_some_and(|(b, p)| {
+                let key = b.project_key.as_deref().unwrap();
+                r.matches(p, key)
+                    && inv
+                        .source
+                        .folder_targets
+                        .get(key)
+                        .is_none_or(|t| projects::loose_targets(t))
+            })
+        })
+        .collect::<Vec<_>>();
     let mut named = HashMap::new();
-    for group in array(&reply["projects"]) {
+    for group in array(&reply["projects"])
+        .iter()
+        .filter(|_| !flight.groups_done)
+    {
         let Some(name) = group["name"].as_str() else {
             continue;
         };
-        let src = svc.memory.snapshot(tx).await?;
-        let active = tx.library_inventory(src, &svc.cipher).await?;
         let keys = array(&group["keys"])
             .iter()
             .filter(|k| counts_by_key.contains_key(string(k)))
             .cloned()
             .collect::<Vec<_>>();
         let Some((first, others)) =
-            projects::copies_to_merge(&active, &keys, state.since, &counts_by_key)
+            projects::copies_to_merge(inv, &keys, state.since, &counts_by_key)
         else {
             continue;
         };
         for other in others {
-            let src = svc.memory.snapshot(tx).await?;
-            let current = tx.library_inventory(src, &svc.cipher).await?;
-            tx.library_memory(
-                &current,
-                &*svc.memory,
-                "project-merge",
-                &json!({"key":feed::project(other),"into":feed::project(first)}),
-                at,
-            )
-            .await?;
-            named.insert(projects::plain_name(other), first.to_owned());
+            if inv
+                .merged
+                .values()
+                .flatten()
+                .any(|a| a["key"] == feed::project(other))
+            {
+                continue;
+            }
+            if let Some((from, to, _)) = &flight.merge
+                && (from != other || to != first)
+            {
+                continue;
+            }
+            let (_, _, ids) = flight
+                .merge
+                .get_or_insert_with(|| (other.into(), first.into(), vec![]));
+            if tx
+                .library_merge(inv, &*svc.memory, other, first, Some(ids), at)
+                .await?
+            {
+                flight.merge = None;
+            }
+            tx.library_save_flight(None, &flight).await?;
+            return Ok(true);
         }
         let plain = projects::plain_name(name);
         if plain.is_empty() || plain == "日常" || !safe(name) || units(name) > 24 {
             continue;
         }
-        let src = svc.memory.snapshot(tx).await?;
-        let current = tx.library_inventory(src, &svc.cipher).await?;
-        let Some(primary) = projects::existing(&current, first) else {
+        let Some(primary) = projects::existing(inv, first) else {
             continue;
         };
-        let conflict = current
+        let conflict = inv
             .books
             .iter()
-            .filter(|b| projects::visible(&current, b) && b.id != primary.id)
+            .filter(|b| projects::visible(inv, b) && b.id != primary.id)
             .any(|b| {
                 projects::plain_name(projects::name(b)) == plain
                     || projects::plain_name(b.project_key.as_deref().unwrap()) == plain
             })
-            || current.source.notes.iter().any(|n| {
+            || inv.source.notes.iter().any(|n| {
                 n["project_key"] != first
                     && projects::plain_name(string(&n["project_key"])) == plain
             });
@@ -200,18 +290,19 @@ pub(super) async fn regroup(
         }
         if projects::name(primary) == first && name != first && projects::copies(name, first) {
             tx.library_memory(
-                &current,
+                inv,
                 &*svc.memory,
                 "project-update",
                 &json!({"key":feed::project(first),"name":name}),
                 at,
             )
             .await?;
+            tx.library_save_flight(None, &flight).await?;
+            return Ok(true);
         }
         named.entry(plain).or_insert_with(|| first.to_owned());
     }
-    let src = svc.memory.snapshot(tx).await?;
-    let active = tx.library_inventory(src, &svc.cipher).await?;
+    flight.groups_done = true;
     let mut choice = HashMap::new();
     let mut counts = HashMap::new();
     for item in array(&reply["items"]) {
@@ -220,7 +311,7 @@ pub(super) async fn regroup(
             .map(|x| x as usize)
             .or_else(|| string(&item["id"]).parse().ok())
             .and_then(|i: usize| i.checked_sub(1))
-            .filter(|&i| i < pages.len())
+            .filter(|&i| eligible.get(i) == Some(&true))
         else {
             continue;
         };
@@ -231,7 +322,7 @@ pub(super) async fn regroup(
         let Some((key, name, exists)) = named
             .get(&projects::plain_name(raw))
             .map(|k| (k.clone(), k.clone(), true))
-            .or_else(|| projects::named(&active, raw, &*svc.memory))
+            .or_else(|| projects::named(inv, raw, &*svc.memory))
         else {
             continue;
         };
@@ -241,7 +332,18 @@ pub(super) async fn regroup(
         *counts.entry(key.clone()).or_insert(0) += 1;
         choice.insert(i, (key, name, exists));
     }
-    for (i, (p, _, loose)) in pages.iter().enumerate() {
+    let end = (flight.offset + WRITE_BATCH).min(flight.pages.len());
+    for (i, p) in flight
+        .pages
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(flight.offset)
+    {
+        if !eligible[i] {
+            continue;
+        }
+        let loose = p.numbered;
         let selected = choice
             .get(&i)
             .filter(|(key, _, exists)| {
@@ -258,27 +360,29 @@ pub(super) async fn regroup(
         let Some((target, name)) = selected.or(loose.then_some(("日常", "日常"))) else {
             continue;
         };
-        tx.library_sort_move(&*svc.memory, &svc.cipher, &p.id, target, name, at)
+        tx.library_sort_move(&*svc.memory, inv, &p.id, target, name, at)
             .await?;
     }
-    let cursor = pages.last().map_or("", |v| v.0.id.as_str());
-    if done {
-        let src = svc.memory.snapshot(tx).await?;
-        let current = tx.library_inventory(src, &svc.cipher).await?;
-        return finish(tx, svc, &current, state.since, at).await;
+    if end < flight.pages.len() {
+        flight.offset = end;
+        tx.library_save_flight(None, &flight).await?;
+        return Ok(true);
     }
-    tx.library_sorted(cursor, 0, false, at).await?;
+    if flight.last && end == 0 {
+        return finish(tx, svc, inv, state.since, at).await;
+    }
+    tx.library_sorted(&flight.end.1, 0, false, at).await?;
     Ok(true)
 }
 
 async fn finish(
     tx: &mut PgWrite,
     svc: &Services,
-    inv: &Inventory,
+    inv: &mut Inventory,
     since: i64,
     at: i64,
 ) -> Result<bool> {
-    for (folder, targets) in &inv.source.folder_targets {
+    for (folder, targets) in &inv.source.folder_targets.clone() {
         if folder == "日常" || !projects::loose_targets(targets) {
             continue;
         }
@@ -297,7 +401,7 @@ async fn finish(
 async fn move_folder(
     tx: &mut PgWrite,
     svc: &Services,
-    inv: &Inventory,
+    inv: &mut Inventory,
     folder: &str,
     target: &str,
     before: Option<i64>,
@@ -305,10 +409,20 @@ async fn move_folder(
 ) -> Result<bool> {
     let mut moved = false;
     if let Some(b) = projects::existing(inv, folder) {
-        for p in b.pages.iter().filter(|p| p.slug != "index").take(16) {
-            moved |= tx
-                .library_sort_move(&*svc.memory, &svc.cipher, &p.id, target, target, at)
-                .await?;
+        let ids = b
+            .pages
+            .iter()
+            .filter(|p| p.slug != "index")
+            .take(WRITE_BATCH)
+            .map(|p| p.id.clone())
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            for id in ids {
+                moved |= tx
+                    .library_sort_move(&*svc.memory, inv, &id, target, target, at)
+                    .await?;
+            }
+            return Ok(moved);
         }
         if b.pages
             .iter()

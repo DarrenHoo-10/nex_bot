@@ -185,28 +185,31 @@ pub const TABLES: &[Mapping] = &[
             Column::new("updated_at", Kind::Integer),
         ],
     ),
-    Mapping::copy(
-        "matter_state",
-        "app.matter_state",
-        &["project_key"],
-        &[
-            Column::new("project_key", Kind::Text),
-            Column::new("covered_until", Kind::Integer),
-            Column::new("covered_turn", Kind::Text),
-            Column::new("failures", Kind::Integer),
-            Column::new("next_at", Kind::Integer),
-            Column::new("retry_until", Kind::Integer),
-            Column::new("retry_turn", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("last_error", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("last_success", Kind::Integer)
-            },
-        ],
-    ),
+    Mapping {
+        defaults: &["inflight"],
+        ..Mapping::copy(
+            "matter_state",
+            "app.matter_state",
+            &["project_key"],
+            &[
+                Column::new("project_key", Kind::Text),
+                Column::new("covered_until", Kind::Integer),
+                Column::new("covered_turn", Kind::Text),
+                Column::new("failures", Kind::Integer),
+                Column::new("next_at", Kind::Integer),
+                Column::new("retry_until", Kind::Integer),
+                Column::new("retry_turn", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("last_error", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("last_success", Kind::Integer)
+                },
+            ],
+        )
+    },
     Mapping {
         validate: vector,
         ..Mapping::copy(
@@ -248,7 +251,7 @@ pub const TABLES: &[Mapping] = &[
         ],
     ),
     Mapping {
-        defaults: &["page_cursor"],
+        defaults: &["page_cursor", "inflight"],
         ..Mapping::copy(
             "matter_sorting",
             "app.matter_sorting",
