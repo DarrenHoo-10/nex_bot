@@ -299,6 +299,27 @@ async fn journal_io_failure_and_concurrent_replay_are_source_scoped() {
         tx.commit().await.unwrap();
         let entries:Journal=restart.cipher.decrypt_json(&tokio::fs::read_to_string(&restart.journal).await.unwrap()).unwrap();
         assert_eq!(entries.len(),2);
+
+        // Only the commit acknowledgement went missing. The ciphertext must
+        // remain byte-for-byte identical across registration and restart.
+        let mut v=json!({"botId":"b","documentId":"safe"});
+        let plan=store.read(&ctx).await.unwrap().memory_preview(OWNER,&v).await.unwrap();
+        v["revision"]=json!(plan.revision);
+        let safe=JournalEntry{id:"safe-id".into(),plan};
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.prepare_memory_intent(OWNER,&v,&safe).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut entries=entries;
+        entries.push(safe);
+        let original=cfg.cipher.encrypt_json(&entries).unwrap();
+        tokio::fs::write(&cfg.journal,&original).await.unwrap();
+        background::recover(&store,&ctx,&f,&restart).await.unwrap();
+        background::recover(&store,&ctx,&f,&config(cfg.journal.clone())).await.unwrap();
+        assert_eq!(tokio::fs::read_to_string(&cfg.journal).await.unwrap(),original);
+        assert!(store.read(&ctx).await.unwrap().memory_intents().await.unwrap().is_empty());
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        assert_eq!(tx.pending_forget().await.unwrap().len(),3);
+        tx.commit().await.unwrap();
         tokio::fs::remove_file(&cfg.journal).await.unwrap();
         tokio::fs::remove_dir(folder).await.unwrap();
     }).await;

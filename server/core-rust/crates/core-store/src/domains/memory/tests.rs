@@ -63,6 +63,101 @@ async fn visibility() {
 }
 
 #[tokio::test]
+async fn journal_receipts_match_the_generation_and_never_emit_twice() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        let mut v = json!({"botId":"a","documentId":"doc"});
+        let plan = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .memory_preview("fixture", &v)
+            .await
+            .unwrap();
+        v["revision"] = json!(plan.revision);
+        let mut entry = JournalEntry { id: id(), plan };
+        let cursor = || async {
+            let mut read = store.read(&ctx).await.unwrap();
+            sqlx::query_scalar::<_, i64>("SELECT cursor_value FROM app.sync_head")
+                .fetch_one(read.connection())
+                .await
+                .unwrap()
+        };
+        for published in [false, true] {
+            entry.id = id();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.prepare_memory_intent("fixture", &v, &entry)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let mut bad = entry.clone();
+            bad.plan.revision.push('!');
+            let mismatch = JournalResult::Published(std::slice::from_ref(&bad));
+            assert!(matches!(
+                store.register_result(&ctx, &fence, &mismatch).await,
+                Err(CoreError::Conflict)
+            ));
+            let stale = JournalEntry {
+                id: id(),
+                plan: entry.plan.clone(),
+            };
+            assert!(matches!(
+                store
+                    .register_result(&ctx, &fence, &JournalResult::Unpublished(&stale))
+                    .await,
+                Err(CoreError::StaleFence)
+            ));
+            assert_eq!(
+                store
+                    .read(&ctx)
+                    .await
+                    .unwrap()
+                    .memory_intents()
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let positive = JournalResult::Published(std::slice::from_ref(&entry));
+            let negative = JournalResult::Unpublished(&entry);
+            let (actual, other) = if published {
+                (&positive, &negative)
+            } else {
+                (&negative, &positive)
+            };
+            store.register_result(&ctx, &fence, actual).await.unwrap();
+            let recorded = cursor().await;
+            store.register_result(&ctx, &fence, actual).await.unwrap();
+            assert!(matches!(
+                store.register_result(&ctx, &fence, other).await,
+                Err(CoreError::InputMismatch)
+            ));
+            assert!(matches!(
+                store.register_result(&ctx, &fence, &mismatch).await,
+                Err(CoreError::InputMismatch)
+            ));
+            assert_eq!(cursor().await, recorded);
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert_eq!(
+                tx.pending_forget().await.unwrap().len(),
+                usize::from(published)
+            );
+            if !published {
+                assert!(matches!(
+                    tx.queue_forget(&entry).await,
+                    Err(CoreError::Conflict)
+                ));
+            }
+            tx.commit().await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn journal_and_causal_closure() {
     isolated(|db|async move{
     use core_domain::legacy_crypto::WorkspaceCipher;
@@ -272,6 +367,50 @@ async fn thirty_thousand_notes() {
    timings.sort();
    eprintln!("D27 30k notes / 112 rare pair searches incl. tx: median {:?}, p95 {:?}, max {:?}",timings[55],timings[106],timings[111]);
  }).await;
+}
+
+#[tokio::test]
+async fn embedding_registration_is_exact_after_races_and_revocation() {
+    isolated(|db| async move {
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        let reader=Reader::owner("fixture");
+        let row=store.read(&ctx).await.unwrap().memory_rows(&reader,Pool::Document,
+            &Filter{ids:&["doc".into()],exact:true,..Default::default()},1).await.unwrap().pop().unwrap();
+        let attempt=Uuid::new_v4();
+        let rows=[(row.clone(),Vector{model:"test".into(),values:vec![1.,0.]})];
+        let changed=[(row,Vector{model:"test".into(),values:vec![0.,1.]})];
+        let one=EmbeddingResult::new(attempt,&reader,0,&rows).unwrap();
+        let other=EmbeddingResult::new(attempt,&reader,0,&changed).unwrap();
+        let second=EmbeddingResult::new(Uuid::new_v4(),&reader,0,&changed).unwrap();
+        let cursor=||async {
+            let mut read=store.read(&ctx).await.unwrap();
+            sqlx::query_scalar::<_,i64>("SELECT cursor_value FROM app.sync_head")
+                .fetch_one(read.connection()).await.unwrap()
+        };
+        assert_eq!(store.register_result(&ctx,&fence,&one).await.unwrap(),1);
+        let first=cursor().await;
+        assert_eq!(store.register_result(&ctx,&fence,&one).await.unwrap(),1);
+        assert!(matches!(store.register_result(&ctx,&fence,&other).await,Err(CoreError::InputMismatch)));
+        assert_eq!(cursor().await,first);
+        assert_eq!(store.register_result(&ctx,&fence,&second).await.unwrap(),0);
+        let mut read=store.read(&ctx).await.unwrap();
+        let bytes: Vec<u8>=sqlx::query_scalar("SELECT vector FROM app.memory_vectors WHERE ref_id='doc'")
+            .fetch_one(read.connection()).await.unwrap();
+        assert_eq!(bytes,[1_f32.to_le_bytes(),0_f32.to_le_bytes()].concat());
+        drop(read);
+        db.seed(&store,&ctx,&fence,"DELETE FROM app.memory_vectors; UPDATE app.memory_documents SET status='deleted' WHERE id='doc'").await;
+        let stale=EmbeddingResult::new(Uuid::new_v4(),&reader,0,&rows).unwrap();
+        assert_eq!(store.register_result(&ctx,&fence,&one).await.unwrap(),1);
+        assert_eq!(store.register_result(&ctx,&fence,&second).await.unwrap(),0);
+        assert_eq!(store.register_result(&ctx,&fence,&stale).await.unwrap(),0);
+        let mut read=store.read(&ctx).await.unwrap();
+        let total:i64=sqlx::query_scalar("SELECT count(*) FROM app.memory_vectors")
+            .fetch_one(read.connection()).await.unwrap();
+        assert_eq!(total,0);
+    }).await;
 }
 
 #[tokio::test]

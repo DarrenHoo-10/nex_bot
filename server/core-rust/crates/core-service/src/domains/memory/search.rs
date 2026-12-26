@@ -502,13 +502,25 @@ impl Search<'_> {
     }
     pub async fn embed(&self, fence: &WriteFence, pool: Pool, limit: usize) -> Result<Value> {
         let prepared = self.prepare_embeddings(pool, limit).await?;
+        self.register_embeddings(fence, &prepared).await
+    }
+
+    pub(super) async fn register_embeddings(
+        &self,
+        fence: &WriteFence,
+        prepared: &PreparedEmbeddings,
+    ) -> Result<Value> {
         if prepared.rows.is_empty() {
             return Ok(prepared.result(0));
         }
-        let mut tx = self.store.write(self.ctx, fence).await?;
-        let result = prepared.save(&mut tx, &self.reader).await?;
-        tx.commit().await?;
-        Ok(result)
+        let record = core_store::domains::memory::EmbeddingResult::new(
+            prepared.attempt,
+            &self.reader,
+            prepared.version.ok_or(CoreError::Internal)?,
+            &prepared.rows,
+        )?;
+        let count = self.store.register_result(self.ctx, fence, &record).await?;
+        Ok(prepared.result(count))
     }
     pub(super) async fn prepare_embeddings(
         &self,
@@ -549,6 +561,7 @@ impl Search<'_> {
                 && validate_content(&r.title, &r.text()).is_ok()
         });
         let mut prepared = PreparedEmbeddings {
+            attempt: Uuid::new_v4(),
             rows: vec![],
             pending,
             version: Some(config_version),
@@ -821,6 +834,7 @@ fn legacy_query_matrix() {
 
 #[derive(Default)]
 pub(super) struct PreparedEmbeddings {
+    attempt: Uuid,
     rows: Vec<(Row, Vector)>,
     pending: usize,
     version: Option<i64>,

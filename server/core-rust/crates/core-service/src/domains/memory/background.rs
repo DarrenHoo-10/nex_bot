@@ -1,4 +1,5 @@
 use super::*;
+use core_store::domains::memory::JournalResult;
 use tokio::{
     fs,
     io::AsyncWriteExt,
@@ -89,6 +90,7 @@ pub(super) async fn recover(
         return Ok(());
     }
     let mut entries = journal(config).await?;
+    let on_disk = entries.len();
     for pending in &staged {
         if let Some(old) = entries.iter().find(|e| e.id == pending.id) {
             if json!(&old.plan) != json!(&pending.plan) {
@@ -98,7 +100,7 @@ pub(super) async fn recover(
             entries.push(pending.clone());
         }
     }
-    if !staged.is_empty() {
+    if entries.len() != on_disk {
         let temp = prepare(config, &entries).await?;
         let (locked, published) = publish(config, guard, temp).await?;
         if !published {
@@ -106,15 +108,33 @@ pub(super) async fn recover(
         }
         guard = locked;
     }
-    // A bounded transaction for each group of already-durable generations.
-    let replay = if initial { &entries } else { &staged };
-    for chunk in replay.chunks(32) {
-        let mut tx = store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
-        for entry in chunk {
-            tx.confirm_memory_intent(entry).await?;
+    // An interrupted publisher may have renamed the file but not synced its
+    // directory. Reconfirm durability without replacing the journal again.
+    #[cfg(unix)]
+    if !staged.is_empty() && entries.len() == on_disk {
+        fs::File::open(config.journal.parent().ok_or(CoreError::Internal)?)
+            .await
+            .map_err(|_| CoreError::UnknownEffect)?
+            .sync_all()
+            .await
+            .map_err(|_| CoreError::UnknownEffect)?;
+    }
+    if !staged.is_empty() {
+        store
+            .register_result(ctx, fence, &JournalResult::Published(&staged))
+            .await?;
+    }
+    // A restored database may predate some files. Rebuild missing barriers
+    // independently of confirmations, without reopening completed work.
+    if initial {
+        for chunk in entries[..on_disk].chunks(32) {
+            let mut tx = store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
+            for entry in chunk {
+                tx.queue_forget(entry).await?;
+            }
+            tx.commit().await?;
         }
-        tx.commit().await?;
     }
     state.loaded.store(true, Ordering::Release);
     drop(guard);
@@ -153,16 +173,20 @@ pub async fn forget(
     let guard = match publish(config, guard, temp).await {
         Ok((guard, true)) => guard,
         Ok((_guard, false)) => {
-            let mut tx = store.write(ctx, fence).await?;
-            tx.cancel_unpublished_memory_intent(&entry.id).await?;
-            tx.commit().await?;
+            store
+                .register_result(ctx, fence, &JournalResult::Unpublished(&entry))
+                .await?;
             return Err(CoreError::Internal);
         }
         Err(e) => return Err(e),
     };
-    let mut tx = store.write(ctx, fence).await?;
-    tx.confirm_memory_intent(&entry).await?;
-    tx.commit().await?;
+    store
+        .register_result(
+            ctx,
+            fence,
+            &JournalResult::Published(std::slice::from_ref(&entry)),
+        )
+        .await?;
     drop(guard);
     let mut tx = store.write(ctx, fence).await?;
     let response = tx
@@ -177,15 +201,34 @@ pub async fn forget(
     Ok(response)
 }
 
+// Limit provider calls without cancelling a registration that has already
+// received a result. The store owns its retry budget inside the drain scope.
+async fn embed_pool(
+    lookup: &Search<'_>,
+    fence: &WriteFence,
+    pool: Pool,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(CoreError::Timeout);
+    }
+    let prepared = tokio::time::timeout_at(
+        deadline.min(now + Duration::from_secs(2)),
+        lookup.prepare_embeddings(pool, 8),
+    )
+    .await
+    .map_err(|_| CoreError::Timeout)??;
+    lookup.register_embeddings(fence, &prepared).await?;
+    Ok(())
+}
+
 async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     let config = run.state.service::<Config>()?;
     let store = run.state.store()?;
     let ctx = &run.context;
     let fence = &run.fence;
-    if !matches!(
-        tokio::time::timeout(Duration::from_secs(5), recover(store, ctx, fence, &config)).await,
-        Ok(Ok(()))
-    ) {
+    if recover(store, ctx, fence, &config).await.is_err() {
         eprintln!("memory.due: journal replay deferred");
     }
     let mut tx = store.write(ctx, fence).await?;
@@ -247,8 +290,13 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         .memory_batch(OWNER, &*config.ports, &allowed, &windows)
         .await?;
     tx.commit().await?;
+    let deadline = Instant::now() + Duration::from_secs(15);
     let embeddings = async {
-        let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
+        let providers = tokio::time::timeout_at(deadline, async {
+            Providers::load(&mut store.read(ctx).await?, OWNER, &config).await
+        })
+        .await
+        .map_err(|_| CoreError::Timeout)??;
         if providers.model().is_some() {
             let lookup = Search {
                 store,
@@ -257,11 +305,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                 providers: &providers,
             };
             for pool in [Pool::Note, Pool::Document] {
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(2), lookup.embed(fence, pool, 8))
-                        .await,
-                    Ok(Ok(_))
-                ) {
+                if embed_pool(&lookup, fence, pool, deadline).await.is_err() {
                     eprintln!("memory.due: embedding pool unavailable");
                 }
             }
@@ -278,11 +322,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                     providers: &providers,
                 };
                 for pool in [Pool::Memory, Pool::Episode] {
-                    if !matches!(
-                        tokio::time::timeout(Duration::from_secs(2), lookup.embed(fence, pool, 8))
-                            .await,
-                        Ok(Ok(_))
-                    ) {
+                    if embed_pool(&lookup, fence, pool, deadline).await.is_err() {
                         eprintln!("memory.due: embedding pool unavailable");
                     }
                 }
@@ -290,10 +330,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         }
         Ok::<_, CoreError>(())
     };
-    if !matches!(
-        tokio::time::timeout(Duration::from_secs(15), embeddings).await,
-        Ok(Ok(()))
-    ) {
+    if embeddings.await.is_err() {
         eprintln!("memory.due: embedding cycle deferred");
     }
     Ok(Some(
@@ -309,6 +346,6 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: "memory.due",
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Cancel,
+    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
     run: |run| Box::pin(pump(run)),
 }];

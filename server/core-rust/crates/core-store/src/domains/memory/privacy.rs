@@ -1,5 +1,9 @@
 use super::*;
-use crate::domains::conversations::Services;
+use crate::{
+    domains::conversations::Services,
+    postgres::registration::{self, Registration},
+};
+use core_domain::access::RequestHash;
 
 pub type Erasers = dyn ForgetHooks<PgWrite>;
 use core_domain::legacy_crypto::WorkspaceCipher;
@@ -362,9 +366,37 @@ impl PgWrite {
         Ok(journal.len())
     }
     pub async fn queue_forget(&mut self, entry: &JournalEntry) -> Result<()> {
+        if self.insert_forget_rule(entry).await? {
+            self.notify_on_commit("memory.due");
+        }
+        Ok(())
+    }
+    async fn insert_forget_rule(&mut self, entry: &JournalEntry) -> Result<bool> {
         self.lock_workflow().await?;
         self.check_internal()?;
-        let plan = json!(&entry.plan).to_string();
+        if self.has_forget_rule(entry).await? {
+            return Ok(false);
+        }
+        // A confirmed absence is final even if an old file later resurfaces.
+        if val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.inbound_receipt WHERE source='memory.journal' AND event_key=$1)",
+            &entry.id
+        ) {
+            return Err(CoreError::Conflict);
+        }
+        exec!(
+            self,
+            "INSERT INTO app.memory_forget_rules(wid,id,selector_hash,plan_json,status,created_at) VALUES(app.current_wid(),$1,$2,$3,'pending',$4)",
+            &entry.id,
+            &entry.plan.selector_hash,
+            json!(&entry.plan).to_string(),
+            now()
+        );
+        Ok(true)
+    }
+
+    async fn has_forget_rule(&mut self, entry: &JournalEntry) -> Result<bool> {
         let old: Option<String> = opt!(
             self,
             "SELECT plan_json FROM app.memory_forget_rules WHERE id=$1 FOR UPDATE",
@@ -376,18 +408,9 @@ impl PgWrite {
             if canonical(&json!(original)) != canonical(&json!(entry.plan)) {
                 return Err(CoreError::Conflict);
             }
-        } else {
-            exec!(
-                self,
-                "INSERT INTO app.memory_forget_rules(wid,id,selector_hash,plan_json,status,created_at) VALUES(app.current_wid(),$1,$2,$3,'pending',$4)",
-                &entry.id,
-                &entry.plan.selector_hash,
-                plan,
-                now()
-            );
+            return Ok(true);
         }
-        self.notify_on_commit("memory.due");
-        Ok(())
+        Ok(false)
     }
     pub async fn pending_forget(&mut self) -> Result<Vec<String>> {
         self.lock_workflow().await?;
@@ -760,7 +783,9 @@ impl PgWrite {
         {
             return Err(error("清理范围已变化，请重新预览"));
         }
-        self.queue_forget(entry).await?;
+        if !self.insert_forget_rule(entry).await? {
+            return Err(CoreError::Conflict);
+        }
         exec!(
             self,
             "INSERT INTO app.memory_journal_intents(wid,rule_id) VALUES(app.current_wid(),$1)",
@@ -768,31 +793,62 @@ impl PgWrite {
         );
         Ok(())
     }
-    pub async fn confirm_memory_intent(&mut self, entry: &JournalEntry) -> Result<()> {
-        self.lock_workflow().await?;
-        self.check_internal()?;
-        self.queue_forget(entry).await?;
-        exec!(
-            self,
-            "DELETE FROM app.memory_journal_intents WHERE rule_id=$1",
-            &entry.id
-        );
-        Ok(())
-    }
 }
 
-impl PgWrite {
-    /// Only used after a failed rename with the unique source file still
-    /// present. Never cancel a confirmed, imported or concurrently applied rule.
-    pub async fn cancel_unpublished_memory_intent(&mut self, id: &str) -> Result<()> {
-        self.lock_workflow().await?;
-        self.check_internal()?;
-        exec!(
-            self,
-            "DELETE FROM app.memory_forget_rules f WHERE f.id=$1 AND f.status='pending'
-            AND EXISTS(SELECT FROM app.memory_journal_intents i WHERE i.rule_id=f.id)",
-            id
-        );
+/// A publication result only settles the exact, previously staged generation.
+/// Importing an older backup without an intent is a separate operation.
+pub enum JournalResult<'a> {
+    Published(&'a [JournalEntry]),
+    Unpublished(&'a JournalEntry),
+}
+
+impl registration::sealed::Sealed for JournalResult<'_> {}
+impl Registration for JournalResult<'_> {
+    type Output = ();
+
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.lock_workflow().await?;
+        tx.check_internal()?;
+        let (entries, published) = match *self {
+            Self::Published(entries) => (entries, true),
+            Self::Unpublished(entry) => (std::slice::from_ref(entry), false),
+        };
+        for entry in entries {
+            let digest = RequestHash::of(canonical(&json!([published, entry.plan])).as_bytes());
+            let receipt = format!("memory.journal:{}", entry.id);
+            if tx
+                .accept_delivery("memory.journal", &entry.id, digest, &receipt)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            if !tx.has_forget_rule(entry).await? {
+                return Err(CoreError::StaleFence);
+            }
+            let changed = if published {
+                exec!(
+                    tx,
+                    "DELETE FROM app.memory_journal_intents WHERE rule_id=$1",
+                    &entry.id
+                )
+            } else {
+                // A failed rename is conclusive only while its unique source
+                // still exists. The FK cascades to this generation's intent.
+                exec!(
+                    tx,
+                    "DELETE FROM app.memory_forget_rules f WHERE f.id=$1 AND f.status='pending'
+                    AND EXISTS(SELECT FROM app.memory_journal_intents i WHERE i.rule_id=f.id)",
+                    &entry.id
+                )
+            };
+            if changed != 1 {
+                return Err(CoreError::StaleFence);
+            }
+            if published {
+                tx.notify_on_commit("memory.due");
+            }
+        }
         Ok(())
     }
 }

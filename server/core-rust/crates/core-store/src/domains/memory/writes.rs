@@ -506,11 +506,13 @@ impl PgWrite {
         config_version: i64,
     ) -> Result<bool> {
         self.lock_workflow().await?;
-        let current: i64 = val!(
+        let current: bool = val!(
             self,
-            "SELECT coalesce((SELECT version FROM app.memory_retrieval_settings WHERE kind='embedding'),0)"
+            "SELECT coalesce((SELECT enabled=1 AND version=$1 AND model=$2 AND (dimensions IS NULL OR dimensions=$3)
+             FROM app.memory_retrieval_settings WHERE kind='embedding'),$1=0)",
+            config_version, &vector.model, vector.values.len() as i64
         );
-        if current != config_version {
+        if !current {
             return Ok(false);
         }
         let rows = self
@@ -520,21 +522,30 @@ impl PgWrite {
                 &Filter {
                     all: true,
                     ids: std::slice::from_ref(&row.id),
+                    model: Some((&vector.model, vector.values.len())),
                     exact: true,
                     ..Default::default()
                 },
                 1,
             )
             .await?;
-        if !rows
-            .first()
-            .is_some_and(|live| live.version == row.version && live.embedding() == row.embedding())
+        let Some(live) = rows.first() else {
+            return Ok(false);
+        };
+        if live.version != row.version
+            || live.updated != row.updated
+            || live.embedding() != row.embedding()
         {
             return Ok(false);
         }
         let packed: Vec<_> = vector.values.iter().flat_map(|v| v.to_le_bytes()).collect();
         if similarity(&vector.values, &packed).is_none() {
             return Err(CoreError::Invalid);
+        }
+        // Another batch can finish during provider I/O. The first valid
+        // vector for the current model, dimensions and content wins.
+        if live.fresh() {
+            return Ok(live.vector.as_deref() == Some(packed.as_slice()));
         }
         exec!(self,"INSERT INTO app.memory_vectors VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7)
      ON CONFLICT(wid,kind,ref_id) DO UPDATE SET model=excluded.model,dims=excluded.dims,vector=excluded.vector,content_hash=excluded.content_hash,updated_at=excluded.updated_at",

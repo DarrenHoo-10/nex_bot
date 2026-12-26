@@ -264,6 +264,7 @@ async fn embed_one(
     let version = providers.view()["embedding"]["version"]
         .as_i64()
         .unwrap_or_default();
+    let attempt = Uuid::new_v4();
     let Some(vector) = providers
         .embed(&[row.embedding()])
         .await?
@@ -271,9 +272,10 @@ async fn embed_one(
     else {
         return Ok(());
     };
-    let mut tx = store.write(ctx, fence).await?;
-    tx.store_embedding(&reader, &row, &vector, version).await?;
-    tx.commit().await?;
+    let rows = [(row, vector)];
+    let result =
+        core_store::domains::memory::EmbeddingResult::new(attempt, &reader, version, &rows)?;
+    store.register_result(ctx, fence, &result).await?;
     Ok(())
 }
 

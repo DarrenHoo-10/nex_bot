@@ -119,13 +119,15 @@ mod review;
 mod stats;
 mod topics;
 
+mod embedding;
 mod privacy;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod work;
 mod writes;
-pub use privacy::Erasers;
+pub use embedding::EmbeddingResult;
+pub use privacy::{Erasers, JournalResult};
 pub use work::Ports;
 mod agent;
 mod bridge;
