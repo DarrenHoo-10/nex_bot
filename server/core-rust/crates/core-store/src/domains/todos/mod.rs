@@ -1,9 +1,16 @@
+use crate::postgres::PgWrite;
 use crate::{
     ReadTx,
     postgres::{PgTx, db_error},
 };
+use core_domain::domains::todos::*;
 use core_domain::{CoreError, Result, error::task_failure};
-use serde_json::Value;
+use serde_json::{Value, json};
+use uuid::Uuid;
+mod tool;
+mod writes;
+const OWNER: &str = "local-owner";
+const MISSING: &str = "待办不存在或已删除";
 
 impl<M: Send> PgTx<M> {
     /// One snapshot includes the forgetting marker and all projections.
@@ -11,10 +18,14 @@ impl<M: Send> PgTx<M> {
         if core_domain::domains::todos::owner(self.context())? != owner {
             return Err(CoreError::Forbidden);
         }
+        self.todo_views(today, None).await
+    }
+    async fn todo_views(&mut self, today: &str, id: Option<&str>) -> Result<Vec<Value>> {
         let rows: Vec<String> = sqlx::query_scalar(include_str!("list.sql"))
             .bind(self.context().wid())
-            .bind(owner)
+            .bind(OWNER)
             .bind(today)
+            .bind(id)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
