@@ -2,12 +2,12 @@ use super::routing::{Check, Lifetime};
 use super::*;
 use axum::body::Bytes;
 use axum::{
-    body::{Body, to_bytes},
+    body::Body,
     extract::Request,
     http::{HeaderMap, HeaderValue, Uri, header},
 };
 use core_wire::{
-    domains::identity::{ENVELOPE, Login, SIGNATURE},
+    domains::identity::{ENVELOPE, SIGNATURE},
     internal::{RouteTarget, Target},
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -58,7 +58,7 @@ impl Backend {
             #[cfg(unix)]
             Endpoint::Unix(p) => {
                 send(
-                    tokio::net::UnixStream::connect(p)
+                    bounded_connect(tokio::net::UnixStream::connect(p))
                         .await
                         .map_err(|_| CoreError::Busy)?,
                     req,
@@ -68,7 +68,7 @@ impl Backend {
             }
             Endpoint::Loopback(a) => {
                 send(
-                    tokio::net::TcpStream::connect(a)
+                    bounded_connect(tokio::net::TcpStream::connect(a))
                         .await
                         .map_err(|_| CoreError::Busy)?,
                     req,
@@ -78,6 +78,11 @@ impl Backend {
             }
         }
     }
+}
+async fn bounded_connect<T>(work: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), work)
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
 struct Driver {
     task: tokio::task::JoinHandle<()>,
@@ -113,9 +118,13 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
     mut req: Request,
     permit: OwnedSemaphorePermit,
 ) -> Result<Response> {
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| CoreError::Busy)?;
+    let (mut sender, connection) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| CoreError::Busy)?
+    .map_err(|_| CoreError::Busy)?;
     let lifetime = req.extensions_mut().remove::<Lifetime>();
     let down = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>();
     let idle = lifetime.clone();
@@ -206,7 +215,12 @@ fn strip(h: &mut HeaderMap) {
         .map(|s| s.trim().to_string())
         .collect::<Vec<_>>();
     for n in hop {
-        h.remove(n);
+        if !matches!(
+            n.to_ascii_lowercase().as_str(),
+            "host" | "authorization" | "cookie" | "content-length"
+        ) {
+            h.remove(n);
+        }
     }
     for n in [
         "connection",
@@ -237,6 +251,7 @@ pub struct Network {
     pub primary: Uuid,
     pub epoch: u64,
     pub legacy: HashSet<Uuid>,
+    pub(super) enrolled: Arc<std::sync::RwLock<HashSet<Uuid>>>,
     pub workspace: Backend,
     pub node: Backend,
     pub return_key: Key,
@@ -273,11 +288,15 @@ impl Network {
             primary,
             epoch,
             legacy,
+            enrolled: Default::default(),
             workspace,
             node,
             return_key,
             templates,
         })
+    }
+    pub(super) fn is_legacy(&self, wid: Uuid) -> bool {
+        self.legacy.contains(&wid) || self.enrolled.read().is_ok_and(|set| set.contains(&wid))
     }
     pub fn main(&self) -> RouteTarget {
         RouteTarget {
@@ -323,7 +342,7 @@ impl Network {
 
         let backend = match target.target {
             Target::Workspace => &self.workspace,
-            Target::Legacy if self.legacy.contains(&target.wid) => &self.node,
+            Target::Legacy if self.is_legacy(target.wid) => &self.node,
             _ => return Err(CoreError::Forbidden),
         };
         let session = match check {
@@ -433,55 +452,10 @@ impl Network {
             SIGNATURE,
             HeaderValue::from_str(&sig).map_err(|_| CoreError::Internal)?,
         );
-        backend.send(out).await
+        uploads::Upload::for_path(path).forward(backend, out).await
     }
 }
-impl Gateway {
-    pub(super) async fn legacy_forward(
-        &self,
-        l: Locator,
-        req: Request,
-        id: Uuid,
-        call: &Call,
-    ) -> Result<Response> {
-        let path = req.uri().path().to_string();
-        let refresh = path == "/api/auth/refresh";
-        let logout = matches!(path.as_str(), "/api/auth/logout" | "/api/client/logout");
-        let digest = if refresh || logout {
-            hash(auth::credential(req.headers())?)
-        } else {
-            String::new()
-        };
-        if logout {
-            let mut tx = self.write(call).await?;
-            tx.block_credential(&digest, l.session.version).await?;
-            self.protected_commit(tx).await?;
-        }
-        let target = Resolved::Old(l);
-        let response = self.network.forward(&target, req, id).await?;
-        if !refresh || !response.status().is_success() {
-            return Ok(response);
-        }
-        let (parts, body) = response.into_parts();
-        let bytes = to_bytes(body, 64000).await.map_err(|_| CoreError::Busy)?;
-        let login: Login = serde_json::from_slice(&bytes).map_err(|_| CoreError::Busy)?;
-        let Resolved::Old(mut l) = target else {
-            return Err(CoreError::Internal);
-        };
-        if login.session_id != l.session.id || login.core_id != self.core_id {
-            return Err(CoreError::Forbidden);
-        }
-        if hash(&login.token) != digest {
-            let mut tx = self.write(call).await?;
-            tx.block_credential(&digest, l.session.version).await?;
-            l.session.version += 1;
-            tx.record_legacy(&l, &sha(login.token.as_bytes()), login.expires_at)
-                .await?;
-            self.protected_commit(tx).await?;
-        }
-        Ok(Response::from_parts(parts, Body::from(bytes)))
-    }
-}
+impl Gateway {}
 
 #[cfg(test)]
 impl Backend {

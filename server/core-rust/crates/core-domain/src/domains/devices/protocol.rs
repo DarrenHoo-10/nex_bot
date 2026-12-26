@@ -1,6 +1,7 @@
 use crate::{
     CoreError, Result,
-    domains::sync_push::{crypto::hash, error},
+    domains::sync_push::error,
+    legacy_digest::{JsValue, hash, json_stringify},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use core_wire::domains::devices::Outstanding;
@@ -15,7 +16,7 @@ pub fn machine_id(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
     ((8..=256).contains(&raw.encode_utf16().count())
         && !raw.chars().any(|c| c < ' ' || c == '\u{7f}'))
-    .then(|| hash(raw.to_lowercase()))
+    .then(|| hash(&raw.to_lowercase()))
 }
 pub fn normalize(code: &str) -> String {
     code.to_uppercase()
@@ -358,4 +359,12 @@ pub fn telemetry(input: &Value, at: i64) -> Option<Value> {
         }
     }
     Some(v)
+}
+
+/// The legacy gateway hashes JSON.stringify(event.result) and independently
+/// hashes the masked result. The wire can contain whitespace, escaped keys
+/// and non-canonical number spellings.
+pub fn device_result_json(raw: &str) -> crate::Result<String> {
+    let value: JsValue = serde_json::from_str(raw).map_err(|_| crate::CoreError::Invalid)?;
+    json_stringify(&value).ok_or(crate::CoreError::Invalid)
 }

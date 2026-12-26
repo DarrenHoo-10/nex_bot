@@ -39,8 +39,14 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
  INSERT INTO workspaces VALUES('personal','old-core',1,'local-owner','test','active',1,1);
  INSERT INTO memberships VALUES('personal','local-owner','active',1,1);
  INSERT INTO external_identities VALUES('ext','local-owner','native-v1','issuer','subject','active',1,NULL);
- INSERT INTO identity_provider VALUES(1,'nex-user','issuer','Test','ext',1,1);
- INSERT INTO secrets VALUES('unrelated','ignored');").unwrap();
+ INSERT INTO identity_provider VALUES(1,'nex-user','issuer','Test','ext',1,1);").unwrap();
+            // The importer authenticates every ciphertext before applying the identity filter.
+            source
+                .execute(
+                    "INSERT INTO secrets VALUES('unrelated',?1)",
+                    [vault.seal(&"unrelated fixture secret").unwrap()],
+                )
+                .unwrap();
             for i in 0..38 {
                 let id = format!("s{i}");
                 let key = format!("identity-session:{id}");
@@ -79,6 +85,13 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT count(*),count(c.session_id),count(k.ciphertext) FROM control.user_sessions s LEFT JOIN control.client_sessions c ON c.session_id=s.id JOIN control.identity_secrets k ON k.id=s.upstream_session_ref WHERE s.version=9 AND s.status_checked_at=5")
  .fetch_one(&db.admin).await.unwrap();
         assert_eq!(counts, (38, 10, 38));
+        let unrelated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.identity_secrets WHERE id='unrelated')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(!unrelated);
         let stored: String =
             sqlx::query_scalar("SELECT token_hash FROM control.user_sessions WHERE id='s37'")
                 .fetch_one(&db.admin)

@@ -131,7 +131,29 @@ pub trait Views<R>: Send + Sync {
         start: f64,
         seq: f64,
     ) -> Pending<'a, Value>;
-    fn wakeable<'a>(&'a self, read: &'a mut R, device: &'a str) -> Pending<'a, bool>;
+}
+
+/// D22 resolves active owner links in one scoped read, enforces lease/cooldown
+/// policy and sends a single hold request under the supplied outbox key.
+/// Never infer liveness from the HTTP acknowledgement. Only DCP proves that.
+pub trait WakePort<R>: Send + Sync {
+    fn info<'a>(
+        &'a self,
+        read: &'a mut R,
+        devices: &'a [String],
+    ) -> Pending<'a, std::collections::HashMap<String, core_wire::domains::devices::WakeInfo>>;
+    fn request<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        key: &'a str,
+        device: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, WakeAck>;
+}
+pub enum WakeAck {
+    Accepted,
+    /// A definite negative acknowledgement with public, masked detail.
+    Rejected(String),
 }
 pub struct Release {
     pub version: String,
@@ -149,10 +171,6 @@ pub trait Updates: Send + Sync {
     ) -> Pending<'a, Option<Release>>;
 }
 pub enum Auxiliary {
-    Wake {
-        device: String,
-        wait_ms: u64,
-    },
     Rename {
         session: Option<String>,
         machine: Option<String>,

@@ -79,6 +79,7 @@ impl PgWrite {
         op: &Operation,
         reconciled: &HashSet<String>,
     ) -> Result<i64> {
+        self.lock_workflow().await?;
         if op.device != link.device
             || attempt.kind != "device.call"
             || attempt.key != operation_key("device.call", &op.id, &op.device)?
@@ -139,12 +140,7 @@ impl PgWrite {
             }
         }
         if !op.read_only() {
-            // Fence potentially conflicting writes even when the target was changed.
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,403))")
-                .bind(format!("{w}:{}", op.conversation))
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
+            // The workspace workflow lock also serializes changes of target.
             let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_calls c LEFT JOIN app.device_dispatch d USING(wid,id) WHERE c.wid=$1 AND c.device_id<>$2 AND c.status='unknown' AND (d.id IS NULL OR (d.conversation_id=$3 AND NOT d.read_only)))")
  .bind(w).bind(&op.device).bind(&op.conversation).fetch_one(self.connection()).await.map_err(db_error)?;
             if conflict {
@@ -178,6 +174,7 @@ impl PgWrite {
         Ok(at)
     }
     pub async fn device_disconnect(&mut self, link: &Link) -> Result<bool> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let n = sqlx::query(
             "UPDATE app.devices SET connection=NULL WHERE wid=$1 AND id=$2 AND connection=$3",
@@ -216,6 +213,7 @@ impl PgWrite {
         recover: bool,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<Vec<String>> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let rows = sqlx::query_as::<_, (String, String)>(
             "UPDATE app.device_calls SET status='unknown',version=version+1
@@ -247,6 +245,7 @@ impl PgWrite {
         link: &Link,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<Vec<Outstanding>> {
+        self.lock_workflow().await?;
         self.guard_connection(link).await?;
         let w = self.context().wid();
         let missing:Vec<String>=sqlx::query_scalar("SELECT c.id FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id) WHERE c.wid=$1 AND c.device_id=$2 AND c.status='unknown' AND p.id IS NULL")
@@ -279,6 +278,7 @@ impl PgWrite {
         result: Value,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         self.guard_connection(link).await?;
         let f = self.fence().clone();
         if link.device != proof.device {
@@ -316,6 +316,23 @@ impl PgWrite {
                 return Err(CoreError::Forbidden);
             }
         } else {
+            // Imported completed calls may no longer have a live tool task.
+            // A matching receipt only needs an ACK on the bound device.
+            if row
+                .try_get::<Option<i64>, _>("received_at")
+                .map_err(db_error)?
+                .is_some()
+                && row
+                    .try_get::<Option<String>, _>("wire_hash")
+                    .map_err(db_error)?
+                    .or(row
+                        .try_get::<Option<String>, _>("result_hash")
+                        .map_err(db_error)?)
+                    .as_deref()
+                    == Some(proof.wire_hash)
+            {
+                return Ok(());
+            }
             let original = runtime.prepare(self, proof.id).await?;
             if original.device != link.device || original.digest != proof.digest {
                 return Err(CoreError::Forbidden);
@@ -330,7 +347,7 @@ impl PgWrite {
             };
         }
         let masked = runtime.masked(self, proof.id, result).await?;
-        let encoded = masked.to_string();
+        let encoded = device_result_json(&masked.to_string())?;
         let stored = hash(&encoded);
         if row
             .try_get::<Option<i64>, _>("received_at")
@@ -373,6 +390,7 @@ impl PgWrite {
         task: &str,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<Vec<(String, String, String, EffectKey)>> {
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let mut out = vec![];
         let rows=sqlx::query_as::<_,(String,String,String)>("SELECT c.device_id,c.id,p.argument_hash FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
@@ -393,19 +411,67 @@ impl PgWrite {
         &mut self,
         recover: bool,
         runtime: &dyn Runtime<PgWrite>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
+        let at = now_ms();
+        let epoch = self.fence().epoch() as i64;
         self.recover_effects().await?;
-        self.mark_interrupted(None, None, recover, runtime).await?;
-        sqlx::query("DELETE FROM app.device_pair_codes WHERE wid=$1 AND expires_at<=$2")
-            .bind(w)
-            .bind(now_ms())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        sqlx::query("DELETE FROM app.device_resource_leases l WHERE l.wid=$1 AND NOT EXISTS(SELECT FROM app.tasks t WHERE t.wid=l.wid AND t.id=l.task_id AND t.ended_at IS NULL AND t.status NOT IN ('paused','awaiting_approval')) AND NOT EXISTS(SELECT FROM app.device_dispatch p JOIN app.device_calls c USING(wid,id) WHERE p.wid=l.wid AND p.device_id=l.device_id AND p.task_id=l.task_id AND c.status IN ('delivered','running','unknown'))")
- .bind(w).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        let calls = sqlx::query_scalar::<_, String>(
+            "SELECT c.id FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id)
+           WHERE c.wid=$1 AND c.status IN ('delivered','running') AND c.recovery_after<=$2
+           AND ($3 OR c.deadline_at<=$2-5000 OR p.owner_epoch IS DISTINCT FROM $4)
+           ORDER BY c.recovery_after,c.deadline_at,c.id LIMIT 32 FOR UPDATE OF c SKIP LOCKED",
+        )
+        .bind(w)
+        .bind(at)
+        .bind(recover)
+        .bind(epoch)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let more = calls.len() == 32;
+        for id in calls {
+            sqlx::query("SAVEPOINT recover_call")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            if let Err(e) = self.mark_interrupted(None, Some(&id), true, runtime).await {
+                if matches!(
+                    e,
+                    CoreError::StaleFence | CoreError::Timeout | CoreError::Busy
+                ) {
+                    return Err(e);
+                }
+                sqlx::query("ROLLBACK TO SAVEPOINT recover_call")
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                sqlx::query("UPDATE app.device_calls SET recovery_after=$3 WHERE wid=$1 AND id=$2")
+                    .bind(w)
+                    .bind(&id)
+                    .bind(at + 15000)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                eprintln!("device recovery deferred one interrupted call (settlement failed)");
+            }
+            sqlx::query("RELEASE SAVEPOINT recover_call")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        let expired=sqlx::query("DELETE FROM app.device_pair_codes WHERE wid=$1 AND digest IN
+            (SELECT digest FROM app.device_pair_codes WHERE wid=$1 AND expires_at<=$2 ORDER BY expires_at,digest LIMIT 128 FOR UPDATE SKIP LOCKED)")
+            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let leases=sqlx::query("DELETE FROM app.device_resource_leases WHERE wid=$1 AND (device_id,resource) IN (
+          SELECT l.device_id,l.resource FROM app.device_resource_leases l WHERE l.wid=$1 AND NOT EXISTS(
+            SELECT FROM app.tasks t WHERE t.wid=l.wid AND t.id=l.task_id AND t.ended_at IS NULL AND t.status NOT IN ('paused','awaiting_approval'))
+          AND NOT EXISTS(SELECT FROM app.device_dispatch p JOIN app.device_calls c USING(wid,id)
+            WHERE p.wid=l.wid AND p.device_id=l.device_id AND p.task_id=l.task_id AND c.status IN ('delivered','running','unknown'))
+          ORDER BY l.device_id,l.resource LIMIT 128 FOR UPDATE SKIP LOCKED)")
+          .bind(w).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(more || expired == 128 || leases == 128)
     }
 }
 impl<M: Send> PgTx<M> {

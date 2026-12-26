@@ -9,6 +9,7 @@ use std::collections::HashSet;
 pub struct NodeAccounts {
     backend: Backend,
     legacy: HashSet<Uuid>,
+    enrolled: Arc<std::sync::RwLock<HashSet<Uuid>>>,
     epoch: u64,
 }
 impl Network {
@@ -16,6 +17,7 @@ impl Network {
         NodeAccounts {
             backend: self.node.clone(),
             legacy: self.legacy.clone(),
+            enrolled: self.enrolled.clone(),
             epoch: self.epoch,
         }
     }
@@ -30,7 +32,7 @@ impl NodeAccounts {
         call: &Call,
     ) -> Result<T> {
         call.check()?;
-        if !self.legacy.contains(&wid) {
+        if !self.legacy.contains(&wid) && !self.enrolled.read().is_ok_and(|s| s.contains(&wid)) {
             return Err(CoreError::Forbidden);
         }
         let target = RouteTarget {
@@ -79,7 +81,93 @@ impl NodeAccounts {
         }
     }
 }
+impl NodeAccounts {
+    async fn ack(
+        &self,
+        path: &'static str,
+        wid: Uuid,
+        session: Option<&Session>,
+        data: Value,
+        call: &Call,
+    ) -> Result<()> {
+        let answer: Value = self.command(path, wid, session, data, call).await?;
+        if answer["ok"] != true {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
+}
 impl LegacyAccounts for NodeAccounts {
+    fn prepare_refresh<'a>(
+        &'a self,
+        wid: Uuid,
+        s: &'a Session,
+        t: &'a str,
+        c: &'a Call,
+    ) -> Pending<'a, Login> {
+        Box::pin(async move {
+            self.command(
+                "/internal/legacy/refresh",
+                wid,
+                Some(s),
+                json!({"token":t}),
+                c,
+            )
+            .await
+        })
+    }
+    fn confirm_refresh<'a>(
+        &'a self,
+        wid: Uuid,
+        s: &'a Session,
+        next: &'a str,
+        c: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            self.ack(
+                "/internal/legacy/confirm",
+                wid,
+                Some(s),
+                json!({"replacement":next}),
+                c,
+            )
+            .await
+            .map_err(|_| CoreError::Busy)
+        })
+    }
+    fn logout<'a>(&'a self, wid: Uuid, s: &'a Session, c: &'a Call) -> Pending<'a, ()> {
+        Box::pin(self.ack("/internal/legacy/logout", wid, Some(s), json!({}), c))
+    }
+    fn quarantine<'a>(
+        &'a self,
+        wid: Uuid,
+        deletion: Uuid,
+        hold: bool,
+        c: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(self.ack(
+            "/internal/legacy/quarantine",
+            wid,
+            None,
+            json!({"deletionId":deletion,"hold":hold}),
+            c,
+        ))
+    }
+    fn enroll<'a>(
+        &'a self,
+        wid: Uuid,
+        subject: &'a str,
+        material: &'a str,
+        c: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(self.ack(
+            "/internal/legacy/enroll",
+            wid,
+            None,
+            json!({"subject":subject,"material":material}),
+            c,
+        ))
+    }
     fn accept<'a>(&'a self, grant: LegacyGrant<'a>, call: &'a Call) -> Pending<'a, Login> {
         Box::pin(async move {
             let payload = json!({"grantId":grant.id,"upstream":grant.upstream,"name":grant.name,"instanceHash":grant.instance});
@@ -161,6 +249,7 @@ mod tests {
         let accounts = NodeAccounts {
             backend: Backend::new(Endpoint::Loopback(addr), key.clone(), 2).unwrap(),
             legacy: [wid].into(),
+            enrolled: Default::default(),
             epoch: 8,
         };
         let app=Router::new().fallback(move |h:HeaderMap,uri:axum::http::Uri,data:Bytes|{
@@ -181,7 +270,21 @@ mod tests {
                         assert_eq!(env.session_version,Some(3));
                         json!({"deletionId":body["deletionId"],"inventoryHash":"a".repeat(64),"upstream":{"cookie":"example","csrf":"test","displayName":"fixture","subject":"old","expiresAt":now()+10000}})
                     }
-                    "/internal/legacy/revoke"=>{
+                    "/internal/legacy/refresh"=>{
+                        assert_eq!(body["token"],"placeholder");
+                        assert!(!h.contains_key("accept-encoding"));
+                        json!({"token":"renewed","sessionId":"old","coreId":"public","expiresAt":now()+10000,"protocol":"native-v1","version":1})
+                    }
+                    "/internal/legacy/confirm"=>{
+                        assert_eq!(env.session_version,Some(3));
+                        assert_eq!(body["replacement"],hash("renewed"));
+                        json!({"ok":true})
+                    }
+                    "/internal/legacy/enroll"|"/internal/legacy/quarantine"=>{
+                        assert!(env.session_id.is_none());
+                        json!({"ok":true})
+                    }
+                    "/internal/legacy/logout"|"/internal/legacy/revoke"=>{
                         assert_eq!(env.session_id.as_deref(),Some("old"));
                         json!({"ok":true})
                     }
@@ -205,7 +308,29 @@ mod tests {
             name: "demo",
             instance: None,
         };
+        accounts
+            .enroll(wid, "example", &"1".repeat(64), &call())
+            .await
+            .unwrap();
         let login = accounts.accept(grant, &call()).await.unwrap();
+        for _ in 0..2 {
+            let renewed = accounts
+                .prepare_refresh(wid, &session, "placeholder", &call())
+                .await
+                .unwrap();
+            accounts
+                .confirm_refresh(wid, &session, &hash(&renewed.token), &call())
+                .await
+                .unwrap();
+        }
+        accounts.logout(wid, &session, &call()).await.unwrap();
+        let deletion = Uuid::new_v4();
+        for hold in [true, false] {
+            accounts
+                .quarantine(wid, deletion, hold, &call())
+                .await
+                .unwrap();
+        }
         assert_eq!(login.session_id, session.id);
         accounts
             .prepare_revoke(wid, &session, "placeholder", "other", &call())
