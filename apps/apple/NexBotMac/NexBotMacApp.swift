@@ -369,26 +369,26 @@ struct NexBotMacApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") { ui.openSettings() }
                     .keyboardShortcut(",", modifiers: .command)
-                    .disabled(model.workspace == nil)
+                    .disabled(model.workspace == nil || model.needsNickname || model.isResolvingNicknameStatus)
             }
             CommandGroup(replacing: .newItem) {
                 Button("新消息") { ui.composerFocusTick += 1 }
                     .keyboardShortcut("n", modifiers: .command)
-                    .disabled(model.workspace == nil)
+                    .disabled(model.workspace == nil || model.needsNickname || model.isResolvingNicknameStatus)
             }
             CommandGroup(after: .toolbar) {
                 Button(ui.railOpen ? "收起左栏" : "展开左栏") { ui.railOpen.toggle() }
                     .keyboardShortcut("b", modifiers: .command)
-                    .disabled(model.workspace == nil || ui.page == .library)
+                    .disabled(model.workspace == nil || model.needsNickname || model.isResolvingNicknameStatus || ui.page == .library)
                 Button("在会话中查找") { NotificationCenter.default.post(name: .nexSessionFind, object: nil) }
                     .keyboardShortcut("f", modifiers: .command)
-                    .disabled(model.workspace == nil)
+                    .disabled(model.workspace == nil || model.needsNickname || model.isResolvingNicknameStatus)
                 Button("停止当前任务") { Task { await currentConversation?.stop() } }
                     .keyboardShortcut(".", modifiers: .command)
-                    .disabled(currentConversation?.canStop != true)
+                    .disabled(model.needsNickname || model.isResolvingNicknameStatus || currentConversation?.canStop != true)
                 Button("刷新") { Task { await model.workspace?.refresh() } }
                     .keyboardShortcut("r", modifiers: .command)
-                    .disabled(model.workspace == nil)
+                    .disabled(model.workspace == nil || model.needsNickname || model.isResolvingNicknameStatus)
             }
         }
 
@@ -470,7 +470,15 @@ struct RootView: View {
                 LaunchSurface(model: model) {
                     if case .loggedOut = model.phase {
                         LoginView()
-                    } else if let workspace = model.workspace {
+                    } else if model.phase == .connected, model.needsNickname {
+                        NicknameOnboardingView(model: model, onLogout: logoutOnboardingAccount)
+                            .id(model.activeSessionKey)
+                    } else if model.phase == .connected, model.isResolvingNicknameStatus {
+                        if let statusError = model.nicknameStatusError {
+                            NicknameStatusErrorView(model: model, message: statusError, onLogout: logoutOnboardingAccount)
+                                .id(model.activeSessionKey)
+                        }
+                    } else if model.phase == .connected, let workspace = model.workspace {
                         MainView(workspace: workspace)
                             .environment(workspace)
                     }
@@ -481,14 +489,35 @@ struct RootView: View {
         .background(Theme.background)
         .background(WindowSizer())
         .onChange(of: ui.settingsTick) {
-            guard model.workspace != nil else { return }
+            guard model.workspace != nil, !model.needsNickname, !model.isResolvingNicknameStatus else { return }
             NSApp.activate()
             openWindow(id: "settings")
         }
         .onReceive(NotificationCenter.default.publisher(for: .nexOpenGeneralSettings)) { _ in
-            guard model.workspace != nil else { return }
+            guard model.workspace != nil, !model.needsNickname, !model.isResolvingNicknameStatus else { return }
             ui.openSettings(.general)
         }
+    }
+
+    @MainActor
+    private func logoutOnboardingAccount() async -> String? {
+        let expected = model.credential
+        AppUpdater.shared.stop()
+        let stopResult = await device.stop(revoke: true)
+        guard stopResult.verified else {
+            return stopResult.error ?? "部分后台任务未能确认停止，请重试退出登录"
+        }
+        guard stopResult.revoked != false else {
+            return stopResult.error ?? "本机后台已停止，但远端设备撤销尚未确认，请联网后重试或手动撤销"
+        }
+        if let expected, let live = model.credential,
+           (!live.sameIdentity(as: expected) || live.version > expected.version) {
+            return "登录状态已更新，已取消旧会话退出"
+        }
+        FloatingPanelController.shared.close()
+        ui.openTopics.removeAll()
+        await model.logout()
+        return model.workspace == nil ? nil : "退出未完成，请重试"
     }
 }
 

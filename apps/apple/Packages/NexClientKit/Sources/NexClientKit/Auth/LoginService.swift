@@ -4,7 +4,16 @@ import Foundation
 public struct Connection: Sendable {
     public let credential: StoredCredential
     public let client: CoreClient
+    public let needsNickname: Bool?
+    public let suggestedNickname: String?
     public var origin: CoreOrigin { client.origin }
+
+    public init(credential: StoredCredential, client: CoreClient, needsNickname: Bool? = nil, suggestedNickname: String? = nil) {
+        self.credential = credential
+        self.client = client
+        self.needsNickname = needsNickname
+        self.suggestedNickname = suggestedNickname
+    }
 }
 
 /// What the login form needs before the user types anything.
@@ -83,6 +92,7 @@ public actor LoginService {
     }
 
     public var hasSavedLogin: Bool { saved != nil }
+    public var currentSavedCredential: StoredCredential? { saved }
 
     private func client(_ origin: CoreOrigin, token: String? = nil) -> CoreClient { CoreClient(origin: origin, token: token, session: session) }
 
@@ -123,18 +133,87 @@ public actor LoginService {
         } catch { throw CoreError.wrap(error) }
     }
 
-    /// Anonymous requests only. Registration never enters the session or Keychain flows.
-    func register(origin originText: String, action: EmailRegistration.Action, body: RegistrationBody) async throws {
+    /// Unified email entry: decides whether `email` proceeds to password login (Step 2a)
+    /// or account creation (Step 2b, where Core has already dispatched the verification code).
+    public func continueEmail(origin originText: String, email rawEmail: String) async throws -> EmailContinueOutcome {
+        do {
+            let origin = try resolve(originText)
+            _ = try await discover(origin: origin, method: "password")
+            let normalizedInput = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            try Task.checkCancellation()
+            let reply: EmailContinueReply = try await client(origin).post("/api/auth/email/continue", body: EmailContinueBody(email: normalizedInput))
+            try Task.checkCancellation()
+            let normalized = reply.email?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? normalizedInput
+            switch reply.status {
+            case "login":
+                return .login(email: normalized)
+            case "register":
+                let resend = reply.resendAfterSeconds.flatMap { $0 >= 0 ? $0 : nil } ?? 60
+                return .register(email: normalized, resendAfterSeconds: resend)
+            default:
+                throw CoreError(kind: .decoding, message: "服务返回的数据无法识别，请稍后重试")
+            }
+        } catch { throw CoreError.wrap(error) }
+    }
+
+    /// Resends the 6-digit registration code via `POST /api/auth/register/code`.
+    func sendRegistrationCode(origin originText: String, email: String) async throws -> Double {
         let origin = try resolve(originText)
         guard origin.allowsPasswordLogin else { throw CoreError.invalidOrigin("账号注册需要 HTTPS 或私有网络地址") }
-        let sending = action == .sendCode
-        let path = sending ? "/api/auth/register/code" : "/api/auth/register"
         try Task.checkCancellation()
-        let (status, data) = try await client(origin).postForStatus(path, body: body)
-        guard status == (sending ? 202 : 201),
-              let reply = try? JSONDecoder().decode(RegistrationReply.self, from: data),
-              reply.status == (sending ? "accepted" : "registered")
-        else { throw CoreError(kind: .decoding, message: sending ? "验证码发送失败，请重试" : "注册未完成，请重试") }
+        let (status, data) = try await client(origin).postForStatus("/api/auth/register/code", body: RegisterCodeBody(email: email))
+        guard status == 202,
+              let reply = try? JSONDecoder().decode(RegisterCodeReply.self, from: data),
+              reply.status == "accepted"
+        else { throw CoreError(kind: .decoding, message: "验证码发送失败，请重试") }
+        return reply.resendAfterSeconds.flatMap { $0 >= 0 ? $0 : nil } ?? 60
+    }
+
+    /// Creates a new email account with `autoLogin: true`. Returns `.connected` when Core issues a session,
+    /// or `.autoLoginFailed` if the account was created but auto-login degraded to password entry.
+    func registerAccount(
+        origin originText: String,
+        name: String,
+        email: String,
+        code: String,
+        password: String,
+        passwordConfirm: String
+    ) async throws -> RegistrationOutcome {
+        do {
+            let origin = try resolve(originText)
+            let identity = try await discover(origin: origin, method: "password")
+            let body = RegisterAccountBody(
+                email: email,
+                code: code,
+                password: password,
+                passwordConfirm: passwordConfirm,
+                autoLogin: true,
+                name: name,
+                clientInstanceId: try? store.clientInstanceId()
+            )
+            try Task.checkCancellation()
+            let (status, data) = try await client(origin).postForStatus("/api/auth/register", body: body)
+            guard status == 201,
+                  let reply = try? JSONDecoder().decode(RegistrationReply.self, from: data),
+                  reply.status == "registered"
+            else { throw CoreError(kind: .decoding, message: "注册未完成，请重试") }
+            if reply.autoLoginFailed == true {
+                return .autoLoginFailed(email: email)
+            }
+            guard let token = reply.token, !token.isEmpty else {
+                return .autoLoginFailed(email: email)
+            }
+            let session = LoginSession(
+                token: token,
+                coreId: reply.coreId ?? "",
+                sessionId: reply.sessionId ?? "",
+                expiresAt: reply.expiresAt ?? 0,
+                needsNickname: reply.needsNickname ?? true,
+                suggestedNickname: reply.suggestedNickname
+            )
+            let connection = try await finish(session, origin: origin, coreId: identity.coreId, name: name)
+            return .connected(connection)
+        } catch { throw CoreError.wrap(error) }
     }
 
     /// Phone login, step 1: Core texts a code to `phone`.
@@ -212,11 +291,11 @@ public actor LoginService {
         switch response {
         case .session(let session):
             return .connected(try await finish(session, origin: p.origin, coreId: p.coreId, name: p.name))
-        case .choice(let provider, let step):
+        case .choice(let provider, let step, let display):
             // Core may rotate all three transaction fields. Keep the original Core and device identity.
             let next = PendingLogin(origin: p.origin, coreId: p.coreId, name: p.name, transactionId: step.transactionId,
                                     bindingToken: step.bindingToken, stepId: step.stepId, expiresAt: step.expiresAt)
-            return .chooseAccount(AccountChoice(provider: provider, pending: next, phone: phone))
+            return .chooseAccount(AccountChoice(provider: provider, pending: next, phone: phone, display: display))
         }
     }
 
@@ -236,7 +315,16 @@ public actor LoginService {
     private func finish(_ granted: LoginSession, origin: CoreOrigin, coreId: String, name: String) async throws -> Connection {
         try Task.checkCancellation()
         guard granted.coreId == coreId else { throw CoreError.identityChanged("Core 身份在登录期间发生变化") }
-        let credential = StoredCredential(origin: origin.string, name: name, token: granted.token, coreId: granted.coreId, sessionId: granted.sessionId, expiresAt: granted.expiresAt)
+        let credential = StoredCredential(
+            origin: origin.string,
+            name: name,
+            token: granted.token,
+            coreId: granted.coreId,
+            sessionId: granted.sessionId,
+            expiresAt: granted.expiresAt,
+            needsNickname: granted.needsNickname,
+            suggestedNickname: granted.needsNickname == true ? granted.suggestedNickname : nil
+        )
         do { try store.save(credential) } catch {
             // Never leave an issued session behind that this device can no longer revoke.
             try? await client(origin, token: granted.token).post("/api/auth/logout", body: EmptyBody())
@@ -247,7 +335,12 @@ public actor LoginService {
         mutationSerial += 1
         saved = credential
         loaded = true
-        return Connection(credential: credential, client: client(origin, token: granted.token))
+        return Connection(
+            credential: credential,
+            client: client(origin, token: granted.token),
+            needsNickname: granted.needsNickname,
+            suggestedNickname: granted.suggestedNickname
+        )
     }
 
     /// Resumes the saved login. 401/403/409 delete the credential ONLY if no newer authoritative session or
@@ -272,7 +365,12 @@ public actor LoginService {
             guard check.authenticated, check.coreId == old.coreId else { throw CoreError.identityChanged("Core 身份或登录状态不匹配") }
             var credential = old
             if let e = check.expiresAt { credential.expiresAt = e }
-            return Connection(credential: credential, client: client(origin, token: old.token))
+            return Connection(
+                credential: credential,
+                client: client(origin, token: old.token),
+                needsNickname: credential.needsNickname,
+                suggestedNickname: credential.suggestedNickname
+            )
         } catch {
             let wrapped = CoreError.wrap(error)
             if wrapped.isCancellation { throw wrapped }
@@ -294,7 +392,46 @@ public actor LoginService {
         guard !repointed, let saved, !saved.token.isEmpty, !saved.coreId.isEmpty,
               saved.expiresAt > now.timeIntervalSince1970 * 1000,
               let origin = try? CoreOrigin(saved.origin), origin.isHTTPS else { return nil }
-        return Connection(credential: saved, client: client(origin, token: saved.token))
+        return Connection(
+            credential: saved,
+            client: client(origin, token: saved.token),
+            needsNickname: saved.needsNickname,
+            suggestedNickname: saved.suggestedNickname
+        )
+    }
+
+    /// Persists the session-scoped nickname onboarding state on the saved credential when its identity still matches.
+    public func persistOnboardingState(
+        for expected: StoredCredential,
+        needsNickname: Bool,
+        suggestedNickname: String?
+    ) {
+        guard var current = saved, current.sameIdentity(as: expected) else { return }
+        var normalizedSuggested: String?
+        if needsNickname {
+            normalizedSuggested = suggestedNickname ?? current.suggestedNickname
+            if normalizedSuggested == nil,
+               case .found(let disk) = store.loadSilent(),
+               disk.sameIdentity(as: current),
+               disk.needsNickname == true {
+                normalizedSuggested = disk.suggestedNickname
+            }
+        } else {
+            normalizedSuggested = nil
+        }
+        guard current.needsNickname != needsNickname || current.suggestedNickname != normalizedSuggested else { return }
+        current.needsNickname = needsNickname
+        current.suggestedNickname = normalizedSuggested
+        saved = current
+        do {
+            _ = try store.saveIfGenerationMatches(current, expectedGeneration: current.loginGeneration ?? 0)
+            // Any earlier queued writeback for this session is now superseded by the freshly persisted state.
+            deferredWriteback = nil
+        } catch let err as KeychainError where err.status == errSecInteractionNotAllowed {
+            deferredWriteback = (credential: current, serial: mutationSerial)
+        } catch {
+            // Keep in-memory state even if Keychain write fails transiently.
+        }
     }
 
     /// Stores a refreshed session (`/api/auth/refresh`) in place of the saved one: new token, session id and expiry,
@@ -320,16 +457,35 @@ public actor LoginService {
         if let current = saved, current.version > updated.version {
             return false
         }
+        // On cold start before `bootstrap`, silently read the same-identity disk record so missing nickname fields
+        // from Daemon IPC snapshots never overwrite persisted `needsNickname` / `suggestedNickname`.
+        let baseline: StoredCredential?
+        if let current = saved {
+            baseline = current
+        } else if !loaded, case .found(let disk) = store.loadSilent() {
+            baseline = disk
+        } else {
+            baseline = nil
+        }
+        var merged = updated
+        if let baseline, baseline.sameIdentity(as: updated) {
+            if merged.needsNickname == nil {
+                merged.needsNickname = baseline.needsNickname
+            }
+            if merged.suggestedNickname == nil, merged.needsNickname == true {
+                merged.suggestedNickname = baseline.suggestedNickname
+            }
+        }
         mutationSerial += 1
         let mySerial = mutationSerial
-        saved = updated
+        saved = merged
         loaded = true
         do {
-            let written = try store.saveIfGenerationMatches(updated, expectedGeneration: updated.loginGeneration ?? 0)
+            let written = try store.saveIfGenerationMatches(merged, expectedGeneration: merged.loginGeneration ?? 0)
             if written { deferredWriteback = nil }
             return true
         } catch let err as KeychainError where err.status == errSecInteractionNotAllowed {
-            deferredWriteback = (credential: updated, serial: mySerial)
+            deferredWriteback = (credential: merged, serial: mySerial)
             return true
         } catch {
             // Keep newer in-memory session even if Keychain write fails transiently.
@@ -338,21 +494,39 @@ public actor LoginService {
     }
 
     /// Flushes a deferred Keychain writeback after screen unlock ONLY if identity, serial, generation and version still match (S2.20).
+    /// When memory is still missing onboarding flags (e.g. cold-start Daemon push while Keychain was locked),
+    /// silently reads the same-identity disk record first to backfill missing `needsNickname` / `suggestedNickname`
+    /// while preserving the newer token and version.
     @discardableResult
     public func flushDeferredWriteback() -> Bool {
         guard let pending = deferredWriteback else { return false }
         guard pending.serial == mutationSerial,
-              let current = saved,
+              var current = saved,
               current.sameIdentity(as: pending.credential),
               current.version == pending.credential.version
         else {
             deferredWriteback = nil
             return false
         }
+        let needsOnboardingBackfill = (current.needsNickname == nil)
+            || (current.needsNickname == true && current.suggestedNickname == nil)
+        if needsOnboardingBackfill,
+           case .found(let disk) = store.loadSilent(),
+           disk.sameIdentity(as: current) {
+            if current.needsNickname == nil {
+                current.needsNickname = disk.needsNickname
+            }
+            if current.needsNickname == true && current.suggestedNickname == nil {
+                current.suggestedNickname = disk.suggestedNickname
+            }
+            saved = current
+        }
         do {
+            // Write `current` (the latest verified in-memory record) rather than `pending.credential` so
+            // any newer onboarding flags cannot be rolled back by an older queued snapshot.
             let written = try store.saveIfGenerationMatches(
-                pending.credential,
-                expectedGeneration: pending.credential.loginGeneration ?? 0
+                current,
+                expectedGeneration: current.loginGeneration ?? 0
             )
             if written { deferredWriteback = nil }
             return written
@@ -361,10 +535,20 @@ public actor LoginService {
         }
     }
 
-    /// Best-effort server logout, then deletes the credential.
-    public func logout() async {
-        if let s = saved, let origin = try? CoreOrigin(s.origin) {
+    /// Best-effort server logout for `expected` (or the current saved credential), then deletes the local credential
+    /// ONLY if no newer or different session superseded it while `/api/auth/logout` was in flight.
+    public func logout(expected: StoredCredential? = nil) async {
+        let target = expected ?? saved
+        let startSerial = mutationSerial
+        if let s = target, let origin = try? CoreOrigin(s.origin) {
             try? await client(origin, token: s.token).post("/api/auth/logout", body: EmptyBody())
+        }
+        if let target, let current = saved {
+            if !current.sameIdentity(as: target) || current.version > target.version {
+                return
+            }
+        } else if mutationSerial != startSerial && saved != nil {
+            return
         }
         forget()
     }

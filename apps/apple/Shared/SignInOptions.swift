@@ -7,7 +7,7 @@ import AppKit
 import UIKit
 #endif
 
-/// The clock is tied to the destination's deadline, independent of the visible tab.
+/// The clock is tied to the destination's deadline, independent of the visible method.
 struct VerificationCodeButton: View {
     let resendAt: Date?
     let sending: Bool
@@ -43,125 +43,18 @@ struct VerificationCodeButton: View {
     #endif
 }
 
-/// Google and Apple below the login form, shown only for what the Core offers. Google always uses the system browser;
-/// Apple is native on iOS (`apple`) and uses the system browser on macOS (`browser:apple`, see `LoginMethods.AppleFlow`).
-struct ExternalSignIn: View {
-    let model: AppModel
-    @State private var browser = BrowserSignIn()
-    #if os(iOS)
-    @State private var apple = AppleSignIn()
-    #else
-    @Environment(\.colorScheme) private var scheme
-    #endif
+// MARK: - Shared auth UI controls
 
-    private var busy: Bool { model.isLoggingIn || model.isSendingCode || model.isRegisteringEmail }
-
-    var body: some View {
-        let methods = model.loginMethods
-        if methods.hasExternalSignIn || model.isWaitingForBrowser {
-            VStack(spacing: 10) {
-                if methods.hasPrimaryForm {
-                    HStack(spacing: 12) {
-                        Rectangle().fill(Theme.border).frame(height: 1)
-                        Text("或").font(Self.smallFont).foregroundStyle(Theme.muted)
-                        Rectangle().fill(Theme.border).frame(height: 1)
-                    }
-                    .padding(.bottom, 2)
-                }
-                if model.isWaitingForBrowser {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在浏览器中登录…").font(Self.smallFont).foregroundStyle(Theme.muted)
-                        Spacer(minLength: 0)
-                        Button("取消", action: cancelBrowser)
-                            .buttonStyle(.plain).font(Self.smallFont.weight(.semibold)).foregroundStyle(Theme.brandInk)
-                    }
-                    .frame(height: 44)
-                } else {
-                    if methods.google {
-                        Button { signInWithBrowser("google") } label: {
-                            Text("使用 Google 继续").font(Self.labelFont).foregroundStyle(Theme.foreground)
-                                .frame(maxWidth: .infinity).frame(height: 44)
-                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.borderStrong))
-                                .contentShape(Rectangle())
-                        }
-                        .plainActionFeedback()
-                        .disabled(busy).opacity(busy ? 0.5 : 1)
-                    }
-                    if methods.apple {
-                        #if os(iOS)
-                        AppleIDButton(action: signInWithApple)
-                            .frame(maxWidth: .infinity).frame(height: 44)
-                            .opacity(busy ? 0.5 : 1).allowsHitTesting(!busy)
-                        #else
-                        Button { signInWithBrowser("apple") } label: { appleBrowserLabel }
-                            .plainActionFeedback()
-                            .disabled(busy).opacity(busy ? 0.5 : 1)
-                        #endif
-                    }
-                }
-            }
+extension LoginMode {
+    var title: String {
+        switch self {
+        case .email: "邮箱"
+        case .phone: "手机号"
+        case .google: "Google"
+        case .apple: "Apple"
         }
     }
-
-    #if os(macOS)
-    private static let smallFont = Theme.font(12)
-    private static let labelFont = Theme.font(14, weight: .semibold)
-
-    /// Apple's black button (white in dark mode) with the Apple logo, for the browser flow: the system
-    /// `ASAuthorizationAppleIDButton` belongs to the native flow, which needs an entitlement this app does not carry.
-    private var appleBrowserLabel: some View {
-        let dark = scheme == .dark
-        return HStack(spacing: 6) {
-            Image(systemName: "applelogo").font(Self.labelFont).accessibilityHidden(true)
-            Text("使用 Apple 继续").font(Self.labelFont)
-        }
-        .foregroundStyle(dark ? Color.black : Color.white)
-        .frame(maxWidth: .infinity).frame(height: 44)
-        .background(dark ? Color.white : Color.black, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-    #else
-    private static let smallFont = Font.footnote
-    private static let labelFont = Font.body.weight(.semibold)
-    #endif
-
-    /// Google everywhere, Apple on macOS: `provider` is `google` or `apple`.
-    private func signInWithBrowser(_ provider: String) {
-        guard !busy else { return }
-        // The sheet's end handler is @Sendable: it holds the main-actor objects, not this view.
-        let app = self.model, sheet = self.browser
-        Task {
-            await app.loginWithBrowser(provider: provider) { url in
-                sheet.open(url) { end in
-                    switch end {
-                    case .returned: app.browserReturned()
-                    case .closed: app.cancelBrowserLogin()
-                    case .failed: app.cancelBrowserLogin(error: "浏览器登录未完成，请重试")
-                    }
-                }
-            }
-            // Signed in, failed or expired: close the browser sheet if it is still up.
-            sheet.cancel()
-        }
-    }
-
-    private func cancelBrowser() {
-        model.cancelBrowserLogin()
-        browser.cancel()
-    }
-
-    #if os(iOS)
-    private func signInWithApple() {
-        guard !busy else { return }
-        Task { await model.loginWithApple { hashedNonce in try await apple.authorize(hashedNonce: hashedNonce) } }
-    }
-    #endif
 }
-
-// MARK: - Verified identity without a NexBot account
 
 extension AccountProvider {
     var title: String {
@@ -171,72 +64,779 @@ extension AccountProvider {
         case .apple: "Apple"
         }
     }
+
+    var loginMode: LoginMode {
+        switch self {
+        case .phone: .phone
+        case .google: .google
+        case .apple: .apple
+        }
+    }
 }
+
+/// Multicolor Google "G" mark drawn with exact circular arcs and clipped crossbar.
+struct GoogleLogoIcon: View {
+    var size: CGFloat = 17
+
+    var body: some View {
+        let outerRadius = size * (20.0 / 48.0)
+        let midRadius = size * (16.0 / 48.0)
+        let strokeWidth = size * (8.0 / 48.0)
+        let center = CGPoint(x: size / 2, y: size / 2)
+        ZStack {
+            // Top arc — Red (#EA4335)
+            Path { path in
+                path.addArc(center: center, radius: midRadius, startAngle: .degrees(214), endAngle: .degrees(316), clockwise: false)
+            }
+            .stroke(Color(hex: 0xEA4335), style: StrokeStyle(lineWidth: strokeWidth, lineCap: .butt))
+
+            // Left arc — Yellow (#FBBC05)
+            Path { path in
+                path.addArc(center: center, radius: midRadius, startAngle: .degrees(144), endAngle: .degrees(216), clockwise: false)
+            }
+            .stroke(Color(hex: 0xFBBC05), style: StrokeStyle(lineWidth: strokeWidth, lineCap: .butt))
+
+            // Bottom arc — Green (#34A853)
+            Path { path in
+                path.addArc(center: center, radius: midRadius, startAngle: .degrees(42), endAngle: .degrees(146), clockwise: false)
+            }
+            .stroke(Color(hex: 0x34A853), style: StrokeStyle(lineWidth: strokeWidth, lineCap: .butt))
+
+            // Lower-right arc + horizontal bar — Blue (#4285F4)
+            Path { path in
+                path.addArc(center: center, radius: midRadius, startAngle: .degrees(-12), endAngle: .degrees(44), clockwise: false)
+            }
+            .stroke(Color(hex: 0x4285F4), style: StrokeStyle(lineWidth: strokeWidth, lineCap: .butt))
+
+            Path { path in
+                path.addRect(CGRect(
+                    x: center.x,
+                    y: center.y - strokeWidth / 2,
+                    width: outerRadius,
+                    height: strokeWidth
+                ))
+            }
+            .fill(Color(hex: 0x4285F4))
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
+    }
+}
+
+struct LoginMethodIcon: View {
+    let mode: LoginMode
+    var size: CGFloat = 17
+    var tint: Color = Theme.foreground
+
+    var body: some View {
+        Group {
+            switch mode {
+            case .email:
+                Image(systemName: "envelope")
+                    .font(.system(size: size * 0.88, weight: .regular))
+                    .foregroundStyle(tint)
+            case .phone:
+                Image(systemName: "iphone")
+                    .font(.system(size: size * 0.94, weight: .regular))
+                    .foregroundStyle(tint)
+            case .google:
+                GoogleLogoIcon(size: size)
+            case .apple:
+                Image(systemName: "applelogo")
+                    .font(.system(size: size * 0.94, weight: .regular))
+                    .foregroundStyle(tint)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct AuthMethodTriggerWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+/// Unified in-app dropdown for selecting the sign-in method on Step 1.
+/// Selecting an option switches only the controls below (never auto-submits or opens a browser).
+struct LoginMethodSelector: View {
+    let options: [LoginMode]
+    @Binding var selection: LoginMode
+    var disabled: Bool = false
+
+    @State private var isOpen = false
+    @State private var triggerWidth: CGFloat = 280
+    @State private var hoveringTrigger = false
+    @State private var hoveredOption: LoginMode?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            Text("登录方式")
+                .font(Self.labelFont)
+                .foregroundStyle(Theme.foreground)
+
+            Button {
+                guard !disabled else { return }
+                isOpen.toggle()
+            } label: {
+                HStack(spacing: 10) {
+                    LoginMethodIcon(mode: selection, size: 17, tint: Theme.foreground)
+                    Text(selection.title)
+                        .font(Self.valueFont)
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .rotationEffect(.degrees(isOpen ? 180 : 0))
+                        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: isOpen)
+                }
+                .padding(.horizontal, 13)
+                .frame(height: 44)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #if os(macOS)
+                .background(Theme.card, in: shape)
+                .overlay(
+                    shape.stroke(isOpen ? Theme.brandRing.opacity(0.55) : .clear, lineWidth: 3)
+                        .allowsHitTesting(false)
+                )
+                #else
+                .background(isOpen ? Theme.card : Theme.inset, in: shape)
+                #endif
+                .overlay(
+                    shape.strokeBorder(
+                        isOpen ? Theme.brand : (hoveringTrigger ? Theme.foreground.opacity(0.24) : Theme.borderStrong),
+                        lineWidth: isOpen ? 1 : 0.75
+                    )
+                    .allowsHitTesting(false)
+                )
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .opacity(disabled ? 0.5 : 1)
+            .onHover { hoveringTrigger = $0 }
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: AuthMethodTriggerWidthKey.self, value: proxy.size.width)
+                }
+            )
+            .onPreferenceChange(AuthMethodTriggerWidthKey.self) { width in
+                if width > 0 { triggerWidth = width }
+            }
+            .accessibilityLabel("登录方式")
+            .accessibilityValue(selection.title)
+            .accessibilityIdentifier("login-method-selector")
+            .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+                popoverMenu
+                    #if os(iOS)
+                    .presentationCompactAdaptation(.popover)
+                    #endif
+            }
+        }
+    }
+
+    private var popoverMenu: some View {
+        VStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let selected = option == selection
+                let hovered = hoveredOption == option
+                Button {
+                    selection = option
+                    isOpen = false
+                } label: {
+                    HStack(spacing: 10) {
+                        LoginMethodIcon(mode: option, size: 17, tint: selected ? Theme.brandInk : Theme.foreground)
+                        Text(option.title)
+                            .font(Self.optionFont(selected: selected))
+                            .foregroundStyle(selected ? Theme.brandInk : Theme.foreground)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.brandInk)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 40)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        selected ? Theme.brandSoft : (hovered ? Theme.secondary : Color.clear),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isOver in
+                    hoveredOption = isOver ? option : (hoveredOption == option ? nil : hoveredOption)
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(6)
+        .frame(width: max(240, triggerWidth))
+        .background(Theme.popover)
+    }
+
+    #if os(macOS)
+    private static let labelFont = Theme.font(12, weight: .medium)
+    private static let valueFont = Theme.font(14, weight: .medium)
+    private static func optionFont(selected: Bool) -> Font { Theme.font(14, weight: selected ? .medium : .regular) }
+    #else
+    private static let labelFont = Font.footnote.weight(.semibold)
+    private static let valueFont = Font.body.weight(.medium)
+    private static func optionFont(selected: Bool) -> Font { Font.body.weight(selected ? .medium : .regular) }
+    #endif
+}
+
+struct AuthBackButton: View {
+    let disabled: Bool
+    let action: () -> Void
+
+    init(disabled: Bool = false, action: @escaping () -> Void) {
+        self.disabled = disabled
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("返回")
+                    .font(Self.font)
+            }
+            .foregroundStyle(Theme.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+        .padding(.leading, -6)
+        .padding(.top, -4)
+        .accessibilityLabel("返回")
+    }
+
+    #if os(macOS)
+    private static let font = Theme.font(13, weight: .medium)
+    #else
+    private static let font = Font.subheadline.weight(.medium)
+    #endif
+}
+
+struct AuthIdentityPill: View {
+    let mode: LoginMode
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            LoginMethodIcon(mode: mode, size: 16, tint: Theme.muted)
+            Text(verbatim: text)
+                .font(Self.font)
+                .foregroundStyle(Theme.foreground)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+    }
+
+    #if os(macOS)
+    private static let font = Theme.font(13.5, weight: .medium)
+    #else
+    private static let font = Font.subheadline.weight(.medium)
+    #endif
+}
+
+struct AuthErrorBanner: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(Self.font)
+            .foregroundStyle(Theme.danger)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Theme.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("login-error")
+    }
+
+    #if os(macOS)
+    private static let font = Theme.font(13)
+    #else
+    private static let font = Font.callout
+    #endif
+}
+
+struct AuthPrimaryButton: View {
+    let title: String
+    var loading: Bool = false
+    var enabled: Bool = true
+    var isDefaultAction: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        let base = Button(action: action) {
+            HStack(spacing: 8) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        #if os(iOS)
+                        .tint(Theme.primaryForeground)
+                        #endif
+                }
+                Text(title)
+                    .font(Self.font)
+            }
+            .foregroundStyle(Theme.primaryForeground)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(Theme.primary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        #if os(macOS)
+        Group {
+            if isDefaultAction {
+                base.plainActionFeedback().keyboardShortcut(.defaultAction)
+            } else {
+                base.plainActionFeedback()
+            }
+        }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
+        #else
+        base
+            .iosTonePress(.button)
+            .disabled(!enabled)
+            .opacity(enabled ? 1 : 0.45)
+        #endif
+    }
+
+    #if os(macOS)
+    private static let font = Theme.font(14, weight: .semibold)
+    #else
+    private static let font = Font.body.weight(.semibold)
+    #endif
+}
+
+struct AuthSecondaryButton: View {
+    let title: String
+    var enabled: Bool = true
+    let action: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        let base = Button(action: action) {
+            Text(title)
+                .font(Self.font)
+                .foregroundStyle(Theme.foreground)
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+                .background(Theme.card, in: shape)
+                .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 0.75))
+                .contentShape(shape)
+        }
+        #if os(macOS)
+        base.plainActionFeedback().disabled(!enabled).opacity(enabled ? 1 : 0.45)
+        #else
+        base.iosTonePress(.button).disabled(!enabled).opacity(enabled ? 1 : 0.45)
+        #endif
+    }
+
+    #if os(macOS)
+    private static let font = Theme.font(14, weight: .medium)
+    #else
+    private static let font = Font.body.weight(.medium)
+    #endif
+}
+
+struct AuthFieldContainer<Content: View>: View {
+    let label: String
+    let active: Bool
+    var isError: Bool = false
+    var trailingPadding: CGFloat = 12
+    private let content: Content
+
+    init(
+        label: String,
+        active: Bool,
+        isError: Bool = false,
+        trailingPadding: CGFloat = 12,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.label = label
+        self.active = active
+        self.isError = isError
+        self.trailingPadding = trailingPadding
+        self.content = content()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(Self.labelFont)
+                .foregroundStyle(Theme.foreground)
+            content
+                .autocorrectionDisabled()
+                #if os(macOS)
+                .textFieldStyle(.plain)
+                .font(Theme.font(14))
+                .padding(.leading, 13)
+                .padding(.trailing, trailingPadding)
+                .frame(height: 44)
+                .background(Theme.card, in: shape)
+                .overlay(
+                    shape.stroke(active ? Theme.brandRing.opacity(0.55) : .clear, lineWidth: 3)
+                        .allowsHitTesting(false)
+                )
+                #else
+                .padding(.leading, 12)
+                .padding(.trailing, trailingPadding)
+                .frame(height: 44)
+                .background(active ? Theme.card : Theme.inset, in: shape)
+                #endif
+                .overlay(
+                    shape.strokeBorder(
+                        isError ? Theme.danger : (active ? Theme.brand : Theme.borderStrong),
+                        lineWidth: (active || isError) ? 1 : 0.75
+                    )
+                    .allowsHitTesting(false)
+                )
+        }
+    }
+
+    #if os(macOS)
+    private static let labelFont = Theme.font(12, weight: .medium)
+    #else
+    private static let labelFont = Font.footnote.weight(.semibold)
+    #endif
+}
+
+/// Full-width Google sign-in button rendered when Step 1 dropdown selects `Google`.
+struct GoogleSignInButton: View {
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let base = Button(action: action) {
+            HStack(spacing: 9) {
+                GoogleLogoIcon(size: 17)
+                Text("使用 Google 继续")
+                    .font(Self.labelFont)
+                    .foregroundStyle(Theme.foreground)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(Theme.card, in: shape)
+            .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 0.75))
+            .contentShape(shape)
+        }
+        #if os(macOS)
+        base.plainActionFeedback().disabled(disabled).opacity(disabled ? 0.5 : 1)
+        #else
+        base.iosTonePress(.button).disabled(disabled).opacity(disabled ? 0.5 : 1)
+        #endif
+    }
+
+    #if os(macOS)
+    private static let labelFont = Theme.font(14, weight: .medium)
+    #else
+    private static let labelFont = Font.body.weight(.medium)
+    #endif
+}
+
+/// Full-width Apple sign-in button rendered when Step 1 dropdown selects `Apple`.
+/// iOS uses native `ASAuthorizationAppleIDButton`; macOS renders the browser-flow Apple button (black on light, white on dark).
+struct AppleSignInButtonView: View {
+    let disabled: Bool
+    let action: () -> Void
+    #if os(macOS)
+    @Environment(\.colorScheme) private var scheme
+    #endif
+
+    var body: some View {
+        #if os(iOS)
+        AppleIDButton(action: action)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .opacity(disabled ? 0.5 : 1)
+            .allowsHitTesting(!disabled)
+        #else
+        let dark = scheme == .dark
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "applelogo")
+                    .font(Theme.font(14, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text("使用 Apple 继续")
+                    .font(Theme.font(14, weight: .medium))
+            }
+            .foregroundStyle(dark ? Color(hex: 0x131417) : Color.white)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(dark ? Color.white : Color(hex: 0x131417), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+        }
+        .plainActionFeedback()
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+        #endif
+    }
+}
+
+/// Replaces the entire auth card body while waiting for browser OAuth completion (Google, or Apple on macOS).
+struct BrowserAuthWaitingView: View {
+    let provider: String
+    let onCancel: () -> Void
+
+    private var providerTitle: String {
+        switch provider.lowercased() {
+        case "google": "Google"
+        case "apple": "Apple"
+        default: provider
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 11) {
+                #if os(macOS)
+                BrandMark(size: 36)
+                Text("\(providerTitle) 授权").font(Theme.font(21, weight: .semibold))
+                #else
+                BrandMark(size: 38)
+                Text("\(providerTitle) 授权").font(.title2.weight(.semibold))
+                #endif
+            }
+
+            VStack(spacing: 14) {
+                ProgressView()
+                    #if os(macOS)
+                    .controlSize(.regular)
+                    #else
+                    .controlSize(.large)
+                    #endif
+                    .padding(.top, 8)
+                Text("请在浏览器中完成 \(providerTitle) 授权")
+                    .font(Self.copyFont)
+                    .foregroundStyle(Theme.muted)
+                    .multilineTextAlignment(.center)
+                AuthSecondaryButton(title: "取消", action: onCancel)
+                    .padding(.top, 4)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    #if os(macOS)
+    private static let copyFont = Theme.font(13.5)
+    #else
+    private static let copyFont = Font.callout
+    #endif
+}
+
+// MARK: - Step 2c (new identity) & Step 3 (bind existing email account)
 
 struct AccountChoiceView: View {
     let model: AppModel
     let choice: AccountChoice
-    private enum Step { case choose, link, register }
+    private enum Step { case choose, link }
+    private enum Field { case email, password }
+
     @State private var step = Step.choose
     @State private var email = ""
     @State private var password = ""
+    @State private var showPassword = false
     @State private var error: String?
+    @FocusState private var focus: Field?
+
+    private var chooseTitle: String {
+        switch choice.provider {
+        case .phone: "首次使用此手机号"
+        case .google: "首次使用此 Google 账号"
+        case .apple: "首次使用此 Apple 账号"
+        }
+    }
+
+    private var verifiedDisplay: String {
+        if let display = choice.display, !display.isEmpty { return display }
+        if let phone = choice.phone, !phone.isEmpty {
+            return phone.hasPrefix("+") ? phone : "+86 \(phone)"
+        }
+        switch choice.provider {
+        case .phone: return "已验证手机号"
+        case .google: return "Google 账号"
+        case .apple: return "Apple ID"
+        }
+    }
+
+    private var canLink: Bool {
+        !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             switch step {
             case .choose:
-                Text(choice.provider == .phone ? "这个号码还没有账号" : "此 \(choice.provider.title) 账号尚未绑定").font(.headline)
-                if let phone = choice.phone { Text(verbatim: phone).font(.subheadline) }
-                Text("如果你以前用邮箱登录，绑定原账号就能继续使用原来的聊天和记忆。")
-                    .font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                action("用原邮箱登录并绑定") { step = .link }
-                Button { step = .register } label: { Text("注册新账号").frame(maxWidth: .infinity) }
-                    .buttonStyle(.bordered)
-            case .link:
-                Text("用原邮箱登录并绑定").font(.headline)
-                TextField("原账号邮箱", text: $email)
-                    .textContentType(.username).autocorrectionDisabled()
-                    #if os(iOS)
-                    .keyboardType(.emailAddress).textInputAutocapitalization(.never)
-                    #endif
-                SecureField("原账号密码", text: $password).textContentType(.password)
-                    .onSubmit(link)
-                action("登录并绑定", perform: link).disabled(!canLink)
-            case .register:
-                Text("注册独立账号？").font(.headline)
-                Text("新工作区不包含原账号的聊天、记忆和文件。")
-                    .font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                action("改为绑定原账号") { error = nil; step = .link }
-                Button { submit(.register) } label: { Text("确认注册新账号").frame(maxWidth: .infinity) }
-                    .buttonStyle(.bordered)
-            }
-            if let error { Text(error).font(.callout).foregroundStyle(Theme.danger) }
-            HStack {
-                if step != .choose {
-                    Button("上一步") { password = ""; error = nil; step = .choose }
+                AuthBackButton(disabled: model.isLoggingIn) {
+                    password = ""
+                    showPassword = false
+                    model.cancelAccountChoice()
                 }
-                Spacer()
-                if model.isLoggingIn { ProgressView().controlSize(.small) }
-                Button("取消", role: .cancel) { password = ""; model.cancelAccountChoice() }
+                Text(chooseTitle)
+                    .font(Self.titleFont)
+                    .foregroundStyle(Theme.foreground)
+                AuthIdentityPill(mode: choice.provider.loginMode, text: verifiedDisplay)
+                Text("创建新账号会开启独立工作区，已有邮箱账号可选择绑定。")
+                    .font(Self.copyFont)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let error {
+                    AuthErrorBanner(text: error)
+                }
+                VStack(spacing: 12) {
+                    AuthPrimaryButton(
+                        title: model.isLoggingIn ? "正在创建…" : "创建新账号",
+                        loading: model.isLoggingIn,
+                        enabled: !model.isLoggingIn,
+                        isDefaultAction: true
+                    ) {
+                        submit(.register)
+                    }
+                    AuthSecondaryButton(
+                        title: "绑定已有邮箱账号",
+                        enabled: !model.isLoggingIn
+                    ) {
+                        error = nil
+                        password = ""
+                        showPassword = false
+                        step = .link
+                    }
+                }
+
+            case .link:
+                AuthBackButton(disabled: model.isLoggingIn) {
+                    password = ""
+                    showPassword = false
+                    error = nil
+                    focus = nil
+                    step = .choose
+                }
+                Text("绑定已有邮箱账号")
+                    .font(Self.titleFont)
+                    .foregroundStyle(Theme.foreground)
+                VStack(spacing: 14) {
+                    AuthFieldContainer(label: "原账号邮箱", active: focus == .email) {
+                        TextField("输入原账号邮箱", text: $email)
+                            .textContentType(.username)
+                            #if os(iOS)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .focused($focus, equals: .email)
+                            .submitLabel(.next)
+                            .onSubmit { focus = .password }
+                            .accessibilityLabel("原账号邮箱")
+                    }
+                    .onChange(of: email) { error = nil }
+
+                    AuthFieldContainer(label: "原账号密码", active: focus == .password, trailingPadding: 4) {
+                        HStack(spacing: 4) {
+                            Group {
+                                if showPassword {
+                                    TextField("输入原账号密码", text: $password)
+                                } else {
+                                    SecureField("输入原账号密码", text: $password)
+                                }
+                            }
+                            .textContentType(.password)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .focused($focus, equals: .password)
+                            .submitLabel(.go)
+                            .onSubmit(link)
+                            .accessibilityLabel("原账号密码")
+
+                            Button {
+                                let wasFocused = focus == .password
+                                showPassword.toggle()
+                                if wasFocused { Task { focus = .password } }
+                            } label: {
+                                Image(systemName: showPassword ? "eye.slash" : "eye")
+                                    .foregroundStyle(Theme.muted)
+                                    .frame(width: 36, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
+                        }
+                    }
+                    .onChange(of: password) { if !password.isEmpty { error = nil } }
+
+                    if let error {
+                        AuthErrorBanner(text: error)
+                    }
+
+                    AuthPrimaryButton(
+                        title: model.isLoggingIn ? "正在绑定…" : "验证并绑定",
+                        loading: model.isLoggingIn,
+                        enabled: canLink && !model.isLoggingIn,
+                        isDefaultAction: true,
+                        action: link
+                    )
+                }
+                .onAppear { focus = .email }
             }
-            .buttonStyle(.plain).foregroundStyle(Theme.muted)
         }
-        .controlSize(.large).textFieldStyle(.roundedBorder).tint(Theme.brand)
         .disabled(model.isLoggingIn)
+        .onChange(of: model.isLoggingIn) {
+            if model.isLoggingIn { showPassword = false }
+        }
     }
 
-    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) { Text(title).frame(maxWidth: .infinity) }.primaryProminentButton()
-    }
-
-    private var canLink: Bool { !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty }
+    #if os(macOS)
+    private static let titleFont = Theme.font(21, weight: .semibold)
+    private static let copyFont = Theme.font(13.5)
+    #else
+    private static let titleFont = Font.title2.weight(.semibold)
+    private static let copyFont = Font.callout
+    #endif
 
     private func link() {
-        guard canLink else { return }
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty else {
+            error = "请输入原账号邮箱"
+            focus = .email
+            return
+        }
+        guard !password.isEmpty else {
+            error = "请输入原账号密码"
+            focus = .password
+            return
+        }
         let secret = password
         password = ""
-        submit(.link(email: email, password: secret))
+        showPassword = false
+        focus = nil
+        submit(.link(email: trimmedEmail, password: secret))
     }
 
     private func submit(_ decision: AccountDecision) {

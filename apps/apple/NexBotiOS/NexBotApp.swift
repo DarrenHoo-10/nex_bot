@@ -50,7 +50,15 @@ struct RootView: View {
         LaunchSurface(model: model) {
             if case .loggedOut = model.phase {
                 LoginView(model: model)
-            } else if let workspace = model.workspace {
+            } else if model.phase == .connected, model.needsNickname {
+                NicknameOnboardingView(model: model)
+                    .id(model.activeSessionKey)
+            } else if model.phase == .connected, model.isResolvingNicknameStatus {
+                if let statusError = model.nicknameStatusError {
+                    NicknameStatusErrorView(model: model, message: statusError)
+                        .id(model.activeSessionKey)
+                }
+            } else if model.phase == .connected, let workspace = model.workspace {
                 ConnectedView(model: model, workspace: workspace)
             }
         }

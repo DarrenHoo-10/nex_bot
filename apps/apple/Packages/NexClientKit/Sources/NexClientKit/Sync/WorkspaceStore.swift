@@ -91,7 +91,16 @@ public final class WorkspaceStore {
     var savedAgentModels: [String: AgentModelReceipt] = [:]
     /// Called once when the session ends (expired, revoked, identity unavailable).
     @ObservationIgnored private var memoryEpochs: [String: Int] = [:]
+    @ObservationIgnored internal var nicknameMutationSerial = 0
+    @ObservationIgnored internal var committedUserProfile: UserProfile?
+    @ObservationIgnored private var accountStatusResolved = false
+    @ObservationIgnored private var accountStatusUnavailable = false
+    @ObservationIgnored private var accountLoadTask: Task<Void, Never>?
     @ObservationIgnored public var onSessionEnded: (@MainActor (SessionEnd) -> Void)?
+    @ObservationIgnored var onAccountStatusLoaded: (@MainActor (AccountStatus) -> Void)?
+    @ObservationIgnored var onAccountStatusUnavailable: (@MainActor () -> Void)?
+    @ObservationIgnored var onAccountStatusFailed: (@MainActor (CoreError) -> Void)?
+    @ObservationIgnored var onUserProfileUpdated: (@MainActor (UserProfile) -> Void)?
     /// Local OS notification hook for new approvals and unread replies on non-active bots.
     @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind) -> Void)?
     /// Parses the newest messages off the main thread before they are published, so opening a chat does not have to do
@@ -689,7 +698,7 @@ public final class WorkspaceStore {
             }
         }
         if state == nil { scheduleRefresh(after: 0) }
-        if account == nil { Task { await loadAccount() } }
+        if !accountStatusResolved && !accountStatusUnavailable { Task { await loadAccount() } }
         Task { await refreshSessionIfNeeded() }
     }
 
@@ -697,6 +706,7 @@ public final class WorkspaceStore {
     public func recoverAfterWake() {
         guard started, !ended else { return }
         openStream()
+        if !accountStatusResolved && !accountStatusUnavailable { Task { await loadAccount() } }
         Task { await refreshSessionIfNeeded() }
     }
 
@@ -850,9 +860,72 @@ public final class WorkspaceStore {
         }
     }
 
-    /// Loads ``account`` from `/api/auth/status`. Failures leave it unchanged; session expiry is handled by sync.
+    /// Loads ``account`` from `/api/auth/status`. Failures are surfaced via ``onAccountStatusFailed`` so unknown
+    /// onboarding states never spin indefinitely behind the launch overlay.
     public func loadAccount() async {
-        if let status = try? await client.authStatus(), status.authenticated { account = status }
+        if let existing = accountLoadTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performLoadAccount()
+        }
+        accountLoadTask = task
+        await task.value
+        if accountLoadTask == task { accountLoadTask = nil }
+    }
+
+    private func performLoadAccount() async {
+        guard !ended else { return }
+        let startSerial = nicknameMutationSerial
+        do {
+            let status = try await client.authStatus()
+            guard !ended else { return }
+            guard status.authenticated else {
+                onAccountStatusFailed?(CoreError(kind: .http, message: "无法确认账号状态，请重试"))
+                return
+            }
+            var resolved = status
+            if nicknameMutationSerial != startSerial, let current = account {
+                resolved.displayName = current.displayName
+                resolved.nicknameQuota = current.nicknameQuota
+                resolved.needsNickname = current.needsNickname
+                resolved.suggestedNickname = current.suggestedNickname
+            }
+            accountStatusResolved = true
+            account = resolved
+            onAccountStatusLoaded?(resolved)
+        } catch {
+            let e = CoreError.wrap(error)
+            guard !ended, !e.isCancellation else { return }
+            if let status = e.status, status == 404 || status == 405 || status == 501 {
+                accountStatusUnavailable = true
+                onAccountStatusUnavailable?()
+                return
+            }
+            if e.endsSession {
+                report(e)
+            }
+            onAccountStatusFailed?(e)
+        }
+    }
+
+    /// Preserves a newer locally committed nickname profile against an older in-flight `/api/state` snapshot
+    /// (started before `updateUserNickname` completed or carrying a strictly older server `version`).
+    private func reconcileUserProfile(_ incoming: UserProfile?, startedNicknameSerial: Int) -> UserProfile? {
+        guard let committed = committedUserProfile else { return incoming }
+        guard let incoming else { return committed }
+        if startedNicknameSerial != nicknameMutationSerial || incoming.version < committed.version {
+            return committed
+        }
+        if incoming.version == committed.version, committed.needsNickname == false, incoming.needsNickname == true {
+            return committed
+        }
+        if incoming.version > committed.version {
+            committedUserProfile = incoming
+        }
+        return incoming
     }
 
     func applyUserProfile(_ profile: UserProfile) {
@@ -864,10 +937,20 @@ public final class WorkspaceStore {
         if var existing = account {
             existing.displayName = profile.nickname
             existing.nicknameQuota = profile.quota
+            if let needs = profile.needsNickname {
+                existing.needsNickname = needs
+                if !needs { existing.suggestedNickname = nil }
+            }
             if account != existing { account = existing }
         } else {
-            account = AccountStatus(authenticated: true, displayName: profile.nickname, nicknameQuota: profile.quota)
+            account = AccountStatus(
+                authenticated: true,
+                displayName: profile.nickname,
+                nicknameQuota: profile.quota,
+                needsNickname: profile.needsNickname
+            )
         }
+        onUserProfileUpdated?(profile)
     }
 
     /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
@@ -879,6 +962,7 @@ public final class WorkspaceStore {
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
         botsSaveTask?.cancel(); botPrefetchTask?.cancel()
         authCheckTask?.cancel(); authCheckTask = nil
+        accountLoadTask?.cancel(); accountLoadTask = nil
         streamTask = nil; timerTask = nil; debounceTask = nil
         botsSaveTask = nil; botPrefetchTask = nil
     }
@@ -886,8 +970,13 @@ public final class WorkspaceStore {
     /// Permanently invalidates this workspace during account switch or teardown so late auth checks can NEVER fire `onSessionEnded` (S2.21).
     public func invalidateForTeardown() {
         ended = true
+        committedUserProfile = nil
         onSessionEnded = nil
         onAuthCheckRequired = nil
+        onAccountStatusLoaded = nil
+        onAccountStatusUnavailable = nil
+        onAccountStatusFailed = nil
+        onUserProfileUpdated = nil
         stop()
     }
 
@@ -1183,7 +1272,7 @@ public final class WorkspaceStore {
 
     private func performReload() async throws {
         serial += 1
-        let startedAt = serial, current = selectedBotID
+        let startedAt = serial, startedNicknameSerial = nicknameMutationSerial, current = selectedBotID
         let topic = activeTopic.flatMap { $0.id.isEmpty ? nil : $0 }
         let latestEntry = chatVisible && activeTopic == nil && current != nil && latestEntryBotID == current
         let feedClient = client
@@ -1224,9 +1313,14 @@ public final class WorkspaceStore {
         memoryEpochs = nextEpochs
         if let current, let conv {
             if nextBot == nil {
-                state = next; sync = next.sync; pendingGeneration = nil; connection = .connected
-                if let profile = next.userProfile { applyUserProfile(profile) }
-                conv.focusedMessageID = nil; conv.reset(); selectedBotID = next.bots.first(where: { $0.row.string("replaces_id") == current })?.id ?? next.bots.first?.id; notice = nil
+                var published = next
+                if let resolvedProfile = reconcileUserProfile(published.userProfile, startedNicknameSerial: startedNicknameSerial) {
+                    published.userProfile = resolvedProfile
+                }
+                state = published; sync = published.sync; pendingGeneration = nil; connection = .connected
+                if let profile = published.userProfile { applyUserProfile(profile) }
+                if !accountStatusResolved && !accountStatusUnavailable { Task { await loadAccount() } }
+                conv.focusedMessageID = nil; conv.reset(); selectedBotID = published.bots.first(where: { $0.row.string("replaces_id") == current })?.id ?? published.bots.first?.id; notice = nil
                 releaseAcceptedSends(request)
                 if selectedBotID != nil { scheduleRefresh(after: 0) }
                 return
@@ -1371,15 +1465,20 @@ public final class WorkspaceStore {
         if request == serial {
             let previousState = state
             needsLiveCatchUp = false
-            state = next; cachedBots = []; sync = next.sync; pendingGeneration = nil; connection = .connected; notice = nil
-            if let profile = next.userProfile { applyUserProfile(profile) }
+            var published = next
+            if let resolvedProfile = reconcileUserProfile(published.userProfile, startedNicknameSerial: startedNicknameSerial) {
+                published.userProfile = resolvedProfile
+            }
+            state = published; cachedBots = []; sync = published.sync; pendingGeneration = nil; connection = .connected; notice = nil
+            if let profile = published.userProfile { applyUserProfile(profile) }
+            if !accountStatusResolved && !accountStatusUnavailable { Task { await loadAccount() } }
             releaseAcceptedSends(request)
-            scheduleBotsSave(next.bots)
-            scheduleBotPrefetch(bots: next.bots, sync: next.sync)
+            scheduleBotsSave(published.bots)
+            scheduleBotPrefetch(bots: published.bots, sync: published.sync)
             if let previousState, let onNotify {
-                emitNotifications(previous: previousState, next: next, notify: onNotify)
+                emitNotifications(previous: previousState, next: published, notify: onNotify)
             } else {
-                seedNotifications(next)
+                seedNotifications(published)
             }
         }
     }

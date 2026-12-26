@@ -254,6 +254,8 @@ struct LaunchSurface<Content: View>: View {
         case .launching, .resuming: return true
         case .loggedOut: return false
         case .connected:
+            if model.needsNickname { return false }
+            if model.isResolvingNicknameStatus { return model.nicknameStatusError == nil }
             guard let workspace = model.workspace else { return true }
             #if os(iOS)
             // The saved list is on disk; the first snapshot refreshes it in place.
