@@ -4,7 +4,7 @@ DECLARE
   w uuid:=coalesce(NEW.wid,OLD.wid);
   before_row jsonb;
   after_row jsonb;
-  ref text;
+  source_ref text;
   k text;
   field text;
   changed boolean:=TG_OP<>'UPDATE';
@@ -26,10 +26,14 @@ BEGIN
       keep_draft:=starts_with(after_row->>'content',before_row->>'content');
     END IF;
   END IF;
-  ref:=TG_ARGV[0]||':'||k;
+  IF TG_OP='UPDATE' AND before_row->>TG_ARGV[1] IS DISTINCT FROM after_row->>TG_ARGV[1] THEN
+    DELETE FROM app.library_drafts d USING app.library_inputs i WHERE d.wid=w AND i.wid=w
+      AND i.source=TG_ARGV[0]||':'||(after_row->>TG_ARGV[1]) AND i.chapter_id=d.chapter_id;
+  END IF;
+  source_ref:=TG_ARGV[0]||':'||k;
   IF NOT keep_draft THEN
     DELETE FROM app.library_drafts d USING app.library_inputs i
-      WHERE d.wid=w AND i.wid=w AND i.source=ref AND i.chapter_id=d.chapter_id;
+      WHERE d.wid=w AND i.wid=w AND i.source=source_ref AND i.chapter_id=d.chapter_id;
   END IF;
   IF TG_TABLE_NAME IN ('memory_documents','memory_content','workspace_memories') THEN
     DELETE FROM app.matter_vectors WHERE wid=w AND document_id=k;
@@ -37,9 +41,16 @@ BEGIN
       DELETE FROM app.document_chunks WHERE wid=w AND document_id=k;
       IF TG_OP='DELETE' OR after_row->>'status'<>'active' THEN
         DELETE FROM app.kb_links WHERE wid=w AND (from_document_id=k OR to_document_id=k);
-        DELETE FROM app.matter_pages WHERE wid=w AND document_id=k;
+        IF TG_OP='DELETE' THEN DELETE FROM app.matter_pages WHERE wid=w AND document_id=k; END IF;
       END IF;
       -- An old abstract is not a source. Never carry it across a retraction.
+      -- Direct content retractions can arrive without a metadata update.
+      -- A freshly written abstract in the same transaction belongs to the
+      -- new edition. A preexisting one must immediately become unreachable.
+      IF TG_TABLE_NAME='memory_content' AND TG_OP<>'INSERT' AND NOT keep_draft THEN
+        UPDATE app.memory_documents SET summary='' WHERE wid=w AND id=k AND summary<>''
+          AND (TG_OP='DELETE' OR xmin<>pg_current_xact_id()::xid);
+      END IF;
       IF TG_TABLE_NAME='memory_documents' AND TG_OP='UPDATE' AND
          (after_row->>'status'<>'active' OR before_row->'access_level' IS DISTINCT FROM after_row->'access_level'
           OR before_row->'scope' IS DISTINCT FROM after_row->'scope'

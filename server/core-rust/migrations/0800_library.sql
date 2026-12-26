@@ -57,6 +57,7 @@ CREATE TABLE app.library_drafts (
   wid uuid NOT NULL REFERENCES control.workspace,
   chapter_id text NOT NULL,
   fingerprint text NOT NULL,
+  ticket uuid NOT NULL DEFAULT gen_random_uuid(),
   ciphertext text,
   failures bigint NOT NULL,
   next_at bigint NOT NULL,
@@ -168,6 +169,7 @@ CREATE TABLE app.matter_sorting (
   failures bigint NOT NULL,
   next_at bigint NOT NULL,
   done_at bigint,
+  page_cursor text NOT NULL DEFAULT '',
   PRIMARY KEY(wid,id),
   CHECK(id=1)
 );
@@ -192,7 +194,7 @@ CREATE INDEX library_drafts_due ON app.library_drafts(wid,next_at) WHERE ciphert
 CREATE INDEX document_chunks_hash ON app.document_chunks(wid,document_id,content_hash);
 CREATE INDEX document_vectors_lookup ON app.document_chunk_vectors(wid,model,dims,document_id);
 CREATE INDEX matter_ongoing ON app.matter_pages(wid,project_key,ongoing,concluded_at);
-CREATE INDEX matter_lookups_at ON app.matter_lookups(wid,at);
+CREATE INDEX matter_lookups_at ON app.matter_lookups(wid,at,id);
 CREATE INDEX matter_next ON app.matter_state(wid,next_at,last_success);
 CREATE INDEX matter_vector_lookup ON app.matter_vectors(wid,model,dims,document_id);
 

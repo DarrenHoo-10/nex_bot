@@ -1,42 +1,120 @@
 //! D26. Ports are scoped to one workspace by the composition root.
-use crate::{CoreError, Result, access::{Principal,WorkspaceContext}};
+use crate::{
+    CoreError, Result,
+    access::{Principal, WorkspaceContext},
+};
 use serde_json::Value;
-use std::{future::Future,pin::Pin,borrow::Cow};
+use std::{borrow::Cow, future::Future, pin::Pin};
 
-pub type Reply<'a,T> = Pin<Box<dyn Future<Output=Result<T>>+Send+'a>>;
+pub type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 pub struct Vector {
-    pub model:String,
-    pub values:Vec<f32>,
+    pub model: String,
+    pub values: Vec<f32>,
 }
 /// D27 owns tokenization (including Chinese bigrams), weighted BM25, vector
 /// decoding and reranking. Input indices always refer to the authorized pool.
-pub trait Retrieval: Send+Sync {
-    fn lexical(&self,query:&str, fields:&[(&str,&str)], title_weight:u8)->Vec<usize>;
-    fn similarity(&self,query:&Vector, stored:&[u8])->Option<f64>;
-    fn embed<'a>(&'a self, texts:&'a [String])->Reply<'a,Option<Vec<Vector>>>;
-    fn rerank<'a>(&'a self, query:&'a str, texts:&'a [String])->Reply<'a,Option<Vec<f64>>>;
+pub trait Retrieval: Send + Sync {
+    fn lexical(&self, query: &str, fields: &[(&str, &str)], title_weight: u8) -> Vec<usize>;
+    fn similarity(&self, query: &Vector, stored: &[u8]) -> Option<f64>;
+    fn embed<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>>;
+    fn rerank<'a>(&'a self, query: &'a str, texts: &'a [String]) -> Reply<'a, Option<Vec<f64>>>;
 }
-/// D27 source and policy adapter. Material rows have the legacy LibraryMaterial
-/// shape. Documents are supplied by D26. Only live, authorized sources may be
-/// returned, including nested evidence and any exact message quotations.
-pub trait Sources<T>: Send+Sync {
-    fn materials<'a>(&'a self,tx:&'a mut T)->Reply<'a,(bool,Vec<Value>)>;
-    fn sensitive_words(&self, text:&str)->Vec<String>;
-    fn looks_secret(&self,text:&str)->bool;
+/// D27 returns one authorized snapshot including evidence. Apply the workspace,
+/// owner, active bot, deletion review, topic and forgotten-source predicates
+/// before projecting any text. Writers lock and recheck all affected sources.
+#[derive(Default)]
+pub struct Snapshot {
+    pub workspace: String,
+    pub enabled: bool,
+    pub finance_session: bool,
+    /// D25 session-folder destinations in observed order. Empty destination
+    /// means a loose folder. No entry means the historical target is unknown.
+    pub folder_targets: std::collections::HashMap<String, Vec<String>>,
+    pub legacy_cursor: (i64, String),
+    pub compose_bot: Option<String>,
+    pub documents: Vec<Document>,
+    pub materials: Vec<Value>,
+    pub notes: Vec<Value>,
+    pub bots: Vec<Value>,
+    pub hidden_books: std::collections::HashSet<String>,
+    pub merge_history: std::collections::HashMap<String, Value>,
+    pub retired_pages: std::collections::HashSet<(String, String)>,
 }
-pub trait MemoryWrite<T>:Sources<T>{
-    /// Invalidate recalls, document index and any mirrors, within this write.
-    fn invalidate<'a>(&'a self,tx:&'a mut T,id:&'a str,deleted:bool)->Reply<'a,()>;
-    fn write_memory<'a>(&'a self,tx:&'a mut T,op:&'a str,input:&'a Value)->Reply<'a,Value>;
+pub struct Document {
+    pub book_id: Option<String>,
+    pub scope: String,
+    pub bot_id: Option<String>,
+    pub bot_name: Option<String>,
+    pub page: wiki::Page,
 }
-pub fn error(status:u16,message:impl Into<Cow<'static,str>>)->CoreError {
-    CoreError::Legacy{status,message:message.into(),code:None}
+pub trait Policy: Send + Sync {
+    fn sensitive_words(&self, text: &str) -> Vec<String>;
+    fn looks_secret(&self, text: &str) -> bool;
+    fn permission_memory(&self, text: &str) -> bool;
 }
-pub fn owner(ctx:&WorkspaceContext,finance:bool)->Result<()>{
-    match ctx.principal(){
-        Principal::User(id) if id=="local-owner" && !finance=>Ok(()),
-        _=>Err(error(403,"此账号没有查看知识库的权限"))
+pub trait Sources<T>: Policy {
+    /// Also revalidate the user session, reject finance sessions and public CLI
+    /// groups and check that this service is bound to the request wid.
+    fn snapshot<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot>;
+}
+pub enum Change<'a> {
+    Put {
+        book: &'a wiki::Book,
+        page: &'a wiki::Page,
+        previous: Option<i64>,
+    },
+    Delete {
+        page: &'a wiki::Page,
+    },
+    Share {
+        page: &'a wiki::Page,
+        level: &'a str,
+    },
+    Move {
+        page: &'a wiki::Page,
+        book_id: &'a str,
+        slug: &'a str,
+        order: i64,
+    },
+}
+pub trait MemoryWrite<T>: Sources<T> {
+    /// D27 owns the document, content, history, recall, embeddings and audit.
+    /// Match the old version, withdraw every old projection and update atomically.
+    fn change<'a>(
+        &'a self,
+        tx: &'a mut T,
+        change: Change<'a>,
+        actor: &'a str,
+        now: i64,
+    ) -> Reply<'a, ()>;
+    fn write_memory<'a>(&'a self, tx: &'a mut T, op: &'a str, input: &'a Value)
+    -> Reply<'a, Value>;
+}
+pub mod edit;
+pub mod shelf;
+pub fn error(status: u16, message: impl Into<Cow<'static, str>>) -> CoreError {
+    CoreError::Legacy {
+        status,
+        message: message.into(),
+        code: None,
     }
 }
-pub mod wiki;
+pub fn owner(ctx: &WorkspaceContext, finance: bool) -> Result<()> {
+    match ctx.principal() {
+        Principal::User(id) if id == "local-owner" && !finance => Ok(()),
+        _ => Err(error(403, "此账号没有查看知识库的权限")),
+    }
+}
 pub mod chunks;
+pub mod content;
+pub mod wiki;
+
+pub mod feed;
+pub mod insights;
+pub mod matters;
+pub mod projects;
+pub mod reminders;
+pub mod search;
+#[cfg(test)]
+mod tests;
+pub mod work;
