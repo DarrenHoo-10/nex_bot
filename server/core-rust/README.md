@@ -335,7 +335,7 @@ SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、
 | 阻塞 | status 或 state 为 sending、executing、processing、in_flight、claimed，device_calls delivered 或 running | 含模型调用、工具、发件箱、飞书、企微。先等旧端和设备收尾，租约过期不能证明未执行 |
 | 阻塞 | cli_agent_ops sent，cli_team_mail queued，cli_team_call_receipts in_progress，工人或派发 starting | D23、D25 按 start_op_id、操作号、邮箱回执核对。cli_agent_outbox 的 sent 已交付 |
 | 阻塞 | device_resource_leases 有行，external_bot_delegations.closed_at 为空 | D04、D22 核销资源占用和开放委派，避免新旧双方同时执行 |
-| 域缺口，阻塞 | device_calls unknown | D04 已能原样导入，恢复只处理 delivered、running，调度只领取 ready。现有设备重连会等待历史回执，准入检查仍会拦住新调用。等 D04 解除历史占用并验证旧号禁止重放后再放行 |
+| 带入不明 | device_calls unknown | D04 通过迁移 0991 和新版映射原样写入并标记 legacy_unknown。恢复只处理 delivered、running，调度只领取 ready。设备握手不等待历史调用，迟到回执仍需核对原调用。旧调用号禁止重放，不占新调用的位置。Rust 新产生的不明调用沿用原有保护 |
 | 带入不明 | group_deliveries unknown、uncertain、needs_reconciliation | D13 原样写入。恢复只处理 running，调度只领取 queued，不生成外部投递 |
 | 域缺口，阻塞 | tasks needs_reconciliation、tool_calls unknown、outbox_events、runtime_input_deliveries、runtime_deliveries、bot_cli_dispatches 结果不明 | 等 D08 正式导入和接管。任务及工具调用已有目标状态约束，仍需验证不会重启任务或发起工具调用 |
 | 域缺口，阻塞 | cli_agent_ops unknown、cli_agent_outbox uncertain、cli_agent_supervision_actions sent 且 reason 为 unknown 或以 triage: 开头 | 等 D25。supervisor.ts 在唤醒结果不明时保留 triage 原因。监督动作始终保留 sent，禁止再次发送 |
@@ -428,6 +428,14 @@ rebuildable: Some(Rebuildable::Vector(&[RequiredParent {
 `columns` 的每对列名依次指子表和父表的 SQLite 源列。同一规则中的列全部相等，所有规则同时满足时才接收该行。索引用 `Rebuildable::Index`。每个父表须在同一份快照中有唯一、非省略的映射。空规则、空列对、错列、歧义及循环依赖都会拒绝装载。应优先匹配父表的主键或已有索引。
 
 分页查询用 `EXISTS` 同时检查物理父行、父表的 Rust 过滤函数和上游父行规则。子行仍参与源计数、分页游标、密文校验和摘要，整页过滤也会继续向后扫描。先按本行过滤函数归因，其余因父行被排除的记录计入映射的 `filtered` 和 `missing_parent`。整行没有任何投影接收时，在域的 `filter_reasons.missing_parent` 中按物理行计一次。被其他投影接收的只记入 `routing_reasons.missing_parent`。新增或改变规则时升级计划版本。
+
+#### D04 历史设备调用的核对
+
+迁移 0991 的 `legacy_unknown` 只标记旧库中已经是 unknown 的调用。设备握手不把这些调用加入等待队列，也不为它们补造本次切换的分派证明。迟到结果仍从设备连接进入 `accept_device_result`，核对当前设备、调用号和原参数摘要后，由 D08 在同一事务中结算。相同回执再次到达时只补确认，业务只结算一次，冲突证据不能覆盖已存结果。
+
+没有回执时由设备主人或获授权的本机管理员通过 D04 核销。合并设备域后须验证设备页的主人移除操作和本机审查通道均能按原工具调用办理。设备自行登出不代表主人关闭。已关闭后才到达的回执只能留证，不能再结算。
+
+旧号在整个工作区内禁止重发，包括换到其他设备。不同调用号可以发起新工作。设备域无法仅凭参数判断两次写入是否属于同一意图，D08 必须复用原工具调用标识，保留运行会话、助手条目和提供方工具调用号的唯一约束，禁止给不明操作另发新号。
 
 #### 中断和结果不明时的处理
 

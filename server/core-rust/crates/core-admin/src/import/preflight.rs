@@ -84,11 +84,7 @@ impl Findings {
                 "invalid_json" => "在旧版修复提醒设置，确认是合法 JSON 对象后重新取快照。",
                 "unknown_domain_gap" => {
                     item["domain"] = history::owner(table).into();
-                    if table == "device_calls" {
-                        "等待 D04 区分历史不明与在途调用，确认设备重连和新调用不被历史记录阻塞，再重新预检。"
-                    } else {
-                        "等待对应 Rust 域接入映射并验证恢复和调度不会重发，再重新预检。保留原状态和回执。"
-                    }
+                    "等待对应 Rust 域接入映射并验证恢复和调度不会重发，再重新预检。保留原状态和回执。"
                 }
                 "unfinished_forget" | "projection_cleanup" | "unfinished_lifecycle" | "privacy_maintenance" =>
                     "重新启动旧 Core，等删除、遗忘或清理完成后正常停机，重新取快照。",
