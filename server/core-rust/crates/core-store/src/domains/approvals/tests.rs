@@ -475,6 +475,45 @@ async fn sparse_approval_history_retains_the_last_hundred_requests() {
 }
 
 #[tokio::test]
+async fn cancellation_and_approval_decision_share_one_workflow_lock() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let port = Fixture(AtomicI64::new(0));
+        let hash = "a".repeat(64);
+        let mut tx = store.write(&ctx, &f).await.expect("setup");
+        let id = tx
+            .propose_approval("race", &hash, 1)
+            .await
+            .expect("propose");
+        tx.commit().await.expect("proposed");
+        let mut cancel = store.write(&ctx, &f).await.expect("cancel");
+        cancel.lock_workflow().await.expect("lock");
+        let mut click = store.write(&ctx, &f).await.expect("owner");
+        let d = Decision {
+            id: &id,
+            hash: &hash,
+            session: "s",
+            discuss: false,
+            allow: true,
+            remember: false,
+            via: Via::Owner,
+        };
+        let mut waiting = std::pin::pin!(click.decide_approval(&port, &d));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert!(cancel.cancel_approval("race").await.expect("cancelled"));
+        cancel.commit().await.expect("commit");
+        assert!(waiting.await.is_err());
+    }
+    isolated(scenario).await;
+}
+#[tokio::test]
 async fn latest_approval_uses_index_on_ten_thousand_rows() {
     async fn scenario(db: crate::postgres::fixture::Database) {
         let ctx = workspace(db.wid, 1).0;

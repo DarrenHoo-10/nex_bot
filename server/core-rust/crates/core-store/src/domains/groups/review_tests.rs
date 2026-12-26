@@ -369,3 +369,30 @@ async fn busy_delivery_stays_queued_while_sibling_commits() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn concurrent_invites_append_under_the_parent_lock() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES
+            (app.current_wid(),'x','local-owner','active'),(app.current_wid(),'y','local-owner','active')").await;
+        let adapter = Adapter::default();
+        let invite = async |bot: &str| {
+            let mut tx = store.write(&ctx, &f).await?;
+            tx.lock_workflow().await?;
+            let room = tx.room(&adapter, "one").await?;
+            let mut ids = room.members.into_iter().map(|m| m.id).collect::<Vec<_>>();
+            ids.push(bot.into());
+            tx.change_members(&adapter, "one", &ids, &[]).await?;
+            tx.commit().await
+        };
+        let (a, b) = tokio::join!(invite("x"), invite("y"));
+        a.expect("first");
+        b.expect("second");
+        let mut read = store.read(&ctx).await.expect("read");
+        let positions:Vec<i64>=sqlx::query_scalar("SELECT position FROM app.group_members WHERE wid=$1 AND group_id='one' AND bot_id IN ('x','y') ORDER BY position")
+            .bind(db.wid).fetch_all(read.connection()).await.expect("positions");
+        assert_eq!(positions, [4, 5]);
+    }
+    isolated(scenario).await;
+}

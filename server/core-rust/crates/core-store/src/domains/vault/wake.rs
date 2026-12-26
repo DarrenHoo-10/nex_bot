@@ -59,6 +59,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn expedite_vault_wakeups(&mut self) -> Result<()> {
+        self.lock_workflow().await?;
         sqlx::query("UPDATE app.vault_wakeups SET next_at=floor(extract(epoch FROM clock_timestamp())*1000)
             WHERE wid=$1 AND status='pending' AND target_kind='bot' AND next_at>extract(epoch FROM clock_timestamp())*1000")
             .bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
