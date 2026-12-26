@@ -16,7 +16,9 @@ use core_domain::{
 };
 mod assistant;
 mod effects;
+mod results;
 pub use effects::PendingEffect;
+pub use results::*;
 mod history;
 pub use history::*;
 
@@ -142,6 +144,15 @@ impl PgWrite {
             state,
             self.fence().epoch() as i64
         ) != 1
+            && one!(
+                self,
+                "SELECT to_jsonb(session_id) FROM control.finance_exchange
+                   WHERE wid=$1 AND session_id=$2 AND state=$3 AND claim_epoch=$4",
+                session,
+                state,
+                self.fence().epoch() as i64
+            )
+            .is_none()
         {
             return Err(CoreError::Conflict);
         }
@@ -179,6 +190,30 @@ impl PgWrite {
         let subject = s(&grant["subject"]);
         if self.session_owner(issuer, subject, primary).await? != primary {
             return Err(CoreError::Forbidden);
+        }
+        // A successful exchange and its local session commit atomically.
+        // Only the same still-authorized bearer can confirm a lost response.
+        let existing = one!(
+            self,
+            "SELECT to_jsonb(state) FROM control.finance_exchange
+            WHERE wid=$1 AND session_id=$2 AND claim_epoch=$3 FOR UPDATE",
+            session,
+            self.fence().epoch() as i64
+        )
+        .ok_or(CoreError::Conflict)?;
+        if existing == "sent" {
+            let local = self.finance_local(digest).await?;
+            return if local["id"] == session
+                && local["issuer"] == issuer
+                && local["subject"] == subject
+            {
+                Ok(())
+            } else {
+                Err(CoreError::Conflict)
+            };
+        }
+        if existing != "sending" {
+            return Err(CoreError::Conflict);
         }
         let at = now();
         if run!(self,"INSERT INTO control.user_sessions(wid,id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at)
@@ -270,10 +305,12 @@ impl PgWrite {
         Ok(())
     }
     pub async fn finance_current(&mut self, b: &Value) -> Result<()> {
+        self.lock_workflow().await?;
         one!(self,&format!("{BINDING} AND b.grant_id=$3 AND b.lease=$4 AND b.issuer=$5 AND b.subject=$6 AND c.version=$7 FOR UPDATE OF b FOR SHARE OF c"),s(&b["instance_id"]),s(&b["grant_id"]),s(&b["lease"]),s(&b["issuer"]),s(&b["subject"]),number(&b["version"])).ok_or(error(409,"金融授权已变化，请刷新"))?;
         Ok(())
     }
     pub async fn finance_reserve(&mut self, key: &str) -> Result<Uuid> {
+        self.lock_workflow().await?;
         let attempt = Uuid::new_v4();
         let epoch = self.fence().epoch() as i64;
         if run!(
@@ -304,6 +341,7 @@ impl PgWrite {
         Ok(attempt)
     }
     pub async fn finance_complete(&mut self, attempt: Uuid, state: &str) -> Result<()> {
+        self.lock_workflow().await?;
         let epoch = self.fence().epoch() as i64;
         if run!(
             self,
@@ -312,6 +350,15 @@ impl PgWrite {
             state,
             epoch
         ) != 1
+            && one!(
+                self,
+                "SELECT to_jsonb(attempt) FROM app.finance_receipts
+            WHERE wid=$1 AND attempt=$2 AND state=$3 AND claim_epoch=$4",
+                attempt,
+                state,
+                epoch
+            )
+            .is_none()
         {
             return Err(CoreError::Conflict);
         }

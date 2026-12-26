@@ -99,14 +99,17 @@ impl Work<'_> {
             .await?;
         self.api.stock.check(&v, s(&row["issuer"]), Some(row))?;
         let lease = self.api.key.encrypt(field(&v["delegationToken"], 1024)?)?;
-        let mut tx = self.write().await?;
-        tx.finance_renew(
-            row,
-            &lease,
-            number(&v["expiresAt"]).ok_or(CoreError::Invalid)?,
-        )
-        .await?;
-        tx.commit().await?;
+        self.db
+            .register_result(
+                self.ctx,
+                self.fence,
+                &RenewedLease {
+                    binding: row,
+                    lease: &lease,
+                    expires: number(&v["expiresAt"]).ok_or(CoreError::Invalid)?,
+                },
+            )
+            .await?;
         let result = self.binding().await?;
         if result["lease"] != lease {
             return Err(error(409, "金融授权已变化，请刷新"));
@@ -246,11 +249,19 @@ impl Work<'_> {
             )
             .await?;
         self.recheck(&row, None).await?;
-        let mut tx = self.write().await?;
-        tx.finance_reports(&row, feed, after, &data, self.api.reports.as_ref())
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        self.db
+            .register_result(
+                self.ctx,
+                self.fence,
+                &ReportBatch {
+                    binding: &row,
+                    feed,
+                    after,
+                    data: &data,
+                    reports: self.api.reports.as_ref(),
+                },
+            )
+            .await
     }
 }
 pub(super) async fn reports(run: jobs::Run) -> Result<Option<Instant>> {

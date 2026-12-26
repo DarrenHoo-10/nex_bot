@@ -19,7 +19,7 @@ use core_store::{
     Store, WriteTx,
     domains::{
         conversations::Services,
-        finance::{Accepted, History},
+        finance::{Accepted, History, RenewedLease, ReportBatch, TransferResult},
     },
     postgres::{PgRead, PgStore, PgWrite},
 };
@@ -72,14 +72,14 @@ pub const JOBS: &[jobs::Job] = &[
         name: "finance.reports",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(30)),
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(sync::reports(r)),
     },
     jobs::Job {
         name: "finance.history",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(sync::history(r)),
     },
 ];
@@ -644,9 +644,16 @@ async fn apply_transfer(
     let operation = format!("{object}:{suffix}");
     let unsent = result.as_ref().is_err_and(is_unsent);
     if unsent {
-        let mut tx = db.write(ctx, fence).await?;
-        tx.finance_retire(&object, attempt, "unsent").await?;
-        tx.commit().await?;
+        db.register_result(
+            ctx,
+            fence,
+            &TransferResult::Unsent {
+                object: &object,
+                attempt,
+                operation: &operation,
+            },
+        )
+        .await?;
     }
     // Once transfer may have left W, never call it again for reconciliation.
     // An unchanged owner by itself does not rule out an in-flight operation.
@@ -662,10 +669,12 @@ async fn apply_transfer(
             .as_ref()
             .is_some_and(|v| observed(v, app, &operation));
     if !unsent {
-        let mut tx = db.write(ctx, fence).await?;
-        tx.finance_complete(attempt, if confirmed { "sent" } else { "unknown" })
-            .await?;
-        tx.commit().await?;
+        db.register_result(
+            ctx,
+            fence,
+            &TransferResult::Completed { attempt, confirmed },
+        )
+        .await?;
         if !confirmed
             && let Some(ref current) = actual
             && not_applied(current, app, &operation)

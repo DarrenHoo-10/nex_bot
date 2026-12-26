@@ -32,16 +32,18 @@ pub(super) async fn reconcile(
             timeout(Duration::from_secs(5), port.resume(app)).await,
             Ok(Ok(()))
         );
-    let mut tx = db.write(ctx, fence).await?;
-    if applied && ready {
-        tx.finance_observed_channel(&p.operation, p.attempt).await?;
+    let object = format!("channel:{app}");
+    let result = if applied && ready {
+        TransferResult::Observed(p)
     } else if unchanged && ready {
-        tx.finance_retire(&format!("channel:{app}"), p.attempt, "not_applied")
-            .await?;
+        TransferResult::Unchanged {
+            object: &object,
+            pending: p,
+        }
     } else {
-        tx.finance_defer(p.attempt).await?;
-    }
-    tx.commit().await?;
+        TransferResult::Deferred(p)
+    };
+    db.register_result(ctx, fence, &result).await?;
     if !ready {
         return Err(CoreError::Busy);
     }

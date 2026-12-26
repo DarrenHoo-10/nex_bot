@@ -12,7 +12,10 @@ use core_domain::{
     legacy_digest::hash,
     ports::Call,
 };
-use core_store::{Store, WriteTx};
+use core_store::{
+    ReadTx, Store, WriteTx,
+    domains::finance::{ExchangeOutcome, ExchangeResult},
+};
 use core_wire::public::LegacyResponse;
 pub use proxy::FinanceRequest;
 use serde_json::{Value, json};
@@ -77,6 +80,9 @@ async fn exchange(
         }));
     }
     tx.finance_begin(&hash(code), &session).await?;
+    // Carry the original reservation fence through both external calls.
+    let ctx = tx.context().clone();
+    let fence = tx.fence().clone();
     tx.commit().await?;
     let upstream = api
         .stock
@@ -89,14 +95,14 @@ async fn exchange(
         .await;
     let (result, failure) = match upstream {
         Ok(reply) => (
-            api.redeem(&gateway, &call, &session, reply).await,
-            "unknown",
+            api.redeem(&gateway, &session, reply).await,
+            ExchangeOutcome::Unknown,
         ),
         Err(e) => {
             // Only the initial POST may release the digest. A later
             // handoff failure cannot make a redeemed code reusable.
             let state = if is_unsent(&e) {
-                "unsent"
+                ExchangeOutcome::Unsent
             } else if matches!(
                 e,
                 CoreError::Identity {
@@ -104,25 +110,54 @@ async fn exchange(
                     ..
                 }
             ) {
-                "failed"
+                ExchangeOutcome::Failed
             } else {
-                "unknown"
+                ExchangeOutcome::Unknown
             };
             (Err(e), state)
         }
     };
-    if result.is_err() {
-        let mut tx = gateway.write(&call).await?;
-        tx.finance_end(&session, failure).await?;
-        tx.commit().await?;
-    }
-    Ok(legacy(LegacyResponse {
-        status: 200,
-        body: result?,
-    }))
+    // Persist exactly one disposition. An uncertain registration must
+    // never trigger a second, contradictory failure write or a new redeem.
+    let outcome = match &result {
+        Ok(Redeemed::Local { digest, grant, .. }) => ExchangeOutcome::Local {
+            digest,
+            grant,
+            primary: api.primary,
+        },
+        Ok(Redeemed::Legacy(_)) => ExchangeOutcome::Legacy,
+        Err(CoreError::StaleFence) => return Err(CoreError::StaleFence.into()),
+        Err(_) => failure,
+    };
+    state
+        .store()?
+        .register_result(
+            &ctx,
+            &fence,
+            &ExchangeResult {
+                session: &session,
+                outcome,
+            },
+        )
+        .await?;
+    let body = match result? {
+        Redeemed::Legacy(value) => value,
+        Redeemed::Local { body, .. } => body,
+    };
+    Ok(legacy(LegacyResponse { status: 200, body }))
 }
+
+enum Redeemed {
+    Legacy(Value),
+    Local {
+        body: Value,
+        grant: Value,
+        digest: String,
+    },
+}
+
 impl FinanceEdge {
-    async fn redeem(&self, g: &Gateway, call: &Call, session: &str, reply: Value) -> Result<Value> {
+    async fn redeem(&self, g: &Gateway, session: &str, reply: Value) -> Result<Redeemed> {
         let target = {
             let mut tx = g.read().await?;
             let issuer = tx.provider().await?.base;
@@ -134,21 +169,18 @@ impl FinanceEdge {
             "delegationId":reply["delegationId"],"expiresAt":reply["expiresAt"],"delegationToken":field(&reply["delegationToken"],1024)?,"refreshToken":field(&reply["refreshToken"],1024)?});
         if target != self.primary {
             let value = self.transfer.legacy(target, session, &grant).await?;
-            let mut tx = g.write(call).await?;
-            tx.finance_end(session, "sent").await?;
-            tx.commit().await?;
-            return Ok(value);
+            return Ok(Redeemed::Legacy(value));
         }
         let bot = self.transfer.accept(target, session, &grant).await?;
         if bot.is_empty() {
             return Err(CoreError::Forbidden);
         }
         let bearer = format!("stock_{}", token()?);
-        let mut tx = g.write(call).await?;
-        tx.finance_issue(session, &hash(&bearer), &grant, self.primary)
-            .await?;
-        tx.commit().await?;
-        Ok(json!({"botId":bot,"token":bearer,"expiresAt":grant["expiresAt"]}))
+        Ok(Redeemed::Local {
+            digest: hash(&bearer),
+            body: json!({"botId":bot,"token":bearer,"expiresAt":grant["expiresAt"]}),
+            grant,
+        })
     }
 }
 pub const JOBS: &[jobs::Job] = &[jobs::Job {

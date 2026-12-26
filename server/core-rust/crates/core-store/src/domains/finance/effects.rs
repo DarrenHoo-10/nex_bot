@@ -7,6 +7,7 @@ pub struct PendingEffect {
     pub operation: String,
     pub unknown: bool,
     pub due: bool,
+    checks: i32,
 }
 impl PendingEffect {
     pub fn view(&self) -> Value {
@@ -15,8 +16,8 @@ impl PendingEffect {
 }
 impl<M: Send> PgTx<M> {
     pub async fn finance_pending(&mut self, object: &str) -> Result<Option<PendingEffect>> {
-        let row = sqlx::query_as::<_, (Uuid, String, bool,bool)>(
-            "SELECT attempt,operation,state='unknown',checks<6 AND check_after<=$3 FROM app.finance_receipts
+        let row = sqlx::query_as::<_, (Uuid, String, bool,bool,i32)>(
+            "SELECT attempt,operation,state='unknown',checks<6 AND check_after<=$3,checks FROM app.finance_receipts
              WHERE wid=$1 AND effect_object=$2 AND state IN ('sending','unknown')
              ORDER BY created_at,attempt LIMIT 1",
         )
@@ -26,12 +27,15 @@ impl<M: Send> PgTx<M> {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        Ok(row.map(|(attempt, operation, unknown, due)| PendingEffect {
-            due,
-            attempt,
-            operation,
-            unknown,
-        }))
+        Ok(
+            row.map(|(attempt, operation, unknown, due, checks)| PendingEffect {
+                checks,
+                due,
+                attempt,
+                operation,
+                unknown,
+            }),
+        )
     }
 }
 impl PgWrite {
@@ -63,6 +67,7 @@ impl PgWrite {
         attempt: Uuid,
         reason: &str,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         if !matches!(reason, "cancelled" | "restarted" | "unsent" | "not_applied") {
             return Err(CoreError::Invalid);
         }
@@ -94,6 +99,7 @@ impl PgWrite {
     /// Reconcile a previous owner epoch only from a fresh observation of
     /// the exact app/version/target, never from a stale worker's response.
     pub async fn finance_observed_channel(&mut self, operation: &str, attempt: Uuid) -> Result<()> {
+        self.lock_workflow().await?;
         if !operation.starts_with("channel:")
             || run!(
                 self,
@@ -102,19 +108,28 @@ impl PgWrite {
                 operation,
                 attempt
             ) != 1
+                && one!(
+                    self,
+                    "SELECT to_jsonb(attempt) FROM app.finance_receipts
+                WHERE wid=$1 AND operation=$2 AND attempt=$3 AND state='sent'",
+                    operation,
+                    attempt
+                )
+                .is_none()
         {
             return Err(CoreError::Conflict);
         }
         Ok(())
     }
-    pub async fn finance_defer(&mut self, attempt: Uuid) -> Result<()> {
+    pub(super) async fn finance_defer(&mut self, pending: &PendingEffect) -> Result<()> {
         run!(
             self,
             "UPDATE app.finance_receipts SET checks=checks+1,
                         check_after=$3::bigint + (30000::bigint << checks)
-                    WHERE wid=$1 AND attempt=$2 AND state='unknown' AND checks<6",
-            attempt,
-            now()
+                    WHERE wid=$1 AND attempt=$2 AND state='unknown' AND checks<6 AND checks=$4",
+            pending.attempt,
+            now(),
+            pending.checks
         );
         Ok(())
     }

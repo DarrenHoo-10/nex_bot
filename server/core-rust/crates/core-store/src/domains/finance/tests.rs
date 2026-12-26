@@ -72,14 +72,23 @@ async fn session_exchange_and_revocation() {
         let mut wrong=grant();wrong["subject"]=json!("foreign");
         let token=hash("stock_synthetic");
         assert!(tx.finance_issue("s",&token,&wrong,db.wid).await.is_err());
-        tx.finance_issue("s",&token,&grant(),db.wid).await.unwrap();
+        let grant = grant();
+        tx.finance_issue("s",&token,&grant,db.wid).await.unwrap();
         tx.commit().await.unwrap();
+        let exchange = ExchangeResult { session: "s", outcome: ExchangeOutcome::Local {
+            digest: &token, grant: &grant, primary: db.wid,
+        }};
+        store.register_result(&ctx,&fence,&exchange).await.unwrap();
+        assert!(store.register_result(&ctx,&fence,&ExchangeResult { session: "s", outcome: ExchangeOutcome::Local {
+            digest: &hash("different"), grant: &grant, primary: db.wid,
+        }}).await.is_err());
         let mut read=store.read(&ctx).await.unwrap();
         assert_eq!(read.finance_local(&token).await.unwrap()["id"],"s");
         assert!(read.primary(Some(&token),None).await.unwrap().is_none());
         drop(read);
         db.seed(&store,&ctx,&fence,"UPDATE control.user_sessions SET revoked_at=2 WHERE id='s'").await;
         assert!(store.read(&ctx).await.unwrap().finance_local(&token).await.is_err());
+        assert!(store.register_result(&ctx,&fence,&exchange).await.is_err());
     }).await;
 }
 #[tokio::test]
@@ -168,17 +177,18 @@ async fn history_and_report_replay() {
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.finance_receipts WHERE operation LIKE 'stock-report:%'").fetch_one(&db.admin).await.unwrap(),0);
         drop(read);
         let stage=||async{
-            let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.finance_reports(&b,Feed::Private,40,&reports,&sink).await.unwrap();
-            tx.commit().await.unwrap();
+            store.register_result(&ctx,&fence,&ReportBatch {
+                binding:&b,feed:Feed::Private,after:40,data:&reports,reports:&sink,
+            }).await.unwrap();
         };
         tokio::join!(stage(),stage());
         stage().await;
         assert_eq!(sink.0.load(Ordering::SeqCst),1);
-        let mut tx=store.write(&ctx,&fence).await.unwrap();
         let rotated=cipher.encrypt("synthetic-renewal").unwrap();
-        tx.finance_renew(&b,&rotated,now()+50000).await.unwrap();
-        tx.commit().await.unwrap();
+        let lease=RenewedLease{binding:&b,lease:&rotated,expires:now()+50000};
+        for _ in 0..2 {
+            store.register_result(&ctx,&fence,&lease).await.unwrap();
+        }
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert!(matches!(tx.finance_renew(&b,"stale",now()+60000).await,Err(CoreError::Identity{status:409,..})));
         assert_eq!(tx.finance_binding("i").await.unwrap().unwrap()["lease"],rotated);
@@ -459,6 +469,19 @@ async fn uncertain_effects_are_isolated_and_restart_once_with_an_audit() {
         let old = read.finance_pending(obj).await.unwrap().unwrap();
         assert_eq!(old.view(), json!({"attempt":prior,"state":"unknown"}));
         drop(read);
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &TransferResult::Deferred(&old))
+                .await
+                .unwrap();
+        }
+        let checks: i32 =
+            sqlx::query_scalar("SELECT checks FROM app.finance_receipts WHERE attempt=$1")
+                .bind(prior)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(checks, 1);
         assert!(start(obj, "5:paused", None).await.is_err());
         assert!(start(obj, "5:stock", Some(Uuid::new_v4())).await.is_err());
         let independent = start("channel:two", "1:core", None).await.unwrap();
@@ -477,13 +500,20 @@ async fn uncertain_effects_are_isolated_and_restart_once_with_an_audit() {
                 .await
                 .is_err()
         );
-        tx.finance_observed_channel("channel:one:5:core", next)
-            .await
-            .unwrap();
-        tx.finance_retire("channel:two", independent, "unsent")
-            .await
-            .unwrap();
+        let pending = tx.finance_pending(obj).await.unwrap().unwrap();
         tx.commit().await.unwrap();
+        let unsent = TransferResult::Unsent {
+            object: "channel:two",
+            attempt: independent,
+            operation: "channel:two:1:core",
+        };
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &TransferResult::Observed(&pending))
+                .await
+                .unwrap();
+            store.register_result(&ctx, &fence, &unsent).await.unwrap();
+        }
         start("channel:two", "1:core", None).await.unwrap();
         let compact = start("compact:topic", "snapshot", None).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
