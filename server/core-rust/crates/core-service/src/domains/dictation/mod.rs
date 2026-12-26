@@ -108,7 +108,17 @@ async fn open(
     Ok(upgrade
         .max_message_size(FRAME_LIMIT)
         .on_upgrade(move |mut socket| async move {
-            if permit.activate().is_err() {
+            if permit.activate().is_err()
+                || login.revoked.is_cancelled()
+                || login.expires_at <= now_ms()
+            {
+                if permit.cancelled.is_cancelled()
+                    || login.revoked.is_cancelled()
+                    || login.expires_at <= now_ms()
+                {
+                    let frame = Message::Text(r#"{"type":"error","code":"unauthorized"}"#.into());
+                    let _ = timeout(Duration::from_secs(1), socket.send(frame)).await;
+                }
                 let _ = timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
                 return;
             }
