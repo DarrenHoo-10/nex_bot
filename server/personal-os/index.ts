@@ -122,7 +122,7 @@ export interface AppOptions {
   dictationGlobalLimit?: DictationConcurrencyLimit;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
-  /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; hostComputer?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */ allowedPrivateModelHosts?: readonly string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; listBatchMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number;   /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables attested sign-in methods. */ userServiceSecret?: Buffer; /** Explicitly enables SMS phone login (defaults to process.env.NEXBOT_ENABLE_PHONE_LOGIN === "1"). */ phoneLoginEnabled?: boolean; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; hostComputer?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -149,7 +149,8 @@ export async function createPersonalApp(options: AppOptions) {
   const sharedFeishuAppId = options.sharedFeishuAppId ?? rawStock?.managedAppId ?? (process.env.NEX_CORE_STOCK_FEISHU_APP_ID?.trim() || undefined);
   const finance = new StockFinance(store, clients, stockConfig);
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
-  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin, { userServiceSecret: options.userServiceSecret });
+  const phoneLoginEnabled = options.phoneLoginEnabled ?? (process.env.NEXBOT_ENABLE_PHONE_LOGIN === "1");
+  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin, { userServiceSecret: options.userServiceSecret, phoneLoginEnabled });
   const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
     : identity ? identity.locallyAllowed(token) : clients.authenticate(token);
   const authenticate = async (token: string) => {
@@ -1557,6 +1558,13 @@ export async function createPersonalApp(options: AppOptions) {
       if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
     }
+    if (identity && url.pathname === "/api/auth/email/continue" && request.method === "POST") {
+      throttleLogin(remoteAddress, "请求过于频繁，请稍后再试");
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
+      const data = await body(request);
+      json(response, 200, await identity.continueEmail(data, clientContext));
+      return;
+    }
     if (identity && ["/api/auth/register/code", "/api/auth/register"].includes(url.pathname) && request.method === "POST") {
       const requestingCode = url.pathname === "/api/auth/register/code";
       throttleLogin(remoteAddress, requestingCode ? "验证码发送太频繁，请稍后再试" : "注册尝试过多，请稍后重试");
@@ -1566,7 +1574,13 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 202, await identity.requestRegisterCode(data, clientContext));
         return;
       }
-      json(response, 201, await identity.register(data, clientContext));
+      const result = await identity.register(data, clientContext);
+      if ("token" in result && typeof result.token === "string") {
+        setCookie(response, result.token, requestOrigin, result.expiresAt);
+        runtime.startRecovered();
+        changed();
+      }
+      json(response, 201, result);
       return;
     }
     if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {

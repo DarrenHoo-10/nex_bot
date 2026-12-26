@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { looksLikeEmail } from "../../shared/user-profile.ts";
+import { defaultNicknameFromIdentity, looksLikeEmail } from "../../shared/user-profile.ts";
 import { CoreStore, hash, id, now, text, type Row } from "./store.ts";
 import { ClientIdentity } from "./clients.ts";
 import { identityBase, IdentityError, NexUserProvider, NEX_USER_ORIGIN, type AccountAction, type AccountChoice, type BrowserProvider, type ClientContext, type ProviderCapabilities, type UpstreamSession } from "./identity-provider.ts";
@@ -38,12 +38,10 @@ function parseRegisterEmail(value: unknown): string {
   if (!looksLikeEmail(email)) throw new IdentityError(400, "请输入有效的邮箱地址");
   return email;
 }
-function parseRegisterInvite(value: unknown): string | undefined {
-  if (value === undefined || value === "") return undefined;
-  if (typeof value !== "string" || value.length > 64 || hasControlChars(value) || !/^[A-Za-z2-7-]{20,64}$/.test(value.trim())) {
-    throw new IdentityError(400, "请输入有效的邀请码");
-  }
-  return value.trim().toUpperCase();
+function parseInstanceHash(instanceId: unknown): string | undefined {
+  return typeof instanceId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(instanceId)
+    ? hash(instanceId.toLowerCase())
+    : undefined;
 }
 function parseRegisterDisplayName(value: unknown): string {
   if (typeof value !== "string" || value.length > 320) throw new IdentityError(400, "请输入有效昵称");
@@ -69,6 +67,7 @@ function parseRegisterPassword(value: unknown): string {
 }
 
 interface LoginClient { name: string; instanceHash?: string }
+export interface VerifiedLoginOptions { isNewAccount?: boolean; suggestedNickname?: string }
 interface LoginSecret extends LoginClient {
   account: string; nonce: string; version: number; purpose: "login" | "link"; operator?: string; method?: "password" | "sms" | "browser" | "apple";
   /** Browser sign-in: PKCE verifier and the callback the user center returns to; `upstream` is held until the client polls. */
@@ -91,7 +90,7 @@ export class CoreIdentity {
   /** Runs when upstream login or session verification reports account-level flags (for example `isInternal`). */
   onAccountFlags?: (flags: { subject: string; isInternal: boolean }) => void;
   /** Server-owned routing after successful upstream password/session verification. */
-  routeVerified?: (session: UpstreamSession, client: LoginClient) => Promise<ReturnType<CoreIdentity["acceptVerified"]>>;
+  routeVerified?: (session: UpstreamSession, client: LoginClient, options?: VerifiedLoginOptions) => Promise<ReturnType<CoreIdentity["acceptVerified"]>>;
   /** Core-owned work whose authorization anchor is a live channel (e.g. a connected Feishu app), not a client session. */
   channelAuthorize?: (task: Row) => Promise<boolean> | boolean;
   /** A bound task cannot substitute a client session when its channel is revoked. */
@@ -100,6 +99,7 @@ export class CoreIdentity {
   private revoking?: Promise<void>;
   /** Shared with the user center; signs the client address of logins (see identity-provider.ts). */
   private readonly attestationSecret?: Buffer;
+  private readonly phoneLoginEnabled: boolean;
   private offered?: { value: ProviderCapabilities; until: number };
   private offering?: Promise<ProviderCapabilities>;
   /** Server-owned check for permanently tombstoned subjects (deleted accounts). */
@@ -117,8 +117,9 @@ export class CoreIdentity {
    * the user center deleted the account. Unset (the owner's Core) refuses deletion.
    */
   onAccountDeleted?: () => void;
-  constructor(readonly store: CoreStore, readonly clients: ClientIdentity, readonly fixtureOrigin?: string, options: { userServiceSecret?: Buffer } = {}) {
+  constructor(readonly store: CoreStore, readonly clients: ClientIdentity, readonly fixtureOrigin?: string, options: { userServiceSecret?: Buffer; phoneLoginEnabled?: boolean } = {}) {
     this.attestationSecret = options.userServiceSecret;
+    this.phoneLoginEnabled = options.phoneLoginEnabled === true;
     const base = fixtureOrigin ? identityBase(fixtureOrigin, true) : NEX_USER_ORIGIN;
     if (fixtureOrigin && (new URL(base).protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(new URL(base).hostname))) throw new Error("Identity fixture must be loopback HTTP");
     store.run("INSERT OR IGNORE INTO identity_provider(id,type,base_url,display_name) VALUES(1,'nex-user',?,'NexorAI 账号')", base);
@@ -134,7 +135,13 @@ export class CoreIdentity {
   async loginMethods() {
     if (!this.attestationSecret) return ["password"];
     const offer = await this.capabilities();
-    return ["password", ...(offer.phone ? ["sms"] : []), ...(offer.google ? ["browser:google"] : []), ...(offer.apple ? ["browser:apple"] : []), ...(offer.appleNative ? ["apple"] : [])];
+    return [
+      "password",
+      ...(this.phoneLoginEnabled && offer.phone ? ["sms"] : []),
+      ...(offer.google ? ["browser:google"] : []),
+      ...(offer.apple ? ["browser:apple"] : []),
+      ...(offer.appleNative ? ["apple"] : []),
+    ];
   }
   private async capabilities(): Promise<ProviderCapabilities> {
     if (this.offered && this.offered.until > now()) return this.offered.value;
@@ -183,6 +190,8 @@ export class CoreIdentity {
           nicknameIsCustom: profile.isCustom,
           nicknameVersion: profile.version,
           nicknameQuota: profile.quota,
+          needsNickname: profile.needsNickname === true,
+          ...(profile.suggestedNickname ? { suggestedNickname: profile.suggestedNickname } : {}),
           protocol: session.protocol,
           deviceName: session.client_name,
         },
@@ -197,20 +206,70 @@ export class CoreIdentity {
     if (purpose === "login" && !this.connected()) throw new IdentityError(409, "请先在主设备关联账号");
     return this.openTransaction(data, config, purpose, "password", 5 * 60_000, operator, {}, undefined, client);
   }
+  /** Determines whether an email should proceed to password login or registration, sending a code when unregistered. */
+  async continueEmail(data: Record<string, unknown>, client?: ClientContext) {
+    const email = parseRegisterEmail(data.email);
+    const config = this.configuration();
+    if (!config || !this.connected()) return { status: "login" as const, email };
+    try {
+      await this.provider(config).requestRegisterCode({ email }, client);
+      return { status: "register" as const, email, resendAfterSeconds: 60 };
+    } catch (error) {
+      if (
+        error instanceof IdentityError &&
+        (error.status === 409 || error.status === 503 || error.status === 404)
+      ) {
+        return { status: "login" as const, email };
+      }
+      throw error;
+    }
+  }
   /** Requests an email registration code from the configured user center without creating local state. */
   async requestRegisterCode(data: Record<string, unknown>, client?: ClientContext) {
     const config = this.linkedForLogin();
     const email = parseRegisterEmail(data.email);
-    return this.provider(config).requestRegisterCode({ email, invite: parseRegisterInvite(data.invite) }, client);
+    return this.provider(config).requestRegisterCode({ email }, client);
   }
-  /** Registers an email account through the configured user center without signing the client in. */
+  /** Registers an email account through the configured user center, optionally signing the client in. */
   async register(data: Record<string, unknown>, client?: ClientContext) {
     const config = this.linkedForLogin();
     const email = parseRegisterEmail(data.email);
-    const displayName = parseRegisterDisplayName(data.displayName);
+    const displayName =
+      data.displayName === undefined ||
+      data.displayName === null ||
+      (typeof data.displayName === "string" && !hasControlChars(data.displayName) && !data.displayName.trim())
+        ? defaultNicknameFromIdentity({ email })
+        : parseRegisterDisplayName(data.displayName);
     const code = parseRegisterCode(data.code);
     const password = parseRegisterPassword(data.password);
-    return this.provider(config).register({ email, displayName, code, password, invite: parseRegisterInvite(data.invite) }, client);
+    if (data.passwordConfirm !== undefined && (typeof data.passwordConfirm !== "string" || data.passwordConfirm !== password)) {
+      throw new IdentityError(400, "两次输入的密码不一致");
+    }
+    const provider = this.provider(config);
+    await provider.register({ email, displayName, code, password }, client);
+    if (data.autoLogin !== true) {
+      return { status: "registered" as const };
+    }
+    let upstream: UpstreamSession | undefined;
+    try {
+      const rawUpstream = await provider.login(email, password, client);
+      upstream = !rawUpstream.email && looksLikeEmail(email)
+        ? { ...rawUpstream, email }
+        : rawUpstream;
+      if (this.closed || this.configuration()?.version !== Number(config.version) || this.isSubjectDeleted?.(upstream.subject)) {
+        throw new IdentityError(410, "该账号已注销，请重新注册");
+      }
+      const rawName = typeof data.name === "string" ? data.name.trim().slice(0, 80).trim() : "";
+      const loginClient: LoginClient = { name: text(rawName || "这台设备", 80), instanceHash: parseInstanceHash(data.clientInstanceId) };
+      const loginOptions: VerifiedLoginOptions = { isNewAccount: true, suggestedNickname: "" };
+      const login = this.routeVerified
+        ? await this.routeVerified(upstream, loginClient, loginOptions)
+        : this.acceptVerified(upstream, loginClient, loginOptions);
+      return { status: "registered" as const, ...login, needsNickname: true as const };
+    } catch {
+      if (upstream) await provider.revoke(upstream).catch(() => {});
+      return { status: "registered" as const, autoLoginFailed: true as const };
+    }
   }
   /**
    * Texts a login code to `data.account`, then opens a transaction whose one
@@ -218,7 +277,7 @@ export class CoreIdentity {
    * password step. The number itself is validated by the user center.
    */
   async startSms(data: Record<string, unknown>, client: ClientContext) {
-    if (!this.attestationSecret) throw new IdentityError(503, "手机号登录暂未开放");
+    if (!this.phoneLoginEnabled || !this.attestationSecret) throw new IdentityError(503, "手机号登录暂未开放");
     if (!this.configuration()) throw new IdentityError(409, "请先在主设备设置用户中心地址");
     if (!this.connected()) throw new IdentityError(409, "请先在主设备关联账号");
     const phone = typeof data.account === "string" ? data.account.trim() : "";
@@ -264,8 +323,7 @@ export class CoreIdentity {
   private openTransaction(data: Record<string, unknown>, config: Row, purpose: LoginSecret["purpose"], challenge: Challenge, lifetime: number, operator?: Row, extra: Partial<LoginSecret> = {}, stateHash?: string, client?: ClientContext) {
     this.prunePending(client);
     const transactionId = id(), secretRef = `identity-login:${transactionId}`, bindingToken = randomBytes(32).toString("base64url"), stepId = id(), nonce = randomBytes(32).toString("base64url"), expiresAt = now() + lifetime;
-    const instanceId = data.clientInstanceId;
-    const instanceHash = typeof instanceId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(instanceId) ? hash(instanceId.toLowerCase()) : undefined;
+    const instanceHash = parseInstanceHash(data.clientInstanceId);
     const method = ({ password: "password", sms_otp: "sms", browser: "browser", apple_id_token: "apple", account_choice: extra.method } as const)[challenge];
     const secret: LoginSecret = { account: text(data.account, 254), name: text(data.name ?? "这台设备", 80), instanceHash, version: Number(config.version), nonce, purpose, method, ...extra, ...(operator ? { operator: String(operator.id) } : {}) };
     this.store.transaction(() => {
@@ -524,7 +582,10 @@ export class CoreIdentity {
     const enriched: UpstreamSession = selection.choice === "link" && !upstream.email && looksLikeEmail(selection.email)
       ? { ...upstream, email: selection.email.trim() }
       : upstream;
-    return this.finishVerified(enriched, provider, secret, transaction);
+    const loginOptions: VerifiedLoginOptions | undefined = selection.choice === "register"
+      ? { isNewAccount: true, suggestedNickname: upstream.displayName }
+      : undefined;
+    return this.finishVerified(enriched, provider, secret, transaction, undefined, loginOptions);
   }
   private async respondSms(data: Record<string, unknown>, transaction: Row, secret: LoginSecret, config: Row, client: ClientContext) {
     const code = typeof data.code === "string" ? data.code.trim() : "";
@@ -683,28 +744,28 @@ export class CoreIdentity {
     }
   }
   /** After the user center verified the credential: route or issue the Core session, or revoke the upstream one. */
-  private async finishVerified(upstream: UpstreamSession, provider: NexUserProvider, secret: LoginSecret, transaction: Row, operator?: Row) {
+  private async finishVerified(upstream: UpstreamSession, provider: NexUserProvider, secret: LoginSecret, transaction: Row, operator?: Row, options?: VerifiedLoginOptions) {
     const transactionId = String(transaction.id);
     try {
       if (this.isSubjectDeleted?.(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
       if (this.routeVerified && secret.purpose === "login") {
         if (this.closed || this.configuration()?.version !== secret.version || Number(transaction.expires_at) <= now()) throw new IdentityError(409, "登录事务已失效，请重新登录");
-        const login = await this.routeVerified(upstream, { name: secret.name, instanceHash: secret.instanceHash });
+        const login = await this.routeVerified(upstream, { name: secret.name, instanceHash: secret.instanceHash }, options);
         this.store.run("UPDATE login_transactions SET status='consumed',consumed_at=? WHERE id=?", now(), transactionId);
         this.untrackPending(transactionId);
         return login;
       }
-      return this.issueVerified(upstream, secret, operator, transactionId, Number(transaction.expires_at));
+      return this.issueVerified(upstream, secret, operator, transactionId, Number(transaction.expires_at), options);
     } catch (error) { await provider.revoke(upstream).catch(() => {}); throw error; }
   }
   /** Internal provisioning only; caller must have verified NexUserProvider.login. Never an HTTP route. */
-  acceptVerified(upstream: UpstreamSession, client: LoginClient) {
+  acceptVerified(upstream: UpstreamSession, client: LoginClient, options?: VerifiedLoginOptions) {
     if (this.accountDeleted || this.isSubjectDeleted?.(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
     const config = this.configuration()!;
     const operator = this.store.get("SELECT * FROM user_sessions WHERE id=?", this.store.session);
-    return this.issueVerified(upstream, { ...client, account: "", nonce: "", version: Number(config.version), purpose: this.connected() ? "login" : "link" }, operator);
+    return this.issueVerified(upstream, { ...client, account: "", nonce: "", version: Number(config.version), purpose: this.connected() ? "login" : "link" }, operator, undefined, Infinity, options);
   }
-  private issueVerified(upstream: UpstreamSession, secret: LoginSecret, operator?: Row, transactionId?: string, expiresAtLimit = Infinity) {
+  private issueVerified(upstream: UpstreamSession, secret: LoginSecret, operator?: Row, transactionId?: string, expiresAtLimit = Infinity, options?: VerifiedLoginOptions) {
     const config = this.configuration()!;
     const sessionId = id();
     const token = randomBytes(32).toString("base64url"), expiresAt = Math.min(upstream.expiresAt, now() + SESSION_MAX_MS);
@@ -773,6 +834,9 @@ export class CoreIdentity {
         this.store.audit("identity.logout", "session", String(session.id), { reason: "session_limit" });
       }
       this.store.syncUpstreamUserIdentity({ displayName: upstream.displayName, email: upstream.email }, this.store.owner);
+      if (options?.isNewAccount) {
+        this.store.markNicknameOnboardingPending(options.suggestedNickname ?? "", this.store.owner);
+      }
       if (transactionId) {
         this.store.run("UPDATE login_transactions SET status='consumed',consumed_at=? WHERE id=?", now(), transactionId);
         this.untrackPending(transactionId);

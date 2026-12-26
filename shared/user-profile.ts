@@ -40,6 +40,8 @@ export interface UserProfile {
   isCustom: boolean;
   version: number;
   quota: UserNicknameQuota;
+  needsNickname?: boolean;
+  suggestedNickname?: string;
 }
 
 function clampCodePoints(value: string, max: number): string {
@@ -50,6 +52,17 @@ function clampCodePoints(value: string, max: number): string {
 function sanitizeCandidate(value: string): string {
   const cleaned = stripControlChars(value).replace(/\s+/g, " ").trim();
   return clampCodePoints(cleaned, NICKNAME_MAX_LENGTH).trim();
+}
+
+/** Filters placeholder/email values and clamps an onboarding nickname suggestion to NICKNAME_MAX_LENGTH. */
+export function sanitizeSuggestedNickname(value: string | null | undefined): string {
+  if (typeof value !== "string") return "";
+  const raw = value.trim();
+  if (!raw || looksLikeEmail(raw)) return "";
+  const cleaned = sanitizeCandidate(raw);
+  if (!cleaned || looksLikeEmail(cleaned)) return "";
+  if (PLACEHOLDER_NAMES.has(cleaned.toLowerCase()) || cleaned === DEFAULT_NICKNAME_FALLBACK) return "";
+  return cleaned;
 }
 
 export function looksLikeEmail(value: string | null | undefined): boolean {

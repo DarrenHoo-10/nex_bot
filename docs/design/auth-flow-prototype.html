@@ -1,0 +1,1858 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<title>NexBot · 登录与注册交互原型</title>
+<style>
+:root, :root[data-dark="0"] {
+  color-scheme: light;
+  --brand: #3569e8;
+  --brand-hover: #2a5bd7;
+  --brand-ink: #2a5bd7;
+  --brand-soft: #edf2fe;
+  --brand-ring: rgba(53, 105, 232, 0.22);
+  --stage: #f2f3f6;
+  --bg: #ffffff;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --secondary: #f2f3f5;
+  --foreground: #131417;
+  --muted: #656a74;
+  --placeholder: #8a909c;
+  --border: rgba(19, 20, 23, 0.08);
+  --border-strong: rgba(19, 20, 23, 0.14);
+  --border-hover: rgba(19, 20, 23, 0.24);
+  --wash: rgba(19, 20, 23, 0.045);
+  --overlay: rgba(11, 16, 28, 0.42);
+  --danger: #d1293d;
+  --danger-soft: rgba(209, 41, 61, 0.08);
+  --success: #12805c;
+  --success-soft: rgba(18, 128, 92, 0.1);
+  --shadow-card: 0 16px 48px rgba(19, 20, 23, 0.06), 0 2px 6px rgba(19, 20, 23, 0.04);
+  --shadow-float: 0 0 0 1px rgba(19, 20, 23, 0.07), 0 12px 30px -10px rgba(19, 20, 23, 0.18), 0 2px 6px rgba(19, 20, 23, 0.05);
+  --apple-bg: #131417;
+  --apple-fg: #ffffff;
+}
+:root[data-dark="1"] {
+  color-scheme: dark;
+  --brand: #5b8cff;
+  --brand-hover: #739dff;
+  --brand-ink: #8fb0ff;
+  --brand-soft: #1f2a45;
+  --brand-ring: rgba(91, 140, 255, 0.32);
+  --stage: #0e0e10;
+  --bg: #161618;
+  --card: #1c1c1f;
+  --popover: #232327;
+  --secondary: #252529;
+  --foreground: #ededf0;
+  --muted: #9a9ca4;
+  --placeholder: #72757f;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-hover: rgba(255, 255, 255, 0.26);
+  --wash: rgba(255, 255, 255, 0.06);
+  --overlay: rgba(0, 0, 0, 0.64);
+  --danger: #ff6b78;
+  --danger-soft: rgba(255, 107, 120, 0.12);
+  --success: #3ccf91;
+  --success-soft: rgba(60, 207, 145, 0.14);
+  --shadow-card: 0 20px 56px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.25);
+  --shadow-float: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 18px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --apple-bg: #ffffff;
+  --apple-fg: #131417;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--stage);
+  color: var(--foreground);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+button, input { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; touch-action: manipulation; }
+button:disabled { opacity: 0.45; cursor: default; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+/* ---- Top preview toolbar (outside product UI) ---- */
+.proto-shell {
+  min-height: 620px;
+  display: flex;
+  flex-direction: column;
+}
+.proto-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 18px;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.proto-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.proto-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--foreground);
+  padding-right: 10px;
+  border-right: 1px solid var(--border-strong);
+}
+.seg {
+  display: inline-flex;
+  background: var(--secondary);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 2px;
+  gap: 2px;
+}
+.seg button {
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s;
+}
+.seg button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--brand-ink);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+.seg button:hover:not([aria-pressed="true"]) { color: var(--foreground); }
+.chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.chip-btn:hover { color: var(--foreground); border-color: var(--border-hover); }
+.chip-btn[aria-pressed="true"] {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-weight: 500;
+}
+
+/* ---- Stage ---- */
+.proto-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px 28px;
+  gap: 14px;
+}
+.device-frame {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+.device-frame[data-viewport="mobile"] {
+  width: min(390px, 100%);
+  min-height: 620px;
+  padding: 28px 18px 22px;
+  border-radius: 34px;
+  background: var(--stage);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+}
+.device-frame[data-viewport="web"] {
+  width: min(920px, 100%);
+  min-height: 580px;
+  border-radius: 20px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+}
+
+/* ---- Web Homepage Mock (only in Web Modal mode) ---- */
+.web-site {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-height: 580px;
+}
+.web-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 28px;
+  border-bottom: 1px solid var(--border);
+}
+.web-logo {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 600;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+}
+.web-nav-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.web-nav-link {
+  padding: 7px 14px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  color: var(--foreground);
+  font-weight: 500;
+}
+.web-nav-link:hover { background: var(--wash); }
+.web-nav-cta {
+  padding: 7px 16px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  background: var(--brand);
+  color: #ffffff;
+}
+.web-nav-cta:hover { background: var(--brand-hover); }
+.web-hero {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 40px 24px;
+  gap: 18px;
+}
+.web-hero h2 {
+  margin: 0;
+  font-size: 36px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+.web-hero h2 span { color: var(--brand); }
+.web-hero p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  max-width: 420px;
+}
+.web-hero-cta {
+  display: flex;
+  gap: 12px;
+  margin-top: 6px;
+}
+.web-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--overlay);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 10;
+  animation: fadeIn 0.16s ease-out;
+}
+.web-modal-wrap {
+  position: relative;
+  width: min(410px, 100%);
+  animation: popIn 0.18s ease-out;
+}
+.modal-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  z-index: 2;
+}
+.modal-close:hover { background: var(--wash); color: var(--foreground); }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes popIn { from { opacity: 0; transform: translateY(6px) scale(0.985); } to { opacity: 1; transform: none; } }
+
+/* ---- Product Auth Card ---- */
+.auth-card {
+  width: min(410px, 100%);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  padding: 28px 30px 22px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  position: relative;
+}
+.device-frame[data-viewport="mobile"] .auth-card {
+  padding: 24px 20px 20px;
+}
+.card-top-nav {
+  display: flex;
+  align-items: center;
+  margin: -6px 0 -4px -6px;
+}
+.back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.back-btn:hover { color: var(--foreground); background: var(--wash); }
+.card-header {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+.card-header.centered {
+  flex-direction: column;
+  text-align: center;
+  gap: 10px;
+}
+.card-header h1 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+.identity-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--secondary);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--foreground);
+  word-break: break-all;
+}
+.identity-pill svg { flex: none; color: var(--muted); }
+.subtle-copy {
+  margin: -4px 0 0;
+  font-size: 13.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+/* ---- Fields & Inputs ---- */
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.input-box {
+  display: flex;
+  align-items: center;
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  transition: border-color 0.14s, box-shadow 0.14s;
+  overflow: hidden;
+}
+.input-box:focus-within {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-ring);
+}
+.input-box.is-error { border-color: var(--danger); }
+.input-box input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  padding: 0 13px;
+  font-size: 14px;
+  color: var(--foreground);
+}
+.input-box input:focus-visible { outline: none; }
+.input-box input::placeholder { color: var(--placeholder); }
+.phone-prefix {
+  display: flex;
+  align-items: center;
+  padding: 0 12px 0 13px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--foreground);
+  border-right: 1px solid var(--border-strong);
+  height: 22px;
+  flex: none;
+}
+.code-btn {
+  flex: none;
+  height: 100%;
+  padding: 0 13px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--brand-ink);
+  border-left: 1px solid var(--border);
+  white-space: nowrap;
+}
+.code-btn:hover:not(:disabled) { background: var(--wash); }
+.code-btn:disabled { color: var(--muted); opacity: 1; }
+.eye-btn {
+  flex: none;
+  width: 42px;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.eye-btn:hover { color: var(--foreground); }
+.field-hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.inline-link {
+  color: var(--brand-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.inline-link:hover { text-decoration: underline; }
+
+/* ---- Custom In-App Dropdown (follows frontend-design-spec.md) ---- */
+.method-select { position: relative; }
+.select-trigger {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px 0 13px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+}
+.select-trigger:hover { border-color: var(--border-hover); }
+.select-trigger[aria-expanded="true"] {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-ring);
+}
+.select-val {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 14px;
+  font-weight: 500;
+  min-width: 0;
+}
+.select-caret {
+  color: var(--muted);
+  transition: transform 0.15s ease;
+  flex: none;
+}
+.select-trigger[aria-expanded="true"] .select-caret { transform: rotate(180deg); }
+.select-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--popover);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-float);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: popIn 0.12s ease-out;
+}
+.select-opt {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  text-align: left;
+  color: var(--foreground);
+  transition: background 0.1s;
+}
+.select-opt:hover, .select-opt[data-active="true"] { background: var(--secondary); }
+.select-opt[aria-selected="true"] {
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-weight: 500;
+}
+.select-opt .opt-label { flex: 1; }
+.select-opt .opt-check { color: var(--brand-ink); flex: none; }
+
+/* ---- Buttons ---- */
+.btn-primary, .btn-secondary, .btn-google, .btn-apple {
+  width: 100%;
+  height: 44px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  transition: background 0.14s, border-color 0.14s, transform 0.08s;
+}
+.btn-primary {
+  background: var(--brand);
+  color: #ffffff;
+}
+.btn-primary:hover:not(:disabled) { background: var(--brand-hover); }
+.btn-secondary {
+  background: var(--card);
+  color: var(--foreground);
+  border: 1px solid var(--border-strong);
+  font-weight: 500;
+}
+.btn-secondary:hover:not(:disabled) { background: var(--wash); border-color: var(--border-hover); }
+.btn-google {
+  background: var(--card);
+  color: var(--foreground);
+  border: 1px solid var(--border-strong);
+  font-weight: 500;
+}
+.btn-google:hover:not(:disabled) { background: var(--wash); border-color: var(--border-hover); }
+.btn-apple {
+  background: var(--apple-bg);
+  color: var(--apple-fg);
+  font-weight: 500;
+}
+.btn-apple:hover:not(:disabled) { opacity: 0.9; }
+button:not(:disabled):active { transform: translateY(1px); }
+
+/* ---- Error / Wait / Footer ---- */
+.error-banner {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.wait-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+  padding: 8px 0 4px;
+}
+.spinner {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2.5px solid var(--border-strong);
+  border-top-color: var(--brand);
+  animation: spin 0.75s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.sim-box {
+  width: 100%;
+  margin-top: 2px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  background: var(--secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sim-box-title {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.sim-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.sim-actions button {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+.sim-actions button:hover { border-color: var(--brand); color: var(--brand-ink); }
+.card-footer {
+  margin-top: 2px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.card-footer button {
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-size: 12px;
+}
+.card-footer button:hover { color: var(--foreground); }
+.mobile-footer {
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mobile-footer button {
+  color: var(--muted);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mobile-footer button:hover { color: var(--foreground); }
+
+/* ---- Workspace Landing Mock ---- */
+.workspace-card {
+  width: min(460px, 100%);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  padding: 28px 30px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.ws-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ws-user {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+.ws-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-weight: 600;
+  font-size: 16px;
+  display: grid;
+  place-items: center;
+}
+.ws-meta { display: flex; flex-direction: column; gap: 2px; }
+.ws-meta strong { font-size: 15px; font-weight: 600; }
+.ws-meta span { font-size: 12.5px; color: var(--muted); }
+.ws-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--success-soft);
+  color: var(--success);
+  font-size: 13px;
+  font-weight: 500;
+}
+.ws-facts {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--secondary);
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+.ws-facts div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ws-facts dt { color: var(--muted); }
+.ws-facts dd { margin: 0; font-weight: 500; text-align: right; }
+
+/* ---- Demo Hint Strip (outside product card) ---- */
+.demo-strip {
+  width: min(620px, 100%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+.demo-strip button {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  color: var(--foreground);
+  font-size: 12px;
+}
+.demo-strip button:hover { border-color: var(--brand); color: var(--brand-ink); }
+
+/* ---- Simple Overlay Dialog (Terms / Privacy / Server) ---- */
+.mini-modal-bg {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 60;
+}
+.mini-modal {
+  width: min(360px, 100%);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 22px;
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.mini-modal h3 { margin: 0; font-size: 16px; font-weight: 600; }
+.mini-modal p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }
+.mini-modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.mini-modal-actions button {
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.mini-modal-actions .m-primary { background: var(--brand); color: #fff; }
+.mini-modal-actions .m-ghost { background: var(--secondary); color: var(--foreground); }
+</style>
+</head>
+<body>
+<div class="proto-shell" id="root">
+  <header class="proto-bar" aria-label="原型控制栏">
+    <div class="proto-group">
+      <span class="proto-title">登录注册交互原型</span>
+      <div class="seg" role="group" aria-label="预览形态">
+        <button type="button" data-viewport="desktop" aria-pressed="true">桌面客户端</button>
+        <button type="button" data-viewport="web" aria-pressed="false">Web 弹窗</button>
+        <button type="button" data-viewport="mobile" aria-pressed="false">手机端</button>
+      </div>
+      <div class="seg" role="group" aria-label="服务端开放方式">
+        <button type="button" data-preset="default" aria-pressed="true">暂定（无手机号）</button>
+        <button type="button" data-preset="email-only" aria-pressed="false">仅邮箱</button>
+        <button type="button" data-preset="with-phone" aria-pressed="false">含手机号</button>
+      </div>
+    </div>
+    <div class="proto-group">
+      <button type="button" class="chip-btn" id="toggle-dark" aria-pressed="false">深色模式</button>
+      <button type="button" class="chip-btn" id="reset-proto">重置</button>
+    </div>
+  </header>
+
+  <main class="proto-stage">
+    <div class="device-frame" id="stage" data-viewport="desktop"></div>
+    <div class="demo-strip" id="demo-strip"></div>
+  </main>
+</div>
+
+<div class="mini-modal-bg" id="mini-modal-bg" hidden>
+  <div class="mini-modal" id="mini-modal" role="dialog" aria-modal="true"></div>
+</div>
+
+<script>
+(() => {
+  const ICONS = {
+    brand: (size = 38) => `<svg width="${size}" height="${size}" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+      <path d="M24 6C13.5 6 7 13.4 7 23.4C7 33.8 14.2 41 24 41C33.8 41 41 33.8 41 23.4C41 13.4 34.5 6 24 6Z" fill="#3569E8"/>
+      <path d="M13 11.5L15.6 5.5C16.2 4.2 18 4.4 18.4 5.8L19.8 10.6Z" fill="#3569E8"/>
+      <path d="M35 11.5L32.4 5.5C31.8 4.2 30 4.4 29.6 5.8L28.2 10.6Z" fill="#3569E8"/>
+      <rect x="17.5" y="19.5" width="4.2" height="7.4" rx="2.1" fill="#FFFFFF"/>
+      <rect x="26.3" y="19.5" width="4.2" height="7.4" rx="2.1" fill="#FFFFFF"/>
+    </svg>`,
+    email: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m4 7 8 6 8-6"/></svg>`,
+    phone: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18h3"/></svg>`,
+    google: `<svg width="17" height="17" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FBBC05" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/><path fill="#EA4335" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/><path fill="#34A853" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C29.211 35.091 26.715 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/><path fill="#4285F4" d="M43.611 20.083H42V20H24v8h11.303c-.792 2.237-2.231 4.166-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/></svg>`,
+    apple: `<svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>`,
+    chevron: `<svg class="select-caret" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`,
+    check: `<svg class="opt-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`,
+    back: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>`,
+    close: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+    eye: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>`,
+    eyeOff: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`,
+    pencil: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>`
+  };
+
+  const PRESETS = {
+    default: ["email", "google", "apple"],
+    "email-only": ["email"],
+    "with-phone": ["email", "phone", "google", "apple"]
+  };
+
+  const METHOD_META = {
+    email: { label: "邮箱", icon: ICONS.email },
+    phone: { label: "手机号", icon: ICONS.phone },
+    google: { label: "Google", icon: ICONS.google },
+    apple: { label: "Apple", icon: ICONS.apple }
+  };
+
+  const EXISTING_EMAILS = new Set(["old@nexorai.com", "demo@nexorai.com"]);
+  const EXISTING_PHONES = new Set(["13800138000"]);
+
+  const state = {
+    viewport: "desktop",
+    preset: "default",
+    dark: false,
+    webModalOpen: true,
+    origin: "https://bot.nexorai.com.cn",
+
+    step: "entry", // entry | email-login | email-register | oauth-wait | new-identity | bind-email | nickname | workspace
+    method: "email",
+    dropdownOpen: false,
+    dropdownActiveIdx: 0,
+
+    email: "",
+    password: "",
+    passwordConfirm: "",
+    showPassword: false,
+    showPasswordConfirm: false,
+    emailCode: "",
+    emailResend: 0,
+
+    phone: "",
+    smsCode: "",
+    smsSent: false,
+    smsResend: 0,
+
+    oauthProvider: null, // google | apple
+    verifiedIdentity: null, // { provider: 'phone'|'google'|'apple', display: string, suggestedName?: string }
+
+    bindEmail: "",
+    bindPassword: "",
+    showBindPassword: false,
+
+    nickname: "",
+    error: "",
+    errorField: "",
+    session: null // { nickname, methodLabel, identity, isNew, boundFrom? }
+  };
+
+  let timer = null;
+  function startTick() {
+    if (timer) return;
+    timer = setInterval(() => {
+      let changed = false;
+      if (state.emailResend > 0) { state.emailResend--; changed = true; }
+      if (state.smsResend > 0) { state.smsResend--; changed = true; }
+      if (changed) render();
+      if (state.emailResend <= 0 && state.smsResend <= 0) {
+        clearInterval(timer);
+        timer = null;
+      }
+    }, 1000);
+  }
+
+  function esc(str) {
+    return String(str ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function availableMethods() { return PRESETS[state.preset]; }
+  function ensureValidMethod() {
+    const list = availableMethods();
+    if (!list.includes(state.method)) state.method = list[0];
+  }
+
+  function looksLikeEmail(v) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v.trim());
+  }
+
+  function resetFlow(keepView = true) {
+    state.step = "entry";
+    state.dropdownOpen = false;
+    state.email = "";
+    state.password = "";
+    state.passwordConfirm = "";
+    state.showPassword = false;
+    state.showPasswordConfirm = false;
+    state.emailCode = "";
+    state.emailResend = 0;
+    state.phone = "";
+    state.smsCode = "";
+    state.smsSent = false;
+    state.smsResend = 0;
+    state.oauthProvider = null;
+    state.verifiedIdentity = null;
+    state.bindEmail = "";
+    state.bindPassword = "";
+    state.showBindPassword = false;
+    state.nickname = "";
+    state.error = "";
+    state.errorField = "";
+    state.session = null;
+    if (!keepView) {
+      state.preset = "default";
+    }
+    ensureValidMethod();
+    if (state.viewport === "web") state.webModalOpen = true;
+    render();
+  }
+
+  function goBack() {
+    state.error = "";
+    state.errorField = "";
+    state.showPassword = false;
+    state.showPasswordConfirm = false;
+    state.showBindPassword = false;
+    if (state.step === "email-login" || state.step === "email-register") {
+      state.password = "";
+      state.passwordConfirm = "";
+      state.emailCode = "";
+      state.step = "entry";
+    } else if (state.step === "oauth-wait" || state.step === "new-identity") {
+      state.oauthProvider = null;
+      state.verifiedIdentity = null;
+      state.step = "entry";
+    } else if (state.step === "bind-email") {
+      state.bindPassword = "";
+      state.step = "new-identity";
+    }
+    render();
+  }
+
+  function submitEmailEntry() {
+    const addr = state.email.trim().toLowerCase();
+    if (!looksLikeEmail(addr)) {
+      state.error = "请输入有效的邮箱地址";
+      state.errorField = "email";
+      render();
+      return;
+    }
+    state.email = addr;
+    state.error = "";
+    state.errorField = "";
+    state.password = "";
+    state.passwordConfirm = "";
+    state.showPassword = false;
+    state.showPasswordConfirm = false;
+    const isExisting = EXISTING_EMAILS.has(addr) || addr.includes("old");
+    if (isExisting) {
+      state.step = "email-login";
+    } else {
+      state.step = "email-register";
+      state.emailCode = "";
+      state.emailResend = 60;
+      startTick();
+    }
+    render();
+    focusPrimaryInput();
+  }
+
+  function submitEmailLogin() {
+    if (!state.password) {
+      state.error = "请输入密码";
+      state.errorField = "password";
+      render();
+      return;
+    }
+    if (state.password === "wrong") {
+      state.password = "";
+      state.error = "邮箱或密码不正确";
+      state.errorField = "password";
+      render();
+      focusPrimaryInput();
+      return;
+    }
+    state.error = "";
+    state.errorField = "";
+    state.session = {
+      nickname: "林舟",
+      methodLabel: "邮箱登录",
+      identity: state.email,
+      isNew: false
+    };
+    state.step = "workspace";
+    render();
+  }
+
+  function sendEmailCode() {
+    if (state.emailResend > 0) return;
+    state.error = "";
+    state.errorField = "";
+    state.emailResend = 60;
+    startTick();
+    render();
+  }
+
+  function submitEmailRegister() {
+    if (!/^\d{6}$/.test(state.emailCode)) {
+      state.error = "请输入 6 位邮箱验证码（演示验证码：123456）";
+      state.errorField = "ecode";
+      render();
+      document.getElementById("inp-ecode")?.focus();
+      return;
+    }
+    if (state.emailCode !== "123456") {
+      state.emailCode = "";
+      state.error = "验证码不正确，请重新输入（演示验证码：123456）";
+      state.errorField = "ecode";
+      render();
+      document.getElementById("inp-ecode")?.focus();
+      return;
+    }
+    if (state.password.length < 8) {
+      state.error = "密码至少需要 8 个字符";
+      state.errorField = "reg-pass";
+      render();
+      document.getElementById("inp-reg-pass")?.focus();
+      return;
+    }
+    if (!state.passwordConfirm) {
+      state.error = "请再次输入密码";
+      state.errorField = "reg-pass-confirm";
+      render();
+      document.getElementById("inp-reg-pass-confirm")?.focus();
+      return;
+    }
+    if (state.password !== state.passwordConfirm) {
+      state.error = "两次输入的密码不一致";
+      state.errorField = "reg-pass-confirm";
+      render();
+      document.getElementById("inp-reg-pass-confirm")?.focus();
+      return;
+    }
+    state.error = "";
+    state.errorField = "";
+    state.nickname = "";
+    state.session = {
+      nickname: "",
+      methodLabel: "邮箱注册",
+      identity: state.email,
+      isNew: true
+    };
+    state.step = "nickname";
+    render();
+    focusPrimaryInput();
+  }
+
+  function sendSmsCode() {
+    if (state.smsResend > 0) return;
+    const digits = state.phone.replace(/\D/g, "");
+    if (!/^1[3-9]\d{9}$/.test(digits)) {
+      state.error = "请输入有效的 11 位中国大陆手机号";
+      render();
+      return;
+    }
+    state.phone = digits;
+    state.error = "";
+    state.smsSent = true;
+    state.smsResend = 60;
+    startTick();
+    render();
+    focusPrimaryInput();
+  }
+
+  function submitPhone() {
+    const digits = state.phone.replace(/\D/g, "");
+    if (!/^1[3-9]\d{9}$/.test(digits)) {
+      state.error = "请输入有效的 11 位中国大陆手机号";
+      render();
+      return;
+    }
+    if (!state.smsSent) { sendSmsCode(); return; }
+    if (!/^\d{6}$/.test(state.smsCode)) {
+      state.error = "请输入 6 位短信验证码（演示验证码：123456）";
+      render();
+      return;
+    }
+    if (state.smsCode !== "123456") {
+      state.smsCode = "";
+      state.error = "验证码不正确（演示验证码：123456）";
+      render();
+      return;
+    }
+    state.error = "";
+    if (EXISTING_PHONES.has(digits)) {
+      state.session = {
+        nickname: "林舟",
+        methodLabel: "手机号登录",
+        identity: `+86 ${digits.slice(0, 3)}****${digits.slice(7)}`,
+        isNew: false
+      };
+      state.step = "workspace";
+    } else {
+      state.verifiedIdentity = {
+        provider: "phone",
+        display: `+86 ${digits.slice(0, 3)}****${digits.slice(7)}`,
+        suggestedName: ""
+      };
+      state.step = "new-identity";
+    }
+    render();
+  }
+
+  function startOAuth(provider) {
+    state.error = "";
+    state.oauthProvider = provider;
+    state.step = "oauth-wait";
+    render();
+  }
+
+  function completeOAuth(kind) {
+    const p = state.oauthProvider;
+    const label = p === "google" ? "Google" : "Apple";
+    if (kind === "fail") {
+      state.oauthProvider = null;
+      state.step = "entry";
+      state.error = `${label} 授权未完成，请重试`;
+      render();
+      return;
+    }
+    if (kind === "existing") {
+      state.oauthProvider = null;
+      state.session = {
+        nickname: "林舟",
+        methodLabel: `${label} 登录`,
+        identity: p === "google" ? "linzhou@gmail.com" : "Apple ID",
+        isNew: false
+      };
+      state.step = "workspace";
+      render();
+      return;
+    }
+    state.oauthProvider = null;
+    state.verifiedIdentity = {
+      provider: p,
+      display: p === "google" ? "alex.chen@gmail.com" : "Apple ID · Alex",
+      suggestedName: "Alex"
+    };
+    state.step = "new-identity";
+    render();
+  }
+
+  function createFromNewIdentity() {
+    const v = state.verifiedIdentity;
+    const nameMap = { phone: "手机号注册", google: "Google 注册", apple: "Apple 注册" };
+    state.nickname = v.suggestedName || "";
+    state.session = {
+      nickname: "",
+      methodLabel: nameMap[v.provider],
+      identity: v.display,
+      isNew: true
+    };
+    state.step = "nickname";
+    render();
+    focusPrimaryInput();
+  }
+
+  function submitBindEmail() {
+    const addr = state.bindEmail.trim().toLowerCase();
+    if (!looksLikeEmail(addr)) {
+      state.error = "请输入原账号邮箱";
+      render();
+      return;
+    }
+    if (!state.bindPassword) {
+      state.error = "请输入原账号密码";
+      render();
+      return;
+    }
+    if (state.bindPassword === "wrong") {
+      state.bindPassword = "";
+      state.error = "原邮箱或密码不正确，请重新输入";
+      render();
+      focusPrimaryInput();
+      return;
+    }
+    const v = state.verifiedIdentity;
+    const label = v.provider === "phone" ? "手机号" : v.provider === "google" ? "Google" : "Apple";
+    state.error = "";
+    state.session = {
+      nickname: "林舟",
+      methodLabel: `已绑定 ${label} 并登录`,
+      identity: addr,
+      isNew: false,
+      boundFrom: v.display
+    };
+    state.step = "workspace";
+    render();
+  }
+
+  function submitNickname() {
+    const trimmed = state.nickname.trim();
+    if (!trimmed) {
+      state.error = "请输入昵称";
+      render();
+      focusPrimaryInput();
+      return;
+    }
+    if (Array.from(trimmed).length > 32) {
+      state.error = "昵称不能超过 32 个字符";
+      render();
+      return;
+    }
+    state.error = "";
+    state.session.nickname = trimmed;
+    state.step = "workspace";
+    render();
+  }
+
+  function focusPrimaryInput() {
+    requestAnimationFrame(() => {
+      const el = document.querySelector(".auth-card input:not([readonly])");
+      if (el) el.focus();
+    });
+  }
+
+  function renderDropdown() {
+    const list = availableMethods();
+    if (list.length <= 1) return "";
+    const cur = METHOD_META[state.method];
+    return `
+      <div class="field">
+        <span class="field-label" id="method-label">登录方式</span>
+        <div class="method-select" id="method-select">
+          <button type="button" class="select-trigger" id="select-trigger"
+            aria-haspopup="listbox" aria-expanded="${state.dropdownOpen}" aria-labelledby="method-label select-trigger">
+            <span class="select-val">${cur.icon}<span>${cur.label}</span></span>
+            ${ICONS.chevron}
+          </button>
+          <div class="select-menu" id="select-menu" role="listbox" aria-labelledby="method-label" ${state.dropdownOpen ? "" : "hidden"}>
+            ${list.map((id, i) => {
+              const item = METHOD_META[id];
+              const selected = id === state.method;
+              const active = i === state.dropdownActiveIdx;
+              return `<button type="button" class="select-opt" role="option" data-method="${id}" data-idx="${i}"
+                aria-selected="${selected}" data-active="${active}">
+                ${item.icon}<span class="opt-label">${item.label}</span>${selected ? ICONS.check : ""}
+              </button>`;
+            }).join("")}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderAuthCard() {
+    const err = state.error ? `<p class="error-banner" role="alert">${esc(state.error)}</p>` : "";
+    const termsFooter = `<div class="card-footer">
+      <span>继续即同意 <button type="button" data-doc="terms">服务条款</button> 和 <button type="button" data-doc="privacy">隐私政策</button></span>
+    </div>`;
+
+    if (state.step === "entry") {
+      let body = "";
+      if (state.method === "email") {
+        body = `
+          <div class="field">
+            <label class="field-label" for="inp-email">邮箱</label>
+            <div class="input-box ${state.error ? "is-error" : ""}">
+              <input id="inp-email" type="email" autocomplete="username" placeholder="输入邮箱地址" value="${esc(state.email)}">
+            </div>
+          </div>
+          ${err}
+          <button type="button" class="btn-primary" id="btn-email-continue">继续</button>`;
+      } else if (state.method === "phone") {
+        const codeLabel = state.smsResend > 0 ? `${state.smsResend} 秒后重发` : state.smsSent ? "重新获取" : "获取验证码";
+        body = `
+          <div class="field">
+            <label class="field-label" for="inp-phone">手机号</label>
+            <div class="input-box">
+              <span class="phone-prefix">+86</span>
+              <input id="inp-phone" type="tel" inputmode="tel" maxlength="11" placeholder="输入 11 位手机号" value="${esc(state.phone)}">
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="inp-sms">短信验证码</label>
+            <div class="input-box">
+              <input id="inp-sms" inputmode="numeric" maxlength="6" placeholder="输入 6 位验证码" value="${esc(state.smsCode)}">
+              <button type="button" class="code-btn" id="btn-send-sms" ${state.smsResend > 0 ? "disabled" : ""}>${codeLabel}</button>
+            </div>
+            ${state.smsSent ? `<p class="field-hint"><span>已发送验证码</span><button type="button" class="inline-link" id="fill-sms">填入 123456</button></p>` : ""}
+          </div>
+          ${err}
+          <button type="button" class="btn-primary" id="btn-phone-continue">继续</button>`;
+      } else if (state.method === "google") {
+        body = `
+          ${err}
+          <button type="button" class="btn-google" id="btn-google-go">${ICONS.google}<span>使用 Google 继续</span></button>`;
+      } else if (state.method === "apple") {
+        body = `
+          ${err}
+          <button type="button" class="btn-apple" id="btn-apple-go">${ICONS.apple}<span>使用 Apple 继续</span></button>`;
+      }
+
+      return `<section class="auth-card" aria-label="登录或注册">
+        <div class="card-header">${ICONS.brand(38)}<h1>登录或注册 NexBot</h1></div>
+        <div class="stack">
+          ${renderDropdown()}
+          ${body}
+        </div>
+        ${termsFooter}
+      </section>`;
+    }
+
+    if (state.step === "email-login") {
+      return `<section class="auth-card" aria-label="输入密码">
+        <div class="card-top-nav"><button type="button" class="back-btn" id="btn-back">${ICONS.back}返回</button></div>
+        <div class="card-header"><h1>输入密码</h1></div>
+        <div class="identity-pill">${ICONS.email}<span>${esc(state.email)}</span></div>
+        <div class="stack">
+          <div class="field">
+            <label class="field-label" for="inp-pass">密码</label>
+            <div class="input-box ${state.error ? "is-error" : ""}">
+              <input id="inp-pass" type="${state.showPassword ? "text" : "password"}" placeholder="输入密码" value="${esc(state.password)}">
+              <button type="button" class="eye-btn" id="btn-toggle-pass" aria-label="${state.showPassword ? "隐藏密码" : "显示密码"}">${state.showPassword ? ICONS.eyeOff : ICONS.eye}</button>
+            </div>
+          </div>
+          ${err}
+          <button type="button" class="btn-primary" id="btn-login-submit">登录</button>
+        </div>
+      </section>`;
+    }
+
+    if (state.step === "email-register") {
+      const codeBtnText = state.emailResend > 0 ? `${state.emailResend} 秒后重发` : "重新获取";
+      return `<section class="auth-card" aria-label="创建账号">
+        <div class="card-top-nav"><button type="button" class="back-btn" id="btn-back">${ICONS.back}返回</button></div>
+        <div class="card-header"><h1>创建账号</h1></div>
+        <div class="identity-pill">${ICONS.email}<span>${esc(state.email)}</span></div>
+        <div class="stack">
+          <div class="field">
+            <label class="field-label" for="inp-ecode">邮箱验证码</label>
+            <div class="input-box ${state.errorField === "ecode" ? "is-error" : ""}">
+              <input id="inp-ecode" inputmode="numeric" maxlength="6" placeholder="输入 6 位验证码" value="${esc(state.emailCode)}">
+              <button type="button" class="code-btn" id="btn-send-ecode" ${state.emailResend > 0 ? "disabled" : ""}>${codeBtnText}</button>
+            </div>
+            <p class="field-hint">
+              <span>验证码已发送，10 分钟内有效</span>
+              <button type="button" class="inline-link" id="fill-ecode">填入 123456</button>
+            </p>
+          </div>
+          <div class="field">
+            <label class="field-label" for="inp-reg-pass">设置密码</label>
+            <div class="input-box ${state.errorField === "reg-pass" ? "is-error" : ""}">
+              <input id="inp-reg-pass" type="${state.showPassword ? "text" : "password"}" autocomplete="new-password" placeholder="至少 8 个字符" value="${esc(state.password)}">
+              <button type="button" class="eye-btn" id="btn-toggle-pass" aria-label="${state.showPassword ? "隐藏密码" : "显示密码"}">${state.showPassword ? ICONS.eyeOff : ICONS.eye}</button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="inp-reg-pass-confirm">确认密码</label>
+            <div class="input-box ${state.errorField === "reg-pass-confirm" ? "is-error" : ""}">
+              <input id="inp-reg-pass-confirm" type="${state.showPasswordConfirm ? "text" : "password"}" autocomplete="new-password" placeholder="再次输入密码" value="${esc(state.passwordConfirm)}">
+              <button type="button" class="eye-btn" id="btn-toggle-pass-confirm" aria-label="${state.showPasswordConfirm ? "隐藏确认密码" : "显示确认密码"}">${state.showPasswordConfirm ? ICONS.eyeOff : ICONS.eye}</button>
+            </div>
+          </div>
+          ${err}
+          <button type="button" class="btn-primary" id="btn-register-submit">创建账号</button>
+        </div>
+        ${termsFooter}
+      </section>`;
+    }
+
+    if (state.step === "oauth-wait") {
+      const label = state.oauthProvider === "google" ? "Google" : "Apple";
+      return `<section class="auth-card" aria-label="等待授权">
+        <div class="card-header">${ICONS.brand(36)}<h1>${label} 授权</h1></div>
+        <div class="wait-panel">
+          <span class="spinner" aria-hidden="true"></span>
+          <p class="subtle-copy" role="status">请在浏览器中完成 ${label} 授权</p>
+          <div class="sim-box">
+            <span class="sim-box-title">原型模拟回调（实际产品中无此框）</span>
+            <div class="sim-actions">
+              <button type="button" id="sim-oauth-old">已有账号（直进）</button>
+              <button type="button" id="sim-oauth-new">首次使用（新身份）</button>
+            </div>
+            <button type="button" class="inline-link" id="sim-oauth-fail">模拟授权失败</button>
+          </div>
+          <button type="button" class="btn-secondary" id="btn-back">取消</button>
+        </div>
+      </section>`;
+    }
+
+    if (state.step === "new-identity") {
+      const v = state.verifiedIdentity;
+      const titleMap = {
+        phone: "首次使用此手机号",
+        google: "首次使用此 Google 账号",
+        apple: "首次使用此 Apple 账号"
+      };
+      const iconMap = { phone: ICONS.phone, google: ICONS.google, apple: ICONS.apple };
+      return `<section class="auth-card" aria-label="首次使用确认">
+        <div class="card-top-nav"><button type="button" class="back-btn" id="btn-back">${ICONS.back}返回</button></div>
+        <div class="card-header"><h1>${titleMap[v.provider]}</h1></div>
+        <div class="identity-pill">${iconMap[v.provider]}<span>${esc(v.display)}</span></div>
+        <p class="subtle-copy">创建新账号会开启独立工作区，已有邮箱账号可选择绑定。</p>
+        <div class="stack">
+          <button type="button" class="btn-primary" id="btn-create-new">创建新账号</button>
+          <button type="button" class="btn-secondary" id="btn-go-bind">绑定已有邮箱账号</button>
+        </div>
+      </section>`;
+    }
+
+    if (state.step === "bind-email") {
+      return `<section class="auth-card" aria-label="绑定已有邮箱账号">
+        <div class="card-top-nav"><button type="button" class="back-btn" id="btn-back">${ICONS.back}返回</button></div>
+        <div class="card-header"><h1>绑定已有邮箱账号</h1></div>
+        <div class="stack">
+          <div class="field">
+            <label class="field-label" for="inp-bind-email">原账号邮箱</label>
+            <div class="input-box">
+              <input id="inp-bind-email" type="email" placeholder="输入原账号邮箱" value="${esc(state.bindEmail)}">
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="inp-bind-pass">原账号密码</label>
+            <div class="input-box">
+              <input id="inp-bind-pass" type="${state.showBindPassword ? "text" : "password"}" placeholder="输入原账号密码" value="${esc(state.bindPassword)}">
+              <button type="button" class="eye-btn" id="btn-toggle-bind-pass" aria-label="${state.showBindPassword ? "隐藏密码" : "显示密码"}">${state.showBindPassword ? ICONS.eyeOff : ICONS.eye}</button>
+            </div>
+          </div>
+          ${err}
+          <button type="button" class="btn-primary" id="btn-bind-submit">验证并绑定</button>
+        </div>
+      </section>`;
+    }
+
+    if (state.step === "nickname") {
+      return `<section class="auth-card" aria-label="设置昵称">
+        <div class="card-header">${ICONS.brand(38)}<h1>怎么称呼你</h1></div>
+        <div class="stack">
+          <div class="field">
+            <label class="field-label" for="inp-nick">昵称</label>
+            <div class="input-box ${state.error ? "is-error" : ""}">
+              <input id="inp-nick" maxlength="32" placeholder="输入你的昵称" value="${esc(state.nickname)}">
+            </div>
+          </div>
+          ${err}
+          <button type="button" class="btn-primary" id="btn-nick-submit">进入 NexBot</button>
+        </div>
+        <div class="card-footer">
+          <button type="button" id="btn-logout">退出登录</button>
+        </div>
+      </section>`;
+    }
+
+    return "";
+  }
+
+  function renderWorkspace() {
+    const s = state.session;
+    const initial = Array.from(s.nickname || "N")[0];
+    return `<section class="workspace-card" aria-label="已进入工作台">
+      <div class="ws-top">
+        <div class="ws-user">
+          <span class="ws-avatar">${esc(initial)}</span>
+          <div class="ws-meta">
+            <strong>${esc(s.nickname)}</strong>
+            <span>NexBot 工作台</span>
+          </div>
+        </div>
+        <button type="button" class="chip-btn" id="btn-logout">退出登录</button>
+      </div>
+      <div class="ws-badge">${ICONS.check}<span>${s.isNew ? "账号创建并完成昵称设置，已进入工作台" : "登录成功，已直接进入工作台"}</span></div>
+      <dl class="ws-facts">
+        <div><dt>路径</dt><dd>${esc(s.methodLabel)}</dd></div>
+        <div><dt>账号标识</dt><dd>${esc(s.identity)}</dd></div>
+        ${s.boundFrom ? `<div><dt>新绑定方式</dt><dd>${esc(s.boundFrom)}</dd></div>` : ""}
+        <div><dt>昵称状态</dt><dd>${s.isNew ? "首次设置（不计入每月改名额度）" : "沿用已有昵称"}</dd></div>
+      </dl>
+    </section>`;
+  }
+
+  function renderMobileFooter() {
+    if (state.viewport !== "mobile" || state.step === "workspace") return "";
+    return `<div class="mobile-footer">
+      <button type="button" id="btn-edit-server">服务器：${esc(state.origin.replace(/^https?:\/\//, ""))} ${ICONS.pencil}</button>
+    </div>`;
+  }
+
+  function renderDemoStrip() {
+    const el = document.getElementById("demo-strip");
+    if (state.step === "entry" && state.method === "email") {
+      el.innerHTML = `<span>快捷体验：</span>
+        <button type="button" data-fill-email="old@nexorai.com">填老邮箱（走登录）</button>
+        <button type="button" data-fill-email="new@nexorai.com">填新邮箱（走注册→昵称）</button>`;
+    } else if (state.step === "entry" && state.method === "phone") {
+      el.innerHTML = `<span>快捷体验：</span>
+        <button type="button" data-fill-phone="13800138000">填老手机号（直进）</button>
+        <button type="button" data-fill-phone="13900139999">填新手机号（确认→昵称）</button>`;
+    } else if (state.step === "email-login") {
+      el.innerHTML = `<span>演示：输入任意密码即登录成功；输入 <code>wrong</code> 可体验密码错误提示。</span>`;
+    } else if (state.step === "bind-email") {
+      el.innerHTML = `<span>演示：</span><button type="button" id="fill-bind-old">填入原邮箱 old@nexorai.com</button><span>（密码输 <code>wrong</code> 测错误态）</span>`;
+    } else if (state.step === "nickname") {
+      el.innerHTML = `<span>新账号已自动签发会话；填写昵称后点击「进入 NexBot」即完成进入。</span>`;
+    } else if (state.step === "workspace") {
+      el.innerHTML = `<span>可点右上角「退出登录」继续体验其他登录/注册分支。</span>`;
+    } else {
+      el.innerHTML = "";
+    }
+  }
+
+  function render() {
+    document.documentElement.dataset.dark = state.dark ? "1" : "0";
+    const stage = document.getElementById("stage");
+    stage.dataset.viewport = state.viewport;
+
+    document.querySelectorAll("[data-viewport]").forEach(b => {
+      if (b.tagName === "BUTTON") b.setAttribute("aria-pressed", String(b.dataset.viewport === state.viewport));
+    });
+    document.querySelectorAll("[data-preset]").forEach(b => {
+      b.setAttribute("aria-pressed", String(b.dataset.preset === state.preset));
+    });
+    document.getElementById("toggle-dark").setAttribute("aria-pressed", String(state.dark));
+
+    if (state.viewport === "web" && state.step !== "workspace") {
+      stage.innerHTML = `<div class="web-site">
+        <div class="web-nav">
+          <span class="web-logo">${ICONS.brand(30)}<span>NexBot</span></span>
+          <div class="web-nav-actions">
+            <button type="button" class="web-nav-link" id="web-open-login">登录</button>
+            <button type="button" class="web-nav-cta" id="web-open-register">开始使用</button>
+          </div>
+        </div>
+        <div class="web-hero">
+          <h2>Vibe Coding <span>Anywhere</span></h2>
+          <p>Web 端无论点击「登录」还是「开始使用」，均打开同一认证弹窗，不再跳离官网。</p>
+          <div class="web-hero-cta">
+            <button type="button" class="web-nav-cta" id="web-hero-open">打开登录 / 注册弹窗</button>
+          </div>
+        </div>
+        ${state.webModalOpen ? `<div class="web-modal-backdrop" id="web-backdrop">
+          <div class="web-modal-wrap">
+            ${state.step !== "nickname" ? `<button type="button" class="modal-close" id="web-close" aria-label="关闭">${ICONS.close}</button>` : ""}
+            ${renderAuthCard()}
+          </div>
+        </div>` : ""}
+      </div>`;
+    } else if (state.step === "workspace") {
+      stage.innerHTML = renderWorkspace();
+    } else {
+      stage.innerHTML = renderAuthCard() + renderMobileFooter();
+    }
+
+    renderDemoStrip();
+    bindStageEvents();
+  }
+
+  function openMiniModal(kind) {
+    const bg = document.getElementById("mini-modal-bg");
+    const box = document.getElementById("mini-modal");
+    if (kind === "terms") {
+      box.innerHTML = `<h3>服务条款</h3><p>这里是极简服务条款预览页。实际产品中将打开 /terms.html（客户端在系统浏览器打开，Web 在新标签打开）。</p>
+        <div class="mini-modal-actions"><button type="button" class="m-primary" id="mini-close">知道了</button></div>`;
+    } else if (kind === "privacy") {
+      box.innerHTML = `<h3>隐私政策</h3><p>这里是隐私政策预览页。实际产品中将打开 /privacy.html。</p>
+        <div class="mini-modal-actions"><button type="button" class="m-primary" id="mini-close">知道了</button></div>`;
+    } else if (kind === "server") {
+      box.innerHTML = `<h3>服务器地址</h3>
+        <div class="input-box"><input id="mini-server-input" value="${esc(state.origin)}" placeholder="https://bot.nexorai.com.cn"></div>
+        <div class="mini-modal-actions">
+          <button type="button" class="m-ghost" id="mini-close">取消</button>
+          <button type="button" class="m-primary" id="mini-save-server">保存</button>
+        </div>`;
+    }
+    bg.hidden = false;
+    document.getElementById("mini-close")?.addEventListener("click", () => { bg.hidden = true; });
+    document.getElementById("mini-save-server")?.addEventListener("click", () => {
+      const val = document.getElementById("mini-server-input").value.trim() || "https://bot.nexorai.com.cn";
+      state.origin = val;
+      bg.hidden = true;
+      render();
+    });
+  }
+
+  function bindStageEvents() {
+    const byId = id => document.getElementById(id);
+
+    // Web modal controls
+    byId("web-open-login")?.addEventListener("click", () => { state.webModalOpen = true; render(); });
+    byId("web-open-register")?.addEventListener("click", () => { state.webModalOpen = true; render(); });
+    byId("web-hero-open")?.addEventListener("click", () => { state.webModalOpen = true; render(); });
+    byId("web-close")?.addEventListener("click", () => { state.webModalOpen = false; state.dropdownOpen = false; render(); });
+    byId("web-backdrop")?.addEventListener("click", e => {
+      if (e.target === e.currentTarget && state.step !== "nickname") {
+        state.webModalOpen = false;
+        state.dropdownOpen = false;
+        render();
+      }
+    });
+
+    // Custom dropdown
+    const trigger = byId("select-trigger");
+    const menu = byId("select-menu");
+    if (trigger && menu) {
+      const list = availableMethods();
+      trigger.addEventListener("click", e => {
+        e.stopPropagation();
+        state.dropdownOpen = !state.dropdownOpen;
+        state.dropdownActiveIdx = Math.max(0, list.indexOf(state.method));
+        render();
+        if (state.dropdownOpen) byId("select-trigger")?.focus();
+      });
+      trigger.addEventListener("keydown", e => {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          if (!state.dropdownOpen) {
+            state.dropdownOpen = true;
+            state.dropdownActiveIdx = Math.max(0, list.indexOf(state.method));
+          } else {
+            const delta = e.key === "ArrowDown" ? 1 : -1;
+            state.dropdownActiveIdx = (state.dropdownActiveIdx + delta + list.length) % list.length;
+          }
+          render();
+          byId("select-trigger")?.focus();
+        } else if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (state.dropdownOpen) {
+            state.method = list[state.dropdownActiveIdx];
+            state.dropdownOpen = false;
+            state.error = "";
+            render();
+            byId("select-trigger")?.focus();
+          } else {
+            state.dropdownOpen = true;
+            state.dropdownActiveIdx = Math.max(0, list.indexOf(state.method));
+            render();
+            byId("select-trigger")?.focus();
+          }
+        } else if (e.key === "Escape" && state.dropdownOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          state.dropdownOpen = false;
+          render();
+          byId("select-trigger")?.focus();
+        }
+      });
+      menu.querySelectorAll(".select-opt").forEach(opt => {
+        opt.addEventListener("click", e => {
+          e.stopPropagation();
+          state.method = opt.dataset.method;
+          state.dropdownOpen = false;
+          state.error = "";
+          render();
+          focusPrimaryInput();
+        });
+        opt.addEventListener("mouseenter", () => {
+          state.dropdownActiveIdx = Number(opt.dataset.idx);
+        });
+      });
+    }
+
+    // Entry inputs & actions
+    const bindInput = (id, key, onEnter, transform) => {
+      const el = byId(id);
+      if (!el) return;
+      el.addEventListener("input", () => {
+        const v = transform ? transform(el.value) : el.value;
+        if (v !== el.value) el.value = v;
+        state[key] = v;
+        if (state.error) {
+          state.error = "";
+          state.errorField = "";
+          document.querySelector(".error-banner")?.remove();
+          document.querySelectorAll(".input-box.is-error").forEach(box => box.classList.remove("is-error"));
+        }
+      });
+      if (onEnter) el.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); onEnter(); } });
+    };
+
+    bindInput("inp-email", "email", submitEmailEntry);
+    byId("btn-email-continue")?.addEventListener("click", submitEmailEntry);
+
+    bindInput("inp-phone", "phone", sendSmsCode, v => v.replace(/\D/g, "").slice(0, 11));
+    bindInput("inp-sms", "smsCode", submitPhone, v => v.replace(/\D/g, "").slice(0, 6));
+    byId("btn-send-sms")?.addEventListener("click", sendSmsCode);
+    byId("btn-phone-continue")?.addEventListener("click", submitPhone);
+    byId("fill-sms")?.addEventListener("click", () => { state.smsCode = "123456"; state.error = ""; render(); });
+
+    byId("btn-google-go")?.addEventListener("click", () => startOAuth("google"));
+    byId("btn-apple-go")?.addEventListener("click", () => startOAuth("apple"));
+
+    // Step 2a: Email Login
+    bindInput("inp-pass", "password", submitEmailLogin);
+    byId("btn-login-submit")?.addEventListener("click", submitEmailLogin);
+
+    // Step 2b: Email Register
+    bindInput("inp-ecode", "emailCode", () => byId("inp-reg-pass")?.focus(), v => v.replace(/\D/g, "").slice(0, 6));
+    bindInput("inp-reg-pass", "password", () => byId("inp-reg-pass-confirm")?.focus());
+    bindInput("inp-reg-pass-confirm", "passwordConfirm", submitEmailRegister);
+    byId("btn-send-ecode")?.addEventListener("click", sendEmailCode);
+    byId("fill-ecode")?.addEventListener("click", () => { state.emailCode = "123456"; state.error = ""; state.errorField = ""; render(); byId("inp-reg-pass")?.focus(); });
+    byId("btn-register-submit")?.addEventListener("click", submitEmailRegister);
+
+    // Toggle password visibility
+    byId("btn-toggle-pass")?.addEventListener("click", () => {
+      state.showPassword = !state.showPassword;
+      render();
+      const target = byId("inp-pass") || byId("inp-reg-pass");
+      if (target) { target.focus(); target.setSelectionRange(target.value.length, target.value.length); }
+    });
+    byId("btn-toggle-pass-confirm")?.addEventListener("click", () => {
+      state.showPasswordConfirm = !state.showPasswordConfirm;
+      render();
+      const target = byId("inp-reg-pass-confirm");
+      if (target) { target.focus(); target.setSelectionRange(target.value.length, target.value.length); }
+    });
+    byId("btn-toggle-bind-pass")?.addEventListener("click", () => {
+      state.showBindPassword = !state.showBindPassword;
+      render();
+      const target = byId("inp-bind-pass");
+      if (target) { target.focus(); target.setSelectionRange(target.value.length, target.value.length); }
+    });
+
+    // OAuth wait simulation
+    byId("sim-oauth-old")?.addEventListener("click", () => completeOAuth("existing"));
+    byId("sim-oauth-new")?.addEventListener("click", () => completeOAuth("new"));
+    byId("sim-oauth-fail")?.addEventListener("click", () => completeOAuth("fail"));
+
+    // Step 2c: New Identity
+    byId("btn-create-new")?.addEventListener("click", createFromNewIdentity);
+    byId("btn-go-bind")?.addEventListener("click", () => { state.error = ""; state.bindPassword = ""; state.step = "bind-email"; render(); focusPrimaryInput(); });
+
+    // Step 3: Bind email
+    bindInput("inp-bind-email", "bindEmail");
+    bindInput("inp-bind-pass", "bindPassword", submitBindEmail);
+    byId("btn-bind-submit")?.addEventListener("click", submitBindEmail);
+
+    // Step 4: Nickname
+    bindInput("inp-nick", "nickname", submitNickname);
+    byId("btn-nick-submit")?.addEventListener("click", submitNickname);
+
+    // Navigation & Exit
+    byId("btn-back")?.addEventListener("click", goBack);
+    byId("btn-logout")?.addEventListener("click", () => resetFlow(true));
+    byId("btn-edit-server")?.addEventListener("click", () => openMiniModal("server"));
+
+    document.querySelectorAll("[data-doc]").forEach(btn => {
+      btn.addEventListener("click", () => openMiniModal(btn.dataset.doc));
+    });
+
+    // Demo quick fills
+    document.querySelectorAll("[data-fill-email]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.email = btn.dataset.fillEmail;
+        state.error = "";
+        render();
+        focusPrimaryInput();
+      });
+    });
+    document.querySelectorAll("[data-fill-phone]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.phone = btn.dataset.fillPhone;
+        state.smsSent = false;
+        state.smsCode = "";
+        state.smsResend = 0;
+        state.error = "";
+        render();
+      });
+    });
+    byId("fill-bind-old")?.addEventListener("click", () => {
+      state.bindEmail = "old@nexorai.com";
+      state.bindPassword = "password123";
+      state.error = "";
+      render();
+    });
+  }
+
+  // Global toolbar bindings
+  document.querySelectorAll(".proto-bar [data-viewport]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.viewport = btn.dataset.viewport;
+      state.dropdownOpen = false;
+      if (state.viewport === "web") state.webModalOpen = true;
+      render();
+    });
+  });
+  document.querySelectorAll(".proto-bar [data-preset]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.preset = btn.dataset.preset;
+      state.dropdownOpen = false;
+      state.error = "";
+      ensureValidMethod();
+      if (state.step === "entry") render();
+      else resetFlow(true);
+    });
+  });
+  document.getElementById("toggle-dark").addEventListener("click", () => {
+    state.dark = !state.dark;
+    render();
+  });
+  document.getElementById("reset-proto").addEventListener("click", () => resetFlow(true));
+
+  document.addEventListener("click", () => {
+    if (state.dropdownOpen) {
+      state.dropdownOpen = false;
+      render();
+    }
+  });
+  document.getElementById("mini-modal-bg").addEventListener("click", e => {
+    if (e.target === e.currentTarget) e.currentTarget.hidden = true;
+  });
+  document.addEventListener("keydown", e => {
+    const bg = document.getElementById("mini-modal-bg");
+    if (e.key === "Escape" && bg && !bg.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      bg.hidden = true;
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
