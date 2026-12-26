@@ -1,3 +1,5 @@
+mod lifecycle;
+pub use lifecycle::*;
 mod objects;
 use crate::{
     ReadTx,
@@ -285,6 +287,12 @@ impl PgWrite {
         message: &str,
     ) -> Result<()> {
         let w = self.context().wid();
+        let keys=sqlx::query_scalar::<_,String>("SELECT object_key FROM app.attachment_objects WHERE wid=$1 AND attachment_id=ANY($2)
+            UNION SELECT object_key FROM app.pending_attachment_uploads WHERE wid=$1 AND attachment_id=ANY($2) ORDER BY object_key")
+            .bind(w).bind(ids).fetch_all(self.connection()).await.map_err(db_error)?;
+        for key in keys {
+            self.guard_attachment_key(&key).await?;
+        }
         let count=sqlx::query("UPDATE app.chat_attachments SET message_id=$5 WHERE wid=$1 AND id=ANY($2) AND bot_id=$3 AND session_id=$4 AND (message_id IS NULL OR message_id=$5)")
  .bind(w).bind(ids).bind(bot).bind(session).bind(message).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if count != ids.len() as u64 {

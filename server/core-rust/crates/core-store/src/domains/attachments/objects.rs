@@ -176,6 +176,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn stage_object(&mut self, id: &str, key: &str, at: i64) -> Result<()> {
+        self.guard_attachment_key(key).await?;
         let w = self.context().wid();
         sqlx::query(
             "INSERT INTO app.pending_attachment_uploads VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
@@ -190,6 +191,7 @@ impl PgWrite {
         self.enqueue_object(PUT, key, at).await
     }
     pub async fn confirm_object(&mut self, id: &str, key: &str, digest: &str) -> Result<()> {
+        self.guard_attachment_key(key).await?;
         let w = self.context().wid();
         let saved=sqlx::query("INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
  SELECT wid,id,$3,$4 FROM app.chat_attachments a WHERE wid=$1 AND id=$2 AND EXISTS
@@ -218,6 +220,8 @@ impl PgWrite {
     }
     pub async fn deleted_object(&mut self, key: &str) -> Result<()> {
         let w = self.context().wid();
+        sqlx::query("UPDATE app.attachment_withdrawals SET settled_at=$3 WHERE wid=$1 AND object_key=$2 AND settled_at IS NULL")
+            .bind(w).bind(key).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM app.pending_attachment_deletions WHERE wid=$1 AND object_key=$2")
             .bind(w)
             .bind(key)

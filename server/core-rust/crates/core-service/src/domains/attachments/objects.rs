@@ -74,12 +74,14 @@ pub(super) async fn persist(
         if unknown {
             // Only restart read-only receipt discovery on explicit demand.
             let mut tx = store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
             tx.resume_object_probe(&effect).await?;
             tx.commit().await?;
             return Err(bad("附件上传结果待核对，请稍后重试"));
         }
         if due {
             let mut tx = store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
             if let Some(attempt) = tx.claim_object(&effect).await? {
                 tx.commit().await?;
                 execute(app, ctx, fence, files, oss, attempt, &app.shutdown).await?;
@@ -112,10 +114,14 @@ async fn attempt_io(
     oss.validate(key)?;
     if a.kind == DELETE {
         let mut tx = store.write(ctx, fence).await?;
-        if tx.object_referenced(key).await? || files.references.cli_object(&mut tx, key).await? {
+        tx.lock_workflow().await?;
+        if !tx.reserve_attachment_delete(a).await?
+            || files.references.cli_object(&mut tx, key).await?
+        {
             return Ok(Applied::Referenced);
         }
-        drop(tx);
+        // The shared reservation fences references across the network gap.
+        tx.commit().await?;
         store.validate(ctx, fence).await?;
         *issued = true;
         return Ok(match oss.delete(key).await? {
@@ -162,6 +168,7 @@ async fn attempt_io(
             for i in 0..count {
                 let piece = &frozen[i * frozen.len() / count..(i + 1) * frozen.len() / count];
                 let mut tx = store.write(ctx, fence).await?;
+                tx.lock_workflow().await?;
                 tx.freeze_piece(
                     a,
                     &id,
@@ -199,6 +206,7 @@ pub(super) async fn execute(
 ) -> Result<()> {
     let store = app.store()?;
     let mut tx = store.write(ctx, fence).await?;
+    tx.lock_workflow().await?;
     if stop.is_cancelled() || app.shutdown.is_cancelled() {
         tx.release_object_claim(&a).await?;
         tx.commit().await?;
@@ -219,7 +227,11 @@ pub(super) async fn execute(
         Applied::Retry
     });
     let mut tx = store.write(ctx, fence).await?;
+    tx.lock_workflow().await?;
     let key = &a.payload_ref;
+    if a.kind == DELETE && !matches!(&result, Applied::Unknown) {
+        tx.release_attachment_delete(&a).await?;
+    }
     let outcome = match result {
         Applied::Uploaded(id, digest) => {
             tx.confirm_object(&id, key, &digest).await?;
@@ -248,6 +260,7 @@ pub(super) async fn execute(
 async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<bool> {
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
+    tx.lock_workflow().await?;
     tx.recover_effects().await?;
     let batch = tx.unknown_objects(now_ms()).await?;
     tx.commit().await?;
@@ -316,8 +329,12 @@ async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) ->
         }
     }
     let mut tx = store.write(&run.context, &run.fence).await?;
+    tx.lock_workflow().await?;
     if tx.unknown_attempt(&a.key).await? != Some(a.attempt_id) {
         return Ok(());
+    }
+    if a.kind == DELETE {
+        tx.release_attachment_delete(a).await?;
     }
     let decision = match (a.kind.as_str(), remote.as_deref()) {
         (PUT, Some(digest)) => {
@@ -339,6 +356,7 @@ async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) ->
         }
         (DELETE, Some(_)) => {
             let used = tx.object_referenced(key).await?
+                || tx.avatar_references_attachment(key).await?
                 || files.references.cli_object(&mut tx, key).await?;
             if used {
                 tx.deleted_object(key).await?
@@ -364,6 +382,7 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
     };
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
+    tx.lock_workflow().await?;
     tx.recover_effects().await?;
     let mut more = tx.queue_deletions(now_ms()).await?;
     tx.commit().await?;
@@ -373,6 +392,7 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
                 return Ok(None);
             }
             let mut tx = store.write(&run.context, &run.fence).await?;
+            tx.lock_workflow().await?;
             let Some(a) = tx.claim_due(kind, 1).await?.pop() else {
                 break;
             };
