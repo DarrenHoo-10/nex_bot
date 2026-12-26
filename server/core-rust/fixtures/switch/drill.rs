@@ -516,6 +516,12 @@ fn interrupts_every_step_and_repeats_with_a_new_generation() {
                 .unwrap(),
             0
         );
+        // Only a creation time observed on Core after the return fence
+        // qualifies. Never post-date an operation to get past the fence.
+        if now() <= p.fresh_keys_after {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let created = now();
         for (i, expected) in [
             (0, Decision::Receipt(digest(b"receipt"))),
             (1, Decision::Blocked),
@@ -530,7 +536,7 @@ fn interrupts_every_step_and_repeats_with_a_new_generation() {
                 Domain::Teams,
                 &id,
                 &digest(b"payload"),
-                Some((p.boot, p.fresh_keys_after + 1)),
+                Some((p.boot, created)),
             )
             .unwrap();
             assert_eq!(actual, expected);
