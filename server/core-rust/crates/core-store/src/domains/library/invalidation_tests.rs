@@ -145,7 +145,13 @@ async fn verify(tx: &mut PgWrite, op: &str, prefix: &str, n: i64) {
     .fetch_one(tx.connection())
     .await
     .unwrap();
-    let kept = 10002 - doc_count - i64::from(!note) - i64::from(op == "move");
+    // Moving a page invalidates both complete book caches, including
+    // references to sibling documents.
+    let kept = if op == "move" {
+        0
+    } else {
+        10002 - doc_count - i64::from(!note)
+    };
     assert_eq!(
         (reading, results, refs, receipts),
         (10000 - gone, kept, kept, 10002),
@@ -304,19 +310,29 @@ async fn nested_d27_chunk_cleanup_preserves_chapter_keys_for_source_withdrawal()
               DELETE FROM app.document_chunks WHERE wid=OLD.wid AND document_id=OLD.id;
               RETURN NULL;
             END $$;
-            CREATE TRIGGER memory_gone AFTER UPDATE OF status ON app.memory_documents
-              FOR EACH ROW WHEN(NEW.status='deleted') EXECUTE FUNCTION app.remove_chunks_fixture()")
+            CREATE TRIGGER memory_gone AFTER DELETE ON app.memory_documents
+              FOR EACH ROW EXECUTE FUNCTION app.remove_chunks_fixture();
+            CREATE FUNCTION app.remove_batch_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              DELETE FROM app.document_chunks WHERE document_id IN (SELECT id FROM withdrawn);
+              RETURN NULL;
+            END $$;
+            CREATE TRIGGER before_library AFTER UPDATE ON app.memory_documents
+              REFERENCING OLD TABLE AS withdrawn FOR EACH STATEMENT EXECUTE FUNCTION app.remove_batch_fixture()")
             .execute(&db.admin).await.unwrap();
         db.seed(&store,&ctx,&fence,"
             INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
             INSERT INTO app.memory_documents SELECT app.current_wid(),k,'active','workspace',NULL,'book','title','L1','prior',1,'a'
-              FROM unnest(ARRAY['keep','one','two']) k;
+              FROM unnest(ARRAY['keep','one','two','hard','archive']) k;
             INSERT INTO app.document_chunks SELECT wid,id,0,'',1,1,'body','h',1 FROM app.memory_documents;
             INSERT INTO app.library_page_catalog SELECT wid,id,book_id,scope,version,
               jsonb_build_object('chapters',jsonb_build_array(jsonb_build_object('id','prev:'||id))) FROM app.memory_documents;
             INSERT INTO app.library_reading(wid,chapter_id,book_id,saved)
               SELECT wid,'prev:'||id,book_id,true FROM app.memory_documents;
-            UPDATE app.memory_documents SET status='deleted' WHERE id<>'keep';
+            DELETE FROM app.memory_documents WHERE id='hard';
+            UPDATE app.memory_documents SET status='deleted' WHERE id='one';
+            UPDATE app.memory_documents SET status=CASE WHEN id='two' THEN 'deleted' ELSE 'archived' END
+              WHERE id IN ('two','archive');
         ").await;
         let counts:(i64,i64,i64,String)=sqlx::query_as(
             "SELECT (SELECT count(*) FROM app.library_page_catalog),
@@ -327,5 +343,28 @@ async fn nested_d27_chunk_cleanup_preserves_chapter_keys_for_source_withdrawal()
         let left:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_page_catalog")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(left,0);
+    }).await;
+}
+
+#[tokio::test]
+async fn title_before_body_withdrawal_cannot_preserve_an_old_summary() {
+    isolated(|db|async move {
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        sqlx::raw_sql(SOURCES).execute(&db.admin).await.unwrap();
+        sqlx::raw_sql(ATTACH).execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"
+            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.memory_documents SELECT app.current_wid(),k,'active','workspace',NULL,'book','title','L1','prior',1,'a'
+              FROM unnest(ARRAY['erase','change','fresh']) k;
+            INSERT INTO app.memory_content SELECT wid,id,'original' FROM app.memory_documents;
+            UPDATE app.memory_documents SET title='changed';
+            UPDATE app.memory_documents SET summary='new',content_hash=encode(sha256(convert_to('replacement','UTF8')),'hex') WHERE id='fresh';
+            UPDATE app.memory_content SET content=CASE WHEN document_id='erase' THEN '' ELSE 'replacement' END;
+        ").await;
+        let summaries:Vec<String>=sqlx::query_scalar("SELECT summary FROM app.memory_documents ORDER BY id")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(summaries,["","","new"]);
     }).await;
 }
