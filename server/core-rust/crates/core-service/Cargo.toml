@@ -8,6 +8,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes = "0.8"
+percent-encoding = "2"
+cbc = "0.1"
 hyper = { version = "=1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
 core-domain = { path = "../core-domain" }

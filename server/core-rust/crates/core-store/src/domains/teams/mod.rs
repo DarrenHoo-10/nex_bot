@@ -1,1 +1,552 @@
-//! D23 · teams (group 7).
+//! One workflow transaction reserves the call, mutates team state and stages
+//! device work. The adapter only sees that work after the transaction commits.
+use crate::{
+    ReadTx, WriteTx,
+    events::{Change, Effect, EffectKey},
+    postgres::{Attempt, Decision, Outcome, PgRead, PgTx, PgWrite, db_error},
+};
+use core_domain::{
+    CoreError, Result, access::Principal, domains::teams::*, legacy_crypto::WorkspaceCipher,
+};
+use core_wire::domains::teams::TeamCall;
+use serde_json::{Value as V, json};
+use uuid::Uuid;
+
+macro_rules! exec {
+ ($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query($sql)$(.bind($p))*.execute($tx.connection()).await.map_err(db_error)?.rows_affected()}
+}
+macro_rules! one {
+ ($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query_scalar::<_,V>($sql)$(.bind($p))*.fetch_optional($tx.connection()).await.map_err(db_error)?.unwrap_or_default()}
+}
+macro_rules! rows {
+ ($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query_scalar::<_,V>($sql)$(.bind($p))*.fetch_all($tx.connection()).await.map_err(db_error)?}
+}
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+fn s<'a>(v: &'a V, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+fn parse(v: &V, key: &str) -> V {
+    serde_json::from_str(s(v, key)).unwrap_or_default()
+}
+fn fail(error: impl Into<String>) -> V {
+    json!({"ok":false,"error":error.into()})
+}
+fn retry(error: &str) -> V {
+    json!({"ok":false,"error":error,"data":{"retryable":true}})
+}
+fn success(text: impl Into<String>, data: V) -> V {
+    json!({"ok":true,"text":text.into(),"data":data})
+}
+fn unknown(request: &str) -> V {
+    json!({"ok":false,"status":"unknown","uncertain":true,"error":format!("该请求（requestId: {request}）状态未确认，严禁重复执行；请运行 `nex status` 或 `nex inbox` 核对实际结果。")})
+}
+fn stored(row: &V, request: &str) -> V {
+    let mut res = parse(row, "result_json");
+    match s(row, "status") {
+        "done" if res["ok"].is_boolean() => res,
+        "unknown" if res["ok"] == false => {
+            res["status"] = "unknown".into();
+            res["uncertain"] = true.into();
+            res
+        }
+        _ => unknown(request),
+    }
+}
+fn field(args: &V, keys: &[&str], len: usize) -> String {
+    keys.iter()
+        .find_map(|k| args.get(*k).filter(|v| !v.is_null()))
+        .and_then(V::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(len)
+        .collect::<String>()
+        .trim()
+        .into()
+}
+fn strings(value: &V, max: usize) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(V::as_str)
+        .chain(value.as_str().into_iter().flat_map(|x| x.split(',')))
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .take(max)
+        .map(|x| x.chars().take(400).collect())
+        .collect()
+}
+fn body(a: &V) -> String {
+    field(a, &["body", "text"], 64000)
+}
+fn compact(mut v: V) -> V {
+    if let Some(o) = v.as_object_mut() {
+        o.retain(|_, v| !v.is_null())
+    }
+    v
+}
+struct Command<'a> {
+    call: &'a TeamCall,
+    key: String,
+    device: String,
+    request: String,
+    retry: Option<String>,
+    worker: V,
+    run: V,
+    now: i64,
+    cipher: &'a WorkspaceCipher,
+    facts: &'a Snapshot,
+}
+impl Command<'_> {
+    fn args(&self) -> &V {
+        &self.call.args
+    }
+    fn run_id(&self) -> &str {
+        s(&self.run, "id")
+    }
+    fn receipt(&self) -> V {
+        if self.retry.is_some() {
+            return V::Null;
+        }
+        json!({"caller":self.key,"command":self.call.command,"request":self.request})
+    }
+}
+impl<M> PgTx<M> {
+    async fn team_time(&mut self) -> Result<i64> {
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
+    }
+    async fn team_cache(&mut self, key: &str, cmd: &str, req: &str) -> Result<V> {
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(c) FROM app.cli_team_call_receipts c WHERE wid=app.current_wid() AND caller_key=$1 AND command=$2 AND request_id=$3",
+            key,
+            cmd,
+            req
+        ))
+    }
+    async fn team_settings(&mut self) -> Result<V> {
+        let mut saved = one!(
+            self,
+            "SELECT settings_json::jsonb FROM app.cli_team_settings WHERE wid=app.current_wid() AND id=1"
+        );
+        let mut v = settings();
+        if let (Some(dst), Some(src)) = (v.as_object_mut(), saved.as_object_mut()) {
+            // New runs take the current defaults. Existing runs own their snapshots.
+            src.remove("limits");
+            dst.append(src);
+        }
+        Ok(v)
+    }
+    async fn team_run(&mut self, key: &str) -> Result<V> {
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
+            key
+        ))
+    }
+    async fn team_worker(&mut self, run: &str, name: &str) -> Result<V> {
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND name=$2",
+            run,
+            name
+        ))
+    }
+    async fn team_task(&mut self, worker: &str) -> Result<V> {
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(t)||jsonb_build_object('assignment_id',d.id,'assignment_status',d.status,'followup_spec',d.followup_spec) FROM app.cli_team_tasks t LEFT JOIN app.cli_team_dispatches d ON (d.wid,d.task_id,d.worker_id)=(t.wid,t.id,t.worker_id) WHERE t.wid=app.current_wid() AND t.worker_id=$1 ORDER BY (d.status IN ('starting','running','unknown')) DESC NULLS LAST,t.legacy_seq DESC,d.legacy_seq DESC LIMIT 1",
+            worker
+        ))
+    }
+    async fn team_gate(&mut self, w: &str) -> Result<V> {
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(g) FROM app.cli_team_reviews g WHERE wid=app.current_wid() AND (implementer=$1 OR reviewer=$1) LIMIT 1",
+            w
+        ))
+    }
+    async fn team_dependency(&mut self, worker: &V) -> Result<String> {
+        let w = s(worker, "id");
+        Ok(acceptance(
+            s(worker, "status"),
+            s(&self.team_task(w).await?, "status"),
+            self.team_gate(w).await?["phase"].as_str(),
+        ))
+    }
+}
+impl PgRead {
+    pub async fn team_result(&mut self, call: &TeamCall, facts: &Snapshot) -> Result<Option<V>> {
+        if !matches!(self.context().principal(),Principal::Device(d) if *d==facts.device)
+            || facts.key
+                != format!(
+                    "{}:{}",
+                    facts.device,
+                    call.r#ref.as_deref().unwrap_or_default()
+                )
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let req = call.request().unwrap_or_else(|| call.call_id.clone());
+        let cache = self.team_cache(&facts.key, &call.command, &req).await?;
+        Ok((!cache.is_null()).then(|| stored(&cache, &req)))
+    }
+}
+impl PgWrite {
+    async fn team_changed(&mut self, now: i64) -> Result<()> {
+        self.notify_on_commit(TOPIC);
+        self.append_event(Change {
+            kind: TOPIC.into(),
+            created_ms: now,
+        })
+        .await
+    }
+    async fn team_finish_call(&mut self, receipt: &V, res: &V, now: i64) -> Result<()> {
+        let status = if res["uncertain"] == true {
+            "unknown"
+        } else {
+            "done"
+        };
+        if exec!(
+            self,
+            "UPDATE app.cli_team_call_receipts SET status=$4,result_json=$5,updated_at=$6 WHERE wid=app.current_wid() AND caller_key=$1 AND command=$2 AND request_id=$3 AND status IN ('in_progress','unknown')",
+            s(receipt, "caller"),
+            s(receipt, "command"),
+            s(receipt, "request"),
+            status,
+            res.to_string(),
+            now
+        ) != 1
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+    /// Snapshot comes from the current DCP link, never from command arguments.
+    pub async fn team_call(
+        &mut self,
+        call: &TeamCall,
+        facts: &Snapshot,
+        cipher: &WorkspaceCipher,
+    ) -> Result<V> {
+        if read_only(&call.command) {
+            return Err(CoreError::Invalid);
+        }
+        if let Some(v) = team_identity(self.context().principal(), call, facts)? {
+            return Ok(v);
+        }
+        self.lock_workflow().await?;
+        let key = facts.key.clone();
+        let device = facts.device.clone();
+        let cmd = call.command.as_str();
+        let req = call.request().unwrap_or_else(|| call.call_id.clone());
+        let track = mutating(cmd);
+        if track && req.is_empty() {
+            return Ok(unknown(&req));
+        }
+        if track {
+            let cache = self.team_cache(&key, cmd, &req).await?;
+            if !cache.is_null() {
+                if matches!(s(&cache, "status"), "unknown" | "in_progress")
+                    && let Some(res) = self.team_evidence(cipher, &key, cmd, &req).await?
+                {
+                    let at = self.team_time().await?;
+                    self.team_finish_call(
+                        &json!({"caller":key,"command":cmd,"request":req}),
+                        &res,
+                        at,
+                    )
+                    .await?;
+                    self.team_changed(at).await?;
+                    return Ok(res);
+                }
+                return Ok(stored(&cache, &req));
+            }
+        }
+        let (worker, run) = match self.team_actor(call, facts).await? {
+            Ok(v) => v,
+            Err(v) => return Ok(v),
+        };
+        let now = self.team_time().await?;
+        if track {
+            exec!(
+                self,
+                "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'in_progress',$4,$4)",
+                &key,
+                cmd,
+                &req,
+                now
+            );
+        }
+        let c = Command {
+            call,
+            key,
+            device,
+            request: req,
+            retry: None,
+            worker,
+            run,
+            now,
+            cipher,
+            facts,
+        };
+        let mut result = if !c.worker.is_null()
+            && matches!(cmd, "ask" | "escalate" | "note")
+            && !self.team_gate(s(&c.worker, "id")).await?.is_null()
+            && self.team_task(s(&c.worker, "id")).await?["assignment_status"] != "running"
+        {
+            fail("该指派已结束")
+        } else if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
+            fail(error)
+        } else {
+            match cmd {
+                "stop" => {
+                    self.team_stop(
+                        cipher,
+                        c.run_id(),
+                        &field(c.args(), &["worker", "target"], 64),
+                        c.args()["reason"].as_str().unwrap_or("主会话停止"),
+                        false,
+                        now,
+                    )
+                    .await?
+                }
+                "done" => self.team_done(&c).await?,
+                "approve" => self.team_approve(&c).await?,
+                "decide" => self.team_decide(&c).await?,
+                "task" => self.team_task_details(&c).await?,
+                "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
+                "inbox" | "pull-ack" => self.team_inbox(&c).await?,
+                "send" | "reply" => self.team_lead_message(&c).await?,
+                "report" => self.team_report(&c).await?,
+                "start" => self.team_start(&c).await?,
+                "wake" => self.team_devices(&c).await?,
+                _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
+            }
+        };
+        if result["ok"] == true && c.worker.is_null() && cmd == "start" && c.run.is_null() {
+            self.team_script(&c.key, cmd, &mut result, now).await?;
+        }
+        self.team_pending_hint(&c, &mut result).await?;
+        if matches!(cmd, "task" | "inbox") && result["ok"] == true {
+            self.team_changed(now).await?;
+        }
+        if track {
+            if result["data"]["retryable"] == true {
+                exec!(
+                    self,
+                    "DELETE FROM app.cli_team_call_receipts WHERE wid=app.current_wid() AND caller_key=$1 AND command=$2 AND request_id=$3 AND status='in_progress'",
+                    &c.key,
+                    cmd,
+                    &c.request
+                );
+            } else {
+                self.team_finish_call(&c.receipt(), &result, now).await?
+            }
+            self.team_changed(now).await?;
+        }
+        Ok(result)
+    }
+}
+fn team_identity(principal: &Principal, call: &TeamCall, facts: &Snapshot) -> Result<Option<V>> {
+    let Principal::Device(device) = principal.clone() else {
+        return Err(CoreError::Forbidden);
+    };
+    if !call.valid() || device != facts.device {
+        return Err(CoreError::Invalid);
+    }
+    if call.command == "open" {
+        return Ok(Some(fail(
+            "nex open 已移除，请用 nex start（跨设备加 --device）",
+        )));
+    }
+    let Some(reference) = call.r#ref.as_deref() else {
+        return Ok(Some(fail(
+            "无法确认调用会话身份，请在活跃会话内执行协作命令",
+        )));
+    };
+    let key = format!("{device}:{reference}");
+    if key != facts.key || !facts.current_link {
+        return Err(CoreError::Forbidden);
+    }
+
+    Ok(None)
+}
+impl<M> PgTx<M> {
+    async fn team_actor(
+        &mut self,
+        call: &TeamCall,
+        facts: &Snapshot,
+    ) -> Result<std::result::Result<(V, V), V>> {
+        let cmd = call.command.as_str();
+        let key = facts.key.as_str();
+        let task = if matches!(cmd, "task" | "report") {
+            call.args.get("taskId")
+        } else {
+            None
+        };
+        let matches=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('live',r.status IN ('active','paused'),'run',to_jsonb(r)) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
+ WHERE w.wid=app.current_wid() AND w.session_key=$1 AND ($2::text IS NULL OR EXISTS(SELECT FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id,t.run_id,t.id)=(w.wid,w.id,r.id,$2)))
+ ORDER BY (r.status IN ('active','paused')) DESC,w.created_at DESC,w.legacy_seq DESC LIMIT 2",key,task.and_then(V::as_str));
+        let worker = matches.first().cloned().unwrap_or_default();
+        if matches.get(1).is_some_and(|v| v["live"] == true)
+            || task.is_some() && worker["live"] != true
+        {
+            return Ok(Err(fail("无法确定当前工人任务，请确认 taskId")));
+        }
+        if !worker["review_replaced_by"].is_null() {
+            return Ok(Err(fail("本次审查已改派，请勿继续执行")));
+        }
+        if call.native && !worker.is_null() {
+            return Ok(Err(fail("协作工人不能通过原生入口执行协作命令")));
+        }
+        if worker.is_null() {
+            if !facts.synced {
+                return Ok(Err(retry("当前电脑的会话尚未同步，请稍后重试")));
+            }
+            if facts.detached_worker {
+                return Ok(Err(fail("工人不能执行主会话命令")));
+            }
+            if call.native {
+                if !facts.active {
+                    return Ok(Err(fail(
+                        "未在当前设备同步到该活跃原生会话，或会话已停止/归档",
+                    )));
+                }
+                if facts.managed {
+                    return Ok(Err(fail("托管会话不能通过原生入口执行协作命令")));
+                }
+            } else if !facts.active || !facts.managed {
+                return Ok(Err(fail(
+                    "只能在活跃的 NexBot 托管会话中执行该命令；原生会话请通过原生入口调用",
+                )));
+            }
+        }
+        let mut run = if worker.is_null() {
+            self.team_run(key).await?
+        } else {
+            worker["run"].clone()
+        };
+        if run.is_null() && cmd == "inbox" {
+            run = one!(
+                self,
+                "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 ORDER BY created_at DESC, legacy_seq DESC LIMIT 1",
+                key
+            )
+        }
+
+        Ok(Ok((worker, run)))
+    }
+    async fn team_pending_hint(&mut self, c: &Command<'_>, result: &mut V) -> Result<()> {
+        let call = c.call;
+        let cmd = call.command.as_str();
+        if call.native && result["ok"] == true && !matches!(cmd, "inbox" | "pull" | "pull-ack") {
+            let pending=one!(self,"SELECT to_jsonb(count(*)) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND read_at IS NULL",c.run_id()).as_i64().unwrap_or_default();
+            if pending > 0 {
+                let text = s(result, "text");
+                result["text"] =
+                    format!("{text}\n\n另有 {pending} 条待拉取汇报，运行 `nex inbox` 查看。")
+                        .into();
+                result["data"]["unread"] = pending.into()
+            }
+        }
+
+        Ok(())
+    }
+}
+impl PgRead {
+    pub async fn team_read(
+        &mut self,
+        call: &TeamCall,
+        facts: &Snapshot,
+        cipher: &WorkspaceCipher,
+        boot: Uuid,
+    ) -> Result<V> {
+        if !read_only(&call.command) {
+            return Err(CoreError::Invalid);
+        }
+        if let Some(v) = team_identity(self.context().principal(), call, facts)? {
+            return Ok(v);
+        }
+        let cmd = call.command.as_str();
+        let (worker, run) = match self.team_actor(call, facts).await? {
+            Ok(v) => v,
+            Err(v) => return Ok(v),
+        };
+        let key = facts.key.clone();
+        let device = facts.device.clone();
+        let req = call.request().unwrap_or_else(|| call.call_id.clone());
+        let now = self.team_time().await?;
+        let c = Command {
+            call,
+            key,
+            device,
+            request: req,
+            retry: None,
+            worker,
+            run,
+            now,
+            cipher,
+            facts,
+        };
+
+        if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
+            return Ok(fail(error));
+        }
+        let mut result = match cmd {
+            "devices" => dispatch::devices(&c)?,
+            "pull" => self.team_pull(&c).await?,
+            "guide" | "models" | "agents" | "read" | "status" => self.team_query(&c).await?,
+            _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
+        };
+        if result["ok"] == true && c.worker.is_null() && matches!(cmd, "guide" | "agents") {
+            self.team_read_script(boot, &c.key, cmd, &mut result)
+                .await?;
+        }
+        self.team_pending_hint(&c, &mut result).await?;
+        Ok(result)
+    }
+}
+
+mod approvals;
+mod batch;
+mod bot_approvals;
+mod bots;
+mod cards;
+mod closure;
+mod delivery;
+mod dispatch;
+mod groups;
+mod models;
+mod notifications;
+mod pictures;
+mod probes;
+mod pull;
+mod relay;
+mod scripts;
+#[cfg(test)]
+fn legacy_cases() -> V {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/D23/legacy.json"
+    )))
+    .unwrap()
+}
+mod effects;
+mod help;
+mod life;
+mod mail;
+mod panel;
+mod receipts;
+mod recover;
+mod report;
+mod review;
+mod settings;
+#[cfg(all(test, feature = "test-support"))]
+mod tests;
+mod views;
