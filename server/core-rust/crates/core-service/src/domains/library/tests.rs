@@ -326,6 +326,31 @@ impl MemoryWrite<PgWrite> for Memory {
         // Fixture membership changes use the same workspace workflow lock.
         Box::pin(async move { tx.lock_workflow().await })
     }
+    fn delete_book_pages<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        book: &'a str,
+        members: &'a [(&'a str, i64)],
+        _: &'a str,
+        _: i64,
+    ) -> Reply<'a, ()> {
+        Box::pin(async move {
+            tx.lock_workflow().await?;
+            let mut docs = self.0.lock().unwrap();
+            let actual = docs
+                .iter()
+                .filter(|(id, _)| id == book)
+                .map(|(_, p)| (p.id.as_str(), p.version))
+                .collect::<HashMap<_, _>>();
+            if actual.len() != members.len()
+                || members.iter().any(|(k, v)| actual.get(k) != Some(v))
+            {
+                return Err(CoreError::Conflict);
+            }
+            docs.retain(|(id, _)| id != book);
+            Ok(())
+        })
+    }
     fn automatic_body<'a>(
         &'a self,
         _: &'a mut PgWrite,

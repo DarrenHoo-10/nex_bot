@@ -886,3 +886,86 @@ async fn mark_seen_takes_workflow_first() {
         tx.lock_workflow().await.unwrap();
     }).await;
 }
+
+#[tokio::test]
+async fn legacy_reading_missing_catalog() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,status text,book_id text,title text,summary text,access_level text,PRIMARY KEY(wid,id));
+          CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
+          SELECT control.protect('app.memory_documents'),control.guard('app.memory_documents');
+          SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
+          SELECT control.attach_library_sources();
+          SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.memory_documents VALUES(app.current_wid(),'old','active',NULL,'legacy','','L1');
+          INSERT INTO app.memory_content VALUES(app.current_wid(),'old','sample');").await;
+        let p=Page{id:"old".into(),content:"sample".into(),title:"legacy".into(),version:1,..Default::default()};
+        let b=Book{id:"old".into(),legacy:true,scope:"workspace".into(),pages:vec![p.clone()],..Default::default()};
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        tx.library_cache_pages(&b,&[p]).await.unwrap();
+        let chapter:String=sqlx::query_scalar("SELECT meta#>>'{chapters,0,id}' FROM app.library_page_catalog").fetch_one(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved) VALUES(app.current_wid(),$1,'legacy',true)").bind(&chapter).execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET title='new title'").await;
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_page_catalog").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(n,0);
+        let binding:String=sqlx::query_scalar("SELECT source_ref FROM app.library_reading WHERE chapter_id=$1").bind(&chapter).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(binding,"document:old");
+        db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET status='deleted',title='[已遗忘]',summary=''; UPDATE app.memory_content SET content=''").await;
+        let state:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.library_reading WHERE chapter_id=$1),(SELECT count(*) FROM app.library_page_catalog),(SELECT count(*) FROM app.library_work)").bind(&chapter).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,(0,0,0));
+    }).await;
+}
+
+#[tokio::test]
+async fn saved_note_after_forget() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE app.workspace_memories(wid uuid,id text,status text,PRIMARY KEY(wid,id));
+          SELECT control.protect('app.workspace_memories'),control.guard('app.workspace_memories');
+          SELECT control.attach_library_sources();
+          SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.workspace_memories VALUES(app.current_wid(),'n1','active');
+          INSERT INTO app.library_reading(wid,chapter_id,book_id,saved) VALUES(app.current_wid(),'note:n1','memory',true);
+          DELETE FROM app.workspace_memories WHERE id='n1';").await;
+        let state:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.library_reading WHERE chapter_id='note:n1'),(SELECT count(*) FROM app.library_work)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,(0,0));
+    }).await;
+}
+
+#[tokio::test]
+async fn book_delete_projection_only_10000() {
+    isolated(|db| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let start = std::time::Instant::now();
+        let ids = (0..10000).map(|i| format!("doc-{i}")).collect::<Vec<_>>();
+        tx.library_forget_pages(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        eprintln!(
+            "D26 set-based 10000 page projection cleanup {:?}",
+            start.elapsed()
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    })
+    .await;
+}

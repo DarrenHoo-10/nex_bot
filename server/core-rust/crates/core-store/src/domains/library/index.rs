@@ -119,8 +119,60 @@ impl PgWrite {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807 FOR UPDATE)")
             .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
     }
+    /// Retire a locked set in a constant number of statements. Each
+    /// source may have no chunks, no catalog or an old chapter ID.
+    pub async fn library_forget_pages(&mut self, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.lock_workflow().await?;
+        let w = self.context().wid();
+        for sql in [
+            "DELETE FROM app.library_reading r USING unnest($2::text[]) k
+             WHERE r.wid=$1 AND r.source_ref='document:'||k",
+            r#"DELETE FROM app.library_reading r WHERE r.wid=$1 AND r.chapter_id IN (
+                SELECT c->>'id' FROM app.library_page_catalog p JOIN unnest($2::text[]) k ON p.document_id=k,
+                    LATERAL jsonb_array_elements(p.meta->'chapters') c WHERE p.wid=$1
+                UNION ALL SELECT 'document:'||k FROM unnest($2::text[]) k
+                UNION ALL SELECT left(encode(sha256(convert_to(
+                  '["wiki-page",'||to_json(p.book_id)::text||','||to_json(p.document_id)::text||']','UTF8')),'hex'),32)
+                  FROM app.library_page_catalog p JOIN unnest($2::text[]) k ON p.document_id=k WHERE p.wid=$1
+             )"#,
+            "DELETE FROM app.matter_pages WHERE wid=$1 AND document_id=ANY($2)",
+            "DELETE FROM app.kb_links WHERE wid=$1 AND (from_document_id=ANY($2) OR to_document_id=ANY($2))",
+            "DELETE FROM app.library_work WHERE wid=$1 AND kind IN ('document','backfill') AND ref=ANY($2)",
+        ] {
+            sqlx::query(sql)
+                .bind(w)
+                .bind(ids)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        self.drop_library_projections(ids).await
+    }
+    async fn drop_library_projections(&mut self, ids: &[&str]) -> Result<()> {
+        for sql in [
+            "DELETE FROM app.library_drafts d USING app.library_inputs i,unnest($2::text[]) k WHERE d.wid=$1 AND i.wid=$1 AND d.chapter_id=i.chapter_id AND i.source='document:'||k",
+            "DELETE FROM app.library_command_results r USING app.library_command_refs x WHERE r.wid=$1 AND x.wid=$1 AND r.receipt=x.receipt AND x.document_id=ANY($2)",
+            "DELETE FROM app.library_page_catalog WHERE wid=$1 AND document_id=ANY($2)",
+            "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=ANY($2)",
+            "DELETE FROM app.matter_vectors WHERE wid=$1 AND document_id=ANY($2)",
+        ] {
+            sqlx::query(sql)
+                .bind(self.context().wid())
+                .bind(ids)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
     /// D27 can call this even before its migration has attached source triggers.
     pub async fn library_invalidate(&mut self, id: &str, deleted: bool) -> Result<()> {
+        if deleted {
+            return self.library_forget_pages(&[id]).await;
+        }
         let wid = self.context().wid();
         sqlx::query("DELETE FROM app.library_work WHERE wid=$1 AND kind='backfill' AND ref=$2")
             .bind(wid)
@@ -128,35 +180,9 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        if deleted {
-            sqlx::query("SELECT app.library_forget_document($1,$2,(SELECT book_id FROM app.library_page_catalog WHERE wid=$1 AND document_id=$2))")
-                .bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
-        }
-        for sql in [
-            "DELETE FROM app.library_drafts d USING app.library_inputs i WHERE d.wid=$1 AND i.wid=$1 AND d.chapter_id=i.chapter_id AND i.source='document:'||$2",
-            "DELETE FROM app.library_command_results r USING app.library_command_refs x WHERE r.wid=$1 AND x.wid=$1 AND r.receipt=x.receipt AND x.document_id=$2",
-            "DELETE FROM app.library_page_catalog WHERE wid=$1 AND document_id=$2",
-            "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=$2",
-            "DELETE FROM app.matter_vectors WHERE wid=$1 AND document_id=$2",
-        ] {
-            sqlx::query(sql)
-                .bind(wid)
-                .bind(id)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-        }
-        if deleted {
-            sqlx::query("DELETE FROM app.library_work WHERE wid=$1 AND ref=$2 AND kind='document'")
-                .bind(wid)
-                .bind(id)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-        } else {
-            sqlx::query("INSERT INTO app.library_work(wid,kind,ref) VALUES($1,'document',$2) ON CONFLICT(wid,kind,ref) DO UPDATE SET ticket=excluded.ticket,due_at=0,failures=0").bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
-            self.notify_on_commit("library.index")
-        }
+        self.drop_library_projections(&[id]).await?;
+        sqlx::query("INSERT INTO app.library_work(wid,kind,ref) VALUES($1,'document',$2) ON CONFLICT(wid,kind,ref) DO UPDATE SET ticket=excluded.ticket,due_at=0,failures=0").bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
+        self.notify_on_commit("library.index");
         Ok(())
     }
     pub async fn library_chunks(&mut self, page: &Page) -> Result<()> {

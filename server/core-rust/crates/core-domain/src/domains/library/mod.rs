@@ -160,6 +160,18 @@ pub trait MemoryWrite<T>: Sources<T> {
         whole_book: bool,
     ) -> Reply<'a, ()>;
 
+    /// Whole-book removal. Lock the parent and check the exact set of
+    /// active (id,version) pairs, ownership and pending privacy reviews
+    /// before a set-based update. No body may be required from a header.
+    fn delete_book_pages<'a>(
+        &'a self,
+        tx: &'a mut T,
+        book: &'a str,
+        members: &'a [(&'a str, i64)],
+        actor: &'a str,
+        now: i64,
+    ) -> Reply<'a, ()>;
+
     /// Called only for a live manually edited matter in this write transaction.
     fn automatic_body<'a>(
         &'a self,

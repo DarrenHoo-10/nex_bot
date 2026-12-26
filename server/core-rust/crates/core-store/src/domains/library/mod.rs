@@ -169,7 +169,7 @@ impl<M: Send> PgTx<M> {
         });
         let mut cursor = None::<String>;
         loop {
-            let rows=sqlx::query_as::<_,(String,String)>("SELECT chapter_id,(to_jsonb(r)-'wid')::text FROM app.library_reading r WHERE wid=$1 AND ($2::text IS NULL OR chapter_id>$2) ORDER BY chapter_id LIMIT 512").bind(wid).bind(&cursor).fetch_all(self.connection()).await.map_err(db_error)?;
+            let rows=sqlx::query_as::<_,(String,String)>("SELECT chapter_id,(to_jsonb(r)-'wid'-'source_ref')::text FROM app.library_reading r WHERE wid=$1 AND ($2::text IS NULL OR chapter_id>$2) ORDER BY chapter_id LIMIT 512").bind(wid).bind(&cursor).fetch_all(self.connection()).await.map_err(db_error)?;
             let done = rows.len() < 512;
             for (id, row) in rows {
                 cursor = Some(id.clone());
@@ -249,6 +249,18 @@ impl PgWrite {
     }
     pub async fn library_reading(&mut self, s: &Shelf, body: &Value, now: i64) -> Result<Value> {
         let wid = self.context().wid();
+        let sources = s
+            .chapters
+            .iter()
+            .map(|chapter| (chapter.id.as_str(), &chapter.material["item"]["id"]))
+            .collect::<HashMap<_, _>>();
+        let source = |chapter: &Value| {
+            chapter["readingSource"]
+                .as_str()
+                .or_else(|| sources.get(string(&chapter["id"])).and_then(|v| v.as_str()))
+                .filter(|v| v.starts_with("document:") || v.starts_with("note:"))
+                .map(str::to_owned)
+        };
         if let Some(rev) = body.get("initialize") {
             if s.shelf["needsBaseline"] != true {
                 return Ok(json!({"ok":true}));
@@ -259,13 +271,13 @@ impl PgWrite {
             let mut rows = vec![];
             for v in &s.views {
                 for c in array(&v["book"]["chapters"]) {
-                    rows.push(json!({"chapter":c["id"],"book":v["book"]["id"],"revision":c["revision"],"blocks":block_ids(c)}))
+                    rows.push(json!({"chapter":c["id"],"book":v["book"]["id"],"revision":c["revision"],"blocks":block_ids(c),"source":source(c)}))
                 }
             }
             for batch in rows.chunks(256) {
-                sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks)
-                 SELECT $1,chapter,book,false,revision,blocks FROM jsonb_to_recordset($2::jsonb) AS r(chapter text,book text,revision text,blocks text)
-                 ON CONFLICT(wid,chapter_id) DO UPDATE SET seen_revision=excluded.seen_revision,seen_blocks=excluded.seen_blocks")
+                sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,source_ref)
+                 SELECT $1,chapter,book,false,revision,blocks,source FROM jsonb_to_recordset($2::jsonb) AS r(chapter text,book text,revision text,blocks text,source text)
+                 ON CONFLICT(wid,chapter_id) DO UPDATE SET seen_revision=excluded.seen_revision,seen_blocks=excluded.seen_blocks,source_ref=coalesce(excluded.source_ref,library_reading.source_ref)")
                  .bind(wid).bind(json!(batch)).execute(self.connection()).await.map_err(db_error)?;
             }
             sqlx::query("UPDATE app.library_settings SET initialized=true WHERE wid=$1")
@@ -276,10 +288,10 @@ impl PgWrite {
         } else {
             let c = s.reading(body)?;
             let position = &body["position"];
-            sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at)
-             VALUES($1,$2,$3,coalesce($4,false),$5,$6,$7,$8,$9)
-             ON CONFLICT(wid,chapter_id) DO UPDATE SET book_id=$3,saved=coalesce($4,library_reading.saved),seen_revision=coalesce($5,library_reading.seen_revision),seen_blocks=coalesce($6,library_reading.seen_blocks),position_block=coalesce($7,library_reading.position_block),position_offset=coalesce($8,library_reading.position_offset),opened_at=coalesce($9,library_reading.opened_at)")
-                .bind(wid).bind(string(&c["id"])).bind(string(&body["bookId"])).bind(body["saved"].as_bool()).bind((body["seen"]==true).then(||string(&c["revision"]))).bind((body["seen"]==true).then(||block_ids(c))).bind(position["blockId"].as_str()).bind(position["offset"].as_f64()).bind(position.is_object().then_some(now)).execute(self.connection()).await.map_err(db_error)?;
+            sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at,source_ref)
+             VALUES($1,$2,$3,coalesce($4,false),$5,$6,$7,$8,$9,$10)
+             ON CONFLICT(wid,chapter_id) DO UPDATE SET source_ref=coalesce($10,library_reading.source_ref),book_id=$3,saved=coalesce($4,library_reading.saved),seen_revision=coalesce($5,library_reading.seen_revision),seen_blocks=coalesce($6,library_reading.seen_blocks),position_block=coalesce($7,library_reading.position_block),position_offset=coalesce($8,library_reading.position_offset),opened_at=coalesce($9,library_reading.opened_at)")
+                .bind(wid).bind(string(&c["id"])).bind(string(&body["bookId"])).bind(body["saved"].as_bool()).bind((body["seen"]==true).then(||string(&c["revision"]))).bind((body["seen"]==true).then(||block_ids(c))).bind(position["blockId"].as_str()).bind(position["offset"].as_f64()).bind(position.is_object().then_some(now)).bind(source(c)).execute(self.connection()).await.map_err(db_error)?;
         }
         Ok(json!({"ok":true}))
     }
@@ -316,9 +328,9 @@ impl PgWrite {
         let revision = page.map(|(_, c)| string(&c["revision"]));
         let blocks = page.map(|(_, c)| block_ids(c));
         if let Some(saved) = save {
-            sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks) VALUES($1,$2,$3,$4,$5,$6)
-             ON CONFLICT(wid,chapter_id) DO UPDATE SET saved=$4,seen_revision=coalesce($5,library_reading.seen_revision),seen_blocks=coalesce($6,library_reading.seen_blocks)")
-                .bind(wid).bind(chapter).bind(page.map_or("memory",|(b,_)|string(b))).bind(saved).bind(revision).bind(blocks).execute(self.connection()).await.map_err(db_error)?;
+            sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,source_ref) VALUES($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT(wid,chapter_id) DO UPDATE SET source_ref=coalesce($7,library_reading.source_ref),saved=$4,seen_revision=coalesce($5,library_reading.seen_revision),seen_blocks=coalesce($6,library_reading.seen_blocks)")
+                .bind(wid).bind(chapter).bind(page.map_or("memory",|(b,_)|string(b))).bind(saved).bind(revision).bind(blocks).bind(id.as_str().filter(|s|s.starts_with("note:")||s.starts_with("document:"))).execute(self.connection()).await.map_err(db_error)?;
         } else {
             sqlx::query("UPDATE app.library_reading SET seen_revision=$3,seen_blocks=$4 WHERE wid=$1 AND chapter_id=$2 AND seen_revision IS DISTINCT FROM $3").bind(wid).bind(chapter).bind(revision).bind(blocks).execute(self.connection()).await.map_err(db_error)?;
         }

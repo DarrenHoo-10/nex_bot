@@ -396,3 +396,50 @@ async fn new_member_during_group_wait() {
         assert_eq!(new_book,"atlas-copy");
     }).await;
 }
+
+#[tokio::test]
+async fn whole_book_delete_checks_members_before_removing_ten_thousand_projections() {
+    isolated(|db| async move {
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+            VALUES(app.current_wid(),'atlas','w','local-owner','atlas','合成书','','workspace','active',1,1,1);
+            INSERT INTO app.library_work(wid,kind,ref) SELECT app.current_wid(),'document','doc-'||n FROM generate_series(0,10000)n;
+            INSERT INTO app.library_page_catalog SELECT app.current_wid(),'doc-'||n,'atlas','workspace',1,'{}' FROM generate_series(0,9999)n;
+            INSERT INTO app.matter_vectors SELECT app.current_wid(),'doc-'||n,0,'demo',1,decode('0000803f','hex'),'a' FROM generate_series(0,10000)n;
+            INSERT INTO app.document_chunks SELECT app.current_wid(),'doc-'||n,0,'',1,1,'test','a',1 FROM generate_series(0,9999)n").await;
+        let m=Memory::default();
+        m.0.lock().unwrap().extend((0..10000).map(|i|("atlas".into(),Page {
+            id:format!("doc-{i}"),version:1,slug:format!("page-{i}"),..Default::default()
+        })));
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let inv=tx.library_projects(&m).await.unwrap();
+        assert_eq!(inv.books[0].pages.len(),10000);
+        tx.commit().await.unwrap();
+        let body=json!({"book":"atlas","targetKind":"book","expectedVersion":1});
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        m.0.lock().unwrap()[10].1.version+=1;
+        assert!(matches!(tx.library_edit(&inv,&m,Edit{op:"delete",body:&body,actor:"owner",at:100}).await, Err(CoreError::Conflict)));
+        drop(tx);
+        assert_eq!(m.0.lock().unwrap().len(),10000);
+        m.0.lock().unwrap()[10].1.version-=1;
+        let start=std::time::Instant::now();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let deleted=tx.library_edit(&inv,&m,Edit{op:"delete",body:&body,actor:"owner",at:100}).await.unwrap();
+        assert_eq!(deleted.http["count"],10000);
+        tx.commit().await.unwrap();
+        let elapsed=start.elapsed();
+        eprintln!("D26 10000 locked headers with populated projections commit={elapsed:?}");
+        assert!(elapsed<std::time::Duration::from_secs(2));
+        let result:(String,i64,i64,i64,i64)=sqlx::query_as("SELECT status,
+           (SELECT count(*) FROM app.library_work),(SELECT count(*) FROM app.library_page_catalog),
+           (SELECT count(*) FROM app.matter_vectors),(SELECT count(*) FROM app.document_chunks)
+           FROM app.kb_books WHERE id='atlas'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(result,("deleted".into(),1,0,1,0));
+    }).await;
+}

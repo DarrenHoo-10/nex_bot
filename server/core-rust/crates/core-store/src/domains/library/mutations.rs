@@ -194,12 +194,21 @@ impl PgWrite {
                 check_version(body, b.pages[i].version, "page")?;
                 vec![b.pages.remove(i)]
             };
-            for page in &removed {
+            if whole {
+                let members = removed
+                    .iter()
+                    .map(|p| (p.id.as_str(), p.version))
+                    .collect::<Vec<_>>();
                 memory
-                    .change(self, Change::Delete { page }, actor, at)
+                    .delete_book_pages(self, &b.id, &members, actor, at)
                     .await?;
-                self.library_invalidate(&page.id, true).await?;
+            } else {
+                memory
+                    .change(self, Change::Delete { page: &removed[0] }, actor, at)
+                    .await?;
             }
+            let ids = removed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>();
+            self.library_forget_pages(&ids).await?;
             if b.index_document_id
                 .as_ref()
                 .is_none_or(|id| removed.iter().any(|p| &p.id == id))
