@@ -72,6 +72,19 @@ struct Adapter {
     merges: AtomicUsize,
 }
 impl Reader<PgWrite> for Adapter {
+    fn context<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
+        Box::pin(async move {
+            Ok(ToolContext {
+                private: true,
+                from_external_bot: task == "external",
+                external: false,
+                topic: None,
+                job: task.starts_with("t:"),
+                session: "s".into(),
+            })
+        })
+    }
+
     fn worker_tasks<'a>(&'a self, _: &'a mut PgWrite) -> Pending<'a, Vec<String>> {
         Box::pin(async { Ok(vec!["t:external".into()]) })
     }
@@ -194,18 +207,6 @@ impl Runtime<PgWrite> for Adapter {
                     forwarded: false,
                 }],
                 hint: "".into(),
-            })
-        })
-    }
-    fn context<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
-        Box::pin(async move {
-            Ok(ToolContext {
-                private: true,
-                from_external_bot: task == "external",
-                external: false,
-                topic: None,
-                job: task.starts_with("t:"),
-                session: "s".into(),
             })
         })
     }
@@ -369,3 +370,6 @@ async fn recovery_waits_for_workflow_owner_and_can_enter_other_domains() {
 
 #[path = "review_tests.rs"]
 mod review_tests;
+
+#[path = "forget_tests.rs"]
+mod forget_tests;

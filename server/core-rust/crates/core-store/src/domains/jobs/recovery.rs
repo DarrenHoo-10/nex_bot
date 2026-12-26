@@ -70,6 +70,7 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         more |= tasks.len() == 32;
+        let mut masks = None;
         for task in tasks {
             self.begin_workflow_item().await?;
             let outcome=async{
@@ -77,7 +78,7 @@ impl PgWrite {
                     JOIN app.bots b ON b.wid=j.wid AND b.id=j.bot_id AND b.status<>'deleted'
                     WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NOT NULL AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id))")
                     .bind(wid).bind(&task).fetch_one(self.connection()).await.map_err(db_error)?;
-                if live && port.context(self,&task).await?.job {self.settle_job(port,key,&task).await?;}
+                if live && port.context(self,&task).await?.job {self.settle_job_in_batch(port,key,&task,&mut masks).await?;}
                 sqlx::query("DELETE FROM app.job_pending WHERE wid=$1 AND task_id=$2").bind(wid).bind(&task).execute(self.connection()).await.map_err(db_error)?;
                 Ok(())
             }.await;

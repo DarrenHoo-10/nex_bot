@@ -46,10 +46,20 @@ impl PgWrite {
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT DO NOTHING")
             .bind(self.context().wid()).bind(rid).bind(kind).bind(target).bind(if kind=="bot"{r["conversation_id"].as_str()}else{None})
             .bind(content).bind(session).bind(format!("secret-{action}:{rid}")).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        if kind == "cli" {
+            // Give the same waiting session 30 s to acknowledge. A dropped
+            // process or a missing ACK must never suppress the wake forever.
+            sqlx::query("UPDATE app.vault_wakeups SET next_at=$3+30000::bigint
+                WHERE wid=$1 AND request_id=$2 AND status='pending' AND EXISTS(
+                    SELECT FROM app.vault_cli_receipts WHERE wid=$1 AND target=$2 AND session_key=$4 AND wait_until>$3)")
+                .bind(self.context().wid()).bind(rid).bind(now).bind(target).execute(self.connection()).await.map_err(db_error)?;
+            self.notify_on_commit("vault.cli");
+        }
         self.notify_on_commit("vault.wake");
         Ok(())
     }
     pub async fn expedite_vault_wakeups(&mut self) -> Result<()> {
+        self.lock_workflow().await?;
         sqlx::query("UPDATE app.vault_wakeups SET next_at=floor(extract(epoch FROM clock_timestamp())*1000)
             WHERE wid=$1 AND status='pending' AND target_kind='bot' AND next_at>extract(epoch FROM clock_timestamp())*1000")
             .bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;

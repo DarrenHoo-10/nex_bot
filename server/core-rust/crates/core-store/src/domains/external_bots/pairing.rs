@@ -57,30 +57,7 @@ impl PgWrite {
                 let url = format!("{}/connect/{p}.md", svc.origin.trim_end_matches('/'));
                 json!({"platform":p,"code":code,"connectUrl":url,"instruction":format!("按 {url} 接入我的 NexBot，配对码 {code}"),"expiresAt":expires})
             }
-            PairStatus => {
-                let code = code_hash(&data["code"]).ok_or_else(|| error(404, "配对码无效"))?;
-                let r:Value=sqlx::query_scalar("SELECT to_jsonb(c) FROM app.external_bot_pairing_codes c WHERE wid=$1 AND code_hash=$2").bind(wid).bind(code).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"配对码不存在"))?;
-                let mut v = json!({"code":data["code"],"platform":r["platform"],"status":if r["status"]=="paired"{"paired"}else if num(&r,"expires_at")?<=now{"expired"}else{"pending"},"expiresAt":r["expires_at"]});
-                if v["status"] == "paired"
-                    && let Some(bot) = r["paired_bot_id"].as_str()
-                {
-                    v["botId"] = json!(bot);
-                    let ext = self.ext_row(bot).await?.unwrap_or(Value::Null);
-                    if ext.is_object() {
-                        v["botName"] = ext["bot_name"].clone();
-                        v["wakeStatus"] = ext["wake_status"].clone()
-                    }
-                    for (k, f) in [
-                        ("linkedDeviceId", "linked_device_id"),
-                        ("wakeError", "wake_error"),
-                        ("signalLastSeenAt", "signal_last_seen_at"),
-                        ("checkinEveryMinutes", "checkin_every_minutes"),
-                    ] {
-                        v[k] = ext[f].clone()
-                    }
-                }
-                v
-            }
+            PairStatus => self.pair_status(data).await?,
             Remove => {
                 let b = text(&data["botId"], 100)?;
                 if self.ext_row(b).await?.is_none() {
@@ -228,9 +205,7 @@ impl PgWrite {
         let wid = self.context().wid();
         let now = self.external_now().await?;
         Ok(Response::Json(match op {
-            Me => {
-                json!({"botId":bot,"name":r["bot_name"],"platform":r["platform"],"intro":r["intro"],"linkedDeviceId":r["linked_device_id"],"wakeStatus":r["wake_status"],"checkinEveryMinutes":r["checkin_every_minutes"],"signalLastSeenAt":r["signal_last_seen_at"]})
-            }
+            Me => profile(r)?,
             UpdateMe => {
                 let name = if let Some(n) = v.get("name") {
                     let n = text(n, 80)?;
@@ -297,4 +272,42 @@ impl PgWrite {
             _ => return Err(CoreError::Forbidden),
         }))
     }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn pair_status(&mut self, data: &Value) -> Result<Value> {
+        owner(self, "无权查看外部 Bot 状态")?;
+        let wid = self.context().wid();
+        let now = self.external_now().await?;
+        let code = code_hash(&data["code"]).ok_or_else(|| error(404, "配对码无效"))?;
+        let r:Value=sqlx::query_scalar("SELECT to_jsonb(c) FROM app.external_bot_pairing_codes c WHERE wid=$1 AND code_hash=$2").bind(wid).bind(code).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"配对码不存在"))?;
+        let mut v = json!({"code":data["code"],"platform":r["platform"],"status":if r["status"]=="paired"{"paired"}else if num(&r,"expires_at")?<=now{"expired"}else{"pending"},"expiresAt":r["expires_at"]});
+        if v["status"] == "paired"
+            && let Some(bot) = r["paired_bot_id"].as_str()
+        {
+            v["botId"] = json!(bot);
+            let ext = self.external_snapshot(bot).await?.unwrap_or(Value::Null);
+            if ext.is_object() {
+                v["botName"] = ext["bot_name"].clone();
+                v["wakeStatus"] = ext["wake_status"].clone()
+            }
+            for (k, f) in [
+                ("linkedDeviceId", "linked_device_id"),
+                ("wakeError", "wake_error"),
+                ("signalLastSeenAt", "signal_last_seen_at"),
+                ("checkinEveryMinutes", "checkin_every_minutes"),
+            ] {
+                v[k] = ext[f].clone()
+            }
+        }
+
+        Ok(v)
+    }
+}
+
+pub(super) fn profile(r: &Value) -> Result<Value> {
+    let bot = get(r, "bot_id")?;
+    Ok(
+        json!({"botId":bot,"name":r["bot_name"],"platform":r["platform"],"intro":r["intro"],"linkedDeviceId":r["linked_device_id"],"wakeStatus":r["wake_status"],"checkinEveryMinutes":r["checkin_every_minutes"],"signalLastSeenAt":r["signal_last_seen_at"]}),
+    )
 }

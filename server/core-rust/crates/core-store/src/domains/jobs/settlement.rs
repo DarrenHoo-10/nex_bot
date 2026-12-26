@@ -47,6 +47,15 @@ impl PgWrite {
         key: &VaultKey,
         task: &str,
     ) -> Result<()> {
+        self.settle_job_in_batch(port, key, task, &mut None).await
+    }
+    pub(super) async fn settle_job_in_batch(
+        &mut self,
+        port: &dyn Runtime<Self>,
+        key: &VaultKey,
+        task: &str,
+        cache: &mut Option<core_domain::domains::vault::Masks>,
+    ) -> Result<()> {
         let now = self.job_lock().await?;
         let wid = self.context().wid();
         // Completion of a non-job task can release a split's busy parent.
@@ -91,8 +100,11 @@ impl PgWrite {
             let detail = port
                 .auto_detail(self, task, failed.then_some(summary.as_str()))
                 .await?;
-            let masks = self.vault_masks(key).await?;
-            let report = json!({"state":if failed{"failed"}else{"ready"},"summary":clip(&masks.redact(&summary),600),"detail":clip(&self.vault_redact(key,&detail).await?,6000)});
+            let masks = match cache {
+                Some(m) => m,
+                None => cache.insert(self.vault_masks(key).await?),
+            };
+            let report = json!({"state":if failed{"failed"}else{"ready"},"summary":clip(&masks.redact(&summary),600),"detail":clip(&masks.redact(&detail),6000)});
             self.record_job_report(&id, task, &report, true, now)
                 .await?;
         }

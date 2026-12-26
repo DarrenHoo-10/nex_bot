@@ -9,7 +9,7 @@ use axum::{
 };
 use core_domain::{
     CoreError, Result,
-    access::{Principal, WorkspaceContext, WriteFence},
+    access::{Principal, WorkspaceContext},
     domains::{
         external_bots::{
             self as ext,
@@ -18,6 +18,7 @@ use core_domain::{
         },
         vault::VaultKey,
     },
+    ports::Call,
 };
 use core_store::{
     Store, WriteTx,
@@ -42,7 +43,7 @@ pub use routes::ROUTES;
 pub use worker::JOBS;
 pub struct External {
     pub port: Box<dyn Runtime<PgWrite>>,
-    pub reader: Box<dyn MailReader<PgRead>>,
+    pub reader: Box<dyn ExternalReader<PgRead>>,
     pub transport: Box<dyn net::Transport>,
     pub origin: String,
     pub groups: Option<Arc<crate::domains::groups::Groups>>,
@@ -59,8 +60,9 @@ impl External {
     }
 }
 type Queue = HashMap<(Uuid, String), VecDeque<Arc<Notify>>>;
+type Presence = HashMap<(Uuid, String, bool), (String, i64)>;
 #[derive(Default)]
-pub struct Signals(Mutex<Queue>);
+pub struct Signals(Mutex<Queue>, Mutex<Presence>);
 struct Slot<'a>(&'a Signals, (Uuid, String), Arc<Notify>);
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
@@ -75,6 +77,34 @@ impl Drop for Slot<'_> {
     }
 }
 impl Signals {
+    // GET handlers never open a writer just to persist presence. The sweep
+    // coalesces timestamps and checks the same credential before publishing.
+    fn seen(&self, ctx: &WorkspaceContext, hash: &str, signal: bool) {
+        if let Principal::ExternalBot(bot) = ctx.principal()
+            && let Ok(mut seen) = self.1.lock()
+        {
+            let key = (ctx.wid(), bot.clone(), signal);
+            if seen.len() < 4096 || seen.contains_key(&key) {
+                seen.insert(
+                    key,
+                    (hash.to_owned(), core_domain::domains::sync_push::now_ms()),
+                );
+            }
+        }
+    }
+    fn take_seen(&self, wid: Uuid) -> Vec<(String, bool, String, i64)> {
+        let mut rows = vec![];
+        if let Ok(mut seen) = self.1.lock() {
+            seen.retain(|(w, bot, signal), (hash, at)| {
+                if *w != wid || rows.len() >= 64 {
+                    return true;
+                }
+                rows.push((bot.clone(), *signal, hash.clone(), *at));
+                false
+            });
+        }
+        rows
+    }
     fn enter(&self, key: (Uuid, String)) -> Result<Slot<'_>> {
         let mut map = self.0.lock().map_err(|_| CoreError::Internal)?;
         let q = map.entry(key.clone()).or_default();
@@ -91,21 +121,29 @@ impl Signals {
 struct Run<'a> {
     state: &'a AppState,
     ctx: &'a WorkspaceContext,
-    fence: &'a WriteFence,
+    call: &'a Call,
+    external: &'a External,
     svc: Services<'a>,
 }
 impl Run<'_> {
     async fn write(&self) -> Result<PgWrite> {
-        self.state.store()?.write(self.ctx, self.fence).await
+        let store = self.state.store()?;
+        let f = self.ctx.claim(store, self.call).await?;
+        store.write(self.ctx, &f).await
     }
     async fn signal(&self, external: &External, hash: &str, v: &Value) -> Result<Value> {
         let Principal::ExternalBot(bot) = self.ctx.principal() else {
             return Err(CoreError::Forbidden);
         };
         let mut rx = self.state.store()?.subscribe();
-        let mut tx = self.write().await?;
-        let first = tx.external_signal(&self.svc, hash, false).await?;
-        tx.commit().await?;
+        let first = self
+            .state
+            .store()?
+            .read(self.ctx)
+            .await?
+            .external_signal_read(&*external.reader, hash)
+            .await?;
+        external.signals.seen(self.ctx, hash, true);
         let wait = clamp(&v["wait"], 0, 0, 25);
         let after = v["after"]
             .as_str()
@@ -124,13 +162,19 @@ impl Run<'_> {
             _=sleep(Duration::from_secs(1))=>false,
             notice=rx.recv()=>{if notice.is_ok_and(|n|n.topic!=SIGNAL){continue}false}
             };
-            let latest = self
-                .state
-                .store()?
-                .read(self.ctx)
-                .await?
-                .external_signal_read(&*external.reader, hash)
-                .await?;
+            let latest = match async {
+                self.state
+                    .store()?
+                    .read(self.ctx)
+                    .await?
+                    .external_signal_read(&*external.reader, hash)
+                    .await
+            }
+            .await
+            {
+                Err(CoreError::Busy) if !end && Instant::now() < until => continue,
+                result => result?,
+            };
             if end || latest != first || Instant::now() >= until {
                 return Ok(latest);
             }
@@ -148,25 +192,40 @@ impl Run<'_> {
                 return Err(CoreError::Timeout);
             }
             tokio::select! {_=self.state.shutdown.cancelled()=>return Err(CoreError::StaleFence),_=sleep(Duration::from_millis(125))=>{}}
-            let mut tx = self.write().await?;
-            reply = if r.op == Op::Fetch {
-                match tx
-                    .external_fetch_result(&self.svc, &ticket, auth.ok_or(CoreError::Forbidden)?)
+            let poll = async {
+                let mut tx = self.state.store()?.read(self.ctx).await?;
+                Ok::<_, CoreError>(if r.op == Op::Fetch {
+                    match tx
+                        .external_fetch_result(
+                            &self.svc,
+                            &ticket,
+                            auth.ok_or(CoreError::Forbidden)?,
+                        )
+                        .await?
+                    {
+                        Some(v) => ext::Response::Json(v),
+                        None => ext::Response::Pending(ticket.clone()),
+                    }
+                } else if matches!(r.op, Op::SetWake | Op::Wake | Op::DeviceWake) {
+                    match tx.wake_result(&ticket, auth).await? {
+                        Some(v) => ext::Response::Json(v),
+                        None => ext::Response::Pending(ticket.clone()),
+                    }
+                } else {
+                    tx.external_pending(
+                        &*self.external.reader,
+                        auth.ok_or(CoreError::Forbidden)?,
+                        r,
+                        &ticket,
+                    )
                     .await?
-                {
-                    Some(v) => ext::Response::Json(v),
-                    None => ext::Response::Pending(ticket),
-                }
-            } else if matches!(r.op, Op::SetWake | Op::Wake | Op::DeviceWake) {
-                match tx.wake_result(&ticket, auth).await? {
-                    Some(v) => ext::Response::Json(v),
-                    None => ext::Response::Pending(ticket),
-                }
-            } else {
-                tx.external_pending(&self.svc, auth.ok_or(CoreError::Forbidden)?, r, &ticket)
-                    .await?
-            };
-            tx.commit().await?;
+                })
+            }
+            .await;
+            reply = match poll {
+                Err(CoreError::Busy) => ext::Response::Pending(ticket),
+                other => other?,
+            }
         }
         if let ext::Response::Json(ref mut v) = reply {
             if r.op == Op::Peer
@@ -176,11 +235,22 @@ impl Run<'_> {
                 let until = Instant::now()
                     + Duration::from_secs(clamp(&r.data["waitSec"], 0, 0, 45) as u64);
                 while Instant::now() < until {
-                    let mut tx = self.write().await?;
-                    let task = tx
-                        .external_task_wait(auth.ok_or(CoreError::Forbidden)?, &task)
-                        .await?;
-                    tx.commit().await?;
+                    let task = match async {
+                        self.state
+                            .store()?
+                            .read(self.ctx)
+                            .await?
+                            .external_task_wait(auth.ok_or(CoreError::Forbidden)?, &task)
+                            .await
+                    }
+                    .await
+                    {
+                        Err(CoreError::Busy) => {
+                            sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                        other => other?,
+                    };
                     if !task["endedAt"].is_null() {
                         v["status"] = task["status"].clone();
                         v["result"] = task["result"].clone();
@@ -203,19 +273,29 @@ impl Run<'_> {
                     };
                     let deadline = Instant::now() + Duration::from_millis(wait);
                     let (online, wakeable) = loop {
-                        let mut tx = self.write().await?;
-                        let (wakeable, released) = tx.external_wait_state(device, auth).await?;
+                        let poll = async {
+                            let mut tx = self.state.store()?.read(self.ctx).await?;
+                            let (wakeable, released) = tx.external_wait_state(device, auth).await?;
+                            let online = self
+                                .external
+                                .reader
+                                .device(&mut tx, device)
+                                .await?
+                                .is_some_and(|d| d.online);
+                            Ok::<_, CoreError>((online, wakeable, released))
+                        }
+                        .await;
+                        let (online, wakeable, released) = match poll {
+                            Err(CoreError::Busy) if Instant::now() < deadline => {
+                                sleep(Duration::from_millis(100)).await;
+                                continue;
+                            }
+                            other => other?,
+                        };
                         if v["detail"] == "唤醒已取消" || (released && v["ok"] == true) {
                             *v = json!({"ok":false,"detail":"唤醒已取消","online":false});
                             break (false, wakeable);
                         }
-                        let online = self
-                            .svc
-                            .port
-                            .device(&mut tx, device)
-                            .await?
-                            .is_some_and(|d| d.online);
-                        tx.commit().await?;
                         if online || v["ok"] != true || Instant::now() >= deadline {
                             break (online, wakeable);
                         }
@@ -248,6 +328,80 @@ impl Run<'_> {
         Ok(reply)
     }
     async fn execute(&self, r: &Request, hash: Option<&str>) -> Result<ext::Response> {
+        if matches!(r.op, Op::GroupUpload | Op::GroupRead | Op::GroupDownload) {
+            let groups = self
+                .external
+                .groups
+                .clone()
+                .ok_or(CoreError::MissingService)?;
+            let key = self.state.service::<VaultKey>()?;
+            let hash = hash.ok_or(CoreError::Forbidden)?;
+            if r.op == Op::GroupUpload {
+                let data = r.data.clone();
+                let file = tokio::task::spawn_blocking(move || {
+                    core_store::domains::groups::PreparedUpload::prepare(
+                        &core_store::domains::groups::Services {
+                            port: &*groups.0,
+                            key: &key,
+                        },
+                        &data,
+                    )
+                })
+                .await
+                .map_err(|_| CoreError::Internal)??;
+                let mut tx = self.write().await?;
+                let reply = tx
+                    .external_group_upload(&self.svc, hash, &r.object, file)
+                    .await?;
+                tx.commit().await?;
+                return Ok(reply);
+            }
+            let sealed = self
+                .state
+                .store()?
+                .read(self.ctx)
+                .await?
+                .external_group_file(&*groups.1, hash, r)
+                .await?;
+            let id = r.sub.clone();
+            let download = r.op == Op::GroupDownload;
+            return tokio::task::spawn_blocking(move || {
+                let value = sealed.open(&key)?;
+                let file = file_from_group(&value)?;
+                if download {
+                    return Ok(ext::Response::File(file));
+                }
+                if let Some(image) = file_read(&id, &file) {
+                    return Ok(ext::Response::Json(image));
+                }
+                let mut v = groups.0.read_file(
+                    &file.name,
+                    &file.mime,
+                    value["data"].as_str().ok_or(CoreError::Internal)?,
+                )?;
+                v["id"] = json!(id);
+                v["name"] = json!(file.name);
+                v["mime"] = json!(file.mime);
+                v["size"] = json!(file.bytes.len());
+                v["isImage"] = json!(false);
+                Ok(ext::Response::Json(v))
+            })
+            .await
+            .map_err(|_| CoreError::Internal)?;
+        }
+        if r.op.read_only() {
+            let answer = self
+                .state
+                .store()?
+                .read(self.ctx)
+                .await?
+                .external_query(&*self.external.reader, hash, r)
+                .await?;
+            if let Some(hash) = hash {
+                self.external.signals.seen(self.ctx, hash, false);
+            }
+            return self.complete(r, hash, answer).await;
+        }
         let mut tx = self.write().await?;
         let answer = match r.op {
             Op::Pair => ext::Response::Json(tx.external_pair(&self.svc, &r.data).await?),
@@ -339,7 +493,7 @@ fn auth(headers: &HeaderMap, op: Op) -> Result<Option<String>> {
 async fn handle(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
+    Required(call): Required<Call>,
     route: MatchedPath,
     method: Method,
     headers: HeaderMap,
@@ -378,7 +532,8 @@ async fn handle(
     let run = Run {
         state: &state,
         ctx: &ctx,
-        fence: &fence,
+        call: &call,
+        external: &port,
         svc: port.services(&key),
     };
     if op == Op::Signal {
@@ -414,6 +569,7 @@ async fn handle(
             Ok(Rpc::Call(tool)) => match run.execute(&tool, hash.as_deref()).await {
                 Ok(ext::Response::Json(value)) => Ok(value),
                 Ok(_) => Err(CoreError::Internal),
+                Err(CoreError::Busy) => return Err(CoreError::Busy.into()),
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),

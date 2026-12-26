@@ -98,6 +98,22 @@ impl<T> WorkflowItem<T> {
     }
 }
 impl PgWrite {
+    /// Integration assertions for callbacks whose caller already holds a
+    /// domain row. Acquiring the workflow lock inside the callback is too late.
+    pub(in crate::domains) async fn require_workflow(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let held:bool=sqlx::query_scalar("WITH key AS (SELECT hashtextextended('workflow:'||$1::uuid::text,0) AS k)
+                SELECT EXISTS(SELECT FROM pg_locks,key WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted AND mode='ExclusiveLock'
+                  AND objsubid=1 AND classid::bigint=((k>>32)&4294967295) AND objid::bigint=(k&4294967295))")
+                .bind(self.context().wid()).fetch_one(self.connection()).await.map_err(db_error)?;
+            assert!(
+                held,
+                "caller must acquire lock_workflow() before locking business rows"
+            );
+        }
+        self.lock_workflow().await
+    }
     /// Only for background batches. Commit successful siblings first, then
     /// tell the job scheduler to apply its normal backoff and warning throttle.
     pub async fn commit_workflow_batch(mut self) -> Result<()> {

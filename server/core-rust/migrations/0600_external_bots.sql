@@ -45,10 +45,16 @@ CREATE TABLE app.external_wakes (
   PRIMARY KEY(wid,id)
 );
 CREATE INDEX external_wake_cleanup ON app.external_wakes(wid,created_at);
+CREATE INDEX external_wake_pending ON app.external_wakes(wid,created_at) WHERE envelope IS NOT NULL AND result IS NULL;
+CREATE INDEX external_wake_finished ON app.external_wakes(wid,created_at) WHERE result IS NOT NULL;
+CREATE INDEX external_wake_attempt ON app.outbox(wid,payload_ref,state) WHERE kind='external.wake';
 CREATE TABLE app.external_holds (
-  wid uuid REFERENCES control.workspace, device_id text, bot_id text NOT NULL, state jsonb NOT NULL,
+  wid uuid REFERENCES control.workspace, device_id text, bot_id text NOT NULL, state jsonb NOT NULL, sweep_at bigint NOT NULL DEFAULT 0,
   PRIMARY KEY(wid,device_id), FOREIGN KEY(wid,bot_id) REFERENCES app.external_bots ON DELETE CASCADE
 );
+CREATE INDEX external_holds_due ON app.external_holds(wid,sweep_at,device_id)
+  WHERE jsonb_typeof(state->'current')='object' OR jsonb_typeof(state->'pending')='object'
+    OR state->>'unknown'='true' OR state->>'renewing'='true' OR state->>'release'='true';
 SELECT control.protect('app.external_bots');
 SELECT control.guard('app.external_bots');
 CREATE TRIGGER external_bot_state AFTER INSERT OR DELETE OR UPDATE OF intro,linked_device_id,wake_status,wake_error,last_wake_at,

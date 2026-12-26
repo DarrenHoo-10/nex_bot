@@ -185,6 +185,43 @@ impl Mail<PgWrite> for Fake {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
+impl<T: Send> ExternalReader<T> for Fake {
+    fn device<'a>(&'a self, _: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>> {
+        Box::pin(async move {
+            Ok((id == "offline").then_some(Device {
+                online: false,
+                calls: 0,
+                running: 0,
+                sessions: 0,
+            }))
+        })
+    }
+    fn group_workers<'a>(&'a self, _: &'a mut T, roots: &'a [String]) -> Pending<'a, Vec<String>> {
+        Box::pin(async move {
+            Ok(if roots.iter().any(|r| r == "lead") {
+                vec!["team-worker".into(), "ops-worker".into()]
+            } else {
+                vec![]
+            })
+        })
+    }
+    fn resource<'a>(&'a self, _: &'a mut T, r: Resource<'a>) -> Pending<'a, Output> {
+        Box::pin(async move {
+            match r.operation {
+                Op::Recall | Op::Search | Op::Rename | Op::DeleteSecret | Op::RequestSecret => {
+                    Ok(Output::Json(r.input.clone()))
+                }
+                Op::Memory | Op::EditMemory => Ok(Output::Json(
+                    json!({"scope":"workspace","sensitivity":"normal","id":r.object}),
+                )),
+                _ => Err(CoreError::Forbidden),
+            }
+        })
+    }
+    fn result<'a>(&'a self, _: &'a mut T, _: &'a Bot, _: &'a str) -> Pending<'a, Output> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
 impl Runtime<PgWrite> for Fake {
     fn directory<'a>(&'a self, _: &'a mut PgWrite, _: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::Forbidden) })
@@ -203,16 +240,6 @@ impl Runtime<PgWrite> for Fake {
     ) -> Pending<'a, Option<(String, String)>> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
-    fn device<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Option<Device>> {
-        Box::pin(async move {
-            Ok((id == "offline").then_some(Device {
-                online: false,
-                calls: 0,
-                running: 0,
-                sessions: 0,
-            }))
-        })
-    }
     fn organize<'a>(
         &'a self,
         _: &'a mut PgWrite,
@@ -221,35 +248,6 @@ impl Runtime<PgWrite> for Fake {
         _: i64,
         _: Option<&'a Value>,
     ) -> Pending<'a, Value> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn group_workers<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        roots: &'a [String],
-    ) -> Pending<'a, Vec<String>> {
-        Box::pin(async move {
-            Ok(if roots.iter().any(|r| r == "lead") {
-                vec!["team-worker".into(), "ops-worker".into()]
-            } else {
-                vec![]
-            })
-        })
-    }
-    fn resource<'a>(&'a self, _: &'a mut PgWrite, r: Resource<'a>) -> Pending<'a, Output> {
-        Box::pin(async move {
-            match r.operation {
-                Op::Recall | Op::Search | Op::Rename | Op::DeleteSecret | Op::RequestSecret => {
-                    Ok(Output::Json(r.input.clone()))
-                }
-                Op::Memory | Op::EditMemory => Ok(Output::Json(
-                    json!({"scope":"workspace","sensitivity":"normal","id":r.object}),
-                )),
-                _ => Err(CoreError::Forbidden),
-            }
-        })
-    }
-    fn result<'a>(&'a self, _: &'a mut PgWrite, _: &'a Bot, _: &'a str) -> Pending<'a, Output> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
@@ -648,7 +646,8 @@ async fn policy_failure_is_terminal_bad_envelopes_are_isolated_and_literals_bypa
         let waiting = Run {
             state: &state,
             ctx: &owner,
-            fence: &f,
+            call: &call(),
+            external: &ext,
             svc: ext.services(&key),
         };
         let r = Request {

@@ -1,4 +1,5 @@
 use super::*;
+use core_domain::domains::vault::Masks;
 type DrainCursor = (Option<String>, Option<i64>, Option<i64>, bool);
 impl PgWrite {
     pub(super) async fn public_reply(
@@ -8,7 +9,17 @@ impl PgWrite {
         source: Option<&str>,
         content: &str,
     ) -> Result<String> {
-        let content = self.vault_redact(svc.key, content).await?;
+        self.masked_reply(svc, r, source, content, &mut None).await
+    }
+    async fn masked_reply(
+        &mut self,
+        svc: &Services<'_>,
+        r: &Room,
+        source: Option<&str>,
+        content: &str,
+        cache: &mut Option<Masks>,
+    ) -> Result<String> {
+        let content = self.batch_redact(svc.key, cache, content).await?;
         let source = source.unwrap_or(&r.group);
         let target_external = !r.outsiders().is_empty();
         let source_external = if source == r.group {
@@ -28,6 +39,14 @@ impl PgWrite {
         Ok(content)
     }
     pub async fn settle_group(&mut self, svc: &Services<'_>, task: &str) -> Result<bool> {
+        self.settle_group_cached(svc, task, &mut None).await
+    }
+    async fn settle_group_cached(
+        &mut self,
+        svc: &Services<'_>,
+        task: &str,
+        cache: &mut Option<Masks>,
+    ) -> Result<bool> {
         trusted(self.context())?;
         let now = self.group_lock().await?;
         let wid = self.context().wid();
@@ -66,7 +85,7 @@ impl PgWrite {
             .bind(wid).bind(task).bind(status).bind(if status=="failed"{failure(result)}else{String::new()}).execute(self.connection()).await.map_err(db_error)?;
         if status == "done" && !result.is_empty() {
             let author = &r.member(bot).ok_or(CoreError::Forbidden)?.bot.name;
-            let body = self.public_reply(svc, &r, None, result).await?;
+            let body = self.masked_reply(svc, &r, None, result, cache).await?;
             let changed=sqlx::query("INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,source_task,created_at,return_pending)
                 SELECT $1,gen_random_uuid()::text,$2,$3,$4,$5,$6,'[]',$7,'quiet','',$8,$9,0 WHERE NOT EXISTS
                 (SELECT FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND source_task=$8)")
@@ -128,6 +147,7 @@ impl PgWrite {
         svc: &Services<'_>,
         d: &Value,
         now: i64,
+        cache: &mut Option<Masks>,
     ) -> Result<bool> {
         let wid = self.context().wid();
         let id = get(d, "id")?;
@@ -168,7 +188,7 @@ impl PgWrite {
                     let through=current.as_ref().map_or(0,|c|c.1);
                     let content=self.group_material(&r,msg,member,stage,through,conversation).await?;
                     if let Some(conv)=conversation&&svc.port.dispatch(self,group,"cleanup-pending",json!({"conversationId":conv})).await?{return Ok(false)}
-                    let content=self.vault_redact(svc.key,&content).await?;
+                    let content=self.batch_redact(svc.key,cache,&content).await?;
                     let work=Delivery{room:&r,bot,root,message:msg,stage,source,conversation,session:if restricted{"desktop-owner"}else{get(d,"session")?},content,dispatch};
                     match svc.port.start(self,work).await?{
                         Admission::Busy=>return Ok(false),
@@ -199,6 +219,16 @@ impl PgWrite {
         id: &str,
         key: &EffectKey,
     ) -> Result<String> {
+        self.external_group_material_cached(svc, id, key, &mut None)
+            .await
+    }
+    pub(in crate::domains) async fn external_group_material_cached(
+        &mut self,
+        svc: &Services<'_>,
+        id: &str,
+        key: &EffectKey,
+        cache: &mut Option<Masks>,
+    ) -> Result<String> {
         trusted(self.context())?;
         self.lock_workflow().await?;
         let row:Value=sqlx::query_scalar("SELECT to_jsonb(m)||jsonb_build_object('stage',d.stage,'bot',d.bot_id,'attempt',d.attempt) FROM app.group_deliveries d
@@ -222,7 +252,19 @@ impl PgWrite {
         let content = self
             .group_material(&r, &row, bot, get(&row, "stage")?, 0, None)
             .await?;
-        self.vault_redact(svc.key, &content).await
+        self.batch_redact(svc.key, cache, &content).await
+    }
+    async fn batch_redact(
+        &mut self,
+        key: &core_domain::domains::vault::VaultKey,
+        cache: &mut Option<Masks>,
+        text: &str,
+    ) -> Result<String> {
+        let masks = match cache {
+            Some(m) => m,
+            None => cache.insert(self.vault_masks(key).await?),
+        };
+        Ok(masks.redact(text))
     }
     pub async fn drain_groups(&mut self, svc: &Services<'_>, recover: bool) -> Result<bool> {
         trusted(self.context())?;
@@ -261,12 +303,13 @@ impl PgWrite {
             .bind(wid).bind(recover).bind(running_after).fetch_all(self.connection()).await.map_err(db_error)?;
         more |= tasks.len() == 24;
         let next_running = tasks.get(23).map(|t| t.2);
+        let mut masks = None;
         let mut retry_recovery = false;
         for (task, ended, _) in tasks {
             self.begin_workflow_item().await?;
             let outcome = async {
                 if ended {
-                    self.settle_group(svc, &task).await?;
+                    self.settle_group_cached(svc, &task, &mut masks).await?;
                 } else {
                     svc.port.task(self, &task, "recover").await?
                 }
@@ -312,7 +355,7 @@ impl PgWrite {
         more |= next_queued.is_some();
         for d in queue {
             self.begin_workflow_item().await?;
-            let outcome = self.start_group_delivery(svc, &d, now).await;
+            let outcome = self.start_group_delivery(svc, &d, now, &mut masks).await;
             if self.finish_workflow_item(outcome).await?.failed() {
                 sqlx::query("UPDATE app.group_deliveries SET status='failed',detail='投递失败' WHERE wid=$1 AND id=$2 AND status='queued'")
                  .bind(wid).bind(get(&d,"id")?).execute(self.connection()).await.map_err(db_error)?;

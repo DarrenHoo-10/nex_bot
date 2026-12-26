@@ -23,6 +23,28 @@ async fn acl_is_checked_before_cli_paging_and_memory_updates() {
         )
         .await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("writer holds lock");
+        let mut read = store.read(&ctx).await.expect("snapshot");
+        let page = read
+            .external_query(&Adapter, Some(&auth), &req(Op::Sessions, json!({})))
+            .await
+            .expect("read without writer");
+        assert_eq!(json_response(page)["total"], 44);
+        assert!(
+            read.external_query(
+                &Adapter,
+                Some(&auth),
+                &request(Op::Session, "team-worker", json!({}))
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read.external_query(&Adapter, Some(&auth), &req(Op::Rotate, json!({})))
+                .await
+                .is_err()
+        );
+        drop(read);
         let list = json_response(
             tx.external_api(&svc, &auth, &req(Op::Sessions, json!({})))
                 .await
@@ -315,6 +337,10 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
         assert!(tx.external_cutover().await.expect("fence").uncertain);
         tx.commit().await.expect("timeout");
         let mut tx = store.write(&owner, &f).await.expect("owner");
+        assert!(matches!(
+            tx.wake_result(&ticket, None).await,
+            Err(CoreError::UnknownEffect)
+        ));
         let Response::Pending(fresh) = tx
             .external_owner(&svc, Op::Wake, &args)
             .await

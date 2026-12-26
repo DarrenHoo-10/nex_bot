@@ -26,6 +26,7 @@ pub use scope::ToolPermission;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod views;
+pub use views::{PreparedUpload, SealedFile};
 pub struct Services<'a> {
     pub port: &'a Port,
     pub key: &'a VaultKey,
@@ -110,6 +111,26 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgRead {
+    pub async fn group_file_snapshot(
+        &mut self,
+        port: &dyn Reader<Self>,
+        group: &str,
+        file: &str,
+    ) -> Result<SealedFile> {
+        let room = self.load_room(port, group, false).await?;
+        let joined = match self.context().principal() {
+            Principal::ExternalBot(bot) => {
+                room.member(bot)
+                    .filter(|m| m.bot.external)
+                    .ok_or(CoreError::Forbidden)?
+                    .joined
+            }
+            Principal::User(id) if id == "local-owner" && self.context().session().is_some() => 0,
+            _ => return Err(CoreError::Forbidden),
+        };
+        let file = text(&json!(file), 100)?.to_string();
+        self.sealed_group_file(&room, &file, joined).await
+    }
     pub async fn read_group(
         &mut self,
         port: &dyn Reader<Self>,

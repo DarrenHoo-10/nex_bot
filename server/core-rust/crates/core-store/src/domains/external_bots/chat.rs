@@ -76,7 +76,7 @@ impl PgRead {
     }
 }
 impl<M: Send> PgTx<M> {
-    async fn inbox_view(
+    pub(super) async fn inbox_view(
         &mut self,
         port: &dyn MailReader<Self>,
         row: &Value,

@@ -1,10 +1,10 @@
 use super::*;
 impl PgWrite {
-    /// D23 calls this with the dispatch row locked. Only the current sent_at can claim
+    /// D23 calls lock_workflow() first, then locks the dispatch row. Only the current sent_at can claim
     /// a review. The corresponding D23 update is in this very same transaction.
     pub async fn queue_group_dispatch(&mut self, port: &Port, dispatch: &Value) -> Result<bool> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
+        self.require_workflow().await?;
         let group = get(dispatch, "group_id")?;
         let bot = get(dispatch, "bot_id")?;
         let message = get(dispatch, "group_message_id")?;
