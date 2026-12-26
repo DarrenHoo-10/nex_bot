@@ -110,11 +110,12 @@ async fn mobile_enqueue_rechecks_a_full_batch_after_a_dispatch_starts() {
             .await
             .unwrap();
         assert_eq!(v, expected);
-        for batch in 0..20_i32 {
+        for start in (0..10_000_i32).step_by(250) {
+            store.renew(&ctx, &fence).await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             tx.lock_workflow().await.unwrap();
             sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) SELECT app.current_wid(),i::text,'b','dev:pi:row'||i,'title','running',220,220,220 FROM generate_series($1::integer,$2::integer) i")
- .bind(batch*500).bind(batch*500+499).execute(tx.connection()).await.unwrap();
+                .bind(start).bind(start+249).execute(tx.connection()).await.unwrap();
             tx.commit().await.unwrap();
         }
         sqlx::query("ANALYZE app.bot_cli_dispatches")

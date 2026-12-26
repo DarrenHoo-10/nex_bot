@@ -135,6 +135,9 @@ impl PgWrite {
             paused
         );
         for row in &rows {
+            if self.batch_full() {
+                return Ok(true);
+            }
             let reason = if row["due_at"].as_i64().unwrap_or_default() <= now {
                 "Bot 超时未处理，已自动转交用户审批"
             } else {

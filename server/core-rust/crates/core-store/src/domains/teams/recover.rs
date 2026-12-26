@@ -10,6 +10,9 @@ impl PgWrite {
     /// Do not infer a stop merely from absence in a partial sync.
     pub async fn team_sweep(&mut self, cipher: &WorkspaceCipher, facts: &Snapshot) -> Result<bool> {
         self.lock_workflow().await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
         let now = self.team_time().await?;
         let expired=exec!(self,"WITH old AS (
             SELECT wid,caller_key,command,request_id FROM app.cli_team_call_receipts
@@ -20,7 +23,7 @@ impl PgWrite {
             now - 86_400_000);
         let n = exec!(
             self,
-            "WITH due AS (SELECT wid,caller_key,command,request_id FROM app.cli_team_call_receipts WHERE wid=app.current_wid() AND status='in_progress' ORDER BY created_at,caller_key,command,request_id LIMIT 50) UPDATE app.cli_team_call_receipts c SET status='unknown',updated_at=$1 FROM due WHERE (c.wid,c.caller_key,c.command,c.request_id)=(due.wid,due.caller_key,due.command,due.request_id)",
+            "WITH due AS (SELECT wid,caller_key,command,request_id FROM app.cli_team_call_receipts WHERE wid=app.current_wid() AND status='in_progress' ORDER BY created_at,caller_key,command,request_id LIMIT 50 FOR UPDATE SKIP LOCKED) UPDATE app.cli_team_call_receipts c SET status='unknown',updated_at=$1 FROM due WHERE (c.wid,c.caller_key,c.command,c.request_id)=(due.wid,due.caller_key,due.command,due.request_id)",
             now
         );
         if n > 0 {
@@ -29,7 +32,13 @@ impl PgWrite {
         let bot_approvals = self
             .team_bot_approval_tick(cipher, facts.automation_paused, now)
             .await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
         let approvals = self.team_approval_tick(cipher, facts, now).await? || bot_approvals;
+        if self.batch_full() {
+            return Ok(true);
+        }
         if !facts.synced {
             return Ok(n == 50 || expired == 100 || approvals);
         }
@@ -41,6 +50,9 @@ impl PgWrite {
             .collect();
         let wake_more = self.team_wake_mail(&online, false).await? == 50;
         let more_bots = self.team_expire_bots(facts, now).await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
         let due = rows!(
             self,
             "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND status IN ('active','paused') AND next_check<=$1 ORDER BY next_check,legacy_seq LIMIT 4 FOR UPDATE SKIP LOCKED",
@@ -49,29 +61,50 @@ impl PgWrite {
         let automate =
             !facts.automation_paused && self.team_settings().await?["dispatchMode"] != "off";
         for r in &due {
-            exec!(self, "SAVEPOINT team_recovery");
+            // next_check is the cursor. Leave the unstarted tail due, even
+            // on a short page, and let the scheduler open a new transaction.
+            if self.batch_full() {
+                return Ok(true);
+            }
+            self.begin_item().await?;
             let result = self
                 .team_resume_run(cipher, facts, r, now, automate && r["status"] == "active")
                 .await;
-            if result.is_err() {
-                exec!(self, "ROLLBACK TO SAVEPOINT team_recovery");
-                exec!(
-                    self,
-                    "UPDATE app.cli_team_runs SET limit_hit='协作恢复失败，请核对设备和会话' WHERE wid=app.current_wid() AND id=$1",
-                    s(r, "id")
-                );
-                self.team_changed(now).await?;
-            }
-            exec!(self, "RELEASE SAVEPOINT team_recovery");
+            let delay = match self.end_item(result).await? {
+                Ok(()) => 5000,
+                Err(error) => {
+                    // A busy notification row may itself have caused the
+                    // rollback. Only changing next_check avoids its trigger.
+                    if !matches!(error, CoreError::Busy | CoreError::Timeout) && !self.batch_full()
+                    {
+                        self.begin_item().await?;
+                        let warning = self.team_recovery_warning(s(r, "id"), now).await;
+                        match self.end_item(warning).await? {
+                            Ok(()) | Err(CoreError::Busy | CoreError::Timeout) => (),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    30000
+                }
+            };
             exec!(
                 self,
                 "UPDATE app.cli_team_runs SET next_check=$2 WHERE wid=app.current_wid() AND id=$1",
                 s(r, "id"),
-                now + if result.is_err() { 30000 } else { 5000 }
+                now + delay
             );
         }
         Ok(approvals || more_bots || wake_more || due.len() == 4 || n == 50 || expired == 100)
     }
+    async fn team_recovery_warning(&mut self, run: &str, now: i64) -> Result<()> {
+        exec!(
+            self,
+            "UPDATE app.cli_team_runs SET limit_hit='协作恢复失败，请核对设备和会话' WHERE wid=app.current_wid() AND id=$1",
+            run
+        );
+        self.team_changed(now).await
+    }
+
     async fn team_resume_run(
         &mut self,
         cipher: &WorkspaceCipher,

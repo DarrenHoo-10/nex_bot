@@ -111,7 +111,7 @@ impl PgWrite {
             WHERE e.wid=app.current_wid() AND e.operation='send' AND NOT e.lookup_only
             AND o.state='ready' AND o.attempts>0 AND e.due_ms>0
             AND (e.retry_device=ANY($1::text[]) OR ($2 AND coalesce(w.device_id,r.device_id)=ANY($1)))
-            ORDER BY e.due_ms,e.effect_key LIMIT 50)
+            ORDER BY e.due_ms,e.effect_key LIMIT 50 FOR UPDATE OF e SKIP LOCKED)
             UPDATE app.cli_team_effects e SET due_ms=0,retry_device=NULL FROM due
             WHERE (e.wid,e.effect_key)=(due.wid,due.effect_key)",devices,synced);
         if n > 0 {

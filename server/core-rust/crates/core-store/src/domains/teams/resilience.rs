@@ -138,13 +138,14 @@ async fn ten_thousand_mail_rows_use_run_and_window_index() {
  SELECT app.current_wid(),'r'||i,'dev:pi:'||i,'dev','history','/tmp','{}','finished',1,2 FROM generate_series(1,100) i")
  .execute(tx.connection()).await.unwrap();
  tx.commit().await.unwrap();
- for batch in 0..20_i32{
+ for start in (1..=10_000_i32).step_by(250){
+ store.renew(&ctx,&fence).await.unwrap();
  let mut tx=store.write(&ctx,&fence).await.unwrap();
  tx.lock_workflow().await.unwrap();
  sqlx::query("INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,status,created_at,payload_json)
  SELECT app.current_wid(),'m'||i,'r'||((i-1)%100+1),(i-1)/100+1,'lead','worker:w','message','fixture',$1,'read',i::bigint*60000,jsonb_build_object('callRequestId','request-'||i)::text
  FROM generate_series($2::integer,$3::integer) i")
- .bind(&body).bind(batch*500+1).bind(batch*500+500).execute(tx.connection()).await.unwrap();
+ .bind(&body).bind(start).bind(start+249).execute(tx.connection()).await.unwrap();
  tx.commit().await.unwrap();
  }
  sqlx::query("ANALYZE app.cli_team_mail").execute(&db.admin).await.unwrap();

@@ -452,13 +452,16 @@ async fn ten_thousand_ended_dispatches_are_limited_in_postgres() {
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &fence, SEED).await;
-        for batch in 0..20_i32 {
+        // This fixture has no background lease supervisor. Keep each batch
+        // below the transaction timeout even on a busy shared test host.
+        for start in (0..10_000_i32).step_by(250) {
+            store.renew(&ctx, &fence).await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             tx.lock_workflow().await.unwrap();
             sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
                 SELECT app.current_wid(),i::text,'b','dev:pi:'||i,'title','accepted',1,1,i
                 FROM generate_series($1::integer,$2::integer) i")
-                .bind(batch*500).bind(batch*500+499).execute(tx.connection()).await.unwrap();
+                .bind(start).bind(start+249).execute(tx.connection()).await.unwrap();
             tx.commit().await.unwrap();
         }
         sqlx::query("ANALYZE app.bot_cli_dispatches")
