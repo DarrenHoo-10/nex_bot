@@ -180,6 +180,8 @@ async fn generation_dedupe_recovery() {
         let fence = next;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.wecom_maintain(true).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
             tx.wecom_reserve(&r, send()).await.unwrap(),
             Reservation::Blocked
@@ -207,16 +209,41 @@ async fn generation_dedupe_recovery() {
         let Reservation::New(second) = tx.wecom_reserve(&r, other()).await.unwrap() else {
             panic!()
         };
-        tx.wecom_receipt("answer:other", second, Outcome::Unknown)
-            .await
-            .unwrap();
+        tx.commit().await.unwrap();
+        let receipt = |outcome| ChannelResult::Receipt {
+            key: "answer:other",
+            attempt: second,
+            outcome,
+        };
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &receipt(Outcome::Unknown))
+                .await
+                .unwrap();
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
             tx.wecom_reserve(&r, other()).await.unwrap(),
             Reservation::Blocked
         ));
-        tx.wecom_receipt("answer:other", second, Outcome::Sent(None))
-            .await
-            .unwrap();
+        tx.commit().await.unwrap();
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &receipt(Outcome::Sent(Some("ack".into()))))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &receipt(Outcome::Sent(Some("different".into())))
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
             tx.wecom_reserve(&r, other()).await.unwrap(),
             Reservation::Sent
@@ -289,6 +316,18 @@ async fn generation_dedupe_recovery() {
                 .unwrap(),
         )
         .unwrap();
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &ChannelResult::Connected(&current))
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .register_result(&ctx, &fence, &ChannelResult::Connected(&r))
+                .await
+                .is_err()
+        );
         db.seed(
             &store,
             &ctx,
@@ -329,8 +368,25 @@ async fn generation_dedupe_recovery() {
                 .unwrap(),
             releases
         );
+        let rejected = ChannelResult::Release {
+            connector: "c",
+            bot: "w",
+            through: now(),
+            acknowledged: false,
+        };
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &rejected)
+                .await
+                .unwrap();
+        }
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        for i in 0..6 {
+        let failures: i32 = sqlx::query_scalar("SELECT failures FROM app.wecom_releases")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(failures, 1);
+        for i in 1..6 {
             let before = now();
             tx.wecom_release_result("c", "w", false).await.unwrap();
             let due = sqlx::query_scalar::<_, i64>("SELECT due_at FROM app.wecom_releases")
@@ -368,9 +424,18 @@ async fn generation_dedupe_recovery() {
                 .unwrap(),
             releases
         );
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.wecom_release_result("c", "w", true).await.unwrap();
-        tx.commit().await.unwrap();
+        let released = ChannelResult::Release {
+            connector: "c",
+            bot: "w",
+            through: now(),
+            acknowledged: true,
+        };
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &released)
+                .await
+                .unwrap();
+        }
         assert!(
             store
                 .read(&ctx)

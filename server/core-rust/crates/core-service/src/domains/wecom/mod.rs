@@ -219,6 +219,13 @@ impl Channel {
             .write(&self.run.context, &self.run.fence)
             .await
     }
+    async fn register(&self, result: ChannelResult<'_>) -> Result<()> {
+        self.run
+            .state
+            .store()?
+            .register_result(&self.run.context, &self.run.fence, &result)
+            .await
+    }
     async fn row(&self) -> Result<Value> {
         let row = self
             .run
@@ -278,7 +285,7 @@ impl Channel {
                 })
                 .await
                 .map_err(|_| CoreError::Timeout)??;
-                self.status("connected", None).await?;
+                self.register(ChannelResult::Connected(&self.r)).await?;
                 failures = 0;
                 auth = 0;
                 let (out, requests) = mpsc::channel(32);
@@ -461,7 +468,8 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             // Do not delay starting other receivers on an offline release.
             // Bound a whole page by one network timeout, then rescan desired
             // receivers before the next page to honor concurrent deletions.
-            let batch = db.read(&run.context).await?.wecom_releases(now()).await?;
+            let through = now();
+            let batch = db.read(&run.context).await?.wecom_releases(through).await?;
             let replies = futures_util::future::join_all(batch.iter().map(|(id, bot)| {
                 let api = &api;
                 let wid = run.context.wid();
@@ -481,9 +489,17 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             }))
             .await;
             for (id, bot, acknowledged) in replies {
-                let mut tx = db.write(&run.context, &run.fence).await?;
-                tx.wecom_release_result(id, bot, acknowledged).await?;
-                tx.commit().await?;
+                db.register_result(
+                    &run.context,
+                    &run.fence,
+                    &ChannelResult::Release {
+                        connector: id,
+                        bot,
+                        acknowledged,
+                        through,
+                    },
+                )
+                .await?;
             }
             Ok(batch.len() == 32)
         }

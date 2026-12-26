@@ -17,7 +17,9 @@ use core_domain::{
 mod delivery;
 mod inventory;
 mod queue;
+mod results;
 pub use delivery::*;
+pub use results::ChannelResult;
 const APP: &str = "SELECT (to_jsonb(a)-'wid')||jsonb_build_object('version',c.version,'enabled',c.enabled=1,'bot_status',b.status,'bot_name',b.name) FROM app.personal_wecom_apps a JOIN app.personal_connectors c ON c.wid=a.wid AND c.id=a.connector_id JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id WHERE a.wid=$1 AND c.kind='wecom' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' AND b.owner_user_id=c.owner_user_id AND b.workspace_id=c.workspace_id AND b.status<>'deleted'";
 impl<M: Send> PgTx<M> {
     async fn wecom_check_owner(
@@ -288,6 +290,7 @@ impl PgWrite {
         }
     }
     pub async fn wecom_take_claim(&mut self, r: &Receiver) -> Result<bool> {
+        self.lock_workflow().await?;
         Ok(run!(
             self,
             "UPDATE app.personal_wecom_apps a SET request_claim=false
@@ -300,6 +303,9 @@ impl PgWrite {
         ) == 1)
     }
     pub async fn wecom_live(&mut self, r: &Receiver) -> Result<Value> {
+        // Also reached by failure notices and reservations outside the
+        // approval path. Lock before taking either the app or connector row.
+        self.lock_workflow().await?;
         one!(self,&format!("{APP} AND a.connector_id=$2 AND a.bot_id=$3 AND a.receiver_generation=$4 AND a.wecom_bot_id=$5 AND c.version=$6 AND c.enabled=1 AND b.status='active' AND a.connection='connected' FOR UPDATE OF a,c"),&r.id,&r.bot,r.generation,&r.account,r.version).ok_or_else(||invalid(CHANGED))
     }
     pub async fn wecom_status(
@@ -308,6 +314,7 @@ impl PgWrite {
         status: &str,
         error: Option<&str>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         if run!(
             self,
             "UPDATE app.personal_wecom_apps a SET connection=$6,error=$7,verified_at=CASE WHEN $6='connected' THEN coalesce(a.verified_at,$8) ELSE a.verified_at END FROM app.personal_connectors c,app.bots b WHERE a.wid=$1 AND a.connector_id=$2 AND a.bot_id=$3 AND a.receiver_generation=$4 AND c.wid=a.wid AND c.id=a.connector_id AND c.version=$5 AND c.enabled=1 AND c.kind='wecom' AND c.workspace_id='personal' AND c.owner_user_id='local-owner' AND b.wid=a.wid AND b.id=a.bot_id AND b.workspace_id=c.workspace_id AND b.owner_user_id=c.owner_user_id AND b.status='active'",

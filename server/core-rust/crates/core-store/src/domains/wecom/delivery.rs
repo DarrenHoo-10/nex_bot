@@ -16,6 +16,7 @@ pub enum Reservation {
     Sent,
     Blocked,
 }
+#[derive(Clone)]
 pub enum Outcome {
     Sent(Option<String>),
     Rejected,
@@ -356,10 +357,24 @@ impl PgWrite {
             attempt,
             epoch,
             state,
-            message,
+            &message,
             at
         ) != 1
+            && one!(
+                self,
+                "SELECT to_jsonb(source_key) FROM app.personal_wecom_outbound
+             WHERE wid=$1 AND source_key=$2 AND attempt_id=$3 AND claim_epoch=$4
+               AND state=$5 AND message_id IS NOT DISTINCT FROM $6",
+                key,
+                attempt,
+                epoch,
+                state,
+                &message
+            )
+            .is_none()
         {
+            // Exact replay after an ambiguous COMMIT is a no-op. Do not
+            // move retry_at, advance the queue again or accept an old ACK.
             return Err(CoreError::Conflict);
         }
         Ok(())

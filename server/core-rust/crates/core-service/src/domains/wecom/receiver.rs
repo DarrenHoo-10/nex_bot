@@ -37,11 +37,13 @@ impl Channel {
         let callbacks = dispatch(events, |event| async move {
             match event {
                 transport::Event::Late(key, attempt, outcome) => {
-                    if let Ok(mut tx) = self.write().await
-                        && tx.wecom_receipt(&key, attempt, outcome).await.is_ok()
-                    {
-                        let _ = tx.commit().await;
-                    }
+                    let _ = self
+                        .register(ChannelResult::Receipt {
+                            key: &key,
+                            attempt,
+                            outcome,
+                        })
+                        .await;
                 }
                 transport::Event::Frame(frame) if !out.is_closed() => match s(&frame["cmd"]) {
                     "aibot_msg_callback" => {
@@ -197,9 +199,12 @@ impl Channel {
             outcome = transport::send(out, chat, "", payload, (key, attempt)).await
         }
         let sent = matches!(outcome, Outcome::Sent(_));
-        let mut tx = self.write().await?;
-        tx.wecom_receipt(key, attempt, outcome).await?;
-        tx.commit().await?;
+        self.register(ChannelResult::Receipt {
+            key,
+            attempt,
+            outcome,
+        })
+        .await?;
         Ok(sent)
     }
     async fn click(&self, out: &Output, frame: &Value) -> Result<()> {
