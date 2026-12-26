@@ -301,3 +301,96 @@ async fn many_unowned_events_are_hidden_while_another_turn_is_accepted() {
         assert_eq!(state,(0,1,0));
     }).await;
 }
+
+#[tokio::test]
+async fn twenty_thousand_events_allow_single_deletion_topic_removal_and_forgetting_all_bot_messages()
+ {
+    isolated(|db| async move {
+        let (store, c, f) = setup(&db).await;
+        let first=send(&store,&c,&f,submission("one","WITHDRAWN-FIRST",Some("new"))).await.unwrap();
+        let conv=&first.conversation_id;
+        db.seed(&store,&c,&f,&format!("UPDATE app.tasks SET status='succeeded',ended_at=created_at+1;
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+            VALUES(app.current_wid(),'rest','personal','b','fixture',2,'assistant','message','WITHDRAWN','rest',5,'{conv}');
+            INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,status,created_at,deadline_at,ended_at)
+              VALUES(app.current_wid(),'history','personal','fixture','b','{conv}','succeeded',100,102,101);
+            UPDATE app.message SET task_id='history' WHERE id='rest';
+            UPDATE app.inbox SET next_seq=3 WHERE bot_id='b'")).await;
+        // Load exactly 20k events per topic, including SessionStart. Keep
+        // the second topic independent of the one-message withdrawal.
+        let other=send(&store,&c,&f,submission("two","WITHDRAWN-TOPIC",Some("new"))).await.unwrap();
+        for topic in [conv,&other.conversation_id] {
+            for start in (1..20_000).step_by(100) {
+                if start%500==1 {store.renew(&c,&f).await.unwrap();}
+                if matches!(start, 1001|5001|10001) {
+                    for table in ["session_event","chat_provenance","chat_unowned"] {
+                        sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
+                    }
+                }
+                db.seed(&store,&c,&f,&format!(r#"
+                    SET CONSTRAINTS ALL IMMEDIATE;
+                    INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+                    SELECT app.current_wid(),'{topic}',i,'entry-'||i,CASE WHEN i=1 THEN
+                    (SELECT event_id FROM app.session_event WHERE conversation_id='{topic}' AND seq=0) ELSE 'entry-'||(i-1) END,
+                    1,'notice','{{"role":"user","content":[{{"type":"text","text":"WITHDRAWN"}}]}}',i,
+                    CASE WHEN i=1 THEN 'message:{mid}' END
+                    FROM generate_series({start},{end}) i;
+                    INSERT INTO app.chat_provenance(wid,conversation_id,event_id,task_id)
+                    SELECT app.current_wid(),'{topic}','entry-'||i,'history'
+                    FROM generate_series({start},{end}) i WHERE i>1 AND '{topic}'='{conv}'"#,
+                    mid=if topic==conv{&first.message_id}else{&other.message_id},end=(start+99).min(19999))).await;
+            }
+            db.seed(&store,&c,&f,&format!("UPDATE app.session_branch SET head_id='entry-19999' WHERE conversation_id='{topic}';
+                UPDATE app.session_checkpoint SET through=19999,branch_head='entry-19999' WHERE conversation_id='{topic}'")).await;
+        }
+        sqlx::query("ANALYZE app.session_event").execute(&db.admin).await.unwrap();
+        let mut peak=std::time::Duration::ZERO;
+        for action in ["single","topic","forget"] {
+            store.renew(&c,&f).await.unwrap();
+            let before=Instant::now();
+            let mut tx=store.write(&c,&f).await.unwrap();
+            match action {
+                "single"=>tx.revoke_chat("b",std::slice::from_ref(&first.message_id),true,&Local).await.unwrap(),
+                "topic"=>tx.delete_topic("b",&other.conversation_id,&Local).await.unwrap(),
+                _=>{
+                    let all:Vec<String>=sqlx::query_scalar("SELECT id FROM app.chat_visible WHERE bot_id='b' AND content<>'[已遗忘]'")
+                        .fetch_all(tx.connection()).await.unwrap();
+                    assert!(all.contains(&"rest".to_owned()));
+                    tx.revoke_chat("b",&all,false,&Local).await.unwrap()
+                }
+            };
+            tx.commit().await.unwrap();
+            let elapsed=before.elapsed();
+            eprintln!("D07 20000 {action} commit {elapsed:?}");
+            peak=peak.max(elapsed);
+            if action=="single" {
+                let keep:i64=sqlx::query_scalar("SELECT count(*) FROM app.session_event WHERE conversation_id=$1 AND kind='notice'")
+                    .bind(conv).fetch_one(&db.admin).await.unwrap();
+                assert_eq!(keep,19998);
+            }
+            if action=="topic" {
+                let closed:bool=sqlx::query_scalar("SELECT status='deleted' FROM app.conversations WHERE id=$1")
+                    .bind(&other.conversation_id).fetch_one(&db.admin).await.unwrap();
+                assert!(closed);
+            }
+        }
+        let hidden:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.chat_visible WHERE bot_id='b' AND content LIKE 'WITHDRAWN%')
+            AND EXISTS(SELECT FROM app.session_event WHERE kind='redaction' AND jsonb_array_length(payload->'event_ids')=19998)
+            AND EXISTS(SELECT FROM app.chat_erase_batch)").fetch_one(&db.admin).await.unwrap();
+        assert!(hidden);
+        let mut pages=0;
+        loop {
+            if pages%25==0 { store.renew(&c,&f).await.unwrap(); }
+            let before=Instant::now();
+            if !drain(&store,&c,&f).await { break }
+            peak=peak.max(before.elapsed());
+            pages+=1;
+            assert!(pages<700);
+        }
+        let clear:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.message WHERE content LIKE 'WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)").fetch_one(&db.admin).await.unwrap();
+        eprintln!("D07 20000 purge pages {pages} peak write {peak:?}");
+        assert!(clear && peak<std::time::Duration::from_secs(2));
+    }).await;
+}
