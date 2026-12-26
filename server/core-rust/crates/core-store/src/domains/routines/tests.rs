@@ -74,10 +74,10 @@ impl Runtime<PgWrite> for Adapter {
             }
         })
     }
-    fn evidence<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Evidence> {
-        Box::pin(async {
+    fn evidence<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, Evidence> {
+        Box::pin(async move {
             Ok(Evidence {
-                has_run: true,
+                has_run: task != "routine:t2",
                 delegated: false,
                 tools: vec!["device.read".into()],
             })
@@ -86,17 +86,29 @@ impl Runtime<PgWrite> for Adapter {
     fn start<'a>(&'a self, tx: &'a mut PgWrite, w: Work<'a>) -> Pending<'a, Admission> {
         Box::pin(async move {
             let wid = tx.context().wid();
+            if w.name == "fail" {
+                return Ok(Admission::Failed);
+            }
+            if w.name == "broken" {
+                sqlx::query("SELECT 1/0")
+                    .execute(tx.connection())
+                    .await
+                    .map_err(db_error)?;
+            }
             sqlx::query("INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES($1,$2,$3,'local-owner','open')").bind(wid).bind(w.source).bind(w.bot).execute(tx.connection()).await.map_err(db_error)?;
             sqlx::query("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES($1,$2,$3,'local-owner',$2,'queued',1,100)").bind(wid).bind(w.source).bind(w.bot).execute(tx.connection()).await.map_err(db_error)?;
             Ok(Admission::Started(w.source.into()))
         })
     }
     fn cancel<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'static str) -> Pending<'a, ()> {
-        Box::pin(async { Err(CoreError::Conflict) })
+        Box::pin(async { Ok(()) })
     }
-    fn report<'a>(&'a self, _: &'a mut PgWrite, t: &'a str) -> Pending<'a, ()> {
+    fn report<'a>(&'a self, tx: &'a mut PgWrite, t: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(t.starts_with("routine:"));
+            if matches!(t, "routine:t1" | "routine:t2" | "routine:t3") {
+                sqlx::query("INSERT INTO app.routine_tool_receipts VALUES(app.current_wid(),$1,'fixture','{}',1)").bind(t).execute(tx.connection()).await.map_err(db_error)?;
+            }
             Ok(())
         })
     }
@@ -139,9 +151,7 @@ async fn dst_collapse_restart_and_one_dispatch() {
             ("02:30", 1772949600000, 1773037800000),
         ] {
             assert_eq!(
-                tx.next_daily(time, "America/New_York", after)
-                    .await
-                    .expect("next"),
+                next_daily(time, "America/New_York", after).expect("next"),
                 next
             );
         }
@@ -211,14 +221,14 @@ async fn dst_collapse_restart_and_one_dispatch() {
                 .await
                 .expect("manual");
         }
-        assert_eq!(
-            tx.routine_cutover()
-                .await
-                .expect("handover")
-                .manual_ids
-                .len(),
-            1
-        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.routine_occurrences WHERE wid=$1 AND trigger_source='manual'",
+        )
+        .bind(db.wid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("manual");
+        assert_eq!(count, 1);
         tx.commit().await.expect("done");
     }
     isolated(scenario).await;
@@ -244,10 +254,93 @@ async fn imported_slot_cannot_dispatch_again_even_with_a_stale_cursor() {
         let rows = tx.recent_occurrences().await.expect("history");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["task_id"], "old-task");
-        let ledger = tx.routine_cutover().await.expect("snapshot");
-        assert_eq!(ledger.cursors[0].due, Some(600001));
-        assert!(!ledger.unsettled);
+        assert_eq!(
+            tx.routines().await.expect("plans")[0]["next_due_at"],
+            600001
+        );
         tx.commit().await.expect("saved");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn imported_daily_same_date_and_external_bot_do_not_dispatch() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'d','muse',repeat('a',64),1,1);
+        INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind)
+        VALUES(app.current_wid(),'r','b','p','x','daily','10:00','Africa/Casablanca',1,1792141200000,1,1,'report'),
+        (app.current_wid(),'f','c','fixed','x','daily','17:00','+08:00',1,1792141200000,1,1,'report'),
+        (app.current_wid(),'e','d','external','x','daily','17:00','+08:00',1,1792141200000,1,1,'report');
+        INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
+        VALUES(app.current_wid(),'o','r',1,1792137600000,'succeeded',1,'p','x','report','schedule',1,5),
+        (app.current_wid(),'stale','r',1,1792140900000,'pending',1,'p','x','report','schedule',0,5),
+        (app.current_wid(),'manual','e',1,1,'pending',1,'p','x','report','manual',0,5);").await;
+        let mut tx = store.write(&ctx, &f).await.expect("start");
+        tx.routines_lock().await.expect("lock");
+        tx.routine_tick_at(&Adapter, 1792141200001)
+            .await
+            .expect("tick");
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT routine_id,status FROM app.routine_occurrences ORDER BY routine_id,scheduled_at",
+        )
+        .fetch_all(tx.connection())
+        .await
+        .expect("states");
+        assert_eq!(
+            rows,
+            vec![
+                ("e".into(), "pending".into()),
+                ("f".into(), "running".into()),
+                ("r".into(), "succeeded".into()),
+                ("r".into(), "skipped".into())
+            ]
+        );
+        tx.commit().await.expect("done");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn retry_failures_report_and_broken_dispatch_is_isolated() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+          SELECT app.current_wid(),id,id,id,'x','interval',60000,'UTC',0,NULL,1,1,'monitor' FROM app.bots;
+        INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts,expires_at,retry_at)
+          VALUES(app.current_wid(),'expired','b',1,1,'retrying','routine:t1',1,'retry','x','monitor','schedule',1,5,2,2),
+          (app.current_wid(),'t2','c',1,2,'running','routine:t2',1,'retry','x','monitor','schedule',2,5,3,NULL),
+          (app.current_wid(),'failed','c',1,3,'retrying','routine:t3',1,'fail','x','monitor','schedule',1,5,999,4),
+          (app.current_wid(),'broken','b',1,4,'pending',NULL,1,'broken','x','monitor','schedule',0,5,999,NULL),
+          (app.current_wid(),'other','d',1,5,'pending',NULL,1,'works','x','monitor','schedule',0,5,999,NULL);").await;
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.routines_lock().await.expect("lock");
+        assert!(
+            !tx.routine_can_start(&Adapter, "routine:t2", false)
+                .await
+                .expect("expired")
+        );
+        tx.routine_tick_at(&Adapter, 6).await.expect("tick");
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT call_id FROM app.routine_tool_receipts ORDER BY call_id")
+                .fetch_all(tx.connection())
+                .await
+                .expect("notifications");
+        assert_eq!(rows, ["routine:t1", "routine:t2", "routine:t3"]);
+        let states: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM app.routine_occurrences WHERE id IN ('broken','other') ORDER BY id",
+        )
+        .fetch_all(tx.connection())
+        .await
+        .expect("isolated");
+        assert_eq!(states, ["failed", "running"]);
+        tx.commit().await.expect("done");
     }
     isolated(scenario).await;
 }

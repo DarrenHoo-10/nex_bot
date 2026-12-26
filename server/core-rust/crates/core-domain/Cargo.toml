@@ -26,4 +26,6 @@ ryu-js = { version = "=1.0.4", features = ["small"] }
 indexmap = { version = "=2.15.0", features = ["serde"] }
 uuid = { workspace = true, features = ["v4"] }
 time.workspace = true
+jiff = { version = "=0.2.35", default-features = false, features = ["std"] }
+jiff-tzdb = "=0.1.7"
 url = "=2.5.9"

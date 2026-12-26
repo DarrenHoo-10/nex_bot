@@ -5,6 +5,8 @@ use crate::{
     error::task_failure,
 };
 use serde_json::Value;
+mod zone;
+pub use zone::{Zone, next_daily};
 pub const DUE: &str = "routines.due";
 pub const MISSED: &str = "已超过允许迟到时间";
 pub const MODIFIED: &str = "例行任务已修改，请刷新";
@@ -149,7 +151,10 @@ pub struct Cursor {
 pub struct Cutover {
     pub wid: uuid::Uuid,
     pub cut_epoch: u64,
+    pub authority_epoch: i64,
+    pub frozen_at: i64,
     pub unsettled: bool,
+    pub skipped: Vec<(String, String, i64)>,
     pub cursors: Vec<Cursor>,
     pub consumed: Vec<(String, i64)>,
     pub manual_ids: Vec<(String, String, i64)>,

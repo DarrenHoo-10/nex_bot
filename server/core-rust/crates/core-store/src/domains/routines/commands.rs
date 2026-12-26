@@ -22,6 +22,17 @@ impl PgWrite {
         let bot = text(&data["botId"], 100)?;
         let name = text(&data["name"], 100)?;
         let prompt = text(&data["prompt"], 16000)?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.external_bots WHERE wid=$1 AND bot_id=$2)",
+        )
+        .bind(self.context().wid())
+        .bind(bot)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?
+        {
+            return Err(invalid("外部助手不支持例行任务"));
+        }
         port.ensure(self, bot).await?;
         let id = if data["id"].is_string() {
             text(&data["id"], 100)?.to_owned()
@@ -55,16 +66,7 @@ impl PgWrite {
         if !matches!(task, "reminder" | "monitor" | "report" | "action") {
             return Err(invalid("任务类型无效"));
         }
-        let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM pg_timezone_names WHERE lower(name)=lower($1))",
-        )
-        .bind(zone)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?;
-        if !valid {
-            return Err(invalid("时区无效"));
-        }
+        Zone::parse(zone)?;
         let mut interval = None;
         let mut local = None;
         let mut run_at = None;
@@ -95,7 +97,7 @@ impl PgWrite {
             "daily" => {
                 let time = text(&data["localTime"], 5)?;
                 local = Some(time);
-                Some(self.next_daily(time, zone, now).await?)
+                Some(next_daily(time, zone, now)?)
             }
             _ => return Err(invalid("不支持的执行计划")),
         };
@@ -170,7 +172,7 @@ impl PgWrite {
                 let client = text(&data["clientId"], 100)?;
                 let bot = s(&row, "bot_id")?;
                 port.ensure(self, bot).await?;
-                let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='active')")
+                let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='active' AND NOT EXISTS(SELECT FROM app.external_bots WHERE wid=$1 AND bot_id=$2))")
                     .bind(wid).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
                 if !active {
                     return Err(invalid("助手已归档"));
@@ -193,10 +195,7 @@ impl PgWrite {
                 if enabled && due.is_none_or(|t| t <= now) {
                     due = Some(match s(&row, "schedule_kind")? {
                         "once" => return Err(invalid("一次性任务已到期，请重新设置执行时间")),
-                        "daily" => {
-                            self.next_daily(s(&row, "local_time")?, s(&row, "time_zone")?, now)
-                                .await?
-                        }
+                        "daily" => next_daily(s(&row, "local_time")?, s(&row, "time_zone")?, now)?,
                         _ => now + n(&row, "interval_ms")?,
                     })
                 }

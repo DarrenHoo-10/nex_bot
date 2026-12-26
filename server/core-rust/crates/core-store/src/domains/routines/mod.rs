@@ -86,45 +86,37 @@ impl<M: Send> PgTx<M> {
             json!({"occurrence":row,"attempts":attempts,"task":d.task,"messages":d.messages,"steps":d.steps,"streaming":d.streaming}),
         )
     }
-    /// Stop dispatch and drain writers before this snapshot, while the last lease still permits reads.
-    /// The controller must fence that boot before using the snapshot on the old side.
-    pub async fn routine_cutover(&mut self) -> Result<Cutover> {
-        trusted(self.context())?;
-        let wid = self.context().wid();
-        let cursors=sqlx::query_as::<_,(String,i64,Option<i64>,bool)>("SELECT id,version,next_due_at,enabled=1 AND deleted_at IS NULL FROM app.agent_routines WHERE wid=$1")
-            .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(|(id,version,due,enabled)|Cursor{id,version,due,enabled}).collect();
-        let consumed=sqlx::query_as("SELECT routine_id,scheduled_at FROM app.routine_occurrences WHERE wid=$1 AND status<>'pending'").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-        let manual_ids = sqlx::query_as("SELECT id,routine_id,scheduled_at FROM app.routine_occurrences WHERE wid=$1 AND trigger_source='manual'",
-        )
-        .bind(wid)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        let unsettled:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.routine_occurrences WHERE wid=$1 AND status IN ('pending','running','retrying'))")
-            .bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
-        Ok(Cutover {
-            wid,
-            cut_epoch: self.context().cut_epoch(),
-            unsettled,
-            cursors,
-            consumed,
-            manual_ids,
-        })
-    }
-    // Traverse actual UTC minutes, exactly as nextDaily does. Converting an ambiguous
-    // local timestamp to UTC directly would choose the second occurrence on fall-back.
-    pub async fn next_daily(&mut self, time: &str, zone: &str, after: i64) -> Result<i64> {
-        minute(time)?;
-        sqlx::query_scalar("WITH anchor AS (SELECT timezone($2,to_timestamp($1::bigint/1000.0)) AS prev)
-            SELECT at_ms FROM anchor CROSS JOIN generate_series(($1::bigint/60000+1)*60000,$1::bigint+176400000,60000::bigint) AS x(at_ms)
-            CROSS JOIN LATERAL (SELECT timezone($2,to_timestamp(at_ms/1000.0)) AS wall) p
-            WHERE to_char(wall,'HH24:MI')=$3 AND (wall::date<>prev::date OR to_char(prev,'HH24:MI')<$3)
-            ORDER BY at_ms LIMIT 1")
-            .bind(after).bind(zone).bind(time).fetch_optional(self.connection()).await.map_err(db_error)?
-            .ok_or_else(||invalid("无法计算下一次每日执行时间"))
-    }
 }
 impl PgWrite {
+    // All callers take the workflow lock before opening the first item.
+    // PostgreSQL keeps a stack of same-named savepoints for nested settlement.
+    pub(in crate::domains) async fn begin_workflow_item(&mut self) -> Result<()> {
+        sqlx::query("SAVEPOINT workflow_item")
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+    pub(in crate::domains) async fn finish_workflow_item<T>(
+        &mut self,
+        result: Result<T>,
+    ) -> Result<Option<T>> {
+        if result.is_err() {
+            sqlx::query("ROLLBACK TO SAVEPOINT workflow_item")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        sqlx::query("RELEASE SAVEPOINT workflow_item")
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        match result {
+            Err(e @ (CoreError::StaleFence | CoreError::Timeout)) => Err(e),
+            Err(_) => Ok(None),
+            Ok(value) => Ok(Some(value)),
+        }
+    }
     async fn routines_lock(&mut self) -> Result<i64> {
         trusted(self.context())?;
         self.lock_workflow().await?;
