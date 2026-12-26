@@ -60,7 +60,7 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/conversations", Timeout::Normal, || post(write)),
     Route::new("/api/input", Timeout::Normal, || post(write))
         .errors(http::errors::conversation_input),
-    Route::new("/api/history/search", Timeout::Normal, || post(history)),
+    Route::new("/api/history/search", Timeout::Normal, || post(history)).authenticate_only(),
 ];
 
 fn required<'a>(body: &'a Value, key: &str, max: usize) -> Result<&'a str> {
