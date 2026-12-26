@@ -1496,6 +1496,9 @@ async fn present_requires_a_fresh_probe_grace_period_and_continuous_reservation(
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.present_bot_object(partners.as_ref(),&probe,elapsed).await.unwrap();
         tx.commit().await.unwrap();
+        let mut recovery=store.write(&ctx,&fence).await.unwrap();
+        recovery.recover_bot_objects().await.unwrap();
+        recovery.commit().await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert_eq!(tx.guard_bot_object_reference("unknown").await,Err(CoreError::Conflict));
         tx.finish_bot_object(&probe,Deleted::Confirmed).await.unwrap();
@@ -1516,6 +1519,127 @@ async fn present_requires_a_fresh_probe_grace_period_and_continuous_reservation(
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(audit,(2,0,0));
     }).await;
+}
+
+#[tokio::test]
+async fn replacement_reservations_survive_a_full_tick_backoff_and_restart() {
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let bot = create(&crate::http::router(&[ROUTES], state.clone()), "batch").await;
+        db.seed(store, &ctx, &fence, &format!("
+            INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at)
+              VALUES(app.current_wid(),'batch','preview','{bot}',1);
+            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+              SELECT app.current_wid(),'batch','obj-'||n FROM generate_series(1,18) n")).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.recover_bot_objects().await.unwrap();
+        tx.commit().await.unwrap();
+        for _ in 0..18 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+            let claim = tx.start_bot_object(partners.as_ref(), attempt).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.finish_bot_object(&claim, Deleted::Unknown).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        db.seed(store, &ctx, &fence, "UPDATE app.bot_object_cleanup SET retry_after=now()").await;
+        for _ in 0..18 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let (probe, elapsed) = tx.claim_bot_probe().await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            assert!(elapsed);
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.present_bot_object(partners.as_ref(), &probe, elapsed).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        // One reference check backs off and one more key exceeds the 16-send page.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+        drop(tx);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.defer_bot_check(&attempt.payload_ref).await.unwrap();
+        tx.commit().await.unwrap();
+        partners.deletes.store(1, Ordering::Relaxed);
+        sweep(jobs::Run {
+            state: state.clone(), context: ctx.clone(), fence, phase: jobs::Phase::Tick,
+            stop: Default::default(),
+        }).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 17);
+        db.phase("RUST_ACTIVE").await;
+        let next = db.fresh_store().await;
+        let fence = ctx.claim(&next, &call()).await.unwrap();
+        let mut tx = next.write(&ctx, &fence).await.unwrap();
+        tx.recover_bot_objects().await.unwrap();
+        tx.commit().await.unwrap();
+        let pending: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT c.object_key,c.checks FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
+             WHERE x.state='ready' AND x.attempts=0 ORDER BY c.checks"
+        ).fetch_all(&db.admin).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!((pending[0].1, pending[1].1), (0, 1));
+        let mut tx = next.write(&ctx, &fence).await.unwrap();
+        for (key, _) in pending {
+            assert_eq!(tx.guard_bot_object_reference(&key).await, Err(CoreError::Conflict));
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn shared_non_execution_decision_releases_a_previously_sent_reservation() {
+    use core_store::postgres::Decision;
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let avatar = upload(&crate::http::router(&[ROUTES], state.clone())).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.attach_avatar_object(&avatar, "unknown").await.unwrap();
+        tx.drop_avatar(&avatar, None).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+        let claim = tx
+            .start_bot_object(partners.as_ref(), attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finish_bot_object(&claim, Deleted::Unknown)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.reconcile(
+            &claim.attempt.key,
+            claim.attempt.attempt_id,
+            "operator",
+            "receipt",
+            Decision::ConfirmedNotExecuted { retry: true },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let attempts: i32 = sqlx::query_scalar(
+            "SELECT attempts FROM app.outbox WHERE effect_key=$1 AND state='ready'",
+        )
+        .bind(claim.attempt.key.as_str())
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            tx.guard_bot_object_reference("unknown").await,
+            Err(CoreError::Conflict)
+        );
+        tx.recover_bot_objects().await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.guard_bot_object_reference("unknown").await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -133,11 +133,14 @@ impl PgWrite {
           FROM stale WHERE x.wid=app.current_wid() AND x.effect_key=stale.effect_key")
             .bind(KIND).bind(epoch).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         // The shared evidence API may also settle an attempt outside this
-        // worker. An explicit non-execution must release the old key too.
+        // worker. guard_effect increments attempts on entry to sending,
+        // and reconciliation preserves it. A fresh ready intent (zero
+        // attempts) still owns the reservation transferred by a probe.
         let released=sqlx::query("WITH proved AS (
             SELECT c.token FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
             JOIN app.bot_object_reservations r ON (r.wid,r.token)=(c.wid,c.token)
-            WHERE c.wid=app.current_wid() AND x.kind=$1 AND x.state IN ('ready','failed','cancelled')
+            WHERE c.wid=app.current_wid() AND x.kind=$1
+              AND (x.state IN ('failed','cancelled') OR (x.state='ready' AND x.attempts>0))
             LIMIT 64 FOR UPDATE OF c,x SKIP LOCKED
         ), reset AS (
             UPDATE app.bot_object_cleanup c SET checks=0,check_at='-infinity' FROM proved p
