@@ -135,6 +135,8 @@ struct Adapters {
     running: AtomicBool,
     denied: AtomicBool,
     fail_image: AtomicBool,
+    image_writes: AtomicUsize,
+    busy_writes: usize,
     reads: AtomicUsize,
     writes: AtomicUsize,
 }
@@ -193,7 +195,8 @@ impl Links<PgWrite, PgRead> for Adapters {
                 operation,
             )
             .await?;
-            if self.fail_image.load(Ordering::Relaxed) {
+            let call = self.image_writes.fetch_add(1, Ordering::Relaxed);
+            if call < self.busy_writes || self.fail_image.load(Ordering::Relaxed) {
                 return Err(CoreError::Busy);
             }
             Ok("stored".into())
@@ -337,6 +340,7 @@ async fn models_routes_and_recovery() {
     links.fail_image.store(true,Ordering::Relaxed);
     assert!(matches!(models.generate(store,&ctx,&fence,"uncommitted",&json!({"prompt":"test"})).await,
         Err(CoreError::Legacy{status:503,message,..}) if message=="图片可能已生成并计费，没有保存成功"));
+    assert_eq!(links.image_writes.load(Ordering::Relaxed), 1 + 4);
     links.fail_image.store(false,Ordering::Relaxed);
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.inbound_receipt WHERE source='image-fixture'")
         .fetch_one(&db.admin).await.unwrap();
@@ -833,6 +837,118 @@ async fn late_invalid_counts_once_and_a_too_early_retry_is_busy() {
             )
             .await;
         assert!(matches!(retry, Err(CoreError::Busy)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn busy_image_save_reuses_paid_bytes_and_replays_only_the_stored_receipt() {
+    isolated(|db| async move {
+        let (state, ctx, fence) = fixture(&db).await;
+        let links = Arc::new(Adapters { busy_writes: 2, ..Default::default() });
+        let models = Models::new(Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap()),links.clone(),true);
+        let state = state.with_service(models);
+        let app = crate::http::router(&[ROUTES],state.clone());
+        let store = state.store().unwrap();
+        db.seed(store,&ctx,&fence,IMAGE_TASK).await;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let calls = posts.clone();
+        let provider = axum::Router::new().route("/images/generations",post(move || {
+            calls.fetch_add(1,Ordering::Relaxed);
+            async { axum::Json(json!({"data":[{"b64_json":"iVBORw0KGgo="}]})) }
+        }));
+        let (endpoint,server) = serve_fake(provider).await;
+        let config=json!({"provider":"openai","endpoint":endpoint,"model":"a","apiKey":"SYNTHETIC_KEY_16"});
+        assert_eq!(post_json(&app,"owner","/api/config",config).await.0,200);
+        assert_eq!(post_json(&app,"owner","/api/models/images",json!({"connectionId":"default","models":["a"],"version":0})).await.0,200);
+        let models = state.service::<Models>().unwrap();
+        let image = models.generate(store,&ctx,&fence,"paid",&json!({"prompt":"test"})).await.unwrap();
+        assert_eq!(posts.load(Ordering::Relaxed),1);
+        assert_eq!(links.image_writes.load(Ordering::Relaxed),3);
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        let target = tx.image_target("image-task".into()).await.unwrap();
+        drop(tx);
+        let id: Uuid = sqlx::query_scalar("SELECT attempt_id FROM app.outbox
+            WHERE kind='models.image:paid' AND state='sent' AND receipt_ref='stored'")
+            .fetch_one(&db.admin).await.unwrap();
+        for attempt_id in [id, Uuid::new_v4()] {
+            let attempt = Attempt {
+                key: EffectKey::new("models.image","paid","provider",0).unwrap(),
+                kind: "models.image:paid".into(),payload_ref:"paid".into(),attempt_id,
+            };
+            let observed = ImageResult {
+                attempt:&attempt, links:links.as_ref(), target:&target,
+                model_id:&image.model_id, mime:image.mime, bytes:&image.bytes,
+            };
+            let replay = store.register_result(&ctx,&fence,&observed).await;
+            if attempt_id == id {
+                assert_eq!(replay, Ok("stored".into()));
+            } else {
+                assert_eq!(replay, Err(CoreError::Conflict));
+            }
+        }
+        assert_eq!(links.image_writes.load(Ordering::Relaxed),3);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.inbound_receipt WHERE source='image-fixture'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(count,1);
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+async fn catalog_replay_cannot_overwrite_a_newer_snapshot_or_change_a_receipt() {
+    use core_store::domains::models::Catalog;
+    isolated(|db| async move {
+        let (state, ctx, fence) = fixture(&db).await;
+        let store = state.store().unwrap();
+        let models = Models::new(
+            Arc::new(WorkspaceCipher::from_root(&[42; 32], None).unwrap()),
+            Arc::new(Adapters::default()),
+            true,
+        );
+        let req = Request {
+            store,
+            ctx: &ctx,
+            authority: Authority::Granted(&fence),
+            models: &models,
+        };
+        let tx = store.write(&ctx, &fence).await.unwrap();
+        let attempt = req
+            .begin(tx, "models.refresh", "catalog", 20)
+            .await
+            .unwrap();
+        let old = Catalog {
+            at: 1,
+            etag: None,
+            document: json!({"id":"one"}),
+        };
+        let mut record = CatalogResult {
+            attempt: &attempt,
+            catalog: &old,
+            status: "updated",
+        };
+        req.register(&record).await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.save_model_catalog(&Catalog {
+            at: 2,
+            etag: None,
+            document: json!({"id":"two"}),
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        req.register(&record).await.unwrap();
+        record.status = "different";
+        assert_eq!(req.register(&record).await, Err(CoreError::Conflict));
+        let current = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .model_catalog()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.at, 2);
     })
     .await;
 }

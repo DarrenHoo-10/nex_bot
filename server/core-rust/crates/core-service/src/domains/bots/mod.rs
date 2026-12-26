@@ -16,7 +16,7 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::bots::{Cleaners, PreparedAvatar, SWEEP},
+    domains::bots::{Cleaners, ObjectResult, PreparedAvatar, SWEEP},
     domains::identity::protection::ProtectionLog,
     postgres::{PgRead, PgWrite},
 };
@@ -409,14 +409,18 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
         .await
             && result != Deleted::Unknown
         {
-            let mut tx = write().await?;
-            if result == Deleted::Present {
-                tx.present_bot_object(bots.links.as_ref(), &probe, elapsed)
-                    .await?;
+            let observed = if result == Deleted::Present {
+                ObjectResult::Present {
+                    claim: &probe,
+                    elapsed,
+                    links: bots.links.as_ref(),
+                }
             } else {
-                tx.finish_bot_object(&probe, result).await?;
-            }
-            tx.commit().await?;
+                ObjectResult::Finished(&probe, result)
+            };
+            store
+                .register_result(&run.context, &run.fence, &observed)
+                .await?;
         }
         more = true;
     }
@@ -472,9 +476,13 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or(Deleted::Unknown);
-            let mut tx = write().await?;
-            tx.finish_bot_object(&claim, result).await?;
-            tx.commit().await?;
+            store
+                .register_result(
+                    &run.context,
+                    &run.fence,
+                    &ObjectResult::Finished(&claim, result),
+                )
+                .await?;
         }
         more = true;
     }

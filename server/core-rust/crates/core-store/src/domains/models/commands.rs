@@ -401,9 +401,16 @@ impl PgWrite {
         listing: &Listing,
         items: &DirectoryNames<'_>,
     ) -> Result<()> {
+        self.save_directory(&listing.provider, &listing.endpoint, items)
+            .await
+    }
+    pub(super) async fn save_directory(
+        &mut self,
+        p: &str,
+        e: &str,
+        items: &DirectoryNames<'_>,
+    ) -> Result<()> {
         self.lock_workflow().await?;
-        let p = &listing.provider;
-        let e = &listing.endpoint;
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.model_connections WHERE wid=app.current_wid() AND provider_id=$1 AND endpoint=$2 AND status<>'revoked')").bind(p).bind(e).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
         // A truncated listing changes only the models actually returned.
         // Hash join the old keys rather than subtracting each key in turn.
