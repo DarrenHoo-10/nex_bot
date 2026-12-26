@@ -371,13 +371,14 @@ impl PgWrite {
         Ok(vals!(
             self,
             "SELECT f.id FROM app.memory_forget_rules f LEFT JOIN app.memory_forget_retry r ON f.wid=r.wid AND f.id=r.rule_id
-             WHERE f.status<>'completed' AND coalesce(r.due,0)<=$1 ORDER BY f.created_at,f.id LIMIT 16 FOR UPDATE OF f",now()
+             WHERE f.status<>'completed' AND coalesce(r.attempts,0)<8 AND coalesce(r.due,0)<=$1 ORDER BY f.created_at,f.id LIMIT 16 FOR UPDATE OF f",now()
         ))
     }
     pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
         self.lock_workflow().await?;
-        exec!(self,"INSERT INTO app.memory_forget_retry SELECT wid,id,$2 FROM app.memory_forget_rules WHERE id=$1 AND status<>'completed'
-          ON CONFLICT(wid,rule_id) DO UPDATE SET due=excluded.due",key,now()+30_000);
+        exec!(self,"INSERT INTO app.memory_forget_retry(wid,rule_id,due) SELECT wid,id,$2::bigint+30000 FROM app.memory_forget_rules WHERE id=$1 AND status<>'completed'
+          ON CONFLICT(wid,rule_id) DO UPDATE SET attempts=least(memory_forget_retry.attempts+1,8),
+            due=$2::bigint+(30000::bigint<<least(memory_forget_retry.attempts,7))",key,now());
         Ok(())
     }
     pub async fn apply_forget(
@@ -425,6 +426,13 @@ impl PgWrite {
         let notes = self
             .chains(owner, &p.documents, &p.workspace_memories)
             .await?;
+        exec!(
+            self,
+            "DELETE FROM app.memory_project_merges WHERE (history->'documents') ?| $1 OR (history->'notes') ?| $2 OR project_key IN (SELECT project_key FROM app.kb_books WHERE id=ANY($3))",
+            &p.documents,
+            &notes,
+            &p.kb_books
+        );
         self.retract(&notes, true).await?;
         for k in &p.documents {
             self.invalidate_document(owner, k, true).await?;

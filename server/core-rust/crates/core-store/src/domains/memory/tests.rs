@@ -87,6 +87,11 @@ async fn journal_and_causal_closure() {
     assert_eq!(tx.pending_forget().await.unwrap(),["j"]);
     assert_eq!(tx.apply_forget("fixture","j",None,None).await.unwrap_err(),CoreError::MissingService);
     assert_eq!(tx.pending_forget().await.unwrap(),["j"]);
+    for _ in 0..8{tx.defer_forget("j").await.unwrap();}
+    sqlx::query("UPDATE app.memory_forget_retry SET due=0").execute(tx.connection()).await.unwrap();
+    assert!(tx.pending_forget().await.unwrap().is_empty());
+    tx.save_memory_settings("fixture",&json!({"retryForgetId":"j"})).await.unwrap();
+    assert_eq!(tx.pending_forget().await.unwrap(),["j"]);
     tx.apply_forget("fixture","j",None,Some(&FixtureCleanup)).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -229,21 +234,34 @@ async fn settings_and_task_scope() {
  }).await;
 }
 #[tokio::test]
-async fn ten_thousand_notes() {
+async fn thirty_thousand_notes() {
     isolated(|db|async move{
    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
    db.seed(&store,&ctx,&fence,BASE).await;
-   for start in (1..=10000).step_by(250){
+   let start_seed=std::time::Instant::now();
+   for start in (1..=30000).step_by(250){
    if (start-1)%1000==0 {store.renew(&ctx,&fence).await.unwrap();}
    db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
     SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','记录',CASE WHEN i=27 THEN '晴天' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({start},{}) i",start+249)).await;
    }
+   eprintln!("D27 seed 30k: {:?}",start_seed.elapsed());
    sqlx::query("ANALYZE app.memory_posting,app.workspace_memories").execute(&db.admin).await.unwrap();
    let mut tx=store.read(&ctx).await.unwrap();
    let plan:Vec<String>=sqlx::query_scalar("EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM app.workspace_memories WHERE wid=app.current_wid() AND owner_user_id='fixture' AND status='active' AND id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind='workspace_memory' AND gram=ANY(ARRAY['晴天'])) ORDER BY updated_at DESC,id LIMIT 50").fetch_all(tx.connection()).await.unwrap();
    for line in plan.iter().filter(|line|line.contains("Scan")||line.contains("Execution Time")){eprintln!("{line}");}
+   assert!(plan.iter().any(|l|l.contains("memory_posting_pkey")));
+   assert!(plan.iter().any(|l|l.contains("workspace_memories_pkey")));
+   drop(tx);
+   let mut timings=Vec::new();
+   for _ in 0..112{
+   let begin=std::time::Instant::now();
+   let mut tx=store.read(&ctx).await.unwrap();
    let result=tx.memory_rows(&Reader::owner("fixture"),Pool::Note,&Filter{query:Some("晴天"),unified:true,..Default::default()},50).await.unwrap();
    assert_eq!(result.len(),1);assert_eq!(result[0].id,"27");
+   timings.push(begin.elapsed());
+   }
+   timings.sort();
+   eprintln!("D27 30k notes / 112 rare pair searches incl. tx: median {:?}, p95 {:?}, max {:?}",timings[55],timings[106],timings[111]);
  }).await;
 }
 
@@ -432,6 +450,14 @@ async fn ambiguous_inbox_delivery_does_not_start_a_second_worker() {
     assert_ne!(key,next);
     assert!(!tx.memory_complete("fixture",&key,&json!({"failed":true}),&Inbox).await.unwrap());
     assert!(tx.memory_complete("fixture",&next,&json!({"items":[]}),&Inbox).await.unwrap());
+    sqlx::query("UPDATE app.assistant_memory_settings SET cursor_seq=0 WHERE bot_id='a'").execute(tx.connection()).await.unwrap();
+    assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+    let close:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE uncertain").fetch_one(tx.connection()).await.unwrap();
+    tx.save_memory_settings("fixture",&json!({"closeWorkId":close})).await.unwrap();
+    assert!(!tx.memory_complete("fixture",&close,&json!({"failed":true}),&Inbox).await.unwrap());
+    assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.memory_changes WHERE action='memory.closed-unknown'").fetch_one(tx.connection()).await.unwrap();
+    assert_eq!(count,1);
     tx.commit().await.unwrap();
  }).await;
 }
@@ -577,5 +603,69 @@ async fn resident_editor_routes_and_usage_respect_revocation() {
         let mut tx=store.read(&ctx).await.unwrap();
         assert!(tx.routing_members(&reader).await.unwrap().is_empty());
         assert!(!string(&tx.memory_core("fixture","b").await.unwrap(),"rendered").contains("常驻主题"));
+    }).await;
+}
+
+#[tokio::test]
+async fn agent_matter_scope_and_message_source() {
+    let cipher = core_domain::legacy_crypto::WorkspaceCipher::from_workspace_key(&[5; 32]).unwrap();
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+          VALUES(app.current_wid(),'book','personal','fixture','matters-repo','repo','','workspace','active',1,1,1,'repo');
+          UPDATE app.memory_documents SET book_id='book',page_slug='weekly' WHERE id='doc';
+          INSERT INTO app.matter_pages VALUES(app.current_wid(),'doc','repo','[]','不要注入正文',true,(extract(epoch FROM now())*1000)::bigint,'[]','[]',2,'{}',1);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+          INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
+          VALUES(app.current_wid(),'rule','personal','fixture','workspace','rule','项目规则','不要注入正文',repeat('1',64),3,3);").await;
+        let scope=AgentScope{owner:"fixture",project:Some("repo"),others:false,only:false};
+        let mut tx=store.read(&ctx).await.unwrap();
+        let rows=tx.agent_rows(&scope,None,false).await.unwrap();
+        assert_eq!(rows[0][0].extra["pageSlug"],"weekly");
+        assert_eq!(rows[0][0].extra["source"],"matter");
+        let headers=tx.auto_titles("fixture",Some("repo")).await.unwrap();
+        assert_eq!(headers.len(),2);
+        assert!(!json!(headers).to_string().contains("不要注入正文"));
+        assert_eq!(tx.agent_source(&scope,"message:msg",&cipher).await.unwrap()["content"],"周报");
+        let other=AgentScope{only:true,project:Some("other"),..scope};
+        assert!(tx.agent_rows(&other,None,false).await.unwrap().iter().all(Vec::is_empty));
+        assert!(tx.agent_source(&other,"message:msg",&cipher).await.is_err());
+        assert!(tx.agent_source(&scope,"cli:fake:turn",&cipher).await.is_err());
+        drop(tx);
+        // On the D27-only baseline bind the encrypted cache to a synthetic
+        // projection. Never create or replace an existing peer relation.
+        let standalone:bool=sqlx::query_scalar("SELECT bool_and(to_regclass(t) IS NULL) FROM unnest(ARRAY['app.cli_agent_sessions','app.cli_agent_turns','app.cli_agent_conversation','app.group_cli_scope','app.cli_team_workers']) t").fetch_one(&db.admin).await.unwrap();
+        if standalone {
+            sqlx::raw_sql("CREATE TABLE app.cli_agent_sessions(wid uuid,key text,hidden bigint,PRIMARY KEY(wid,key));
+             CREATE TABLE app.cli_agent_turns(wid uuid,session_key text,turn_id text,ended_at bigint,digest_json text,PRIMARY KEY(wid,session_key,turn_id));
+             CREATE TABLE app.cli_agent_conversation(wid uuid,session_key text,turn_id text,seq bigint,ts bigint,legacy_seq bigint,body text,PRIMARY KEY(wid,legacy_seq));
+             CREATE TABLE app.group_cli_scope(wid uuid,session_key text,PRIMARY KEY(wid,session_key));
+             CREATE TABLE app.cli_team_workers(wid uuid,session_key text,PRIMARY KEY(wid,session_key));
+             SELECT control.protect(t::regclass),control.guard(t::regclass) FROM unnest(ARRAY['app.cli_agent_sessions','app.cli_agent_turns','app.cli_agent_conversation','app.group_cli_scope','app.cli_team_workers']) t;
+             SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime'").execute(&db.admin).await.unwrap();
+            let mut write=store.write(&ctx,&fence).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_sessions VALUES(app.current_wid(),'s',0)").execute(write.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_turns VALUES(app.current_wid(),'s','turn',5,$1)").bind(cipher.encrypt_json(&json!({"prompt":"原话","reply":"缓存"})).unwrap()).execute(write.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_conversation VALUES(app.current_wid(),'s','turn',1,2,3,$1)").bind(cipher.encrypt_json(&json!({"kind":"assistant","text":"实际回复"})).unwrap()).execute(write.connection()).await.unwrap();
+            sqlx::query("UPDATE app.matter_pages SET turns_json=$1").bind(json!([{"ref":"cli:s:turn","at":5}]).to_string()).execute(write.connection()).await.unwrap();
+            write.commit().await.unwrap();
+            let mut read=store.read(&ctx).await.unwrap();
+            let turn=read.agent_source(&scope,"cli:s:turn",&cipher).await.unwrap();
+            assert_eq!(turn["prompt"],"原话");
+            assert_eq!(turn["reply"],"实际回复");
+            assert!(read.agent_source(&other,"cli:s:turn",&cipher).await.is_err());
+            drop(read);
+            db.seed(&store,&ctx,&fence,"INSERT INTO app.group_cli_scope VALUES(app.current_wid(),'s')").await;
+            assert!(store.read(&ctx).await.unwrap().agent_source(&scope,"cli:s:turn",&cipher).await.is_err());
+        }
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.user_topic_access VALUES(app.current_wid(),'parent','b','none','a','x','text',2);
+         UPDATE app.kb_books SET status='deleted' WHERE id='book'").await;
+        let mut tx=store.read(&ctx).await.unwrap();
+        assert_eq!(tx.auto_titles("fixture",Some("repo")).await.unwrap().len(),1);
+        assert!(tx.agent_source(&scope,"message:msg",&cipher).await.is_err());
+        assert!(tx.agent_rows(&scope,None,true).await.unwrap()[0].is_empty());
     }).await;
 }

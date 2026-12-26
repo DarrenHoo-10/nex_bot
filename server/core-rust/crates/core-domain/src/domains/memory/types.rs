@@ -57,6 +57,7 @@ pub struct Filter<'a> {
     pub kind: Option<&'a str>,
 }
 
+#[derive(Clone)]
 pub struct Row {
     pub pool: Pool,
     pub id: String,

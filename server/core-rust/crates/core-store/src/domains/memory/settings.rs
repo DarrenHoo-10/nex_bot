@@ -271,6 +271,40 @@ impl PgWrite {
     }
     pub async fn save_memory_settings(&mut self, owner: &str, v: &Value) -> Result<()> {
         self.lock_workflow().await?;
+        self.check_owner(owner)?;
+        if v.get("closeWorkId").is_some() || v.get("retryForgetId").is_some() {
+            if !matches!(self.context().principal(), Principal::User(_)) {
+                return Err(CoreError::Forbidden);
+            }
+            if v.get("closeWorkId").is_some() {
+                let key = required(v, "closeWorkId", 100)?;
+                let bot: Option<String> = opt!(
+                    self,
+                    "DELETE FROM app.memory_work w WHERE w.id=$1 AND w.uncertain AND w.bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$2) RETURNING bot_id",
+                    key,
+                    owner
+                );
+                let bot = bot.ok_or(CoreError::Conflict)?;
+                exec!(
+                    self,
+                    "UPDATE app.assistant_memory_settings SET next_attempt=$2,last_error='结果不明，已关闭' WHERE bot_id=$1",
+                    bot,
+                    i64::MAX
+                );
+            } else {
+                let key = required(v, "retryForgetId", 100)?;
+                if exec!(
+                    self,
+                    "DELETE FROM app.memory_forget_retry WHERE rule_id=$1",
+                    key
+                ) != 1
+                {
+                    return Err(CoreError::Conflict);
+                }
+            }
+            self.notify_on_commit("memory.due");
+            return Ok(());
+        }
         if !string(v, "botId").is_empty() {
             return Err(error("记忆已改为统一开关，请更新客户端后设置"));
         }
@@ -293,7 +327,7 @@ impl PgWrite {
         }
         exec!(
             self,
-            "DELETE FROM app.memory_work WHERE bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
+            "DELETE FROM app.memory_work WHERE NOT uncertain AND bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
             owner
         );
         exec!(self,"INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version)

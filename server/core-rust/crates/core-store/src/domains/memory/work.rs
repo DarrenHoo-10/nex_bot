@@ -200,6 +200,11 @@ impl PgWrite {
             );
             return Ok(false);
         }
+        exec!(
+            self,
+            "UPDATE app.memory_work SET uncertain=false WHERE id=$1 AND uncertain",
+            key
+        );
         let work: Option<Value> = opt!(
             self,
             "DELETE FROM app.memory_work w WHERE id=$1 RETURNING to_jsonb(w)-'wid'",
@@ -227,7 +232,8 @@ impl PgWrite {
             return Ok(false);
         }
         let ts = now();
-        let correction = kind == "topic"
+        let correction = output["failed"] != true
+            && kind == "topic"
             && output["topics"]
                 .as_array()
                 .into_iter()

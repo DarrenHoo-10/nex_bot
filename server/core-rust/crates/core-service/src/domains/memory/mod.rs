@@ -24,6 +24,7 @@ use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
+mod agent;
 mod background;
 mod client;
 mod search;
@@ -247,7 +248,7 @@ async fn write(
                 let headers = store
                     .read(&ctx)
                     .await?
-                    .memory_index(&Reader::owner(OWNER), filter(v).project)
+                    .auto_titles(OWNER, filter(v).project)
                     .await?;
                 headers
                     .iter()
@@ -437,11 +438,32 @@ pub async fn device_memory(
     if !v.is_object() {
         return Err(CoreError::Invalid);
     }
-    if string(&v, "project").is_empty() && v["all"] != true {
+    let named = !matches!(string(&v, "project").trim(), "" | "all" | "auto");
+    if matches!(string(&v, "project"), "" | "auto") && v["all"] != true {
         v["project"] = json!(call.project);
     }
     if !v["id"].is_string() && v["memoryId"].is_string() {
         v["id"] = v["memoryId"].clone();
+    }
+    let filters = filter(&v);
+    let scope = core_store::domains::memory::AgentScope {
+        owner: OWNER,
+        project: filters.project,
+        others: !named && !filters.project_only,
+        only: filters.project_only,
+    };
+    if matches!(call.command, "show" | "open" | "source")
+        || (call.command == "find" && (v["open"].is_string() || v["source"].is_string()))
+    {
+        let key = v["source"]
+            .as_str()
+            .or_else(|| v["open"].as_str())
+            .unwrap_or_else(|| string(&v, "id"));
+        return agent::open(&mut store.read(ctx).await?, &scope, key, &config).await;
+    }
+    if matches!(call.command, "recall" | "find") && filters.kind.is_none() && v["includeKb"] != true
+    {
+        return agent::find(store, ctx, &config, &scope, &v).await;
     }
     if let Some(raw) = v["id"].as_str() {
         v["id"] = json!(
@@ -458,13 +480,6 @@ pub async fn device_memory(
         other => other,
     };
     let data = match command {
-        "show" => {
-            store
-                .read(ctx)
-                .await?
-                .device_note(OWNER, required(&v, "id", 100)?)
-                .await?
-        }
         "list" => {
             let f = filter(&v);
             let n = limit(&v, 30, 500) as usize;

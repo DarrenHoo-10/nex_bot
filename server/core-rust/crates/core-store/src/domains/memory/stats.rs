@@ -49,6 +49,10 @@ impl PgRead {
             vec![]
         };
         summary["organizers"] = json!(organizers);
+        summary["pendingForget"] = val!(
+            self,
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('id',f.id,'attempts',coalesce(r.attempts,0),'paused',coalesce(r.attempts>=8,false)) ORDER BY f.created_at,f.id),'[]') FROM app.memory_forget_rules f LEFT JOIN app.memory_forget_retry r ON f.id=r.rule_id WHERE f.status<>'completed'"
+        );
         Ok(summary)
     }
 }

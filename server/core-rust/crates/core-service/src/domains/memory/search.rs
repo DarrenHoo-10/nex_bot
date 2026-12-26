@@ -151,13 +151,14 @@ fn topic_vote(all: &[Row], query: &str, vector: Option<&Vector>) -> Vec<String> 
 }
 #[cfg(test)]
 fn fuse(pools: Vec<Vec<Row>>, query: &str, vector: Option<&Vector>) -> Vec<Hit> {
-    fuse_routes(pools, query, vector, &[])
+    fuse_routes(pools, query, vector, &[], true)
 }
 fn fuse_routes(
     pools: Vec<Vec<Row>>,
     query: &str,
     vector: Option<&Vector>,
     members: &[(String, String, String)],
+    route: bool,
 ) -> Vec<Hit> {
     let mut lexical_hits = Vec::new();
     let mut vectors = Vec::new();
@@ -232,7 +233,11 @@ fn fuse_routes(
         e.1.push("vector");
         e.2 = Some(cos);
     }
-    let topics = topic_vote(&all, query, vector);
+    let topics = if route {
+        topic_vote(&all, query, vector)
+    } else {
+        vec![]
+    };
     for (&i, (score, stages, _)) in &mut scores {
         if (all[i].pool == Pool::Memory
             && topics
@@ -395,6 +400,7 @@ impl Search<'_> {
         }
         let mut groups = vec![];
         let mut members = Vec::new();
+        let route = !self.reader.public;
         let f = Filter {
             project: filter.project,
             unified: filter.unified,
@@ -407,7 +413,7 @@ impl Search<'_> {
         };
         {
             let mut tx = self.store.read(self.ctx).await?;
-            if pools.contains(&Pool::Memory) && pools.len() > 1 {
+            if route && pools.contains(&Pool::Memory) && pools.len() > 1 {
                 members = tx.routing_members(&self.reader).await?;
             }
             for &pool in pools {
@@ -418,7 +424,7 @@ impl Search<'_> {
         }
         let query = q.to_owned();
         out.hits = tokio::task::spawn_blocking(move || {
-            fuse_routes(groups, &query, vector.as_ref(), &members)
+            fuse_routes(groups, &query, vector.as_ref(), &members, route)
         })
         .await
         .map_err(|_| CoreError::Internal)?;
@@ -686,4 +692,84 @@ fn legacy_hybrid_goldens() {
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn legacy_query_matrix() {
+    use core_domain::legacy_digest::hash;
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D27/corpus.json")).unwrap();
+    let vectors: Vec<Vec<f32>> = serde_json::from_value(fixture["vectors"].clone()).unwrap();
+    let scores: Vec<f64> = serde_json::from_value(fixture["scores"].clone()).unwrap();
+    let vector = Vector {
+        model: "fixture".into(),
+        values: vec![1., 0.],
+    };
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut diff = std::collections::BTreeMap::<String, (usize, usize)>::new();
+    let start = std::time::Instant::now();
+    let ids = |hits: &[Hit]| hits.iter().map(|h| h.row.id.as_str()).collect::<String>();
+    for group in fixture["corpus"].as_array().unwrap() {
+        let pool: Vec<Row> = group["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, doc)| {
+                let mut row = Row {
+                    pool: Pool::Document,
+                    id: i.to_string(),
+                    title: doc[0].as_str().unwrap().into(),
+                    content: doc[1].as_str().unwrap().into(),
+                    version: 1,
+                    updated: i as i64,
+                    extra: json!({}),
+                    vector: Some(
+                        vectors[i]
+                            .iter()
+                            .copied()
+                            .flat_map(f32::to_le_bytes)
+                            .collect(),
+                    ),
+                    vector_hash: None,
+                };
+                if i != 6 {
+                    row.vector_hash = Some(hash(&row.embedding()));
+                }
+                row
+            })
+            .collect();
+        for case in group["cases"].as_array().unwrap() {
+            let kind = case[0].as_str().unwrap();
+            let query = case[1].as_str().unwrap();
+            *counts.entry(kind.into()).or_default() += 1;
+            let mut actual = vec![ids(&fuse(vec![pool.clone()], query, None))];
+            for rerank in [false, true] {
+                let mut hits = fuse(vec![pool.clone()], query, Some(&vector));
+                complete(&mut hits, rerank.then(|| scores.clone()));
+                actual.push(ids(&hits));
+            }
+            for (i, got) in actual.into_iter().enumerate() {
+                let expected = case[i + 2].as_str().unwrap();
+                if expected != got {
+                    let key = format!("{kind}/{}", ["lexical", "vector", "rerank"][i]);
+                    let entry = diff.entry(key).or_default();
+                    if expected.chars().all(|c| got.contains(c)) && got.len() == expected.len() {
+                        entry.1 += 1;
+                    } else {
+                        entry.0 += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "D27 oracle: {counts:?}, {} rankings, elapsed {:?}, (set, order) differences: {diff:?}",
+        counts.values().sum::<usize>() * 3,
+        start.elapsed()
+    );
+    assert_eq!(counts.len(), 12);
+    assert!(counts.values().all(|n| *n > 100));
+    assert!(diff.is_empty());
 }
