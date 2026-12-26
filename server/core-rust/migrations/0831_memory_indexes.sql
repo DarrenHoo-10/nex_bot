@@ -65,15 +65,6 @@ CREATE UNIQUE INDEX archive_last ON app.conversation_episodes(wid,conversation_i
 CREATE INDEX memory_due ON app.assistant_memory_settings(wid,next_attempt,bot_id) WHERE enabled=1;
 CREATE INDEX memory_import_order ON app.assistant_memory_imports(wid,bot_id,legacy_seq);
 
--- D06's preview reads bot_lifecycle_revisions. Use its shared row lock
--- and revision trigger. The name also makes attach_bot_scope idempotent.
-CREATE TRIGGER bot_scope_changed AFTER INSERT OR UPDATE OR DELETE ON app.memory_documents
- FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope();
-CREATE TRIGGER bot_scope_changed AFTER INSERT OR UPDATE OR DELETE ON app.assistant_memories
- FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope();
-CREATE TRIGGER bot_scope_changed AFTER INSERT OR UPDATE OR DELETE ON app.assistant_topics
- FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope();
-
 -- v127. The matter source may be installed by D26 before D27 is loaded.
 CREATE FUNCTION app.memory_privacy_required(w uuid,k text) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
 DECLARE src jsonb; matter boolean:=false;

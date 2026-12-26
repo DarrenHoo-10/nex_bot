@@ -296,6 +296,57 @@ async fn mirror_cleanup_and_stale_embedding() {
 }
 
 #[tokio::test]
+async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row() {
+    isolated(|db| async move {
+        for table in ["memory_documents", "assistant_memories", "assistant_topics"] {
+            // pg_trigger.tgtype is a bit mask: AFTER STATEMENT INSERT=4,
+            // DELETE=8 and AFTER ROW UPDATE=16|1. Count duplicate hooks even
+            // if a new migration gives the extra trigger a different name.
+            let shape: (i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT count(*),
+                 count(*) FILTER (WHERE tgname='bot_scope_insert' AND tgtype=4
+                    AND tgnewtable='scope_rows' AND tgoldtable IS NULL AND enabled),
+                 count(*) FILTER (WHERE tgname='bot_scope_delete' AND tgtype=8
+                    AND tgoldtable='scope_rows' AND tgnewtable IS NULL AND enabled),
+                 count(*) FILTER (WHERE tgname='bot_scope_changed' AND tgtype=17
+                    AND tgoldtable IS NULL AND tgnewtable IS NULL AND enabled)
+                 FROM (SELECT *, tgenabled IN ('O','A') AND tgfoid='app.bump_bot_scope()'::regprocedure AS enabled
+                    FROM pg_catalog.pg_trigger
+                    WHERE tgrelid=to_regclass('app.'||$1::text) AND NOT tgisinternal
+                      AND (tgfoid='app.bump_bot_scope()'::regprocedure OR starts_with(tgname::text,'bot_scope_'))) hooks"
+            ).bind(table).fetch_one(&db.admin).await.unwrap();
+            assert_eq!(shape,(3,1,1,1),"{table}");
+        }
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let revision = "SELECT revision FROM app.bot_lifecycle_revisions WHERE bot_id='a'";
+        let mut expected: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
+        for statement in [
+            "INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,storage_key,content_hash,source_json,status,created_at,updated_at)
+                SELECT app.current_wid(),k,'personal','fixture','bot','a',k,k,repeat('a',64),'{}','active',1,1 FROM unnest(ARRAY['scope1','scope2']) k",
+            "INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+                SELECT app.current_wid(),k,'a','topic',k,k,'[]',1,1 FROM unnest(ARRAY['scope1','scope2']) k",
+            "INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary)
+                SELECT app.current_wid(),k,'a',k FROM unnest(ARRAY['scope1','scope2']) k",
+            "DELETE FROM app.assistant_topics WHERE topic_id IN ('scope1','scope2')",
+            "DELETE FROM app.assistant_memories WHERE id IN ('scope1','scope2')",
+            "DELETE FROM app.memory_documents WHERE id IN ('scope1','scope2')",
+        ] {
+            let result = sqlx::query(statement).execute(tx.connection()).await.unwrap();
+            assert_eq!(result.rows_affected(),2);
+            expected += 2;
+            let current: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(current,expected,"{statement}");
+        }
+        tx.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
 async fn bot_preview_revision_tracks_memory_writes_once_per_bot() {
     isolated(|db| async move{
         let store=db.store().await;
