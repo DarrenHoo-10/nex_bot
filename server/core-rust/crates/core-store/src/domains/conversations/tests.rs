@@ -260,3 +260,5 @@ async fn topic_tombstone_rejects_late_drains_and_scrubs_attached_context() {
         assert_eq!(revoked,(3,"redaction".into(),vec!["answer".into(),"summary".into()]));
     }).await
 }
+
+mod locking;

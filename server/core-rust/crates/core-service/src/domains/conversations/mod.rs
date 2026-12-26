@@ -290,6 +290,7 @@ async fn input(tx: &mut PgWrite, data: &Value, session: &str, hooks: &Services) 
     } else {
         serde_json::from_value(data["attachments"].clone()).map_err(|_| invalid("附件无效"))?
     };
+    tx.lock_workflow().await?;
     tx.lock_inbox(bot).await?;
     if data.get("askAction").is_some() || data.get("askId").is_some() {
         let action = data["askAction"].as_str().unwrap_or_default();

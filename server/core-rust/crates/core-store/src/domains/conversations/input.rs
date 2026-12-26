@@ -67,6 +67,7 @@ impl PgWrite {
     }
 
     pub async fn send_chat(&mut self, s: Submission<'_>, hooks: &Services) -> Result<Sent> {
+        self.lock_workflow().await?;
         let bot = text(s.bot, 100)?;
         let client = text(s.client, 200)?;
         let content = text(s.content, 32_000)?;
