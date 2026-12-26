@@ -42,7 +42,7 @@ pub(super) struct Destination {
 pub(super) fn write_error(err: sqlx::Error) -> Error {
     match err.as_database_error().and_then(|e| e.code()).as_deref() {
         Some("23505" | "23503" | "23514" | "23502") => Error::Integrity,
-        _ => Error::Database,
+        _ => err.into(),
     }
 }
 
@@ -82,7 +82,7 @@ impl Destination {
                 |e| match e.as_database_error().and_then(|e| e.code()).as_deref() {
                     Some("23505") => Error::BatchConflict,
                     Some("P7002") => Error::AlreadySealed,
-                    _ => Error::Database,
+                    _ => e.into(),
                 },
             )?;
         let dst = Self { wid, batch };
@@ -525,7 +525,7 @@ async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Resul
         .map_err(|err| {
             match err.as_database_error().and_then(|e| e.code()).as_deref() {
                 Some("22P05" | "22P02" | "22003") => m.invalid_source(c),
-                _ => Error::Database,
+                _ => err.into(),
             }
         })?;
         json.push((i, canonical.into_iter()));

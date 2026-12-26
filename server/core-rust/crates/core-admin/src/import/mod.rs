@@ -36,6 +36,7 @@ pub enum Error {
     BatchConflict,
     AlreadySealed,
     Integrity,
+    Busy,
     Database,
     Key,
     Interrupted,
@@ -47,6 +48,7 @@ impl std::fmt::Display for Error {
             Self::BatchConflict => f.write_str("本次切换已有其他导入批次，请使用原快照和计划续跑"),
             Self::AlreadySealed => f.write_str("该导入批次已封存"),
             Self::AlreadyRunning => f.write_str("已有导入在运行"),
+            Self::Busy => f.write_str("数据库繁忙，请稍后用原快照和原计划续跑"),
             Self::InvalidSource { table, column } => write!(f, "源数据无效（{table}.{column}）"),
             _ => write!(f, "{self:?}"),
         }
@@ -64,8 +66,11 @@ impl From<std::io::Error> for Error {
     }
 }
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Database
+    fn from(error: sqlx::Error) -> Self {
+        match core_store::postgres::db_error(error) {
+            core_domain::CoreError::Busy => Self::Busy,
+            _ => Self::Database,
+        }
     }
 }
 

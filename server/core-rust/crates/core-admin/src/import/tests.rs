@@ -1261,6 +1261,49 @@ async fn assert_no_batch(pool: &PgPool) {
     assert_eq!(counts, (0, 0, 0));
 }
 
+#[test]
+fn a_pool_timeout_is_busy_but_a_closed_pool_is_not() {
+    assert_eq!(Error::from(sqlx::Error::PoolTimedOut), Error::Busy);
+    assert_eq!(Error::from(sqlx::Error::PoolClosed), Error::Database);
+}
+
+#[tokio::test]
+async fn busy_import_rolls_back_and_resumes_from_the_original_snapshot() {
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        db.phase("IMPORTING").await;
+        let plan = plan(db.wid);
+        let copy = CopyDb::new(PREFS);
+        db.admin
+            .execute(
+                "CREATE FUNCTION app.interrupt_import() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF NEW.key='b' THEN RAISE SQLSTATE '57014'; END IF;
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER test_busy BEFORE INSERT ON app.user_preferences
+             FOR EACH ROW EXECUTE FUNCTION app.interrupt_import();",
+            )
+            .await
+            .unwrap();
+        let result = plan.run(&db.import, &[copy.snapshot()], |_| true).await;
+        assert!(matches!(result, Err(Error::Busy)), "{result:?}");
+        let counts: (i64,i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM app.user_preferences), (SELECT count(*) FROM control.import_chunk)"
+        ).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(counts, (1, 1));
+        db.admin
+            .execute("DROP TRIGGER test_busy ON app.user_preferences")
+            .await
+            .unwrap();
+        let report = plan
+            .run(&db.import, &[copy.snapshot()], |_| true)
+            .await
+            .unwrap();
+        assert_eq!((report.inserted, report.checked), (2, 3));
+    }
+    isolated(scenario).await;
+}
+
 #[tokio::test]
 async fn batch_reservation_rolls_back_before_any_durable_work() {
     async fn scenario(db: core_store::postgres::fixture::Database) {
