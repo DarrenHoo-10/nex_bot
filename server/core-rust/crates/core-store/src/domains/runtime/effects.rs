@@ -344,6 +344,8 @@ impl PgWrite {
         .await?;
         Ok(Some(op))
     }
+    /// D04 owns the outer receipt transaction when a device reports back.
+    /// Never open a nested PgStore transaction from that path.
     pub async fn settle_tool_effect(
         &mut self,
         attempt: &Attempt,
@@ -351,21 +353,27 @@ impl PgWrite {
         dispatch: Dispatch,
         ports: &Ports,
     ) -> Result<()> {
-        self.lock_workflow().await?;
+        self.record_tool(attempt, op, &dispatch, ports).await
+    }
+
+    pub(super) async fn write_tool_outcome(
+        &mut self,
+        attempt: &Attempt,
+        op: &Operation,
+        dispatch: &Dispatch,
+        mask: &dyn ToolResultMask<PgWrite>,
+    ) -> Result<()> {
         let id = &op.call_id;
-        let matched:bool=val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
-         JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
-         WHERE c.id=$1 AND c.argument_hash=$2 AND c.version=$3 AND c.status='executing' AND t.status='running'
-           AND c.effect_key=$4 AND l.owner_epoch=$5 AND c.delivery_run=l.run_id FOR UPDATE OF t,c)",id,&op.hash,op.version,attempt.key.as_str(),number(self.fence().epoch())?);
-        if !matched {
-            return Err(CoreError::StaleFence);
-        }
         match dispatch {
-            Dispatch::Delivered(mut result) if result.outcome != ToolOutcome::Unknown => {
+            Dispatch::Delivered(result) if result.outcome != ToolOutcome::Unknown => {
+                let mut result = result.clone();
                 if result.call_id != *id {
                     return Err(CoreError::Conflict);
                 }
-                ports.mask_result(self, id, &mut result).await?;
+                mask.mask_result(self, id, &mut result).await?;
+                if result.call_id != *id || result.outcome == ToolOutcome::Unknown {
+                    return Err(CoreError::Conflict);
+                }
                 self.write_result(&result).await?;
                 self.finish(attempt, Outcome::Sent(id)).await?;
             }

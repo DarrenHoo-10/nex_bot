@@ -175,9 +175,20 @@ pub enum Retention {
     },
 }
 
+/// Local D16 redaction in the same write as the receipt. The registration
+/// path only gets this database capability, never a dispatcher or client.
+pub trait ToolResultMask<W>: Send + Sync {
+    fn mask_result<'a>(
+        &'a self,
+        tx: &'a mut W,
+        id: &'a str,
+        result: &'a mut ToolResult,
+    ) -> Pending<'a, ()>;
+}
+
 /// W operations are short and local to the same PgWrite. Only dispatch and
 /// media may perform external I/O. D16 must mask all material before commit.
-pub trait Dependencies<W>: TaskModels<W> {
+pub trait Dependencies<W>: TaskModels<W> + ToolResultMask<W> {
     fn run_options<'a>(&'a self, tx: &'a mut W, work: &'a Candidate) -> Pending<'a, RunOptions>;
     fn permit<'a>(
         &'a self,
@@ -203,12 +214,6 @@ pub trait Dependencies<W>: TaskModels<W> {
     fn approval<'a>(&'a self, tx: &'a mut W, op: &'a Operation) -> Pending<'a, ()>;
     fn recheck<'a>(&'a self, tx: &'a mut W, op: &'a Operation) -> Pending<'a, ()>;
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch>;
-    fn mask_result<'a>(
-        &'a self,
-        tx: &'a mut W,
-        id: &'a str,
-        result: &'a mut ToolResult,
-    ) -> Pending<'a, ()>;
     fn media<'a>(
         &'a self,
         run: &'a Run,
