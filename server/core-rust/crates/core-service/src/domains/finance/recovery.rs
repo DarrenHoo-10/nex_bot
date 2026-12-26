@@ -75,14 +75,22 @@ impl Channel<'_> {
         let app = self.app;
         let expected = version(p, app)?;
         if let Some(reason) = p.resume {
-            // A proven unsent action can be undone locally even while Stock
-            // is offline. Other outcomes require Core still to be the owner.
-            if reason == ChannelOutcome::Unsent && current.is_none() {
-                return Ok(Resolution::Confirmed(reason, Value::Null));
-            }
             let actual = match current {
                 Some(v) => v.clone(),
-                None => self.ownership().await?,
+                None => match self.ownership().await {
+                    Ok(v) => v,
+                    // A proven unsent action can be undone locally while Stock
+                    // is out of reach. If it answers, it decides: somebody else
+                    // may have taken the channel since, and only one side may
+                    // receive.
+                    Err(e)
+                        if reason == ChannelOutcome::Unsent
+                            && (e == CoreError::Timeout || is_unsent(&e)) =>
+                    {
+                        return Ok(Resolution::Confirmed(reason, Value::Null));
+                    }
+                    Err(e) => return Err(e),
+                },
             };
             if !owned_by(&actual, app, "core") {
                 return mismatch(&actual, app, expected);
