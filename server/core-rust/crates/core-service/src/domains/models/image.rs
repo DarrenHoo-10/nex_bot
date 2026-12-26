@@ -198,6 +198,11 @@ fn generation_url(endpoint: &str, network: &Network) -> Result<Url> {
 fn image_addresses_block_zero_and_link_local_before_starting_io() {
     for policy in [Network::Local, Network::Public { exceptions: vec![] }] {
         for host in [
+            "[::]",
+            "[fe80::1]",
+            "[febf::1]",
+            "[64:ff9b::10.20.30.40]",
+            "[64:ff9b::a9fe:a9fe]",
             "169.254.169.254",
             "169.254.0.1",
             "0.0.0.0",
