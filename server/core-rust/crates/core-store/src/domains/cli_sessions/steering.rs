@@ -137,8 +137,18 @@ impl PgWrite {
         b: &Value,
         c: &WorkspaceCipher,
     ) -> Result<()> {
-        let edited = edit_body(b, field(b, "text")?);
-        sqlx::query("UPDATE app.cli_agent_outbox SET status='pending',op_id=NULL,delivery='queue',version=version+1,body=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1")
+        let mut edited = b.clone();
+        let obj = edited.as_object_mut().ok_or(CoreError::Invalid)?;
+        for field in [
+            "interruptWaiting",
+            "questionId",
+            "afterInterrupt",
+            "expectedTurnId",
+            "fromQueue",
+        ] {
+            obj.remove(field);
+        }
+        sqlx::query("UPDATE app.cli_agent_outbox SET status='pending',op_id=NULL,error_code=NULL,delivery=CASE WHEN delivery='steer' THEN 'queue' ELSE delivery END,version=version+1,body=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1")
         .bind(field(row,"id")?).bind(c.encrypt_json(&edited)?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }

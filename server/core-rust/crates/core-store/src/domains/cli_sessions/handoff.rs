@@ -243,6 +243,12 @@ impl PgWrite {
                     .ok_or(CoreError::Conflict)?
                     .remove(if resumed { "resumeOpId" } else { "startOpId" });
                 self.cli_save_pending(id, &p, c).await?;
+                if matches!(
+                    code,
+                    Some("not_sent" | "busy" | "device_offline" | "paused" | "turn_changed")
+                ) {
+                    continue;
+                }
                 let n=sqlx::query("UPDATE app.cli_agent_outbox SET status='failed',error_code=$4,version=version+1,updated_at=$5 WHERE wid=app.current_wid() AND workbench_id=$1 AND id IN ($2,$3) AND status IN ('pending','claimed','uncertain') AND op_id IS NULL")
                 .bind(id).bind(waiting.as_str()).bind(p["firstEntryId"].as_str()).bind(code).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
                 if n.rows_affected() > 0 {

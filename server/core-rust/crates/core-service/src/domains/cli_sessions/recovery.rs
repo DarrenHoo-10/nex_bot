@@ -6,6 +6,7 @@ impl Hub {
         mut tx: PgWrite,
         key: &str,
         mut b: Value,
+        call: &Call,
     ) -> Result<Value> {
         let (d, _) = split(key)?;
         let req = string(&b, "requestId")?.to_owned();
@@ -45,9 +46,7 @@ impl Hub {
             .ok_or(CoreError::Busy)?;
         self.deliver_media(&mut tx, d, &mut op.args).await?;
         let claimed = tx.cli_team_receipt(key, &req, &actor, c).await?;
-        tx.commit().await?;
-        self.register_images(&op.args).await?;
-        self.dispatch(op, socket)?;
+        self.commit_dispatch(tx, op, socket, call).await?;
         self.publish_queue(key).await?;
         Ok(claimed)
     }

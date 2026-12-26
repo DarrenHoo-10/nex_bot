@@ -7,6 +7,14 @@ use crate::{
 
 const SYNC_HEAD: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())";
 
+async fn connect(tx: &mut PgWrite, socket: Uuid) {
+    sqlx::query("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+        VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,$1)
+        ON CONFLICT(wid,id) DO UPDATE SET connection=excluded.connection")
+        .bind(socket).execute(tx.connection()).await.unwrap();
+    tx.cli_link("d", socket).await.unwrap();
+}
+
 #[tokio::test]
 async fn migrations_and_restart_preserve_claims_and_only_reconcile_inflight_effects() {
     async fn run(db: Database) {
@@ -21,7 +29,7 @@ async fn migrations_and_restart_preserve_claims_and_only_reconcile_inflight_effe
         let key = "d:pi:sample";
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", old_socket).await.unwrap();
+        connect(&mut tx, old_socket).await;
         tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"pi","nativeId":"sample","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
         for id in ["first", "second"] {
             tx.cli_submit(
@@ -73,7 +81,7 @@ async fn migrations_and_restart_preserve_claims_and_only_reconcile_inflight_effe
         .await
         .unwrap();
         tx.cli_recover(true, &cipher).await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         assert!(tx.cli_connected("d", old_socket).await.is_err());
         let pending = tx.cli_unknown("d", &sync::Round::default()).await.unwrap();
         assert_eq!(pending.len(), 1);
@@ -102,8 +110,12 @@ async fn migrations_and_restart_preserve_claims_and_only_reconcile_inflight_effe
         assert!(tx.cli_reply("d", &reply, &cipher).await.unwrap());
         let queue = tx.cli_queue(key, &cipher).await.unwrap();
         assert_eq!(queue["paused"], true);
-        assert_eq!(queue["entries"][0]["status"], "sent");
-        assert_eq!(queue["entries"][1]["status"], "pending");
+        assert_eq!(queue["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(queue["entries"][0]["status"], "pending");
+        assert_eq!(
+            tx.cli_send_receipt(key, "first", "first").await.unwrap()["status"],
+            "confirmed"
+        );
         assert!(
             tx.cli_claim(key, socket, None, &cipher)
                 .await
@@ -332,7 +344,7 @@ async fn codex_steer_matches_legacy_sqlite_on_late_settlement() {
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         let cases: Value =
             serde_json::from_str(include_str!("../../../../../fixtures/D25/recovery.json"))
                 .unwrap();
@@ -401,7 +413,7 @@ async fn boot_does_not_replay_or_retire_a_spoofed_steer_and_deduplicates_turn_fa
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         let key = "d:codex:one";
         tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"codex","nativeId":"one","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
         for (id, actor) in [
@@ -424,7 +436,7 @@ async fn boot_does_not_replay_or_retire_a_spoofed_steer_and_deduplicates_turn_fa
         let v = json!({"type":"cli.turn","endedAt":1000,"turn":1,"reason":"error","error":"startup failed"});
         assert!(tx.cli_accept_end(key, &v).await.unwrap());
         tx.cli_event(key, &v, &c, "ws", "owner").await.unwrap();
-        tx.cli_link("d", Uuid::new_v4()).await.unwrap();
+        connect(&mut tx, Uuid::new_v4()).await;
         assert!(!tx.cli_accept_end(key, &v).await.unwrap());
         let error:String=sqlx::query_scalar("SELECT turn_error FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1").bind(key).fetch_one(tx.connection()).await.unwrap();
         assert_eq!(error, "startup failed");
@@ -444,7 +456,7 @@ async fn waiting_matches_old_dispatch_frames_and_interrupt_does_not_bypass_cards
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         let key = "d:claude:x";
         let data: Value =
             serde_json::from_str(include_str!("../../../../../fixtures/D25/waiting.json")).unwrap();
@@ -483,7 +495,7 @@ async fn waiting_matches_old_dispatch_frames_and_interrupt_does_not_bypass_cards
             }
             assert_eq!(
                 tx.cli_send_receipt(key, &client, &client).await.unwrap()["status"],
-                "sent"
+                "confirmed"
             );
         }
         tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":"x","cwd":"/demo","configDir":"","state":"waiting","title":"sample","lastActivityAt":1000,"liveIn":"nexbot","terminal":"term"}]})).await.unwrap();
@@ -522,7 +534,7 @@ async fn queue_steer_cas_fallback_withdraw_and_wait_for_end() {
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         let key = "d:claude:x";
         let directory = |state: &str| json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":"x","cwd":"/demo","configDir":"","state":state,"title":"sample","lastActivityAt":1000,"liveIn":"nexbot","terminal":"term"}]});
         tx.cli_directory("d", &directory("running")).await.unwrap();
@@ -592,7 +604,7 @@ async fn handoff_keeps_context_until_exact_first_send_and_handles_unknown_abando
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         let dir = |n: &str| json!({"full":false,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":n,"cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]});
         let old = "d:claude:old";
         let new = "d:claude:new";
@@ -695,7 +707,7 @@ async fn logical_lifecycle_cascades_only_to_workers_reparents_side_and_prevents_
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         let root = "d:pi:lead";
         let mut boards: Vec<String> = vec![];
         for n in ["lead", "worker", "side", "fork", "other"] {
@@ -765,7 +777,7 @@ async fn handoff_failure_only_fails_bound_entry_and_resume_checks_the_generation
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         let key = "d:claude:old";
         tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":"old","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
         let id = tx.cli_board_id(key).await.unwrap();
@@ -852,4 +864,241 @@ async fn handoff_failure_only_fails_bound_entry_and_resume_checks_the_generation
         tx.commit().await.unwrap();
     }
     isolated(run).await
+}
+
+fn directory(state: &str) -> Value {
+    json!({"full":true,"seq":1,"removes":[],"upserts":[{
+        "engine":"pi","nativeId":"sample","cwd":"/demo","configDir":"",
+        "state":state,"title":"sample","lastActivityAt":1000
+    }]})
+}
+fn queued(id: &str, text: &str) -> Value {
+    json!({"requestId":id,"clientMessageId":id,"delivery":"queue","text":text})
+}
+#[tokio::test]
+async fn resume_skips_unknown_send_and_compact_and_requires_correlated_proof() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let key = "d:pi:sample";
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        for id in ["one", "two", "three"] {
+            tx.cli_submit(key, &queued(id, "same"), &c).await.unwrap();
+        }
+        let first = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(first.args["clientMessageId"], "one");
+        let unknown = |id: &str| json!({"opId":id,"ok":false,"error":{"code":"unknown"}});
+        tx.cli_reply("d", &unknown(&first.id), &c).await.unwrap();
+        assert_eq!(
+            tx.cli_op_status(&first.id).await.unwrap().as_deref(),
+            Some("unknown")
+        );
+        assert_eq!(
+            tx.cli_receipt_by_op(&first.id, &c).await,
+            Err(CoreError::UnknownEffect)
+        );
+        let entry = tx.cli_queue(key, &c).await.unwrap()["entries"][0].clone();
+        let edit = json!({"entryId":entry["id"],"expectedVersion":entry["version"],"text":"retry"});
+        assert_eq!(
+            tx.cli_edit("queue/edit", &edit, &c).await,
+            Err(CoreError::Conflict)
+        );
+        assert!(tx.cli_heads(&["d".to_owned()]).await.unwrap().is_empty());
+        let resume = json!({"key":key});
+        tx.cli_edit("queue/resume", &resume, &c).await.unwrap();
+        assert_eq!(tx.cli_heads(&["d".to_owned()]).await.unwrap(), vec![key]);
+        let mut item = json!({"kind":"user","id":"fresh","text":"same","ts":now_ms()});
+        assert!(
+            !tx.cli_confirm_items(key, &[item.clone()], &c)
+                .await
+                .unwrap()
+        );
+        item["clientMessageId"] = json!("two");
+        assert!(
+            !tx.cli_confirm_items(key, &[item.clone()], &c)
+                .await
+                .unwrap()
+        );
+        let second = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(second.args["clientMessageId"], "two");
+        tx.cli_reply(
+            "d",
+            &json!({"ok":true,"opId":second.id,"result":{"started":false,"turn":2}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        item["clientMessageId"] = json!("one");
+        assert!(tx.cli_confirm_items(key, &[item], &c).await.unwrap());
+        tx.cli_compact(key, &json!({"requestId":"compact"}), &c)
+            .await
+            .unwrap();
+        let compact = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(compact.op, "compact");
+        tx.cli_reply("d", &unknown(&compact.id), &c).await.unwrap();
+        tx.cli_missing(
+            "d",
+            &[(compact.id.clone(), "missing_local_record".to_owned())],
+        )
+        .await
+        .unwrap();
+        let queue = tx.cli_queue(key, &c).await.unwrap();
+        assert_eq!(queue["paused"], true);
+        let command = &queue["entries"][0];
+        assert_eq!(command["command"], "compact");
+        let retry = json!({"requestId":"again","retryEntryId":command["id"],"expectedVersion":command["version"]});
+        assert_eq!(
+            tx.cli_compact(key, &retry, &c).await,
+            Err(CoreError::Conflict)
+        );
+        tx.cli_edit("queue/resume", &resume, &c).await.unwrap();
+        tx.cli_reply("d", &unknown(&compact.id), &c).await.unwrap();
+        let third = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(third.args["clientMessageId"], "three");
+        assert_eq!(
+            tx.cli_receipt_by_op(&compact.id, &c).await,
+            Err(CoreError::UnknownEffect)
+        );
+        tx.cli_reply("d", &json!({"ok":true,"opId":compact.id,"result":{}}), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.cli_queue(key, &c).await.unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn rejected_admission_and_transient_replies_return_only_unsent_input() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let key = "d:pi:sample";
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        for id in ["one", "two"] {
+            tx.cli_submit(key, &queued(id, "message"), &c)
+                .await
+                .unwrap();
+        }
+        let first = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        tx.cli_unsent(&first.id, Uuid::new_v4(), &c).await.unwrap();
+        assert!(tx.cli_claim(key, socket, None, &c).await.unwrap().is_none());
+        tx.cli_unsent(&first.id, socket, &c).await.unwrap();
+        tx.cli_unsent(&first.id, socket, &c).await.unwrap();
+        assert_eq!(
+            tx.cli_receipt_by_op(&first.id, &c).await,
+            Err(CoreError::NotFound)
+        );
+        assert_eq!(
+            tx.cli_op_status(&first.id).await.unwrap().as_deref(),
+            Some("failed")
+        );
+        for code in ["busy", "paused", "turn_changed", "device_offline"] {
+            let op = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+            assert_ne!(first.id, op.id);
+            assert_eq!(op.args["clientMessageId"], "one");
+            tx.cli_reply(
+                "d",
+                &json!({"opId":op.id,"ok":false,"error":{"code":code}}),
+                &c,
+            )
+            .await
+            .unwrap();
+            let view = tx.cli_queue(key, &c).await.unwrap();
+            assert_eq!(view["paused"], false);
+            assert_eq!(view["entries"][0]["status"], "pending");
+        }
+        let op = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op.id,"ok":true,"result":{"started":true,"turn":7}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        assert!(tx.cli_heads(&["d".into()]).await.unwrap().is_empty());
+        assert!(tx.cli_claim(key, socket, None, &c).await.unwrap().is_none());
+        tx.cli_directory("d", &directory("running")).await.unwrap();
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        assert_eq!(tx.cli_heads(&["d".into()]).await.unwrap(), vec![key]);
+        let op = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(op.args["clientMessageId"], "two");
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op.id,"ok":true,"result":{"started":false,"turn":7}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let args = json!({"ref":"pi:sample"});
+        let req = Operation {
+            source: "user:interrupt:abc",
+            device: "d",
+            actor: "test",
+            op: "interrupt",
+            args: &args,
+            socket,
+            via: None,
+            timeout: 10000,
+        };
+        let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op,"ok":true,"result":{"outcome":"interrupted"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tx.cli_queue(key, &c).await.unwrap()["paused"], false);
+        assert!(
+            tx.cli_queue(key, &c).await.unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        tx.cli_submit(key, &queued("held", "native"), &c)
+            .await
+            .unwrap();
+        let held = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        let mut receipt =
+            json!({"opId":held.id,"ok":true,"result":{"started":false,"turn":7,"held":true}});
+        tx.cli_reply("d", &receipt, &c).await.unwrap();
+        assert_eq!(
+            tx.cli_send_receipt(key, "held", "held").await.unwrap()["status"],
+            "sent"
+        );
+        receipt["result"] = json!({"started":false,"turn":7,"delivery":"confirmed"});
+        tx.cli_reply("d", &receipt, &c).await.unwrap();
+        assert_eq!(
+            tx.cli_send_receipt(key, "held", "held").await.unwrap()["status"],
+            "confirmed"
+        );
+        assert_eq!(
+            tx.cli_receipt_by_op(&held.id, &c).await.unwrap().unwrap()["held"],
+            true
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
 }

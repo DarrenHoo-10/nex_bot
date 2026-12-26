@@ -5,6 +5,21 @@ mod media;
 pub use files::{Files, Resources};
 mod launch;
 mod lifecycle;
+// Construct a fresh future on each attempt, allowing the inbound frame
+// and the per-socket round to be borrowed mutably until that attempt ends.
+macro_rules! retry_busy {
+    ($work:expr) => {{
+        let mut delays = [10, 40, 160].into_iter();
+        loop {
+            match (($work).await, delays.next()) {
+                (Err(CoreError::Busy), Some(ms)) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await
+                }
+                (result, _) => break result,
+            }
+        }
+    }};
+}
 mod link;
 mod pi_time;
 mod queries;
@@ -93,6 +108,7 @@ pub trait Extensions: Send + Sync {
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
+    dropped_frames: std::sync::atomic::AtomicU64,
     queries: Mutex<queries::PendingReads>,
     assistance: OnceLock<Arc<dyn Assistance>>,
     drafts: Mutex<HashMap<String, i64>>,
@@ -112,6 +128,7 @@ struct Inner {
 struct Link {
     socket: Uuid,
     round: Option<Uuid>,
+    installed: bool,
     ready: bool,
     cap: CliAgentsCapability,
     tx: mpsc::Sender<Value>,
@@ -158,6 +175,7 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         Ok(Self(Arc::new(Inner {
+            dropped_frames: Default::default(),
             queries: Mutex::default(),
             assistance: OnceLock::new(),
             drafts: Mutex::default(),
@@ -212,6 +230,13 @@ impl Hub {
     fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
         self.gateway()?
             .cli_send(d, socket, Message::Text(v.to_string().into()))
+            .map_err(|e| {
+                if e == CoreError::Forbidden {
+                    CoreError::Busy
+                } else {
+                    e
+                }
+            })
     }
     fn call(&self) -> Call {
         Call {
@@ -256,7 +281,52 @@ impl Hub {
             socket,
             json!({"type":"cli.op","opId":op.id,"op":op.op,"args":op.args,"deadlineMs":op.timeout}),
         )
-        .map_err(|_| CoreError::UnknownEffect)
+    }
+
+    /// The producer owns the commit-to-admission interval. Dropping the
+    /// HTTP future cannot strand a committed reservation in that interval.
+    async fn commit_dispatch(
+        &self,
+        tx: PgWrite,
+        op: Dispatch,
+        socket: Uuid,
+        call: &Call,
+    ) -> Result<()> {
+        call.check()?;
+        let h = self.clone();
+        let call = call.clone();
+        tokio::spawn(async move {
+            let id = op.id.clone();
+            tx.commit().await?;
+            let result = async {
+                call.check()?;
+                tokio::select! {
+                    _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+                    _=tokio::time::sleep_until(call.deadline)=>return Err(CoreError::Timeout),
+                    r=h.register_images(&op.args)=>r?,
+                }
+                call.check()?;
+                if !h.current(&op.device, socket) {
+                    return Err(CoreError::Busy);
+                }
+                h.dispatch(op, socket)
+            }
+            .await;
+            if let Err(error) = result {
+                // Gateway::cli_send errors are definite rejections by try_send.
+                // Once admitted, only the receipt or reconciliation can settle it.
+                retry_busy!(async {
+                    let mut tx = h.write(&h.0.job, &h.call()).await?;
+                    tx.cli_unsent(&id, socket, &h.0.cipher).await?;
+                    tx.commit().await
+                })?;
+                h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| CoreError::UnknownEffect)?
     }
     async fn awake(
         &self,
@@ -308,7 +378,9 @@ impl Hub {
         let (socket, via) = {
             let links = self.links()?;
             let link = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
-            if !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt") {
+            if !link.installed
+                || !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt")
+            {
                 return Err(CoreError::Busy);
             }
             launch::validate(ctx, &link.cap, op, &args)?;
@@ -357,10 +429,8 @@ impl Hub {
             self.deliver_media(&mut tx, device, &mut args).await?
         }
         let mut notify = self.0.receipts.subscribe();
-        tx.commit().await?;
-        call.check()?;
-        self.register_images(&args).await?;
-        self.dispatch(
+        self.commit_dispatch(
+            tx,
             Dispatch {
                 device: device.into(),
                 id: id.clone(),
@@ -369,7 +439,9 @@ impl Hub {
                 timeout,
             },
             socket,
-        )?;
+            call,
+        )
+        .await?;
         let until = call
             .deadline
             .min(Instant::now() + Duration::from_millis(timeout as u64));
@@ -387,7 +459,7 @@ impl Hub {
                 .store
                 .read(ctx)
                 .await?
-                .cli_receipt(source, None, &self.0.cipher)
+                .cli_receipt_by_op(&id, &self.0.cipher)
                 .await
             {
                 Ok(Some(v)) => return Ok(v),
@@ -485,7 +557,7 @@ impl Hub {
                 .as_str()
                 .is_some_and(|s| s.starts_with("team:"))
         {
-            return self.team_steer(tx, key, body).await;
+            return self.team_steer(tx, key, body, call).await;
         }
         let v = tx.cli_submit(key, &body, &self.0.cipher).await?;
         if body["delivery"] == "steer" && v["status"] == "pending" && v["version"] == 1 {
@@ -511,9 +583,7 @@ impl Hub {
                         string(&body, "clientMessageId")?,
                     )
                     .await?;
-                tx.commit().await?;
-                self.register_images(&op.args).await?;
-                self.dispatch(op, socket)?;
+                self.commit_dispatch(tx, op, socket, call).await?;
                 self.publish_queue(key).await?;
                 return Ok(result);
             }
@@ -578,9 +648,7 @@ impl Hub {
                 }
                 self.deliver_media(&mut tx, d, &mut op.args).await?;
             }
-            tx.commit().await?;
-            self.register_images(&op.args).await?;
-            self.dispatch(op, socket)?;
+            self.commit_dispatch(tx, op, socket, &self.call()).await?;
         } else {
             tx.commit().await?;
         }

@@ -109,23 +109,53 @@ impl<M> PgTx<M> {
 }
 
 impl PgWrite {
+    // D04 installs this generation before the CLI hello. Lock the same row
+    // as attach_device so an old lane cannot commit behind a replacement.
+    pub async fn cli_pin_device(&mut self, device: &str, socket: Uuid) -> Result<bool> {
+        Ok(sqlx::query(
+            "SELECT 1 FROM app.devices WHERE wid=app.current_wid()
+            AND id=$1 AND status='bound' AND connection=$2 FOR SHARE",
+        )
+        .bind(device)
+        .bind(socket)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .is_some())
+    }
     pub async fn cli_link(&mut self, device: &str, socket: Uuid) -> Result<()> {
+        if !self.cli_pin_device(device, socket).await? {
+            return Err(CoreError::Busy);
+        }
         sqlx::query("INSERT INTO app.cli_links(wid,device_id,socket) VALUES(app.current_wid(),$1,$2) ON CONFLICT(wid,device_id) DO UPDATE SET socket=excluded.socket")
  .bind(device).bind(socket).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM app.cli_turn_wait WHERE wid=app.current_wid() AND split_part(session_key,':',1)=$1 AND socket<>$2").bind(device).bind(socket).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2 WHERE wid=app.current_wid() AND device_id=$1 AND status='sent'")
- .bind(device).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        let lost:Vec<(String,Option<String>)>=sqlx::query_as("UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2
+            WHERE wid=app.current_wid() AND device_id=$1 AND status='sent' RETURNING id,session_key")
+            .bind(device).bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)?;
+        for (id, key) in lost {
+            self.cli_mark_uncertain(&id, None).await?;
+            self.cli_unstop_empty(key.as_deref()).await?;
+        }
         Ok(())
     }
     pub async fn cli_connected(&mut self, device: &str, socket: Uuid) -> Result<()> {
+        if !self.cli_pin_device(device, socket).await? {
+            return Err(CoreError::Busy);
+        }
         sqlx::query("SELECT 1 FROM app.cli_links WHERE wid=app.current_wid() AND device_id=$1 AND socket=$2 FOR SHARE")
- .bind(device).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)?;
+ .bind(device).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Busy)?;
         Ok(())
     }
     pub async fn cli_missing(&mut self, device: &str, missing: &[(String, String)]) -> Result<()> {
         for (id, reason) in missing {
-            sqlx::query("UPDATE app.cli_agent_ops SET error_code=$3 WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 AND status='unknown'")
- .bind(device).bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
+            // missing_local_record is a negative lookup, not proof that no
+            // side effect occurred. Keep the anti-replay record for late replies.
+            let updated=sqlx::query("UPDATE app.cli_agent_ops SET error_code=$3 WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 AND status='unknown'")
+                .bind(device).bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
+            if updated.rows_affected() == 1 {
+                self.cli_mark_uncertain(id, Some(reason)).await?;
+            }
         }
         Ok(())
     }
@@ -146,6 +176,11 @@ impl PgWrite {
             let id = field(s, "nativeId")?;
             let key = format!("{device}:{engine}:{id}");
             if session_key(&key).is_none()
+                || (!s["liveIn"].is_null()
+                    && !matches!(
+                        s["liveIn"].as_str(),
+                        Some("nexbot" | "terminal" | "desktop" | "background")
+                    ))
                 || !matches!(
                     field(s, "state")?,
                     "running" | "waiting" | "idle" | "stopped"
@@ -174,6 +209,19 @@ impl PgWrite {
                 keys.push(key)
             }
         }
+        // An idle heartbeat immediately after started=true can precede the
+        // running delta. Only an observed active -> idle edge ends that wait.
+        sqlx::query(
+            "DELETE FROM app.cli_turn_wait t USING app.cli_agent_sessions s
+        WHERE t.wid=app.current_wid() AND t.wid=s.wid AND t.session_key=s.key
+          AND s.key=ANY($1) AND s.state='idle'
+          AND EXISTS(SELECT FROM app.cli_agent_spans a WHERE a.wid=s.wid AND a.session_key=s.key
+                     AND a.ended_at IS NULL AND a.state IN ('running','waiting'))",
+        )
+        .bind(&keys)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         sqlx::query("UPDATE app.cli_agent_spans a SET ended_at=$2 FROM app.cli_agent_sessions s WHERE a.wid=app.current_wid() AND s.wid=a.wid AND s.key=a.session_key AND s.device_id=$1 AND a.ended_at IS NULL AND a.state<>s.state")
  .bind(device).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO app.cli_agent_spans(wid,session_key,state,started_at) SELECT wid,key,state,$2 FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1) AND state IN ('running','waiting') AND NOT EXISTS(SELECT FROM app.cli_agent_spans WHERE wid=app.current_wid() AND session_key=key AND ended_at IS NULL) ON CONFLICT DO NOTHING")
