@@ -509,14 +509,33 @@ async fn first_write_renewal_duplicate_boot_and_freeze_serialize_correctly() {
         assert!(matches!(ctx.claim(&db.fresh_store().await,&call()).await,Err(CoreError::StaleFence)));
         let mut first=bound(&db.runtime,&f).await;
         assert!(sqlx::query_scalar::<_,bool>("SELECT first_write_at IS NULL FROM control.authority WHERE owner_boot IS NOT NULL").fetch_one(&db.admin).await.expect("not marked"));
-        first.execute(HEAD).await.expect("seed");
-        let second=store.write(&ctx,&f);
-        tokio::pin!(second);
-        assert!(tokio::time::timeout(Duration::from_millis(20),&mut second).await.is_err());
+        let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *first).await.expect("pid");
         store.validate(&ctx,&f).await.expect("nonlocking validate");
         store.renew(&ctx,&f).await.expect("renew despite first write");
+        // Observe a real second bind waiting on the first. Do not spend a
+        // production request's 200 ms lock budget on test orchestration.
+        let second=bound(&db.runtime,&f);
+        tokio::pin!(second);
+        let blocked=async {
+            loop {
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity
+                    WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(&db.admin).await.expect("wait graph");
+                if waiting {break;}
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _=&mut second=>panic!("second bind acquired unmarked authority"),
+            result=tokio::time::timeout(Duration::from_secs(1),blocked)=>result.expect("second blocked on authority"),
+        }
+        first.execute(HEAD).await.expect("seed");
+        store.renew(&ctx,&f).await.expect("renew after first write");
         first.commit().await.expect("first");
-        let writer=second.await.expect("second");
+        let mut next=second.await;
+        next.execute("INSERT INTO app.users VALUES(app.current_wid(),'second','active')").await.expect("second write");
+        next.commit().await.expect("second commit");
+        let writer=store.write(&ctx,&f).await.expect("steady writer");
         let mark:i64=sqlx::query_scalar("SELECT (extract(epoch from first_write_at)*1000000)::bigint FROM control.authority WHERE owner_boot IS NOT NULL").fetch_one(&db.admin).await.expect("first timestamp");
         store.renew(&ctx,&f).await.expect("renew while writing");
         let freeze=sqlx::query("SELECT control.freeze($1,$2,1)").bind(db.wid).bind(db.cut).execute(&db.admin);
