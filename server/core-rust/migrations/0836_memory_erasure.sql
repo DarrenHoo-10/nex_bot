@@ -7,7 +7,9 @@ WITH RECURSIVE pending AS MATERIALIZED (
 ), ids(kind,id) AS MATERIALIZED (
  SELECT key,value FROM pending CROSS JOIN LATERAL unnest(ARRAY[
   'bots','tasks','messages','documents','workspaceMemories','memories','kbBooks','matchedKbBooks'
- ]) key CROSS JOIN LATERAL jsonb_array_elements_text(p->key) value WHERE value IS NOT NULL
+ ]) key CROSS JOIN LATERAL jsonb_array_elements_text(
+    CASE WHEN key='matchedKbBooks' AND NOT (p ? key) THEN p->'kbBooks' ELSE p->key END
+ ) value WHERE value IS NOT NULL
 ), affected_messages(id) AS (
  SELECT id FROM ids WHERE kind='messages'
  UNION SELECT id FROM app.message WHERE task_id IN (SELECT id FROM ids WHERE kind='tasks')

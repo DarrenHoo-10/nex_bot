@@ -543,7 +543,7 @@ impl ForgetHooks<PgWrite> for FixtureCleanup {
     }
     fn redact_related<'a>(&'a self, tx: &'a mut PgWrite, plan: &'a ForgetPlan) -> Reply<'a, ()> {
         Box::pin(async move {
-            assert!(plan.kb_books.iter().all(|k| k == "empty"));
+            assert!(plan.kb_books.iter().all(|k| k == "empty" || k == "book"));
             let wid: Uuid = val!(tx, "SELECT app.current_wid()");
             assert_eq!(tx.context().wid(), wid);
             Ok(())
@@ -958,6 +958,37 @@ async fn erasure_inventory_covers_live_bot_and_conversation_tables() {
 }
 
 #[tokio::test]
+async fn legacy_book_mask_falls_back_only_when_match_list_is_missing() {
+    use core_domain::legacy_crypto::WorkspaceCipher;
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,index_document_id)
+            VALUES(app.current_wid(),'book','personal','fixture','before','书名','简介','workspace','active',1,1,1,'doc');
+            UPDATE app.memory_documents SET book_id='book',page_slug='weekly' WHERE id='doc'").await;
+        let cipher=WorkspaceCipher::from_workspace_key(&[7;32]).unwrap();
+        for old in [false,true] {
+            let mut plan=json!({"documents":[],"messages":[],"tasks":[],"bots":[],"kbBooks":["book"],"selectorHash":"s","revision":"r"});
+            if !old {plan["matchedKbBooks"]=json!([]);}
+            let encrypted=cipher.encrypt_json(&json!([{"id":"legacy","plan":plan}])).unwrap();
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
+            let masked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.memory_blocked WHERE kind='matchedKbBooks' AND id='book')")
+                .fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(masked,old);
+            tx.apply_forget("fixture","legacy",None,Some(&FixtureCleanup)).await.unwrap();
+            let state:(String,String)=sqlx::query_as("SELECT status,title FROM app.kb_books WHERE id='book'").fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(state.0,"active");
+            assert_eq!(state.1,if old {"[已遗忘]"}else{"书名"});
+            // Roll back to test the same live page with the other journal shape.
+            drop(tx);
+        }
+    }).await;
+}
+
+#[tokio::test]
 async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
     isolated(|db|async move{
         let store=db.store().await;
@@ -969,7 +1000,7 @@ async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
             UPDATE app.memory_documents SET book_id='book',page_slug='weekly' WHERE id='doc'").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let p=tx.memory_preview("fixture",&json!({"botId":"a","query":"待清书名"})).await.unwrap();
-        assert_eq!(p.kb_books,["empty"]);assert_eq!(p.matched_kb_books,["book","empty"]);
+        assert_eq!(p.kb_books,["empty"]);assert_eq!(p.matched_books(),["book","empty"]);
         assert!(p.documents.is_empty());
         tx.queue_forget(&JournalEntry{id:"q".into(),plan:p}).await.unwrap();
         tx.commit().await.unwrap();

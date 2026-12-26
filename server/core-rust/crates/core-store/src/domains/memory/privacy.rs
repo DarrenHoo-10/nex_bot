@@ -44,7 +44,10 @@ impl<M: Send> PgTx<M> {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-        let mut p = ForgetPlan::default();
+        let mut p = ForgetPlan {
+            matched_kb_books: Some(Vec::new()),
+            ..Default::default()
+        };
         for (kind, ids) in result {
             match kind.as_str() {
                 "task" => p.tasks = ids,
@@ -66,22 +69,22 @@ impl<M: Send> PgTx<M> {
         let library: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
         if library {
             if doc.is_none() {
-                p.matched_kb_books = vals!(
+                p.matched_kb_books = Some(vals!(
                     self,
                     "SELECT id FROM app.kb_books WHERE owner_user_id=$1 AND workspace_id='personal' AND (scope='workspace' OR bot_id=$2) AND strpos(lower(normalize(concat_ws(E'\\n',title,description,slug),NFKC)),lower(normalize($3,NFKC)))>0 ORDER BY id",
                     owner,
                     bot,
                     q
-                );
+                ));
             }
             p.kb_books=vals!(self,"SELECT id FROM app.kb_books b WHERE owner_user_id=$1 AND (id=ANY($2) OR
        EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND id=ANY($3)))
-       AND NOT EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND status='active' AND NOT id=ANY($3)) ORDER BY id",owner,&p.matched_kb_books,&p.documents);
+       AND NOT EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND status='active' AND NOT id=ANY($3)) ORDER BY id",owner,p.matched_books(),&p.documents);
             books = vals!(
                 self,
                 "SELECT jsonb_build_object('id',id,'status',status,'version',version,'slug',slug,'title',title) FROM app.kb_books WHERE id=ANY($1) OR id=ANY($2) ORDER BY id",
                 &p.kb_books,
-                &p.matched_kb_books
+                p.matched_books()
             );
         }
         let normalized: String = val!(self, "SELECT lower(normalize($1,NFKC))", q);
@@ -93,7 +96,7 @@ impl<M: Send> PgTx<M> {
         let mut revision = json!(p);
         if let Some(obj) = revision.as_object_mut() {
             obj.remove("revision");
-            if p.matched_kb_books.is_empty() {
+            if p.matched_books().is_empty() {
                 obj.remove("matchedKbBooks");
             }
         }
@@ -519,10 +522,10 @@ impl PgWrite {
                 self,
                 "UPDATE app.kb_books b SET status='deleted',title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),index_document_id=NULL,version=version+1,updated_at=$2
                   WHERE (id=ANY($1) OR id=ANY($3)) AND NOT EXISTS(SELECT FROM app.memory_documents d WHERE d.book_id=b.id AND d.status='active')",
-                &p.kb_books,now(),&p.matched_kb_books
+                &p.kb_books,now(),p.matched_books()
             );
             exec!(self,"UPDATE app.kb_books SET title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),version=version+1,updated_at=$2
-                        WHERE status='active' AND id=ANY($1)",&p.matched_kb_books,now()
+                        WHERE status='active' AND id=ANY($1)",p.matched_books(),now()
             );
             exec!(
                 self,
@@ -530,7 +533,7 @@ impl PgWrite {
                 &p.documents,
                 now()
             );
-        } else if !p.kb_books.is_empty() || !p.matched_kb_books.is_empty() {
+        } else if !p.kb_books.is_empty() || !p.matched_books().is_empty() {
             return Err(CoreError::MissingService);
         }
         let episodes: Vec<String> = vals!(
