@@ -20,7 +20,7 @@ impl contract::Executor for Hub {
         Some(contract::Link {
             socket: l.socket,
             features: l.cap.features.clone().unwrap_or_default(),
-            syncing: !l.ready,
+            syncing: !l.installed || !l.ready,
         })
     }
     fn op<'a>(
@@ -47,22 +47,33 @@ impl contract::Executor for Hub {
         &'a self,
         ctx: &'a WorkspaceContext,
         device: &'a str,
+        socket: Uuid,
         source: Uuid,
         call: &'a Call,
-    ) -> Pending<'a, Option<Value>> {
+    ) -> Pending<'a, contract::ReceiptStatus> {
         Box::pin(async move {
             self.check(ctx)?;
             call.check()?;
-            self.0
+            let current = || {
+                self.link(ctx.wid(), device)
+                    .is_some_and(|link| link.socket == socket && !link.syncing)
+            };
+            if !current() {
+                return Ok(contract::ReceiptStatus::Unavailable);
+            }
+            let result = self
+                .0
                 .store
                 .read(ctx)
                 .await?
-                .cli_receipt(
-                    &format!("environment:{device}:{source}"),
-                    None,
-                    &self.0.cipher,
-                )
-                .await
+                .cli_environment_receipt(device, socket, source, &self.0.cipher)
+                .await?;
+            call.check()?;
+            Ok(if current() {
+                result
+            } else {
+                contract::ReceiptStatus::Unavailable
+            })
         })
     }
     fn publish(&self, wid: Uuid, device: &str, event: Value) {

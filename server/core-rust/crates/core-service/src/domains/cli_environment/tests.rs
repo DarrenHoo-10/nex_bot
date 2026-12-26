@@ -22,7 +22,13 @@ use std::{
 };
 use tower::ServiceExt;
 
+mod repairs;
+
 struct Fake {
+    mode: AtomicUsize,
+    sent: AtomicUsize,
+    audited: AtomicUsize,
+    published: std::sync::Mutex<Vec<Value>>,
     wid: Uuid,
     socket: Uuid,
     exec: AtomicUsize,
@@ -103,9 +109,22 @@ impl http::RequestAuth for Fake {
 }
 impl Executor for Fake {
     fn link(&self, w: Uuid, d: &str) -> Option<Link> {
-        (w == self.wid && d == "a").then(|| Link {
+        (w == self.wid && d == "a" && self.mode.load(Ordering::SeqCst) != 1).then(|| Link {
             socket: self.socket,
-            features: vec!["models".into(), "accounts".into()],
+            features: [
+                "models",
+                "accounts",
+                "dirs",
+                "skills",
+                "gitBranch",
+                "harnesses",
+                "harnessInstall",
+                "accountShell",
+                "accountApi",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             syncing: false,
         })
     }
@@ -121,10 +140,28 @@ impl Executor for Fake {
             assert_eq!(ctx.wid(), self.wid);
             assert_eq!(socket, self.socket);
             assert_eq!(op.device, "a");
+            self.sent.fetch_add(1, Ordering::SeqCst);
             match op.name {
+                "dirs" => Ok(json!({"entries":[],"path":"","exists":true})),
+                "branches" => Ok(json!({"branches":[],"git":false})),
+                "skills" => Ok(json!({"skills":[]})),
+                "git" => Ok(json!({"source":"none"})),
+                "harness_status" => Ok(json!({"harnesses":[]})),
+                "harness_install" | "harness_upgrade" => Err(CoreError::UnknownEffect),
+                "account_shell_scan" => Ok(json!({"imports":[]})),
+                "account_shell_import" => Err(CoreError::UnknownEffect),
+                "account_probe" => {
+                    if self.mode.load(Ordering::SeqCst) == 5 {
+                        self.mode.store(1, Ordering::SeqCst);
+                        return Ok(repairs::accounts());
+                    }
+                    Err(CoreError::UnknownEffect)
+                }
+                "account_remove" => Err(cli(Code::Conflict, "目录与已有账号冲突")),
+                "account_upsert" => Err(cli(Code::Conflict, "敏感信息 SYNTHETIC-INPUT")),
                 "models" => Ok(json!({"models":[{"id":"pi/local"}]})),
                 "auth_start" => Ok(
-                    json!({"flow":{"flowId":"f","method":"apikey","accountId":"same","engine":"pi","phase":"code_input","updatedAt":1}}),
+                    json!({"flow":{"flowId":op.args["flowId"],"method":"apikey","accountId":"same","engine":"pi","phase":"code_input","updatedAt":1,"expiresAt":1}}),
                 ),
                 "auth_submit" => Err(cli(Code::Conflict, "SYNTHETIC-INPUT")),
                 "auth_cancel" => Ok(json!({"ok":true})),
@@ -137,14 +174,33 @@ impl Executor for Fake {
         _: &'a WorkspaceContext,
         _: &'a str,
         _: Uuid,
+        _: Uuid,
         _: &'a Call,
-    ) -> Pending<'a, Option<Value>> {
-        Box::pin(async { Ok(None) })
+    ) -> Pending<'a, sessions::ReceiptStatus> {
+        Box::pin(async move {
+            use sessions::ReceiptStatus::*;
+            match self.mode.load(Ordering::SeqCst) {
+                2 => Ok(NotExecuted),
+                3 => Ok(Completed(
+                    json!({"harness":{"engine":"pi","installed":true,"canUpgrade":true,"running":0,"version":"1.2"},"capability":{"engines":["pi"]}}),
+                )),
+                4 => Ok(Completed(repairs::accounts())),
+                6 => Err(cli(Code::DeviceOffline, "")),
+                7 => Err(cli(Code::Busy, "")),
+                8 => Ok(Failed(Code::CliMissing)),
+                10 => {
+                    self.mode.store(1, Ordering::SeqCst);
+                    Ok(NotExecuted)
+                }
+                _ => Ok(Unavailable),
+            }
+        })
     }
     fn publish(&self, w: Uuid, d: &str, event: Value) {
         assert_eq!(w, self.wid);
         assert_eq!(d, "a");
-        assert!(!event.to_string().contains("SYNTHETIC-INPUT"))
+        assert!(!event.to_string().contains("SYNTHETIC-INPUT"));
+        self.published.lock().unwrap().push(event)
     }
     fn capability(&self, w: Uuid, _: &str, s: Uuid, _: Value) {
         assert_eq!(w, self.wid);
@@ -194,7 +250,12 @@ impl Sessions<PgRead, PgWrite> for Fake {
     }
 }
 impl stats::Identity for Fake {
-    fn owner<'a>(&'a self, _: &'a mut PgRead) -> Pending<'a, Option<stats::Owner>> {
+    fn owner<'a>(
+        &'a self,
+        _: &'a core_store::postgres::PgStore,
+        _: &'a WorkspaceContext,
+        _: &'a Call,
+    ) -> Pending<'a, Option<stats::Owner>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -202,13 +263,27 @@ impl Audit for Fake {
     fn record<'a>(
         &'a self,
         _: &'a mut PgWrite,
-        _: &'static str,
+        action: &'static str,
         _: &'static str,
         _: &'a str,
         info: Value,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(!info.to_string().contains("SYNTHETIC-INPUT"));
+            if action == "cli.harness_install" && self.mode.load(Ordering::SeqCst) == 9 {
+                self.mode.store(1, Ordering::SeqCst);
+            }
+            if action == "cli.harness_install_result"
+                && self
+                    .mode
+                    .compare_exchange(11, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return Err(CoreError::Busy);
+            }
+            if action == "cli.harness_install_result" || action == "cli.git" {
+                self.audited.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(())
         })
     }
@@ -224,7 +299,7 @@ impl LiveSessions for Fake {
         Box::pin(async move {
             assert_eq!(ctx.wid(), self.wid);
             assert_eq!(live.socket, self.socket);
-            self.cards.fetch_add(1, Ordering::SeqCst);
+            let index = self.cards.fetch_add(1, Ordering::SeqCst);
             assert!(
                 call.deadline <= tokio::time::Instant::now() + std::time::Duration::from_secs(540)
             );
@@ -234,6 +309,14 @@ impl LiveSessions for Fake {
             }
             assert_eq!(card.tool, "nexbot:memory:confirm");
             match card.preview.id.as_str() {
+                "deny-first" | "allow-first" => {
+                    let slow = index.is_multiple_of(2);
+                    if slow {
+                        self.waiting.notify_one();
+                        self.release.notified().await;
+                    }
+                    return Ok(slow == (card.preview.id == "deny-first"));
+                }
                 "wait" => {
                     self.waiting.notify_one();
                     self.release.notified().await;
@@ -382,6 +465,10 @@ async fn workspace_routes_and_nex_receipts() {
     async fn scenario(db: core_store::postgres::fixture::Database) {
         let store = db.store().await;
         let fake = Arc::new(Fake {
+            mode: Default::default(),
+            sent: Default::default(),
+            audited: Default::default(),
+            published: Default::default(),
             socket: Uuid::new_v4(),
             wid: db.wid,
             exec: AtomicUsize::default(),

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ReadTx;
+use core_domain::domains::cli_environment::sessions::ReceiptStatus;
 use core_domain::legacy_digest::{canonical, hash};
 use core_wire::public::CliErrorCode;
 
@@ -62,6 +63,44 @@ fn valid(op: &str, r: &Value) -> bool {
 }
 
 impl<M> PgTx<M> {
+    /// The current synchronized connection may reconcile a receipt from a
+    /// previous connection. A missing or pending receipt proves nothing.
+    pub async fn cli_environment_receipt(
+        &mut self,
+        device: &str,
+        socket: Uuid,
+        source: Uuid,
+        cipher: &WorkspaceCipher,
+    ) -> Result<ReceiptStatus> {
+        let reply: Option<String> = sqlx::query_scalar(
+            "SELECT r.reply FROM app.cli_op_receipts r
+             JOIN app.cli_agent_ops o ON o.wid=r.wid AND o.id=r.op_id
+             JOIN app.devices d ON d.wid=o.wid AND d.id=o.device_id
+             JOIN app.cli_links l ON l.wid=d.wid AND l.device_id=d.id
+             WHERE r.wid=app.current_wid() AND r.source_key=$1 AND o.device_id=$2
+             AND d.status='bound' AND d.connection=$3 AND l.socket=$3 AND r.reply IS NOT NULL",
+        )
+        .bind(format!("environment:{device}:{source}"))
+        .bind(device)
+        .bind(socket)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        match Self::cli_decode_reply(reply, cipher) {
+            Ok(Some(v)) => Ok(ReceiptStatus::Completed(v)),
+            Ok(None)
+            | Err(
+                CoreError::UnknownEffect
+                | CoreError::Cli {
+                    code: CliErrorCode::Unknown,
+                    ..
+                },
+            ) => Ok(ReceiptStatus::Unavailable),
+            Err(CoreError::Cli { code, .. }) => Ok(ReceiptStatus::Failed(code)),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn cli_receipt_by_op(
         &mut self,
         id: &str,

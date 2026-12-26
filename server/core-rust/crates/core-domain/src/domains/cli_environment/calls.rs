@@ -409,8 +409,17 @@ impl<'a> Request<'a> {
         );
         (key, RequestHash::of(canonical(self.args).as_bytes()))
     }
+    fn error_text(s: &str) -> String {
+        let mut units = 0;
+        s.chars()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= 1000
+            })
+            .collect()
+    }
     pub fn fail(&self, error: impl Into<String>) -> Value {
-        json!({"type":self.command.family().result(),"callId":self.id,"ok":false,"error":error.into()})
+        json!({"type":self.command.family().result(),"callId":self.id,"ok":false,"error":Self::error_text(&error.into())})
     }
     pub fn unavailable(&self) -> Value {
         let mut reply = self.fail("电脑刚连上 NexBot，会话列表还没同步，请稍后重试");
@@ -421,7 +430,7 @@ impl<'a> Request<'a> {
         let mut out =
             json!({"type":self.command.family().result(),"callId":self.id,"ok":r.error.is_none()});
         if let Some(error) = &r.error {
-            out["error"] = json!(error)
+            out["error"] = json!(Self::error_text(error))
         }
         if let Some(t) = &r.text {
             check(!t.contains('\0') && t.encode_utf16().count() <= 256 * 1024)?;

@@ -23,6 +23,16 @@ impl Link {
 }
 /// D25 SessionPort::perform Op and Receipt, scoped to one authenticated
 /// connection for dispatch. A missing receipt is never permission to retry.
+pub enum ReceiptStatus {
+    /// Matched by the executor against this device and the original source.
+    Completed(Value),
+    Failed(Code),
+    /// A synchronized device explicitly attests the operation did not run.
+    /// Missing cache entries and transport errors are insufficient evidence.
+    NotExecuted,
+    Unavailable,
+}
+
 pub trait Executor: Send + Sync {
     fn link(&self, wid: Uuid, device: &str) -> Option<Link>;
     fn op<'a>(
@@ -37,9 +47,10 @@ pub trait Executor: Send + Sync {
         &'a self,
         ctx: &'a WorkspaceContext,
         device: &'a str,
+        socket: Uuid,
         source: Uuid,
         call: &'a Call,
-    ) -> Pending<'a, Option<Value>>;
+    ) -> Pending<'a, ReceiptStatus>;
     fn publish(&self, wid: Uuid, device: &str, event: Value);
     fn capability(&self, wid: Uuid, device: &str, socket: Uuid, capability: Value);
 }
