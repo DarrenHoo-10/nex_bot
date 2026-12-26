@@ -37,23 +37,25 @@ pub(super) fn scoped(s: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     })
 }
+pub(super) fn registration_uncertain() -> CoreError {
+    error(502, "未收到注册确认，账号可能已注册，请直接尝试登录")
+}
 fn bad() -> CoreError {
     error(502, "用户中心返回了无效的身份结果")
 }
-fn unreachable() -> CoreError {
+pub(super) fn unreachable() -> CoreError {
     error(503, "用户中心暂时无法连接，请稍后重试")
 }
 fn failure(path: &str, s: u16, code: &str) -> CoreError {
     let unavailable = error(503, "用户中心暂时不可用，请稍后重试");
+    if matches!(path, "/v1/nexbot/session" | "/v1/session") && s != 401 {
+        return unavailable;
+    }
     if matches!(path, CODE | REGISTER) {
-        if code == "invalid_invite" {
-            return CoreError::Identity {
-                status: 409,
-                message: "请输入有效的邀请码".into(),
-                code: Some("invite_required"),
-            };
-        }
-        if code == "registration_unavailable" {
+        if matches!(
+            code,
+            "invalid_invite" | "invite_required" | "registration_unavailable"
+        ) {
             return error(503, "邮箱注册暂未开放");
         }
         return match s {
@@ -77,7 +79,8 @@ fn failure(path: &str, s: u16, code: &str) -> CoreError {
             ),
             503 if code == "email_unavailable" => error(503, "邮件暂时无法发送，请稍后重试"),
             403 | 404 => error(503, "邮箱注册暂未开放"),
-            _ => unavailable,
+            503 => unavailable,
+            _ => error(502, "用户中心服务异常，请稍后重试"),
         };
     }
     if matches!(path, SMS | SMS_LOGIN) {
@@ -275,6 +278,7 @@ impl ProviderClient {
         Ok(Self {
             base: ISSUER.into(),
             client: Client::builder()
+                .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
@@ -358,13 +362,50 @@ impl ProviderClient {
             .header("accept", "application/json")
             .send()
             .await
-            .map_err(|_| unreachable())?;
+            .map_err(|e| {
+                // Builder/connection failures precede transmission. A read
+                // timeout or broken response is deliberately inconclusive.
+                *rejected = e.is_builder() || e.is_connect();
+                if *rejected
+                    && matches!(
+                        path,
+                        SMS | SMS_LOGIN
+                            | CHOICE
+                            | EXCHANGE
+                            | PASSWORD
+                            | APPLE
+                            | REGISTER
+                            | CODE
+                            | "/v1/login"
+                            | "/v1/nexbot/account/link/start"
+                            | "/v1/nexbot/account/link/confirm"
+                    )
+                {
+                    return CoreError::Identity {
+                        status: 503,
+                        message: "用户中心暂时无法连接，请稍后重试".into(),
+                        code: Some("not_dispatched"),
+                    };
+                }
+                if path == REGISTER {
+                    registration_uncertain()
+                } else {
+                    unreachable()
+                }
+            })?;
         let status = res.status().as_u16();
         let ok = res.status().is_success();
         *rejected = matches!(status, 400 | 401 | 403 | 404 | 429);
         if ok && path.ends_with("/logout") {
             return Ok((status, HeaderMap::new(), json!({})));
         }
+        let malformed = || {
+            if ok && path == REGISTER {
+                registration_uncertain()
+            } else {
+                bad()
+            }
+        };
         let mut bytes = zeroize::Zeroizing::new(Vec::new());
         if res
             .headers()
@@ -372,10 +413,10 @@ impl ProviderClient {
             .and_then(|h| h.to_str().ok())
             .is_some_and(|s| s.contains("application/json"))
         {
-            while let Some(chunk) = res.chunk().await.map_err(|_| bad())? {
+            while let Some(chunk) = res.chunk().await.map_err(|_| malformed())? {
                 if bytes.len() + chunk.len() > if ok { 64_000 } else { 4096 } {
                     if ok {
-                        return Err(bad());
+                        return Err(malformed());
                     }
                     bytes.clear();
                     break;
@@ -392,7 +433,7 @@ impl ProviderClient {
             ));
         }
         if !v.is_object() {
-            return Err(bad());
+            return Err(malformed());
         }
         Ok((status, res.headers().clone(), v))
     }
@@ -446,6 +487,25 @@ impl ProviderClient {
         cache.1.clone()
     }
     pub async fn login(&self, path: &str, payload: &Value, ip: Option<IpAddr>) -> Result<Verified> {
+        let mut acquired = None;
+        let result = self.login_captured(path, payload, ip, &mut acquired).await;
+        if result.is_err()
+            && let Some(s) = acquired
+        {
+            let _ = self.revoke(&s).await;
+        }
+        result
+    }
+
+    /// Expose a cookie even if verification of the returned subject fails.
+    /// The caller owns cleanup and must never repeat a failed exchange.
+    pub(super) async fn login_captured(
+        &self,
+        path: &str,
+        payload: &Value,
+        ip: Option<IpAddr>,
+        acquired: &mut Option<Upstream>,
+    ) -> Result<Verified> {
         let mut new = true;
         let (status, h, v) = match self.request(path, Some(payload), None, ip).await {
             Err(CoreError::Identity { status: 404, .. }) if path == PASSWORD => {
@@ -475,19 +535,14 @@ impl ProviderClient {
             email: None,
             is_internal: false,
         };
-        let u = match user(&v).and_then(|u| field(&v["csrfToken"], 256).map(|_| u)) {
-            Ok(u) => u,
-            Err(e) => {
-                let _ = self.revoke(&s).await;
-                return Err(e);
-            }
-        };
+        *acquired = Some(s.clone());
+        let u = user(&v)?;
+        field(&v["csrfToken"], 256)?;
         s.subject = u.subject;
         s.email = u.email;
         let checked = match self.status(&s).await {
             Ok(user) if user.subject == s.subject => user,
             other => {
-                let _ = self.revoke(&s).await;
                 return Err(other
                     .err()
                     .unwrap_or_else(|| error(502, "用户中心身份不一致")));
@@ -525,7 +580,8 @@ impl ProviderClient {
         match path {
             CODE if v["status"] == "accepted" => Ok(json!({"status":"accepted"})),
             REGISTER if v["status"] == "registered" => Ok(json!({"status":"registered"})),
-            CODE | REGISTER => Err(error(502, "用户中心返回了无效的注册结果")),
+            REGISTER => Err(registration_uncertain()),
+            CODE => Err(error(502, "用户中心返回了无效的注册结果")),
             SMS => Ok(json!({"resendAfterSeconds":resend})),
             DELETE if status == 202 => Ok(json!({"status":"deleting"})),
             DELETE => Err(error(502, "用户中心未确认注销结果")),
@@ -588,7 +644,10 @@ mod tests {
             ),
             (REGISTER, 401, "", 401, "邮箱验证码错误或已过期"),
             (REGISTER, 409, "", 409, "该邮箱已注册，请直接登录"),
-            (REGISTER, 403, "invalid_invite", 409, "请输入有效的邀请码"),
+            (REGISTER, 403, "invalid_invite", 503, "邮箱注册暂未开放"),
+            (CODE, 409, "invite_required", 503, "邮箱注册暂未开放"),
+            (CODE, 500, "", 502, "用户中心服务异常，请稍后重试"),
+            (REGISTER, 503, "", 503, "用户中心暂时不可用，请稍后重试"),
             (
                 CODE,
                 400,
@@ -683,9 +742,6 @@ mod tests {
             assert_eq!(response.message, wording);
             if expected == 503 {
                 assert_eq!(response.code, Some("identity_unavailable"))
-            }
-            if code == "invalid_invite" {
-                assert_eq!(response.code, Some("invite_required"))
             }
         }
     }

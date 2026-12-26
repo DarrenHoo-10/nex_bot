@@ -37,18 +37,7 @@ pub struct Services {
     pub identity: Arc<dyn stats::Identity>,
     pub audit: Arc<dyn Audit>,
 }
-/// The adapter writes D08 audit rows in the caller's transaction. It only
-/// receives the projection below, never arbitrary args or operation replies.
-pub trait Audit: Send + Sync {
-    fn record<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        action: &'static str,
-        entity: &'static str,
-        id: &'a str,
-        info: Value,
-    ) -> Pending<'a, ()>;
-}
+pub use core_store::domains::cli_environment::Audit;
 macro_rules! route {
     ($path:literal,$method:ident,$handler:ident,$limit:ident) => {
         Route::new(concat!("/api/cli-agents/", $path), Timeout::$limit, || {
@@ -69,23 +58,24 @@ pub const ROUTES: &[Route] = &[
     route!("accounts/probe", post),
     route!("accounts/remove", post),
     route!("accounts/shell-import", post),
-    route!("accounts/shell-scan", post),
+    route!("accounts/shell-scan", post, read_post, Normal).authenticate_only(),
     route!("accounts/upsert", post),
     route!("auth/cancel", post),
     route!("auth/flow", get),
     route!("auth/start", post),
     route!("auth/submit", post),
-    route!("branches", get, device_query, Normal).write(),
-    route!("dirs", get, device_query, Normal).write(),
+    route!("branches", get),
+    route!("dirs", get),
     route!("harnesses/install", post, write, Long),
-    route!("harnesses/status", post),
+    route!("harnesses/close", post),
+    route!("harnesses/status", post, read_post, Normal).authenticate_only(),
     route!("harnesses/upgrade", post, write, Long),
-    route!("models", get, device_query, Normal).write(),
+    route!("models", get),
     route!("sessions/branch", post),
-    route!("sessions/git", get, device_query, Normal).write(),
+    route!("sessions/git", get),
     route!("sessions/materialize-handoff", post, write, Long),
     route!("sessions/switch-account", post, write, Long),
-    route!("skills", get, device_query, Normal).write(),
+    route!("skills", get),
     route!("stats/activity", get),
     route!("stats/models", get),
     route!("stats/overview", get),
@@ -115,15 +105,14 @@ async fn read(
 ) -> std::result::Result<Response, ApiError> {
     handle(&state, &ctx, None, &call, &path, &v, false).await
 }
-async fn device_query(
+async fn read_post(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
     Required(call): Required<Call>,
     path: MatchedPath,
-    LegacyQuery(v): LegacyQuery<Value>,
+    v: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    handle(&state, &ctx, Some(&fence), &call, &path, &v, false).await
+    handle(&state, &ctx, None, &call, &path, &v.value, true).await
 }
 async fn write(
     State(state): State<AppState>,
@@ -156,6 +145,39 @@ async fn handle(
     let route = path.as_str().trim_start_matches("/api/cli-agents/");
     let body = match route {
         "accounts" => req.accounts(device(&v["deviceId"])?).await?,
+        "harnesses/status" => {
+            let dev = device(&v["deviceId"])?;
+            let status = req.send(route, v).await;
+            let pending = state
+                .store()?
+                .read(ctx)
+                .await?
+                .cli_pending_harnesses(dev)
+                .await?;
+            let mut body = match status {
+                Ok(body) => body,
+                Err(CoreError::Cli {
+                    code: Code::DeviceOffline | Code::Busy | Code::Unknown | Code::CliMissing,
+                    ..
+                }) if !pending.is_empty() => json!({"harnesses":[],"unavailable":true}),
+                Err(e) => return Err(e.into()),
+            };
+            if !pending.is_empty() {
+                body["pendingOperations"] = Value::Array(pending);
+            }
+            body
+        }
+        "harnesses/close" => {
+            check(v["confirm"] == true)?;
+            let dev = device(&v["deviceId"])?;
+            let engine = engine(&v["engine"])?;
+            let source = Uuid::parse_str(text(&v["opId"], 36)?).map_err(|_| invalid())?;
+            let mut tx = state.store()?.write(ctx, req.write_fence()?).await?;
+            tx.cli_close_harness(dev, engine, source, actor, req.svc.audit.as_ref())
+                .await?;
+            tx.commit().await?;
+            json!({"ok":true,"opId":source,"state":"closed_unknown"})
+        }
         "auth/flow" => {
             req.flow(device(&v["deviceId"])?, text(&v["flowId"], 128)?)
                 .await?

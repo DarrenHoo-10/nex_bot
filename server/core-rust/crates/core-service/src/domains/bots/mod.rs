@@ -16,7 +16,7 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::bots::{Cleaners, PreparedAvatar, SWEEP},
+    domains::bots::{Cleaners, ObjectResult, PreparedAvatar, SWEEP},
     domains::identity::protection::ProtectionLog,
     postgres::{PgRead, PgWrite},
 };
@@ -341,6 +341,9 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 }];
 
 async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
+    if run.stop.is_cancelled() {
+        return Ok(None);
+    }
     let bots = run.state.service::<Bots>()?;
     let store = run.state.store()?;
     let write = || store.write(&run.context, &run.fence);
@@ -355,6 +358,9 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             tx = write().await?;
         }
     }
+    if run.stop.is_cancelled() {
+        return Ok(None);
+    }
     let mut more = tx.recover_bot_objects().await?;
     tx.commit().await?;
     // Check for work without entering the workflow queue on idle wakeups.
@@ -365,6 +371,9 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             return Ok(None);
         }
         let mut tx = write().await?;
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
         let Some(work) = tx.next_cleanup().await? else {
             break;
         };
@@ -396,10 +405,25 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
     }
     // Check at most one unknown object per wakeup. Do not block unrelated
     // sends on a missing or inconclusive storage receipt.
+    if run.stop.is_cancelled() {
+        return Ok(None);
+    }
     let mut tx = write().await?;
+    if run.stop.is_cancelled() {
+        return Ok(None);
+    }
     let probe = tx.claim_bot_probe().await?;
+    if run.stop.is_cancelled() {
+        return Ok(None);
+    }
     tx.commit().await?;
     if let Some((probe, elapsed)) = probe {
+        if run.stop.is_cancelled() {
+            let mut undo = write().await?;
+            undo.release_unstarted_bot_probe(&probe).await?;
+            undo.commit().await?;
+            return Ok(None);
+        }
         let a = &probe.attempt;
         if let Ok(Ok(result)) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -409,14 +433,18 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
         .await
             && result != Deleted::Unknown
         {
-            let mut tx = write().await?;
-            if result == Deleted::Present {
-                tx.present_bot_object(bots.links.as_ref(), &probe, elapsed)
-                    .await?;
+            let observed = if result == Deleted::Present {
+                ObjectResult::Present {
+                    claim: &probe,
+                    elapsed,
+                    links: bots.links.as_ref(),
+                }
             } else {
-                tx.finish_bot_object(&probe, result).await?;
-            }
-            tx.commit().await?;
+                ObjectResult::Finished(&probe, result)
+            };
+            store
+                .register_result(&run.context, &run.fence, &observed)
+                .await?;
         }
         more = true;
     }
@@ -425,15 +453,25 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             return Ok(None);
         }
         let mut tx = write().await?;
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
         let started = Instant::now();
         let Some(attempt) = tx.claim_bot_object().await? else {
             break;
         };
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
         let token = attempt.payload_ref.clone();
         // No committed claim or reservation if the last reference check fails.
-        let claim = match tx.start_bot_object(bots.links.as_ref(), attempt).await {
+        let claim = match tx
+            .start_bot_object(bots.links.as_ref(), attempt, &run.stop)
+            .await
+        {
             Ok(claim) => claim,
             Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+            Err(_) if run.stop.is_cancelled() => return Ok(None),
             Err(_) => {
                 drop(tx);
                 let mut retry = write().await?;
@@ -444,6 +482,9 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
                 continue;
             }
         };
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
         tx.commit().await?;
         if let Some(claim) = claim {
             if let Err(error) = store.validate(&run.context, &run.fence).await {
@@ -454,12 +495,16 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
                 }
                 return Err(error);
             }
-            if started.elapsed() >= Duration::from_secs(30) {
+            if run.stop.is_cancelled() || started.elapsed() >= Duration::from_secs(30) {
                 let mut undo = write().await?;
                 undo.finish_bot_object(&claim, Deleted::NotExecuted).await?;
                 undo.commit().await?;
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 continue;
             }
+            // Once dispatched, drain the receipt even if shutdown starts.
             let result = tokio::time::timeout(
                 Duration::from_secs(30),
                 bots.objects.delete(
@@ -472,11 +517,18 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or(Deleted::Unknown);
-            let mut tx = write().await?;
-            tx.finish_bot_object(&claim, result).await?;
-            tx.commit().await?;
+            store
+                .register_result(
+                    &run.context,
+                    &run.fence,
+                    &ObjectResult::Finished(&claim, result),
+                )
+                .await?;
         }
         more = true;
+    }
+    if run.stop.is_cancelled() {
+        return Ok(None);
     }
     Ok(Some(
         Instant::now()

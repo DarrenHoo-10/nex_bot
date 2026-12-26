@@ -2,6 +2,52 @@ use super::*;
 use crate::domains::identity::protection::{Action as ProtectionAction, Protection, ProtectionLog};
 use std::{collections::BTreeMap, sync::Arc};
 
+// Message content and attachment ownership have independent indexes.
+// 0401 disallows a message_id on attachments with no bot_id.
+pub(super) const CLEANUP_REMAINS: &str = "SELECT EXISTS(SELECT FROM app.message m WHERE m.wid=app.current_wid() AND m.bot_id=$1
+           AND (m.deleted_ms IS NULL OR m.content<>'[已遗忘]'))
+      OR EXISTS(SELECT FROM app.chat_attachments WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND
+          (ended_at IS NULL OR objective NOT IN ('','[已遗忘]') OR result_summary IS NOT NULL))
+      OR EXISTS(SELECT FROM app.conversation_inputs WHERE wid=app.current_wid() AND bot_id=$1
+          AND (status<>'discarded' OR content_json<>'{}'))
+      OR EXISTS(SELECT FROM app.conversation_note_items WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.conversation_note_item_history WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.context_checkpoints WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.conversation_handovers WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.tool_calls WHERE wid=app.current_wid() AND bot_id=$1
+          AND (arguments_json<>'{}' OR canonical_envelope<>'{}' OR authorization_snapshot_json IS NOT NULL
+               OR result_artifact_id IS NOT NULL OR (result_json IS NOT NULL AND result_json<>'null')))
+      OR EXISTS(SELECT FROM app.inbox WHERE wid=app.current_wid() AND bot_id=$1 AND active_task_id IS NOT NULL)
+      OR EXISTS(SELECT FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1
+          AND (status<>'deleted' OR title NOT IN ('','[已遗忘]')))
+      OR EXISTS(SELECT FROM app.session_event e JOIN app.conversations c ON (c.wid,c.id)=(e.wid,e.conversation_id)
+          WHERE c.wid=app.current_wid() AND c.bot_id=$1 AND e.kind NOT IN ('session_start','branch','redaction'))
+      OR EXISTS(SELECT FROM app.chat_dispatch d JOIN app.tasks t ON (t.wid,t.id)=(d.wid,d.task_id)
+          WHERE t.wid=app.current_wid() AND t.bot_id=$1 AND d.stream_text<>'')
+      OR EXISTS(SELECT FROM app.archive_upload WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.file_annotations WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.agent_routines WHERE wid=app.current_wid() AND bot_id=$1 AND (deleted_at IS NULL OR enabled=1))
+      OR EXISTS(SELECT FROM app.agent_jobs WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.job_splits WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.job_archive_batches WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.agent_approval_rules WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.agent_approval_settings WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.device_grants WHERE wid=app.current_wid() AND bot_id=$1 AND status='active')
+      OR EXISTS(SELECT FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.agent_topics WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.agent_topic_inputs WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.agent_topic_edits WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.assistant_conversations WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.agent_journal WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=app.current_wid() AND bot_id=$1 AND enabled=1)
+      OR EXISTS(SELECT FROM app.vault_wakeups WHERE wid=app.current_wid() AND target_kind='bot' AND target_id=$1 AND status='pending')
+      OR EXISTS(SELECT FROM app.group_dispatch_waits WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.group_members WHERE wid=app.current_wid() AND bot_id=$1)
+      OR EXISTS(SELECT FROM app.external_bot_delegations WHERE wid=app.current_wid() AND bot_id=$1 AND closed_at IS NULL)
+      OR EXISTS(SELECT FROM app.transcript r JOIN app.conversations c ON (c.wid,c.id)=(r.wid,r.conversation_id)
+                WHERE c.wid=app.current_wid() AND c.bot_id=$1)";
+
 /// Construct at startup. Every phase is mandatory even when its tables are
 /// currently empty. Missing adapters cannot be represented by an empty page.
 pub struct Cleaners(BTreeMap<CleanupOwner, Arc<dyn Cleaner<PgWrite>>>);
@@ -489,51 +535,11 @@ impl PgWrite {
     async fn finish_bot(&mut self, bot: &str, operation: &str) -> Result<()> {
         // Never report completion if an adapter advanced without draining its
         // visible messages or a new task raced the retirement barrier.
-        let blocked=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.message m WHERE m.wid=app.current_wid() AND m.bot_id=$1
-           AND (m.deleted_ms IS NULL OR m.content<>'[已遗忘]' OR EXISTS(
-             SELECT FROM app.chat_attachments a WHERE a.wid=m.wid AND a.message_id=m.id)))
-      OR EXISTS(SELECT FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND
-          (ended_at IS NULL OR objective NOT IN ('','[已遗忘]') OR result_summary IS NOT NULL))
-      OR EXISTS(SELECT FROM app.conversation_inputs WHERE wid=app.current_wid() AND bot_id=$1
-          AND (status<>'discarded' OR content_json<>'{}'))
-      OR EXISTS(SELECT FROM app.conversation_note_items WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.conversation_note_item_history WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.context_checkpoints WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.conversation_handovers WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.tool_calls WHERE wid=app.current_wid() AND bot_id=$1
-          AND (arguments_json<>'{}' OR canonical_envelope<>'{}' OR authorization_snapshot_json IS NOT NULL
-               OR result_artifact_id IS NOT NULL OR (result_json IS NOT NULL AND result_json<>'null')))
-      OR EXISTS(SELECT FROM app.inbox WHERE wid=app.current_wid() AND bot_id=$1 AND active_task_id IS NOT NULL)
-      OR EXISTS(SELECT FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1
-          AND (status<>'deleted' OR title NOT IN ('','[已遗忘]')))
-      OR EXISTS(SELECT FROM app.session_event e JOIN app.conversations c ON (c.wid,c.id)=(e.wid,e.conversation_id)
-          WHERE c.wid=app.current_wid() AND c.bot_id=$1 AND e.kind NOT IN ('session_start','branch','redaction'))
-      OR EXISTS(SELECT FROM app.chat_dispatch d JOIN app.tasks t ON (t.wid,t.id)=(d.wid,d.task_id)
-          WHERE t.wid=app.current_wid() AND t.bot_id=$1 AND d.stream_text<>'')
-      OR EXISTS(SELECT FROM app.chat_attachments WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.archive_upload WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.file_annotations WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.agent_routines WHERE wid=app.current_wid() AND bot_id=$1 AND (deleted_at IS NULL OR enabled=1))
-      OR EXISTS(SELECT FROM app.agent_jobs WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.job_splits WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.job_archive_batches WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.agent_approval_rules WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.agent_approval_settings WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.device_grants WHERE wid=app.current_wid() AND bot_id=$1 AND status='active')
-      OR EXISTS(SELECT FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.agent_topics WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.agent_topic_inputs WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.agent_topic_edits WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.assistant_conversations WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.agent_journal WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=app.current_wid() AND bot_id=$1 AND enabled=1)
-      OR EXISTS(SELECT FROM app.vault_wakeups WHERE wid=app.current_wid() AND target_kind='bot' AND target_id=$1 AND status='pending')
-      OR EXISTS(SELECT FROM app.group_dispatch_waits WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.group_members WHERE wid=app.current_wid() AND bot_id=$1)
-      OR EXISTS(SELECT FROM app.external_bot_delegations WHERE wid=app.current_wid() AND bot_id=$1 AND closed_at IS NULL)
-      OR EXISTS(SELECT FROM app.transcript r JOIN app.conversations c ON (c.wid,c.id)=(r.wid,r.conversation_id)
-                WHERE c.wid=app.current_wid() AND c.bot_id=$1)")
-        .bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
+        let blocked = sqlx::query_scalar::<_, bool>(CLEANUP_REMAINS)
+            .bind(bot)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
         if blocked {
             return Err(CoreError::Conflict);
         }
@@ -601,42 +607,6 @@ impl<M: Send> PgTx<M> {
             operation_id: request.into(),
             replacement_id,
             status,
-        })
-    }
-}
-
-/// A complete snapshot of sealed events. An empty snapshot is distinct
-/// from an unavailable database. It never supplies the bot or the action.
-pub struct ReturnLedger {
-    cut: Cut,
-    events: BTreeMap<String, String>,
-}
-impl ReturnLedger {
-    pub fn cut(&self) -> Cut {
-        self.cut
-    }
-    pub fn operation(&self, event_id: &str) -> Option<&str> {
-        self.events.get(event_id).map(String::as_str)
-    }
-}
-impl crate::postgres::PgRead {
-    pub async fn bot_return_ledger(&mut self, cut_id: Uuid) -> Result<ReturnLedger> {
-        let cut = Cut {
-            wid: self.context().wid(),
-            cut_id,
-            epoch: self.context().cut_epoch(),
-        };
-        let events = sqlx::query_as::<_, (String, String)>(
-            "SELECT event_id,operation_id FROM app.protection_commit
-             WHERE wid=app.current_wid() AND cut_id=$1 AND sealed",
-        )
-        .bind(cut_id)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        Ok(ReturnLedger {
-            cut,
-            events: events.into_iter().collect(),
         })
     }
 }

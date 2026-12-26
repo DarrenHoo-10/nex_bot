@@ -117,9 +117,15 @@ impl Models {
         let (bytes, mime) = match result {
             Ok(image) => image,
             Err((error, outcome)) => {
-                let mut tx = request.write().await?;
-                tx.finish(&attempt, outcome).await?;
-                tx.commit().await?;
+                if matches!(outcome, Outcome::RetryNotExecuted) {
+                    // Connection refused before dispatch. Requeueing is a
+                    // local decision, not a terminal provider receipt.
+                    let mut tx = request.write().await?;
+                    tx.finish(&attempt, outcome).await?;
+                    tx.commit().await?;
+                } else {
+                    request.register(&OutboxResult::Unknown(&attempt)).await?;
+                }
                 return Err(error);
             }
         };
@@ -130,9 +136,19 @@ impl Models {
             model,
             stamp: before,
         };
-        // Never repeat fetch. A display-name change cannot invalidate a paid
-        // result. Recheck the operation, session, bot and conversation instead.
-        if let Err(err) = request.save_generated(&attempt, &target, &image).await {
+        // Reuse the paid bytes across fenced writes. Only a separate,
+        // short reconciliation may mark a failed save unknown.
+        let saved = request
+            .register(&ImageResult {
+                attempt: &attempt,
+                links: self.links.as_ref(),
+                target: &target,
+                model_id: &image.model_id,
+                mime: image.mime,
+                bytes: &image.bytes,
+            })
+            .await;
+        if let Err(err) = saved {
             if err == CoreError::StaleFence {
                 return Err(err);
             }
@@ -146,33 +162,6 @@ impl Models {
     }
 }
 impl Request<'_> {
-    async fn save_generated(
-        &self,
-        attempt: &Attempt,
-        target: &core_store::domains::models::ImageTarget,
-        image: &GeneratedImage,
-    ) -> Result<()> {
-        let mut tx = self.write().await?;
-        tx.lock_workflow().await?;
-        match tx.image_attempt_state(attempt).await?.as_str() {
-            "sent" => return Ok(()),
-            "sending" => {}
-            _ => return Err(CoreError::Conflict),
-        }
-        let links = &self.models.links;
-        let op = &attempt.payload_ref;
-        links.authorize(&mut tx, Some(&target.bot)).await?;
-        let task = links.image_task(&mut tx, op).await?;
-        if tx.image_target(task).await? != *target {
-            return Err(CoreError::Forbidden);
-        }
-        let receipt = links
-            .save_image(&mut tx, op, &image.model_id, image.mime, &image.bytes)
-            .await?;
-        tx.finish(attempt, Outcome::Sent(&receipt)).await?;
-        tx.commit().await?;
-        Ok(())
-    }
     async fn mark_unsaved(&self, attempt: &Attempt) -> Result<bool> {
         let mut tx = self.write().await?;
         match tx.image_attempt_state(attempt).await?.as_str() {

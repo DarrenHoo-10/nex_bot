@@ -53,6 +53,20 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)?;
         if held { Err(CoreError::Busy) } else { Ok(()) }
     }
+
+    pub async fn legacy_deleted(&mut self, target: Uuid) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.identity
+            WHERE wid=$1 AND target_wid=$2 AND revoked_at IS NOT NULL)
+            OR EXISTS(SELECT FROM control.identity_effect WHERE wid=$1
+                AND kind='delete' AND ref=$2::uuid::text AND state='done')",
+        )
+        .bind(self.context().wid())
+        .bind(target)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
 }
 impl PgWrite {
     pub async fn stage_receipt(&mut self, r: &Receipt) -> Result<()> {
