@@ -358,7 +358,15 @@ dependencies = [
  "flate2",
  "futures-util",
  "icu_collator",
+ "icu_collator_data",
+ "icu_collections",
  "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_locale_fallback_data",
+ "icu_normalizer",
+ "icu_normalizer_data",
+ "icu_properties",
+ "icu_provider",
  "indexmap",
  "prost",
  "regex",
@@ -497,6 +505,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

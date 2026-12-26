@@ -1,4 +1,3 @@
-pub mod crypto;
 mod registration;
 use crate::{
     CoreError, Result,

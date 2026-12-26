@@ -19,3 +19,4 @@ tokio-util.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 subtle = "2.6"
+zeroize.workspace = true

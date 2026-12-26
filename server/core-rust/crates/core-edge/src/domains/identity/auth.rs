@@ -81,21 +81,25 @@ impl Gateway {
         }
         let bytes = sha(token.as_bytes());
         self.bindings.protection.check(&hex(&bytes))?;
-        let (primary, legacy) = {
-            let mut tx = self.read().await?;
-            (
-                tx.primary(Some(&hex(&bytes)), None).await?,
-                tx.legacy(&bytes).await?,
-            )
-        };
+        let (primary, legacy) = self.lookup_session(&bytes, call).await?;
         match (primary, legacy) {
             (Some(s), None) => self.verify_user(s, fresh, call).await,
-            (None, Some(l)) if self.network.legacy.contains(&l.wid) => {
-                self.bindings.protection.check(&l.wid.to_string())?;
+            (None, Some(l)) => {
+                self.admit_legacy(l.wid).await?;
                 Ok(Resolved::Old(l))
             }
             _ => Err(CoreError::Unauthorized),
         }
+    }
+    pub(super) async fn remember(&self, id: &str, version: u64) {
+        let mut cache = self.checked.lock().await;
+        cache.retain(|_, (_, _, m)| m.elapsed().as_secs() < 60);
+        cache.insert(id.to_owned(), (version, now(), Instant::now()));
+    }
+    pub(super) async fn cached(&self, id: &str, version: u64) -> bool {
+        self.checked.lock().await.get(id).is_some_and(|(v, t, m)| {
+            *v == version && (0..60_000).contains(&(now() - t)) && m.elapsed().as_secs() < 60
+        })
     }
     pub(super) async fn verify_user(
         &self,
@@ -104,48 +108,54 @@ impl Gateway {
         call: &Call,
     ) -> Result<Resolved> {
         if s.issuer != self.provider.base {
-            return Err(CoreError::Unauthorized);
+            return Err(CoreError::Busy);
         }
-        let upstream: Upstream = self.vault.open(&s.cipher)?;
-        if s.subject != upstream.subject || upstream.expires_at <= now() {
+        let upstream: Upstream = self.vault.open(&s.cipher).map_err(|_| CoreError::Busy)?;
+        if s.subject != upstream.subject {
+            return Err(CoreError::Busy);
+        }
+        if upstream.expires_at <= now() {
             return Err(CoreError::Unauthorized);
         }
         let id = &s.session.id;
         // Only the remote check is cached. The database predicate, including
         // revocation, is mandatory on every request and again at W admission.
-        let cached = !fresh
-            && self.checked.lock().await.get(id).is_some_and(|(v, t, m)| {
-                *v == s.session.version
-                    && (0..60_000).contains(&(now() - t))
-                    && m.elapsed().as_secs() < 60
-            });
+        let cached = !fresh && self.cached(id, s.session.version).await;
         let mut seen = s.name.as_ref().is_some_and(|s| !s.is_empty())
             && s.last_seen.is_some_and(|t| t < now() - 60_000);
         if !cached {
-            let verified = self.provider.status(&upstream).await;
-            let user = match verified {
-                Ok(u) if u.subject == upstream.subject => u,
-                Ok(_) | Err(CoreError::Identity { status: 401, .. }) => {
-                    let mut tx = self.write(call).await?;
-                    tx.lock_owner().await?;
-                    if tx.primary(None, Some(&s.session)).await?.is_some() {
-                        tx.revoke_session(id, false, None, &self.vault).await?;
-                        self.protected_commit(tx).await?;
-                    }
-                    return Err(CoreError::Unauthorized);
+            let key = format!("{}:{}", id, s.session.version);
+            let cell = flight(&self.checking, &key).await;
+            cell.get_or_init(|| async {
+                if !fresh && self.cached(id, s.session.version).await {
+                    return Ok(());
                 }
-                Err(e) => return Err(e),
-            };
-            let mut tx = self.write(call).await?;
-            tx.checked_session(&s.session, user.is_internal).await?;
-            if seen {
-                tx.seen(id).await?;
-                seen = false
-            }
-            tx.commit().await?;
-            let mut cache = self.checked.lock().await;
-            cache.retain(|_, (_, _, m)| m.elapsed().as_secs() < 60);
-            cache.insert(id.clone(), (s.session.version, now(), Instant::now()));
+                let verified = self.provider.status(&upstream).await;
+                let user = match verified {
+                    Ok(u) if u.subject == upstream.subject => u,
+                    Ok(_) | Err(CoreError::Identity { status: 401, .. }) => {
+                        let mut tx = self.write(call).await?;
+                        tx.lock_owner().await?;
+                        if tx.primary(None, Some(&s.session)).await?.is_some() {
+                            tx.revoke_session(id, false, None, &self.vault).await?;
+                            self.protected_commit(tx).await?;
+                        }
+                        return Err(CoreError::Unauthorized);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut tx = self.write(call).await?;
+                tx.checked_session(&s.session, user.is_internal).await?;
+                if seen {
+                    tx.seen(id).await?;
+                }
+                tx.commit().await?;
+                self.remember(id, s.session.version).await;
+                Ok(())
+            })
+            .await
+            .clone()?;
+            seen = false;
         }
         if seen {
             let mut tx = self.write(call).await?;
@@ -159,6 +169,7 @@ impl Gateway {
                 .primary(None, Some(&s.session))
                 .await?
                 .ok_or(CoreError::Unauthorized)?;
+            self.bindings.protection.check(&live.digest)?;
             return Ok(Resolved::Main(live, Box::new(upstream)));
         }
         Ok(Resolved::Main(s, Box::new(upstream)))
@@ -183,14 +194,10 @@ impl Directory for Gateway {
                 .destination);
         }
         self.bindings.protection.check(&hex(&c.digest))?;
-        let mut tx = self.read().await?;
-        match (
-            tx.primary(Some(&hex(&c.digest)), None).await?,
-            tx.legacy(&c.digest).await?,
-        ) {
+        match self.lookup_session(&c.digest, call).await? {
             (Some(_), None) => Ok(self.network.main()),
-            (None, Some(l)) if self.network.legacy.contains(&l.wid) => {
-                self.bindings.protection.check(&l.wid.to_string())?;
+            (None, Some(l)) => {
+                self.admit_legacy(l.wid).await?;
                 Ok(RouteTarget {
                     wid: l.wid,
                     target: Target::Legacy,
@@ -269,7 +276,7 @@ pub struct PublicAuth(pub Arc<Gateway>);
 impl http::RequestAuth for PublicAuth {
     fn authorize<'a>(
         &'a self,
-        _: RouteId,
+        route: RouteId,
         p: &'a Parts,
         call: &'a Call,
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
@@ -280,7 +287,11 @@ impl http::RequestAuth for PublicAuth {
                 .await?;
             // Legacy routing is not permission to run an edge-local user action.
             if matches!(resolved, Resolved::Old(_)) {
-                return Err(CoreError::Unauthorized);
+                return Err(if route.0 == "/api/{*path}" {
+                    CoreError::NotFound
+                } else {
+                    CoreError::Forbidden
+                });
             }
             let id = p
                 .extensions

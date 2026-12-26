@@ -20,8 +20,6 @@ regex.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-icu_collator = "=2.4.1"
-icu_locale_core = "=2.4.0"
 ryu-js = { version = "=1.0.4", features = ["small"] }
 indexmap = { version = "=2.15.0", features = ["serde"] }
 uuid = { workspace = true, features = ["v4"] }
@@ -32,3 +30,16 @@ prost = "0.14"
 tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls","json"] }
 flate2 = { version="1", default-features=false, features=["zlib-rs"] }
+
+# These versions are part of the stored digest format. Pin the transitive
+# collation data too. Upgrades require a replay audit and migration decision.
+icu_collator = "=2.4.1"
+icu_locale_core = "=2.4.0"
+icu_collator_data = { version = "=2.4.0", default-features = false }
+icu_collections = { version = "=2.4.0", default-features = false }
+icu_locale_fallback = { version = "=2.4.0", default-features = false }
+icu_locale_fallback_data = { version = "=2.4.0", default-features = false }
+icu_normalizer = { version = "=2.4.0", default-features = false }
+icu_normalizer_data = { version = "=2.4.0", default-features = false }
+icu_properties = { version = "=2.4.0", default-features = false }
+icu_provider = { version = "=2.4.0", default-features = false }

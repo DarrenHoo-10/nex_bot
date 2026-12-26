@@ -63,6 +63,21 @@ pub(super) async fn disconnected(tx: &mut PgWrite, owner: &Owner, device: &str) 
     }
     tx.device_upgrade(device, Some(&v)).await
 }
+fn newer_version(candidate: &str, current: &str) -> bool {
+    fn parts(version: &str) -> Option<[f64; 3]> {
+        let mut parts = version.split('.');
+        let mut values = [0.; 3];
+        for value in &mut values {
+            let part = parts.next()?;
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            *value = part.parse().ok()?;
+        }
+        parts.next().is_none().then_some(values)
+    }
+    parts(candidate).is_some_and(|next| parts(current).is_none_or(|old| next > old))
+}
 pub(super) async fn connected(
     tx: &mut PgWrite,
     owner: &Owner,
@@ -72,8 +87,21 @@ pub(super) async fn connected(
     let Some(mut v) = old(tx, owner, device).await?.filter(active) else {
         return Ok(());
     };
-    if info["version"].is_string() && info["version"] == v["targetVersion"] {
+    if info["version"].as_str().is_some_and(|version| {
+        !version.is_empty()
+            && (version == v["targetVersion"]
+                || v["previousVersion"]
+                    .as_str()
+                    .is_some_and(|old| !old.is_empty() && newer_version(version, old)))
+    }) {
+        if let Some(request) = v["requestId"].as_str() {
+            tx.upgrade_ack(device, request).await?
+        }
         v["phase"] = json!("succeeded");
+        v["targetVersion"] = info["version"].clone();
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("error");
+        }
         v["progress"] = json!(1);
         v["updatedAt"] = json!(now_ms());
     } else if v["phase"] == "restarting" {
@@ -176,7 +204,11 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     } else if live.as_ref().is_some_and(|v| v["canRemoteUpgrade"] == true) {
         None
     } else {
-        Some("当前安装方式不支持后台升级")
+        Some(
+            live.as_ref()
+                .and_then(|info| info["cannotUpgradeReason"].as_str())
+                .unwrap_or("当前安装方式不支持后台升级"),
+        )
     };
     base["canRemoteUpgrade"] = json!(reason.is_none());
     if let Some(reason) = reason {
@@ -222,7 +254,12 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
                 return Err(bad("设备正在同步状态，请稍后重试").into());
             }
             if let Some(reason) = reason {
-                return Err(bad(reason).into());
+                return Err(CoreError::Legacy {
+                    status: 400,
+                    message: reason.to_owned().into(),
+                    code: None,
+                }
+                .into());
             }
             if !base["updatePlatform"].is_string() {
                 return Err(bad("无法识别该设备的更新平台").into());
@@ -311,15 +348,24 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     }
     let key = tx.device_intent("device.upgrade", &request, id).await?;
     tx.device_upgrade(id, Some(&state)).await?;
-    tx.commit().await?;
-    let mut tx = r.write().await?;
     let a = tx.device_claim(&key).await?;
-    tx.commit().await?;
-    let mut tx = r.write().await?;
-    tx.guard_connection(&conn.link).await?;
     tx.sending(&a).await?;
     tx.commit().await?;
-    conn.frame(frame)?;
+    if !conn.ready() || conn.frame(frame).is_err() {
+        let mut tx = r.app.store()?.write(r.ctx, r.fence).await?;
+        tx.lock_workflow().await?;
+        let reason = "设备连接已断开，请稍后重试";
+        if let Some(mut pending) = old(&mut tx, &r.g.owner, id).await?
+            && pending["requestId"] == request
+            && active(&pending)
+        {
+            failed(&mut pending, reason);
+            tx.device_upgrade(id, Some(&pending)).await?;
+        }
+        tx.finish(&a, Outcome::Failed).await?;
+        tx.commit().await?;
+        return Err(bad(reason).into());
+    }
     base["upgrade"] = state;
     Ok(ok(json!({"ok":true,"nexbot":base})))
 }
