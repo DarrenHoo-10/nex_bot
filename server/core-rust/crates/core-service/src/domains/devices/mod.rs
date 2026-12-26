@@ -308,6 +308,7 @@ impl Request<'_> {
         self.app.store()?.write(self.ctx, self.fence).await
     }
     async fn auxiliary(&self, kind: &str, target: &str, op: Auxiliary) -> Result<Value> {
+        self.g.ports.auxiliary.available()?;
         let mut tx = self.write().await?;
         let operation = if kind == "device.collector" {
             Uuid::new_v4()

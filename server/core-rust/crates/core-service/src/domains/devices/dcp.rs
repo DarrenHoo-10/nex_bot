@@ -607,7 +607,11 @@ impl Socket {
 }
 fn bootstrap_response(response: Result<Value>) -> Value {
     match response {
-        Ok(Value::Null) => {
+        Ok(Value::Null)
+        | Err(CoreError::Legacy {
+            code: Some("domain_unavailable"),
+            ..
+        }) => {
             json!({"type":"collector.bootstrap.result","ok":false,"error":"not_configured"})
         }
         Ok(payload) => json!({"type":"collector.bootstrap.result","ok":true,"payload":payload}),

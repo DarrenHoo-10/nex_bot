@@ -235,6 +235,10 @@ pub enum Auxiliary {
     },
 }
 pub trait AuxiliaryPort: Send + Sync {
+    /// Reject unavailable capabilities before reserving a delivery key.
+    fn available(&self) -> crate::Result<()> {
+        Ok(())
+    }
     /// Read the directory's durable receipt for this effect key. False requires
     /// proof of non-execution. Inconclusive lookups must return an error.
     fn directory_applied<'a>(

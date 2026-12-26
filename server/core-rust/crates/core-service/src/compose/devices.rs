@@ -136,6 +136,9 @@ impl WakePort<PgRead> for Unavailable {
     }
 }
 impl AuxiliaryPort for Unavailable {
+    fn available(&self) -> core_domain::Result<()> {
+        Err(missing("D04 auxiliary"))
+    }
     fn directory_applied<'a>(
         &'a self,
         _: &'a WorkspaceContext,

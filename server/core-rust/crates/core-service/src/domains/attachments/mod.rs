@@ -52,6 +52,13 @@ pub const ROUTES: &[Route] = &[
         post(preview::annotate)
     }),
 ];
+fn unavailable(dependency: &'static str) -> CoreError {
+    CoreError::Legacy {
+        status: 503,
+        message: format!("D14 {dependency} 服务不可用").into(),
+        code: Some("domain_unavailable"),
+    }
+}
 pub struct Files {
     pub key: WorkspaceCipher,
     pub objects: Option<oss::Oss>,
@@ -162,7 +169,7 @@ impl Files {
         let chunks = match blob {
             Blob::Local(parts) => parts,
             Blob::Remote { key, digest } => {
-                let oss = self.objects.as_ref().ok_or(bad("附件存储不可用"))?;
+                let oss = self.objects.as_ref().ok_or_else(|| unavailable("OSS"))?;
                 if key != oss.key(&row.file.id)? {
                     return Err(denied());
                 }
