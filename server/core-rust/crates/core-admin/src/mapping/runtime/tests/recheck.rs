@@ -191,6 +191,7 @@ async fn private_external_and_uncertain_empty_projections_never_recover_derivati
             clean(&db).await;
             if channel=="uncertain" {
                 assert_eq!((report.events,report.uncertain_sessions),(1,1));
+                assert_eq!(report.group_placeholders,0);
             } else {
                 assert_eq!((report.events,report.uncertain_sessions),(3,0));
             }
@@ -212,6 +213,22 @@ async fn deleted_group_messages_drop_saved_state_even_after_new_projection() {
             (1, 1)
         );
         assert_eq!(report.uncertain_sessions, 0);
+        assert_eq!(
+            (
+                report.sessions_total,
+                report.skipped_sessions,
+                report.scrubbed_sessions
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(
+            (
+                report.group_withdrawal_rebuilds,
+                report.dropped_derivatives,
+                report.dropped_handovers
+            ),
+            (1, 1, 1)
+        );
         assert_eq!(report.events, 1);
         clean(&db).await;
     })

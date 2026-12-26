@@ -77,12 +77,40 @@ fn projection(source: &Connection, runtime: &str) -> Result<Vec<Value>> {
     Ok(entries)
 }
 
+// Ignore unreadable discarded entries. SQLite returns only aggregate counts,
+// never a discarded payload. Use the same per-runtime fallback as projection().
+fn discarded_counts(source: &Connection, runtime: &str) -> Result<(u64, u64)> {
+    let has_rows:bool=source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='projection_entries')",[],|r| r.get(0))?;
+    let rows = if has_rows {
+        "SELECT json AS item FROM projection_entries WHERE runtime_id=?1"
+    } else {
+        "SELECT NULL AS item WHERE 0"
+    };
+    let sql=format!("WITH parts AS ({rows}), records AS (
+        SELECT item FROM parts UNION ALL
+        SELECT j.value FROM projections p,json_each(CASE WHEN json_valid(p.entries) THEN p.entries ELSE '[]' END) j
+        WHERE p.id=?1 AND j.type='object' AND NOT EXISTS(SELECT 1 FROM parts)
+      ), valid AS (SELECT CASE WHEN json_valid(item) THEN item END AS data FROM records)
+      SELECT count(*) FILTER (WHERE coalesce(json_extract(data,'$.details.checkpoint'),'')=''),
+             count(*) FILTER (WHERE coalesce(json_extract(data,'$.details.checkpoint'),'')<>'')
+        FROM valid WHERE json_extract(data,'$.type')='compaction'");
+    Ok(source.query_row(&sql, [runtime], |r| Ok((r.get(0)?, r.get(1)?)))?)
+}
+
 mod legacy;
 use legacy::{SessionPrivacy, Sources};
 
 /// Counts only. No message ID, task ID, body or database path is reported.
 #[derive(Default, Debug, serde::Serialize)]
 pub struct SessionReport {
+    /// Active source sessions, including those with no matching destination.
+    pub sessions_total: u64,
+    pub skipped_sessions: u64,
+    pub scrubbed_sessions: u64,
+    pub group_withdrawal_rebuilds: u64,
+    pub dropped_derivatives: u64,
+    pub dropped_summaries: u64,
+    pub dropped_handovers: u64,
     pub events: u64,
     pub placeholders: u64,
     pub rebuilt_cleanups: u64,
@@ -550,6 +578,11 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
             affected.insert(r.event_id.clone());
         }
         if strip || revoked.contains(&r.event_id) {
+            match r.event {
+                Event::Summary { .. } => counts.dropped_summaries += 1,
+                Event::Handover { .. } => counts.dropped_handovers += 1,
+                _ => {}
+            }
             revoked.insert(r.event_id.clone());
             r.event = Event::Redaction {
                 event_ids: vec![r.event_id.clone()],
@@ -588,8 +621,17 @@ pub(crate) async fn import_sessions(
     core: &mut Connection,
     source: &mut Connection,
 ) -> Result<SessionReport> {
+    let sessions_total: u64 = core.query_row(
+        "SELECT count(*) FROM runtime_sessions WHERE status='active'",
+        [],
+        |r| r.get(0),
+    )?;
     let mut legacy = Sources::read(core)?;
-    let mut report = SessionReport::default();
+    let mut report = SessionReport {
+        sessions_total,
+        skipped_sessions: sessions_total,
+        ..Default::default()
+    };
     let mut position = None::<i64>;
     loop {
         let mut tx = conn.begin().await?;
@@ -646,17 +688,26 @@ pub(crate) async fn import_sessions(
             break;
         };
         position = Some(seq);
+        report.skipped_sessions = report
+            .skipped_sessions
+            .checked_sub(1)
+            .ok_or(Error::Integrity)?;
         let cleanup = legacy.cleanup.contains(&runtime);
         let scope = legacy.groups.scope(&conv, private, cleanup, removed);
         report.rebuilt_cleanups += u64::from(cleanup);
         report.removed_sessions += u64::from(scope.removed);
         report.uncertain_sessions += u64::from(scope.uncertain);
         if scope.withdrawals && !scope.removed && !scope.uncertain {
+            report.group_withdrawal_rebuilds += 1;
             legacy::restart_group(&mut tx, &conv).await?;
         }
         // Cleanup queues omit delegated work and may already be drained.
         // A nonempty projection cannot prove that it postdates every deletion.
-        let entries = if scope.removed || scope.uncertain || cleanup || scope.withdrawals {
+        let discard = scope.removed || scope.uncertain || cleanup || scope.withdrawals;
+        let entries = if discard {
+            let (summaries, handovers) = discarded_counts(source, &runtime)?;
+            report.dropped_summaries += summaries;
+            report.dropped_handovers += handovers;
             vec![]
         } else {
             projection(source, &runtime)?
@@ -693,6 +744,8 @@ pub(crate) async fn import_sessions(
             .bind(&runtime).fetch_all(&mut *tx).await?{facts.calls.insert((entry,provider),id);}
         }
         let mut converted = convert(&conv, entries, &facts)?;
+        report.dropped_summaries += converted.counts.dropped_summaries;
+        report.dropped_handovers += converted.counts.dropped_handovers;
         report.unmatched_inputs += converted.counts.unmatched_inputs;
         report.unmatched_history += converted.counts.unmatched_history;
         report.linked_notices += converted.counts.linked_notices;
@@ -703,7 +756,7 @@ pub(crate) async fn import_sessions(
         let empty = converted.events.len() <= 1;
         if empty {
             converted.events.clear();
-            report.group_placeholders += u64::from(scope.group);
+            report.group_placeholders += u64::from(scope.group && !scope.uncertain);
             let mut head = None;
             let mut push =
                 |event_id: String, event, source_ref, created_ms, task: Option<String>| {
@@ -771,6 +824,7 @@ pub(crate) async fn import_sessions(
             .filter(|e| matches!(e.event, Event::Redaction { .. }))
             .count() as u64;
         report.placeholders += placeholders;
+        report.scrubbed_sessions += u64::from(discard || placeholders != 0);
         if !empty && !scope.withdrawals && placeholders == 0 && !facts.privacy.dirty {
             legacy
                 .restore(&mut tx, &conv, &converted.aliases, &mut report)
@@ -822,6 +876,7 @@ pub(crate) async fn import_sessions(
         super::super::runtime::index_session(&mut tx, converted.events, converted.pending).await?;
         tx.commit().await?;
     }
+    report.dropped_derivatives = report.dropped_summaries + report.dropped_handovers;
     legacy.finish(&mut report)?;
     Ok(report)
 }
