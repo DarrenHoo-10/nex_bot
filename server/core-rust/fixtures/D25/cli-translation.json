@@ -1,0 +1,97 @@
+[
+  {
+    "source": "## Hello world\n\nHere is `code` and a [link](https://example.test).",
+    "parts": [
+      {
+        "text": "## "
+      },
+      {
+        "text": "Hello world",
+        "prose": "Hello world"
+      },
+      {
+        "text": "\n\n"
+      },
+      {
+        "text": "Here is `code` and a [link](https://example.test).",
+        "prose": "Here is and a link ."
+      }
+    ],
+    "masked": "Hello world[[NEX_3]]Here is [[NEX_0]] and a [[NEX_1]]link[[NEX_2]]."
+  },
+  {
+    "source": "~~~js\nconsole.log('text')\n~~~\n\nHello again!",
+    "parts": [
+      {
+        "text": "~~~js\nconsole.log('text')\n~~~\n\n"
+      },
+      {
+        "text": "Hello again!",
+        "prose": "Hello again!"
+      }
+    ],
+    "masked": "Hello again!"
+  },
+  {
+    "source": "- Try **this**\n- Hello ./src/test.rs",
+    "parts": [
+      {
+        "text": "- "
+      },
+      {
+        "text": "Try **this**",
+        "prose": "Try this"
+      },
+      {
+        "text": "\n- "
+      },
+      {
+        "text": "Hello ./src/test.rs",
+        "prose": "Hello"
+      }
+    ],
+    "masked": "Try [[NEX_0]]this[[NEX_1]][[NEX_3]]Hello [[NEX_2]]"
+  },
+  {
+    "source": "git status\n\nThis is English.\n\n| a | b |\n| --- | --- |",
+    "parts": [
+      {
+        "text": "git status"
+      },
+      {
+        "text": "\n\n"
+      },
+      {
+        "text": "This is English.",
+        "prose": "This is English."
+      },
+      {
+        "text": "\n\n"
+      },
+      {
+        "text": "| a | b |\n| --- | --- |"
+      }
+    ],
+    "masked": "This is English."
+  },
+  {
+    "source": "Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. ",
+    "parts": [
+      {
+        "text": "Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree.",
+        "prose": "Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree."
+      },
+      {
+        "text": " "
+      },
+      {
+        "text": "Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree.",
+        "prose": "Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree."
+      },
+      {
+        "text": " "
+      }
+    ],
+    "masked": "Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree.[[NEX_0]]Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree. Please check the worktree."
+  }
+]
