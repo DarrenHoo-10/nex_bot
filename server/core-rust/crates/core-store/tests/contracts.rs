@@ -44,14 +44,11 @@ async fn lost_ack_replays_original_receipt_once() -> Result<()> {
         Err(CoreError::InputMismatch)
     ));
     tx.complete_input(&input(), accepted()).await?;
-    assert_eq!(
-        tx.append_event(Change {
-            kind: "message".into(),
-            created_ms: 100
-        })
-        .await?,
-        Cursor(1)
-    );
+    tx.append_event(Change {
+        kind: "message".into(),
+        created_ms: 100,
+    })
+    .await?;
     let key = tx.enqueue(effect(ctx.wid())?).await?;
     assert!(tx.enqueue(effect(ctx.wid())?).await? == key);
     let committed = tx.commit().await?;

@@ -17,8 +17,8 @@ BEGIN
   EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY',t);
   EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY',t);
   EXECUTE format('CREATE POLICY scoped ON %s USING(wid=app.current_wid()) WITH CHECK(wid=app.current_wid())',t);
-  EXECUTE format('CREATE POLICY pinned ON %s AS RESTRICTIVE USING(control.allowed(wid,%L::text[]))
-    WITH CHECK(control.allowed(wid,%L::text[]))',t,purposes,purposes);
+  EXECUTE format('CREATE POLICY pinned ON %s AS RESTRICTIVE USING(wid=app.current_wid() AND (SELECT control.allowed(app.current_wid(),%L::text[])))
+    WITH CHECK(wid=app.current_wid() AND (SELECT control.allowed(app.current_wid(),%L::text[])))',t,purposes,purposes);
 END $$;
 REVOKE ALL ON FUNCTION control.protect FROM PUBLIC;
 SELECT control.protect(c.oid::regclass) FROM pg_class c

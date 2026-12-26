@@ -6,10 +6,14 @@ use futures_util::{StreamExt, future::BoxFuture};
 #[derive(Clone)]
 pub struct StreamContext {
     cancel: CancellationToken,
+    revoked: CancellationToken,
 }
 impl StreamContext {
-    pub(super) fn new(cancel: CancellationToken) -> Self {
-        Self { cancel }
+    pub(super) fn for_state(cancel: CancellationToken, state: &AppState) -> Self {
+        Self {
+            cancel,
+            revoked: state.store().map(|s| s.revoked()).unwrap_or_default(),
+        }
     }
 
     pub fn operation(&self) -> Call {
@@ -20,11 +24,14 @@ impl StreamContext {
     }
 
     pub async fn cancelled(&self) {
-        self.cancel.cancelled().await;
+        tokio::select! {
+            ()=self.cancel.cancelled()=>{},
+            ()=self.revoked.cancelled()=>{self.cancel.cancel();}
+        }
     }
 }
 
-pub(super) fn close_sse(response: Response, cancel: CancellationToken) -> Response {
+pub(super) fn close_sse(response: Response, connection: StreamContext) -> Response {
     if !response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -35,10 +42,10 @@ pub(super) fn close_sse(response: Response, cancel: CancellationToken) -> Respon
     let (parts, body) = response.into_parts();
     // The stream owns the guard: dropping a disconnected response cancels
     // outstanding checks even if another clone still holds the context.
-    let guard = cancel.clone().drop_guard();
+    let guard = connection.cancel.clone().drop_guard();
     let stream = body.into_data_stream().take_until(async move {
         let _guard = guard;
-        cancel.cancelled().await;
+        connection.cancelled().await;
     });
     Response::from_parts(parts, Body::from_stream(stream))
 }

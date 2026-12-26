@@ -15,7 +15,7 @@ impl<M: Send> PgTx<M> {
             .bind(self.context().wid())
             .bind(owner)
             .bind(today)
-            .fetch_all(&mut *self.sql)
+            .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
         rows.into_iter()

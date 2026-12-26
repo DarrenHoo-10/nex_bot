@@ -176,9 +176,13 @@ impl WriteTx for MemoryWrite {
         Ok(())
     }
 
-    async fn append_event(&mut self, change: Change) -> Result<Cursor> {
-        self.read.snapshot.events.push(change);
-        self.cursor().await
+    async fn append_event(&mut self, change: Change) -> Result<()> {
+        let committed = self.lock.committed.events.len();
+        let events = &mut self.read.snapshot.events;
+        if change.kind != "state" || !events[committed..].iter().any(|c| c.kind == "state") {
+            events.push(change);
+        }
+        Ok(())
     }
 
     async fn enqueue(&mut self, effect: Effect) -> Result<EffectKey> {

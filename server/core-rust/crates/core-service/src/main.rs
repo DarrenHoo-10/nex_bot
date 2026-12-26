@@ -10,10 +10,10 @@ async fn main() -> io::Result<()> {
     // Windows development only. The production listener is a private socket.
     #[cfg(not(unix))]
     let listener = http::local_listener("CORE_SERVICE_ADDR", 8801).await?;
-    http::serve(
-        listener,
-        router(http::AppState::locked(shutdown.clone())),
-        shutdown,
+    let state = http::AppState::locked(shutdown.clone());
+    http::supervise(
+        &state,
+        http::serve(listener, router(state.clone()), shutdown),
     )
     .await
 }

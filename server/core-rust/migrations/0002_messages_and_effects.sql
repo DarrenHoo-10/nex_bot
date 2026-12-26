@@ -1,3 +1,12 @@
+-- Keep the renewal deadline off the row locked by every writer. No deployed
+-- authority rows exist yet. Only claim/renew may change the lease.
+ALTER TABLE control.authority DROP COLUMN lease_until;
+ALTER TABLE control.authority ADD CHECK(owner_boot IS NULL OR (phase='RUST_ACTIVE' AND epoch>0));
+CREATE TABLE control.lease (
+  wid uuid PRIMARY KEY REFERENCES control.authority, boot uuid NOT NULL,
+  epoch bigint NOT NULL, lease_until timestamptz NOT NULL CHECK(isfinite(lease_until))
+);
+CREATE INDEX lease_expiry ON control.lease(lease_until);
 -- Reference columns shared with D02/D06/D07/D08. Domains extend these tables
 -- with their own fields instead of introducing a second identity namespace.
 CREATE TABLE app.users (
@@ -91,6 +100,7 @@ CREATE TABLE app.sync_event (
 );
 CREATE TABLE app.removal (
   wid uuid, seq bigint, kind text CHECK(kind IN ('agent','group')), removed_id text CHECK(removed_id<>''),
+  privacy_epoch bigint NOT NULL CHECK(privacy_epoch>0),
   PRIMARY KEY(wid,seq,kind,removed_id),
   FOREIGN KEY(wid,seq) REFERENCES app.sync_event(wid,seq) ON DELETE CASCADE
 );
@@ -99,7 +109,7 @@ CREATE TABLE app.outbox (
   payload_ref text NOT NULL CHECK(payload_ref<>''), state text NOT NULL CHECK(state IN
     ('ready','claimed','sending','sent','unknown','cancelled','failed')),
   due_at timestamptz NOT NULL, claim_until timestamptz, claim_epoch bigint CHECK(claim_epoch>0),
-  attempt_id uuid, receipt_ref text,
+  attempt_id uuid, receipt_ref text, attempts integer NOT NULL DEFAULT 0 CHECK(attempts>=0),
   PRIMARY KEY(wid,effect_key),
   CHECK((state IN ('claimed','sending'))=(claim_until IS NOT NULL)),
   CHECK((claim_epoch IS NULL)=(attempt_id IS NULL)),
@@ -147,6 +157,7 @@ CREATE TABLE app.memory_forgotten_tasks (
 );
 CREATE TABLE app.user_preferences (
   wid uuid REFERENCES control.workspace, key text, value_json text NOT NULL,
-  version bigint NOT NULL DEFAULT 1 CHECK(version>0), updated_at bigint NOT NULL,
+  version bigint NOT NULL DEFAULT 1 CHECK(version BETWEEN 1 AND 9007199254740991),
+  updated_at bigint NOT NULL CHECK(updated_at BETWEEN -9007199254740991 AND 9007199254740991),
   PRIMARY KEY(wid,key)
 );

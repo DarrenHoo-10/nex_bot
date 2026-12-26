@@ -641,10 +641,10 @@ async fn drain_timeout_exits_normally_but_io_errors_propagate() {
 async fn disconnect_cancels_stream_operations_without_stopping_server() {
     let stop = CancellationToken::new();
     let cancel = stop.child_token();
-    let ctx = StreamContext::new(cancel.clone());
+    let ctx = StreamContext::for_state(cancel, &AppState::locked(stop.clone()));
     let op = ctx.operation();
     let response = ([(header::CONTENT_TYPE, "text/event-stream")], Body::empty()).into_response();
-    drop(streams::close_sse(response, cancel));
+    drop(streams::close_sse(response, ctx));
     assert_eq!(op.check(), Err(CoreError::Busy));
     assert!(!stop.is_cancelled());
 }

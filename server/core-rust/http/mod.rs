@@ -21,6 +21,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 pub mod errors;
 mod extract;
 pub mod jobs;
+mod lease;
+pub use lease::supervise;
 #[cfg(unix)]
 pub mod private_socket;
 pub use extract::{BoundedBody, LegacyJson, LegacyPath, LegacyQuery, VaultJson};
@@ -221,7 +223,10 @@ async fn bounded(
                 (route.render)(error)
             } else {
                 guard.disarm();
-                streams::close_sse(response, call.cancel)
+                streams::close_sse(
+                    response,
+                    streams::StreamContext::for_state(call.cancel, &state),
+                )
             }
         }
         Ok(Err(error)) => (route.render)(error),
@@ -290,7 +295,7 @@ async fn dispatch(
     if route.timeout == Timeout::Stream {
         parts
             .extensions
-            .insert(StreamContext::new(call.cancel.clone()));
+            .insert(StreamContext::for_state(call.cancel.clone(), state));
     } else {
         parts.extensions.insert(call.clone());
     }

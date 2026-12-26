@@ -112,16 +112,15 @@ impl WriteTx for PgWrite {
         self.mode.pending.remove(key);
         Ok(())
     }
-    async fn append_event(&mut self, change: Change) -> Result<Cursor> {
-        cursor(
-            sqlx::query_scalar("SELECT app.emit($1,$2,$3)")
-                .bind(self.context.wid())
-                .bind(change.kind)
-                .bind(change.created_ms)
-                .fetch_one(&mut *self.sql)
-                .await
-                .map_err(db_error)?,
-        )
+    async fn append_event(&mut self, change: Change) -> Result<()> {
+        sqlx::query("SELECT app.emit($1,$2,$3)")
+            .bind(self.context.wid())
+            .bind(change.kind)
+            .bind(change.created_ms)
+            .execute(&mut *self.sql)
+            .await
+            .map_err(db_error)?;
+        Ok(())
     }
     async fn enqueue(&mut self, effect: Effect) -> Result<EffectKey> {
         if effect.wid != self.context.wid() {
@@ -160,12 +159,17 @@ impl WriteTx for PgWrite {
             return Err(CoreError::Conflict);
         }
         let wid = self.context.wid();
-        let cursor = self.cursor().await?;
+        // No further business DML after flushing the deferred events.
         sqlx::query("SELECT control.check_writer($1)")
             .bind(wid)
             .execute(&mut *self.sql)
             .await
             .map_err(db_error)?;
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *self.sql)
+            .await
+            .map_err(db_error)?;
+        let cursor = self.cursor().await?;
         if self.mode.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
         }

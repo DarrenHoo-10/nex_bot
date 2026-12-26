@@ -26,11 +26,22 @@ CREATE TABLE control.shared_receipt (
 CREATE TABLE control.edge_head (
   wid uuid PRIMARY KEY REFERENCES control.workspace, cursor_value bigint NOT NULL CHECK(cursor_value>0)
 );
+CREATE TRIGGER immutable_revocation BEFORE UPDATE OR DELETE ON control.revocation
+  FOR EACH ROW EXECUTE FUNCTION app.immutable();
+CREATE FUNCTION control.guard_shared() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP='UPDATE' AND OLD.state='accepted' AND NEW.state IN ('sent','unknown','rejected')
+    AND (to_jsonb(OLD)-'state')=(to_jsonb(NEW)-'state') THEN RETURN NEW; END IF;
+  RAISE EXCEPTION 'invalid shared receipt' USING ERRCODE='42501';
+END $$;
+CREATE TRIGGER guard_shared BEFORE UPDATE OR DELETE ON control.shared_receipt
+  FOR EACH ROW EXECUTE FUNCTION control.guard_shared();
 SELECT control.protect('control.edge_head',ARRAY['edge']);
 SELECT control.guard('control.edge_head');
 CREATE FUNCTION control.edge_changed() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE w uuid:=CASE WHEN TG_OP='DELETE' THEN OLD.wid ELSE NEW.wid END;
 BEGIN
+  IF app.importing(w) THEN RETURN NULL; END IF;
   INSERT INTO control.edge_head VALUES(w,1) ON CONFLICT(wid) DO UPDATE SET cursor_value=edge_head.cursor_value+1;
   RETURN NULL;
 END $$;
@@ -41,7 +52,7 @@ BEGIN
   LOOP
     PERFORM control.protect(t,ARRAY['edge']);
     PERFORM control.guard(t);
-    EXECUTE format('CREATE TRIGGER edge_changed AFTER INSERT OR UPDATE OR DELETE ON %s
+    EXECUTE format('CREATE CONSTRAINT TRIGGER edge_changed AFTER INSERT OR UPDATE OR DELETE ON %s DEFERRABLE INITIALLY DEFERRED
       FOR EACH ROW EXECUTE FUNCTION control.edge_changed()',t);
   END LOOP;
 END $$;

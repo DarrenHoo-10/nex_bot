@@ -15,10 +15,12 @@ pub(super) struct Destination<'a> {
 async fn scoped(pool: &PgPool, wid: Uuid) -> Result<Tx> {
     let mut tx = pool.begin().await?;
     let value = wid.to_string();
-    let bound: String = sqlx::query_scalar("SELECT set_config('app.wid',$1,true)")
-        .bind(&value)
-        .fetch_one(&mut *tx)
-        .await?;
+    let bound: String = sqlx::query_scalar(
+        "SELECT set_config('app.wid',$1,true),set_config('transaction_timeout','300s',true)",
+    )
+    .bind(&value)
+    .fetch_one(&mut *tx)
+    .await?;
     if bound != value {
         return Err(Error::Database);
     }

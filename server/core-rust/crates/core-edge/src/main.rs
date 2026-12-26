@@ -12,9 +12,12 @@ async fn main() -> std::io::Result<()> {
 
     let shutdown = CancellationToken::new();
     let state = http::AppState::locked(shutdown.clone());
-    tokio::try_join!(
-        http::serve(public, router(state.clone()), shutdown.clone()),
-        http::serve(private, internal_router(state), shutdown),
-    )?;
-    Ok(())
+    http::supervise(&state, async {
+        tokio::try_join!(
+            http::serve(public, router(state.clone()), shutdown.clone()),
+            http::serve(private, internal_router(state.clone()), shutdown),
+        )?;
+        Ok(())
+    })
+    .await
 }

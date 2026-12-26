@@ -249,3 +249,87 @@ const JOBS: &[jobs::Job] = &[jobs::Job {
         })
     },
 }];
+
+#[tokio::test]
+async fn sleeping_owner_revokes_streams_and_drains_before_error_exit() {
+    use axum::{extract::ws::WebSocketUpgrade, http::header, routing::get};
+    use futures_util::{StreamExt, stream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SLEPT: AtomicBool = AtomicBool::new(false);
+    isolated(|db| async move {
+        let stop = CancellationToken::new();
+        let state = AppState::new(
+            stop.clone(),
+            Config {
+                core_id: "public".into(),
+                now: || {
+                    SystemTime::UNIX_EPOCH
+                        + Duration::from_secs(if SLEPT.load(Ordering::SeqCst) { 16 } else { 0 })
+                },
+            },
+            db.store().await,
+            Arc::new(Auth(db.wid)),
+        );
+        let app = http::router(
+            &[&[
+                Route::new("/events", Timeout::Stream, || {
+                    get(|| async {
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            Body::from_stream(stream::pending::<
+                                std::result::Result<String, std::io::Error>,
+                            >()),
+                        )
+                    })
+                })
+                .public(),
+                Route::new("/ws", Timeout::Stream, || {
+                    get(
+                        |upgrade: WebSocketUpgrade,
+                         Extension(ctx): Extension<http::StreamContext>,
+                         Extension(drain): Extension<http::Drain>| async move {
+                            http::websocket(upgrade, ctx, drain, |_| {
+                                Box::pin(std::future::pending())
+                            })
+                        },
+                    )
+                })
+                .public(),
+            ]],
+            state.clone(),
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/events")
+                    .body(Body::empty())
+                    .expect("fixture"),
+            )
+            .await
+            .expect("events");
+        let mut events = response.into_body().into_data_stream();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server =
+            tokio::spawn(
+                async move { http::supervise(&state, http::serve(listener, app, stop)).await },
+            );
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("upgrade");
+        SLEPT.store(true, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("quick detection")
+            .expect("join");
+        assert!(result.is_err() && db.permit.revoked.is_cancelled());
+        assert!(events.next().await.is_none());
+        assert!(matches!(
+            ws.next().await,
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+        ));
+    })
+    .await;
+}

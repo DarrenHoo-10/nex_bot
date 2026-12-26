@@ -111,9 +111,9 @@ async fn stream(
 
 ### 事务和任务
 
-- 仓库只在 core-store 内对 `PgTx<M: Send>` 添加读方法，对 `PgWrite` 添加写方法。查询用 `&mut *self.sql`，显式绑定 `self.context().wid()`。SQLx 错误经 `postgres::db_error` 脱敏。跨域传同一个 `&mut PgWrite`，由最外层依次 reserve_input、调用各域、complete_input、append_event（触发器已写则只读 cursor）、enqueue、commit、ACK。事务内不等网络。
+- 仓库只在 core-store 内对 `PgTx<M: Send>` 添加读方法，对 `PgWrite` 添加写方法。查询用 `self.connection()`，显式绑定 `self.context().wid()`。SQLx 错误经 `postgres::db_error` 脱敏。跨域传同一个 `&mut PgWrite`，由最外层依次 reserve_input、调用各域、complete_input、append_event（已有触发器时省略）、enqueue、commit、ACK。事务内不等网络。
 - `tx.notify_on_commit("todos")` 在提交成功后唤醒 `state.store()?.subscribe()` 的本进程订阅者。按 wid 过滤，通知丢失或滞后时重读数据库。跨进程副作用靠带稳定键的 outbox 和回执恢复。
-- 每域可声明 `&[http::jobs::Job]`，控制器用受信任务授权调用 `jobs::start(&state, &ctx, jobs)` 并持有返回的 JoinSet。写明 Owner、Every 或 Due、取消或限时排空。回调先执行 Recover 核对未决意图，再执行 Tick。Due 每次返回下一唤醒时间。控制器每 5 秒调用 `PgStore::renew`，失去本机授权或续约失败须取消 Permit 与流。每个任务在启动、唤醒和运行期间校验写权，不能派生无人监管的工作。
+- 每域可声明 `&[http::jobs::Job]`，控制器用受信任务授权调用 `jobs::start(&state, &ctx, jobs)` 并持有返回的 JoinSet。写明 Owner、Every 或 Due、取消或限时排空。回调先执行 Recover 核对未决意图，再执行 Tick。Due 每次返回下一唤醒时间。公共监督器负责续约及撤权。每个任务在启动、唤醒和运行期间校验写权，不能派生无人监管的工作。
 
 ## PostgreSQL 17
 
@@ -130,9 +130,13 @@ async fn stream(
 
 运维预建互不继承、无所有权或额外授权的登录名，登记 workspace 与 authority。迁移所有者调用 `SELECT control.provision($1,$2,$3)`，三个参数依次为 wid、登录名、用途。每个登录名只能绑定一个 wid 和用途。runtime 读写业务表，shadow 只读，import 只在 IMPORTING 阶段装载，edge 仅访问公共控制面。G 使用独立公共资源 wid，路由中的 target_wid 不授予业务访问权。新表执行 `control.protect` 和 `control.guard`，再重跑 provision。切换记录、进程存活通道与角色创建由运维控制器维护。不得把高权连接传给应用。激活 W 前必须装入 app.sync_head，恢复源游标、隐私代次和修订号。
 
-锁顺序为公共资源 → 当前区 authority → 收据键 → 业务行和发件箱 → sync_head。相同层多个键按稳定顺序。读取用 REPEATABLE READ READ ONLY，写入先用事务局部 set_config 绑定 wid、切换号、双代次和实例，持有 authority 的 FOR SHARE 到提交。首笔业务写独占该行以登记 first_write_at，接管、续约、冻结也锁同一行。所有 DML 触发器复查数据库租期，提交前再查一次。取消时 SQLx Transaction 回滚，事务设置随之失效。触发器可能提前取得 sync_head，跨表变更须先锁完参与行。不要根据外部时间或序列号推断提交顺序。
+锁顺序为公共资源 → authority → 收据键 → 业务行和发件箱 → sync_head。读取用 REPEATABLE READ READ ONLY，写事务设置 2 秒 transaction_timeout。接管、冻结（control.freeze）和改变切换代次先在 authority 取 FOR UPDATE，等旧写事务结束后复核。写者首次登记前直接取 FOR NO KEY UPDATE，稳态持 FOR SHARE，首笔实际变更才登记 first_write_at。租约期限在 control.lease，续约只在 authority 取 KEY SHARE 并更新独立租约行。控制器禁止绕过此顺序直接换代。写权按语句核对，RLS 和 wid 不可变规则保护每行。PgTx 的领域仓库调用 self.connection()，只有最外层 WriteTx::commit 消费事务。
 
-用 `accept_delivery` 去重外部请求。发件箱在原事务内 enqueue，消费者按 kind 执行 claim_due 并提交，随后 sending 并提交，最后才在事务外调用网络，回写 finish 需原 attempt、代次、状态和有效期限。接管时自动恢复旧代次，定时调用 recover_effects 清理过期领取。claimed 可回 ready，sending 只能进入 unknown 等待核对，禁止按失败自动重发。
+G、W 用 http::supervise 包住服务，配置存储后启动领取一次，5 秒续约，200 毫秒检查墙钟和单调时钟。Busy 可在剩余租期内重试，StaleFence、撤权、墙钟倒退或超过 15 秒不能续约时取消 Permit 并停止任务、SSE、WS，排空后错误退出，由 launchd 换新 boot。validate 是只读检查。已领取的进程在中间件发放本地 fence，实际业务事务仍要验证 PG 写权。
+
+append_event 返回 Result<()>，只登记意图，最终游标从 commit().await?.cursor 获取。直接 DML 同样由延迟约束触发器处理。显式事件保持登记顺序，state 每事务最多一条，排在末尾。一次提交的隐私变化共享一个新的 privacy_epoch，撤回自动带上生效后的代次与 state 游标。业务代码不能提前执行 SET CONSTRAINTS 或手动写 sync_head。
+
+发件箱 enqueue 与业务写同事务。claim_due 和 sending 分别提交后才发出请求。sending_for 用 Duration 按调用类型覆盖默认 120 秒。finish 接受同代同 attempt 仍为 sending 的迟到回执，只有明确未执行才传 Outcome::RetryNotExecuted，按 1、2、4、8 秒退避，第 5 次失败终止。接管与 recover_effects 将未发出的 claimed 退回 ready，sending 变 unknown。unknown_attempt 查询待核对的尝试号，用 reconcile 传入原键、尝试号、操作者、证据引用和 Decision::ConfirmedSent 或 ConfirmedNotExecuted { retry }。无结论时保持 unknown。控制表 effect_decision 记下裁决。
 
 ### 领域触发器
 
@@ -150,7 +154,7 @@ CREATE TRIGGER example_removed AFTER DELETE ON app.message
   FOR EACH ROW EXECUTE FUNCTION app.removed_event('agent');
 ```
 
-state_event 在事务内锁定 sync_head、递增 revision 和游标并写无正文事件。removed_event 参数为 agent 或 group，写一条状态事件及对应 OLD.id。软删除、遗忘和替换用 WHEN 按旧条件拆分，与普通状态事件互斥。privacy_event 只增隐私代次，追加表可用 immutable。UPDATE OF 与值变更的语义不同。导入时仅经 `app.importing(wid)` 验证的批次可跳过派生行为。197 个永久规则和 10 个临时规则由各域按技术方案 §3 分别登记，预览修订、草稿失效、派活复查、任务终结等依赖域语义的规则由对应域实现，不能用通用状态事件替代。
+state_event、privacy_event 和 removed_event 在事务末合并，removed_event 参数为 agent 或 group。行触发器按旧语义设置 WHEN，整条语句只需一个变化标记时可参考 preferences_insert 传递 changed 过渡表。UPDATE OF 与值变更的语义不同。导入时仅经 `app.importing(wid)` 验证的批次可跳过派生行为。197 个永久规则和 10 个临时规则由各域按技术方案 §3 分别登记，预览修订、草稿失效、派活复查、任务终结等依赖域语义的规则由对应域实现，不能用通用状态事件替代。
 
 ## 导入与核对
 
