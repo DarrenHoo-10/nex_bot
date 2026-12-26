@@ -5,6 +5,7 @@ impl PgWrite {
         if !(0..=MAX_SEQ).contains(&seq) {
             return Err(invalid("读取位置无效"));
         }
+        self.lock_workflow().await?;
         if let Some(c) = conv {
             self.topic_scope(bot, c).await?;
             exec!(
@@ -26,6 +27,7 @@ impl PgWrite {
     }
 
     pub async fn new_episode(&mut self, bot: &str, hooks: &Services) -> Result<bool> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         let current:Option<(String,bool)>=get!(self,"SELECT c.id,EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
             FROM app.assistant_conversations a JOIN app.conversations c ON a.conversation_id=c.id WHERE a.bot_id=$1 AND c.status='open' FOR UPDATE OF c",bot);
@@ -43,6 +45,7 @@ impl PgWrite {
         mut s: Submission<'_>,
         hooks: &Services,
     ) -> Result<Sent> {
+        self.lock_workflow().await?;
         self.topic_scope(s.bot, conv).await?;
         let digest = hash(&canonical(
             &json!({"conversationId":conv,"messageId":message,"content":s.content}),
@@ -113,8 +116,11 @@ impl PgWrite {
         session: &str,
         hooks: &Services,
     ) -> Result<Sent> {
+        self.lock_workflow().await?;
         self.topic_scope(bot, conv).await?;
-        let prior:Option<(String,Option<Value>)>=get!(self,"SELECT t.objective,d.selection FROM app.tasks t LEFT JOIN app.chat_dispatch d ON d.task_id=t.id
+        let prior:Option<(String,Option<Value>)>=get!(self,"SELECT t.objective,coalesce(nullif(d.selection,'{}'::jsonb),m.selection_json::jsonb)
+            FROM app.tasks t LEFT JOIN app.chat_dispatch d ON d.task_id=t.id
+            LEFT JOIN app.task_model_selections m ON m.task_id=t.id AND m.wid=t.wid
             WHERE t.id=$1 AND t.conversation_id=$2 AND t.ended_at IS NOT NULL AND t.status IN ('failed','cancelled')
             AND NOT EXISTS (SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id) FOR UPDATE OF t",task,conv);
         let (content, model) = prior.ok_or_else(|| invalid("本任务不可重试"))?;
@@ -164,6 +170,7 @@ impl PgWrite {
         message: Option<&str>,
         hooks: &Services,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         if let Some(c) = conv {
             self.topic_scope(bot, c).await?;
@@ -216,6 +223,7 @@ impl PgWrite {
         why: &str,
         hooks: &Services,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         if targets.is_empty() {
             return Ok(());
         }
@@ -259,6 +267,10 @@ impl PgWrite {
         mut s: Selection,
         hooks: &Services,
     ) -> Result<Value> {
+        if !matches!(action, "delete" | "forward") {
+            return Err(CoreError::Invalid);
+        }
+        self.lock_workflow().await?;
         selected(&mut s)?;
         if s.group_id.is_some() || s.target_group_id.is_some() {
             if s.group_id.is_some() && s.bot_id.is_some() {
@@ -280,11 +292,6 @@ impl PgWrite {
         let digest = forward_hash(&s);
         if action == "forward" {
             let client = text(&s.client_id, 160)?;
-            exec!(
-                self,
-                "SELECT pg_advisory_xact_lock(hashtextextended(app.current_wid()::text||'forward:'||$1,0))",
-                client
-            );
             let prior: Option<(String,)> = get!(
                 self,
                 "SELECT request_hash FROM app.message_forward_receipts WHERE id=$1",
@@ -301,43 +308,14 @@ impl PgWrite {
                 return Err(invalid("转发方式无效"));
             }
         }
-        let found:Vec<(String,String,String,i64,Option<i64>,String)>=rows!(self,"SELECT m.id,CASE WHEN EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id)
-          THEN '[已遗忘]' ELSE m.content END,m.role,m.created_ms,m.deleted_ms,coalesce(to_jsonb(b)->>'name','Agent')
-          FROM app.message m JOIN app.bots b ON b.id=coalesce(m.sender_bot_id,m.bot_id)
-          WHERE m.bot_id=$1 AND m.id=ANY($2) AND NOT EXISTS(SELECT FROM app.conversations WHERE id=m.conversation_id AND status='deleted')
-          ORDER BY m.seq FOR UPDATE OF m",bot,&s.message_ids);
-        if found.len() != s.message_ids.len() {
-            return Err(invalid("选中的消息已变化"));
+        if action == "forward" {
+            self.check_forward_size(bot, &s.message_ids).await?;
         }
+        let found = self.selection_rows(bot, &s, true).await?;
         if action == "delete" {
             return self.revoke_chat(bot, &s.message_ids, true, hooks).await;
         }
-        if found
-            .iter()
-            .any(|row| row.4.is_some() || row.1 == "[已遗忘]")
-        {
-            return Err(invalid("选中的消息已删除"));
-        }
-        let mut entries = Vec::new();
-        for (message, content, role, ms, _, name) in found {
-            let author = match role.as_str() {
-                "user" => "我",
-                "system" => "系统",
-                _ => &name,
-            };
-            entries.push((
-                message,
-                format_entry(author, ms, &content, action == "export")?,
-            ));
-        }
-        if action == "export" {
-            return Ok(
-                json!({"text":entries.iter().map(|row|&*row.1).collect::<Vec<_>>().join("\n\n")}),
-            );
-        }
-        if action != "forward" {
-            return Err(CoreError::Invalid);
-        }
+        let entries = render_selection(found, false)?;
         let active: bool = val!(
             self,
             "SELECT EXISTS(SELECT FROM app.bots WHERE id=$1 AND status='active')",
@@ -356,36 +334,8 @@ impl PgWrite {
         {
             return Err(invalid("目标话题已关闭"));
         }
-        let stride = if s.mode == "merged" { entries.len() } else { 1 };
-        for (index, part) in entries.chunks(stride).enumerate() {
-            let mut texts = Vec::new();
-            for (message, entry) in part {
-                texts.push(hooks.copy_files(self, message, target, entry).await?);
-            }
-            let body = texts.join("\n\n");
-            if body.encode_utf16().count() > 1_000_000 {
-                return Err(invalid("转发内容过长，请分批转发"));
-            }
-            let copy = self
-                .publish_chat(Publication {
-                    bot: target,
-                    role: "user",
-                    kind: "message",
-                    content: &format!("[转发聊天记录]\n{body}"),
-                    source: &format!("forward:{}:{index}", s.client_id),
-                    conversation: topic,
-                    task: None,
-                    sender: None,
-                })
-                .await?;
-            let originals: Vec<_> = part.iter().map(|r| r.0.as_str()).collect();
-            exec!(
-                self,
-                "INSERT INTO app.chat_copies SELECT app.current_wid(),unnest($1::text[]),$2",
-                originals,
-                copy
-            );
-        }
+        self.forward_entries(target, topic, &s, entries, hooks)
+            .await?;
         exec!(
             self,
             "INSERT INTO app.message_forward_receipts(wid,id,request_hash) VALUES(app.current_wid(),$1,$2)",
@@ -406,6 +356,7 @@ impl PgWrite {
         session: &str,
         hooks: &Services,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         if hooks.external(self, bot).await? {
             return Err(invalid("外部 Bot 不支持此操作"));
@@ -454,5 +405,81 @@ impl PgWrite {
                 .await?;
         }
         Ok(json!(sent))
+    }
+}
+
+type SelectionRow = (String, String, String, i64, Option<i64>, String);
+
+impl<M> crate::postgres::PgTx<M> {
+    async fn selection_rows(
+        &mut self,
+        bot: &str,
+        s: &Selection,
+        lock: bool,
+    ) -> Result<Vec<SelectionRow>> {
+        let mut sql=String::from("SELECT m.id,CASE WHEN EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id)
+          THEN '[已遗忘]' ELSE m.content END,m.role,m.created_ms,m.deleted_ms,coalesce(to_jsonb(b)->>'name','Agent')
+          FROM app.message m JOIN app.bots b ON b.id=coalesce(m.sender_bot_id,m.bot_id)
+          WHERE m.bot_id=$1 AND m.id=ANY($2) AND NOT EXISTS(SELECT FROM app.conversations WHERE id=m.conversation_id AND status='deleted')
+          ORDER BY m.seq");
+        if lock {
+            sql.push_str(" FOR UPDATE OF m");
+        }
+        let found: Vec<SelectionRow> = rows!(self, &sql, bot, &s.message_ids);
+        if found.len() != s.message_ids.len() {
+            return Err(invalid("选中的消息已变化"));
+        }
+        Ok(found)
+    }
+}
+
+fn render_selection(found: Vec<SelectionRow>, export: bool) -> Result<Vec<(String, String)>> {
+    if found
+        .iter()
+        .any(|row| row.4.is_some() || row.1 == "[已遗忘]")
+    {
+        return Err(invalid("选中的消息已删除"));
+    }
+    let mut entries = Vec::new();
+    for (message, content, role, ms, _, name) in found {
+        let author = match role.as_str() {
+            "user" => "我",
+            "system" => "系统",
+            _ => &name,
+        };
+        entries.push((message, format_entry(author, ms, &content, export)?));
+    }
+
+    Ok(entries)
+}
+
+impl PgRead {
+    pub async fn export_messages(&mut self, mut s: Selection, hooks: &Services) -> Result<Value> {
+        selected(&mut s)?;
+        if s.group_id.is_some() || s.target_group_id.is_some() {
+            if s.group_id.is_some() && s.bot_id.is_some() {
+                return Err(invalid("群聊不存在"));
+            }
+            return hooks.export_group(self, &s).await;
+        }
+        let bot = text(s.bot_id.as_deref().unwrap_or_default(), 100)?;
+        // Same owner and non-deleted bot as lock_inbox. A missing inbox
+        // cannot contain a selectable message. Never create it on export.
+        self.visible_bot(bot, None).await?;
+        let owner = user(self.context())?.to_owned();
+        let allowed: bool = val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.inbox WHERE bot_id=$1 AND owner_id=$2)",
+            bot,
+            owner
+        );
+        if !allowed {
+            return Err(CoreError::Forbidden);
+        }
+        let rows = self.selection_rows(bot, &s, false).await?;
+        let entries = render_selection(rows, true)?;
+        Ok(
+            json!({"text":entries.iter().map(|(_,body)|body.as_str()).collect::<Vec<_>>().join("\n\n")}),
+        )
     }
 }

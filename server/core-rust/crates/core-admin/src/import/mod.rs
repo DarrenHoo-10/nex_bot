@@ -5,6 +5,8 @@ mod history;
 mod order;
 mod parents;
 pub use parents::{Rebuildable, RequiredParent};
+mod privacy;
+pub use privacy::verify_forget_state;
 pub mod preferences;
 mod preflight;
 mod secrets;
@@ -326,6 +328,7 @@ pub struct Report {
     pub absent_ciphertext_rows: u64,
     pub ignored_columns: u64,
     pub mappings: Vec<Audit>,
+    pub sessions: Option<crate::mapping::conversations::sessions::SessionReport>,
     pub domains: BTreeMap<&'static str, DomainAudit>,
 }
 
@@ -480,6 +483,7 @@ impl<'a> Import<'a> {
         for (snapshot, file) in files.iter().enumerate() {
             let hash = source::fingerprint(file.path)?;
             let db = source::Source::open(file.path, file.tables)?;
+            privacy::preflight(&db.0, file, plan.secrets)?;
             for m in file.tables {
                 let key = format!("{snapshot}:{}:{}", m.source, m.target);
                 if !seen.insert(key.clone()) {
@@ -627,6 +631,12 @@ impl<'a> Import<'a> {
     ) -> Result<()> {
         self.verify(conn, dst, progress).await?;
         self.summarize()?;
+        self.rebuild_sessions(conn, dst, progress).await?;
+        // Check every companion journal before re-hashing any snapshot.
+        // Both the ordinary and empty/filtered batch paths finish here.
+        for ((db, _), file) in self.sources.iter().zip(files) {
+            privacy::preflight(&db.0, file, self.plan.secrets)?;
+        }
         for ((_, hash), file) in self.sources.iter().zip(files) {
             if source::fingerprint(file.path)? != *hash {
                 return Err(Error::Integrity);
@@ -635,6 +645,45 @@ impl<'a> Import<'a> {
         if self.plan.seal {
             dst.finish(conn).await?;
             self.report.sealed = true;
+        }
+        Ok(())
+    }
+
+    async fn rebuild_sessions(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        dst: &target::Destination,
+        progress: &mut impl FnMut(&Report) -> bool,
+    ) -> Result<()> {
+        let Some(core) = self.inputs.iter().find(|i| {
+            i.mapping.source == "runtime_sessions" && i.mapping.target == "app.runtime_sessions"
+        }) else {
+            return Ok(());
+        };
+        let mut projections = self.inputs.iter().filter(|i| {
+            i.mapping.source == "projections" && i.mapping.disposition == Disposition::Rebuild
+        });
+        let runtime = projections.next().ok_or(Error::Unmapped)?;
+        if projections.next().is_some() {
+            return Err(Error::Mapping);
+        }
+        // Reuse the verified SQLite transactions, never reopen either path.
+        let [(core, _), (runtime, _)] = self
+            .sources
+            .get_disjoint_mut([core.snapshot, runtime.snapshot])
+            .map_err(|_| Error::Mapping)?;
+        self.report.sessions = Some(
+            crate::mapping::conversations::sessions::import_sessions(
+                conn,
+                self.plan.wid,
+                dst.batch,
+                &mut core.0,
+                &mut runtime.0,
+            )
+            .await?,
+        );
+        if !progress(&self.report) {
+            return Err(Error::Interrupted);
         }
         Ok(())
     }

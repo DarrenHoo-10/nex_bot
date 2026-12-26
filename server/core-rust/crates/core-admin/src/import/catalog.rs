@@ -9,6 +9,7 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D03", sync_push::TABLES),
     ("D04", devices::TABLES),
     ("D07", conversations::TABLES),
+    ("D08", runtime::TABLES),
     ("D08", conversations::sessions::PROJECTIONS),
     ("D09", approvals::TABLES),
     ("D10", todos::TABLES),

@@ -50,7 +50,8 @@ impl Secrets {
             id: String,
             plan: serde::de::IgnoredAny,
         }
-        let entries: Vec<Record> = self.0.decrypt_json(encoded).map_err(|_| Error::Invalid)?;
+        let clear = self.0.decrypt(encoded).map_err(|_| Error::Key)?;
+        let entries: Vec<Record> = serde_json::from_str(&clear).map_err(|_| Error::Invalid)?;
         entries
             .into_iter()
             .map(|entry| {

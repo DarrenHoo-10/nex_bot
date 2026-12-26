@@ -5,7 +5,7 @@ mod tree;
 use core_domain::session::v1::Snapshot;
 pub use tree::Reaper;
 
-use crate::transport::{TransportError, read_limited, write_limited};
+use crate::transport::{EXIT_BUDGET, TransportError, read_limited, write_limited};
 use core_domain::{CoreError, ports::*};
 use core_wire::runner::v1::*;
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
@@ -80,7 +80,8 @@ impl Runner for Supervisor {
         }
         let deadline = Instant::now() + time_left(spec.start.deadline)?;
         let start = &spec.start;
-        if spec.run_id.is_empty()
+        if spec.history.anchor.is_some()
+            || spec.run_id.is_empty()
             || spec.run_id.len() > 256
             || !self.executable.is_absolute()
             || self.timeouts.handshake.is_zero()
@@ -115,11 +116,13 @@ impl Runner for Supervisor {
             slot = slots.clone().acquire_owned() => slot.map_err(|_| CoreError::Busy)?,
         };
         let ids = protocol::Ids::history(&spec.history);
-        let lineage = spec
-            .history
-            .project_with_lineage(&mut spec.start.prepared_handover)
+        if start.mode == Mode::Maintain {
+            spec.start.prepared_handover = None;
+        }
+        spec.history
+            .project_for(&mut spec.start.prepared_handover)
             .map_err(|_| CoreError::Invalid)?;
-        let protocol = Protocol::new(&spec, ids, lineage).map_err(|_| CoreError::Invalid)?;
+        let protocol = Protocol::new(&spec, ids).map_err(|_| CoreError::Invalid)?;
         spec.start.inputs.retain(|input| !protocol.replayed(input));
         let history = spec.history;
         let home = tempfile::tempdir().map_err(|_| CoreError::Internal)?;
@@ -304,12 +307,15 @@ impl Pipe {
         };
         self.interrupted_write = true;
         let write = write_limited(&mut self.input, &frame, self.protocol.limit);
-        if self.stage == Stage::Running {
+        if self.stage != Stage::Handshake {
             // A broken stdin can race the last stdout frames. Switch to
             // read-only draining instead of interrupting a buffered Failure.
             tokio::select! {
                 () = self.exited.cancelled() => return Ok(()),
-                result = timeout(self.timeouts.write, write) => match result {
+                result = async {
+                    if self.stage==Stage::Running{timeout(self.timeouts.write,write).await}
+                    else {Ok(write.await)} // The entire initialization has one handshake deadline.
+                } => match result {
                     Err(_) => return Err(FailureCode::WriteTimeout),
                     Ok(Err(TransportError::Disconnected)) => {
                         self.exited.cancel();
@@ -336,7 +342,12 @@ impl Pipe {
         Ok(())
     }
 
-    async fn begin(&mut self, history: Snapshot, start: StartRun) -> Result<(), FailureCode> {
+    async fn begin(
+        &mut self,
+        history: Snapshot,
+        start: StartRun,
+        budget: &mut Duration,
+    ) -> Result<(), FailureCode> {
         let offered = Capabilities {
             session_versions: vec![core_domain::session::v1::VERSION],
             major: VERSION,
@@ -358,6 +369,7 @@ impl Pipe {
             self.output.as_mut().ok_or(FailureCode::Disconnected)?,
             MAX_FRAME_BYTES,
             &self.exited,
+            budget,
         )
         .await
         .map_err(failure)?;
@@ -402,7 +414,7 @@ impl Pipe {
         };
         let exited = self.exited.clone();
         loop {
-            let read = read_limited(&mut output, self.protocol.limit, &exited);
+            let read = read_limited(&mut output, self.protocol.limit, &exited, budget);
             tokio::pin!(read);
             let frame = loop {
                 tokio::select! {
@@ -427,7 +439,13 @@ impl Pipe {
     }
 
     async fn drive(&mut self, history: Snapshot, start: StartRun) -> FailureCode {
-        match timeout(self.timeouts.handshake, self.begin(history, start)).await {
+        let mut budget = EXIT_BUDGET;
+        match timeout(
+            self.timeouts.handshake,
+            self.begin(history, start, &mut budget),
+        )
+        .await
+        {
             Err(_) => return FailureCode::HandshakeTimeout,
             Ok(Err(code)) => return code,
             Ok(Ok(())) => (),
@@ -435,7 +453,7 @@ impl Pipe {
         let Some(mut output) = self.output.take() else {
             return FailureCode::Disconnected;
         };
-        self.exchange(&mut output)
+        self.exchange(&mut output, &mut budget)
             .await
             .err()
             .unwrap_or(FailureCode::Disconnected)
@@ -466,7 +484,11 @@ impl Pipe {
         Ok(())
     }
 
-    async fn exchange(&mut self, output: &mut ChildStdout) -> Result<(), FailureCode> {
+    async fn exchange(
+        &mut self,
+        output: &mut ChildStdout,
+        budget: &mut Duration,
+    ) -> Result<(), FailureCode> {
         let mut ping = tokio::time::interval_at(
             Instant::now() + self.timeouts.heartbeat,
             self.timeouts.heartbeat,
@@ -478,7 +500,7 @@ impl Pipe {
         let exited = self.exited.clone();
         loop {
             // Do not drop a partially read prefix on timer or command delivery.
-            let read = read_limited(output, self.protocol.limit, &exited);
+            let read = read_limited(output, self.protocol.limit, &exited, budget);
             tokio::pin!(read);
             let frame = loop {
                 tokio::select! {
