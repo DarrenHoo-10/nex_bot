@@ -24,7 +24,7 @@ extension AgentNewTarget {
     }
 }
 
-private let startable: [CliEngine] = [.claude, .codex, .zcode, .agy]
+private let startable: [CliEngine] = [.claude, .codex, .zcode, .agy, .pi]
 func agentName(_ engine: CliEngine) -> String { engine == .claude ? "Claude Code" : engine.label }
 
 /// Inline searchable branch picker shared by in-place branch switching, named-worktree branch switching/creation,
@@ -420,7 +420,7 @@ struct AgentNewSessionPage: View {
         guard let raw = UserDefaults.standard.dictionary(forKey: savedPermissionsKey) as? [String: String] else { return [:] }
         var out: [CliEngine: CliPermissionMode] = [:]
         // Antigravity starts each new session form with full access, including after an old default was saved.
-        for engine in CliEngine.allCases where engine != .agy {
+        for engine in CliEngine.allCases where engine != .agy && engine != .pi {
             if let value = raw[engine.rawValue],
                let mode = CliPermissionMode(rawValue: engine == .claude && value == "auto" ? "ask" : value),
                CliPermissions.modes(engine: engine, features: ["permissions", "permissionModes"]).contains(mode) {
@@ -431,7 +431,7 @@ struct AgentNewSessionPage: View {
     }
 
     private static func savePermission(_ mode: CliPermissionMode, for engine: CliEngine) {
-        guard engine != .agy else { return }
+        guard engine != .agy && engine != .pi else { return }
         var raw = (UserDefaults.standard.dictionary(forKey: savedPermissionsKey) as? [String: String]) ?? [:]
         raw[engine.rawValue] = mode.rawValue
         UserDefaults.standard.set(raw, forKey: savedPermissionsKey)
@@ -621,7 +621,7 @@ struct AgentNewSessionPage: View {
         }
         return .unloaded
     }
-    private var isDynamicCatalogEngine: Bool { engine == .agy || engine == .zcode }
+    private var isDynamicCatalogEngine: Bool { engine == .pi || engine == .agy || engine == .zcode }
     private var isDynamicChosenModelOmitted: Bool {
         guard isDynamicCatalogEngine, !chosenModel.isEmpty else { return false }
         switch activeCatalogState {
@@ -656,7 +656,7 @@ struct AgentNewSessionPage: View {
     private func offeredEfforts(for modelId: String) -> [String] {
         let m = modelId.isEmpty ? fallbackModel : modelId
         let explicit = activeCatalog.models.first { $0.id == m }?.efforts
-        if engine == .agy || engine == .zcode {
+        if engine == .pi || engine == .agy || engine == .zcode {
             return explicit ?? []
         }
         if let explicit, !explicit.isEmpty { return explicit }
@@ -669,7 +669,7 @@ struct AgentNewSessionPage: View {
         let nextOffered = offeredEfforts(for: nextModel)
         if nextOffered.isEmpty {
             effort = ""
-        } else if engine == .agy || engine == .zcode {
+        } else if engine == .pi || engine == .agy || engine == .zcode {
             if !nextModel.isEmpty {
                 let catalogDefault = activeCatalog.currentEffort?.isEmpty == false ? activeCatalog.currentEffort : nil
                 let preferred = effort.isEmpty ? (catalogDefault ?? "high") : effort
@@ -682,11 +682,11 @@ struct AgentNewSessionPage: View {
         }
     }
     private var effortLevels: [String] {
-        engine == .agy || engine == .zcode ? offered : CliLaunches.reasoningLevels
+        engine == .pi || engine == .agy || engine == .zcode ? offered : CliLaunches.reasoningLevels
     }
     private var selectedEffort: String {
         let preferred = effort.isEmpty ? activeCatalog.currentEffort : effort
-        if engine == .agy || engine == .zcode {
+        if engine == .pi || engine == .agy || engine == .zcode {
             return CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: preferred ?? "high") ?? ""
         }
         return CliLaunches.reasoningChoice(preferred)
@@ -2245,7 +2245,7 @@ struct AgentNewSessionPage: View {
                 let barSpacing: CGFloat = 8
                 #endif
                 HStack(spacing: barSpacing) {
-                    AgentComposerAdd(images: $images, files: $files, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
+                    AgentComposerAdd(images: $images, files: $files, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .pi || engine == .zcode ? { picker = .skills } : nil)
                     #if os(macOS)
                     // one menu for model and effort beside the add button, as on the web
                     if canChoose {

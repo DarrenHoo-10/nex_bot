@@ -242,14 +242,14 @@ async function connectDevice(
           cwd,
           title: message.args.team?.title || nativeId,
           state: "idle",
-          liveIn: engine === "agy" ? "background" : "nexbot",
-          sendVia: engine === "agy" ? "acp" : "terminal",
-          ...(engine === "agy" ? {} : { terminal: `hc://${nativeId}` }),
+          liveIn: engine === "agy" || engine === "pi" ? "background" : "nexbot",
+          sendVia: engine === "pi" ? "rpc" : engine === "agy" ? "acp" : "terminal",
+          ...(engine === "agy" || engine === "pi" ? {} : { terminal: `hc://${nativeId}` }),
           lastActivityAt: Date.now(),
         }]);
         return {
           ok: true,
-          result: { ref, ...(engine === "agy" ? {} : { terminal: `hc://${nativeId}` }), cwd },
+          result: { ref, ...(engine === "agy" || engine === "pi" ? {} : { terminal: `hc://${nativeId}` }), cwd },
         };
       }
       if (message.op === "send") {
@@ -799,7 +799,7 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     expect(mcpLines.find((m) => m.id === 3)?.result?.content?.[0]?.text).toContain("OK:codex:x1:status:");
     const tools = mcpLines.find(m => m.id === 2).result.tools;
     expect(tools.find((t: { name: string }) => t.name === "nex_decide").inputSchema.properties).toMatchObject({
-      review: { enum: ["claude", "codex", "agy"] }, reviewModel: { type: "string" }, reviewEffort: { type: "string" },
+      review: { enum: ["claude", "codex", "agy", "pi"] }, reviewModel: { type: "string" }, reviewEffort: { type: "string" },
     });
     expect(tools.find((t: { name: string }) => t.name === "nex_start").inputSchema.properties.reviewRounds).toMatchObject({ minimum: 1, maximum: 5 });
     const mcpFileAttempt = mcpLines.find((m) => m.id === 4)?.result;
@@ -2155,6 +2155,23 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.archivedOps.some((op) => op.ref === leadRef && op.archived)).toBe(true);
     expect(dev.archivedOps.some((op) => op.ref === agyRef && op.archived)).toBe(true);
     expect(dev.archivedOps.some((op) => op.ref === codexRef && op.archived)).toBe(true);
+  });
+
+  it("delivers Pi tasks as structured messages to a full access RPC worker", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f);
+    const ref: CliSessionRef = "pi:lead";
+    dev.sessions([{
+      engine: "pi", nativeId: "lead", configDir: "C:/cfg", cwd: "C:/repo", title: "Pi", state: "idle",
+      liveIn: "background", sendVia: "rpc", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(dev.id + ":" + ref));
+    const worker = await dev.teamCall(ref, "start", { agent: "pi", title: "检查", body: "检查 Pi 数据流" });
+    expect(worker.ok).toBe(true);
+    expect(dev.started[0]).toMatchObject({ engine: "pi", permissions: "full" });
+    const sent = await until(() => dev.sentTexts.find(s => s.ref === dev.started[0].ref));
+    expect(sent.text).toContain("<!-- nexagent-team:");
+    expect(sent.text).toContain("检查 Pi 数据流");
   });
 
   it("handles --after dependencies, prompt-level boundary rules, silent-worker nudge/escalation, and disconnect/reconnect with no lost or duplicated mail", async () => {

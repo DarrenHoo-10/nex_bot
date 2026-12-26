@@ -42,6 +42,9 @@ export async function latestHarnessVersion(engine: CliEngine, env: NodeJS.Proces
         url = `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${osName}_${arch}${musl ? "_musl" : ""}.json`;
         break;
       }
+      case "pi":
+        url = "https://pi.dev/api/latest-version";
+        break;
       default: return undefined;
     }
     const curl = process.platform === "win32" ? path.join(env.SystemRoot || env.SYSTEMROOT || "C:\\Windows", "System32", "curl.exe") : "/usr/bin/curl";

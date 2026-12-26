@@ -1000,14 +1000,14 @@ export class NexBotDesktopDaemon {
     const cliIdsToVerify = new Set<string>();
     const cliAddressesToVerify = new Set<string>();
     for (const t of ledger.pendingCleanup) {
-      if (t.kind === "herdr_terminal" || t.kind === "agy" || t.kind === "zcode") {
+      if (t.kind === "herdr_terminal" || t.kind === "agy" || t.kind === "zcode" || t.kind === "pi") {
         if (!targetScopeKey || !t.scopeKey || t.scopeKey === targetScopeKey) {
           cliIdsToVerify.add(t.launchId || t.id);
         }
       }
     }
     for (const u of ledger.unverifiedTargets) {
-      if (u.kind === "herdr_terminal" || u.kind === "agy" || u.kind === "zcode") {
+      if (u.kind === "herdr_terminal" || u.kind === "agy" || u.kind === "zcode" || u.kind === "pi") {
         cliIdsToVerify.add(u.id);
       } else if (u.kind === "herdr_address") {
         cliAddressesToVerify.add(u.id);
@@ -1363,7 +1363,7 @@ export class NexBotDesktopDaemon {
     // 4. Reconcile prior `ledger.unverifiedTargets`: NEVER drop prior unverified items unless exact persisted evidence proves exit (S2.02 / S2.03 / S2.07).
     for (const prior of ledger.unverifiedTargets) {
       if (unverified.some((u) => u.kind === prior.kind && u.id === prior.id)) continue;
-      if (prior.kind === "herdr_terminal" || prior.kind === "agy" || prior.kind === "zcode") {
+      if (prior.kind === "herdr_terminal" || prior.kind === "agy" || prior.kind === "zcode" || prior.kind === "pi") {
         if (
           targetScopeKey &&
           verifiedTargetDirCount > 0 &&
@@ -4633,7 +4633,8 @@ export class NexBotDesktopDaemon {
               c.item.kind === "herdr_scope" ||
               c.item.kind === "runtime_scope" ||
               c.item.kind === "agy" ||
-              c.item.kind === "zcode",
+              c.item.kind === "zcode" ||
+              c.item.kind === "pi",
           )
           .map((c) => ({ scopeKey: c.scopeKey, id: c.item.id, kind: c.item.kind }));
         const persistedRes = await this.verifyPersistedScopeCleanup(effectiveLedgerForVerify, {
@@ -4676,7 +4677,7 @@ export class NexBotDesktopDaemon {
                 k.endsWith(`\0device_computer\0${carried.item.id}`),
               );
               if (matchedVerified) continue;
-            } else if (carried.item.kind === "herdr_terminal" || carried.item.kind === "agy" || carried.item.kind === "zcode") {
+            } else if (carried.item.kind === "herdr_terminal" || carried.item.kind === "agy" || carried.item.kind === "zcode" || carried.item.kind === "pi") {
               const checkScope = carried.scopeKey ?? effectiveScope ?? "";
               if (
                 checkScope &&

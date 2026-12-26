@@ -23,6 +23,15 @@ import {
 } from "./launch.ts";
 
 const UUID = "3f2b8c1e-7a4d-4e0b-9c55-0d1e2f3a4b5c";
+it("resolves Pi from the Windows global npm folder and disallows terminal launches", async () => {
+  const bin = path.join(root, "npm");
+  mkdirSync(bin);
+  const shim = path.join(bin, "pi.cmd");
+  writeFileSync(shim, "");
+  expect(await resolveCli("pi", { platform: "win32", env: { APPDATA: root, PATH: "" } })).toBe(shim);
+  expect(() => cliArgs("pi", "new")).toThrow(LaunchError);
+});
+
 const onWindows = process.platform === "win32";
 
 let root: string;
@@ -269,6 +278,12 @@ describe("validateCwd", () => {
 });
 
 describe("resolveCli", () => {
+  it("does not use the Core package dependency as the Pi executable", async () => {
+    const folder = path.join(root, "node_modules", ".bin");
+    touch(path.join(folder, "pi"));
+    expect(await resolveCli("pi", { platform: "linux", env: { PATH: folder } })).toBeNull();
+  });
+
   it("finds the first PATH hit using PATHEXT order (Windows)", async () => {
     const first = path.join(root, "first");
     const second = path.join(root, "second");

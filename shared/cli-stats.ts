@@ -266,6 +266,7 @@ export function quotaHarnessId(id: string): string {
     case "agy": case "antigravity-cli": return "antigravity";
     case "claude": return "claude-code";
     case "codex-cli": return "codex";
+    case "pi-coding-agent": return "pi";
     case "z-code": return "zcode";
     default: return id.toLowerCase();
   }
@@ -296,7 +297,7 @@ export function quotaHarnessAccounts(devices: CliStatsQuotaDeviceGroup[]): CliSt
         }
         continue;
       }
-      const provider = harnessId === "zcode" ? agent.windows[0]?.provider : undefined;
+      const provider = harnessId === "zcode" || harnessId === "pi" ? agent.windows[0]?.provider : undefined;
       const id = agent.accountId ?? JSON.stringify([installationId, harnessId, provider]);
       const sources = agent.sources?.length ? agent.sources : [{ installationId, deviceId, deviceName }];
       group.accounts.push({ id, agent, sources });

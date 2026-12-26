@@ -2,9 +2,9 @@
 // composer may do. No React, no network.
 import { CLI_ENGINES, compareSessionsByOrder, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView, type SortableCliSession } from "../../../shared/cli-agents";
 
-export const ENGINE_LABEL: Record<CliEngine, string> = { claude: "Claude", codex: "Codex", zcode: "ZCode", agy: "Antigravity" };
+export const ENGINE_LABEL: Record<CliEngine, string> = { claude: "Claude", codex: "Codex", zcode: "ZCode", pi: "Pi", agy: "Antigravity" };
 /** The agent names the session list groups by. */
-export const AGENT_LABEL: Record<CliEngine, string> = { claude: "Claude Code", codex: "Codex", zcode: "ZCode", agy: "Antigravity CLI" };
+export const AGENT_LABEL: Record<CliEngine, string> = { claude: "Claude Code", codex: "Codex", zcode: "ZCode", pi: "Pi", agy: "Antigravity CLI" };
 
 export function sessionStatusLabel(session: Pick<CliSessionView, "state" | "online">): string {
   if (!session.online) return "电脑离线";
@@ -476,8 +476,9 @@ export function deviceBlocker(device: CliDeviceView | undefined, engine?: CliEng
   if (!device.cliAgents) return "未开启 Agent 会话";
   const { agyNeedsUpdate, engines, terminal } = device.cliAgents;
   if (engine === "agy") return engines.includes("agy") ? null : agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI";
+  if (engine === "pi") return engines.includes("pi") ? null : "找不到 Pi";
   if (engine === "zcode") return engines.includes("zcode") ? null : "找不到 ZCode";
-  if (!engine && (engines.includes("agy") || engines.includes("zcode"))) return null;
+  if (!engine && (engines.includes("pi") || engines.includes("agy") || engines.includes("zcode"))) return null;
   if (!terminal.ready) return terminal.error || "终端组件不可用";
   if (engine && !engines.includes(engine)) return `找不到 ${AGENT_LABEL[engine]}`;
   if (!engines.length) return agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到可用的运行工具";
@@ -503,7 +504,7 @@ export function askedSession<T extends Pick<CliSessionView, "state" | "online">>
 export function terminalBlocker(session: CliSessionView, hasPendingHandoff = false): "offline" | "stopped" | "unmanaged" | null {
   if (!session.online) return "offline";
   // A pending account handoff starts a new managed terminal on demand.
-  if (hasPendingHandoff) return session.engine === "agy" || session.engine === "zcode" ? "unmanaged" : null;
+  if (hasPendingHandoff) return session.engine === "agy" || session.engine === "zcode" || session.engine === "pi" ? "unmanaged" : null;
   if (session.state === "stopped") return "stopped";
   if (session.liveIn !== "nexbot" || !session.terminal) return "unmanaged";
   return null;
@@ -516,7 +517,7 @@ export function canAttach(session: CliSessionView): boolean {
 
 /** The session runs on the computer outside nex_bot's terminals and takes messages through its own inbox, daemon, ACP or host channel. */
 export function sendsOutside(session: Pick<CliSessionView, "sendVia">): boolean {
-  return session.sendVia === "inbox" || session.sendVia === "daemon" || session.sendVia === "acp" || session.sendVia === "host";
+  return session.sendVia === "inbox" || session.sendVia === "daemon" || session.sendVia === "rpc" || session.sendVia === "acp" || session.sendVia === "host";
 }
 
 export type ComposerMode =
@@ -529,7 +530,7 @@ export function composerMode(session: CliSessionView): ComposerMode {
   if (!session.online) return { kind: "blocked", hint: "电脑离线" };
   if (session.state === "stopped") return { kind: "stopped", hint: session.writerUnknown ? "可能在电脑上打开" : undefined };
   if (session.liveIn === "nexbot" && session.terminal) return { kind: "send", running: session.state === "running" };
-  if (session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background")) return { kind: "send", running: session.state === "running" || session.state === "waiting" };
+  if (session.sendVia === "rpc" || session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background")) return { kind: "send", running: session.state === "running" || session.state === "waiting" };
   // A Claude's inbox or external ZCode desktop host takes Stop; the Codex daemon has no stop path.
   if (sendsOutside(session)) return { kind: "send", running: ((session.engine === "claude" && session.sendVia === "inbox") || session.sendVia === "host") && (session.state === "running" || session.state === "waiting"), outside: true };
   if (session.liveIn === "desktop" && session.engine === "claude") return { kind: "blocked", hint: "在 Claude 桌面应用中打开" };

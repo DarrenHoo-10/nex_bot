@@ -117,7 +117,7 @@ function quotaEngine(engine: CliEngine): string {
 }
 
 const quotaLabels: Record<string, string> = {
-  antigravity: "Gemini", "claude-code": "Claude", codex: "Codex", zcode: "ZCode",
+  antigravity: "Gemini", "claude-code": "Claude", codex: "Codex", zcode: "ZCode", pi: "Pi",
 };
 
 function friendlyWindowLabel(w: CliStatsQuotaWindow): string {

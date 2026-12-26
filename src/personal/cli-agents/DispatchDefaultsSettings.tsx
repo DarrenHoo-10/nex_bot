@@ -146,7 +146,7 @@ function TargetEditor({
     if (!target.engine) return [];
     const found = target.model ? catalog.models.find((item) => item.id === target.model) : undefined;
     if (found && Array.isArray(found.efforts)) return found.efforts;
-    if (target.engine === "zcode" || target.engine === "agy") return found?.efforts ?? [];
+    if (target.engine === "pi" || target.engine === "zcode" || target.engine === "agy") return found?.efforts ?? [];
     return [...(CLI_EFFORTS[target.engine] ?? [])];
   }, [catalog.models, target.engine, target.model]);
 
@@ -180,7 +180,7 @@ function TargetEditor({
     const found = next.model ? catalog.models.find((item) => item.id === next.model) : undefined;
     const allowed = found && Array.isArray(found.efforts)
       ? found.efforts
-      : (target.engine === "zcode" || target.engine === "agy" ? [] : [...(CLI_EFFORTS[target.engine] ?? [])]);
+      : (target.engine === "pi" || target.engine === "zcode" || target.engine === "agy" ? [] : [...(CLI_EFFORTS[target.engine] ?? [])]);
     const validEffort = next.effort && allowed.includes(next.effort) ? next.effort : "";
     onChange({ ...target, model: next.model, effort: validEffort });
   };

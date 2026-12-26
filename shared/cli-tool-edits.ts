@@ -20,8 +20,8 @@ const isRec = (value: unknown): value is Rec => !!value && typeof value === "obj
 /** Tools that change files, by name across harnesses (Claude, Codex, Gemini/AGY, ZCode). */
 const EDIT_TOOL = /^(edit|multiedit|multi_edit|write|write_file|writefile|create_file|str_replace|str_replace_editor|replace|replace_file_content|multi_replace_file_content|write_to_file|edit_file|apply_patch|applypatch|patch)$/i;
 const PATH_KEYS = ["file_path", "filepath", "targetfile", "target_file", "path", "filename", "file"];
-const BEFORE_KEYS = ["old_string", "oldstring", "old_str", "targetcontent", "target_content"];
-const AFTER_KEYS = ["new_string", "newstring", "new_str", "replacementcontent", "replacement_content"];
+const BEFORE_KEYS = ["oldtext", "old_string", "oldstring", "old_str", "targetcontent", "target_content"];
+const AFTER_KEYS = ["newtext", "new_string", "newstring", "new_str", "replacementcontent", "replacement_content"];
 const WHOLE_KEYS = ["content", "file_text", "codecontent", "code_content", "text"];
 
 function field(input: Rec, keys: readonly string[]): string | undefined {

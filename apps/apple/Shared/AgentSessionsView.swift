@@ -4056,6 +4056,7 @@ struct AgentEngineIcon: View, Equatable {
         case .claude: "HarnessClaude"
         case .codex: "HarnessCodex"
         case .agy: "HarnessAgy"
+        case .pi: "HarnessPi"
         case .zcode: "HarnessZCode"
         }
     }
@@ -4071,14 +4072,14 @@ struct AgentEngineIcon: View, Equatable {
 
     private var tileBackground: Color {
         switch engine {
-        case .claude, .codex, .agy: Color.white
+        case .claude, .codex, .agy, .pi: Color.white
         case .zcode: Color(hex: 0x171717)
         }
     }
 
     private var tileBorder: Color {
         switch engine {
-        case .claude, .codex, .agy: Color.black.opacity(0.08)
+        case .claude, .codex, .agy, .pi: Color.black.opacity(0.08)
         case .zcode: Theme.dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0, darkAlpha: 0.16)
         }
     }

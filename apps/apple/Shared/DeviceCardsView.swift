@@ -29,6 +29,7 @@ enum DevicePresentation {
         switch raw {
         case "claude": "Claude Code"
         case "codex": "Codex"
+        case "pi": "Pi"
         case "zcode": "ZCode"
         case "agy": "Antigravity"
         default: raw

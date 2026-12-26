@@ -31,12 +31,13 @@ export interface DeviceManageDialogProps {
   onClose(): void;
 }
 
-const HARNESS_ORDER: readonly CliEngine[] = ["codex", "claude", "agy", "zcode"];
+const HARNESS_ORDER: readonly CliEngine[] = ["codex", "claude", "agy", "zcode", "pi"];
 
 const HARNESS_META: Record<CliEngine, { label: string }> = {
   codex: { label: "Codex" },
   claude: { label: "Claude Code" },
   agy: { label: "Antigravity CLI" },
+  pi: { label: "Pi" },
   zcode: { label: "ZCode" },
 };
 

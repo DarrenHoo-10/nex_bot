@@ -7,11 +7,12 @@ import Foundation
 public typealias CliSessionKey = String
 
 public enum CliEngine: String, Codable, Sendable, Hashable, CaseIterable {
-    case claude, codex, zcode, agy
+    case claude, codex, zcode, agy, pi
     public var label: String {
         switch self {
         case .claude: "Claude"
         case .codex: "Codex"
+        case .pi: "Pi"
         case .zcode: "ZCode"
         case .agy: "Antigravity CLI"
         }

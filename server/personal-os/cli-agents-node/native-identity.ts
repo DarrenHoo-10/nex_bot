@@ -398,7 +398,7 @@ function checkManagedRowAncestry(
     if (row.engine === "claude" && matchesManagedClaudeAncestor(row, ancestorByPid)) {
       return "当前处于 NexBot 托管会话或工人进程中，禁止通过原生入口调用。";
     }
-    if ((row.engine === "agy" || row.engine === "zcode") && matchesAnyProcessAncestor(row, ancestorByPid)) {
+    if ((row.engine === "agy" || row.engine === "zcode" || row.engine === "pi") && matchesAnyProcessAncestor(row, ancestorByPid)) {
       return "当前处于 NexBot 托管会话或工人进程中，禁止通过原生入口调用。";
     }
     if (row.engine === "codex" && row.state !== "stopped") {
@@ -427,7 +427,7 @@ function collectNonCodexLiveNativeMatches(
     if (ctx.isManagedSession(ref, row) || ctx.isWorkerSession(ref)) continue;
     if (row.engine === "claude") {
       if (matchesClaudeAncestor(row, ancestorByPid)) hits.push(row);
-    } else if (row.engine === "agy" || row.engine === "zcode") {
+    } else if (row.engine === "agy" || row.engine === "zcode" || row.engine === "pi") {
       if (matchesProcessAncestor(row, ancestorByPid)) hits.push(row);
     }
   }

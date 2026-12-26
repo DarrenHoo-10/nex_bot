@@ -41,7 +41,7 @@ export type DesiredDaemonState =
 export type StopTargetState = "stopped_by_user" | "logged_out" | "revoked";
 
 export interface OwnedCleanupTarget {
-  kind: "herdr_terminal" | "agy" | "zcode" | "device_exec" | "device_computer" | "stream_observer";
+  kind: "herdr_terminal" | "agy" | "zcode" | "pi" | "device_exec" | "device_computer" | "stream_observer";
   id: string;
   scopeKey?: string;
   launchId?: string;
@@ -419,7 +419,7 @@ export function isUnscopedUserStopDeadlock(ledger: DesiredStateLedger): boolean 
 function sanitizeCleanupTarget(raw: unknown): OwnedCleanupTarget | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  const validKinds = new Set(["herdr_terminal", "agy", "zcode", "device_exec", "device_computer", "stream_observer"]);
+  const validKinds = new Set(["herdr_terminal", "agy", "zcode", "pi", "device_exec", "device_computer", "stream_observer"]);
   if (typeof r.kind !== "string" || !validKinds.has(r.kind)) return null;
   if (typeof r.id !== "string" || !r.id.trim() || r.id.length > 512) return null;
   return {

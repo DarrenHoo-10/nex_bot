@@ -481,8 +481,9 @@ public enum CliSessions {
         if !device.online { return device.wakeable ? nil : "电脑离线" }
         guard let agents = device.cliAgents else { return "未开启 Agent 会话" }
         if engine == .agy { return agents.engines.contains(.agy) ? nil : (agents.agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到 Antigravity CLI") }
+        if engine == .pi { return agents.engines.contains(.pi) ? nil : "找不到 Pi" }
         if engine == .zcode { return agents.engines.contains(.zcode) ? nil : "找不到 ZCode" }
-        if engine == nil && (agents.engines.contains(.agy) || agents.engines.contains(.zcode)) { return nil }
+        if engine == nil && (agents.engines.contains(.pi) || agents.engines.contains(.agy) || agents.engines.contains(.zcode)) { return nil }
         if !agents.terminal.ready { return (agents.terminal.error?.isEmpty == false ? agents.terminal.error : nil) ?? "终端组件不可用" }
         if let engine, !agents.engines.contains(engine) { return "找不到 \(engine == .claude ? "Claude Code" : engine.label)" }
         if agents.engines.isEmpty { return agents.agyNeedsUpdate ? "请更新 Antigravity CLI" : "找不到可用的运行工具" }
@@ -515,7 +516,7 @@ public enum CliSessions {
         if !s.online { return .blocked(hint: "电脑离线") }
         if s.state == .stopped { return .stopped(hint: s.writerUnknown ? "可能在电脑上打开" : nil) }
         if s.liveIn == .nexbot && s.terminal?.isEmpty == false { return .send(running: s.state == .running) }
-        if s.sendVia == "acp" || s.sendVia == "host" { return .send(running: s.state == .running || s.state == .waiting) }
+        if s.sendVia == "rpc" || s.sendVia == "acp" || s.sendVia == "host" { return .send(running: s.state == .running || s.state == .waiting) }
         if s.sendVia == "inbox" || s.sendVia == "daemon" {
             let canStop = s.engine == .claude && s.sendVia == "inbox" && (s.state == .running || s.state == .waiting)
             return .send(running: canStop)
@@ -559,7 +560,7 @@ public enum CliCompact {
 
     /// nil means ordinary text. A bare command has an empty focus, not a chat payload.
     public static func instructions(in text: String, engine: CliEngine? = nil) -> String? {
-        if let engine, engine != .claude && engine != .codex { return nil }
+        if let engine, engine != .claude && engine != .codex && engine != .pi { return nil }
         let input = text.drop(while: \.isWhitespace)
         guard input.first == "/", input.prefix(command.count).lowercased() == command else { return nil }
         let rest = input.dropFirst(command.count)

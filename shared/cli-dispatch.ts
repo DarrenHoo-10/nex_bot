@@ -80,7 +80,7 @@ export function isDispatchConfigEmpty(config: CliDispatchConfig | null | undefin
   return !config.team?.length && isDispatchTargetEmpty(config.primary) && isDispatchTargetEmpty(config.fallback);
 }
 
-export const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+export const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy", "pi"];
 
 /** Strict on writes and tool calls. Never turn a malformed roster into a partial dispatch. */
 export function validateDispatchTeam(value: unknown): BotTeamRole[] {

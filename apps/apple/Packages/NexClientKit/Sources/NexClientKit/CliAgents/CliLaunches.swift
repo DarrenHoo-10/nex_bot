@@ -50,7 +50,8 @@ public struct CliModelCatalog: Sendable, Hashable, Decodable {
     enum CodingKeys: String, CodingKey { case models, current, currentEffort }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        models = try c.decodeIfPresent(LossyList<CliModelOption>.self, forKey: .models)?.values ?? []
+        let rows = try c.decodeIfPresent(LossyList<CliModelOption>.self, forKey: .models)?.values ?? []
+        models = rows.filter { $0.id.wholeMatch(of: /^[A-Za-z0-9][A-Za-z0-9._@:\/\-\[\]]{0,199}$/) != nil }
         current = try? c.decodeIfPresent(String.self, forKey: .current)
         currentEffort = try? c.decodeIfPresent(String.self, forKey: .currentEffort)
     }
@@ -71,6 +72,7 @@ public enum CliPermissions {
         case .claude: [.plan, .ask, .edits, .full]
         case .codex: [.readonly, .ask, .full]
         case .zcode: [.plan, .ask, .edits, .full]
+        case .pi: [.readonly, .ask, .edits, .full]
         case .agy: [.ask, .edits, .full]
         }
         return features.contains("permissionModes") ? all : all.filter { $0 == .full || $0 == .ask }
@@ -193,6 +195,7 @@ public enum CliLaunches {
         .claude: ["low", "medium", "high", "xhigh", "max"],
         .codex: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
         .zcode: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+        .pi: ["minimal", "low", "medium", "high", "xhigh", "max"],
         .agy: ["low", "medium", "high", "xhigh", "max"],
     ]
     /// Suggestions for a computer that cannot list its CLI's models.
@@ -294,7 +297,7 @@ public enum CliLaunches {
 
     /// Effort levels `model` takes: what the CLI says for it, else every level of the engine.
     public static func efforts(engine: CliEngine, models: [CliModelOption], model: String) -> [String] {
-        models.first { $0.id == model }?.efforts ?? (engine == .agy || engine == .zcode ? [] : efforts[engine] ?? [])
+        models.first { $0.id == model }?.efforts ?? (engine == .pi || engine == .agy || engine == .zcode ? [] : efforts[engine] ?? [])
     }
 
     public static func resolveEffort(engine: CliEngine, offered: [String], preferred: String = "high") -> String? {
