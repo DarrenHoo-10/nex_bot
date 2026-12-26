@@ -63,6 +63,14 @@ use core_domain::domains::connectors::provider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Mock(AtomicUsize);
 impl Runtime<PgWrite> for Mock {
+    fn active<'a>(
+        &'a self,
+        _: &'a core_domain::access::WorkspaceContext,
+        id: &'a str,
+        v: i64,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(id == "owner" && v == 1) })
+    }
     fn session<'a>(&'a self, _: &'a mut PgWrite, id: &'a str, v: i64) -> Pending<'a, bool> {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
@@ -205,8 +213,22 @@ async fn oauth_consume_refresh_race_and_revocation() {
             ("state".into(), state.to_string()),
             ("code".into(), "test".into()),
         ];
-        assert!(tx.connector_callback(&svc, "gmail", &query).await.is_err());
         tx.commit().await.expect("save");
+        let mut approved = store
+            .read(&cb)
+            .await
+            .unwrap()
+            .connector_callback_session("gmail", &query)
+            .await
+            .unwrap();
+        approved.recheck(&cb, svc.port).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(
+            tx.connector_callback(&svc, &approved, "gmail", &query)
+                .await
+                .is_err()
+        );
+        tx.commit().await.unwrap();
         let mut tx = store.write(&cb, &f).await.expect("tx");
         assert!(
             tx.connector_command(&svc, "oauth/status", &start)
@@ -214,15 +236,22 @@ async fn oauth_consume_refresh_race_and_revocation() {
                 .is_err()
         );
         assert!(
-            tx.connector_callback(&svc, "gmail", &[query.clone(), query.clone()].concat())
-                .await
-                .expect("duplicate parameters")
-                .is_none()
+            tx.connector_callback(
+                &svc,
+                &approved,
+                "gmail",
+                &[query.clone(), query.clone()].concat()
+            )
+            .await
+            .expect("duplicate parameters")
+            .is_none()
         );
         tx.commit().await.expect("saved");
         let consume = async || {
             let mut tx = store.write(&cb, &f).await?;
-            let ticket = tx.connector_callback(&svc, "gmail", &query).await?;
+            let ticket = tx
+                .connector_callback(&svc, &approved, "gmail", &query)
+                .await?;
             tx.commit().await?;
             Ok::<_, CoreError>(ticket)
         };
@@ -236,21 +265,33 @@ async fn oauth_consume_refresh_race_and_revocation() {
             assert_eq!(due.len(), 1);
             let a = due.remove(0);
             tx.commit().await.expect("claim committed");
+            let mut checked = store
+                .read(&worker)
+                .await
+                .unwrap()
+                .connector_work_session(&a)
+                .await
+                .unwrap();
+            checked.recheck(&worker, svc.port).await.unwrap();
             let mut tx = store.write(&worker, &f).await.expect("start");
             let task = tx
-                .start_connector(&svc, &a)
+                .start_connector(&svc, &checked, &a)
                 .await
                 .expect("prepare")
                 .expect("live");
             tx.commit().await.expect("sending");
             let mut tx = store.write(&worker, &f).await.expect("tx");
-            assert!(tx.connector_live(&svc, &a).await.expect("valid"));
+            assert!(tx.connector_live(&svc, &checked, &a).await.expect("valid"));
             tx.commit().await.expect("ok");
-            (a, provider::execute(&mock, svc.config, &task).await)
+            (
+                a,
+                checked,
+                provider::execute(&mock, svc.config, &task).await,
+            )
         };
-        let (a, completion) = dispatch().await;
+        let (a, checked, completion) = dispatch().await;
         let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.settle_connector(&svc, &a, completion)
+        tx.settle_connector(&svc, &checked, &a, completion)
             .await
             .expect("authorization");
         tx.commit().await.expect("connected");
@@ -284,9 +325,9 @@ async fn oauth_consume_refresh_race_and_revocation() {
         };
         let (left, right) = tokio::join!(begin(), begin());
         assert_eq!(left.expect("left"), right.expect("right"));
-        let (a, completion) = dispatch().await;
+        let (a, checked, completion) = dispatch().await;
         let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.settle_connector(&svc, &a, completion)
+        tx.settle_connector(&svc, &checked, &a, completion)
             .await
             .expect("refreshed");
         let c = tx
@@ -304,9 +345,9 @@ async fn oauth_consume_refresh_race_and_revocation() {
             Ok(Answer::Pending(_))
         ));
         tx.commit().await.expect("queued");
-        let (a, completion) = dispatch().await;
+        let (a, checked, completion) = dispatch().await;
         let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.settle_connector(&svc, &a, completion)
+        tx.settle_connector(&svc, &checked, &a, completion)
             .await
             .expect("read");
         let Answer::Done(answer) = tx
@@ -321,15 +362,19 @@ async fn oauth_consume_refresh_race_and_revocation() {
         let now = tx.connector_lock().await.expect("clock");
         tx.refresh_connector(&svc, &c, now).await.expect("another");
         tx.commit().await.expect("commit");
-        let (a, completion) = dispatch().await;
+        let (a, checked, completion) = dispatch().await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
         tx.connector_command(&svc, "delete", &data)
             .await
             .expect("remove");
         tx.commit().await.expect("revoked");
         let mut tx = store.write(&worker, &f).await.expect("tx");
-        assert!(!tx.connector_live(&svc, &a).await.expect("inactive"));
-        tx.settle_connector(&svc, &a, completion)
+        assert!(
+            !tx.connector_live(&svc, &checked, &a)
+                .await
+                .expect("inactive")
+        );
+        tx.settle_connector(&svc, &checked, &a, completion)
             .await
             .expect("late ignored");
         assert!(tx.connector(get(&data, "id").expect("id")).await.is_err());
@@ -409,9 +454,17 @@ async fn hook_poll_delivery_once_after_takeover() {
         assert_eq!(attempts.len(), 1);
         let attempt = attempts.remove(0);
         tx.commit().await.expect("claim committed");
+        let mut checked = store
+            .read(&worker)
+            .await
+            .unwrap()
+            .connector_work_session(&attempt)
+            .await
+            .unwrap();
+        checked.recheck(&worker, svc.port).await.unwrap();
         let mut tx = store.write(&worker, &f).await.expect("start");
         let task = tx
-            .start_connector(&svc, &attempt)
+            .start_connector(&svc, &checked, &attempt)
             .await
             .expect("start")
             .expect("active");
@@ -420,7 +473,8 @@ async fn hook_poll_delivery_once_after_takeover() {
         assert!(matches!(completion, Completion::Scan(_)));
         let scan = async {
             let mut tx = store.write(&worker, &f).await?;
-            tx.settle_connector(&svc, &attempt, completion).await?;
+            tx.settle_connector(&svc, &checked, &attempt, completion)
+                .await?;
             tx.commit().await
         };
         let webhook = async || {
@@ -474,7 +528,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
             config: &config(),
             key: &VaultKey::from_root(&[3; 32], None).expect("key"),
         };
-        for mode in ["expires", "wrong_session", "cancel"] {
+        for mode in ["expires", "wrong_session", "changed_after_check", "cancel"] {
             let mut tx = store.write(&ctx, &fence).await.expect("tx");
             let Answer::Done(start) = tx
                 .connector_command(&svc, "oauth/start", &json!({"provider":"gmail"}))
@@ -491,7 +545,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 .expect("state")
                 .1;
             let query = vec![("state".into(), state), ("code".into(), "test".into())];
-            if mode != "cancel" {
+            if matches!(mode, "expires" | "wrong_session") {
                 let sql = if mode == "expires" {
                     "UPDATE app.connector_oauth SET expires_at=0 WHERE wid=$1 AND id=$2"
                 } else {
@@ -510,9 +564,26 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 );
             }
             tx.commit().await.expect("saved");
+            let mut approved = store
+                .read(&cb)
+                .await
+                .unwrap()
+                .connector_callback_session("gmail", &query)
+                .await
+                .unwrap();
+            approved.recheck(&cb, svc.port).await.unwrap();
+            if mode == "changed_after_check" {
+                db.seed(
+                    &store,
+                    &ctx,
+                    &fence,
+                    "UPDATE app.connector_oauth SET session_version=2 WHERE status='pending'",
+                )
+                .await;
+            }
             let mut tx = store.write(&cb, &fence).await.expect("tx");
             let ticket = tx
-                .connector_callback(&svc, "gmail", &query)
+                .connector_callback(&svc, &approved, "gmail", &query)
                 .await
                 .expect("callback");
             tx.commit().await.expect("consume");
@@ -523,9 +594,17 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
             let mut tx = store.write(&worker, &fence).await.expect("sender");
             let a = tx.claim_due(WORK, 1).await.expect("due").remove(0);
             tx.commit().await.expect("claim committed");
+            let mut checked = store
+                .read(&worker)
+                .await
+                .unwrap()
+                .connector_work_session(&a)
+                .await
+                .unwrap();
+            checked.recheck(&worker, svc.port).await.unwrap();
             let mut tx = store.write(&worker, &fence).await.expect("start");
             let t = tx
-                .start_connector(&svc, &a)
+                .start_connector(&svc, &checked, &a)
                 .await
                 .expect("prepare")
                 .expect("live");
@@ -537,7 +616,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 .expect("cancel");
             tx.commit().await.expect("cancelled");
             let mut tx = store.write(&worker, &fence).await.expect("tx");
-            tx.settle_connector(&svc, &a, answer)
+            tx.settle_connector(&svc, &checked, &a, answer)
                 .await
                 .expect("late ignored");
             tx.commit().await.expect("closed");

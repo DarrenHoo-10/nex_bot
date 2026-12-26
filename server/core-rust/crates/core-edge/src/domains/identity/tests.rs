@@ -154,6 +154,8 @@ struct Counters {
     public_account: std::sync::atomic::AtomicBool,
     resume: tokio::sync::Notify,
     status: AtomicUsize,
+    slow_status: std::sync::atomic::AtomicBool,
+    slow_started: tokio::sync::Notify,
     session_response: AtomicUsize,
     password_exchanges: AtomicUsize,
     apple_enabled: std::sync::atomic::AtomicBool,
@@ -303,6 +305,10 @@ async fn fixture_settings(
             assert!(cookie.starts_with("nexbot_session="));
             let id=if cookie.ends_with('3'){"old"}else if cookie.ends_with('4'){"new"}else{"one"};
             stats.status.fetch_add(1,SeqCst);
+            if stats.slow_status.swap(false,SeqCst) {
+                stats.slow_started.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             let status=stats.session_response.swap(0,SeqCst);
             if status>=400 {return StatusCode::from_u16(status as u16).unwrap().into_response();}

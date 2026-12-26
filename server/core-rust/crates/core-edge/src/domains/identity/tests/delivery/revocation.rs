@@ -184,6 +184,108 @@ async fn extended_outage_delivers_revocation_hold_logout_and_disabled_callback()
 }
 
 #[tokio::test]
+async fn five_minute_callback_tolerates_slow_g_without_blocking_workspace_writes() {
+    use std::time::Duration;
+    async fn scenario(db: Database) {
+        let receiver = Arc::new(Projector::default());
+        let f = fixture_with_receivers(&db, receiver.clone(), None).await;
+        let (ctx, links) = prepare(&db, &f, &receiver).await;
+        let cb = auth::local(
+            ctx.wid(),
+            1,
+            Uuid::new_v4(),
+            Principal::Callback("oauth.gmail".into()),
+            None,
+            &call(),
+        )
+        .await
+        .unwrap();
+        let fence = cb.claim(&db.other, &call()).await.unwrap();
+        let key = VaultKey::from_root(&[9; 32], None).unwrap();
+        let svc = Services {
+            port: links.as_ref(),
+            key: &key,
+            config: &Config {
+                origin: "https://example.org".into(),
+                google: None,
+                github: None,
+                allow_private: false,
+            },
+        };
+        // Five minutes into the ten-minute authorization window, the
+        // one-minute G status cache must go back to the identity service.
+        db.seed(
+            &db.other,
+            &ctx,
+            &fence,
+            &format!(
+                "UPDATE app.connector_oauth SET expires_at={},verifier='{}' WHERE id='pending'",
+                now() + 300_000,
+                key.encrypt("test-verifier").unwrap()
+            ),
+        )
+        .await;
+        f.g.checked.lock().await.insert(
+            "s".into(),
+            (
+                9,
+                now() - 300_000,
+                std::time::Instant::now() - Duration::from_secs(300),
+            ),
+        );
+        f.counts.slow_status.store(true, SeqCst);
+        let query = [
+            ("state".into(), "callback-state".into()),
+            ("code".into(), "test".into()),
+        ];
+        let confirm = async {
+            let mut check = db
+                .other
+                .read(&cb)
+                .await
+                .unwrap()
+                .connector_callback_session("gmail", &query)
+                .await
+                .unwrap();
+            check.recheck(&cb, svc.port).await.unwrap();
+            let mut tx = db.other.write(&cb, &fence).await.unwrap();
+            let ticket = tx
+                .connector_callback(&svc, &check, "gmail", &query)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert!(ticket.is_some());
+        };
+        let other = async {
+            tokio::time::timeout(Duration::from_secs(3), f.counts.slow_started.notified())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let mut tx = db.other.write(&ctx, &fence).await.unwrap();
+                tx.lock_workflow().await.unwrap();
+                tx.queue_callback(core_domain::domains::connectors::RouteChange::Monitor(
+                    "parallel", true,
+                ))
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            })
+            .await
+            .expect("G must not hold the workspace write lock");
+        };
+        tokio::join!(confirm, other);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.connector_work WHERE operation='exchange'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn rejected_revocation_cannot_authorize_oauth_from_a_stale_workspace_projection() {
     async fn scenario(db: Database) {
         let receiver = Arc::new(Projector::default());
@@ -241,19 +343,25 @@ async fn rejected_revocation_cannot_authorize_oauth_from_a_stale_workspace_proje
                 allow_private: false,
             },
         };
-        let mut tx = db.other.write(&cb, &fence).await.unwrap();
-        assert!(
-            tx.connector_callback(
-                &svc,
-                "gmail",
-                &[
-                    ("state".into(), "callback-state".into()),
-                    ("code".into(), "test".into())
-                ]
-            )
+        let query = [
+            ("state".into(), "callback-state".into()),
+            ("code".into(), "test".into()),
+        ];
+        let mut verified = db
+            .other
+            .read(&cb)
             .await
             .unwrap()
-            .is_none()
+            .connector_callback_session("gmail", &query)
+            .await
+            .unwrap();
+        verified.recheck(&cb, svc.port).await.unwrap();
+        let mut tx = db.other.write(&cb, &fence).await.unwrap();
+        assert!(
+            tx.connector_callback(&svc, &verified, "gmail", &query)
+                .await
+                .unwrap()
+                .is_none()
         );
         tx.commit().await.unwrap();
         let status: (String, String) =

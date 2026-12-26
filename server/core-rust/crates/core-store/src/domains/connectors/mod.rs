@@ -23,6 +23,8 @@ use uuid::Uuid;
 mod mail;
 mod monitors;
 mod oauth;
+mod verification;
+pub use verification::SessionCheck;
 mod work;
 type Port = dyn Runtime<PgWrite>;
 pub struct Services<'a> {

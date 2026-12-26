@@ -59,8 +59,26 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
 }
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct Mock(AtomicUsize);
+#[derive(Default, Clone)]
+struct Mock(Arc<AtomicUsize>, Arc<Checks>);
+#[derive(Default)]
+struct Checks {
+    outage: AtomicUsize,
+    probes: AtomicUsize,
+    requests: AtomicUsize,
+}
 impl Runtime<PgWrite> for Mock {
+    fn active<'a>(&'a self, _: &'a WorkspaceContext, id: &'a str, v: i64) -> Pending<'a, bool> {
+        Box::pin(async move {
+            self.1.probes.fetch_add(1, Ordering::SeqCst);
+            match self.1.outage.swap(0, Ordering::SeqCst) {
+                1 => Err(CoreError::Busy),
+                2 => Err(CoreError::Timeout),
+                3 => Ok(false),
+                _ => Ok(id == "owner" && v == 1),
+            }
+        })
+    }
     fn session<'a>(&'a self, _: &'a mut PgWrite, id: &'a str, v: i64) -> Pending<'a, bool> {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
@@ -109,6 +127,7 @@ impl Runtime<PgWrite> for Mock {
 impl provider::Transport for Mock {
     fn request<'a>(&'a self, r: provider::Request) -> Pending<'a, provider::Reply> {
         Box::pin(async move {
+            self.1.requests.fetch_add(1, Ordering::SeqCst);
             let body = match r.url.as_str() {
                 "https://github.com/login/device/code" => {
                     json!({"device_code":"opaque","user_code":"XXXX-TEST","expires_in":900,"interval":1,"verification_uri":"https://github.com/login/device"})
@@ -225,8 +244,8 @@ async fn routes_csrf_cancel_markup_and_device_flow() {
         )
         .with_service(VaultKey::from_root(&[5; 32], None).expect("key"))
         .with_service(Connectors {
-            port: Box::new(Mock(AtomicUsize::new(0))),
-            transport: Box::new(Mock(AtomicUsize::new(0))),
+            port: Box::new(Mock::default()),
+            transport: Box::new(Mock::default()),
             config: config(),
         });
         let app = crate::router(state.clone());
@@ -319,6 +338,145 @@ async fn routes_csrf_cancel_markup_and_device_flow() {
         )
         .await;
         assert_eq!(status.1["status"], "connected");
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn auth_outage_defers_each_unsent_operation_without_consuming_its_code() {
+    use Ordering::SeqCst;
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let operator = Principal::User("local-owner".into());
+        let ctx = context(db.wid, operator.clone()).await;
+        let worker = context(db.wid, Principal::Job(WORK.into())).await;
+        let callback = context(db.wid, Principal::Callback("oauth.gmail".into())).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let mock = Mock::default();
+        let key = VaultKey::from_root(&[5; 32], None).unwrap();
+        let svc = Services {
+            port: &mock,
+            key: &key,
+            config: &config(),
+        };
+        let state = AppState::new(
+            CancellationToken::new(),
+            HttpConfig {
+                core_id: "test".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Owner(db.wid, operator)),
+        )
+        .with_service(VaultKey::from_root(&[5; 32], None).unwrap())
+        .with_service(Connectors {
+            port: Box::new(mock.clone()),
+            transport: Box::new(mock.clone()),
+            config: config(),
+        });
+        let tick = async |n: usize| {
+            (JOBS[n].run)(jobs::Run {
+                state: state.clone(),
+                context: worker.clone(),
+                fence: fence.clone(),
+                stop: CancellationToken::new(),
+                phase: jobs::Phase::Tick,
+            })
+            .await
+            .unwrap();
+        };
+        let begin = async |provider: &str| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let res = tx
+                .connector_command(&svc, "oauth/start", &json!({"provider":provider}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            res
+        };
+        let retry = async |op: &str, external: usize| {
+            let before = mock.1.requests.load(SeqCst);
+            for outage in [1, 2] {
+                mock.1.outage.store(outage, SeqCst);
+                tick(1).await;
+                assert_eq!(mock.1.requests.load(SeqCst), before);
+                let row:(String,i32,bool,String)=sqlx::query_as(
+                    "SELECT o.state,o.attempts,w.material IS NOT NULL AND w.result IS NULL,a.status
+                     FROM app.connector_work w JOIN app.outbox o ON o.wid=w.wid AND o.payload_ref=w.id
+                     JOIN app.connector_oauth a ON a.wid=w.wid AND a.id=w.target WHERE w.operation=$1")
+                    .bind(op).fetch_one(&db.admin).await.unwrap();
+                assert_eq!(
+                    row,
+                    (
+                        "ready".into(),
+                        0,
+                        true,
+                        if op == "device_begin" {
+                            "pending"
+                        } else {
+                            "exchanging"
+                        }
+                        .into()
+                    )
+                );
+                sleep(Duration::from_millis(1050)).await;
+            }
+            let probes = mock.1.probes.load(SeqCst);
+            tick(1).await;
+            assert_eq!(mock.1.requests.load(SeqCst) - before, external);
+            // One initial check, one before each additional request, one before publication.
+            assert_eq!(mock.1.probes.load(SeqCst) - probes, external + 1);
+        };
+        assert!(matches!(begin("github").await, Answer::Pending(_)));
+        assert_eq!(mock.1.probes.load(SeqCst), 0);
+        retry("device_begin", 1).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.connector_oauth SET poll_after=0 WHERE device IS NOT NULL",
+        )
+        .await;
+        tick(0).await;
+        retry("device_poll", 2).await;
+        let Answer::Done(start) = begin("gmail").await else {
+            panic!("missing browser flow")
+        };
+        let url = start["authorizationUrl"].as_str().unwrap();
+        let params = callback_query(url.split_once('?').unwrap().1);
+        let state = params.into_iter().find(|(k, _)| k == "state").unwrap().1;
+        let query = [("state".into(), state), ("code".into(), "test".into())];
+        let mut verified = store
+            .read(&callback)
+            .await
+            .unwrap()
+            .connector_callback_session("gmail", &query)
+            .await
+            .unwrap();
+        mock.1.outage.store(2, SeqCst);
+        recheck(&mut verified, &callback, &mock).await.unwrap();
+        let mut tx = store.write(&callback, &fence).await.unwrap();
+        assert!(
+            tx.connector_callback(&svc, &verified, "gmail", &query)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tx.commit().await.unwrap();
+        retry("exchange", 2).await;
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.connector_oauth WHERE status='connected'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(n, 2);
     }
     isolated(scenario).await
 }

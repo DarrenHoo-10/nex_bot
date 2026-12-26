@@ -105,15 +105,16 @@ pub struct ConnectorLinks<T> {
     pub auth: std::sync::Arc<dyn ConnectorSessionCheck>,
 }
 impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
+    fn active<'a>(
+        &'a self,
+        ctx: &'a core_domain::access::WorkspaceContext,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, bool> {
+        self.auth.active(ctx, id, version)
+    }
     fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
-        Box::pin(async move {
-            if !tx.check_projection(id, version, false).await?
-                || !self.auth.active(tx.context(), id, version).await?
-            {
-                return Ok(false);
-            }
-            tx.check_projection(id, version, true).await
-        })
+        Box::pin(tx.check_projection(id, version, true))
     }
     fn route<'a>(&'a self, tx: &'a mut PgWrite, change: c::RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(tx.queue_callback(change))

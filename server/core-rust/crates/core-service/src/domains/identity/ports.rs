@@ -64,10 +64,10 @@ impl core_store::domains::identity::ConnectorSessionCheck for WorkspaceAuth {
         version: i64,
     ) -> Pending<'a, bool> {
         Box::pin(async move {
-            // Use the signed internal G check even for a callback/job with
-            // no user principal. Keep this below the W transaction timeout.
+            // The caller has already released the W snapshot. G may need
+            // its full upstream status check after the session cache expires.
             let call = Call {
-                deadline: Instant::now() + Duration::from_millis(750),
+                deadline: Instant::now() + Duration::from_millis(TTL as u64),
                 cancel: tokio_util::sync::CancellationToken::new(),
             };
             self.active_session(ctx, id, version, &call).await
