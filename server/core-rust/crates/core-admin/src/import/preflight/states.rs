@@ -129,6 +129,14 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         "outbox_events" if status == "processing" => unsettled,
         "tool_calls" if status == "executing" => unsettled,
         "model_invocations" | "memory_model_invocations" if status == "in_flight" => unsettled,
+        // runtime.ts closes outstanding invoices on Core startup. Their
+        // original token counts cannot be recovered by replaying a request.
+        "model_invocations"
+            if status == "unknown"
+                && matches!(row.get_ref("finished_at"),Ok(ValueRef::Integer(t)) if t>0) =>
+        {
+            Some(("status", "usage_unknown"))
+        }
         t if usage(t) && status == "running" => Some((
             "status",
             if stale(row.get("created_at")?) {

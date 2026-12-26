@@ -102,11 +102,10 @@ async fn interrupt_resume_verify_and_seal() {
         assert_eq!(again.batch, resumed.batch);
         assert_eq!(again.inserted, 0);
         assert!(again.sealed);
-        assert!(
-            plan.run(&db.import, &[copy.snapshot()], |_| true)
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            plan.run(&db.import, &[copy.snapshot()], |_| true).await,
+            Err(Error::AlreadySealed)
+        ));
         let emitted: i64 = sqlx::query_scalar("SELECT count(*) FROM app.sync_event")
             .fetch_one(&db.admin)
             .await
@@ -456,7 +455,7 @@ async fn deferred_foreign_keys_span_pages_and_tables_and_orphan_audit_runs() {
         let conn=Connection::open(&orphan.0).expect("fixture");
         conn.execute_batch("INSERT INTO owners VALUES(3)").expect("repair");
         drop(conn);
-        db.admin.execute("DELETE FROM control.import_batch").await.expect("reset isolated failed batch");
+        assert_no_batch(&db.admin).await;
         let report=run(&db,&orphan,MAP,&plan(db.wid)).await.expect("forward references");
         assert_eq!(report.inserted,3);
     }).await;
@@ -566,9 +565,11 @@ async fn conflicts_are_atomic_even_for_identical_rows() {
         plan.chunk_size=2;
         assert!(matches!(run(&db,&copy,MAP,&plan).await,Err(Error::Integrity)));
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.raw").fetch_one(&db.admin).await.expect("empty"),0);
+        assert_no_batch(&db.admin).await;
         let mut tx=db.import.begin().await.expect("isolated insert");
         sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.expect("scope");
-        let batch:Uuid=sqlx::query_scalar("SELECT batch_id FROM control.import_batch").fetch_one(&db.admin).await.expect("batch");
+        let snapshot=Import::inspect(&plan,&[Snapshot{path:&copy.0,tables:MAP}]).unwrap().snapshot;
+        let batch:Uuid=sqlx::query_scalar("SELECT control.start_batch($1,'test:2')").bind(snapshot).fetch_one(&mut *tx).await.expect("batch");
         sqlx::query("SELECT control.bind_batch($1)").bind(batch).execute(&mut *tx).await.expect("batch");
         tx.execute("INSERT INTO app.raw VALUES(app.current_wid(),1)").await.expect("dirty");
         tx.commit().await.expect("commit");
@@ -1057,10 +1058,7 @@ async fn invalid_json_identifies_only_the_source_table_and_column() {
                 }
             );
             assert_eq!(err.to_string(), "源数据无效（incoming.bad）");
-            db.admin
-                .execute("DELETE FROM control.import_batch")
-                .await
-                .expect("reset isolated batch");
+            assert_no_batch(&db.admin).await;
         }
     }
     isolated(scenario).await;
@@ -1244,6 +1242,134 @@ async fn cycle_timeout_override_is_local_to_the_component() {
         .await
         .expect("limits");
         assert!(correct);
+    }
+    isolated(scenario).await;
+}
+
+async fn assert_no_batch(pool: &PgPool) {
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+        (SELECT count(*) FROM control.import_batch),
+        (SELECT count(*) FROM control.import_chunk),
+        (SELECT count(*) FROM control.import_watermark)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn batch_reservation_rolls_back_before_any_durable_work() {
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        db.phase("IMPORTING").await;
+        let plan = plan(db.wid);
+        let bad = CopyDb::new(&format!(
+            "{PREFS} UPDATE user_preferences SET version=0 WHERE key='a'"
+        ));
+        assert!(matches!(
+            plan.run(&db.import, &[bad.snapshot()], |_| true).await,
+            Err(Error::Invalid)
+        ));
+        assert_no_batch(&db.admin).await;
+        let valid = CopyDb::new(PREFS);
+        let filtered = Mapping {
+            filter: |_| Ok(false),
+            ..preferences::TABLES[0]
+        };
+        let files = [Snapshot {
+            path: &valid.0,
+            tables: &[filtered],
+        }];
+        for stop in [0, 1] {
+            assert!(matches!(
+                plan.run(&db.import, &files, |r| r.verified_tables < stop)
+                    .await,
+                Err(Error::Interrupted)
+            ));
+            assert_no_batch(&db.admin).await;
+        }
+        // Fault at the checkpoint insert, after the corresponding data insert.
+        db.admin
+            .execute("ALTER TABLE control.import_chunk ADD CONSTRAINT reject_chunk CHECK (rows<1)")
+            .await
+            .unwrap();
+        assert!(
+            plan.run(&db.import, &[valid.snapshot()], |_| true)
+                .await
+                .is_err()
+        );
+        assert_no_batch(&db.admin).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.user_preferences")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+        db.admin
+            .execute("ALTER TABLE control.import_chunk DROP CONSTRAINT reject_chunk")
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.run(&db.import, &[valid.snapshot()], |_| true)
+                .await
+                .unwrap()
+                .inserted,
+            3
+        );
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn abandoned_cut_cannot_bind_or_block_the_new_cut() {
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        db.phase("IMPORTING").await;
+        let copy = CopyDb::new(PREFS);
+        let mut plan = plan(db.wid);
+        let files = [Snapshot {
+            path: &copy.0,
+            tables: &[Mapping::omit("user_preferences", Disposition::Skip)],
+        }];
+        plan.version = "empty";
+        let old = plan.run(&db.import, &files, |_| true).await.unwrap();
+        assert_eq!(old.inserted, 0);
+        let different = Plan {
+            version: "different",
+            ..plan
+        };
+        assert!(matches!(
+            different
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await,
+            Err(Error::BatchConflict)
+        ));
+        assert_eq!(
+            plan.run(&db.import, &files, |_| true).await.unwrap().batch,
+            old.batch
+        );
+        sqlx::query("UPDATE control.authority SET cut_id=gen_random_uuid(),cut_epoch=cut_epoch+1 WHERE wid=$1")
+            .bind(db.wid).execute(&db.admin).await.unwrap();
+        let fresh = plan
+            .run(&db.import, &[copy.snapshot()], |_| true)
+            .await
+            .unwrap();
+        assert_ne!(fresh.batch, old.batch);
+        assert_eq!(fresh.inserted, 3);
+        let mut tx = db.import.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.wid',$1,true)")
+            .bind(db.wid.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("SELECT control.bind_batch($1)")
+                .bind(old.batch)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
     }
     isolated(scenario).await;
 }

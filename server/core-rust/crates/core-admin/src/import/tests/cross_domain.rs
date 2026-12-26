@@ -29,15 +29,15 @@ pub(crate) async fn seed_import_parents(
         .expect("fixture schema")
         .snapshot;
     let mut conn = db.import.acquire().await.expect("import login");
-    let dst = target::Destination::begin(
-        &mut conn,
+    let mut tx = target::scoped(&mut conn, db.wid).await.expect("guard");
+    target::Destination::start(
+        &mut tx,
         db.wid,
         &hash,
         &format!("{}:{}", plan.version, plan.chunk_size),
     )
     .await
     .expect("test batch");
-    let mut tx = dst.transaction(&mut conn).await.expect("guard");
     let (bot, owner, workspace, call) = if has("devices") {
         ("bot", "u", "w", "op")
     } else {

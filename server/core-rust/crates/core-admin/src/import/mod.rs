@@ -29,6 +29,8 @@ pub enum Error {
         column: &'static str,
     },
     AlreadyRunning,
+    BatchConflict,
+    AlreadySealed,
     Integrity,
     Database,
     Key,
@@ -38,6 +40,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::WalPresent => f.write_str("旧服务还没正常关闭，请重新取得无 WAL 的离线快照"),
+            Self::BatchConflict => f.write_str("本次切换已有其他导入批次，请使用原快照和计划续跑"),
+            Self::AlreadySealed => f.write_str("该导入批次已封存"),
             Self::AlreadyRunning => f.write_str("已有导入在运行"),
             Self::InvalidSource { table, column } => write!(f, "源数据无效（{table}.{column}）"),
             _ => write!(f, "{self:?}"),
@@ -402,20 +406,23 @@ impl Plan<'_> {
         let result: Result<Report> = async {
             let mut import = Import::inspect(self, files)?;
             let version = format!("{}:{}", self.version, self.chunk_size);
-            let dst =
-                target::Destination::begin(&mut conn, self.wid, &import.snapshot, &version).await?;
-            import.report.batch = dst.batch;
-            import.load(&mut conn, &dst, seconds, &mut progress).await?;
-            import.verify(&mut conn, &dst, &mut progress).await?;
-            import.summarize()?;
-            for ((_, hash), file) in import.sources.iter().zip(files) {
-                if source::fingerprint(file.path)? != *hash {
-                    return Err(Error::Integrity);
-                }
-            }
-            if self.seal {
-                dst.finish(&mut conn).await?;
-                import.report.sealed = true;
+            if let Some(dst) = import
+                .load(&mut conn, &version, seconds, &mut progress)
+                .await?
+            {
+                import
+                    .complete(&mut conn, &dst, files, &mut progress)
+                    .await?;
+            } else {
+                // All rows were filtered or omitted, or all tables empty.
+                // The first durable result is verification itself. Nested
+                // transactions here are savepoints of the same outer tx.
+                let mut tx = target::scoped(&mut conn, self.wid).await?;
+                let dst = target::Destination::start(&mut tx, self.wid, &import.snapshot, &version)
+                    .await?;
+                import.report.batch = dst.batch;
+                import.complete(&mut tx, &dst, files, &mut progress).await?;
+                tx.commit().await?;
             }
             Ok(import.report)
         }
@@ -575,18 +582,40 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    async fn load(
+    async fn complete(
         &mut self,
         conn: &mut sqlx::PgConnection,
         dst: &target::Destination,
-        cycle_seconds: u32,
+        files: &[Snapshot<'_>],
         progress: &mut impl FnMut(&Report) -> bool,
     ) -> Result<()> {
-        let groups = dst
-            .order(conn, self.targets.keys().cloned().collect())
-            .await?;
+        self.verify(conn, dst, progress).await?;
+        self.summarize()?;
+        for ((_, hash), file) in self.sources.iter().zip(files) {
+            if source::fingerprint(file.path)? != *hash {
+                return Err(Error::Integrity);
+            }
+        }
+        if self.plan.seal {
+            dst.finish(conn).await?;
+            self.report.sealed = true;
+        }
+        Ok(())
+    }
+
+    async fn load(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        version: &str,
+        cycle_seconds: u32,
+        progress: &mut impl FnMut(&Report) -> bool,
+    ) -> Result<Option<target::Destination>> {
+        let mut destination: Option<target::Destination> = None;
+        let groups =
+            target::Destination::order(conn, self.targets.keys().cloned().collect()).await?;
         for group in groups {
-            let mut tx = dst.transaction(conn).await?;
+            let mut tx = target::scoped(conn, self.plan.wid).await?;
+            let mut bound = false;
             if group.cyclic {
                 sqlx::query("SELECT set_config('transaction_timeout',$1,true)")
                     .bind(format!("{cycle_seconds}s"))
@@ -610,6 +639,26 @@ impl<'a> Import<'a> {
                         let filtered = page.scanned - page.rows.len() as u64;
                         audit.filtered += filtered;
                         if !page.rows.is_empty() {
+                            let dst = match &destination {
+                                Some(dst) => {
+                                    if !bound {
+                                        dst.bind(&mut tx).await?;
+                                    }
+                                    dst
+                                }
+                                None => {
+                                    let dst = target::Destination::start(
+                                        &mut tx,
+                                        self.plan.wid,
+                                        &self.snapshot,
+                                        version,
+                                    )
+                                    .await?;
+                                    self.report.batch = dst.batch;
+                                    destination.insert(dst)
+                                }
+                            };
+                            bound = true;
                             let inserted = table
                                 .load(&mut tx, dst, input, number as i64, &page)
                                 .await?;
@@ -622,7 +671,8 @@ impl<'a> Import<'a> {
                             if !progress(&self.report) {
                                 return Err(Error::Interrupted);
                             }
-                            tx = dst.transaction(conn).await?;
+                            tx = target::scoped(conn, self.plan.wid).await?;
+                            bound = false;
                         }
                     }
                     if self.report.mappings[index].scanned != input.count {
@@ -643,7 +693,7 @@ impl<'a> Import<'a> {
             }
         }
 
-        Ok(())
+        Ok(destination)
     }
 
     async fn verify(

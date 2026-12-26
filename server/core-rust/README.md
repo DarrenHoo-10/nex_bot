@@ -331,6 +331,7 @@ SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、
 | 带入 | 外部 Bot 在线 hold 的设备连接 | external-bots.ts 的 current、pending 只存在旧进程内，库中没有可迁移的租约行。D22 等待旧租约释放或超时，再按设备报告的 leaseId、leaseSeq 确认归属，不能主动重发唤醒 |
 | 带入 | cli_agent_sessions running 或 waiting，cli_agent_spans 未关闭的 running 或 waiting | D25 保留 device_id 和会话键，重连按会话键同步实际状态，时间段只作历史记录，不产生新操作 |
 | 带入 | cli_team_runs active 或 paused，工人 active，团队任务和派发 running，cli_team_reviews implementing、reviewing、fixing | D23 按原 lead_key、session_key、worker_id、run_id 和轮次核对设备及既有派发，保留暂停、原任务及审查版本，禁止产生新启动或新轮次 |
+| 已过时 | model_invocations.status 为 unknown 且已有 Core 填写的正数 finished_at | runtime.ts 重启时将未完成调用结为结果不明。这是已关闭的用量记录，保留原状态和已知费用，不重发请求。缺结束时间或仍为 in_flight 就阻塞 |
 | 已过时 | assistant_usage、auto_approval_usage、cli_next_step_usage 为 running，创建时间为正且距检查时刻至少 24 小时 | 旧端 assistant-memory.ts、auto-approval.ts、cli-agents/next-step.ts 在重启时标 unknown。取 24 小时安全窗口，未达到、未来或异常时间阻塞。D15、D09、D25 按 unknown 导入并反读，不虚构完成时间、消耗量或补发调用 |
 
 ### 分域汇总
@@ -389,7 +390,15 @@ pub async fn load(
 - 每笔事务默认上限 300 秒。可用 `plan.run_with_cycle_timeout(pool, &files, 600, |_| true).await` 将每个循环组的事务上限改为 600 秒，普通页与核对事务保持 300 秒。配置单位为秒，范围 1 到 2,147,483。
 - 同一工作区只允许一次导入。进程内先检查占用，再用专用 PG 连接获取会话级非阻塞锁，冲突返回 `Error::AlreadyRunning`（已有导入在运行）。JSONB 源值含不支持的 Unicode 零字符或数值超出范围时，`Error::InvalidSource` 仅报告源表和列，不包含字段内容。
 - 装载提交后，在独立事务中逐页按主键反读，对比检查点的源摘要和预期目标摘要。再逐表核对总数、孤儿、最大序号与水位。最后按工作区和批次核对检查点及水位总数，拒绝本次未覆盖的旧分块或水位。修改映射仍须升级 `Plan.version`。`inserted` 为本次新增行数，`checked` 为已反读核对行数，`verified_tables` 为已完成汇总核对的目标数。
-- `progress` 在普通页、循环组提交后以及每个核对页、目标汇总完成后调用。返回 false 后可用相同计划续做，已提交块只复核，未提交的循环组整组重做。重跑会重新核对所有页，全部通过才允许 `seal=true` 封存。批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换、校验规则或摘要格式时升级版本。脏批由运维清理重建。
+- `progress` 在普通页、循环组提交后以及每个核对页、目标汇总完成后调用。返回 false 后可用相同计划续做，已提交块只复核，未提交的循环组整组重做。重跑会重新核对所有页，全部通过才允许 `seal=true` 封存。批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换、校验规则或摘要格式时升级版本。批号同时受当前切换编号和代次约束。
+
+#### 中断和结果不明时的处理
+
+- 并发互斥仅限同一 wid 的导入任务。普通预检、密文核验和其他工作区不取该锁。进程内占用随任务释放，PostgreSQL 会话锁在结束时主动释放，断开专用连接时由数据库回收。控制器不应在网络超时后强行解锁。
+- 预检只读取离线副本。对外操作仍在 sending 或结果不明时，由原业务域核对原操作回执、对方明确未执行的答复或用户主动关闭的审计记录，结清后重取一致快照。离线、超时、限流不等同于未执行。导入器不发外部请求，也不后台重试。
+- 首次有数据时，loading 批次和第一块数据、检查点同事务提交。循环引用表一起提交。此前的回调可能看到空批号。全空、跳过或全部过滤的计划在核对完成时才提交批次。首次提交前的故障或取消会回滚本次新占位。
+- 提交应答丢失时，使用原快照和相同计划续跑，已经提交的块必须逐块复核。若为 AlreadySealed，当前快照和计划在本次切换中已有封存记录，核对记录即可，不再装载。BatchConflict 表示本次切换已有其他未封存计划，不能覆盖其已提交数据。数据库不可用时保留原状，恢复后再核对。
+- 放弃已有提交的批次须由切换控制器保留审计证据、准备空目标并开启新切换代次。旧批次仍可供审计，既不能再绑定写入，也不占用新代次的唯一名额。禁止直接改旧批次、删除检查点或仅更换快照强行续跑。
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
 

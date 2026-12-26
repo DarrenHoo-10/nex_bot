@@ -370,3 +370,20 @@ fn ambiguous_omitted_sources_fail_catalog_validation() {
     );
     catalog::validate(catalog::DOMAINS).expect("unambiguous owners");
 }
+
+#[test]
+fn closed_model_accounting_is_not_an_outstanding_send() {
+    let db = CopyDb::new(
+        "CREATE TABLE model_invocations(status,finished_at);
+        INSERT INTO model_invocations VALUES('unknown',12),('unknown',NULL),('in_flight',NULL);
+        CREATE TABLE personal_wecom_outbound(state);
+        INSERT INTO personal_wecom_outbound VALUES('unknown'),('sending'),('sent');",
+    );
+    let result = inspect(&options(&db), None);
+    assert_eq!(result.stale.len(), 1);
+    assert_eq!(result.stale[0]["table"], "model_invocations");
+    assert_eq!(result.stale[0]["count"], 1);
+    assert_eq!(count(&result, "unsettled_operation"), 4);
+    let again = inspect(&options(&db), None);
+    assert_eq!(result.output(), again.output());
+}

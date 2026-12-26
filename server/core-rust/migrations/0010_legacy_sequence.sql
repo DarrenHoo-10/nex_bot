@@ -147,6 +147,11 @@ SELECT control.attach_legacy_seq('app.todo_events','id');
 
 -- A later cut may carry the same snapshot and mapping. Keep the previous
 -- sealed evidence immutable and bind retries only to the current cut.
+-- The controller may abandon a cut and prepare an empty target for a
+-- new cut. Keep the old evidence, but scope its reservation just like
+-- check_writer and finish_batch scope the write authority.
+DROP INDEX control.one_loading_batch;
+CREATE UNIQUE INDEX one_loading_batch ON control.import_batch(wid,cut_id,cut_epoch) WHERE state='loading';
 ALTER TABLE control.import_batch DROP CONSTRAINT import_batch_wid_snapshot_mapping_key;
 ALTER TABLE control.import_batch ADD UNIQUE(wid,cut_id,cut_epoch,snapshot,mapping);
 CREATE OR REPLACE FUNCTION control.start_batch(s bytea,m text) RETURNS uuid LANGUAGE plpgsql
@@ -155,6 +160,10 @@ DECLARE w uuid:=app.current_wid(); a control.authority; id uuid;
 BEGIN
   IF NOT control.allowed(w,ARRAY['import']) THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
   SELECT * INTO STRICT a FROM control.authority WHERE wid=w FOR UPDATE;
+  IF EXISTS(SELECT FROM control.import_batch WHERE wid=w AND cut_id=a.cut_id
+     AND cut_epoch=a.cut_epoch AND snapshot=s AND mapping=m AND state='sealed') THEN
+    RAISE EXCEPTION 'batch already sealed' USING ERRCODE='P7002';
+  END IF;
   IF a.phase<>'IMPORTING' OR a.first_write_at IS NOT NULL OR
      EXISTS(SELECT FROM control.import_batch WHERE wid=w AND cut_id=a.cut_id
         AND cut_epoch=a.cut_epoch AND state='sealed') THEN RAISE EXCEPTION 'inactive'; END IF;
