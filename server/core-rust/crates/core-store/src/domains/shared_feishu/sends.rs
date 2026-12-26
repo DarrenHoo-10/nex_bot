@@ -5,7 +5,86 @@ pub enum Reservation {
     Recorded(Outcome),
 }
 
+impl<M: Send> PgTx<M> {
+    /// A signed status query does not take the channel or delivery lock.
+    pub async fn feishu_send_status(
+        &mut self,
+        target: Uuid,
+        s: &SendPart,
+    ) -> Result<Option<Outcome>> {
+        self.feishu_live(target, &s.scope).await?;
+        let row=sqlx::query_as::<_,(String,String,Option<String>,Option<String>,i64)>(
+            "SELECT digest,state,message_id,evidence,first_at FROM control.feishu_sends WHERE wid=$1 AND target_wid=$2 AND source_key=$3 AND app_id=$4 AND chat_id=$5 AND part=$6")
+            .bind(self.context().wid()).bind(target).bind(&s.source_key).bind(&s.scope.app_id).bind(&s.scope.chat_id).bind(s.part)
+            .fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((digest, mut state, message_id, evidence, first)) = row else {
+            return Ok(None);
+        };
+        if digest != send_digest(s) {
+            return Err(CoreError::InputMismatch);
+        }
+        if state == "retry" && !(first..first.saturating_add(3600000)).contains(&now()) {
+            state = "unknown".into()
+        }
+        Ok(Some(Outcome {
+            state,
+            message_id,
+            evidence,
+        }))
+    }
+}
 impl PgWrite {
+    /// Terminal tombstone, including when a delayed send is still authenticating.
+    /// An old binding may only close its exact operation, never read or retry it.
+    pub async fn close_feishu_send(
+        &mut self,
+        target: Uuid,
+        s: &SendPart,
+        evidence: &str,
+    ) -> Result<Outcome> {
+        if evidence.trim().is_empty()
+            || evidence.encode_utf16().count() > 2000
+            || s.uuid.is_empty()
+            || s.source_key.is_empty()
+            || s.part < 0
+        {
+            return Err(CoreError::Invalid);
+        }
+        let w = self.context().wid();
+        let digest = send_digest(s);
+        let at = now();
+        let changed=sqlx::query("UPDATE control.feishu_sends SET state='cancelled',evidence=$4,closed_at=$5
+          WHERE wid=$1 AND target_wid=$2 AND digest=$3 AND app_id=$6 AND provider_uuid=$7 AND state IN ('unknown','pending','retry')")
+            .bind(w).bind(target).bind(&digest).bind(evidence).bind(at).bind(&s.scope.app_id).bind(&s.uuid)
+            .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if changed == 0 {
+            let current=sqlx::query_scalar::<_,String>("SELECT state FROM control.feishu_sends WHERE wid=$1 AND target_wid=$2 AND digest=$3 AND app_id=$4 AND provider_uuid=$5")
+                .bind(w).bind(target).bind(&digest).bind(&s.scope.app_id).bind(&s.uuid)
+                .fetch_optional(self.connection()).await.map_err(db_error)?;
+            match current.as_deref() {
+                Some("cancelled") => {}
+                Some(_) => return Err(CoreError::Conflict),
+                None => {
+                    self.lock_channel(&s.scope.app_id).await?;
+                    self.feishu_live(target, &s.scope).await?;
+                    let n=sqlx::query("INSERT INTO control.feishu_sends(wid,target_wid,source_key,app_id,chat_id,part,payload,digest,provider_uuid,attempt,epoch,state,first_at,started_at,closed_at,evidence)
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'cancelled',$12,$12,$12,$13) ON CONFLICT DO NOTHING")
+                      .bind(w).bind(target).bind(&s.source_key).bind(&s.scope.app_id).bind(&s.scope.chat_id).bind(s.part).bind(json!({"scope":s.scope})).bind(digest).bind(&s.uuid)
+                      .bind(Uuid::new_v4()).bind(self.fence().epoch() as i64).bind(at).bind(evidence)
+                      .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+                    if n != 1 {
+                        return Err(CoreError::Conflict);
+                    }
+                }
+            }
+        }
+        Ok(Outcome {
+            state: "cancelled".into(),
+            message_id: None,
+            evidence: None,
+        })
+    }
+
     /// Replayed command after a lost ACK returns the existing record. The
     /// original uuid is part of the digest, never a replacement operation key.
     pub async fn reserve_feishu(
@@ -67,7 +146,7 @@ impl PgWrite {
         {
             return Err(CoreError::Invalid);
         }
-        let n=sqlx::query("UPDATE control.feishu_sends SET state=$4,message_id=$5,evidence=$6 WHERE wid=$1 AND attempt=$2 AND epoch=$3 AND state='sending'")
+        let n=sqlx::query("UPDATE control.feishu_sends SET state=$4,message_id=$5,evidence=$6 WHERE wid=$1 AND attempt=$2 AND epoch=$3 AND (state='sending' OR (state='unknown' AND $4='sent'))")
  .bind(self.context().wid()).bind(attempt).bind(self.fence().epoch() as i64).bind(&o.state).bind(&o.message_id).bind(&o.evidence).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         (n == 1).then_some(()).ok_or(CoreError::StaleFence)
     }
@@ -95,12 +174,14 @@ impl PgWrite {
         })
     }
     pub async fn expire_feishu_sends(&mut self) -> Result<()> {
-        sqlx::query("UPDATE control.feishu_sends SET state='unknown' WHERE wid=$1 AND state='sending' AND (epoch<>$2 OR started_at<$3)")
+        sqlx::query("UPDATE control.feishu_sends SET state='unknown' WHERE wid=$1 AND state='sending' AND (epoch<>$2 OR started_at<$3 OR started_at>$3+60000)")
  .bind(self.context().wid()).bind(self.fence().epoch() as i64).bind(now()-60_000).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn recover_feishu(&mut self) -> Result<()> {
         self.expire_feishu_sends().await?;
+        // Resume only internal, receipt-keyed handoffs on restart.
+        sqlx::query("UPDATE control.feishu_router_inbox SET dispatch_count=0,next_at=0 WHERE wid=$1 AND state='pending' AND dispatch_count>=10").bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
         // Prevent malformed payloads from aborting recovery of the other rows.
         sqlx::query("UPDATE control.feishu_router_inbox SET state='ignored',payload='{}' WHERE wid=$1 AND state='pending' AND NOT pg_input_is_valid(payload,'jsonb')").bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
         // Frozen rows have no target wid. Only restore pins matching the exact

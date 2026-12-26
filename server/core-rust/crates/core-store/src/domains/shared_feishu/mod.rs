@@ -163,7 +163,7 @@ impl<M: Send> PgTx<M> {
         })
     }
     pub async fn feishu_due(&mut self, target: Uuid) -> Result<Option<i64>> {
-        sqlx::query_scalar("SELECT next_at FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' ORDER BY next_at LIMIT 1")
+        sqlx::query_scalar("SELECT next_at FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' AND dispatch_count<10 ORDER BY next_at LIMIT 1")
  .bind(self.context().wid()).bind(target).fetch_optional(self.connection()).await.map_err(db_error)
     }
 }

@@ -178,28 +178,44 @@ async fn command(
         | Command::Lookup(p)
         | Command::Reconcile { send: p, .. } => &p.scope,
     };
-    let mut tx = g.write(&call).await?;
-    tx.consume_nonce(&env.nonce, env.deadline).await?;
-    tx.feishu_live(target.wid, scope).await?;
-    tx.commit().await?;
+    // A signed cancellation can only close the matching target and digest.
+    // It cannot expose a receipt to an owner whose binding has expired.
+    if let Command::Reconcile {
+        send,
+        decision,
+        message_id: None,
+        evidence,
+    } = &cmd
+        && decision == "cancel"
+    {
+        let mut tx = g.write(&call).await?;
+        tx.consume_nonce(&env.nonce, env.deadline).await?;
+        let o = tx.close_feishu_send(target.wid, send, evidence).await?;
+        tx.commit().await?;
+        return Ok(ok(o));
+    }
     let lease = cfg.guard(&scope.app_id)?;
     if !scope.group && !cfg.authority.authorized(target).await? {
         return Err(CoreError::Forbidden.into());
     }
-    let (send, start) = match &cmd {
-        Command::Check(_) => return Ok(ok(json!({"ok":true}))),
-        Command::Send(s) if s.msg_type != "upload_image" => (s, true),
+    let send = match &cmd {
+        Command::Check(_) => {
+            g.read().await?.feishu_live(target.wid, scope).await?;
+            return Ok(ok(json!({"ok":true})));
+        }
+        Command::Send(s) if s.msg_type != "upload_image" => s,
         Command::Upload { send: s, .. }
             if s.msg_type == "upload_image" && s.operation == "send" =>
         {
-            (s, true)
+            s
         }
         Command::Upload { .. } | Command::Send(_) => return Err(CoreError::Invalid.into()),
-        Command::Lookup(s) | Command::Reconcile { send: s, .. } => (s, false),
+        Command::Lookup(s) | Command::Reconcile { send: s, .. } => s,
     };
-    let mut tx = g.write(&call).await?;
-    let reservation = tx.reserve_feishu(target.wid, send, start).await?;
-    tx.commit().await?;
+    let prior = g.read().await?.feishu_send_status(target.wid, send).await?;
+    if matches!(&cmd, Command::Lookup(_)) {
+        return Ok(ok(prior.ok_or(CoreError::NotFound)?));
+    }
     if let Command::Reconcile {
         ref decision,
         ref message_id,
@@ -222,45 +238,47 @@ async fn command(
             _ => return Err(CoreError::Invalid.into()),
         }
         let mut tx = g.write(&call).await?;
+        tx.consume_nonce(&env.nonce, env.deadline).await?;
         let result = tx
             .decide_feishu(target.wid, send, evidence, message_id.as_deref())
             .await?;
         tx.commit().await?;
         return Ok(ok(result));
     }
-    let attempt = match reservation {
-        Reservation::Recorded(o) => return Ok(ok(o)),
-        Reservation::Start(a) => a,
-    };
-    let app = g
+    if let Some(o) = prior
+        && !matches!(o.state.as_str(), "pending" | "retry")
+    {
+        return Ok(ok(o));
+    }
+    // Finish all fallible preparation before the durable sending transition.
+    let creds = g
         .read()
         .await?
         .channel_credentials(&scope.app_id, &cfg.cipher)
         .await?;
-    let outcome = match app.authenticate().await {
-        Ok(api) => {
-            let mut tx = g.write(&call).await?;
-            if lease.revoked.is_cancelled() {
-                return Err(CoreError::StaleFence.into());
-            }
-            tx.feishu_live(target.wid, scope).await?;
-            tx.commit().await?;
-            if lease.revoked.is_cancelled() {
-                return Err(CoreError::StaleFence.into());
-            }
-            let sent = if let Command::Upload { base64, .. } = &cmd {
-                api.upload(send, base64).await
-            } else {
-                api.send(send).await
-            };
-            sent.unwrap_or_else(|_| transport::unknown())
-        }
-        Err(_) => Outcome {
-            state: "retry".into(),
-            message_id: None,
-            evidence: Some("before_send".into()),
-        },
+    let api = match creds.authenticate().await {
+        Ok(api) => api,
+        Err(e) => return Ok(ok(transport::before_send(&e))),
     };
+    let mut tx = g.write(&call).await?;
+    tx.consume_nonce(&env.nonce, env.deadline).await?;
+    let reservation = tx.reserve_feishu(target.wid, send, true).await?;
+    if lease.revoked.is_cancelled() {
+        return Err(CoreError::StaleFence.into());
+    }
+    tx.commit().await?;
+    let attempt = match reservation {
+        Reservation::Recorded(o) => return Ok(ok(o)),
+        Reservation::Start(a) => a,
+    };
+    let sent = if lease.revoked.is_cancelled() {
+        Err(CoreError::StaleFence)
+    } else if let Command::Upload { base64, .. } = &cmd {
+        api.upload(send, base64).await
+    } else {
+        api.send(send).await
+    };
+    let outcome = transport::send_outcome(sent);
     let mut tx = g.write(&call).await?;
     tx.confirm_feishu(attempt, &outcome).await?;
     tx.commit().await?;

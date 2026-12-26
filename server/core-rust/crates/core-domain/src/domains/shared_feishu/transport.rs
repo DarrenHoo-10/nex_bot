@@ -14,6 +14,24 @@ pub struct Credentials {
     pub brand: String,
     pub secret: Zeroizing<String>,
 }
+/// Only explicit scope/credential errors denote denied access. Error bodies
+/// from throttling, service outages and proxies are not authorization proof.
+fn check_response(status: u16, data: &Value) -> Result<()> {
+    if status == 429 || status >= 500 {
+        return Err(CoreError::Busy);
+    }
+    match data["code"].as_i64() {
+        Some(0) if (200..300).contains(&status) => Ok(()),
+        Some(99991672 | 99991679 | 99991676) => Err(CoreError::Forbidden),
+        _ => Err(CoreError::Busy),
+    }
+}
+async fn read_response(response: reqwest::Response) -> Result<Value> {
+    let status = response.status().as_u16();
+    let data = response.json().await.map_err(|_| CoreError::Busy)?;
+    check_response(status, &data)?;
+    Ok(data)
+}
 impl Credentials {
     pub fn origin(&self) -> Result<&'static str> {
         match self.brand.as_str() {
@@ -25,20 +43,16 @@ impl Credentials {
     pub async fn authenticate(&self) -> Result<Api> {
         let origin = self.origin()?;
         let http = client()?;
-        let token: Value = http
-            .post(format!(
+        let token = read_response(
+            http.post(format!(
                 "{origin}/open-apis/auth/v3/tenant_access_token/internal"
             ))
             .json(&json!({"app_id":self.app,"app_secret":self.secret.as_str()}))
             .send()
             .await
-            .map_err(|_| CoreError::Busy)?
-            .json()
-            .await
-            .map_err(|_| CoreError::Busy)?;
-        if token["code"] != 0 {
-            return Err(CoreError::Forbidden);
-        }
+            .map_err(|_| CoreError::Busy)?,
+        )
+        .await?;
         Ok(Api {
             http,
             origin: origin.to_owned(),
@@ -51,20 +65,16 @@ impl Credentials {
         if status["online_instance_cnt"].as_u64() != Some(0) {
             return Err(CoreError::Busy);
         }
-        let resp: Value = api
-            .http
-            .post(format!("{}/callback/ws/endpoint", api.origin))
-            .header("locale", "zh")
-            .json(&json!({"AppID":self.app,"AppSecret":self.secret.as_str()}))
-            .send()
-            .await
-            .map_err(|_| CoreError::Busy)?
-            .json()
-            .await
-            .map_err(|_| CoreError::Invalid)?;
-        if resp["code"] != 0 {
-            return Err(CoreError::Forbidden);
-        }
+        let resp = read_response(
+            api.http
+                .post(format!("{}/callback/ws/endpoint", api.origin))
+                .header("locale", "zh")
+                .json(&json!({"AppID":self.app,"AppSecret":self.secret.as_str()}))
+                .send()
+                .await
+                .map_err(|_| CoreError::Busy)?,
+        )
+        .await?;
         let data = &resp["data"];
         let url = url::Url::parse(data["URL"].as_str().ok_or(CoreError::Invalid)?)
             .map_err(|_| CoreError::Invalid)?;
@@ -126,19 +136,15 @@ impl Api {
         if !path.starts_with("/open-apis/") {
             return Err(CoreError::Invalid);
         }
-        let data: Value = self
-            .http
-            .get(format!("{}{path}", self.origin))
-            .bearer_auth(&*self.token)
-            .send()
-            .await
-            .map_err(|_| CoreError::Busy)?
-            .json()
-            .await
-            .map_err(|_| CoreError::Busy)?;
-        if data["code"] != 0 {
-            return Err(CoreError::Forbidden);
-        }
+        let data = read_response(
+            self.http
+                .get(format!("{}{path}", self.origin))
+                .bearer_auth(&*self.token)
+                .send()
+                .await
+                .map_err(|_| CoreError::Busy)?,
+        )
+        .await?;
         Ok(data)
     }
     /// A separately receipted upload only returns a resource key. The
@@ -184,7 +190,11 @@ impl Api {
         }
         Ok(Outcome {
             state: "sent".into(),
-            message_id: Some(field(&v["data"]["image_key"])?.to_owned()),
+            message_id: Some(
+                field(&v["data"]["image_key"])
+                    .map_err(|_| CoreError::UnknownEffect)?
+                    .to_owned(),
+            ),
             evidence: Some("image_key".into()),
         })
     }
@@ -252,6 +262,8 @@ impl Api {
         };
         let state = if status.is_success() && code == 0 && id.is_some() {
             "sent"
+        } else if status.is_server_error() || code == 0 {
+            "unknown"
         } else if status.as_u16() == 429
             || matches!(
                 code,
@@ -259,8 +271,6 @@ impl Api {
             )
         {
             "retry"
-        } else if status.is_server_error() || code == 0 {
-            "unknown"
         } else {
             "failed"
         };
@@ -269,6 +279,29 @@ impl Api {
             message_id: id.filter(|_| state == "sent"),
             evidence: Some(format!("api:{code}")),
         })
+    }
+}
+pub fn before_send(error: &CoreError) -> Outcome {
+    let permanent = matches!(
+        error,
+        CoreError::Invalid
+            | CoreError::NotFound
+            | CoreError::TooLarge
+            | CoreError::Forbidden
+            | CoreError::InputMismatch
+    );
+    Outcome {
+        state: if permanent { "failed" } else { "retry" }.into(),
+        message_id: None,
+        evidence: Some("before_send".into()),
+    }
+}
+/// send/upload map every failure after dispatch to UnknownEffect.
+pub fn send_outcome(sent: Result<Outcome>) -> Outcome {
+    match sent {
+        Ok(outcome) => outcome,
+        Err(CoreError::UnknownEffect) => unknown(),
+        Err(err) => before_send(&err),
     }
 }
 pub fn unknown() -> Outcome {
@@ -452,10 +485,11 @@ impl Api {
             ))
             .bearer_auth(&*self.token)
             .json(&json!({"i18ns":[{"i18n_key":locale,"name":name}]}));
-        let v: Value = request
-            .send()
-            .await
-            .map_err(|_| CoreError::UnknownEffect)?
+        let response = request.send().await.map_err(|_| CoreError::UnknownEffect)?;
+        if response.status().is_server_error() {
+            return Err(CoreError::UnknownEffect);
+        }
+        let v: Value = response
             .json()
             .await
             .map_err(|_| CoreError::UnknownEffect)?;
@@ -466,6 +500,26 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preflight_failures_and_transient_responses_are_distinct() {
+        for status in [429, 500, 503] {
+            assert_eq!(
+                check_response(status, &json!({"code":99991672})),
+                Err(CoreError::Busy)
+            );
+        }
+        assert_eq!(
+            check_response(200, &json!({"code":99991672})),
+            Err(CoreError::Forbidden)
+        );
+        assert_eq!(
+            check_response(200, &json!({"code":99991400})),
+            Err(CoreError::Busy)
+        );
+        assert_eq!(send_outcome(Err(CoreError::UnknownEffect)).state, "unknown");
+        assert_eq!(send_outcome(Err(CoreError::Invalid)).state, "failed");
+        assert_eq!(before_send(&CoreError::Timeout).state, "retry");
+    }
     #[test]
     fn ordered_fragments_and_duplicates() {
         let mut cache = Cache::default();

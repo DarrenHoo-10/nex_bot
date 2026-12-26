@@ -107,6 +107,74 @@ async fn unbind_ack_loss_takeover_and_reconcile() {
         assert!(
             matches!(tx.reserve_feishu(p,&s,true).await.unwrap(),Reservation::Recorded(o) if o.state=="sent")
         );
+        // A lost request can be closed even before G receives the delayed send.
+        let mut cancel = s.clone();
+        cancel.source_key = "cancel".into();
+        cancel.uuid = "cancel-id".into();
+        assert_eq!(
+            tx.close_feishu_send(p, &cancel, "owner")
+                .await
+                .unwrap()
+                .state,
+            "cancelled"
+        );
+        assert!(
+            matches!(tx.reserve_feishu(p,&cancel,true).await.unwrap(),Reservation::Recorded(o) if o.state=="cancelled")
+        );
+        let mut late = s.clone();
+        late.source_key = "late".into();
+        late.uuid = "late-id".into();
+        let Reservation::Start(id) = tx.reserve_feishu(p, &late, true).await.unwrap() else {
+            panic!()
+        };
+        assert!(tx.close_feishu_send(p, &late, "too early").await.is_err());
+        tx.confirm_feishu(id, &transport::unknown()).await.unwrap();
+        tx.confirm_feishu(
+            id,
+            &Outcome {
+                state: "sent".into(),
+                message_id: Some("om_late".into()),
+                evidence: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.feishu_send_status(p, &late)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "sent"
+        );
+        let mut interrupted = s.clone();
+        interrupted.source_key = "interrupted".into();
+        interrupted.uuid = "interrupted-id".into();
+        let Reservation::Start(id) = tx.reserve_feishu(p, &interrupted, true).await.unwrap() else {
+            panic!()
+        };
+        tx.confirm_feishu(id, &transport::unknown()).await.unwrap();
+        tx.close_feishu_send(p, &interrupted, "owner")
+            .await
+            .unwrap();
+        tx.close_feishu_send(p, &interrupted, "owner")
+            .await
+            .unwrap();
+        assert!(
+            tx.confirm_feishu(
+                id,
+                &Outcome {
+                    state: "sent".into(),
+                    message_id: Some("om_stale".into()),
+                    evidence: None
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            matches!(tx.reserve_feishu(p,&interrupted,true).await.unwrap(),Reservation::Recorded(o) if o.state=="cancelled")
+        );
         let generation = Uuid::new_v4();
         tx.handoff_feishu("app", generation, Some("1"), 1, 3, "unconfirmed")
             .await
@@ -150,6 +218,19 @@ async fn unbind_ack_loss_takeover_and_reconcile() {
         let new = tx.next_feishu(old, 99999).await.unwrap().unwrap();
         assert_eq!(new.message_id, "5");
         assert!(new.scope.binding_version > first.scope.binding_version);
+        let mut clock = 99999;
+        for i in 1..10 {
+            clock += 5000_i64 << (i - 1).min(6);
+            let replay = tx.next_feishu(old, clock).await.unwrap().unwrap();
+            assert_eq!(replay.digest, new.digest);
+            assert!(tx.next_feishu(old, clock + 4999).await.unwrap().is_none());
+        }
+        assert!(tx.next_feishu(old, clock + 999999).await.unwrap().is_none());
+        tx.recover_feishu().await.unwrap();
+        assert_eq!(
+            tx.next_feishu(old, clock).await.unwrap().unwrap().digest,
+            new.digest
+        );
         tx.purge_feishu(&a.issuer, &a.subject).await.unwrap();
         tx.feishu_live(n, &new.scope).await.unwrap();
         tx.commit().await.unwrap();

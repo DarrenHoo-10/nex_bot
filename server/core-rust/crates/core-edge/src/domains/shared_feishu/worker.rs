@@ -108,7 +108,7 @@ async fn receive(
             || (wid == cfg.primary && observed[0].is_null()))
             && timeout(Duration::from_secs(2), cfg.authority.authorized(target))
                 .await
-                .is_ok_and(|a| a == Ok(true))
+                .map_err(|_| CoreError::Timeout)??
         {
             proof = Some(store.read(&r.context).await?.feishu_account(wid).await?)
         } else if event.code_hash.is_some() {
