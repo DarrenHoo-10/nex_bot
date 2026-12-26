@@ -1,7 +1,9 @@
 use crate::access::{EffectKey, WorkspaceContext, WorkspaceId};
 use crate::error::{CoreError, Result};
+use crate::session::v1::Snapshot;
 pub use core_wire::internal::{DeliveryAck, RouteEnvelope, RouteTarget};
-use core_wire::runner::v1::StartRun;
+use core_wire::runner::v1::{FailureCode, Frame, Message, StartRun};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -63,16 +65,48 @@ pub struct Effect {
 
 pub struct RunSpec {
     pub context: WorkspaceContext,
-    pub task_id: String,
+    pub history: Snapshot,
     pub run_id: String,
     pub generation: u64,
     pub start: StartRun,
 }
 
 pub struct RunHandle {
+    pub context: WorkspaceContext,
+    pub conversation_id: String,
+    pub task_id: Option<String>,
     pub run_id: String,
     pub generation: u64,
     pub cancel: CancellationToken,
+    pub commands: mpsc::Sender<RunCommand>,
+    pub events: mpsc::Receiver<RunEvent>,
+    pub outcome: oneshot::Receiver<RunOutcome>,
+}
+
+/// The supervisor owns sequence numbers and the immutable pipe identity.
+pub struct RunCommand {
+    pub request_id: Option<String>,
+    pub message: Message,
+}
+
+pub enum RunEvent {
+    Message(Frame),
+    /// Acknowledge this last part only after the transaction commits.
+    Checkpoint {
+        seq: u64,
+        request_id: String,
+        id: String,
+        snapshot: Box<Snapshot>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    Completed,
+    Cancelled,
+    Recoverable(FailureCode),
+    AwaitingApproval,
+    UnknownEffect,
 }
 
 pub trait Directory: Send + Sync {

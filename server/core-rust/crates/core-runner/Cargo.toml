@@ -12,3 +12,10 @@ core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 tokio = { workspace = true, features = ["process"] }
 serde_json.workspace = true
+base64.workspace = true
+process-wrap = { version = "=11.1.0", features = ["tokio1"] }
+tempfile = "3"
+
+[dev-dependencies]
+tokio-util.workspace = true
+core-domain = { path = "../core-domain", features = ["test-support"] }
