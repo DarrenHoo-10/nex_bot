@@ -202,25 +202,38 @@ impl Source {
                 .map(|(name, _)| name.as_str())
                 .collect();
             let mut expected: BTreeSet<_> = schema.iter().map(|(name, _)| name.as_str()).collect();
-            if keys.is_empty() {
-                if expected.iter().any(|k| k.eq_ignore_ascii_case("rowid")) {
+            let inputs = m.inputs();
+            // A quoted unknown SQLite identifier can become a string literal.
+            // Check physical availability before building the SELECT or MAX.
+            if keys.is_empty() || inputs.iter().any(|s| s.eq_ignore_ascii_case("rowid")) {
+                let without_rowid: bool = db.query_row(
+                    "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?",
+                    [m.source],
+                    |r| r.get(0),
+                )?;
+                if without_rowid || expected.iter().any(|k| k.eq_ignore_ascii_case("rowid")) {
                     return Err(Error::Mapping);
                 }
-                keys.push("rowid");
                 expected.insert("rowid");
+                if keys.is_empty() {
+                    keys.push("rowid");
+                }
             }
-            let inputs = m.inputs();
             for name in &inputs {
                 ident(name)?;
             }
             if expected.len() != inputs.len()
                 || expected != inputs.into_iter().collect()
                 || keys != m.keys
-                || m.sequence.is_some_and(|name| {
+                || m.columns
+                    .iter()
+                    .any(|c| c.target == "legacy_seq" && Some(c.source) != m.sequence_source())
+                || m.sequence_source().is_some_and(|name| {
                     !m.columns.iter().any(|c| {
                         c.source == name
                             && matches!(c.kind, Kind::Integer | Kind::InternalI64)
                             && c.convert.is_none()
+                            && c.derive.is_none()
                     })
                 })
             {
@@ -401,7 +414,7 @@ impl Source {
 
     pub fn stats(&self, m: &Mapping) -> Result<(i64, i64, i64)> {
         let max = m
-            .sequence
+            .sequence_source()
             .map(|name| format!("coalesce(max({}),0)", quote(name)))
             .unwrap_or("0".into());
         let (rows, high): (i64, i64) = self.0.query_row(
@@ -410,7 +423,7 @@ impl Source {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut seq = high;
-        if m.sequence.is_some()
+        if m.sequence_source().is_some()
             && self
                 .0
                 .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'")?

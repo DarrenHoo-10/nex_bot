@@ -16,7 +16,7 @@ Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `c
 
 | 组 | 目录与进程 |
 |---|---|
-| 1 | `core-store/src/postgres/`、`core-admin/src/import/`、`migrations/`。迁移 0001–0006 和接入说明见下文 |
+| 1 | `core-store/src/postgres/`、`core-admin/src/import/`、`migrations/`。迁移 0001–0006、0010 和接入说明见下文 |
 | 2 | D01 `public_assets` G、D02 `identity` G/W |
 | 3 | D06 `bots` W、D07 `conversations` W、D08 `runtime` W、D15 `models` W，另管 `core-runner/src/supervisor/` |
 | 4 | D03 `sync_push` G/W、D04 `devices` W、D05 `dictation` G/W、D14 `attachments` W |
@@ -204,6 +204,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 | 0004 | 领取、续约、写权守卫、不可变回执、事件函数、最小权限配置 |
 | 0005 | 入口身份、撤销、路由和共享回执，导入批次、检查点、序号水位与封存 |
 | 0006 | 规范会话事件、分支、检查点与待决工具 |
+| 0010 | 旧库写入顺序，按工作区和目标表维护 legacy_seq，封存时从已核对水位初始化 |
 
 运维预建互不继承、无所有权或额外授权的登录名，登记 workspace 与 authority。迁移所有者调用 `SELECT control.provision($1,$2,$3)`，三个参数依次为 wid、登录名、用途。每个登录名只能绑定一个 wid 和用途。runtime 读写业务表，shadow 只读，import 只在 IMPORTING 阶段装载，edge 仅访问公共控制面。G 使用独立公共资源 wid，路由中的 target_wid 不授予业务访问权。新表执行 `control.protect` 和 `control.guard`，再重跑 provision。切换记录、进程存活通道与角色创建由运维控制器维护。不得把高权连接传给应用。激活 W 前必须装入 app.sync_head，恢复源游标、隐私代次和修订号。
 
@@ -297,6 +298,41 @@ pub async fn load(
 - `progress` 在普通页、循环组提交后以及每个核对页、目标汇总完成后调用。返回 false 后可用相同计划续做，已提交块只复核，未提交的循环组整组重做。重跑会重新核对所有页，全部通过才允许 `seal=true` 封存。批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换、校验规则或摘要格式时升级版本。脏批由运维清理重建。
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
+
+### 保留 SQLite 写入顺序
+
+冻结写入后用 SQLite Backup API 直接生成一致副本，关闭副本再导入。同时保留 `sqlite_sequence` 和使用旧行号的分页、删除及迁移进度。普通表的隐式行号可能因 `VACUUM` 改变，取快照前后不要做 `VACUUM`、`VACUUM INTO`、导出重建、补列或重新插入。已重排的副本无法从主键或时间戳推回原行号。
+
+有主键的表继续按原主键翻页，另加 `Column::legacy_seq()`，等价于把源 `rowid` 以 InternalI64 映射到目标 `legacy_seq`。无主键才用 `&["rowid"]` 翻页。声明隐式行号时，WITHOUT ROWID 表或含同名列的表（忽略大小写）会在预检时返回 `Error::Mapping`。原始行号可以为零或负数。对外暴露的游标仍由领域检查 JS 安全范围。
+
+```rust
+use core_admin::import::{Column, Kind, Mapping};
+
+const NOTES: Mapping = Mapping::copy("notes", "app.notes", &["id"], &[
+    Column::new("id", Kind::Text),
+    Column::new("body", Kind::Text),
+    Column::legacy_seq(),
+]);
+```
+
+`legacy_seq` 自动把对应源列登记为 `Mapping.sequence` 的水位来源。也可显式指定 `sequence: Some("rowid")`。对于已经命名的 INTEGER PRIMARY KEY AUTOINCREMENT，直接用该列名和对应整数映射。每个目标只有一个水位来源。按目标反读核对每页及实装最大值，再取过滤前源最大值、sqlite_sequence 和 0 三者的最大值加一，溢出拒绝。修改映射时升级计划版本。
+
+以下 DDL 由域迁移所有者执行，导入前安装触发器并按上文重跑 provision。与示例一样使用非分区 app 表，legacy_seq 列不设默认值。
+
+```sql
+CREATE TABLE app.notes (
+  wid uuid NOT NULL, id text NOT NULL, body text NOT NULL,
+  legacy_seq bigint NOT NULL, PRIMARY KEY(wid,id), UNIQUE(wid,legacy_seq)
+);
+SELECT control.protect('app.notes'), control.guard('app.notes');
+CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.notes
+  FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+```
+
+- 导入直接写原号。只有封存时才为挂载触发器且有水位记录的目标创建独立 PostgreSQL 序列。中断、复核不会回拨序列。全新空工作区或新增空表由迁移所有者执行一次 `SELECT control.init_legacy_seq($1,'app.notes')`。没有初始化时业务插入失败。运行角色没有直接操作序列的权限。
+- 业务写入在已绑定写权的事务中省略 legacy_seq，使用 `INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2) RETURNING legacy_seq`。普通 UPDATE 和 ON CONFLICT DO UPDATE 保留原号。要模拟 INSERT OR REPLACE 的新写序，可在冲突更新分支设置 `legacy_seq=NULL` 重新取号，另行处理旧端删除副作用。回滚、冲突都可能留空号。
+- **排序**。附件显示、标注、同时间最近一条、固定快照分页可直接用 legacy_seq 破同值。取号次序不保证提交次序，先取 2 的事务可能晚于取 3 的事务提交。
+- **增量游标**。若读者记下 3 并继续查 `legacy_seq > 3`，会漏掉迟到的 2。所有写者必须在同一写事务中先锁定覆盖该游标范围的同一条稳定所属行，再插入并持锁至提交。例如每个用户独立消费时先执行 `SELECT id FROM app.users WHERE wid=app.current_wid() AND id=$1 FOR UPDATE` 并确认命中。跨用户的工作区游标需要同一工作区级锁，不能各锁不同会话。同步事件继续使用原有同步头与提交发布机制。
 
 ### 已转存的密文
 

@@ -238,7 +238,7 @@ impl Table {
         page: &Page,
     ) -> Result<u64> {
         let m = input.mapping;
-        let seq = m.sequence.map(|name| m.index(name)).transpose()?;
+        let seq = m.sequence_source().map(|name| m.index(name)).transpose()?;
         for row in &page.rows {
             for (c, v) in m.columns.iter().zip(row) {
                 if self.pk.iter().any(|k| k == c.target) {
@@ -365,11 +365,8 @@ impl Table {
             return Err(Error::Integrity);
         }
         let table = m.table()?;
-        let max = if let Some(seq) = m.sequence {
-            format!(
-                "coalesce(max({}),0)",
-                quote(m.columns[m.index(seq)?].target)
-            )
+        let max = if let Some(seq) = m.sequence_target()? {
+            format!("coalesce(max({}),0)", quote(seq))
         } else {
             "0::bigint".into()
         };
@@ -402,7 +399,7 @@ impl Table {
                 return Err(Error::Integrity);
             }
         }
-        if m.sequence.is_some() {
+        if m.sequence_source().is_some() {
             let next = self.high.max(0).checked_add(1).ok_or(Error::Invalid)?;
             sqlx::query("INSERT INTO control.import_watermark VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
                 .bind(dst.wid).bind(dst.batch).bind(&table).bind(pair.1).bind(next).execute(&mut *tx).await?;

@@ -1,3 +1,4 @@
+mod legacy_seq;
 mod real_schema;
 
 use super::*;

@@ -114,6 +114,15 @@ impl Column {
             derive: None,
         }
     }
+
+    /// Preserve physical order independently of the SQLite pagination key.
+    pub const fn legacy_seq() -> Self {
+        Self {
+            target: "legacy_seq",
+            ..Self::new("rowid", Kind::InternalI64)
+        }
+    }
+
     pub const fn derived(
         name: &'static str,
         kind: Kind,
@@ -148,6 +157,8 @@ pub struct Mapping {
     pub defaults: &'static [&'static str],
     /// Ordered SQLite primary key, or ["rowid"] for a keyless table.
     pub keys: &'static [&'static str],
+    /// Source column for the high-water mark. A legacy_seq target implies
+    /// its source column when this is omitted.
     pub sequence: Option<&'static str>,
     pub filter: fn(RowView<'_>) -> Result<bool>,
     pub validate: fn(RowView<'_>) -> Result<()>,
@@ -180,6 +191,19 @@ impl Mapping {
     }
     fn omitted(&self) -> bool {
         matches!(self.disposition, Disposition::Skip | Disposition::Rebuild)
+    }
+    fn sequence_source(&self) -> Option<&'static str> {
+        self.sequence.or_else(|| {
+            self.columns
+                .iter()
+                .find(|c| c.target == "legacy_seq")
+                .map(|c| c.source)
+        })
+    }
+    fn sequence_target(&self) -> Result<Option<&'static str>> {
+        self.sequence_source()
+            .map(|name| self.index(name).map(|i| self.columns[i].target))
+            .transpose()
     }
     fn table(&self) -> Result<String> {
         let (schema, name) = self.target.split_once('.').unwrap_or(("app", self.target));
@@ -330,7 +354,8 @@ impl<'a> Import<'a> {
                         let previous = inputs[first].mapping;
                         if m.disposition != Disposition::Merge
                             || previous.disposition != Disposition::Merge
-                            || previous.sequence != m.sequence
+                            || previous.sequence_source() != m.sequence_source()
+                            || previous.sequence_target()? != m.sequence_target()?
                         {
                             return Err(Error::Mapping);
                         }
