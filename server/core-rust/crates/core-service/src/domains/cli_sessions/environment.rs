@@ -180,8 +180,15 @@ impl Environment {
         let stop = plan.provisional.as_ref().or_else(|| {
             matches!(plan.change, Change::Native | Change::Handoff).then_some(&plan.current)
         });
+        let _producer;
         if let Some(key) = stop {
-            tx.cli_hold_boards(&change, &[json!({"id":id,"version":plan.version})])
+            _producer = h
+                .guard_boards(
+                    &mut tx,
+                    &change,
+                    &[json!({"id":id,"version":plan.version})],
+                    std::slice::from_ref(&change),
+                )
                 .await?;
             tx.commit().await?;
             let preparation = async {
@@ -265,10 +272,17 @@ impl Environment {
             return Ok(result);
         }
         tx.cli_connected(d, plan.socket).await?;
+        let _producer;
         if let LaunchAction::CheckAndReplace(key) | LaunchAction::Restart(key) = &plan.action {
             let (_, r) = split(key)?;
             let source = format!("switch:terminal:{id}:{}:{}", plan.generation, plan.version);
-            tx.cli_hold_boards(&source, &[json!({"id":id,"version":plan.version})])
+            _producer = h
+                .guard_boards(
+                    &mut tx,
+                    &source,
+                    &[json!({"id":id,"version":plan.version})],
+                    std::slice::from_ref(&source),
+                )
                 .await?;
             tx.commit().await?;
             let stopped = h
@@ -281,6 +295,17 @@ impl Environment {
                     call,
                 )
                 .await;
+            if matches!(
+                stopped,
+                Err(CoreError::UnknownEffect
+                    | CoreError::Timeout
+                    | CoreError::Cli {
+                        code: CliErrorCode::Unknown,
+                        ..
+                    })
+            ) {
+                return Err(CoreError::UnknownEffect);
+            }
             tx = h.write(&h.0.job, &h.call()).await?;
             tx.cli_release_boards(&source).await?;
             match stopped {

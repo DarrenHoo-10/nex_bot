@@ -8,7 +8,6 @@ mod media;
 pub use files::{Files, Resources};
 mod forward;
 mod launch;
-mod lifecycle;
 // Construct a fresh future on each attempt, allowing the inbound frame
 // and the per-socket round to be borrowed mutably until that attempt ends.
 macro_rules! retry_busy {
@@ -24,6 +23,7 @@ macro_rules! retry_busy {
         }
     }};
 }
+mod lifecycle;
 mod link;
 mod nex;
 mod pi_time;
@@ -919,6 +919,9 @@ pub const JOBS: &[jobs::Job] = &[
                 let h = run.state.service::<Hub>()?;
                 let restart = matches!(run.phase, jobs::Phase::Recover);
                 if restart {
+                    let mut recovery = run.state.store()?.write(&run.context, &run.fence).await?;
+                    recovery.cli_end_producer(None, h.0.boot_ms).await?;
+                    recovery.commit().await?;
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;

@@ -116,6 +116,9 @@ impl PgWrite {
             return Ok(Reservation::Replay(v));
         }
         self.cli_connected(req.device, req.socket).await?;
+        if req.source.starts_with("lifecycle:") || req.source.starts_with("switch:") {
+            self.cli_pin_change(req.source).await?;
+        }
         let id = Uuid::new_v4().to_string();
         let mut key = req.args["ref"]
             .as_str()
@@ -297,6 +300,9 @@ impl PgWrite {
         }
         self.cli_settle_entry(id, state, code, result, status != "sent", cipher)
             .await?;
+        if state == "failed" && matches!(op.as_str(), "archive" | "delete" | "stop_session") {
+            self.cli_reap_unstarted().await?;
+        }
         self.cli_unstop_empty(target.as_deref()).await?;
         Ok(valid)
     }
@@ -364,6 +370,9 @@ impl PgWrite {
         if matches!(op.as_str(), "start" | "continue") {
             self.cli_reconcile_launch(id, "failed", None, Some("not_sent"), c)
                 .await?;
+        }
+        if matches!(op.as_str(), "archive" | "delete" | "stop_session") {
+            self.cli_reap_unstarted().await?;
         }
         if matches!(op.as_str(), "interrupt" | "stop_session") {
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2

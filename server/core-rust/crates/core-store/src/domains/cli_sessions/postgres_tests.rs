@@ -1411,3 +1411,143 @@ async fn team_receipts_prove_one_origin_and_never_turn_missing_into_failure() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn deactivated_media_source_is_not_an_empty_workspace() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert_eq!(tx.cli_bytes().await, Err(CoreError::NotFound));
+        assert_eq!(tx.cli_object("path").await, Err(CoreError::NotFound));
+        sqlx::query(SYNC_HEAD)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(tx.cli_bytes().await.unwrap(), 0);
+        assert!(!tx.cli_object("path").await.unwrap());
+        assert_eq!(tx.cli_object("").await, Err(CoreError::Invalid));
+    }
+    isolated(run).await;
+}
+#[tokio::test]
+async fn producer_loss_releases_only_unadmitted_changes_and_late_failure_unlocks() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let id = tx.cli_board_id("d:pi:sample").await.unwrap();
+        let plan = [json!({"id":id,"version":1})];
+        let producer = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let ops = ["lifecycle:stop".to_owned()];
+        tx.cli_own_boards("guard", &plan, producer, &ops)
+            .await
+            .unwrap();
+        tx.cli_end_producer(Some(producer), 0).await.unwrap();
+        assert!(!tx.cli_changing(&id).await.unwrap());
+        tx.cli_own_boards("guard", &plan, second, &ops)
+            .await
+            .unwrap();
+        tx.cli_end_producer(Some(producer), 0).await.unwrap();
+        assert!(tx.cli_changing(&id).await.unwrap());
+        let req = Operation {
+            source: &ops[0],
+            device: "d",
+            actor: "user",
+            op: "stop_session",
+            socket,
+            args: &json!({"ref":"pi:sample","force":false}),
+            via: None,
+            timeout: 30000,
+        };
+        let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_end_producer(Some(second), 0).await.unwrap();
+        tx.cli_unsent(&op, socket, &c).await.unwrap();
+        assert!(!tx.cli_changing(&id).await.unwrap());
+        tx.cli_own_boards("guard", &plan, second, &ops)
+            .await
+            .unwrap();
+        let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op,"ok":false,"error":{"code":"unknown"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        tx.cli_end_producer(None, now_ms() + 1).await.unwrap();
+        assert!(tx.cli_changing(&id).await.unwrap());
+        assert!(matches!(
+            tx.cli_reserve(&req, &c).await,
+            Err(CoreError::UnknownEffect)
+        ));
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op,"ok":false,"error":{"code":"busy"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(!tx.cli_changing(&id).await.unwrap());
+    }
+    isolated(run).await;
+}
+#[tokio::test]
+async fn unknown_jobs_back_off_stop_and_only_resume_for_the_exact_receipt() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        connect(&mut tx, Uuid::new_v4()).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let kind = "translation";
+        let source = "turn:1";
+        tx.cli_schedule(kind, "d:pi:sample", source, &json!({}), 0, &c)
+            .await
+            .unwrap();
+        for i in 0..10u32 {
+            let task = tx.cli_take_task(kind, None, &c).await.unwrap().unwrap();
+            assert_eq!(task.reconcile, i > 0);
+            tx.cli_finish(&task, &Err(CoreError::UnknownEffect), &c)
+                .await
+                .unwrap();
+            let (due,updated):(i64,i64)=sqlx::query_as("SELECT due_at,updated_at FROM app.cli_tasks WHERE wid=app.current_wid() AND source_key=$1").bind(source).fetch_one(tx.connection()).await.unwrap();
+            assert!(tx.cli_take_task(kind, None, &c).await.unwrap().is_none());
+            if i < 9 {
+                assert_eq!(due - updated, (30000i64 << i).min(3600000));
+                sqlx::query("UPDATE app.cli_tasks SET due_at=0 WHERE wid=app.current_wid() AND source_key=$1").bind(source).execute(tx.connection()).await.unwrap();
+            } else {
+                assert_eq!(due, i64::MAX);
+            }
+        }
+        assert!(!tx.cli_recheck_receipt(kind, "turn:other").await.unwrap());
+        assert!(tx.cli_take_task(kind, None, &c).await.unwrap().is_none());
+        assert!(tx.cli_recheck_receipt(kind, source).await.unwrap());
+        assert!(
+            tx.cli_take_task(kind, None, &c)
+                .await
+                .unwrap()
+                .unwrap()
+                .reconcile
+        );
+    }
+    isolated(run).await;
+}

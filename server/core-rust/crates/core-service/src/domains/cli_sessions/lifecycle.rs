@@ -1,7 +1,35 @@
 use super::*;
 use core_domain::legacy_digest::hash;
 
+/// Covers cancellation between the guard commit and queue admission. Use a
+/// token per producer, since a later client can resume the same durable plan.
+pub(super) struct Producer(Hub, Uuid);
+impl Drop for Producer {
+    fn drop(&mut self) {
+        let h = self.0.clone();
+        let producer = self.1;
+        tokio::spawn(async move {
+            let _ = retry_busy!(async {
+                let mut tx = h.write(&h.0.job, &h.call()).await?;
+                tx.cli_end_producer(Some(producer), h.0.boot_ms).await?;
+                tx.commit().await
+            });
+        });
+    }
+}
+
 impl Hub {
+    pub(super) async fn guard_boards(
+        &self,
+        tx: &mut PgWrite,
+        source: &str,
+        plan: &[Value],
+        ops: &[String],
+    ) -> Result<Producer> {
+        let token = Uuid::new_v4();
+        tx.cli_own_boards(source, plan, token, ops).await?;
+        Ok(Producer(self.clone(), token))
+    }
     pub(super) async fn lifecycle(
         &self,
         ctx: &WorkspaceContext,
@@ -62,15 +90,18 @@ impl Hub {
             calls.sort_by_key(|v| v.2)
         }
         let guard = format!("board:{}", hash(&json!([path, plan]).to_string()));
-        tx.cli_hold_boards(&guard, &plan).await?;
+        let operation =
+            |key: &str| format!("lifecycle:{}", hash(&json!([guard, path, key]).to_string()));
+        let sources = calls.iter().map(|(k, ..)| operation(k)).collect::<Vec<_>>();
+        let _producer = self.guard_boards(&mut tx, &guard, &plan, &sources).await?;
         tx.commit().await?;
         for (key, socket, worker, older, args) in calls {
             let (d, _) = split(&key)?;
             if !self.current(d, socket) {
-                return Err(CoreError::UnknownEffect);
+                return Err(CoreError::Busy);
             }
             let op = if delete { "delete" } else { "archive" };
-            let id = format!("lifecycle:{}", hash(&json!([guard, path, key]).to_string()));
+            let id = operation(&key);
             match self
                 .op_pinned(ctx, &id, (d, Some(socket)), op, args, call)
                 .await

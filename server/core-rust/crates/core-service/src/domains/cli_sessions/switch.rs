@@ -212,14 +212,18 @@ impl Hub {
             plan["handoffContext"] = json!(self.transfer_context(ctx, &board, call).await?)
         }
         let change = format!("switch:{source}");
+        let _producer;
         if matches!(mode.as_str(), "native" | "handoff") || plan["provisional"] == key {
             let mut tx = self.write(ctx, call).await?;
             tx.cli_connected(d, socket).await?;
-            tx.cli_hold_boards(
-                &change,
-                &[json!({"id":plan["id"],"version":plan["expectedVersion"]})],
-            )
-            .await?;
+            _producer = self
+                .guard_boards(
+                    &mut tx,
+                    &change,
+                    &[json!({"id":plan["id"],"version":plan["expectedVersion"]})],
+                    std::slice::from_ref(&change),
+                )
+                .await?;
             tx.commit().await?;
             let stopped = self
                 .op(

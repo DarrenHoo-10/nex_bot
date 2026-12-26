@@ -183,12 +183,74 @@ impl PgWrite {
             }
             let n=sqlx::query("INSERT INTO app.cli_board_changes AS old(wid,workbench_id,source,version)
                 VALUES(app.current_wid(),$1,$2,$3) ON CONFLICT(wid,workbench_id) DO UPDATE SET version=excluded.version
-                WHERE old.source=excluded.source AND old.version=excluded.version")
+                WHERE old.source=excluded.source AND old.version=excluded.version AND old.producer IS NULL")
                 .bind(id).bind(source).bind(version).execute(self.connection()).await.map_err(db_error)?;
             if n.rows_affected() != 1 {
                 return Err(CoreError::Busy);
             }
         }
+        Ok(())
+    }
+    pub async fn cli_own_boards(
+        &mut self,
+        source: &str,
+        plan: &[Value],
+        producer: Uuid,
+        sources: &[String],
+    ) -> Result<()> {
+        self.cli_hold_boards(source, plan).await?;
+        let n = sqlx::query(
+            "UPDATE app.cli_board_changes SET producer=$2,claimed_at=$3,sources=$4
+            WHERE wid=app.current_wid() AND source=$1 AND producer IS NULL",
+        )
+        .bind(source)
+        .bind(producer)
+        .bind(now_ms())
+        .bind(sources)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        if n.rows_affected() != plan.len() as u64 {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+    /// Once the producer is gone, a guard without any in-flight or successful
+    /// device operation is safe to release. A partially applied cascade still
+    /// needs the same versioned plan to finish from its existing receipts.
+    pub async fn cli_end_producer(&mut self, producer: Option<Uuid>, boot: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.cli_board_changes SET producer=NULL
+            WHERE wid=app.current_wid() AND producer IS NOT NULL
+            AND (producer=$1 OR ($1 IS NULL AND claimed_at<$2))",
+        )
+        .bind(producer)
+        .bind(boot)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.cli_reap_unstarted().await
+    }
+    pub(super) async fn cli_reap_unstarted(&mut self) -> Result<()> {
+        sqlx::query("DELETE FROM app.cli_board_changes b WHERE b.wid=app.current_wid()
+            AND b.producer IS NULL AND b.sources IS NOT NULL
+            AND NOT EXISTS (SELECT FROM app.cli_op_receipts r JOIN app.cli_agent_ops o ON (o.wid,o.id)=(r.wid,r.op_id)
+              WHERE r.wid=b.wid AND r.source_key=ANY(b.sources) AND (r.reply IS NULL OR o.status<>'failed'))")
+            .execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    /// Lock until the reservation commits. Producer cleanup observes either
+    /// its receipt or the rolled back transaction, never an intermediate state.
+    pub(super) async fn cli_pin_change(&mut self, source: &str) -> Result<()> {
+        sqlx::query(
+            "SELECT workbench_id FROM app.cli_board_changes WHERE wid=app.current_wid()
+            AND producer IS NOT NULL AND $1=ANY(sources) FOR SHARE",
+        )
+        .bind(source)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Busy)?;
         Ok(())
     }
     pub async fn cli_release_boards(&mut self, source: &str) -> Result<()> {
