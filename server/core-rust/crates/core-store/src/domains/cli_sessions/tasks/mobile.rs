@@ -2,6 +2,11 @@ use super::*;
 const GRACE: i64 = 20_000;
 const LATEST: i64 = 120_000;
 
+fn safe_preview(text: &str) -> bool {
+    !core_domain::domains::approvals::sensitive(text)
+        && !text.to_ascii_lowercase().contains("ticket=")
+}
+
 impl<M> PgTx<M> {
     pub async fn cli_mobile_due(&mut self, at: i64) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_mobile_pending p WHERE p.wid=app.current_wid() AND p.due_at<=$1 AND (p.due_at<$2 OR NOT EXISTS(
@@ -42,7 +47,7 @@ impl PgWrite {
             && let Some(text) = reply["text"].as_str()
         {
             asked = reply_question(text);
-            if !core_domain::domains::approvals::sensitive(text) && !text.contains("?ticket=") {
+            if safe_preview(text) {
                 let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !line.is_empty() {
                     preview = Some(c.encrypt(&line.chars().take(140).collect::<String>())?)
@@ -96,8 +101,7 @@ impl PgWrite {
         RETURNING wid,session_key,ended_at,due_at,desktop_seen,preview,asked)
         SELECT jsonb_strip_nulls(jsonb_build_object('key',d.session_key,'phase',CASE WHEN d.asked THEN 'asked' ELSE a.phase END,'preview',d.preview,'rank',CASE WHEN a.phase='error' THEN 0 ELSE 20 END,
             'counted',a.phase='error','since',d.ended_at,'error',CASE WHEN a.phase='error' THEN a.turn_error END,
-            'mobileTitle',coalesce(nullif(s.title,''),'Agent 会话'),'mobileSubtitle',coalesce((SELECT name FROM app.devices WHERE wid=d.wid AND id=s.device_id),s.device_id),
-            'mobilePreview',CASE WHEN a.phase='error' THEN left(a.turn_error,140) END))
+            'mobileTitle',coalesce(nullif(s.title,''),'Agent 会话'),'mobileSubtitle',coalesce((SELECT name FROM app.devices WHERE wid=d.wid AND id=s.device_id),s.device_id)))
         FROM due d JOIN app.cli_session_attention a ON a.wid=d.wid AND a.session_key=d.session_key
         JOIN app.cli_agent_sessions s ON s.wid=d.wid AND s.key=d.session_key
         WHERE d.due_at>=$2 AND a.turn_ended_at=d.ended_at AND a.turn_by_bot=0 AND a.phase IN ('done','error')
@@ -114,11 +118,25 @@ impl PgWrite {
         ORDER BY (a.phase='error') DESC,d.ended_at DESC,d.session_key")
         .bind(at).bind(at-LATEST).fetch_all(self.connection()).await.map_err(db_error)?;
         for row in &mut rows {
-            if let Some(data) = row.as_object_mut().and_then(|m| m.remove("preview"))
-                && let Some(data) = data.as_str()
-                && let Ok(s) = c.decrypt(data)
+            // Inspect the complete error before truncation. Keep the original
+            // in attention for supervision, never in a sensitive push frame.
+            let fields = row.as_object_mut().ok_or(CoreError::Internal)?;
+            let preview = fields.remove("preview");
+            if fields.get("counted") == Some(&Value::Bool(true)) {
+                if let Some(Value::String(error)) = fields.remove("error")
+                    && safe_preview(&error)
+                {
+                    fields.insert(
+                        "mobilePreview".into(),
+                        json!(error.chars().take(140).collect::<String>()),
+                    );
+                    fields.insert("error".into(), Value::String(error));
+                }
+            } else if let Some(Value::String(data)) = preview
+                && let Ok(s) = c.decrypt(&data)
+                && safe_preview(s.as_str())
             {
-                row["mobilePreview"] = json!(s.as_str());
+                fields.insert("mobilePreview".into(), json!(s.as_str()));
             }
         }
         Ok(rows)

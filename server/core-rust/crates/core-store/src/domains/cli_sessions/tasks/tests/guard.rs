@@ -782,3 +782,61 @@ async fn translation_receipt_backoff_reuses_first_id_then_admits_only_the_next_p
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn mobile_errors_strip_sensitive_fields_before_truncation_and_keep_supervision_context() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[29; 32], None).unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason)
+          VALUES(app.current_wid(),$1,'ws','owner','error',1,1,1,'error')").bind(KEY).execute(tx.connection()).await.unwrap();
+        let long = "请".repeat(150);
+        for (error, private) in [
+            ("Bearer synthetic-private-test", true),
+            ("api_key=example-1234", true),
+            ("https://example.invalid/file?ticket=example", true),
+            (
+                &format!("{long} https://example.invalid/?x=a&TiCkEt=example"),
+                true,
+            ),
+            (&long, false),
+            ("overloaded", false),
+        ] {
+            sqlx::query("UPDATE app.cli_session_attention SET turn_error=$1 WHERE wid=app.current_wid() AND session_key=$2")
+                .bind(error).bind(KEY).execute(tx.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_mobile_pending(wid,session_key,ended_at,due_at,preview) VALUES(app.current_wid(),$1,1,1,$2)")
+                .bind(KEY).bind(c.encrypt("stale preview").unwrap()).execute(tx.connection()).await.unwrap();
+            let batch = tx.cli_mobile_batch(1, &c).await.unwrap();
+            assert_eq!(batch.len(), 1);
+            let row = &batch[0];
+            assert_eq!(row["phase"], "error");
+            assert!(row.get("preview").is_none());
+            if private {
+                assert!(row.get("error").is_none() && row.get("mobilePreview").is_none());
+            } else {
+                assert_eq!(row["error"], error);
+                assert_eq!(
+                    row["mobilePreview"],
+                    error.chars().take(140).collect::<String>()
+                );
+            }
+            assert_eq!(
+                tx.cli_turn_boundary(KEY, 1).await.unwrap().unwrap()["error"],
+                error
+            );
+        }
+        sqlx::query("UPDATE app.cli_session_attention SET phase='done' WHERE wid=app.current_wid() AND session_key=$1")
+            .bind(KEY).execute(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.cli_mobile_pending(wid,session_key,ended_at,due_at,preview) VALUES(app.current_wid(),$1,1,1,$2)")
+            .bind(KEY).bind(c.encrypt("https://example.invalid/?t=1&ticket=legacy").unwrap()).execute(tx.connection()).await.unwrap();
+        let batch = tx.cli_mobile_batch(1, &c).await.unwrap();
+        assert!(batch[0].get("mobilePreview").is_none());
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
