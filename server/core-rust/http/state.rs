@@ -32,6 +32,7 @@ pub struct AppState {
     configured: Option<Arc<Services>>,
     services: Arc<axum::http::Extensions>,
 }
+struct Unavailable(std::collections::HashMap<&'static str, &'static str>);
 struct Services {
     config: Config,
     store: PgStore,
@@ -67,6 +68,23 @@ impl AppState {
     pub fn with_service<T: Send + Sync + 'static>(mut self, service: T) -> Self {
         Arc::make_mut(&mut self.services).insert(Arc::new(service));
         self
+    }
+
+    /// Missing domains are decided at composition time. Protected requests
+    /// still pass through the normal credential and CSRF checks first.
+    pub fn with_unavailable(
+        self,
+        routes: std::collections::HashMap<&'static str, &'static str>,
+    ) -> Self {
+        self.with_service(Unavailable(routes))
+    }
+
+    pub(super) fn unavailable(&self, path: &str) -> Option<&'static str> {
+        self.services
+            .get::<Arc<Unavailable>>()?
+            .0
+            .get(path)
+            .copied()
     }
 
     pub fn service<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {

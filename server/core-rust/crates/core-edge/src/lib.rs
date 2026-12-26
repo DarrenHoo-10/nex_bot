@@ -1,3 +1,4 @@
+pub mod compose;
 pub mod domains;
 #[path = "../../../http/mod.rs"]
 pub mod http;

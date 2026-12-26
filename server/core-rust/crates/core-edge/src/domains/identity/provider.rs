@@ -286,6 +286,15 @@ impl ProviderClient {
             offers: tokio::sync::Mutex::new((0, json!({}))),
         })
     }
+    /// Only the explicit isolated deployment can substitute a local issuer.
+    pub(crate) fn loopback(addr: std::net::SocketAddr) -> Result<Self> {
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(CoreError::Invalid);
+        }
+        let mut client = Self::new(None)?;
+        client.base = format!("http://{addr}");
+        Ok(client)
+    }
     pub fn attested(&self) -> bool {
         self.secret.is_some()
     }

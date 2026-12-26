@@ -1,0 +1,525 @@
+//! Real TCP listeners, independent scoped PG pools and real login/return
+//! authorization. Only the two external peers run as fixture servers.
+use super::*;
+use axum::{
+    Json, Router,
+    http::HeaderMap,
+    routing::{get, post},
+};
+use core_domain::{
+    access::Session,
+    domains::{
+        identity::{Proof, now, sha},
+        vault::VaultKey,
+    },
+    legacy_crypto::WorkspaceCipher,
+};
+use core_service::{
+    compose as workspace,
+    domains::identity::{EdgeEndpoint, WorkspaceAuth},
+};
+use core_store::{
+    Store, WriteTx,
+    domains::identity::Locator,
+    postgres::fixture::{Database, call, isolated},
+};
+use core_wire::{
+    domains::identity::{ENVELOPE, SIGNATURE},
+    internal::{RouteEnvelope, RouteTarget, Target},
+};
+use serde_json::{Value, json};
+
+struct Folder(PathBuf);
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+impl Folder {
+    fn new() -> Self {
+        let dir = Self(std::env::temp_dir().join(format!("nex-compose-{}", Uuid::new_v4())));
+        std::fs::create_dir(&dir.0).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+    fn key(&self, name: &str) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, core_domain::domains::identity::random::<32>().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        p
+    }
+}
+async fn socket() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (listener, addr)
+}
+async fn verify_identity_delivery(client: &reqwest::Client, w: SocketAddr, wid: Uuid, key: Key) {
+    use core_domain::domains::identity::{envelope, hash};
+    let path = "/internal/compose/identity";
+    let post = |body: &str| {
+        let proof = envelope(
+            RouteTarget {
+                wid,
+                target: Target::Workspace,
+            },
+            1,
+            Uuid::new_v4(),
+            None,
+            format!("POST {path}"),
+            &format!("{path}#{}", hash(body)),
+        )
+        .unwrap();
+        let (env, sig) = key.sign(&proof).unwrap().encode();
+        client
+            .post(format!("http://{w}{path}"))
+            .header(ENVELOPE, env)
+            .header(SIGNATURE, sig)
+            .body(body.to_owned())
+    };
+    let id = Uuid::new_v4().to_string();
+    let change = |kind: &str, reference: &str| {
+        json!({"type":"change","kind":kind,"id":id,"reference":reference}).to_string()
+    };
+    let body = change("rotated", "synthetic:1");
+    let first = post(&body);
+    let replay = first.try_clone().unwrap();
+    let tampered = first
+        .try_clone()
+        .unwrap()
+        .body(change("revoked", "synthetic"));
+    assert_eq!(tampered.send().await.unwrap().status(), 401);
+    let unsupported = post(&change("deleted", "synthetic")).send().await.unwrap();
+    assert_eq!(unsupported.status(), 503);
+    assert!(unsupported.text().await.unwrap().contains("D02"));
+    assert_eq!(first.send().await.unwrap().status(), 200);
+    assert_eq!(replay.send().await.unwrap().status(), 401);
+    // Lost response. A fresh proof for the same delivery recovers its receipt.
+    let retry = post(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(retry.json::<Value>().await.unwrap()["receipt"], id);
+    let mismatch = post(&change("revoked", "synthetic")).send().await.unwrap();
+    assert_eq!(mismatch.status(), 400);
+}
+
+// TCP chunks can split an SSE event or contain multiple events. In-memory
+// login notifications can also arrive between two persistent revisions.
+async fn change_cursor(stream: &mut reqwest::Response, pending: &mut Vec<u8>) -> i64 {
+    loop {
+        if let Some(end) = pending.windows(2).position(|s| s == b"\n\n") {
+            let bytes = pending.drain(..end + 2).collect::<Vec<_>>();
+            let mut lines = std::str::from_utf8(&bytes).unwrap().lines();
+            let cursor: i64 = lines
+                .next()
+                .unwrap()
+                .strip_prefix("id: ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(lines.next(), Some("event: change"));
+            let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(data).unwrap()["cursor"],
+                cursor
+            );
+            return cursor;
+        }
+        pending.extend_from_slice(&stream.chunk().await.unwrap().expect("SSE ended early"));
+        assert!(pending.len() < 131072);
+    }
+}
+
+async fn scenario(db: Database) {
+    let (public, addr) = socket().await;
+    let (internal, callback) = socket().await;
+    let (workspace, w) = socket().await;
+    let (legacy, n) = socket().await;
+    let (provider, p) = socket().await;
+    let origin = format!("http://{addr}");
+    let primary = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE legacy_key='two'")
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+    let old = Uuid::new_v4();
+    sqlx::query("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES($1,'old','old','core')").bind(old).execute(&db.admin).await.unwrap();
+    let dir = Folder::new();
+    let cfg = Settings {
+        wid: db.wid,
+        cut_id: db.cut,
+        cut_epoch: 1,
+        core_id: "core".into(),
+        primary,
+        workspace_epoch: 1,
+        legacy: [old].into(),
+        workspace: w,
+        node: n,
+        #[cfg(unix)]
+        workspace_socket: None,
+        #[cfg(unix)]
+        node_socket: None,
+        issuer: p,
+        origin: origin.clone(),
+        ui: None,
+        protection: dir.0.clone(),
+        g_to_w: dir.key("gw"),
+        w_to_g: dir.key("wg"),
+        g_to_n: dir.key("gn"),
+        bridge: dir.key("bridge"),
+        index: dir.key("index"),
+        root: dir.key("root"),
+    };
+    let control_key = Key::load(&cfg.bridge).unwrap();
+    let user = || json!({"userId":"one","displayName":"Local","isInternal":false});
+    let issuer = Router::new()
+        .route(
+            "/v1/nexbot/login",
+            post(move |Json(v): Json<Value>| async move {
+                assert_eq!(v["email"], "owner@example.org");
+                let cookie = format!(
+                    "nexbot_session=nexbot_{}; HttpOnly; Max-Age=600000",
+                    "a".repeat(64)
+                );
+                (
+                    [("set-cookie", cookie)],
+                    Json(json!({"user":user(),"csrfToken":"local-csrf"})),
+                )
+            }),
+        )
+        .route(
+            "/v1/nexbot/session",
+            get(move || async move { Json(json!({"user":user()})) }),
+        )
+        .route("/v1/nexbot/logout", post(|| async { Json(json!({})) }));
+    let legacy_key = Key::load(&cfg.g_to_n).unwrap();
+    let node = Router::new().route(
+        "/api/todos",
+        get(move |h: HeaderMap| async move {
+            let proof = Proof::decode(
+                h[ENVELOPE].to_str().unwrap(),
+                h[SIGNATURE].to_str().unwrap(),
+            )
+            .unwrap();
+            let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+            legacy_key
+                .verify(
+                    proof.signed(),
+                    &env,
+                    RouteTarget {
+                        target: Target::Legacy,
+                        wid: old,
+                    },
+                    1,
+                    "/api/todos",
+                )
+                .unwrap();
+            assert_eq!(env.route, "GET /api/todos");
+            Json(json!({"legacy":true}))
+        }),
+    );
+    let upstream = tokio::spawn(async move { axum::serve(provider, issuer).await.unwrap() });
+    let old_server = tokio::spawn(async move { axum::serve(legacy, node).await.unwrap() });
+    let gstore = db.edge_store().await;
+    let ctx = identity::job_context(db.wid, 1, &call()).await.unwrap();
+    let f = ctx.claim(&gstore, &call()).await.unwrap();
+    let base = format!("http://{p}");
+    db.seed(&gstore,&ctx,&f,&format!("
+        INSERT INTO control.users VALUES('{0}','local-owner','owner','active',1,1,NULL,'owner@example.org');
+        INSERT INTO control.workspaces VALUES('{0}','personal','core',1,'local-owner','local','active',1,1);
+        INSERT INTO control.memberships VALUES('{0}','personal','local-owner','active',1,1);
+        INSERT INTO control.external_identities VALUES('{0}','ext','local-owner','native-v1','{base}','one','active',1,NULL);
+        INSERT INTO control.identity_provider VALUES('{0}',1,'nex-user','{base}','Local','ext',TRUE,1);
+        INSERT INTO control.identity VALUES('{0}','{base}','old','{old}',clock_timestamp(),NULL,1);",db.wid)).await;
+    let mut tx = gstore.write(&ctx, &f).await.unwrap();
+    tx.record_legacy(
+        &Locator {
+            wid: old,
+            issuer: base,
+            subject: "old".into(),
+            session: Session {
+                id: "old".into(),
+                version: 1,
+            },
+        },
+        &sha(b"old-token"),
+        now() + 60000,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (wctx, _) = core_store::test_support::workspace(primary, 1);
+    let wf = wctx.claim(&db.other, &call()).await.unwrap();
+    db.seed(
+        &db.other,
+        &wctx,
+        &wf,
+        "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+    )
+    .await;
+    // Imported devices already have an issued credential and G index.
+    // New pairing is kept unavailable until the versioned publisher is wired.
+    let owner = core_domain::domains::devices::Owner {
+        workspace: "personal".into(),
+        user: "local-owner".into(),
+        core: "personal".into(),
+        public_core: "core".into(),
+        host: None,
+        nex_user: None,
+    };
+    let mut tx = db.other.write(&wctx, &wf).await.unwrap();
+    let device = tx
+        .pair_device(&owner, "synthetic", None, "linux", None, &[])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = gstore.write(&ctx, &f).await.unwrap();
+    tx.register_resource(
+        "device",
+        &core_domain::legacy_digest::hash(&device.token),
+        &core_store::domains::identity::Resource {
+            destination: RouteTarget {
+                wid: primary,
+                target: Target::Workspace,
+            },
+            version: 1,
+            principal: device.device_id.clone(),
+        },
+        now() + 60000,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let root = core_domain::domains::identity::random::<32>().unwrap();
+    let wcfg = workspace::Settings {
+        auth: WorkspaceAuth {
+            wid: primary,
+            epoch: 1,
+            incoming: Key::load(&cfg.g_to_w).unwrap(),
+            outgoing: Key::load(&cfg.w_to_g).unwrap(),
+            endpoint: EdgeEndpoint::Loopback(callback),
+        },
+        bridge: Key::load(&cfg.bridge).unwrap(),
+        public_core: "core".into(),
+        workspace_core: "personal".into(),
+        origin: origin.clone(),
+        cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+        files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
+        vault: VaultKey::from_root(&root, None).unwrap(),
+    };
+    let shutdown = CancellationToken::new();
+    let worker = workspace::assemble(db.other.clone(), wcfg, shutdown.child_token())
+        .await
+        .unwrap();
+    let edge = assemble(gstore, cfg, shutdown.child_token()).await.unwrap();
+    let wtask = tokio::spawn(worker.serve(workspace));
+    let gtask = tokio::spawn(edge.serve(public, internal));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let get = |path: &str| client.get(format!("{origin}{path}"));
+    assert_eq!(get("/health").send().await.unwrap().status(), 200);
+    verify_identity_delivery(&client, w, primary, control_key).await;
+    assert_eq!(get("/api/todos").send().await.unwrap().status(), 401);
+    assert_eq!(get("/api/auth/status").send().await.unwrap().status(), 200);
+    assert_eq!(
+        get("/api/todos")
+            .bearer_auth("old-token")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["legacy"],
+        true
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{w}/api/todos"))
+            .bearer_auth("old-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let post = |path: &str| client.post(format!("{origin}{path}"));
+    let mut challenge = post("/api/auth/start")
+        .json(&json!({"account":"owner@example.org"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    challenge["password"] = json!("temporary");
+    let login = post("/api/auth/respond")
+        .json(&challenge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let login = login.json::<Value>().await.unwrap();
+    let token = login["token"].as_str().unwrap();
+    let list = get("/api/todos").bearer_auth(token).send().await.unwrap();
+    assert_eq!(list.status(), 200);
+    assert_eq!(list.json::<Value>().await.unwrap(), json!({"items":[]}));
+    let state = get("/api/state?view=summary")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state.status(), 503);
+    assert!(state.text().await.unwrap().contains("D03"));
+    let denied = post("/api/todos/save")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    for (path, domain) in [
+        ("/api/client/update", "D01"),
+        ("/api/dictation/stream", "D05"),
+        ("/api/jobs/detail", "D12"),
+        ("/api/routines/occurrence", "D11"),
+    ] {
+        let missing = get(path).bearer_auth(token).send().await.unwrap();
+        assert_eq!(missing.status(), 503, "{path}");
+        assert!(missing.text().await.unwrap().contains(domain), "{path}");
+    }
+    for (path, domain) in [
+        ("/api/devices/phone", "D04"),
+        ("/api/bots/avatars", "D06"),
+        ("/api/approvals", "D09"),
+        ("/api/todos/save", "D10"),
+        ("/api/jobs/input", "D12"),
+        ("/api/groups/list", "D13"),
+        ("/api/attachments", "D14"),
+        ("/api/models/list", "D15"),
+    ] {
+        let missing = post(path)
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 503, "{path}");
+        assert!(missing.text().await.unwrap().contains(domain), "{path}");
+    }
+    assert_eq!(
+        get("/api/agents/skills")
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let history = get("/api/cli-agents/auto-approval/history")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(history.status(), 200);
+    assert_eq!(history.json::<Value>().await.unwrap(), json!([]));
+    let limits = post("/api/models/limits")
+        .bearer_auth(token)
+        .json(&json!({"provider":"openai", "endpoint":format!("http://{p}"),"model":"local"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limits.status(), 200);
+    assert!(limits.json::<Value>().await.unwrap()["automatic"].is_object());
+    let mut stream = get("/api/events")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut pending = Vec::new();
+    let before = change_cursor(&mut stream, &mut pending).await;
+    let mutation = post("/api/todos/daily-panel")
+        .bearer_auth(token)
+        .json(&json!({"action":"disable"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mutation.status(), 200);
+    loop {
+        let cursor = change_cursor(&mut stream, &mut pending).await;
+        assert!(cursor >= before);
+        if cursor > before {
+            break;
+        }
+    }
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let mut request = format!("ws://{addr}/dcp/v1/connect")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", device.token).parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let hello = json!({
+        "type":"hello", "policyVersion":1, "platform":"linux",
+        "identity":{"supported":["device.info"]}
+    });
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let bound: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(bound["type"], "bound");
+    assert_eq!(bound["deviceId"], device.device_id);
+    let logout = post("/api/auth/logout")
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 200);
+    assert_eq!(
+        get("/api/todos")
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    drop(stream);
+    shutdown.cancel();
+    for task in [gtask, wtask] {
+        tokio::time::timeout(Duration::from_secs(14), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    old_server.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn real_listeners_and_signed_workspace_round_trip() {
+    isolated(scenario).await
+}

@@ -11,7 +11,16 @@ pub async fn supervise(
     state: &AppState,
     server: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    let server = super::jobs::run_registered(state, crate::domains::JOB_REGISTRY, server);
+    supervise_with(state, crate::domains::JOB_REGISTRY, server).await
+}
+
+/// Start only jobs whose domain ports are installed in this process.
+pub async fn supervise_with(
+    state: &AppState,
+    registry: &'static [&'static [super::jobs::Job]],
+    server: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let server = super::jobs::run_registered(state, registry, server);
     let (Ok(store), Ok(config)) = (state.store(), state.config()) else {
         return server.await;
     };
