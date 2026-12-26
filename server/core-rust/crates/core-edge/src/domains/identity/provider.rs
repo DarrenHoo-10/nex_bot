@@ -45,6 +45,9 @@ fn unreachable() -> CoreError {
 }
 fn failure(path: &str, s: u16, code: &str) -> CoreError {
     let unavailable = error(503, "用户中心暂时不可用，请稍后重试");
+    if matches!(path, "/v1/nexbot/session" | "/v1/session") && s != 401 {
+        return unavailable;
+    }
     if matches!(path, CODE | REGISTER) {
         if code == "invalid_invite" {
             return CoreError::Identity {

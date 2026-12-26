@@ -223,14 +223,32 @@ impl Gateway {
         self.fault(9)
     }
 
-    pub(super) async fn logout_legacy(&self, l: &Locator, old: &str, call: &Call) -> Result<()> {
+    /// Logout consumes both halves of any in-flight receipt locally. It
+    /// never promotes a credential, contacts N, or waits for user status.
+    pub(super) async fn logout_local(&self, token: &str, call: &Call) -> Result<()> {
+        if token.is_empty() {
+            return Ok(());
+        }
+        let digest = hash(token);
         let mut tx = self.write(call).await?;
         tx.lock_owner().await?;
-        tx.revoke_legacy_client(l, &l.session.id).await?;
-        tx.block_credential(&hash(old), l.session.version).await?;
-        let reference = serde_json::to_string(&(l.wid, &l.session.id, l.session.version))
-            .map_err(|_| CoreError::Internal)?;
-        tx.queue_identity("legacy_logout", &reference).await?;
+        let previous = tx.refresh_receipt(&digest, true).await?;
+        if let Some(r) = previous {
+            if r.target == self.network.primary {
+                let live = tx.primary_exchange(&r).await?;
+                tx.revoke_session(&live.session.id, false, None, &self.vault)
+                    .await?;
+            } else {
+                let l = tx.legacy_exchange(&r).await?;
+                tx.revoke_legacy_client(&l, &l.session.id).await?;
+            }
+        } else if let Some(id) = tx.logout_session_id(&digest).await? {
+            tx.revoke_session(&id, false, None, &self.vault).await?;
+        } else if let Some(l) = tx.legacy(&sha(token.as_bytes())).await? {
+            tx.revoke_legacy_client(&l, &l.session.id).await?;
+        } else {
+            return Ok(());
+        }
         self.protected_commit(tx).await
     }
     pub(super) async fn deliver_change(&self, change: &Change, call: &Call) -> Result<()> {

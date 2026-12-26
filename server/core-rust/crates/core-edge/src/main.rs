@@ -17,7 +17,11 @@ async fn main() -> std::io::Result<()> {
     let internal_state = http::AppState::locked(shutdown.clone());
     let listeners = serve_pair(
         shutdown.clone(),
-        http::serve(public, router(public_state.clone()), shutdown.clone()),
+        core_edge::domains::identity::serve_public(
+            public,
+            router(public_state.clone()),
+            shutdown.clone(),
+        ),
         http::serve(private, internal_router(internal_state), shutdown),
     );
     http::supervise(&public_state, listeners).await

@@ -537,11 +537,12 @@ pub(super) async fn handle(
         .unwrap_or_default()
         .to_owned();
     let fresh = delete || path.ends_with("/link/start") || path.ends_with("/link/confirm");
-    if logout && !old.is_empty() {
-        // Logout must also work when the upstream session service is unreachable.
-        let local = g.read().await?.primary(Some(&hash(&old)), None).await?;
-        if let Some(s) = local {
-            return Ok(g.revoke(&s.session, &s.session.id, false, &call).await?);
+    if logout {
+        match g.logout_local(&old, &call).await {
+            Ok(()) | Err(CoreError::Unauthorized) => {
+                return Ok(set_cookie(reply(200, json!({"ok":true})), CLEAR)?);
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     let found = g.resolve_token(&old, fresh, &call).await;
@@ -549,41 +550,32 @@ pub(super) async fn handle(
         Err(CoreError::Unauthorized) if path == "/api/auth/status" => {
             return Ok(g.status(false, None, bootstrap.is_some()).await?);
         }
-        Err(CoreError::Unauthorized) if logout => {
-            return Ok(set_cookie(reply(200, json!({"ok":true})), CLEAR)?);
-        }
         Err(CoreError::Unauthorized) if account || path == "/api/auth/refresh" => {
             return Err(expired().into());
         }
         Err(e) => return Err(e.into()),
         Ok(Resolved::Old(l)) => {
             if path == "/api/clients/revoke" {
-                let (parts, body) = req.into_parts();
-                let data = LegacyJson::<Value>::from_request(
-                    Request::from_parts(parts.clone(), body),
-                    &state,
-                )
-                .await?;
+                let data = LegacyJson::<Value>::from_request(req, &state).await?;
                 let client = text(&data.value["sessionId"], 100)?;
-                g.bindings
-                    .legacy
-                    .prepare_revoke(l.wid, &l.session, &old, client, &call)
-                    .await?;
+                if client != l.session.id {
+                    g.bindings
+                        .legacy
+                        .prepare_revoke(l.wid, &l.session, &old, client, &call)
+                        .await?;
+                }
                 let mut tx = g.write(&call).await?;
+                tx.lock_owner().await?;
+                let live = tx
+                    .legacy(&sha(old.as_bytes()))
+                    .await?
+                    .ok_or(CoreError::Busy)?;
+                if live.session != l.session || live.wid != l.wid {
+                    return Err(CoreError::Busy.into());
+                }
                 tx.revoke_legacy_client(&l, client).await?;
                 g.protected_commit(tx).await?;
-                return Ok(g
-                    .network
-                    .forward(
-                        &Resolved::Old(l),
-                        Request::from_parts(parts, Body::from(data.raw)),
-                        id,
-                    )
-                    .await?);
-            }
-            if logout {
-                g.logout_legacy(&l, &old, &call).await?;
-                return Ok(set_cookie(reply(200, json!({"ok":true})), CLEAR)?);
+                return Ok(reply(200, json!({"ok":true})));
             }
             if path == "/api/auth/refresh" {
                 return Ok(g.refresh(Resolved::Old(l), &old, &origin, &call).await?);
@@ -592,9 +584,6 @@ pub(super) async fn handle(
         }
         Ok(Resolved::Main(s, u)) => (s, u),
     };
-    if logout {
-        return Ok(g.revoke(&s.session, &s.session.id, false, &call).await?);
-    }
     Ok(match path {
         "/api/auth/status" => g.status(false, Some(s), false).await?,
         "/api/auth/refresh" => {

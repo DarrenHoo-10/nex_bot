@@ -217,7 +217,14 @@ fn strip(h: &mut HeaderMap) {
     for n in hop {
         if !matches!(
             n.to_ascii_lowercase().as_str(),
-            "host" | "authorization" | "cookie" | "content-length"
+            "host"
+                | "authorization"
+                | "cookie"
+                | "content-length"
+                | "content-security-policy"
+                | "referrer-policy"
+                | "content-type"
+                | "x-content-type-options"
         ) {
             h.remove(n);
         }

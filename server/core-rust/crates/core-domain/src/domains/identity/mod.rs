@@ -174,3 +174,20 @@ pub struct Change {
 pub trait IdentityChanges: Send + Sync {
     fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()>;
 }
+
+// GrantVerifier::check also uses Unauthorized for malformed/expired internal
+// envelopes. Only explicit session failures may cross that boundary as 401.
+pub fn confirmed_failure(e: CoreError) -> CoreError {
+    if e == CoreError::Unauthorized {
+        expired()
+    } else {
+        CoreError::Busy
+    }
+}
+pub fn private_failure(e: CoreError) -> CoreError {
+    if matches!(e, CoreError::Identity { status: 401, .. }) {
+        CoreError::Unauthorized
+    } else {
+        CoreError::Busy
+    }
+}

@@ -24,7 +24,7 @@ use uuid::Uuid;
 mod auth;
 mod security;
 pub(crate) use security::LocalJson;
-pub use security::Security;
+pub use security::{Security, serve_public};
 mod protection;
 mod provider;
 pub use protection::ProtectionLog;
@@ -279,8 +279,10 @@ pub const PROXY_ROUTES: &[Route] = &[
     Route::new("/hooks/github/{monitor}", Timeout::Normal, || {
         any(routes::proxy)
     })
-    .public(),
-    Route::new("/feishu/s/{token}", Timeout::Normal, || any(routes::proxy)).public(),
+    .public()
+    .errors(http::errors::github),
+    Route::new("/feishu/s/{*token}", Timeout::Normal, || any(routes::proxy)).public(),
+    Route::new("/feishu/s/", Timeout::Normal, || any(routes::proxy)).public(),
     Route::new("/api/{*path}", Timeout::Long, || any(routes::proxy)).public(),
 ];
 pub const INTERNAL_ROUTES: &[Route] =

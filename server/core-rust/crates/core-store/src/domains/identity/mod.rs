@@ -65,7 +65,27 @@ impl<M: Send> PgTx<M> {
         digest: Option<&str>,
         session: Option<&Session>,
     ) -> Result<Option<Active>> {
-        self.primary_at(digest, session, now()).await
+        let active = self.primary_at(digest, session, now()).await?;
+        // A missing joined row does not prove a logout. A rotated or
+        // incompletely loaded account must not trigger a client reset.
+        if active.is_none()
+            && self
+                .has_live_session(digest, session.map(|x| x.id.as_str()))
+                .await?
+        {
+            return Err(CoreError::Busy);
+        }
+        Ok(active)
+    }
+    pub(super) async fn has_live_session(
+        &mut self,
+        digest: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.user_sessions s WHERE s.wid=$1
+            AND (s.token_hash=$2 OR s.id=$3) AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>$4
+            AND NOT EXISTS(SELECT FROM control.revocation r WHERE r.wid=s.wid AND r.kind='session' AND r.digest=decode(s.token_hash,'hex')))")
+            .bind(self.context().wid()).bind(digest).bind(id).bind(now()).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn primary_exchange(&mut self, r: &Receipt) -> Result<Active> {
         self.primary_at(Some(&r.previous), None, 0)
@@ -392,7 +412,7 @@ impl PgWrite {
             .map_err(db_error)?
             .rows_affected();
         if changed != 1 {
-            return Err(CoreError::Unauthorized);
+            return Err(CoreError::Busy);
         }
         Ok(())
     }

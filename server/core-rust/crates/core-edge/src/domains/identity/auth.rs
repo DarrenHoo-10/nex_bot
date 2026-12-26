@@ -133,7 +133,7 @@ impl Gateway {
                 let verified = self.provider.status(&upstream).await;
                 let user = match verified {
                     Ok(u) if u.subject == upstream.subject => u,
-                    Ok(_) | Err(CoreError::Identity { status: 401, .. }) => {
+                    Err(CoreError::Identity { status: 401, .. }) => {
                         let mut tx = self.write(call).await?;
                         tx.lock_owner().await?;
                         if tx.primary(None, Some(&s.session)).await?.is_some() {
@@ -142,7 +142,7 @@ impl Gateway {
                         }
                         return Err(CoreError::Unauthorized);
                     }
-                    Err(e) => return Err(e),
+                    _ => return Err(CoreError::Busy),
                 };
                 let mut tx = self.write(call).await?;
                 tx.checked_session(&s.session, user.is_internal).await?;
@@ -325,22 +325,23 @@ impl http::RequestAuth for InternalAuth {
                 || h.contains_key("authorization")
                 || h.contains_key("cookie")
             {
-                return Err(CoreError::Unauthorized);
+                return Err(CoreError::Busy);
             }
             let one = |name: &str| {
                 let mut all = h.get_all(name).iter();
                 let s = all
                     .next()
                     .and_then(|v| v.to_str().ok())
-                    .ok_or(CoreError::Unauthorized)?;
+                    .ok_or(CoreError::Busy)?;
                 if all.next().is_some() {
-                    return Err(CoreError::Unauthorized);
+                    return Err(CoreError::Busy);
                 }
                 Ok(s)
             };
             let proof = Proof::decode(one(ENVELOPE)?, one(SIGNATURE)?)?;
             self.check(proof.signed(), p.method.as_str(), route, call)
                 .await
+                .map_err(private_failure)
         })
     }
 }
@@ -368,10 +369,15 @@ impl GrantVerifier for InternalAuth {
         let live = tx
             .primary(None, Some(&session))
             .await?
-            .ok_or(CoreError::Unauthorized)?;
-        g.bindings.protection.check(&live.digest)?;
+            .ok_or_else(expired)?;
+        g.bindings
+            .protection
+            .check(&live.digest)
+            .map_err(confirmed_failure)?;
         tx.commit().await?;
-        g.verify_user(live, false, call).await?;
+        g.verify_user(live, false, call)
+            .await
+            .map_err(confirmed_failure)?;
         Ok(v.grant(
             dest,
             Principal::User("local-owner".into()),

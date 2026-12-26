@@ -86,7 +86,11 @@ impl Security {
             || public && (host == self.public_host || self.proxy.is_some());
         if forwarded {
             let ip = self.proxy.filter(|_| local).and_then(|name| {
-                let value = headers.get_all(name).iter().next_back()?.to_str().ok()?;
+                let mut values = headers.get_all(name).iter();
+                let value = values.next_back()?.to_str().ok()?;
+                if name != "x-forwarded-for" && values.next().is_some() {
+                    return None;
+                }
                 let value = if name == "x-forwarded-for" {
                     value.rsplit(',').next()?
                 } else {
@@ -145,9 +149,8 @@ async fn apply(policy: Option<Arc<Security>>, mut req: Request, next: Next) -> R
     };
     let path = req.uri().path();
     let scan = path.starts_with("/feishu/s/");
-    let callback = path == "/api/auth/callback";
+    let content = Content::classify(path);
     let entry = matches!(path, "/" | "/index.html" | "/personal.html");
-    let preview = path == "/html-preview.html";
     let ws = h.contains_key(header::UPGRADE);
     let check_origin =
         ws || (!matches!(*req.method(), Method::GET | Method::HEAD) && path != "/health" && !scan);
@@ -201,25 +204,142 @@ async fn apply(policy: Option<Arc<Security>>, mut req: Request, next: Next) -> R
             .insert(header::CONTENT_LENGTH, data.len().into());
         r = Response::from_parts(parts, Body::from(data));
     }
-    let h = r.headers_mut();
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    h.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static(if entry { "same-origin" } else { "no-referrer" }),
-    );
-    if !scan && (!(callback || preview) || !h.contains_key(header::CONTENT_SECURITY_POLICY)) {
-        h.insert(header::CONTENT_SECURITY_POLICY, policy.policy.clone());
+    if content.requires_sandbox(&r) && !opaque_sandbox(r.headers()) {
+        // Drop the body before the first frame is sent, even for 206/HEAD.
+        r = rejected();
     }
+    let h = r.headers_mut();
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    h.entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static(if entry {
+            "same-origin"
+        } else {
+            "no-referrer"
+        }));
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| policy.policy.clone());
     r
+}
+
+#[derive(Clone, Copy)]
+enum Content {
+    Preview,
+    Proxied,
+    Trusted,
+}
+impl Content {
+    fn classify(path: &str) -> Self {
+        match path {
+            "/html-preview.html" | "/api/cli-agents/file/raw" | "/api/preview/raw" => Self::Preview,
+            p if p.starts_with("/api/cli-agents/site/") => Self::Preview,
+            "/api/auth/callback"
+            | "/api/connectors/oauth/google/callback"
+            | "/api/connectors/oauth/github/callback" => Self::Trusted,
+            p if p.starts_with("/api/") => Self::Proxied,
+            _ => Self::Trusted,
+        }
+    }
+    fn requires_sandbox(self, r: &Response) -> bool {
+        if matches!(self, Self::Trusted) {
+            return false;
+        }
+        if matches!(self, Self::Preview) && r.status().is_success() {
+            return true;
+        }
+        // Catch future API endpoints that expose active content, even if
+        // someone omitted the explicit preview classification.
+        r.headers().get_all(header::CONTENT_TYPE).iter().any(|v| {
+            let Ok(mime) = v.to_str() else { return true };
+            let kind = mime
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            matches!(
+                kind.as_str(),
+                "text/html"
+                    | "application/xml"
+                    | "text/xml"
+                    | "image/svg+xml"
+                    | "application/xhtml+xml"
+                    | "application/pdf"
+            ) || kind.ends_with("+xml")
+        })
+    }
+}
+fn opaque_sandbox(h: &HeaderMap) -> bool {
+    h.get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|p| p.split(','))
+        .any(|policy| {
+            // User agents honor the first instance of a repeated directive.
+            policy
+                .split(';')
+                .find_map(|d| {
+                    let mut words = d.split_ascii_whitespace();
+                    if !words.next()?.eq_ignore_ascii_case("sandbox") {
+                        return None;
+                    }
+                    Some(!words.any(|s| s.eq_ignore_ascii_case("allow-same-origin")))
+                })
+                .unwrap_or(false)
+        })
 }
 #[derive(Clone)]
 pub(crate) struct LocalJson;
 
+/// Public TCP listener for the composition root. The paired private
+/// listener handles termination signals and cancels the shared token.
+pub async fn serve_public(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> std::io::Result<()> {
+    let serving = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+    .into_future();
+    tokio::pin!(serving);
+    tokio::select! {
+        result=&mut serving=>result,
+        _=shutdown.cancelled()=>tokio::time::timeout(std::time::Duration::from_secs(15),serving).await.unwrap_or(Ok(()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn public_listener_attaches_the_trusted_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let router = Router::new().fallback(|| async { "missing" }).route(
+            "/addr",
+            axum::routing::get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move {
+                addr.ip().to_string()
+            }),
+        );
+        let server = tokio::spawn(serve_public(listener, router, shutdown.clone()));
+        let ip = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/addr"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(ip, "127.0.0.1");
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+    }
     use super::*;
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
@@ -241,6 +361,14 @@ mod tests {
         assert!(!peer.loopback && peer.ip == Some("192.0.2.1".parse().unwrap()));
         let client = Some("192.0.2.2".parse().unwrap());
         assert_eq!(security.peer(&headers, client, "example.org").ip, client);
+        for name in ["cf-connecting-ip", "x-real-ip"] {
+            let sec = Security::new("https://example.org", &[], Some(name), None).unwrap();
+            let mut dup = HeaderMap::new();
+            dup.append(name, "192.0.2.33".parse().unwrap());
+            assert!(sec.peer(&dup, local, "example.org").ip.is_some());
+            dup.append(name, "192.0.2.44".parse().unwrap());
+            assert!(sec.peer(&dup, local, "example.org").ip.is_none());
+        }
         let state = http::AppState::locked(CancellationToken::new()).with_service(security);
         let app = layer(
             Router::new().fallback(|| async { reply(200, json!({"example":"x".repeat(2000)})) }),

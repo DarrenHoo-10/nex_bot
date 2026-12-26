@@ -148,7 +148,7 @@ impl Key {
         epoch: u64,
         path: &str,
     ) -> Result<()> {
-        hmac::verify(&self.0, signed.raw, signed.signature).map_err(|_| CoreError::Unauthorized)?;
+        hmac::verify(&self.0, signed.raw, signed.signature).map_err(|_| CoreError::Busy)?;
         if env.target != target.target
             || env.wid != target.wid
             || env.cut_epoch != epoch
@@ -156,7 +156,7 @@ impl Key {
             || env.deadline > now() + TTL + 2_000
             || !matches!(env.nonce.split_once('.'),Some((salt,d)) if salt.split('~').next().is_some_and(|s|s.len()==43) && d==hash(path))
         {
-            return Err(CoreError::Unauthorized);
+            return Err(CoreError::Busy);
         }
         Ok(())
     }
@@ -171,11 +171,11 @@ impl Proof {
     }
     pub fn decode(raw: &str, signature: &str) -> Result<Self> {
         if raw.len() > 8192 || signature.len() != 43 {
-            return Err(CoreError::Unauthorized);
+            return Err(CoreError::Busy);
         }
         Ok(Self {
-            raw: URL.decode(raw).map_err(|_| CoreError::Unauthorized)?,
-            signature: URL.decode(signature).map_err(|_| CoreError::Unauthorized)?,
+            raw: URL.decode(raw).map_err(|_| CoreError::Busy)?,
+            signature: URL.decode(signature).map_err(|_| CoreError::Busy)?,
         })
     }
     pub fn signed(&self) -> SignedEnvelope<'_> {
