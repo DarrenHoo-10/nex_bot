@@ -19,6 +19,7 @@ export const CLI_TEAM_DISPATCH_MODES: readonly CliTeamDispatchMode[] = ["prompt"
 
 export const CLI_TEAM_COMMANDS = [
   "devices",
+  "wake",
   "agents",
   "models",
   "start",
@@ -1056,7 +1057,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         cwdArg = value;
       } else if (name === "device") {
-        if ((sub !== "start" && sub !== "agents" && sub !== "models") || deviceArg !== undefined) return null;
+        if ((sub !== "start" && sub !== "agents" && sub !== "models" && sub !== "wake") || deviceArg !== undefined) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || !value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         deviceArg = value;

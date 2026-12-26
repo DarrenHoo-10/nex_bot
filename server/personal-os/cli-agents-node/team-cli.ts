@@ -93,6 +93,7 @@ export interface TeamGuardPaths {
 export const NEX_MCP_TOOL_NAMES = [
   "nex_agents",
   "nex_devices",
+  "nex_wake",
   "nex_models",
   "nex_start",
   "nex_status",
@@ -147,7 +148,7 @@ export const NEX_MCP_TOOL_NAMES = [
 export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
   const guard =
-    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线电脑再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），自动审查用 `--review <agent>`，手动多轮评审优先用 `nex send <工人名>` 复用已有工人。";
+    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线/休眠电脑（休眠云电脑可用 `nex wake <设备>` 唤醒或直接 `nex start --device` 按需唤醒），再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），自动审查用 `--review <agent>`，手动多轮评审优先用 `nex send <工人名>` 复用已有工人。";
   if (mode === "auto") {
     return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
   }
@@ -575,12 +576,14 @@ import { StringDecoder } from "node:string_decoder";
 
 const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
-const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done"]);
 const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const HOOK_STDIN_LIMIT = 256 * 1024;
 const HOOK_PROMPT_TIMEOUT_MS = 2800;
 const TIMEOUT_MS = 65_000;
+const WAKE_TIMEOUT_MS = 80_000;
+const CROSS_DEVICE_START_TIMEOUT_MS = 125_000;
 const TEAM_STAGEABLE_TIMEOUT_MS = 70_000;
 const TEAM_STAGEABLE_COMMANDS = new Set(["report", "ask", "escalate", "note", "reply", "send"]);
 const SECRET_WAIT_TIMEOUT_MS = 560_000;
@@ -742,9 +745,9 @@ class StreamMasker {
 function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
-    "可用设备:   nex devices",
-    "主会话命令: devices | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
-    "跨设备派发: 先用 nex devices 查看在线电脑与设备 ID，再加 --device <设备名或ID> --cwd <目标目录>（目标电脑上的绝对路径或带引号的 ~/ 路径）。",
+    "可用设备:   nex devices | nex wake <设备名或ID>",
+    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
+    "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
     "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
@@ -857,7 +860,7 @@ function parseCliArgs(argv) {
         (positional[0] === "report" && name === "verdict") ||
         (["decide", "report"].includes(positional[0]) && name === "assignment") ||
         (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in" || name === "account")) ||
-        ((positional[0] === "agents" || positional[0] === "models") && name === "device") ||
+        ((positional[0] === "agents" || positional[0] === "models" || positional[0] === "wake") && name === "device") ||
         (positional[0] === "models" && name === "account");
       if (valueFlags.has(name) || target) {
         if ((target || name === "in") && flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
@@ -879,6 +882,15 @@ function buildPayload(command, positional, flags) {
   const args = {};
   if (command === "devices") {
     if (positional.length || Object.keys(flags).length) throw new Error("用法: nex devices [--json]");
+    return args;
+  }
+  if (command === "wake") {
+    if (positional.length > 1 || (positional.length === 1 && flags.device !== undefined) || Object.keys(flags).some((key) => key !== "device")) {
+      throw new Error("用法: nex wake <设备名或ID> [--json]");
+    }
+    const dev = flags.device ?? positional[0];
+    if (!dev) throw new Error("用法: nex wake <设备名或ID> [--json]");
+    args.device = dev;
     return args;
   }
   if (command === "agents") {
@@ -1147,7 +1159,16 @@ async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS,
   const payload = { v: 1, kind, token, requestId, command, args, ...(caller ? { caller } : {}) };
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
   const isStageableTeam = kind === "team" && !nativeMode && TEAM_STAGEABLE_COMMANDS.has(command) && !(command === "send" && args && (args.mode === "steer" || args.steer === true));
-  const defaultTimeoutMs = timeoutMs === TIMEOUT_MS && isStageableTeam ? TEAM_STAGEABLE_TIMEOUT_MS : timeoutMs;
+  const isCrossDeviceStart = kind === "team" && command === "start" && args && (args.device !== undefined || (typeof args.in === "string" && args.in !== "here" && args.in !== "worktree"));
+  const defaultTimeoutMs = timeoutMs !== TIMEOUT_MS
+    ? timeoutMs
+    : kind === "team" && command === "wake"
+      ? WAKE_TIMEOUT_MS
+      : isCrossDeviceStart
+        ? CROSS_DEVICE_START_TIMEOUT_MS
+        : isStageableTeam
+          ? TEAM_STAGEABLE_TIMEOUT_MS
+          : timeoutMs;
   const effectiveTimeoutMs = !(options && options.hookCaller) && Number(process.env.NEX_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.NEX_REQUEST_TIMEOUT_MS) : defaultTimeoutMs;
   const maxRetries = typeof options?.maxRetries === "number" ? Math.max(0, Math.min(options.maxRetries, PRE_WRITE_BACKOFF_MS.length)) : PRE_WRITE_BACKOFF_MS.length;
   const deadline = Date.now() + effectiveTimeoutMs;
@@ -2035,6 +2056,8 @@ import http from "node:http";
 import net from "node:net";
 
 const TIMEOUT_MS = 65_000;
+const WAKE_TIMEOUT_MS = 80_000;
+const CROSS_DEVICE_START_TIMEOUT_MS = 125_000;
 const TEAM_STAGEABLE_TIMEOUT_MS = 70_000;
 const TEAM_STAGEABLE_COMMANDS = new Set(["report", "ask", "escalate", "note", "reply", "send"]);
 const REPLY_LIMIT = 2 * 1024 * 1024;
@@ -2042,6 +2065,7 @@ const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
 const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
 const NATIVE_LEAD_TOOL_NAMES = new Set([
   "nex_devices",
+  "nex_wake",
   "nex_guide",
   "nex_agents",
   "nex_models",
@@ -2133,8 +2157,19 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_devices", command: "devices", description: "查看同账号下在线的 NexAgent 电脑、设备 ID、平台与可派发工人的运行工具。",
+    name: "nex_devices", command: "devices", description: "查看同账号下在线及休眠（可唤醒）的 NexAgent 电脑、设备 ID、平台、状态与可用运行工具（只读，不触发唤醒）。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "nex_wake", command: "wake", description: "按需唤醒处于休眠状态的云电脑（如 Grok Bot 云电脑）并等待其上线就绪（仅主会话可用；已在线时直接返回不重复消耗额度）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        device: { type: "string", description: "目标电脑的设备 ID 或唯一名称（先通过 nex_devices 查看）" },
+      },
+      required: ["device"],
+      additionalProperties: false,
+    },
   },
   { name: "nex_status", command: "status", description: "查看当前协作及所有工人状态。", inputSchema: { type: "object", properties: {} } },
   { name: "nex_inbox", command: "inbox", description: "读取未读协作消息并标记已读。", inputSchema: { type: "object", properties: {} } },
@@ -2713,7 +2748,16 @@ async function invokeTool(tool, rawArgs, meta = null) {
   }
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
   const isStageableTeam = kind === "team" && !caller && TEAM_STAGEABLE_COMMANDS.has(wireCommand) && !(wireCommand === "send" && args && (args.mode === "steer" || args.steer === true));
-  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : isStageableTeam ? TEAM_STAGEABLE_TIMEOUT_MS : TIMEOUT_MS;
+  const isCrossDeviceStart = kind === "team" && wireCommand === "start" && args && (args.device !== undefined || (typeof args.in === "string" && args.in !== "here" && args.in !== "worktree"));
+  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (wireCommand === "delete" || wireCommand === "forget"))
+    ? 560_000
+    : kind === "team" && wireCommand === "wake"
+      ? WAKE_TIMEOUT_MS
+      : isCrossDeviceStart
+        ? CROSS_DEVICE_START_TIMEOUT_MS
+        : isStageableTeam
+          ? TEAM_STAGEABLE_TIMEOUT_MS
+          : TIMEOUT_MS;
   const requestId = randomUUID();
   const payload = { v: 1, kind, token, requestId, command: wireCommand, args, ...(caller ? { caller } : {}) };
   const deadline = Date.now() + timeoutMs;

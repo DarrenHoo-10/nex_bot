@@ -3440,7 +3440,7 @@ export class CliAgentBridge {
       const nativeGate = this.gateCrossDeviceReady(command, "native", requestId);
       if (nativeGate) return Promise.resolve(nativeGate);
     }
-    if ((command === "start" || command === "agents" || command === "models") && args.device !== undefined) {
+    if (command === "wake" || ((command === "start" || command === "agents" || command === "models") && args.device !== undefined)) {
       const deviceGate = this.gateCrossDeviceReady(command, "device", requestId);
       if (deviceGate) return Promise.resolve(deviceGate);
     }
@@ -3470,7 +3470,13 @@ export class CliAgentBridge {
     }
 
     const stageable = isOfflineStageableTeamCommand(command, args, { native });
-    const timeoutMs = Math.max(50, this.options.teamCallTimeoutMs ?? DEFAULT_TEAM_CALL_TIMEOUT_MS);
+    const defaultTimeoutMs =
+      command === "wake"
+        ? 75_000
+        : command === "start" && (args.device !== undefined || (typeof args.in === "string" && args.in !== "here" && args.in !== "worktree"))
+          ? 120_000
+          : DEFAULT_TEAM_CALL_TIMEOUT_MS;
+    const timeoutMs = Math.max(50, this.options.teamCallTimeoutMs ?? defaultTimeoutMs);
     const now = this.now();
     const deadlineAt = now + timeoutMs;
     const canTransmitNow = this.link_ !== null && this.syncedForRound;

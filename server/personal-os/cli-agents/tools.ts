@@ -194,7 +194,14 @@ export function cliToolExecutor(
         const allDefaults = defaults?.get();
         const activeDefaults = allDefaults && resolveDispatchConfig(allDefaults, botId);
         return {
-          devices: devices.filter((device) => !only || device.id === only).map((device) => ({ id: device.id, name: device.name, online: device.online, engines: device.cliAgents?.engines ?? [] })),
+          devices: devices.filter((device) => !only || device.id === only).map((device) => ({
+            id: device.id,
+            name: device.name,
+            online: device.online,
+            status: device.online ? "online" : device.wakeable ? "sleeping" : "offline",
+            ...(device.wakeable ? { wakeable: true } : {}),
+            engines: device.cliAgents?.engines ?? [],
+          })),
           ...(activeDefaults && !isDispatchConfigEmpty(activeDefaults) ? { defaults: activeDefaults } : {}),
           sessions: entries.slice(0, LIST_MAX).map(({ session, dispatch }) => ({
             key: session.key, deviceId: session.deviceId, engine: session.engine, title: cut(session.title, 120).text, cwd: session.cwd,
@@ -246,16 +253,19 @@ export function cliToolExecutor(
           }
           const engine = cand.engine;
           const deviceId = cand.deviceId;
-          if (args.team === true) checkTeam(deviceId, engine);
-          if (cand.effort && !isCliEffort(engine, cand.effort)) {
-            reasons.push(`${engine} 不支持思考强度：${cand.effort}`);
-            continue;
-          }
           const device = knownDevices.find((entry) => entry.id === deviceId);
           if (device && device.online === false && !device.wakeable) {
             reasons.push(`${device.name || deviceId} 当前离线`);
             continue;
           }
+          if (cand.effort && !isCliEffort(engine, cand.effort)) {
+            reasons.push(`${engine} 不支持思考强度：${cand.effort}`);
+            continue;
+          }
+          if (args.team === true && device && device.online === false && device.wakeable) {
+            await hub.ensureAwake(deviceId, "start");
+          }
+          if (args.team === true) checkTeam(deviceId, engine);
           const supported = device?.cliAgents?.engines;
           if (supported && !supported.includes(engine)) {
             reasons.push(`${device?.name || deviceId} 未安装 ${engine}（已支持：${supported.length ? supported.join(" / ") : "无"}）`);
@@ -525,6 +535,9 @@ export function cliToolExecutor(
         const checkLead = () => {
           if (workers) checkTeam(deviceId, engine, workers, key);
         };
+        if (workers && !hub.isDeviceOnline(deviceId) && hub.isWakeable(deviceId)) {
+          await hub.ensureAwake(deviceId, "send");
+        }
         checkLead();
         assertCanSend();
         const body = String(args.text);

@@ -835,7 +835,20 @@ export class DeviceGateway {
       const ws = this.sockets.get(String(device.id));
       const phone = device.platform === "android";
       const online = ws?.readyState === WebSocket.OPEN && (!phone || this.connectionSupported.get(ws)?.has("device.phone") === true);
-      return { id: device.id, name: device.name, platform: device.platform, role: device.id === this.hostDeviceId ? "core" : "node", online, identity: scope.identity ?? null, supported: scope.identity?.supported ?? [], granted: { info: scope.info === true, read: scope.read === true, exec: scope.exec === true, computer: scope.computer === true, ...(phone ? { phone: online && scope.phone === true } : {}) } };
+      const wake = !phone ? this.wakeInfo?.(String(device.id)) : undefined;
+      const status = online ? "online" : wake?.wakeable ? "sleeping" : "offline";
+      return {
+        id: device.id,
+        name: device.name,
+        platform: device.platform,
+        role: device.id === this.hostDeviceId ? "core" : "node",
+        online,
+        status,
+        ...(wake ? { wakeable: wake.wakeable, wakeState: wake.wakeState, ...(wake.wakeError ? { wakeError: wake.wakeError } : {}) } : {}),
+        identity: scope.identity ?? null,
+        supported: scope.identity?.supported ?? [],
+        granted: { info: scope.info === true, read: scope.read === true, exec: scope.exec === true, computer: scope.computer === true, ...(phone ? { phone: online && scope.phone === true } : {}) },
+      };
     });
   }
   /** The owner registers `handleUpgrade` on the HTTP server (upgrade.ts), because /dcp/v1/connect and the Agent mode stream share the event. */

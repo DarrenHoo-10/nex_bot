@@ -369,8 +369,17 @@ const MCP_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: "nex_devices_list",
-    description: "List the user's bound devices (Windows, Mac, Linux, Android) and their online/wakeable status.",
+    description: "List the user's bound devices (Windows, Mac, Linux, Android) and their status (online, sleeping, offline) and wakeable info.",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nex_device_wake",
+    description: "Wake a sleeping wakeable cloud computer (e.g. Grok Bot cloud computer) and wait up to 60s for it to come online.",
+    inputSchema: {
+      type: "object",
+      properties: { deviceId: { type: "string" } },
+      required: ["deviceId"],
+    },
   },
   {
     name: "nex_cli_sessions",
@@ -1071,16 +1080,33 @@ export class ExternalBotEcosystem {
       devices: rows.map((row) => {
         const id = String(row.id);
         const live = byId.get(id);
+        const online = this.gateway.isDeviceOnline(id) || Boolean(live?.online);
+        const wakeable = Boolean(live?.wakeable);
         return {
           id,
           name: live?.name ?? String(row.name),
           platform: String(row.platform),
-          online: this.gateway.isDeviceOnline(id) || Boolean(live?.online),
-          wakeable: Boolean(live?.wakeable),
+          online,
+          status: online ? "online" : wakeable ? "sleeping" : "offline",
+          wakeable,
           engines: live?.cliAgents?.engines ?? [],
         };
       }),
     };
+  }
+
+  async wakeDevice(deviceId: string) {
+    const id = text(deviceId, 100);
+    const exists = this.store.get(
+      "SELECT id FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='bound'",
+      id,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!exists) throw new IdentityError(404, "找不到对应的已绑定设备");
+    const result = await this.externalBots.wakeDevice(id, { waitOnlineMs: 60_000 });
+    const status = result.online ? "online" : this.externalBots.deviceWakeInfo(id)?.wakeable ? "sleeping" : "offline";
+    return { deviceId: id, ...result, status };
   }
 
   listCliSessions(deviceId?: string) {
@@ -1094,6 +1120,7 @@ export class ExternalBotEcosystem {
         id: d.id,
         name: d.name,
         online: d.online,
+        status: d.online ? "online" : d.wakeable ? "sleeping" : "offline",
         wakeable: Boolean(d.wakeable),
         engines: d.cliAgents?.engines ?? [],
       })),
@@ -1440,6 +1467,8 @@ export class ExternalBotEcosystem {
       }
       case "nex_devices_list":
         return this.listDevices();
+      case "nex_device_wake":
+        return this.wakeDevice(text(args.deviceId, 100));
       case "nex_cli_sessions":
         return this.listCliSessions(typeof args.deviceId === "string" ? args.deviceId : undefined);
       case "nex_cli_read":

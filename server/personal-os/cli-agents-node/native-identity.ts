@@ -22,6 +22,7 @@ export type NativeCallerSource = (typeof NATIVE_CALLER_SOURCES)[number];
  * (`secret`, `todo`, `kb`, `memory`, `linux`) are intentionally excluded. */
 export const NATIVE_PUBLIC_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "devices",
+  "wake",
   "guide",
   "agents",
   "models",
