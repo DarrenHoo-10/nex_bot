@@ -111,7 +111,7 @@ pub enum Action {
 impl Action {
     pub fn check(self, owner: bool) -> Result<()> {
         use Action::*;
-        if owner || matches!(self, Config | Retired) {
+        if owner || matches!(self, Retired) {
             return Ok(());
         }
         Err(error(

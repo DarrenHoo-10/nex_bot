@@ -45,7 +45,7 @@ impl PgWrite {
             };
             let enc = out["encrypted"].as_str().ok_or(CoreError::UnknownEffect)?;
             let body = svc.key.decrypt(enc)?;
-            let data: Value = serde_json::from_slice(&body).map_err(|_| CoreError::Internal)?;
+            let data: Value = serde_json::from_str(&body).map_err(|_| CoreError::Internal)?;
             return Ok(Answer::Done(
                 json!({"text":data.to_string(),"structured":data,"isError":false}),
             ));

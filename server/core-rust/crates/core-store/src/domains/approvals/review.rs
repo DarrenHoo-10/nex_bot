@@ -27,7 +27,7 @@ impl<M: Send> PgTx<M> {
             .bind(self.context().wid()).fetch_optional(self.connection()).await.map_err(db_error)?
             .unwrap_or_else(||json!({"enabled":false,"version":0,"selection":null}));
         settings["script"] = if let Some(cipher) = settings["script"].as_str() {
-            json!(std::str::from_utf8(&key.decrypt(cipher)?).map_err(|_| CoreError::Internal)?)
+            json!(key.decrypt(cipher)?.as_str())
         } else {
             json!("")
         };
@@ -44,8 +44,8 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)?;
         rows.into_iter()
             .map(|(id, body)| {
-                let mut value: Value = serde_json::from_slice(&key.decrypt(&body)?)
-                    .map_err(|_| CoreError::Internal)?;
+                let mut value: Value =
+                    serde_json::from_str(&key.decrypt(&body)?).map_err(|_| CoreError::Internal)?;
                 if !value.is_object() {
                     return Err(CoreError::Internal);
                 }
@@ -71,7 +71,7 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)?;
         let Some(cipher) = row else { return Ok(None) };
         let v: Value =
-            serde_json::from_slice(&key.decrypt(&cipher)?).map_err(|_| CoreError::Internal)?;
+            serde_json::from_str(&key.decrypt(&cipher)?).map_err(|_| CoreError::Internal)?;
         Ok(v["reason"]
             .as_str()
             .filter(|_| v["decision"] == "ask")
@@ -84,19 +84,9 @@ fn fingerprint(r: &Review, m: &Model) -> Result<RequestHash> {
     ))
 }
 impl PgWrite {
-    // Protect settings version zero, the 12-item cap and per-workspace history trimming together.
-    async fn auto_lock(&mut self) -> Result<()> {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('approval:'||$1::uuid::text,0))",
-        )
-        .bind(self.context().wid())
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        Ok(())
-    }
+    // The workflow lock also serializes settings version zero, review admission and history trimming.
     pub async fn save_approval_config(&mut self, auto: &Auto<'_>, input: &Value) -> Result<Value> {
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let prior = self.approval_config(auto.key).await?;
         validate_settings(input, &prior)?;
         let selection = &input["selection"];
@@ -130,7 +120,7 @@ impl PgWrite {
                 .map_err(db_error)?;
         } else {
             sqlx::query("INSERT INTO app.auto_approval_scripts VALUES($1,$2) ON CONFLICT(wid) DO UPDATE SET script=excluded.script")
-                .bind(wid).bind(auto.key.encrypt(script.as_bytes())?).execute(self.connection()).await.map_err(db_error)?;
+                .bind(wid).bind(auto.key.encrypt(script)?).execute(self.connection()).await.map_err(db_error)?;
         }
         sqlx::query("UPDATE app.approval_reviews SET deadline=0 WHERE wid=$1")
             .bind(wid)
@@ -164,7 +154,7 @@ impl PgWrite {
         let masks = self.vault_masks(key).await?;
         let body = json!({"decision":result.decision,"reason":result.reason,"source":r.source,"tool":excerpt(&r.tool,120,&masks),
             "summary":excerpt(&r.summary,360,&masks),"model":model,"version":version,"createdAt":start,"elapsedMs":now.saturating_sub(start).max(0)});
-        let cipher = key.encrypt(body.to_string().as_bytes())?;
+        let cipher = key.encrypt_json(&body)?;
         sqlx::query(
             "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)
             VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,source,request_id) DO NOTHING",
@@ -191,7 +181,7 @@ impl PgWrite {
 
     /// Called in the original card transaction. Owner means other automatic reviewers must stand down.
     pub async fn queue_review(&mut self, auto: &Auto<'_>, r: &Review) -> Result<Gate> {
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let config = self.approval_config(auto.key).await?;
         if config["enabled"] != true {
             return Ok(Gate::Pass);
@@ -277,7 +267,7 @@ impl PgWrite {
         Ok(Gate::Review)
     }
     pub async fn recover_reviews(&mut self, restart: bool) -> Result<()> {
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let now = self.approval_now().await?;
         self.recover_effects().await?;
@@ -344,7 +334,7 @@ impl PgWrite {
         if attempt.kind != REVIEW {
             return Err(CoreError::Invalid);
         }
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         self.sending_for(attempt, Duration::from_secs(15)).await?;
         let id = &attempt.payload_ref;
         if let Some((r, m, config, start, deadline)) = self.live_review(auto, id).await? {
@@ -407,7 +397,7 @@ impl PgWrite {
         if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
             return Err(CoreError::Conflict);
         }
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         self.finish(attempt, Outcome::Unknown).await?;
         let now = self.approval_now().await?;
         sqlx::query("UPDATE app.auto_approval_usage SET status='unknown',finished_at=$3 WHERE wid=$1 AND id=$2 AND status='running'")
@@ -433,7 +423,7 @@ impl PgWrite {
         if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
             return Err(CoreError::Conflict);
         }
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let now = self.approval_now().await?;
         let id = &attempt.payload_ref;
         self.finish(

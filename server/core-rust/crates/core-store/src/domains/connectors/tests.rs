@@ -235,6 +235,8 @@ async fn oauth_consume_refresh_race_and_revocation() {
             let mut due = tx.claim_due(WORK, 5).await.expect("due");
             assert_eq!(due.len(), 1);
             let a = due.remove(0);
+            tx.commit().await.expect("claim committed");
+            let mut tx = store.write(&worker, &f).await.expect("start");
             let task = tx
                 .start_connector(&svc, &a)
                 .await
@@ -406,6 +408,8 @@ async fn hook_poll_delivery_once_after_takeover() {
         let mut attempts = tx.claim_due(WORK, 5).await.expect("due");
         assert_eq!(attempts.len(), 1);
         let attempt = attempts.remove(0);
+        tx.commit().await.expect("claim committed");
+        let mut tx = store.write(&worker, &f).await.expect("start");
         let task = tx
             .start_connector(&svc, &attempt)
             .await
@@ -432,12 +436,16 @@ async fn hook_poll_delivery_once_after_takeover() {
         y.expect("hook");
         webhook().await.expect("replay");
         assert_eq!(mock.0.load(Ordering::SeqCst), 1);
-        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        let mut tx = store.read(&ctx).await.expect("history snapshot");
         let rows = tx
             .monitor_history(get(&c, "id").expect("connector"), mid)
             .await
             .expect("history");
         assert_eq!(rows.len(), 2);
+        assert!(tx.monitor_history("different", mid).await.is_err());
+        assert!(tx.monitor_history("different", "missing").await.is_err());
+        drop(tx);
+        let mut tx = store.write(&ctx, &f).await.expect("delete");
         tx.connector_command(&svc, "delete", &c)
             .await
             .expect("delete");
@@ -514,6 +522,8 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
             }
             let mut tx = store.write(&worker, &fence).await.expect("sender");
             let a = tx.claim_due(WORK, 1).await.expect("due").remove(0);
+            tx.commit().await.expect("claim committed");
+            let mut tx = store.write(&worker, &fence).await.expect("start");
             let t = tx
                 .start_connector(&svc, &a)
                 .await
@@ -532,9 +542,8 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 .expect("late ignored");
             tx.commit().await.expect("closed");
         }
-        let mut tx = store.write(&ctx, &fence).await.expect("tx");
+        let mut tx = store.read(&ctx).await.expect("snapshot");
         assert!(tx.connectors().await.expect("list").is_empty());
-        tx.commit().await.expect("done");
     }
     isolated(scenario).await
 }

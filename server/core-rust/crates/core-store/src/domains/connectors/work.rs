@@ -52,7 +52,7 @@ impl PgWrite {
             session.map(|s| s.id.clone()),
             session.map(|s| s.version as i64),
         );
-        let material = svc.key.encrypt(w.args.to_string().as_bytes())?;
+        let material = svc.key.encrypt_json(w.args)?;
         sqlx::query("INSERT INTO app.connector_work(wid,id,operation,provider,target,version,stamp,material,created_at,session_id,session_version,request_hash)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
  .bind(wid).bind(&ticket).bind(w.op).bind(w.provider).bind(w.target).bind(w.version).bind(w.stamp).bind(material).bind(now).bind(sid).bind(sv).bind(sha(&w.args.to_string())).execute(self.connection()).await.map_err(db_error)?;
@@ -157,7 +157,7 @@ impl PgWrite {
             };
         }
         if op == "mail" {
-            let args: Value = serde_json::from_slice(&svc.key.decrypt(get(r, "material")?)?)
+            let args: Value = serde_json::from_str(&svc.key.decrypt(get(r, "material")?)?)
                 .map_err(|_| CoreError::Internal)?;
             if !self.mail_active(get(&args, "task")?).await? {
                 return Ok(false);
@@ -166,7 +166,7 @@ impl PgWrite {
         let (cid, version) = if op == "scan" {
             let active:Option<String>=sqlx::query_scalar("SELECT connector_id FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2 AND enabled=1 AND version=$3").bind(wid).bind(target).bind(num(r,"version")?).fetch_optional(self.connection()).await.map_err(db_error)?;
             let Some(cid) = active else { return Ok(false) };
-            let data: Value = serde_json::from_slice(&svc.key.decrypt(get(r, "material")?)?)
+            let data: Value = serde_json::from_str(&svc.key.decrypt(get(r, "material")?)?)
                 .map_err(|_| CoreError::Internal)?;
             if data["connector"] != cid {
                 return Ok(false);
@@ -208,7 +208,7 @@ impl PgWrite {
                 .await?;
             return Ok(None);
         }
-        let mut args: Value = serde_json::from_slice(&svc.key.decrypt(get(&row, "material")?)?)
+        let mut args: Value = serde_json::from_str(&svc.key.decrypt(get(&row, "material")?)?)
             .map_err(|_| CoreError::Internal)?;
         if !auth(op) && op != "revoke" {
             let id = if op == "scan" {
@@ -263,12 +263,12 @@ impl PgWrite {
         }
         let result = match completion {
             Completion::Value(v) if op == "mail" => {
-                json!({"encrypted":svc.key.encrypt(v.to_string().as_bytes())?})
+                json!({"encrypted":svc.key.encrypt_json(&v)?})
             }
             Completion::Value(v) if auth(op) => self.save_authorization(svc, &r, &v, now).await?,
             Completion::Value(v) if op == "revoke" => v,
             Completion::Value(v) if op == "refresh" => {
-                let enc = svc.key.encrypt(v["credential"].to_string().as_bytes())?;
+                let enc = svc.key.encrypt_json(&v["credential"])?;
                 let n=sqlx::query("UPDATE app.personal_connectors SET credential=$4 WHERE wid=$1 AND id=$2 AND version=$3 AND provider='gmail' AND enabled=1")
  .bind(wid).bind(target).bind(version).bind(enc).execute(self.connection()).await.map_err(db_error)?;
                 if n.rows_affected() != 1 {
@@ -296,7 +296,7 @@ impl PgWrite {
                 }
             }
             Completion::Scan(scan) if op == "scan" => {
-                let data: Value = serde_json::from_slice(&svc.key.decrypt(get(&r, "material")?)?)
+                let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
                     .map_err(|_| CoreError::Internal)?;
                 self.apply_scan(svc, &data["monitor"], scan, now).await?;
                 json!({"ok":true})
@@ -317,7 +317,7 @@ impl PgWrite {
                 } else if op == "test"
                     && p == "gmail"
                     && denied
-                    && serde_json::from_slice::<Value>(&svc.key.decrypt(get(&r, "material")?)?)
+                    && serde_json::from_str::<Value>(&svc.key.decrypt(get(&r, "material")?)?)
                         .map_err(|_| CoreError::Internal)?["refreshed"]
                         != true
                 {
@@ -331,7 +331,7 @@ impl PgWrite {
                     if denied || op == "test" {
                         let (cid, ver) = if op == "scan" {
                             let args: Value =
-                                serde_json::from_slice(&svc.key.decrypt(get(&r, "material")?)?)
+                                serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
                                     .map_err(|_| CoreError::Internal)?;
                             (get(&args, "connector")?.to_string(), num(&args, "version")?)
                         } else {

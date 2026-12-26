@@ -29,6 +29,8 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                // relay_group_wake enters D13 after claiming outbox rows.
+                tx.lock_workflow().await?;
                 let due = tx.claim_due("groups.external", 8).await?;
                 let full = due.len() == 8;
                 if !due.is_empty() {
@@ -49,7 +51,7 @@ pub const JOBS: &[jobs::Job] = &[
         name: WAKE,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
@@ -102,7 +104,11 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| CoreError::Internal)?
             .as_secs() as i64;
-        let signature = net::signature(&key.decrypt(&job.key)?, seconds, job.raw.as_bytes());
+        let signature = net::signature(
+            key.decrypt(&job.key)?.as_bytes(),
+            seconds,
+            job.raw.as_bytes(),
+        );
         store.validate(&run.context, &run.fence).await?;
         timeout(
             Duration::from_secs(10),

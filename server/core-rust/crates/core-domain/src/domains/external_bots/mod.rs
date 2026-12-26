@@ -2,10 +2,7 @@
 use crate::domains::todos::{Pending, invalid, text};
 use crate::{CoreError, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::{
-    digest::{SHA256, digest},
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 pub mod mcp;
 pub mod net;
@@ -94,9 +91,7 @@ pub fn code_hash(v: &Value) -> Option<String> {
         .collect();
     (!normalized.is_empty()).then(|| sha(&normalized))
 }
-pub fn sha(v: &str) -> String {
-    hex(digest(&SHA256, v.as_bytes()).as_ref())
-}
+pub use crate::legacy_digest::hash as sha;
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
