@@ -268,6 +268,59 @@ async fn vault_and_approval_routes_check_owner_and_consume_once() {
         assert_eq!(value["values"]["p"], "fixture-value");
         let replay = send(&app, "POST", &reveal, "owner", json!({}), 409).await;
         assert!(!replay.to_string().contains("fixture-value"));
+        let cross = Request::builder()
+            .method("PATCH")
+            .uri(&detail)
+            .header("authorization", "owner")
+            .header("sec-fetch-site", "cross-site")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .expect("request");
+        assert_eq!(
+            app.clone().oneshot(cross).await.expect("reply").status(),
+            403
+        );
+        send(
+            &app,
+            "PATCH",
+            &detail,
+            "owner",
+            json!({"expectedVersion":1,"scene":"new"}),
+            200,
+        )
+        .await;
+        send(
+            &app,
+            "DELETE",
+            &detail,
+            "owner",
+            json!({"expectedVersion":1}),
+            409,
+        )
+        .await;
+        send(
+            &app,
+            "DELETE",
+            &detail,
+            "owner",
+            json!({"expectedVersion":2}),
+            200,
+        )
+        .await;
+        db.seed(state.store().expect("store"),&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
+            INSERT INTO app.agent_approval_rules VALUES(app.current_wid(),'rule','b','action','target','operation',1,1,1)").await;
+        for (user, status) in [("member", 403), ("owner", 200), ("owner", 400)] {
+            send(
+                &app,
+                "POST",
+                "/api/approvals/revoke",
+                user,
+                json!({"id":"rule","botId":"b"}),
+                status,
+            )
+            .await;
+        }
         let choice = json!({"id":id,"hash":"a".repeat(64),"allow":false});
         for (user, status) in [("member", 403), ("owner", 200), ("owner", 400)] {
             send(&app, "POST", "/api/approvals", user, choice.clone(), status).await;
