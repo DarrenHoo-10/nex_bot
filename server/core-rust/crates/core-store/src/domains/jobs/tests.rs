@@ -1,0 +1,305 @@
+use super::*;
+use crate::{
+    Store, WriteTx,
+    postgres::fixture::{Database, call, isolated},
+};
+use core_domain::{
+    access::{
+        Grant, GrantVerifier, Principal, Session, SignedEnvelope, Verification, WorkspaceContext,
+    },
+    ports::{Authorize, Call},
+};
+use core_wire::{
+    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+    public::RouteId,
+};
+struct Owner(Uuid);
+impl GrantVerifier for Owner {
+    async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+        Ok(req.grant(
+            RouteTarget {
+                wid: self.0,
+                target: Target::Workspace,
+            },
+            Principal::User("local-owner".into()),
+            Default::default(),
+            1,
+            Some(Session {
+                id: "owner".into(),
+                version: 1,
+            }),
+        ))
+    }
+}
+async fn context(wid: Uuid) -> WorkspaceContext {
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid,
+        target: Target::Workspace,
+        route: "POST /fixture".into(),
+        session_id: Some("owner".into()),
+        session_version: Some(1),
+        cut_epoch: 1,
+        request_id: Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "test".into(),
+    })
+    .expect("request");
+    Owner(wid)
+        .check(
+            SignedEnvelope {
+                raw: &raw,
+                signature: b"fixture",
+            },
+            "POST",
+            RouteId("/fixture"),
+            &call(),
+        )
+        .await
+        .expect("authorized")
+}
+const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active'),(app.current_wid(),'c','local-owner','active'),(app.current_wid(),'d','local-owner','active');";
+
+use core_domain::domains::todos::Pending;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[derive(Default)]
+struct Adapter {
+    launches: AtomicUsize,
+    merges: AtomicUsize,
+}
+impl Reader<PgWrite> for Adapter {
+    fn facts<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+    ) -> Pending<'a, Facts> {
+        Box::pin(async { Ok(Facts::default()) })
+    }
+    fn transcript<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Transcript> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn visual<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+    ) -> Pending<'a, Option<(String, Value)>> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+impl Runtime<PgWrite> for Adapter {
+    fn start<'a>(&'a self, tx: &'a mut PgWrite, work: Start<'a>) -> Pending<'a, (String, String)> {
+        Box::pin(async move {
+            let wid = tx.context().wid();
+            let task = format!("t:{}", work.id);
+            sqlx::query("INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES($1,$2,$3,'local-owner','open')")
+       .bind(wid).bind(work.id).bind(work.bot).execute(tx.connection()).await.map_err(db_error)?;
+            sqlx::query("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES($1,$2,$3,'local-owner',$4,'queued',1,100)")
+       .bind(wid).bind(&task).bind(work.bot).bind(work.id).execute(tx.connection()).await.map_err(db_error)?;
+            self.launches.fetch_add(1, Ordering::Relaxed);
+            Ok((work.id.into(), task))
+        })
+    }
+    fn prior_input<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a Input<'a>,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn accept<'a>(&'a self, _: &'a mut PgWrite, _: Input<'a>) -> Pending<'a, String> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn cancel<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str, _: &'a str) -> Pending<'a, ()> {
+        Box::pin(async move {
+            sqlx::query("UPDATE app.tasks SET status='cancelled',ended_at=50 WHERE wid=$1 AND id=$2 AND ended_at IS NULL")
+    .bind(tx.context().wid()).bind(task).execute(tx.connection()).await.map_err(db_error)?;
+            Ok(())
+        })
+    }
+    fn publish<'a>(&'a self, _: &'a mut PgWrite, msg: Message<'a>) -> Pending<'a, String> {
+        Box::pin(async move { Ok(msg.source.into()) })
+    }
+    fn split_card<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        id: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async move { Ok(Some(format!("job-split:{id}"))) })
+    }
+    fn merge<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        source: &'a str,
+        prompt: &'a str,
+        _: Option<&'a str>,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            assert!(source.starts_with("job-split-merge:"));
+            assert!(prompt.contains("没做成") && prompt.contains("做好了"));
+            self.merges.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        })
+    }
+    fn recruit<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a Value,
+        _: &'a str,
+        _: &'a Value,
+        _: &'a str,
+    ) -> Pending<'a, (String, String)> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn active_name<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Option<String>> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn sources<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a [String],
+        _: Option<&'a str>,
+        _: &'a str,
+    ) -> Pending<'a, Sources> {
+        Box::pin(async {
+            Ok(Sources {
+                messages: vec![Source {
+                    id: "m".into(),
+                    seq: 1,
+                    time: "time".into(),
+                    content: "source".into(),
+                    trigger: true,
+                    forwarded: false,
+                }],
+                hint: "".into(),
+            })
+        })
+    }
+    fn context<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
+        Box::pin(async move {
+            Ok(ToolContext {
+                private: true,
+                external: false,
+                topic: None,
+                job: task.starts_with("t:"),
+                session: "s".into(),
+            })
+        })
+    }
+    fn release_leases<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
+        Box::pin(async move {
+            assert!(task.starts_with("t:"));
+            Ok(())
+        })
+    }
+    fn free_resource<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Option<String>> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn auto_detail<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> Pending<'a, String> {
+        Box::pin(async { Ok("detail".into()) })
+    }
+}
+#[tokio::test]
+async fn split_once_settle_partial_failure_recover_archive_restore() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        assert!(db.other.write(&ctx, &fence).await.is_err());
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'main','b','local-owner','open');
+ INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES(app.current_wid(),'origin','b','local-owner','main','succeeded',1,10,2)").await;
+        let key = VaultKey::from_root(&[6; 32], None).expect("key");
+        let p = Adapter::default();
+        let denied = crate::test_support::workspace(db.wid, 1).0;
+        assert!(
+            store
+                .write(&denied, &fence)
+                .await
+                .expect("tx")
+                .job_snapshot(&p)
+                .await
+                .is_err()
+        );
+        let args = json!({"title":"split","parts":[{"title":"a","note":"first"},{"title":"b","note":"second"}]});
+        let split = async || {
+            let mut tx = store.write(&ctx, &fence).await?;
+            let value = tx.split_jobs(&p, "b", "origin", "client", &args).await?;
+            tx.commit().await?;
+            Ok::<_, CoreError>(value)
+        };
+        let (a, b) = tokio::join!(split(), split());
+        let view = a.expect("created");
+        assert_eq!(view, b.expect("replay"));
+        assert_eq!(p.launches.load(Ordering::Relaxed), 2);
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        let first = get(&view["parts"][0], "taskId").expect("task");
+        let second = get(&view["parts"][1], "taskId").expect("task");
+        sqlx::query("UPDATE app.tasks SET status='succeeded',ended_at=10,result_summary='done' WHERE wid=$1 AND id=$2")
+    .bind(db.wid).bind(first).execute(tx.connection()).await.expect("done");
+        tx.recover_jobs(&p, &key).await.expect("partial");
+        assert_eq!(p.merges.load(Ordering::Relaxed), 0);
+        sqlx::query("UPDATE app.tasks SET status='failed',ended_at=11,result_summary='timeout' WHERE wid=$1 AND id=$2").bind(db.wid).bind(second).execute(tx.connection()).await.expect("failure");
+        tx.commit().await.expect("interrupted before settlement");
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1").bind(db.wid).execute(&db.admin).await.expect("expire");
+        let store = db.fresh_store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("takeover");
+        let mut tx = store.write(&ctx, &fence).await.expect("resume");
+        for _ in 0..2 {
+            tx.recover_jobs(&p, &key).await.expect("recovery")
+        }
+        assert_eq!(p.merges.load(Ordering::Relaxed), 1);
+        assert_eq!(p.launches.load(Ordering::Relaxed), 2);
+        let job = &view["parts"][1];
+        let request = json!({"botId":"b","clientId":"archive","targets":[{"id":job["id"],"taskId":second,"version":0}]});
+        let archived = tx
+            .change_archive(&p, "archive", &request, "manual", None)
+            .await
+            .expect("archive");
+        assert_eq!(archived["changed"][0]["version"], 1);
+        assert_eq!(
+            tx.change_archive(&p, "archive", &request, "manual", None)
+                .await
+                .expect("duplicate"),
+            archived
+        );
+        assert!(
+            tx.change_archive(&p, "restore", &request, "manual", None)
+                .await
+                .is_err()
+        );
+        let restored = tx
+            .change_archive(
+                &p,
+                "restore",
+                &json!({"botId":"b","clientId":"undo","batchId":archived["batchId"]}),
+                "manual",
+                None,
+            )
+            .await
+            .expect("undo");
+        assert_eq!(restored["changed"][0]["version"], 2);
+        let new = tx
+            .split_jobs(&p, "b", "origin", "second", &args)
+            .await
+            .expect("new split");
+        tx.stop_split(&p, get(&new, "id").expect("id"))
+            .await
+            .expect("stop");
+        tx.recover_jobs(&p, &key).await.expect("restart after stop");
+        assert_eq!(p.merges.load(Ordering::Relaxed), 1);
+        tx.commit().await.expect("commit");
+    }
+    isolated(scenario).await;
+}

@@ -18,3 +18,4 @@ uuid = { workspace = true, features = ["v4"] }
 tokio-util.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+subtle = "2.6"

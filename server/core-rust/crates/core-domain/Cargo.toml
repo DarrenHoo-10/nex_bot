@@ -19,6 +19,11 @@ tokio-util.workspace = true
 regex.workspace = true
 ring.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-uuid.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+icu_collator = "=2.4.1"
+icu_locale_core = "=2.4.0"
+ryu-js = { version = "=1.0.4", features = ["small"] }
+indexmap = { version = "=2.15.0", features = ["serde"] }
+uuid = { workspace = true, features = ["v4"] }
 time.workspace = true
+url = "=2.5.9"

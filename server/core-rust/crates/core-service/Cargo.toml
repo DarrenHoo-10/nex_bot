@@ -15,20 +15,39 @@ core-wire = { path = "../core-wire" }
 core-store = { path = "../core-store" }
 core-runner = { path = "../core-runner" }
 axum.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 http-body.workspace = true
 http-body-util.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+
 uuid = { workspace = true, features = ["v4"] }
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
+md-5 = "0.10"
+httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg","png","webp"] }
+webp = { version = "0.3", default-features = false }
+cap-std = "3"
+time = { workspace = true, features = ["formatting","macros"] }
+tokio-util = { workspace = true, features = ["io"] }
+regex.workspace = true
+regress = { version = "0.11", features = ["utf16"] }
+ring.workspace = true
+zeroize.workspace = true
+flate2 = "1"
+tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "tls-ring", "tls-webpki-roots", "codegen"] }
+tonic-prost = "0.14"
+prost = "0.14"
+gcp_auth = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","http2"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tokio-tungstenite = "=0.29.0"
 tower.workspace = true
 core-store = { path = "../core-store", features = ["test-support"] }

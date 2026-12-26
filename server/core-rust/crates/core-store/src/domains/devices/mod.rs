@@ -1,1 +1,346 @@
-//! D04 · devices (group 4).
+mod calls;
+use crate::{
+    ReadTx,
+    postgres::{PgTx, PgWrite, db_error},
+};
+pub use calls::*;
+use core_domain::{
+    CoreError, Result,
+    domains::{
+        devices::*,
+        sync_push::{crypto::hash, error, now_ms},
+    },
+};
+use core_wire::domains::devices::Paired;
+use serde_json::{Value, json};
+use sqlx::{Row, postgres::PgRow};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub status: String,
+    pub session: Option<String>,
+    pub machine: Option<String>,
+    pub connection: Option<Uuid>,
+    pub scope: Value,
+    pub upgrade: Option<Value>,
+}
+fn device(r: PgRow) -> Result<Device> {
+    Ok(Device {
+        id: r.try_get("id").map_err(db_error)?,
+        name: r.try_get("name").map_err(db_error)?,
+        platform: r.try_get("platform").map_err(db_error)?,
+        status: r.try_get("status").map_err(db_error)?,
+        session: r.try_get("session_id").map_err(db_error)?,
+        machine: r.try_get("machine_id").map_err(db_error)?,
+        connection: r.try_get("connection").map_err(db_error)?,
+        scope: r.try_get("scope").map_err(db_error)?,
+        upgrade: r.try_get("upgrade").map_err(db_error)?,
+    })
+}
+impl<M: Send> PgTx<M> {
+    pub async fn devices(&mut self, owner: &Owner, device_id: Option<&str>) -> Result<Vec<Device>> {
+        let w = self.context().wid();
+        sqlx::query("SELECT d.*,coalesce(g.scope_json::jsonb,'{}') AS scope FROM app.devices d LEFT JOIN app.device_local_grants g ON g.wid=d.wid AND g.device_id=d.id AND g.local_grant_id='shared' AND g.status='active'
+ WHERE d.wid=$1 AND d.workspace_id=$2 AND d.owner_user_id=$3 AND ($4::text IS NULL OR d.id=$4) ORDER BY d.created_at,d.id")
+ .bind(w).bind(&owner.workspace).bind(&owner.user).bind(device_id).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(device).collect()
+    }
+    pub async fn device_token(&mut self, token: &str) -> Result<Link> {
+        if token.is_empty() || token.len() > 200 {
+            return Err(CoreError::Unauthorized);
+        }
+        let w = self.context().wid();
+        let r=sqlx::query("SELECT d.id,d.platform,d.session_id,c.id AS credential,c.generation FROM app.device_credentials c JOIN app.devices d ON c.wid=d.wid AND c.device_id=d.id
+ WHERE d.wid=$1 AND c.access_hash=$2 AND c.status='active' AND c.access_expires_at>$3 AND d.status='bound'")
+ .bind(w).bind(hash(token)).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Unauthorized)?;
+        Ok(Link {
+            device: r.try_get("id").map_err(db_error)?,
+            credential: r.try_get("credential").map_err(db_error)?,
+            generation: r.try_get("generation").map_err(db_error)?,
+            socket: Uuid::new_v4(),
+            phone: r.try_get::<String, _>("platform").map_err(db_error)? == "android",
+            session: r.try_get("session_id").map_err(db_error)?,
+        })
+    }
+}
+impl PgWrite {
+    pub async fn lock_devices(&mut self) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,402))")
+            .bind(w.to_string())
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn pairing_code(&mut self, name: &str) -> Result<Value> {
+        self.lock_devices().await?;
+        let w = self.context().wid();
+        let at = now_ms();
+        sqlx::query("DELETE FROM app.device_pair_codes WHERE wid=$1 AND expires_at<=$2")
+            .bind(w)
+            .bind(at)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        let code = make_code()?;
+        let expires = at + 600000;
+        let n=sqlx::query("INSERT INTO app.device_pair_codes SELECT $1,$2,$3,$4 WHERE (SELECT count(*) FROM app.device_pair_codes WHERE wid=$1)<20")
+ .bind(w).bind(hash(normalize(&code))).bind(limited(name.trim(),80)).bind(expires).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if n == 0 {
+            return Err(bad("未使用的配对码过多，请 10 分钟后再试"));
+        }
+        Ok(json!({"code":code,"expiresAt":expires}))
+    }
+    pub async fn claim_linux(&mut self, owner: &Owner, input: &Value) -> Result<Paired> {
+        self.lock_devices().await?;
+        let w = self.context().wid();
+        let code = normalize(input["code"].as_str().unwrap_or_default());
+        let name:Option<String>=sqlx::query_scalar("DELETE FROM app.device_pair_codes WHERE wid=$1 AND digest=$2 AND expires_at>$3 RETURNING name")
+ .bind(w).bind(hash(code)).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let name = name.ok_or(error(
+            404,
+            "配对码无效或已过期，请在 NexBot「设备」里重新生成",
+        ))?;
+        let name = if name.is_empty() {
+            limited(
+                input["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| *c >= ' ')
+                    .collect::<String>()
+                    .trim(),
+                80,
+            )
+        } else {
+            name
+        };
+        self.pair_device(
+            owner,
+            if name.is_empty() { "Linux" } else { &name },
+            None,
+            "linux",
+            machine_id(input["machineId"].as_str()).as_deref(),
+            &[],
+        )
+        .await
+    }
+    pub async fn pair_device(
+        &mut self,
+        owner: &Owner,
+        name: &str,
+        session: Option<&str>,
+        platform: &str,
+        machine: Option<&str>,
+        legacy_sessions: &[String],
+    ) -> Result<Paired> {
+        self.lock_devices().await?;
+        let w = self.context().wid();
+        let at = now_ms();
+        let phone = platform == "android";
+        let existing=sqlx::query_as::<_,(String,String)>("SELECT id,status FROM app.devices WHERE wid=$1 AND workspace_id=$2 AND owner_user_id=$3 AND
+ (CASE WHEN $4 THEN platform='android' AND session_id=$5 ELSE platform<>'android' AND (machine_id=$6 OR (machine_id IS NULL AND session_id=ANY($7))) END)
+ ORDER BY (machine_id IS NOT NULL) DESC,(status='bound') DESC,coalesce(last_seen_at,created_at) DESC LIMIT 1 FOR UPDATE")
+ .bind(w).bind(&owner.workspace).bind(&owner.user).bind(phone).bind(session).bind(machine).bind(legacy_sessions).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let device = if let Some((device, status)) = existing {
+            if owner.host.as_ref() == Some(&device) {
+                return Err(CoreError::Forbidden);
+            }
+            if phone && status != "bound" {
+                return Err(error(403, "手机授权已撤销，请重新登录"));
+            }
+            if !phone {
+                sqlx::query("UPDATE app.devices SET name=coalesce(nullif(name,''),$3),platform=$4,status='bound',session_id=$5,machine_id=$6,revoked_at=NULL,version=version+1,connection=NULL WHERE wid=$1 AND id=$2")
+ .bind(w).bind(&device).bind(name).bind(platform).bind(session).bind(machine).execute(self.connection()).await.map_err(db_error)?;
+                sqlx::query("UPDATE app.device_credentials SET status='revoked' WHERE wid=$1 AND device_id=$2 AND status='active'").bind(w).bind(&device).execute(self.connection()).await.map_err(db_error)?;
+            }
+            device
+        } else {
+            let device = id();
+            sqlx::query("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,session_id,machine_id,created_at,version) VALUES($1,$2,$3,$4,$5,$6,'dcp/1','bound','[]',$7,$8,$9,1)")
+ .bind(w).bind(&device).bind(&owner.workspace).bind(&owner.user).bind(name).bind(platform).bind(session).bind(machine).bind(at).execute(self.connection()).await.map_err(db_error)?;
+            device
+        };
+        let token = ticket()?;
+        let access = hash(&token);
+        let refresh = hash(ticket()?);
+        let expires = at + if phone { 60000 } else { 365 * 86400000_i64 };
+        let credential = id();
+        let rotated=phone&&sqlx::query("UPDATE app.device_credentials SET generation=generation+1,access_hash=$3,refresh_hash=$4,status='active',issued_at=$5,access_expires_at=$6,refresh_idle_expires_at=$6,family_expires_at=$6 WHERE wid=$1 AND device_id=$2")
+ .bind(w).bind(&device).bind(&access).bind(&refresh).bind(at).bind(expires).execute(self.connection()).await.map_err(db_error)?.rows_affected()>0;
+        if !rotated {
+            sqlx::query("INSERT INTO app.device_credentials VALUES($1,$2,$3,$4,1,$5,$6,'active',$7,$8,$8,$8)")
+ .bind(w).bind(&credential).bind(&device).bind(id()).bind(access).bind(refresh).bind(at).bind(expires).execute(self.connection()).await.map_err(db_error)?;
+        }
+        Ok(Paired {
+            device_id: device,
+            token,
+            credential_id: (!phone).then_some(credential),
+            core_id: if phone {
+                Some(owner.core.clone())
+            } else if session.is_none() {
+                Some(owner.public_core.clone())
+            } else {
+                None
+            },
+        })
+    }
+    pub async fn device_binding(
+        &mut self,
+        owner: &Owner,
+        device: &str,
+        token: Option<&str>,
+        caller: &str,
+        login: &Login,
+    ) -> Result<Value> {
+        self.lock_devices().await?;
+        let w = self.context().wid();
+        let mut row = self.devices(owner, Some(device)).await?.pop();
+        let credential=sqlx::query_as::<_,(String,String)>("SELECT id,access_hash FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND status='active'")
+ .bind(w).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let matched = token
+            .zip(credential.as_ref())
+            .is_some_and(|(s, (_, d))| equal_token(s, d));
+        if let Some(d) = &mut row
+            && d.status == "bound"
+            && d.platform != "android"
+            && owner.host.as_deref() != Some(device)
+            && login.client.is_some()
+        {
+            let machine = login.machine.as_deref();
+            let fallback = d.machine.is_none()
+                && machine.is_some()
+                && login.platform.as_deref() == Some(&d.platform)
+                && !login
+                    .sessions
+                    .iter()
+                    .any(|s| Some(&s.0) == d.session.as_ref());
+            if matched || (machine.is_some() && machine == d.machine.as_deref()) || fallback {
+                let linked=sqlx::query("UPDATE app.devices SET session_id=$3,machine_id=coalesce(machine_id,$4) WHERE wid=$1 AND id=$2 AND (machine_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.devices WHERE wid=$1 AND machine_id=$4)) AND (session_id IS DISTINCT FROM $3 OR machine_id IS NULL AND $4 IS NOT NULL)")
+ .bind(w).bind(device).bind(caller).bind(machine).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+                if linked == 1 {
+                    d.session = Some(caller.into())
+                }
+            }
+        }
+        let active = credential
+            .filter(|_| row.is_some() && (token.is_none() || matched))
+            .map(|(id, _)| id);
+        let mut out = json!({"deviceId":device,"credentialId":active,"status":row.as_ref().map_or("not_found",|d|&d.status),"sessionId":row.and_then(|d|d.session)});
+        if token.is_some() {
+            out["tokenMatchesActive"] = json!(matched)
+        }
+        Ok(out)
+    }
+    pub async fn revoke_device(
+        &mut self,
+        owner: &Owner,
+        device: &str,
+        v: &Value,
+    ) -> Result<Option<&'static str>> {
+        if owner.host.as_deref() == Some(device) {
+            return Err(bad("主设备无需撤销配对；可在助手的工具权限中限制能力"));
+        }
+        self.lock_devices().await?;
+        let w = self.context().wid();
+        let Some(d) = self.devices(owner, Some(device)).await?.pop() else {
+            return Ok(Some("not_found"));
+        };
+        let cred = v.get("expectedCredentialId");
+        let token = v.get("deviceToken");
+        if cred.is_some() || token.is_some() || v["selfRevoke"] == true {
+            if d.status == "revoked" {
+                return Ok(Some("already_revoked"));
+            }
+            if cred.is_none() && token.is_none() {
+                return Ok(Some("proof_required"));
+            }
+            let active=sqlx::query_as::<_,(String,String)>("SELECT id,access_hash FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND status='active' FOR UPDATE")
+ .bind(w).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?;
+            if !active.is_some_and(|(id, digest)| {
+                cred.is_none_or(|v| v.as_str().map(str::trim) == Some(&id))
+                    && token.is_none_or(|v| equal_token(v.as_str().unwrap_or_default(), &digest))
+            }) {
+                return Ok(Some("credential_mismatch"));
+            }
+        }
+        sqlx::query("UPDATE app.devices SET status='revoked',revoked_at=$3,connection=NULL WHERE wid=$1 AND id=$2").bind(w).bind(device).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        for table in ["device_credentials", "device_grants", "device_local_grants"] {
+            sqlx::query(&format!(
+                "UPDATE app.{table} SET status='revoked' WHERE wid=$1 AND device_id=$2"
+            ))
+            .bind(w)
+            .bind(device)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
+        Ok(None)
+    }
+    pub async fn rename_device(&mut self, device: &str, name: &str) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("UPDATE app.devices SET name=$3,version=version+1 WHERE wid=$1 AND id=$2 AND status<>'revoked'").bind(w).bind(device).bind(name).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn attach_device(&mut self, link: &Link) -> Result<()> {
+        self.lock_devices().await?;
+        let w = self.context().wid();
+        let n=sqlx::query("UPDATE app.devices SET connection=$3 WHERE wid=$1 AND id=$2 AND status='bound' AND EXISTS(SELECT FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND id=$4 AND generation=$5 AND status='active' AND access_expires_at>$6)")
+ .bind(w).bind(&link.device).bind(link.socket).bind(&link.credential).bind(link.generation).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if n != 1 {
+            return Err(CoreError::Unauthorized);
+        }
+        if link.phone {
+            sqlx::query("UPDATE app.device_credentials SET status='rotated' WHERE wid=$1 AND id=$2 AND generation=$3").bind(w).bind(&link.credential).bind(link.generation).execute(self.connection()).await.map_err(db_error)?;
+        }
+        Ok(())
+    }
+    pub async fn guard_connection(&mut self, link: &Link) -> Result<()> {
+        let w = self.context().wid();
+        let current=sqlx::query("SELECT d.id FROM app.devices d JOIN app.device_credentials c ON c.wid=d.wid AND c.device_id=d.id
+ WHERE d.wid=$1 AND d.id=$2 AND d.connection=$3 AND d.status='bound' AND c.id=$4 AND c.generation=$5 AND c.status=$6 FOR UPDATE OF d")
+ .bind(w).bind(&link.device).bind(link.socket).bind(&link.credential).bind(link.generation).bind(if link.phone{"rotated"}else{"active"}).fetch_optional(self.connection()).await.map_err(db_error)?;
+        current.map(|_| ()).ok_or(CoreError::Forbidden)
+    }
+    pub async fn device_hello(&mut self, link: &Link, h: &Hello) -> Result<()> {
+        self.guard_connection(link).await?;
+        let w = self.context().wid();
+        let at = now_ms();
+        sqlx::query("UPDATE app.devices SET platform=$3,last_seen_at=$4,capabilities_json=$5,
+ machine_id=CASE WHEN platform<>'android' AND machine_id IS NULL AND NOT EXISTS(SELECT FROM app.devices WHERE wid=$1 AND machine_id=$6) THEN $6 ELSE machine_id END WHERE wid=$1 AND id=$2")
+ .bind(w).bind(&link.device).bind(h.platform).bind(at).bind(json!(h.capabilities).to_string()).bind(&h.machine).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("INSERT INTO app.device_local_grants SELECT wid,id,'shared',workspace_id,owner_user_id,$3,$4,'active',$5 FROM app.devices WHERE wid=$1 AND id=$2
+ ON CONFLICT(wid,device_id,local_grant_id) DO UPDATE SET policy_version=$3,scope_json=$4,status='active',reported_at=$5")
+ .bind(w).bind(&link.device).bind(h.policy).bind(h.scope.to_string()).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.device_grants SET status='stale' WHERE wid=$1 AND device_id=$2 AND local_policy_version<>$3").bind(w).bind(&link.device).bind(h.policy).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn device_upgrade(&mut self, device: &str, state: Option<&Value>) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("UPDATE app.devices SET upgrade=$3 WHERE wid=$1 AND id=$2 AND status='bound'")
+            .bind(w)
+            .bind(device)
+            .bind(state)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+}
+fn equal_token(raw: &str, digest: &str) -> bool {
+    !raw.trim().is_empty() && bool::from(hash(raw.trim()).as_bytes().ct_eq(digest.as_bytes()))
+}
+impl PgWrite {
+    pub async fn collector_identity(&mut self, link: &Link, scope: &Value) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("UPDATE app.device_local_grants SET scope_json=$3,reported_at=$4 WHERE wid=$1 AND device_id=$2 AND local_grant_id='shared'").bind(w).bind(&link.device).bind(scope.to_string()).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+}
