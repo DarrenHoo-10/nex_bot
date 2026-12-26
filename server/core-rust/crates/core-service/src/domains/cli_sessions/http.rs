@@ -549,6 +549,9 @@ impl Hub {
                 self.op(ctx, &source, d, path, json!({"ref":r}), call).await
             }
             "answer" => {
+                if let Some(reply) = self.answer_nex(ctx, &b, call).await? {
+                    return Ok(reply);
+                }
                 let id = string(&b, "id")?;
                 let mut tx = self.write(ctx, call).await?;
                 let k = tx.cli_answer(&b, c).await?;

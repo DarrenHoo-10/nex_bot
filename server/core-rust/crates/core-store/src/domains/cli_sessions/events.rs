@@ -13,6 +13,9 @@ impl PgWrite {
             "cli.request" => {
                 let id = field(v, "id")?;
                 session_key(key).ok_or(CoreError::Invalid)?;
+                if field(v, "tool")?.starts_with("nexbot:") {
+                    return Ok(());
+                }
                 if id.is_empty()
                     || id.len() > 128
                     || !matches!(field(v, "kind")?, "permission" | "question")
@@ -72,7 +75,7 @@ impl PgWrite {
         device: &str,
         by: &str,
     ) -> Result<Option<String>> {
-        sqlx::query_scalar("UPDATE app.cli_agent_requests SET status='resolved',decided_by=$3 WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' RETURNING session_key")
+        sqlx::query_scalar("UPDATE app.cli_agent_requests SET status='resolved',decided_by=$3 WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%' RETURNING session_key")
  .bind(id).bind(device).bind(by).fetch_optional(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_answer(&mut self, b: &Value, cipher: &WorkspaceCipher) -> Result<String> {
@@ -80,7 +83,7 @@ impl PgWrite {
         if !matches!(field(b, "decision")?, "allow" | "deny" | "discuss" | "skip") {
             return Err(CoreError::Invalid);
         }
-        let (key,decision):(String,Option<String>)=sqlx::query_as("SELECT session_key,decision_json FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND status='pending' AND expires_at>$2 FOR UPDATE").bind(id).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
+        let (key,decision):(String,Option<String>)=sqlx::query_as("SELECT session_key,decision_json FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND status='pending' AND tool NOT LIKE 'nexbot:%' AND expires_at>$2 FOR UPDATE").bind(id).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         if let Some(saved) = decision {
             if cipher.decrypt_json::<Value>(&saved)? != *b {
                 return Err(CoreError::Conflict);

@@ -22,9 +22,11 @@ impl Cli for Hub {
             cap,
             tx,
             sessions: HashMap::new(),
+            generations: HashMap::new(),
         };
         if let Ok(mut l) = self.links() {
             l.insert(d.into(), link);
+            self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
         }
         let h = self.clone();
         let device = d.to_owned();
@@ -192,13 +194,17 @@ impl Hub {
                             s["deviceId"] = json!(d);
                             s["online"] = json!(true);
                             s["hidden"] = json!(false);
+                            l.observe(&k, &s);
                             l.sessions.insert(k, s.clone());
                             upserts.push(s)
                         }
                         for k in &removes {
                             l.sessions.remove(k);
+                            l.generations.remove(k);
                             lanes.remove(k);
                         }
+                        l.generations.retain(|k, _| l.sessions.contains_key(k));
+                        self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                     }
                     self.emit(json!({"type":"list.delta","upserts":upserts,"removes":removes}));
                 }
@@ -318,34 +324,8 @@ impl Hub {
                 | "cli.secret.call" | "cli.accounts" | "cli.auth" => {
                     let hub = self.clone();
                     let device = d.to_owned();
-                    let is_call = kind.ends_with(".call");
-                    if is_call {
-                        let key = format!("{d}:{}", string(&v, "ref")?);
-                        if !self.links()?.get(d).is_some_and(|l| {
-                            l.ready
-                                && l.sessions
-                                    .get(&key)
-                                    .is_some_and(|s| s["state"] != "stopped")
-                        }) {
-                            continue;
-                        }
-                    }
-                    let reply = kind.replace(".call", ".result");
                     tokio::spawn(async move {
-                        if !hub.current(&device, socket) {
-                            return;
-                        }
-                        let call_id = v["callId"].clone();
-                        let result = hub.0.ext.handle(&device, socket, v).await;
-                        if is_call && hub.current(&device, socket) {
-                            let mut r = result
-                                .ok()
-                                .filter(Value::is_object)
-                                .unwrap_or(json!({"ok":false,"error":"操作失败"}));
-                            r["type"] = json!(reply);
-                            r["callId"] = call_id;
-                            let _ = hub.frame(&device, socket, r);
-                        }
+                        hub.forward(&device, socket, v).await;
                     });
                 }
                 _ => {}

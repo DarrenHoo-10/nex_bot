@@ -3,9 +3,11 @@ mod files;
 mod http;
 mod media;
 pub use files::{Files, Resources};
+mod forward;
 mod launch;
 mod lifecycle;
 mod link;
+mod nex;
 mod pi_time;
 mod queries;
 mod recovery;
@@ -88,11 +90,22 @@ pub trait Extensions: Send + Sync {
     }
     /// Cross-domain DCP calls. Implementations authorize the live device, ref,
     /// command and request id before invoking D23, D16, D10, D27 or D26.
-    fn handle<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, Value>;
+    fn handle<'a>(
+        &'a self,
+        device: &'a str,
+        socket: Uuid,
+        frame: Value,
+    ) -> Pending<'a, ExtensionReply>;
+    /// D04 must pin this to socket and acknowledge sink.send, not merely
+    /// mpsc admission. A dropped writer or a replaced socket is an error.
+    fn write_result<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, ()>;
 }
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
+    cards: nex::Cards,
+    nex_scope: nex::Scope,
+    boot_ms: i64,
     queries: Mutex<queries::PendingReads>,
     assistance: OnceLock<Arc<dyn Assistance>>,
     drafts: Mutex<HashMap<String, i64>>,
@@ -116,6 +129,7 @@ struct Link {
     cap: CliAgentsCapability,
     tx: mpsc::Sender<Value>,
     sessions: HashMap<String, Value>,
+    generations: HashMap<String, Uuid>,
 }
 fn err(code: CliErrorCode) -> CoreError {
     CoreError::Cli {
@@ -158,6 +172,9 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         Ok(Self(Arc::new(Inner {
+            cards: Mutex::default(),
+            nex_scope: OnceLock::new(),
+            boot_ms: now_ms(),
             queries: Mutex::default(),
             assistance: OnceLock::new(),
             drafts: Mutex::default(),
@@ -752,6 +769,11 @@ pub const JOBS: &[jobs::Job] = &[
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                     let more = tx.cli_recover(restart, &h.0.cipher).await?;
+                    let more = if restart {
+                        tx.cli_reap_nex_cards(h.0.boot_ms).await? || more
+                    } else {
+                        more
+                    };
                     tx.commit().await?;
                     if !more {
                         break;
@@ -793,5 +815,7 @@ pub const JOBS: &[jobs::Job] = &[
         },
     },
 ];
+#[cfg(test)]
+mod nex_tests;
 #[cfg(test)]
 mod tests;

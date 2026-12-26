@@ -91,7 +91,7 @@ impl PgWrite {
             .as_str()
             .map(|r| format!("{}:{r}", req.device));
         if req.op == "answer" {
-            key=Some(sqlx::query_scalar("SELECT session_key FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND expires_at>$3 FOR UPDATE")
+            key=Some(sqlx::query_scalar("SELECT session_key FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%' AND expires_at>$3 FOR UPDATE")
             .bind(field(req.args,"id")?).bind(req.device).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?);
         }
         let mut meta = json!({});
@@ -208,7 +208,7 @@ impl PgWrite {
             && !uncertain
             && let Some(card) = args["id"].as_str()
         {
-            sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='user' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
+            sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='user' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
         }
         if !uncertain {
             sqlx::query("UPDATE app.cli_op_receipts SET reply=$2 WHERE wid=app.current_wid() AND op_id=$1 AND reply IS NULL").bind(id).bind(cipher.encrypt_json(&reply)?).execute(self.connection()).await.map_err(db_error)?;

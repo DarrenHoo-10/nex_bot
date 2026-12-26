@@ -146,6 +146,11 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
  VALUES(app.current_wid(),'wb','d:pi:n','d',1,1);
  INSERT INTO app.cli_agent_queue_state(wid,workbench_id,session_key,updated_at,next_seq)
  VALUES(app.current_wid(),'wb','d:pi:n',1,10001);").await;
+        let socket = Uuid::new_v4();
+        let mut initial = store.write(&ctx, &f).await.unwrap();
+        initial.cli_link("d", socket).await.unwrap();
+        sqlx::query("UPDATE app.cli_agent_sessions SET live_in='background' WHERE wid=app.current_wid() AND key='d:pi:n'").execute(initial.connection()).await.unwrap();
+        initial.commit().await.unwrap();
         let c = WorkspaceCipher::from_root(&[19; 32], None).unwrap();
         let body = c.encrypt_json(&json!({"text":"test"})).unwrap();
         // Mix devices so an index on status and time alone would have to skip
@@ -157,7 +162,7 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
             let mut tx = store.write(&ctx, &f).await.unwrap();
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
  SELECT app.current_wid(),n::text,CASE WHEN n%100<10 THEN 'd' ELSE 'other-'||(n%100)::text END,
- NULL,'start','{}',CASE WHEN n%10=0 THEN 'unknown' ELSE 'succeeded' END,'test',n
+ 'd:pi:n',CASE WHEN n=1 THEN 'start' ELSE 'send' END,'{}',CASE WHEN n%10=0 THEN 'unknown' ELSE 'succeeded' END,'test',n
  FROM generate_series($1::bigint,$2::bigint) n").bind(start).bind(start+249).execute(tx.connection()).await.unwrap();
             sqlx::query(
                 "INSERT INTO app.cli_agent_items(wid,session_key,item_id,ts,seq,body)
@@ -191,6 +196,14 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
             .await
             .unwrap();
         indexed(plan, "cli_agent_ops", "cli_resync");
+        let plan = sqlx::query_scalar(&explain(nex::SESSION_QUERY))
+            .bind("d:pi:n")
+            .bind("d")
+            .bind(socket)
+            .fetch_all(read.connection())
+            .await
+            .unwrap();
+        indexed(plan, "cli_agent_ops", "cli_managed_start");
         let plan = sqlx::query_scalar(&explain(HISTORY_PAGE))
             .bind("d:pi:n")
             .bind("1000")

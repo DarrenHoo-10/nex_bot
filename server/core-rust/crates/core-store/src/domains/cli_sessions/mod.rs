@@ -49,7 +49,7 @@ impl<M> PgTx<M> {
     }
     pub async fn cli_list(&mut self, key: Option<&str>) -> Result<Vec<Value>> {
         sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object(
- 'key',s.key,'deviceId',device_id,'engine',engine,'nativeId',native_id,'configDir',config_dir,'cwd',cwd,'title',title,'gitBranch',git_branch,'state',state,'waitingFor',waiting_for,'liveIn',live_in,'terminal',terminal,'model',model,'cliVersion',cli_version,'lastActivityAt',last_activity_at,'hidden',hidden=1,'createdAt',coalesce(created_at,first_seen_at),'sortOrder',sort_order,'accountId',account_id))
+ 'key',s.key,'deviceId',device_id,'engine',engine,'nativeId',native_id,'configDir',config_dir,'cwd',cwd,'title',title,'gitBranch',git_branch,'state',state,'waitingFor',waiting_for,'liveIn',live_in,'terminal',terminal,'model',model,'cliVersion',cli_version,'lastActivityAt',last_activity_at,'hidden',hidden=1,'createdAt',coalesce(created_at,first_seen_at),'sortOrder',sort_order,'accountId',account_id,'repoRoot',repo_root))
  FROM app.cli_agent_sessions s WHERE wid=app.current_wid() AND ($1::text IS NULL OR key=$1)
  ORDER BY last_activity_at DESC,key LIMIT 5000")
  .bind(key).fetch_all(self.connection()).await.map_err(db_error)
@@ -165,10 +165,10 @@ impl PgWrite {
                 .map(counter)
                 .transpose()?;
             let row=sqlx::query("INSERT INTO app.cli_agent_sessions AS old
- (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at)
- SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',$8::bigint
+ (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at,repo_root)
+ SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',$8::bigint,nullif(($5::jsonb)->>'repoRoot','')
  WHERE NOT EXISTS(SELECT 1 FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND deleted_at IS NOT NULL AND (session_key=$1 OR id IN (SELECT workbench_id FROM app.cli_agent_workbench_segments WHERE wid=app.current_wid() AND session_key=$1)))
- ON CONFLICT(wid,key) DO UPDATE SET config_dir=excluded.config_dir,cwd=excluded.cwd,title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)")
+ ON CONFLICT(wid,key) DO UPDATE SET config_dir=excluded.config_dir,cwd=excluded.cwd,repo_root=coalesce(excluded.repo_root,CASE WHEN old.cwd=excluded.cwd THEN old.repo_root END),title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)")
  .bind(&key).bind(device).bind(engine).bind(id).bind(s).bind(ts).bind(now).bind(created).execute(self.connection()).await.map_err(db_error)?;
             if row.rows_affected() > 0 {
                 keys.push(key)
@@ -183,6 +183,8 @@ impl PgWrite {
     }
 }
 mod handoff;
+mod nex;
+pub use nex::{NexApproval, NexSession};
 mod lifecycle;
 mod ops;
 mod recovery;
