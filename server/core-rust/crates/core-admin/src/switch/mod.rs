@@ -12,7 +12,6 @@ pub mod postgres;
 pub mod protections;
 pub use protections::{ProtectionDir, ProtectionDirs};
 mod restore_check;
-pub mod returning;
 pub use engine::*;
 pub use evidence::*;
 mod plan;
@@ -44,6 +43,7 @@ pub enum Failure {
     Process,
     Postgres,
     Ledger,
+    ProtectionUnavailable,
     Health,
 }
 fn now() -> i64 {

@@ -39,53 +39,25 @@ pub enum Fact {
     ReturnBinaryVerified,
     NodeOnly,
     NoTasks,
-    DrainNewStopped,
-    WorkersSettled,
-    ReceiptsSaved,
-    UploadsStopped,
-    PiStopped,
-    PrimaryClosed,
-    PublicStillLive,
-    InboxDurable,
-    ChannelsClosed,
-    PublicClosed,
-    NoReconnect,
-    NoEgress,
+    WritersStopped,
+    FilesClosed,
+    PortFree,
     DirectoryChecked,
-    AuthChecked,
-    PrivilegesChecked,
-    PgStamped,
-    NewPublicOnly,
-    NodeSecondaryOnly,
-    ProxyGateway,
-    CancellationLoaded,
-    DedupeLoaded,
-    DevicesSynced,
+    MappingReady,
+    GatewayOnly,
+    LegacyPrivate,
+    PrimaryUnavailable,
     WorkEnabled,
     LegacyPrimaryUnchanged,
-    NoLegacyFallback,
     NoRedline,
     PermitRevoked,
     AutostartDisabled,
-    GatewayStopped,
-    WorkspaceStopped,
-    SocketsClosed,
     LeaseExpired,
-    SafeMode,
-    NewBoot,
-    PrivacyAdvanced,
-    NewKeysOnly,
-    NoCatchup,
-    QuarantineApplied,
+    Sanitized,
+    QueriesPassed,
     NodeProbed,
-    ProxyNode,
-    OriginalOnly,
-    AdmissionChecked,
-    LegacyExclusive,
-    LegacyResponsive,
-    PrimaryUnavailable,
-    BackupAfterReturn,
-    PgOffline,
+    RootKeyMatched,
+    PrivateChannelClosed,
 }
 use Fact::*;
 pub const GATES: &[(&[Fact], Failure)] = &[
@@ -153,8 +125,7 @@ pub struct Evidence {
     pub observed_ms: i64,
     pub facts: BTreeSet<Fact>,
     pub other_accounts: BTreeSet<Uuid>,
-    pub paused: BTreeSet<Domain>,
-    pub policy: Option<String>,
+    pub report_hash: Option<String>,
     pub report: Option<ImportProof>,
     pub audit: Option<Audit>,
 }
@@ -175,7 +146,7 @@ impl Evidence {
         }
         let has = |need: &[Fact]| need.iter().all(|f| self.facts.contains(f));
         use Step::*;
-        if matches!(s.next, Preflight | Verify | Ready | Activate) {
+        if s.next == Preflight {
             for (group, failure) in GATES {
                 if !has(group) {
                     return Err(*failure);
@@ -188,162 +159,55 @@ impl Evidence {
         }
         if matches!(
             s.next,
-            Preflight
-                | FencePrimary
-                | Verify
-                | Ready
-                | Activate
-                | RoutePublic
-                | RouteLegacy
-                | EnableWork
-                | Observe
-                | StartSafe
-                | CheckNode
-                | ResumeNode
-                | ResumeDomain
-                | Cancel
+            Preflight | StartPublic | StartPrimary | Observe | StartNode
         ) && (others.is_empty()
-            || others.contains(&s.wid)
-            || others.contains(&s.edge)
-            || others.contains(&Uuid::nil())
+            || [s.wid, s.edge, Uuid::nil()]
+                .iter()
+                .any(|w| others.contains(w))
             || &self.other_accounts != others)
         {
             return Err(Failure::Isolation);
         }
-        if matches!(s.next, Ready | Activate) && !has(&[LegacyExclusive]) {
-            return Err(Failure::SingleWriter);
-        }
+        let stopped = &[
+            PermitRevoked,
+            AutostartDisabled,
+            WritersStopped,
+            PortFree,
+            FilesClosed,
+            PrivateChannelClosed,
+        ];
         let required: &[Fact] = match s.next {
-            Backup => &[
-                SqliteRestored,
-                PgRestored,
-                KeysVerified,
-                ConfigObjectsVerified,
-            ],
-            Preflight => &[NodeOnly, NoTasks, AdmissionChecked],
-            Drain => &[
-                DrainNewStopped,
-                NoTasks,
-                WorkersSettled,
-                ReceiptsSaved,
-                UploadsStopped,
-                PiStopped,
-            ],
-            FencePrimary => &[PrimaryClosed, PublicStillLive, InboxDurable, NoTasks],
-            SnapshotPrimary | ImportPrimary | ArchivePrimary => &[PrimaryClosed, PublicStillLive],
-            FencePublic => &[
-                PrimaryClosed,
-                PublicClosed,
-                ChannelsClosed,
-                NoReconnect,
-                InboxDurable,
-            ],
-            SnapshotPublic | ImportPublic => {
-                &[PrimaryClosed, PublicClosed, NoReconnect, DirectoryChecked]
+            Preflight => &[NodeOnly, NoTasks, MappingReady, RootKeyMatched],
+            StopNode | Snapshot | ImportPublic | ActivatePublic | StopAll | Freeze | Restore => {
+                stopped
             }
-            Verify | Ready | Activate => &[
-                PrimaryClosed,
-                PublicClosed,
-                ChannelsClosed,
-                NoReconnect,
-                NoTasks,
-                NoEgress,
+            StartPublic | ImportPrimary | ActivatePrimary => &[
+                GatewayOnly,
+                LegacyPrivate,
+                PrimaryUnavailable,
                 DirectoryChecked,
-                AuthChecked,
-                PrivilegesChecked,
             ],
-            RoutePublic => &[
-                PgStamped,
-                NewPublicOnly,
-                NodeSecondaryOnly,
-                ProxyGateway,
-                DedupeLoaded,
-            ],
-            EnableWork => &[
-                NewPublicOnly,
-                NodeSecondaryOnly,
-                CancellationLoaded,
-                DedupeLoaded,
-                DevicesSynced,
-                WorkEnabled,
-            ],
-            ArchiveSealed => &[NewPublicOnly, NodeSecondaryOnly],
+            StartPrimary => &[GatewayOnly, LegacyPrivate, WorkEnabled],
             Observe => &[
-                NewPublicOnly,
-                NodeSecondaryOnly,
+                GatewayOnly,
+                LegacyPrivate,
+                WorkEnabled,
                 LegacyPrimaryUnchanged,
-                NoLegacyFallback,
                 NoRedline,
             ],
-            Hold => &[PermitRevoked, DrainNewStopped, InboxDurable],
-            StopRust => &[
-                PermitRevoked,
-                AutostartDisabled,
-                PiStopped,
-                GatewayStopped,
-                WorkspaceStopped,
-                SocketsClosed,
-            ],
-            Freeze => &[
-                PermitRevoked,
-                AutostartDisabled,
-                PiStopped,
-                GatewayStopped,
-                WorkspaceStopped,
-                SocketsClosed,
-                LeaseExpired,
-            ],
-            RouteLegacy => &[
-                GatewayStopped,
-                WorkspaceStopped,
-                PermitRevoked,
-                AutostartDisabled,
-                PrimaryUnavailable,
-                LegacyResponsive,
-                LegacyExclusive,
-                QuarantineApplied,
-                AuthChecked,
-                DirectoryChecked,
-            ],
-            Restore | PrepareReturn => &[
-                GatewayStopped,
-                WorkspaceStopped,
-                PermitRevoked,
-                AutostartDisabled,
-            ],
-            StartSafe => &[
-                SafeMode,
-                NewBoot,
-                PrivacyAdvanced,
-                NewKeysOnly,
-                NoCatchup,
-                QuarantineApplied,
-                AuthChecked,
-            ],
-            RouteNode => &[SafeMode, QuarantineApplied, ProxyNode, OriginalOnly],
-            CheckNode | ResumeNode | ResumeDomain => &[
-                OriginalOnly,
-                ProxyNode,
-                NodeProbed,
-                AuthChecked,
-                QuarantineApplied,
-                NoCatchup,
-                NewKeysOnly,
-            ],
-            Preserve => &[OriginalOnly, ProxyNode],
-            Cancel => &[OriginalOnly, NodeProbed, ProxyNode, PermitRevoked],
-            Complete => return Err(Failure::Stale),
+            Sanitize | VerifyReturn => stopped,
+            StartNode => &[NodeOnly, NodeProbed, PermitRevoked],
+            Backup | Archive | Preserve | Complete => return Err(Failure::Stale),
         };
-        if !has(required) {
+        if !has(required) || (s.next == Freeze && s.pg_offline && !has(&[LeaseExpired])) {
             return Err(Failure::SingleWriter);
         }
-        if s.next == RouteLegacy && self.paused != s.paused {
-            return Err(Failure::Ledger);
-        }
-        if matches!(
-            s.next,
-            StartSafe | RouteNode | CheckNode | ResumeNode | ResumeDomain | Preserve
-        ) && (self.paused != s.paused || self.policy != s.policy || s.policy.is_none())
+        if matches!(s.next, Sanitize | VerifyReturn | StartNode)
+            && s.switched
+            && (!self.report_hash.as_deref().is_some_and(valid_hash)
+                || s.next != Sanitize && self.report_hash != s.report_hash
+                || s.next == Sanitize && !has(&[Sanitized])
+                || s.next == VerifyReturn && !has(&[QueriesPassed]))
         {
             return Err(Failure::Ledger);
         }
@@ -421,7 +285,6 @@ pub struct Drill {
     pub edge: Uuid,
     pub offline: bool,
     pub result: u8,
-    pub paused: BTreeSet<Domain>,
     pub replays: u64,
     pub release: String,
     pub supervisor_sha256: String,
@@ -442,19 +305,12 @@ impl Drill {
             || !valid_hash(&self.supervisor_sha256)
             || !valid_hash(&self.config_digest)
             || self.pg_system_id == 0
+            || Some(self.pg_system_id) == s.pg_system_id
+            || s.config_digest.as_ref() == Some(&self.config_digest)
             || !(0..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
             || !valid_hash(&self.report_hash)
             || self.replays != 0
-            || self.result != if self.paused.is_empty() { 0 } else { 10 }
-            || [
-                Domain::Identity,
-                Domain::Conversations,
-                Domain::Teams,
-                Domain::Runtime,
-                Domain::Devices,
-            ]
-            .iter()
-            .any(|d| self.paused.contains(d))
+            || self.result != 0
         {
             return Err(Failure::Drill);
         }
@@ -475,7 +331,6 @@ pub struct DrillReport {
     pub pg_system_id: i64,
     pub offline: bool,
     pub result: u8,
-    pub paused: BTreeSet<Domain>,
     pub started_ms: i64,
     pub completed_ms: i64,
     pub journal_tip: String,
@@ -483,27 +338,38 @@ pub struct DrillReport {
 }
 
 const REQUIRED_ROLLBACK_STEPS: &[Step] = &[
-    Step::Hold,
-    Step::StopRust,
+    Step::StopAll,
     Step::Freeze,
-    Step::RouteLegacy,
     Step::Restore,
-    Step::PrepareReturn,
-    Step::StartSafe,
-    Step::RouteNode,
-    Step::CheckNode,
-    Step::ResumeNode,
+    Step::Sanitize,
+    Step::VerifyReturn,
+    Step::StartNode,
     Step::Preserve,
 ];
 
 fn verify_rollback_progression(states: &[State]) -> Result<()> {
     let mut needed = REQUIRED_ROLLBACK_STEPS.iter().peekable();
-    for st in states {
-        if needed.peek().is_some_and(|&&step| st.next == step && st.pending) {
+    let last = states.last().ok_or(Failure::Drill)?;
+    for st in states.iter().filter(|st| {
+        st.rollback_id == last.rollback_id
+            && st.cut_id == last.cut_id
+            && st.cut_epoch == last.cut_epoch
+    }) {
+        if needed
+            .peek()
+            .is_some_and(|&&step| st.next == step && st.pending)
+        {
             needed.next();
         }
     }
-    if needed.peek().is_some() {
+    if last.emergency
+        || last.supplement.is_none()
+        || last
+            .rollback_ms
+            .zip(last.returned_ms)
+            .is_none_or(|(start, end)| !(0..=60_000).contains(&end.saturating_sub(start)))
+        || needed.peek().is_some()
+    {
         return Err(Failure::Drill);
     }
     Ok(())
@@ -522,7 +388,10 @@ impl DrillReport {
         let (state, tip, rows) = Journal::export_chain(drill_root)?;
         let (_, states) = journal::verify_chain(&rows, &tip)?;
         verify_rollback_progression(&states)?;
-        let pg_system_id = state.pg_system_id.filter(|&id| id != 0).ok_or(Failure::Drill)?;
+        let pg_system_id = state
+            .pg_system_id
+            .filter(|&id| id != 0)
+            .ok_or(Failure::Drill)?;
         if state.wid != wid
             || state.edge != edge
             || state.release != release
@@ -534,16 +403,8 @@ impl DrillReport {
             || state.rollback_id.is_none()
             || state.pending
             || state.next != Step::Complete
-            || !matches!(state.phase, Phase::NodeActive | Phase::NodeSafe)
-            || [
-                Domain::Identity,
-                Domain::Conversations,
-                Domain::Teams,
-                Domain::Runtime,
-                Domain::Devices,
-            ]
-            .iter()
-            .any(|d| state.paused.contains(d))
+            || state.phase != Phase::NodeActive
+            || state.report_hash.is_none()
         {
             return Err(Failure::Drill);
         }
@@ -562,7 +423,6 @@ impl DrillReport {
             pg_system_id,
             offline: state.pg_offline,
             result: state.exit(),
-            paused: state.paused.clone(),
             started_ms: state.started,
             completed_ms,
             journal_tip: tip,
@@ -587,10 +447,11 @@ impl DrillReport {
             || !valid_hash(&self.config_digest)
             || self.config_digest != drill.config_digest
             || self.pg_system_id == 0
+            || Some(self.pg_system_id) == s.pg_system_id
+            || s.config_digest.as_ref() == Some(&self.config_digest)
             || self.pg_system_id != drill.pg_system_id
             || self.offline != drill.offline
             || self.result != drill.result
-            || self.paused != drill.paused
             || self.started_ms > self.completed_ms
             || self.completed_ms != drill.completed_ms
             || !(0..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
@@ -613,9 +474,9 @@ impl DrillReport {
             || final_state.config_digest.as_deref() != Some(self.config_digest.as_str())
             || final_state.pg_system_id != Some(self.pg_system_id)
             || final_state.exit() != self.result
-            || final_state.paused != self.paused
             || final_state.started != self.started_ms
-            || !matches!(final_state.phase, Phase::NodeActive | Phase::NodeSafe)
+            || final_state.phase != Phase::NodeActive
+            || final_state.report_hash.is_none()
         {
             return Err(Failure::Drill);
         }
@@ -623,18 +484,7 @@ impl DrillReport {
     }
 }
 impl Audit {
-    pub fn inventory(&self) -> Result<String> {
-        let assets: BTreeSet<_> = self.resources.iter().map(|r| (r.class, &r.key)).collect();
-        Ok(digest(
-            &serde_json::to_vec(&assets).map_err(|_| Failure::Isolation)?,
-        ))
-    }
-    fn verify(
-        &self,
-        s: &State,
-        supervisor_sha256: &str,
-        others: &BTreeSet<Uuid>,
-    ) -> Result<()> {
+    fn verify(&self, s: &State, supervisor_sha256: &str, others: &BTreeSet<Uuid>) -> Result<()> {
         if Some(&self.backup_hash) != s.backup_hash.as_ref()
             || Some(&self.pg_hash) != s.before_pg.as_ref()
             || self.restored_files == 0
@@ -691,7 +541,6 @@ impl Audit {
         if &accounts != others
             || Some(&self.config_digest) != s.config_digest.as_ref()
             || !(0..=3_600_000).contains(&now().saturating_sub(self.isolation_ms))
-            || (s.next != Step::Preflight && s.resource_digest.as_ref() != Some(&self.inventory()?))
         {
             return Err(Failure::Isolation);
         }

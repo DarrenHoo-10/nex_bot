@@ -2,7 +2,6 @@
 //! services. It never receives a DB URL, key or bearer on argv.
 use super::*;
 use postgres::{Pg, run};
-use returning::{ReturnProof, ReturnProvider};
 use serde::de::DeserializeOwned;
 use std::{
     io::{Read, Write},
@@ -51,12 +50,12 @@ impl Site {
         }
         let site: Self = files::json(&root.join("site.json"))?;
         site.protection.validate()?;
-        if !(1..=90_000).contains(&site.public_timeout_ms)
+        if !(1..=60_000).contains(&site.public_timeout_ms)
             || !(1000..=60_000).contains(&site.return_timeout_ms)
             || !valid_hash(&site.release)
             || !valid_hash(&site.supervisor_sha256)
             || site.wid == site.edge
-            || site.inventory.accounts.is_empty()
+            || site.inventory.accounts.len() != 12
         {
             return Err(Failure::InvalidConfig);
         }
@@ -88,7 +87,6 @@ pub struct Local<'a> {
 pub enum Traffic {
     Node,
     Gateway,
-    Queue,
     Hold,
     Unknown,
 }
@@ -136,11 +134,8 @@ enum Observation {
 }
 
 impl Local<'_> {
-    pub(super) fn fresh_return(&self, s: &State, d: Domain) -> Result<ReturnProof> {
-        self.call("prepare_return", s, Some(d))
-    }
     pub fn health(&self, s: &State) -> Result<Health> {
-        let h: Health = self.call("status", s, None)?;
+        let h: Health = self.call("status", s)?;
         if h.cut_id != s.cut_id
             || h.epoch != s.epoch()
             || !(0..=10_000).contains(&now().saturating_sub(h.observed_ms))
@@ -149,12 +144,7 @@ impl Local<'_> {
         }
         Ok(h)
     }
-    fn call<T: DeserializeOwned>(
-        &self,
-        verb: &str,
-        s: &State,
-        domain: Option<Domain>,
-    ) -> Result<T> {
+    fn call<T: DeserializeOwned>(&self, verb: &str, s: &State) -> Result<T> {
         self.site.bind(s)?;
         let path = &self.site.supervisor;
         if !path.exists() {
@@ -171,11 +161,10 @@ impl Local<'_> {
             );
             return Err(Failure::Permission);
         }
-        let request = serde_json::json!({"version":1,"scope":"first-cut","command":verb,"state":s,"domain":domain,
+        let request = serde_json::json!({"version":2,"scope":"first-cut","command":verb,"state":s,
             "epoch":s.epoch(),"root":self.root});
         let bytes = serde_json::to_vec(&request).map_err(|_| Failure::InvalidConfig)?;
         let step = serde_json::to_value(s.next).map_err(|_| Failure::InvalidConfig)?;
-        let role = serde_json::to_value(domain).map_err(|_| Failure::InvalidConfig)?;
         let mut command = Command::new(path);
         #[cfg(unix)]
         {
@@ -183,11 +172,7 @@ impl Local<'_> {
             command.process_group(0);
         }
         let mut child = command
-            .args([
-                verb,
-                step.as_str().ok_or(Failure::InvalidConfig)?,
-                role.as_str().unwrap_or("none"),
-            ])
+            .args([verb, step.as_str().ok_or(Failure::InvalidConfig)?])
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .current_dir(self.root)
@@ -196,18 +181,23 @@ impl Local<'_> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Failure::Process)?;
-        let limit = if verb == "perform" && matches!(s.next, Step::ImportPrimary | Step::Drain) {
-            570_000
-        } else if verb == "prepare_return" {
-            self.site.return_timeout_ms
-        } else {
-            10_000
+        let limit = match (verb, s.next) {
+            ("perform", Step::ImportPrimary) => 570_000,
+            ("perform", Step::ImportPublic) => 30_000,
+            ("perform", Step::Sanitize) => self.site.return_timeout_ms,
+            (_, Step::Freeze) if s.pg_offline => 20_000,
+            (_, Step::StartNode | Step::StartPublic | Step::StartPrimary) => 15_000,
+            _ => 10_000,
         };
-        let remain = match s.public_ms {
-            Some(start) if s.public_live_ms.is_none() && s.rollback_id.is_none() => self
-                .site
-                .public_timeout_ms
-                .saturating_sub(now().saturating_sub(start)),
+        let remain = match s.stopped_ms {
+            Some(start) if s.rollback_id.is_none() && s.work_live_ms.is_none() => {
+                let budget = if s.public_live_ms.is_none() {
+                    self.site.public_timeout_ms
+                } else {
+                    600_000
+                };
+                budget.saturating_sub(now().saturating_sub(start))
+            }
             _ => limit,
         };
         let timeout = Duration::from_millis(remain.clamp(1, limit) as u64);
@@ -227,7 +217,7 @@ impl Local<'_> {
         let fail = |reason: &str| {
             eprintln!(
                 "{}",
-                serde_json::json!({"hook":verb,"step":s.next,"domain":domain,"failure":reason})
+                serde_json::json!({"hook":verb,"step":s.next,"failure":reason})
             );
             Failure::Uncertain
         };
@@ -268,55 +258,20 @@ fn terminate(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
-pub(super) fn optional_seals(
-    result: Result<postgres::ScopedSeals>,
-) -> Result<Option<postgres::ScopedSeals>> {
-    match result {
-        Ok(ids) => Ok(Some(ids)),
-        // Only genuine database connectivity/availability failures degrade to offline.
-        // Permission/RLS misconfigurations (42501/28*) must halt as InvalidConfig.
-        Err(Failure::Postgres) => Ok(None),
-        Err(other) => Err(other),
-    }
-}
-impl ReturnProvider for Local<'_> {
-    fn seals(&mut self, s: &State) -> Result<Option<postgres::ScopedSeals>> {
-        if s.pg_offline && !s.preserved {
-            return Ok(None);
-        }
-        let result = run(async {
-            let pool = self.site.postgres.source.pool().await?;
-            postgres::seals(&pool, s).await
-        });
-        optional_seals(result)
-    }
-    fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof> {
-        let name = serde_json::to_value(domain).map_err(|_| Failure::InvalidConfig)?;
-        let cached = self
-            .root
-            .join(s.cut_id.to_string())
-            .join("receipts")
-            .join(format!("{}.json", name.as_str().ok_or(Failure::Ledger)?));
-        if cached.exists() {
-            return files::json(&cached);
-        }
-        self.call("prepare_return", s, Some(domain))
-    }
-}
 impl Platform for Local<'_> {
     fn database_id(&self) -> Result<i64> {
         run(async {
             sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
                 .fetch_one(&self.site.postgres.source.pool().await?)
                 .await
-                .map_err(|_| Failure::Postgres)
+                .map_err(postgres::pg)
         })
     }
     fn reconcile_jobs(&mut self, s: &State) -> Result<()> {
         mac::reconcile(s)
     }
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>> {
-        match self.call("probe", s, None)? {
+        match self.call("probe", s)? {
             Observation::Applied { proof } => Ok(Some(*proof)),
             Observation::Absent {
                 cut_id,
@@ -327,12 +282,16 @@ impl Platform for Local<'_> {
         }
     }
     fn perform(&mut self, s: &State) -> Result<()> {
-        let result: bool = self.call("perform", s, None)?;
+        let result: bool = self.call("perform", s)?;
         if result {
             Ok(())
         } else {
             Err(Failure::Uncertain)
         }
+    }
+    fn supplement(&mut self, s: &State) -> Result<Supplement> {
+        let data: Option<Supplement> = self.call("supplement", s)?;
+        data.ok_or(Failure::ProtectionUnavailable)
     }
     fn capacity(&self) -> Result<(u64, u64)> {
         backup::space(self.root)
@@ -345,12 +304,12 @@ impl Platform for Local<'_> {
         }
         Ok(hash)
     }
-    fn prepare_pg(&mut self, s: &State, public: bool) -> Result<()> {
-        run(async { postgres::prepare(&self.site.postgres.source.pool().await?, s, public).await })
+    fn prepare_pg(&mut self, s: &State) -> Result<()> {
+        run(async { postgres::prepare(&self.site.postgres.source.pool().await?, s).await })
     }
-    fn switch_pg(&mut self, s: &State, activate: bool) -> Result<()> {
+    fn switch_pg(&mut self, s: &State, change: postgres::Change) -> Result<()> {
         run(async {
-            postgres::transition(&self.site.postgres.source.pool().await?, s, activate).await
+            postgres::transition(&self.site.postgres.source.pool().await?, s, change).await
         })
     }
 }

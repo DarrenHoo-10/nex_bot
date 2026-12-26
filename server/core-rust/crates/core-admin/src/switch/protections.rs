@@ -1,8 +1,8 @@
 //! Resolve frames only after both writers have stopped. A local intent is
 //! sufficient to hide an object, never sufficient to declare it deleted.
 use super::*;
-use core_store::domains::identity::protection::{Action, ProtectionLog, Tail, scan};
-use rusqlite::{Connection, params};
+use core_store::domains::identity::protection::{ProtectionLog, Record, Tail, scan};
+
 use std::{
     fs::{self, File, OpenOptions},
     path::PathBuf,
@@ -183,7 +183,8 @@ pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
         verify_dir_owner(&dirs.workspace.dir, work_owner.uid)?;
     }
     {
-        let _edge = ProtectionLog::open(&dirs.edge.dir, s.cut_id).map_err(|_| Failure::Ledger)?;
+        let _edge =
+            ProtectionLog::open(&dirs.edge.dir, s.cut_id, s.edge).map_err(|_| Failure::Ledger)?;
     }
     {
         let _work = ProtectionLog::open_workspace(&dirs.workspace.dir, s.cut_id, s.wid)
@@ -201,18 +202,11 @@ pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn replay(
-    dirs: &ProtectionDirs,
-    s: &mut State,
-    db: &mut Connection,
-    seals: Option<&postgres::ScopedSeals>,
-    primary: bool,
-) -> Result<()> {
-    use core_domain::CoreError;
+/// Read-only validation. Never repair a torn tail in place. The offline
+/// program receives the original records and the separate PG supplement.
+pub fn read(dirs: &ProtectionDirs, s: &State) -> Result<Vec<Record>> {
+    let mut records = Vec::new();
     dirs.distinct_dirs()?;
-    if matches!(s.hold_recovery, Some(HoldRecovery::PgVerified)) && seals.is_none() {
-        return Err(Failure::Postgres);
-    }
     #[cfg(unix)]
     let owners = resolve_owners(dirs)?;
     for workspace in [None, Some(s.wid)] {
@@ -227,167 +221,30 @@ pub(crate) fn replay(
         }
         let path = ProtectionLog::path(&entry.dir, s.cut_id, workspace);
         let wid = workspace.unwrap_or(s.edge);
-        let opened = open_readonly(&path, expected_uid);
-        let mut damaged = false;
-        let mut incomplete_tail = false;
-        match opened {
-            Ok(mut file) => {
-                let scanned = scan(&mut file, s.cut_id, |record| {
-                    if record.action.edge() != workspace.is_none()
-                        || record.wid.is_some_and(|id| id != wid)
-                        || workspace.is_some() && record.wid.is_none()
-                    {
-                        return Err(CoreError::Invalid);
-                    }
-                    let status = match (record.operation_id.as_ref(), seals) {
-                        (None, _) => "legacy",
-                        (_, None) => "pending",
-                        (_, Some(set)) if set.contains(workspace, &record.event_id) => "committed",
-                        _ => "aborted",
-                    };
-                    let tx = db.transaction().map_err(|_| CoreError::Busy)?;
-                    tx.execute(
-                        "INSERT INTO cut_protection VALUES(?,?,?,?,?,?,?,?)
-                        ON CONFLICT(event_id) DO UPDATE SET state=excluded.state WHERE cut_protection.state='pending'",
-                        params![
-                            record.event_id,
-                            s.cut_id.to_string(),
-                            wid.to_string(),
-                            record.operation_id,
-                            record.action.name(),
-                            record.object,
-                            record.version,
-                            status
-                        ],
-                    )
-                    .map_err(|_| CoreError::Busy)?;
-                    // Replaying a failed prepare may improve pending to a definitive
-                    // outcome. Never downgrade a known outcome when PG goes offline.
-                    let state: String = tx
-                        .query_row(
-                            "SELECT state FROM cut_protection WHERE event_id=?",
-                            [&record.event_id],
-                            |r| r.get(0),
-                        )
-                        .map_err(|_| CoreError::Busy)?;
-                    if state == "aborted" {
-                        tx.execute(
-                            "DELETE FROM cut_denied WHERE event_id=?",
-                            [&record.event_id],
-                        )
-                        .map_err(|_| CoreError::Busy)?;
-                    } else {
-                        let action = match record.action {
-                            Action::SessionReplacement => Action::Session,
-                            Action::Deleted if state == "pending" => Action::Isolate,
-                            other => other,
-                        };
-                        if primary && action == Action::Session && state != "pending" {
-                            tx.execute(
-                                "UPDATE user_sessions SET revoked_at=?1,version=version+1
-                                WHERE token_hash=?2 AND revoked_at IS NULL",
-                                params![now(), record.object],
-                            )
-                            .map_err(|_| CoreError::Busy)?;
-                        }
-                        tx.execute(
-                            "INSERT OR REPLACE INTO cut_denied VALUES(?,?,?,?)",
-                            params![record.event_id, action.name(), record.object, record.version],
-                        )
-                        .map_err(|_| CoreError::Busy)?;
-                    }
-                    tx.commit().map_err(|_| CoreError::Busy)
-                });
-                match scanned {
-                    Ok(Tail::Complete) => {}
-                    Ok(Tail::Incomplete(_)) => incomplete_tail = true,
-                    Err(_) if s.hold_recovery.is_some() => damaged = true,
-                    Err(_) => return Err(Failure::Ledger),
-                }
+        let mut file = open_readonly(&path, expected_uid)?;
+        let tail = scan(&mut file, s.cut_id, |record| {
+            if record.action.edge() != workspace.is_none()
+                || record.wid.is_some_and(|id| id != wid)
+                || workspace.is_some() && record.wid.is_none()
+            {
+                return Err(core_domain::CoreError::Invalid);
             }
-            Err(Failure::Locked) => return Err(Failure::Locked),
-            Err(_) if s.hold_recovery.is_some() => damaged = true,
-            Err(_) => return Err(Failure::Ledger),
-        }
-
-        let pause_scope = |s: &mut State| {
-            if workspace.is_none() {
-                s.paused.insert(Domain::Identity);
-                s.incomplete_protections.insert(Domain::Identity);
-            } else {
-                let domains = [Domain::Bots, Domain::Conversations, Domain::Memory];
-                s.paused.extend(domains);
-                s.incomplete_protections.extend(domains);
-            }
-        };
-
-        match s.hold_recovery {
-            None => {
-                if incomplete_tail {
-                    pause_scope(s);
-                }
-            }
-            Some(HoldRecovery::PgVerified) => {
-                let scope_seals = seals.ok_or(Failure::Postgres)?.scope(workspace);
-                let mut missing = false;
-                let tx = db.transaction().map_err(|_| Failure::Ledger)?;
-                for (event_id, op_id) in scope_seals {
-                    let present: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM cut_protection WHERE wid=? AND event_id=? AND state='committed')",
-                            params![wid.to_string(), event_id],
-                            |r| r.get(0),
-                        )
-                        .map_err(|_| Failure::Ledger)?;
-                    if !present {
-                        missing = true;
-                        tx.execute(
-                            "INSERT OR IGNORE INTO cut_protection VALUES(?,?,?,?,?,?,?,?)",
-                            params![
-                                event_id,
-                                s.cut_id.to_string(),
-                                wid.to_string(),
-                                Some(op_id.as_str()),
-                                "unknown_pg_seal",
-                                op_id,
-                                0i64,
-                                "pending"
-                            ],
-                        )
-                        .map_err(|_| Failure::Ledger)?;
-                    }
-                }
-                tx.commit().map_err(|_| Failure::Ledger)?;
-                if missing {
-                    pause_scope(s);
-                    if workspace.is_none() {
-                        s.revoke_all_sessions = true;
-                    }
-                }
-            }
-            Some(HoldRecovery::OfflineRestricted) => {
-                if damaged || incomplete_tail {
-                    pause_scope(s);
-                    if workspace.is_none() {
-                        s.revoke_all_sessions = true;
-                    }
-                }
-            }
-        }
-    }
-    if primary && s.revoke_all_sessions {
-        db.execute(
-            "UPDATE user_sessions SET revoked_at=?1,version=version+1 WHERE revoked_at IS NULL",
-            params![now()],
-        )
+            records.push(record);
+            Ok(())
+        })
         .map_err(|_| Failure::Ledger)?;
+        if !matches!(tail, Tail::Complete) {
+            return Err(Failure::Ledger);
+        }
     }
-    Ok(())
+    Ok(records)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use core_store::domains::identity::protection::Action;
 
     #[test]
     fn shared_protection_dir_and_duplicate_users_are_rejected() {
@@ -462,9 +319,7 @@ mod tests {
 
         let before_edge = files::hash(&edge_log).unwrap();
         let before_work = files::hash(&work_log).unwrap();
-        let mut db = Connection::open_in_memory().unwrap();
-        returning::initialize(&db, &s).unwrap();
-        replay(&dirs, &mut s, &mut db, None, false).unwrap();
+        assert!(read(&dirs, &s).unwrap().is_empty());
         assert_eq!(files::hash(&edge_log).unwrap(), before_edge);
         assert_eq!(files::hash(&work_log).unwrap(), before_work);
 
@@ -551,7 +406,9 @@ mod tests {
                 }
             }
         }
-        panic!("need two distinct non-root Unix users (set NEX_TEST_EDGE_USER / NEX_TEST_WORK_USER)");
+        panic!(
+            "need two distinct non-root Unix users (set NEX_TEST_EDGE_USER / NEX_TEST_WORK_USER)"
+        );
     }
 
     /// Requires root on Unix/Linux with two distinct non-root system accounts
@@ -610,8 +467,14 @@ mod tests {
         let work_log = dirs.path(s.cut_id, Some(s.wid));
         let edge_meta = fs::symlink_metadata(&edge_log).unwrap();
         let work_meta = fs::symlink_metadata(&work_log).unwrap();
-        assert_eq!((edge_meta.uid(), edge_meta.mode() & 0o777), (edge_uid, 0o600));
-        assert_eq!((work_meta.uid(), work_meta.mode() & 0o777), (work_uid, 0o600));
+        assert_eq!(
+            (edge_meta.uid(), edge_meta.mode() & 0o777),
+            (edge_uid, 0o600)
+        );
+        assert_eq!(
+            (work_meta.uid(), work_meta.mode() & 0o777),
+            (work_uid, 0o600)
+        );
 
         // Copy test binary into the 0755 temp root so non-root users can execute it
         // even when cargo target lives under a private build directory.
@@ -634,6 +497,7 @@ mod tests {
                 .env("NEX_HELPER_WORK_DIR", &work_dir)
                 .env("NEX_HELPER_CUT_ID", s.cut_id.to_string())
                 .env("NEX_HELPER_WID", s.wid.to_string())
+                .env("NEX_HELPER_EDGE_WID", s.edge.to_string())
                 .uid(uid)
                 .gid(gid)
                 .status()
@@ -645,35 +509,33 @@ mod tests {
         let before_work_len = fs::symlink_metadata(&work_log).unwrap().len();
         assert!(before_edge_len > 0 && before_work_len > 0);
 
-        let mut db = Connection::open_in_memory().unwrap();
-        returning::initialize(&db, &s).unwrap();
-        replay(&dirs, &mut s, &mut db, None, true).unwrap();
-
-        let edge_count: i64 = db
-            .query_row(
-                "SELECT count(*) FROM cut_denied WHERE kind='session'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let work_count: i64 = db
-            .query_row(
-                "SELECT count(*) FROM cut_denied WHERE kind='bot_delete'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(edge_count, 1);
-        assert_eq!(work_count, 1);
-
+        let rows = read(&dirs, &s).unwrap();
+        assert_eq!(
+            rows.iter().filter(|r| r.action.name() == "session").count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.action.name() == "bot_delete")
+                .count(),
+            1
+        );
         let after_edge = fs::symlink_metadata(&edge_log).unwrap();
         let after_work = fs::symlink_metadata(&work_log).unwrap();
         assert_eq!(
-            (after_edge.uid(), after_edge.mode() & 0o777, after_edge.len()),
+            (
+                after_edge.uid(),
+                after_edge.mode() & 0o777,
+                after_edge.len()
+            ),
             (edge_uid, 0o600, before_edge_len)
         );
         assert_eq!(
-            (after_work.uid(), after_work.mode() & 0o777, after_work.len()),
+            (
+                after_work.uid(),
+                after_work.mode() & 0o777,
+                after_work.len()
+            ),
             (work_uid, 0o600, before_work_len)
         );
 
@@ -696,7 +558,12 @@ mod tests {
         match role.as_str() {
             "edge" => {
                 // Edge user can open its own pre-created log and cannot open workspace dir/log.
-                let log = ProtectionLog::open_existing(&edge_dir, cut, None).unwrap();
+                let log = ProtectionLog::open_existing_edge(
+                    &edge_dir,
+                    cut,
+                    Uuid::parse_str(&std::env::var("NEX_HELPER_EDGE_WID").unwrap()).unwrap(),
+                )
+                .unwrap();
                 drop(log);
                 assert!(fs::read_dir(&work_dir).is_err());
                 assert!(ProtectionLog::open_existing(&work_dir, cut, Some(wid)).is_err());
@@ -726,7 +593,14 @@ mod tests {
                 let log = ProtectionLog::open_existing(&work_dir, cut, Some(wid)).unwrap();
                 drop(log);
                 assert!(fs::read_dir(&edge_dir).is_err());
-                assert!(ProtectionLog::open_existing(&edge_dir, cut, None).is_err());
+                assert!(
+                    ProtectionLog::open_existing_edge(
+                        &edge_dir,
+                        cut,
+                        Uuid::parse_str(&std::env::var("NEX_HELPER_EDGE_WID").unwrap()).unwrap()
+                    )
+                    .is_err()
+                );
 
                 let op = "op-two-user";
                 let obj = "bot-two-user";
