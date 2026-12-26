@@ -2,6 +2,7 @@
 
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
 
+- [Android 0.2.117 增量预览版发布验收：统一邮箱优先登录与内置工作区更新（2026-12-26）](release-android-02117-20261226.md)
 - [Core 与 Web UI 生产部署验收：邮箱登录/注册、记忆单调度与 SQLite 缓存优化（2026-12-26）](core-7f2acece-20261226.md)
 - [仅 Core 生产热修部署验收：HTTP keepAliveTimeout 与 routines.tick 空转广播修复（2026-12-26）](core-2c8fad15-20261226.md)
 - [0.9.118 四端发布验收 · 群聊讨论、任务拆分、界面改动对比与升级会话接管（2026-12-26）](release-09118-20261226.md)
