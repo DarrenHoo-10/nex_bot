@@ -314,7 +314,7 @@ const CALL_PARENTS: &str = "INSERT INTO app.users(wid,id,status) VALUES(app.curr
 
 fn tool_parent(device: &str, id: &str) -> String {
     let device = Uuid::parse_str(device).unwrap();
-    assert!(id.bytes().all(|c| c.is_ascii_alphabetic()));
+    assert!(id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
     format!("INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
         runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
         target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)

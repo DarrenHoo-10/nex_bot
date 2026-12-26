@@ -124,7 +124,10 @@ fn hand_over(dir: &Path, path: &Path, owner: (u32, u32)) -> Result<()> {
         .open(path)
         .map_err(|_| Failure::Permission)?;
     let m = file.metadata().map_err(|_| Failure::Permission)?;
-    if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 || (m.uid() != 0 && m.uid() != owner.0)
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.mode() & 0o077 != 0
+        || (m.uid() != 0 && m.uid() != owner.0)
     {
         return Err(Failure::Permission);
     }
@@ -173,7 +176,8 @@ pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
         verify_dir_owner(&dirs.workspace.dir, work_uid)?;
     }
     {
-        let _edge = ProtectionLog::open(&dirs.edge.dir, s.cut_id, s.edge).map_err(|_| Failure::Ledger)?;
+        let _edge =
+            ProtectionLog::open(&dirs.edge.dir, s.cut_id, s.edge).map_err(|_| Failure::Ledger)?;
     }
     {
         let _work = ProtectionLog::open_workspace(&dirs.workspace.dir, s.cut_id, s.wid)
@@ -282,7 +286,12 @@ pub(crate) fn replay(
                         }
                         tx.execute(
                             "INSERT OR REPLACE INTO cut_denied VALUES(?,?,?,?)",
-                            params![record.event_id, action.name(), record.object, record.version],
+                            params![
+                                record.event_id,
+                                action.name(),
+                                record.object,
+                                record.version
+                            ],
                         )
                         .map_err(|_| CoreError::Busy)?;
                     }
@@ -541,7 +550,9 @@ mod tests {
                 }
             }
         }
-        panic!("need two distinct non-root Unix users (set NEX_TEST_EDGE_USER / NEX_TEST_WORK_USER)");
+        panic!(
+            "need two distinct non-root Unix users (set NEX_TEST_EDGE_USER / NEX_TEST_WORK_USER)"
+        );
     }
 
     /// Requires root on Unix/Linux with two distinct non-root system accounts
@@ -598,8 +609,14 @@ mod tests {
         let work_log = dirs.path(s.cut_id, Some(s.wid));
         let edge_meta = fs::symlink_metadata(&edge_log).unwrap();
         let work_meta = fs::symlink_metadata(&work_log).unwrap();
-        assert_eq!((edge_meta.uid(), edge_meta.mode() & 0o777), (edge_uid, 0o600));
-        assert_eq!((work_meta.uid(), work_meta.mode() & 0o777), (work_uid, 0o600));
+        assert_eq!(
+            (edge_meta.uid(), edge_meta.mode() & 0o777),
+            (edge_uid, 0o600)
+        );
+        assert_eq!(
+            (work_meta.uid(), work_meta.mode() & 0o777),
+            (work_uid, 0o600)
+        );
 
         // Copy test binary into the 0755 temp root so non-root users can execute it
         // even when cargo target lives under a private build directory.
@@ -658,11 +675,19 @@ mod tests {
         let after_edge = fs::symlink_metadata(&edge_log).unwrap();
         let after_work = fs::symlink_metadata(&work_log).unwrap();
         assert_eq!(
-            (after_edge.uid(), after_edge.mode() & 0o777, after_edge.len()),
+            (
+                after_edge.uid(),
+                after_edge.mode() & 0o777,
+                after_edge.len()
+            ),
             (edge_uid, 0o600, before_edge_len)
         );
         assert_eq!(
-            (after_work.uid(), after_work.mode() & 0o777, after_work.len()),
+            (
+                after_work.uid(),
+                after_work.mode() & 0o777,
+                after_work.len()
+            ),
             (work_uid, 0o600, before_work_len)
         );
 

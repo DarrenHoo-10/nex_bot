@@ -87,14 +87,16 @@ impl Hooks<PgRead, PgWrite> for Local {
     ) -> Pending<'a, Value> {
         panic!("local export needs no external hook")
     }
+    fn export_group<'a>(&'a self, _: &'a mut PgRead, _: &'a Selection) -> Pending<'a, Value> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
     fn copy_files<'a>(
         &'a self,
-        tx: &'a mut PgWrite,
-        source: &'a str,
-        target: &'a str,
-        content: &'a str,
-    ) -> Pending<'a, String> {
-        panic!("local export needs no external hook")
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a mut [(String, String)],
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
     }
 }
 
