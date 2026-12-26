@@ -84,6 +84,7 @@ pub(super) struct Page {
     pub last: Vec<Value>,
     pub hash: Vec<u8>,
     pub scanned: u64,
+    pub absent_ciphertext_rows: u64,
 }
 
 impl Mapping {
@@ -291,6 +292,7 @@ impl Source {
         let mut last = Vec::new();
         let mut hash = Context::new(&SHA256);
         let mut scanned = 0;
+        let mut absent_ciphertext_rows = 0;
         while let Some(row) = query.next()? {
             let raw = (0..names.len())
                 .map(|i| {
@@ -326,15 +328,20 @@ impl Source {
                 })
                 .collect::<Result<_>>()?;
             // Filters must not hide a bad key or a damaged nonempty ciphertext.
+            let mut absent = false;
             for c in m.columns.iter().filter(|c| c.kind.encrypted()) {
                 let secrets = secrets.ok_or(Error::Key)?;
                 match view.get(c.source)? {
                     Value::Null if c.nullable => (),
+                    Value::Text(s) if s.is_empty() && c.kind == Kind::OptionalCiphertext => {
+                        absent = true;
+                    }
                     Value::Text(s) if s.is_empty() => self.check_object(view, c.kind)?,
                     Value::Text(s) if secrets.verify(s) => (),
                     _ => return Err(Error::Invalid),
                 }
             }
+            absent_ciphertext_rows += u64::from(absent);
             if !(m.filter)(view)? {
                 continue;
             }
@@ -366,6 +373,7 @@ impl Source {
             last,
             hash: hash.finish().as_ref().to_vec(),
             scanned,
+            absent_ciphertext_rows,
         })
     }
     fn check_object(&self, row: RowView<'_>, kind: Kind) -> Result<()> {
@@ -495,6 +503,13 @@ fn normalize(value: Value, c: &Column) -> Result<Value> {
         | (Value::Text(_), Kind::Text)
         | (Value::Blob(_), Kind::Bytes) => {}
         (Value::Integer(n), Kind::Int4) if i32::try_from(*n).is_ok() => {}
+        (Value::Text(s), Kind::OptionalCiphertext) if s.is_empty() => {
+            return if c.nullable {
+                Ok(Value::Null)
+            } else {
+                Err(Error::Invalid)
+            };
+        }
         (Value::Text(_), kind) if kind.encrypted() => {}
         (Value::Text(s), Kind::Jsonb) => {
             let json = serde_json::from_str::<serde_json::Value>(s).map_err(|_| Error::Invalid)?;

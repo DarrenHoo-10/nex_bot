@@ -467,9 +467,11 @@ async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Resul
 
 fn read(row: &PgRow, i: usize, kind: Kind) -> Result<Value> {
     let cell = match kind {
-        Kind::Text | Kind::Ciphertext | Kind::OffloadableCiphertext { .. } | Kind::Jsonb => {
-            row.try_get::<Option<String>, _>(i)?.map(Value::Text)
-        }
+        Kind::Text
+        | Kind::Ciphertext
+        | Kind::OptionalCiphertext
+        | Kind::OffloadableCiphertext { .. }
+        | Kind::Jsonb => row.try_get::<Option<String>, _>(i)?.map(Value::Text),
         Kind::Uuid => row
             .try_get::<Option<Uuid>, _>(i)?
             .map(|v| Value::Text(v.to_string())),

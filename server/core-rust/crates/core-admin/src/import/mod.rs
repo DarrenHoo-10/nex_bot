@@ -47,6 +47,9 @@ impl From<sqlx::Error> for Error {
 pub enum Kind {
     Text,
     Ciphertext,
+    /// An empty string means absent. The filter sees the original value.
+    /// Retained rows require a nullable column and project the sentinel to NULL.
+    OptionalCiphertext,
     /// Empty text requires a nonblank object key and a SHA-256 digest.
     /// By default both are source columns on this row.
     OffloadableCiphertext {
@@ -75,7 +78,10 @@ pub struct ObjectLookup {
 
 impl Kind {
     fn encrypted(self) -> bool {
-        matches!(self, Self::Ciphertext | Self::OffloadableCiphertext { .. })
+        matches!(
+            self,
+            Self::Ciphertext | Self::OptionalCiphertext | Self::OffloadableCiphertext { .. }
+        )
     }
 }
 
@@ -256,6 +262,8 @@ pub struct Report {
     pub inserted: u64,
     pub sealed: bool,
     pub filtered: u64,
+    /// Sum of mapping counts, accumulated only during verification.
+    pub absent_ciphertext_rows: u64,
     pub ignored_columns: u64,
     pub mappings: Vec<Audit>,
 }
@@ -270,6 +278,8 @@ pub struct Audit {
     pub defaults: &'static [&'static str],
     pub scanned: u64,
     pub filtered: u64,
+    /// Source rows with at least one empty OptionalCiphertext, including filtered rows.
+    pub absent_ciphertext_rows: u64,
 }
 struct Input<'a> {
     snapshot: usize,
@@ -381,6 +391,7 @@ impl<'a> Import<'a> {
                     defaults: m.defaults,
                     scanned: if m.omitted() { count } else { 0 },
                     filtered: 0,
+                    absent_ciphertext_rows: 0,
                 });
             }
             combined.update(&hash);
@@ -485,6 +496,10 @@ impl<'a> Import<'a> {
                         verified += page.rows.len() as i64;
                         self.report.checked += page.rows.len() as u64;
                     }
+                    // A fully filtered page has no target rows or checkpoint.
+                    self.report.mappings[index].absent_ciphertext_rows +=
+                        page.absent_ciphertext_rows;
+                    self.report.absent_ciphertext_rows += page.absent_ciphertext_rows;
                     if !progress(&self.report) {
                         return Err(Error::Interrupted);
                     }

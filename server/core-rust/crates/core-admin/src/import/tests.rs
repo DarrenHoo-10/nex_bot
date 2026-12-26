@@ -1,4 +1,5 @@
 mod legacy_seq;
+mod optional_ciphertext;
 mod real_schema;
 
 use super::*;
