@@ -29,3 +29,5 @@ END $$;
 CREATE TRIGGER team_remove_shots AFTER DELETE OR UPDATE OF shots_json ON app.bot_cli_dispatches
  FOR EACH ROW EXECUTE FUNCTION app.team_unpublish_shots();
 REVOKE EXECUTE ON FUNCTION app.team_unpublish_shots() FROM PUBLIC;
+
+SELECT control.register_bot_table('app.bot_cli_tool_records','清理','D23 停止派发后删除工具与任务的关联');

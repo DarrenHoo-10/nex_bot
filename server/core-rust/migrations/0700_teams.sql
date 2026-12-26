@@ -289,3 +289,6 @@ CREATE TRIGGER bot_dispatch_team_run AFTER INSERT ON app.cli_team_runs
 REVOKE EXECUTE ON FUNCTION app.bot_dispatch_team_run() FROM PUBLIC;
 
 -- Integration: (wid,bot_id) on bot_cli_sessions and bot_cli_dispatches -> app.bots(wid,id).
+
+SELECT control.register_bot_table('app.bot_cli_sessions','清理','D25 停止会话并解除绑定，不动共用目录');
+SELECT control.register_bot_table('app.bot_cli_dispatches','清理','D23 停止委派并核对结果，结果不明的不重放');
