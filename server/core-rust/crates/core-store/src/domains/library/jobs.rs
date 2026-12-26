@@ -214,7 +214,7 @@ impl PgWrite {
         available: &HashMap<String, (Page, bool)>,
         changes: &[Value],
         at: i64,
-    ) -> Result<Option<String>> {
+    ) -> Result<Vec<usize>> {
         if changes.len() > WRITE_BATCH {
             return Err(CoreError::Invalid);
         }
@@ -279,14 +279,14 @@ impl PgWrite {
                 ) {
                     return Err(e);
                 }
-                errors.push(format!("第{}页校验或版本冲突", i + 1))
+                errors.push(i)
             }
             sqlx::query("RELEASE SAVEPOINT library_page")
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?;
         }
-        Ok((!errors.is_empty()).then(|| errors.join("，")))
+        Ok(errors)
     }
 }
 
@@ -386,7 +386,13 @@ impl PgWrite {
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?;
-            if !matches!(e, CoreError::Legacy { status: 404, .. }) {
+            if !matches!(
+                e,
+                CoreError::Legacy {
+                    status: 400 | 404 | 409,
+                    ..
+                } | CoreError::Conflict
+            ) {
                 return Err(e);
             }
         }

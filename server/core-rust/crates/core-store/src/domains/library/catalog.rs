@@ -112,6 +112,7 @@ impl<M: Send> PgTx<M> {
                     let Some(d) = docs.remove(&p.id).filter(|d| verify(b, p, d).is_ok()) else {
                         // A source withdrawn between header and body reads must
                         // disappear from the result, including its old title.
+                        inv.source.hidden_books.insert(b.id.clone());
                         withdrawn.push((bi, pi));
                         continue;
                     };

@@ -1092,6 +1092,7 @@ async fn pending_turns_survive_restart_and_split_mixed_reply() {
         model.pending.store(false,Ordering::SeqCst);
         let mut pages=vec![json!({"action":"update","slug":"manual","title":"旧回复"})];
         pages.extend((1..=10).map(synthetic_page));
+        pages.push(json!({"action":"create","title":"缺少字段"}));
         *model.ready.lock().unwrap()=Some(json!({"pages":pages}));
         scheduler(run()).await.unwrap();
         let (covered,f,_)=cursor().await.unwrap();
@@ -1102,7 +1103,8 @@ async fn pending_turns_survive_restart_and_split_mixed_reply() {
         let (covered,f,error)=cursor().await.unwrap();
         assert_eq!(covered,123);
         assert_eq!(f,json!({}));
-        assert!(error.unwrap().contains("第1页"));
+        let error=error.unwrap();
+        assert!(error.contains("第1页") && error.contains("第12页"));
         assert_eq!(m.0.lock().unwrap().len(),11);
         assert_eq!(m.0.lock().unwrap()[0].1.title,"手改");
         assert_eq!(model.inbox.load(Ordering::SeqCst),1);
@@ -1175,11 +1177,46 @@ async fn ten_thousand_page_organizer_write_lock() {
         assert_eq!(inv.books[0].pages.len(),10000);
         let loaded=start.elapsed();
         let errors=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&changes,200).await.unwrap();
-        assert_eq!(errors,None);
+        assert!(errors.is_empty());
         assert_eq!(projects::existing(&inv,"repo").unwrap().pages.len(),9);
         tx.commit().await.unwrap();
         eprintln!("D26 10000 pages organizer lock through commit={:?}, headers={loaded:?}, 8 writes",start.elapsed());
         let internal:i64=sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgname='library_state' AND tgrelid NOT IN ('app.kb_books'::regclass,'app.matter_pages'::regclass,'app.library_settings'::regclass,'app.library_reading'::regclass,'app.matter_aliases'::regclass)").fetch_one(&db.admin).await.unwrap();
         assert_eq!(internal,0);
     }).await
+}
+
+#[tokio::test]
+async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
+    isolated(|db| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key,cover)
+            SELECT app.current_wid(),k,'w','different-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k,'tech' FROM unnest(ARRAY['src','dst']) k;
+            INSERT INTO app.matter_aliases VALUES(app.current_wid(),'src','dst')").await;
+        let m=Memory::default();
+        for (book,slug) in [("src","index"),("dst","topic")]{
+            m.0.lock().unwrap().push((book.into(),Page{id:slug.into(),slug:slug.into(),version:1,title:"合成示例".into(),content:"自定义正文".into(),..Default::default()}));
+        }
+        let cipher=WorkspaceCipher::from_root(&[4;32],None).unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let mut source=m.snapshot(&mut tx).await.unwrap();
+        source.owner_user_id="different-owner".into();
+        source.merge_history.insert("src".into(),json!({"name":"src","cover":"","documents":["topic"],"aliases":[]}));
+        let inv=tx.library_inventory(source,&cipher).await.unwrap();
+        assert_eq!(inv.books.len(),2);
+        tx.library_memory(&inv,&m,"project-unmerge",&json!({"key":"src"}),10).await.unwrap();
+        tx.library_edit(&inv,&m,Edit{op:"create-book",body:&json!({"title":"另一册"}),actor:"owner",at:11}).await.unwrap();
+        tx.commit().await.unwrap();
+        let cover:String=sqlx::query_scalar("SELECT cover FROM app.kb_books WHERE id='src'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(cover,"tech");
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.kb_books WHERE owner_user_id='different-owner'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(count,3);
+        let mut tx=store.read(&ctx).await.unwrap();
+        let other=m.snapshot(&mut tx).await.unwrap();
+        assert!(tx.library_inventory(other,&cipher).await.unwrap().books.is_empty());
+    }).await;
 }

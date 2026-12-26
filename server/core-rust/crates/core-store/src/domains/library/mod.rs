@@ -44,6 +44,26 @@ impl<M: Send> PgTx<M> {
     ) -> Result<Inventory> {
         self.load_inventory(input, Some(cipher)).await
     }
+    /// Resolve only this index ticket. The catalog supplies the verified
+    /// owner and scope, and D27 supplies at most one authorized body.
+    pub async fn library_index_view(
+        &mut self,
+        reader: &dyn Sources<Self>,
+        ticket: &Ticket,
+    ) -> Result<Inventory> {
+        let mut source = reader.catalog(self).await?;
+        source
+            .documents
+            .retain(|d| ticket.kind != "note" && d.page.id == ticket.id);
+        source
+            .notes
+            .retain(|n| ticket.kind == "note" && n["id"] == ticket.id);
+        let mut inv = self.load_inventory(source, None).await?;
+        for b in &mut inv.books {
+            self.library_load_pages(reader, b, 0..b.pages.len()).await?;
+        }
+        Ok(inv)
+    }
     // Organizing matters needs neither decrypted drafts nor unrelated bodies.
     pub async fn library_projects(&mut self, reader: &dyn Sources<Self>) -> Result<Inventory> {
         let input = reader.catalog(self).await?;

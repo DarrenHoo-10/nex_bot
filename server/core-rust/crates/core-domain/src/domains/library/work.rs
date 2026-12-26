@@ -186,6 +186,7 @@ pub struct PageRef {
     pub version: i64,
     pub binding: String,
     pub numbered: bool,
+    pub loose: bool,
 }
 impl PageRef {
     pub fn new(p: &Page, project: &str, numbered: bool) -> Self {
@@ -196,6 +197,7 @@ impl PageRef {
                 &json!([project, p.slug, p.access_level]).to_string(),
             ),
             numbered,
+            loose: false,
         }
     }
     pub fn matches(&self, p: &Page, project: &str) -> bool {

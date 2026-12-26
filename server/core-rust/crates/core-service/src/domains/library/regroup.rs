@@ -143,7 +143,10 @@ pub(super) async fn regroup(
         source_hash: hash(&bot),
         pages: pages
             .iter()
-            .map(|(p, key, loose)| PageRef::new(p, key, *loose))
+            .map(|(p, key, loose)| PageRef {
+                loose: *loose,
+                ..PageRef::new(p, key, false)
+            })
             .collect(),
         ..Default::default()
     };
@@ -343,7 +346,7 @@ pub(super) async fn regroup(
         if !eligible[i] {
             continue;
         }
-        let loose = p.numbered;
+        let loose = p.loose;
         let selected = choice
             .get(&i)
             .filter(|(key, _, exists)| {

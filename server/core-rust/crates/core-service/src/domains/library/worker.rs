@@ -86,11 +86,12 @@ async fn process(
     if !tx.library_current(t).await? {
         return Ok(());
     }
-    let source = svc.read(&mut tx).await?;
+    let source = tx.library_index_view(&*svc.reader, t).await?;
     drop(tx);
     let Some((_, mut before)) = input(&source, t, &*svc.reader) else {
         let mut tx = state.store()?.write(ctx, fence).await?;
-        let inv = svc.write(&mut tx).await?;
+        tx.library_lock().await?;
+        let inv = tx.library_index_view(&*svc.memory, t).await?;
         if input(&inv, t, &*svc.memory).is_none() {
             tx.library_finish_index(t, None, &[], &[], now(state)?)
                 .await?;
@@ -134,7 +135,7 @@ async fn process(
             if !tx.library_current(t).await? {
                 return Ok(());
             }
-            let current = svc.read(&mut tx).await?;
+            let current = tx.library_index_view(&*svc.reader, t).await?;
             if input(&current, t, &*svc.reader)
                 .is_none_or(|(_, lines)| &lines != all_lines.as_ref().unwrap_or(&before))
             {
@@ -156,7 +157,8 @@ async fn process(
         vectors.append(&mut data)
     }
     let mut tx = state.store()?.write(ctx, fence).await?;
-    let inv = svc.write(&mut tx).await?;
+    tx.library_lock().await?;
+    let inv = tx.library_index_view(&*svc.memory, t).await?;
     if let Some((page, latest)) = input(&inv, t, &*svc.memory)
         && &latest == all_lines.as_ref().unwrap_or(&before)
     {
@@ -714,7 +716,7 @@ async fn organize(
                 }
             }
             let applied = end - flight.offset;
-            if let Some(err) = tx
+            let errors = tx
                 .library_apply_matters(
                     &*svc.memory,
                     fresh,
@@ -723,8 +725,13 @@ async fn organize(
                     &changes[flight.offset..end],
                     at,
                 )
-                .await?
-            {
+                .await?;
+            if !errors.is_empty() {
+                let err = errors
+                    .iter()
+                    .map(|n| format!("第{}页校验或版本冲突", flight.offset + n + 1))
+                    .collect::<Vec<_>>()
+                    .join("，");
                 flight.errors = Some(match flight.errors {
                     Some(prev) => format!("{prev}，{err}"),
                     None => err,
