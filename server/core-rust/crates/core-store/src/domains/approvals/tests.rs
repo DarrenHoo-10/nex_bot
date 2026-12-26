@@ -130,10 +130,7 @@ impl Reviewer<PgWrite> for Fixture {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
-const SEED: &str =
-    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');";
+const SEED: &str = include_str!("../../../../../fixtures/D09/approval-parents.sql");
 #[tokio::test]
 async fn click_race_revocation_expiry_and_interrupted_device() {
     async fn scenario(db: crate::postgres::fixture::Database) {
@@ -520,6 +517,15 @@ async fn latest_approval_uses_index_on_ten_thousand_rows() {
         let store = db.store().await;
         let f = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(&store, &ctx, &f, SEED).await;
+        // The history below spans 500 distinct tool calls, with 20 cards per call.
+        db.seed(&store, &ctx, &f, "INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,
+            conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,
+            tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+            SELECT wid,'call'||n,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+                assistant_entry_id,'call'||n,tool_name,tool_version,target_kind,target_id,arguments_json,
+                canonical_envelope,argument_hash,'rejected',created_at
+            FROM app.tool_calls CROSS JOIN generate_series(0,499) AS n
+            WHERE wid=app.current_wid() AND id='call'").await;
         for first in (1..=10000).step_by(500) {
             db.seed(&store,&ctx,&f,&format!("INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
             SELECT app.current_wid(),n::text,'call'||(n%500),'personal','local-owner',repeat('a',64),1,'expired',n,n+1
