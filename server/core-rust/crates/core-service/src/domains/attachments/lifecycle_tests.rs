@@ -307,3 +307,38 @@ async fn race(db: Database, reference_first: bool) {
     );
     service.abort();
 }
+
+#[tokio::test]
+async fn archive_cleanup_uses_indexes_at_ten_thousand_rows() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        for page in 0..20 {
+            let lo = page * 500 + 1;
+            let hi = lo + 499;
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+                SELECT app.current_wid(),'file'||n,'test','text/plain',1,'b','s',1 FROM generate_series({lo},{hi}) n;
+                INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated,complete)
+                SELECT app.current_wid(),'a'||n,'s','b','test','text/plain',1,1,n%2=0 FROM generate_series({lo},{hi}) n;")).await;
+            store.renew_current().await.unwrap();
+        }
+        for table in ["archive_upload", "chat_attachments"] {
+            sqlx::query(&format!("ANALYZE app.{table}"))
+                .execute(&db.admin)
+                .await
+                .unwrap();
+        }
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let plan = tx.explain_archive_cleanup("b").await.unwrap();
+        eprintln!("{plan}");
+        assert!(plan.contains("archive_cleanup_bot") && plan.contains("chat_attachments_pkey"));
+        assert!(
+            !plan.contains("Seq Scan on chat_attachments")
+                && !plan.contains("Seq Scan on archive_upload")
+        );
+        drop(tx);
+    }
+    isolated(run).await;
+}

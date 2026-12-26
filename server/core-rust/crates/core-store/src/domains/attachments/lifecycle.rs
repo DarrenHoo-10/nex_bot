@@ -6,6 +6,16 @@ use core_domain::CoreError;
 
 type Links = dyn References<PgRead, PgWrite>;
 
+// Keep the 64-row lock limit stable on a DELETE rescan. A NOT EXISTS under
+// OR can hash every attachment even when only a handful of uploads are due.
+const CLEAN_ARCHIVES: &str = "WITH page AS MATERIALIZED (
+    SELECT u.wid,u.id FROM app.archive_upload u
+    LEFT JOIN app.chat_attachments c ON c.wid=u.wid AND c.id=u.id
+    WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3 AND (NOT u.complete OR c.id IS NULL)
+    ORDER BY u.id LIMIT $4 FOR UPDATE OF u)
+    DELETE FROM app.archive_upload a USING page p
+    WHERE a.wid=$1 AND (a.wid,a.id)=(p.wid,p.id) RETURNING a.id";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentProgress {
     Pending,
@@ -187,6 +197,21 @@ impl PgWrite {
         Ok(())
     }
 
+    #[cfg(feature = "test-support")]
+    pub async fn explain_archive_cleanup(&mut self, bot: &str) -> Result<String> {
+        self.lock_workflow().await?;
+        let sql = format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) {CLEAN_ARCHIVES}");
+        Ok(sqlx::query_scalar::<_, String>(&sql)
+            .bind(self.context().wid())
+            .bind(bot)
+            .bind("")
+            .bind(64_i64)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .join("\n"))
+    }
+
     pub async fn clean_attachment_page(
         &mut self,
         operation: &str,
@@ -213,16 +238,14 @@ impl PgWrite {
         let mut remaining = i64::from(limit);
         let mut after = cursor;
         if cursor.is_empty() || cursor.starts_with("archive:") {
-            // A rescan of a locking IN subquery can advance its LIMIT
-            // during DELETE. Freeze the page before changing any rows.
-            let archives=sqlx::query_scalar::<_,String>("WITH page AS MATERIALIZED (
-                SELECT u.wid,u.id FROM app.archive_upload u WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3
-                AND (NOT u.complete OR NOT EXISTS(SELECT FROM app.chat_attachments c WHERE c.wid=u.wid AND c.id=u.id))
-                ORDER BY u.id LIMIT $4 FOR UPDATE)
-                DELETE FROM app.archive_upload a USING page p
-                WHERE a.wid=$1 AND (a.wid,a.id)=(p.wid,p.id) RETURNING a.id")
-                .bind(wid).bind(bot).bind(cursor.strip_prefix("archive:").unwrap_or("")).bind(remaining)
-                .fetch_all(self.connection()).await.map_err(db_error)?;
+            let archives = sqlx::query_scalar::<_, String>(CLEAN_ARCHIVES)
+                .bind(wid)
+                .bind(bot)
+                .bind(cursor.strip_prefix("archive:").unwrap_or(""))
+                .bind(remaining)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
             remaining -= archives.len() as i64;
             if remaining == 0 {
                 return Ok(Some(format!(
