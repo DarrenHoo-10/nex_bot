@@ -1026,19 +1026,26 @@ impl Finance {
             db: store,
             api: self.clone(),
         };
-        let initial = w.binding().await?;
-        let authority = w.tool_authority(&req, &initial).await?;
-        // Only the ordinary owner path can renew a long-lived binding for
-        // this operation. Expired delegated task authority is never restored.
-        let row = if authority.delegation.is_some() {
-            initial
-        } else {
-            w.live().await?
+        let prepare = async {
+            let initial = w.binding().await?;
+            let authority = w.tool_authority(&req, &initial).await?;
+            // Renewable owner bindings may refresh here. A lost refresh is
+            // not a tools/call attempt. Never renew a delegated web login.
+            let row = if authority.delegation.is_some() {
+                initial
+            } else {
+                w.live().await?
+            };
+            let generation = w.verify_tool(&req, &row, &authority, call).await?;
+            store.validate(ctx, fence).await?;
+            Ok((row, authority, generation))
         };
-        let generation = w.verify_tool(&req, &row, &authority, call).await?;
-        if call.check().is_err() {
-            return Err(CoreError::Busy);
-        }
+        let (row, authority, generation) = match delegation::bounded(call, prepare).await {
+            Err(CoreError::Busy | CoreError::Timeout | CoreError::StaleFence) => {
+                return Err(CoreError::Busy);
+            }
+            other => other?,
+        };
         let lease = zeroize::Zeroizing::new(self.key.decrypt(s(&row["lease"]))?);
         let body = json!({
             "name": req.tool,
@@ -1051,38 +1058,44 @@ impl Finance {
             Auth::Delegation(&lease),
             Some(req.audience),
         );
-        let answer = tokio::select! {
+        // No network poll yet. Losing cancellation on this side is
+        // definitely unsent. A race after the first poll is indeterminate.
+        if call.check().is_err() {
+            return Err(CoreError::Busy);
+        }
+        let mut started = false;
+        let response = tokio::select! {
             biased;
-            () = call.cancel.cancelled() => return Err(CoreError::UnknownEffect),
-            timed = tokio::time::timeout_at(call.deadline.min(Instant::now()+Duration::from_secs(45)),call_fut) => match timed {
-                Ok(Ok(v)) => Ok(v),
-                Ok(Err(e)) if is_unsent(&e) => return Err(CoreError::Busy),
-                Ok(Err(
-                    CoreError::Identity {
-                        status: 408 | 500..=599,
-                        ..
-                    }
-                    | CoreError::Legacy {
-                        status: 408 | 500..=599,
-                        ..
-                    }
-                    | CoreError::TooLarge
-                    | CoreError::Invalid
-                    | CoreError::Timeout
-                    | CoreError::UnknownEffect,
-                )) => {
-                    return Err(CoreError::UnknownEffect);
-                }
-                Ok(Err(e)) => Err(e),
-                Err(_) => return Err(CoreError::UnknownEffect),
-            }
+            _=call.cancel.cancelled()=>None,
+            _=tokio::time::sleep_until(call.deadline.min(Instant::now()+Duration::from_secs(45)))=>None,
+            value=async {started=true;call_fut.await}=>Some(value),
         };
-        // A response is not publishable until both authorities and the
-        // original task still match. No post-send failure is retryable.
-        if call.check().is_err()
-            || w.verify_tool(&req, &row, &authority, call).await.ok() != Some(generation)
-            || call.check().is_err()
-        {
+        let answer = match response {
+            None if !started => return Err(CoreError::Busy),
+            Some(Err(e)) if is_unsent(&e) => return Err(CoreError::Busy),
+            None
+            | Some(Err(
+                CoreError::Identity {
+                    status: 401 | 403 | 408 | 500..=599,
+                    ..
+                }
+                | CoreError::Legacy {
+                    status: 401 | 403 | 408 | 500..=599,
+                    ..
+                }
+                | CoreError::TooLarge
+                | CoreError::Invalid
+                | CoreError::Timeout
+                | CoreError::UnknownEffect,
+            )) => return Err(CoreError::UnknownEffect),
+            Some(r) => r,
+        };
+        let after = async {
+            let fresh = w.verify_tool(&req, &row, &authority, call).await?;
+            store.validate(ctx, fence).await?;
+            Ok(fresh)
+        };
+        if delegation::bounded(call, after).await.ok() != Some(generation) {
             return Err(CoreError::UnknownEffect);
         }
         let answer = answer?;

@@ -324,6 +324,26 @@ fn parse_check(value: serde_json::Value) -> Result<(Principal, Option<Facts>)> {
     }
     Err(CoreError::Busy)
 }
+// Only an internally constructed delegated request carries this marker.
+#[derive(Clone)]
+struct DelegationReply;
+fn delegated_reply(raw: &[u8]) -> Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Proof {
+        ok: bool,
+        delegated: bool,
+        version: u64,
+    }
+    if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(CoreError::Unauthorized);
+    }
+    let p: Proof = serde_json::from_slice(raw).map_err(|_| CoreError::Unauthorized)?;
+    if !p.ok || !p.delegated || p.version == 0 || p.version > i64::MAX as u64 {
+        return Err(CoreError::Unauthorized);
+    }
+    Ok(serde_json::json!({"ok":true,"delegated":true,"version":p.version}))
+}
 async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: S,
     request: Request<Body>,
@@ -332,6 +352,8 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .await
         .map_err(|_| CoreError::Busy)?;
     let registry = request.uri().path() == services::REGISTRY;
+    let delegated = request.uri().path() == channel::ACTIVE
+        && request.extensions().get::<DelegationReply>().is_some();
     let stock = !registry && channel::edge_path(request.uri().path());
     let receive = async move {
         let response = client
@@ -343,6 +365,14 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let bytes = to_bytes(Body::new(response.into_body()), 128 * 1024)
                 .await
                 .map_err(|_| CoreError::Busy)?;
+            if delegated {
+                match status {
+                    200 => return delegated_reply(&bytes),
+                    401 => return Err(CoreError::Unauthorized),
+                    403 => return Err(CoreError::Forbidden),
+                    _ => (),
+                }
+            }
             let data: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| CoreError::Busy)?;
             return match status {
@@ -382,6 +412,50 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn delegated_active_replies_are_strict_before_json_map_decoding() {
+        for (raw, accepted) in [
+            (r#"{"ok":true,"delegated":true,"version":1}"#, true),
+            (r#"{"ok":true}"#, false),
+            (
+                r#"{"ok":false,"ok":true,"delegated":true,"version":1}"#,
+                false,
+            ),
+            (
+                r#"{"ok":true,"delegated":false,"dele\u0067ated":true,"version":1}"#,
+                false,
+            ),
+            (
+                r#"{"ok":true,"delegated":true,"version":1,"version":2}"#,
+                false,
+            ),
+            (r#"{"ok":true,"delegated":true,"version":0}"#, false),
+            (r#"{"ok":true,"delegated":true,"version":-1}"#, false),
+            (r#"{"ok":true,"delegated":true,"version":"1"}"#, false),
+            (r#"{"ok":true,"delegated":true,"version":1.0}"#, false),
+            (
+                r#"{"ok":true,"delegated":true,"version":1,"extra":false}"#,
+                false,
+            ),
+            ("[true,true,1]", false),
+        ] {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let mut request = Request::post(channel::ACTIVE).body(Body::empty()).unwrap();
+            request.extensions_mut().insert(DelegationReply);
+            let peer = async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0; 1024];
+                assert!(server.read(&mut buf).await.unwrap() > 0);
+                server.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}",raw.len()).as_bytes()).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(check(client, request), peer);
+            if accepted {
+                assert_eq!(result.unwrap()["version"], 1);
+            } else {
+                assert!(matches!(result, Err(CoreError::Unauthorized)));
+            }
+        }
+    }
     #[tokio::test]
     async fn only_a_definite_denial_from_g_is_unauthorized() {
         for (status, body) in [

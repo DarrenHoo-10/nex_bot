@@ -16,6 +16,7 @@ pub(super) enum Endpoint<'a> {
     Registry,
     CollectorOwner,
     Stock(&'static str),
+    Delegated,
 }
 
 impl WorkspaceAuth {
@@ -30,6 +31,7 @@ impl WorkspaceAuth {
             Endpoint::Directory(session) => ("directory", DIRECTORY, session),
             Endpoint::Bind => ("push", "/internal/push/bind", None),
             Endpoint::Current => ("push", "/internal/push/check", None),
+            Endpoint::Delegated => ("stock", channel::ACTIVE, None),
             Endpoint::Stock(path) if channel::edge_path(path) && path != REGISTRY => {
                 ("stock", path, None)
             }
@@ -52,13 +54,16 @@ impl WorkspaceAuth {
         let (salt, digest) = env.nonce.split_once('.').ok_or(CoreError::Busy)?;
         env.nonce = format!("{salt}~{role}~{}.{digest}", hex(&sha(&data)));
         let (raw, sig) = self.outgoing.sign(&env)?.encode();
-        let req = Request::post(path)
+        let mut req = Request::post(path)
             .header("host", "localhost")
             .header("content-type", "application/json")
             .header(ENVELOPE, raw)
             .header(SIGNATURE, sig)
             .body(Body::from(data))
             .map_err(|_| CoreError::Busy)?;
+        if matches!(endpoint, Endpoint::Delegated) {
+            req.extensions_mut().insert(DelegationReply);
+        }
         tokio::select! {
             biased;
             _ = call.cancel.cancelled() => Err(CoreError::Busy),
