@@ -48,6 +48,7 @@ pub struct PushCliAttention {
     pub session_title: Option<String>,
     pub device_id: String,
     pub state: String,
+    pub online: bool,
     pub device_name: Option<String>,
     pub seen_at: i64,
     pub turn_ended_at: i64,
@@ -243,7 +244,8 @@ impl<M: Send> PgTx<M> {
                     s.title, s.device_id, d.name AS device_name
              FROM app.cli_agent_requests r
              JOIN app.cli_agent_sessions s ON (s.wid,s.key)=(r.wid,r.session_key)
-             LEFT JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status<>'revoked'
+             JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status='bound'
+             JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(d.wid,d.id,d.connection)
              WHERE r.wid=$1 AND r.id=$2 AND r.status='pending' AND NOT r.team_held
                AND r.expires_at>$3 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
                AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
@@ -280,6 +282,9 @@ impl<M: Send> PgTx<M> {
         let wid = self.context().wid();
         let row = sqlx::query(
             "SELECT s.title, s.device_id, s.state, d.name AS device_name,
+                    EXISTS(SELECT FROM app.devices x
+                      JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(x.wid,x.id,x.connection)
+                      WHERE x.wid=s.wid AND x.id=s.device_id AND x.status='bound') AS online,
                     a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
                     p.preview
              FROM app.cli_agent_sessions s
@@ -308,6 +313,7 @@ impl<M: Send> PgTx<M> {
             session_title: row.try_get("title").map_err(db_error)?,
             device_id: row.try_get("device_id").map_err(db_error)?,
             state: row.try_get("state").map_err(db_error)?,
+            online: row.try_get("online").map_err(db_error)?,
             device_name: row.try_get("device_name").map_err(db_error)?,
             seen_at: row
                 .try_get::<Option<i64>, _>("seen_at")
@@ -340,20 +346,6 @@ impl<M: Send> PgTx<M> {
         .bind(wid)
         .bind(key)
         .bind(decision_id)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
-    }
-
-    pub async fn push_cli_has_pending_request(&mut self, key: &str, at: i64) -> Result<bool> {
-        let wid = self.context().wid();
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM app.cli_agent_requests
-              WHERE wid=$1 AND session_key=$2 AND status='pending' AND NOT team_held AND expires_at>$3)",
-        )
-        .bind(wid)
-        .bind(key)
-        .bind(at)
         .fetch_one(self.connection())
         .await
         .map_err(db_error)

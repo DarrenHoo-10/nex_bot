@@ -399,9 +399,9 @@ impl Authoritative {
             }
             "decide" => tx.push_cli_has_decide(&key, decision_id.as_deref()).await?,
             "needs_you" => {
-                tx.push_cli_has_pending_request(&key, at).await?
-                    || (row.state == "waiting"
-                        && !tx.push_cli_has_any_pending_request(&key, at).await?)
+                row.online
+                    && row.state == "waiting"
+                    && !tx.push_cli_has_any_pending_request(&key, at).await?
             }
             _ => false,
         };
@@ -1481,8 +1481,10 @@ mod tests {
                      INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id) VALUES
                        (app.current_wid(),'m-read','b1','local-owner',1,'assistant','message','answer:1','已读消息',{now},'t1','c1'),
                        (app.current_wid(),'m-unread','b1','local-owner',2,'assistant','message','answer:2','报表已整理完毕，结论：营收增长 12%。',{now},'t1','c1');
-                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
-                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','mac','1','bound','[]',1,1);
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
                      INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
                        VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','修复登录页','waiting',{now},1,{now});
                      INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
@@ -1649,8 +1651,10 @@ mod tests {
                 &format!(
                     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
                      INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
-                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
-                       VALUES(app.current_wid(),'dev1','personal','local-owner','办公电脑','mac','1','bound','[]',1,1);
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','办公电脑','macos','1','bound','[]',1,1,'22222222-2222-2222-2222-222222222222');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','22222222-2222-2222-2222-222222222222');
                      INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at) VALUES
                        (app.current_wid(),'dev1:pi:turn','dev1','pi','turn','','/src','主会话','idle',false,{now},1,{now}),
                        (app.current_wid(),'dev1:pi:held','dev1','pi','held','','/src','托管会话','waiting',false,{now},1,{now}),
@@ -2249,8 +2253,10 @@ mod tests {
                 &format!(
                     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
                      INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
-                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
-                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','mac','1','bound','[]',1,1);
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'33333333-3333-3333-3333-333333333333');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','33333333-3333-3333-3333-333333333333');
                      INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
                        VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','排查脚本','waiting',{now},1,{now});
                      INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at) VALUES
@@ -2442,6 +2448,149 @@ mod tests {
             assert_eq!(items[1]["phase"], "done");
             assert_eq!(act_json["aps"]["content-state"]["waiting"], 1);
             assert_eq!(act_json["aps"]["content-state"]["unread"], 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cli_needs_you_suppresses_when_card_pending_or_device_offline() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[12; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[12; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "读取文件"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection) VALUES
+                       (app.current_wid(),'dev-on','personal','local-owner','在线开发机','macos','1','bound','[]',1,1,'44444444-4444-4444-4444-444444444444'),
+                       (app.current_wid(),'dev-off','personal','local-owner','离线开发机','macos','1','bound','[]',1,1,'55555555-5555-5555-5555-555555555555');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev-on','44444444-4444-4444-4444-444444444444');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev-on:pi:has-card','dev-on','pi','has-card','','/src','有卡会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev-on:pi:bare-wait','dev-on','pi','bare-wait','','/src','纯等待会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev-off:pi:offline-wait','dev-off','pi','offline-wait','','/src','离线会话','waiting',{now},1,{now});
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at) VALUES
+                       (app.current_wid(),'card-on','dev-on:pi:has-card','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'card-off','dev-off:pi:offline-wait','permission','read','{req_summary}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "dd".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // 1. Online session with a visible pending card pushes the card only, never a duplicate generic needs_you.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "card:card-on".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev-on:pi:has-card:needs_you:1000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 2. Online waiting session with NO pending requests pushes generic needs_you.
+            let bare = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        event: "dev-on:pi:bare-wait:needs_you:1000".into(),
+                        ..base.clone()
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("online waiting session without cards renders needs_you");
+            let bare_json: Value = serde_json::from_str(&bare.body).unwrap();
+            assert_eq!(bare_json["aps"]["alert"]["body"], "需要你确认一下");
+
+            // 3. Offline device (missing cli_links) suppresses both card and needs_you.
+            for event in [
+                "card:card-off",
+                "dev-off:pi:offline-wait:needs_you:1000",
+            ] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: event.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "offline event {event} must be suppressed"
+                );
+            }
         })
         .await;
     }
