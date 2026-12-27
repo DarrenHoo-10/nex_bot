@@ -230,6 +230,7 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
+        "/api/cli-agents/auto-approval",
         "/dcp/v1/connect",
     ] {
         map.remove(&(Method::GET, path));
@@ -442,6 +443,9 @@ async fn compose(
             account_workspaces: true,
         })
         .with_service(links.models())
+        .with_service(domains::approvals::SettingsModel(Box::new(
+            (*links).clone(),
+        )))
         .with_service(links.bots(protection)?)
         .with_service(links.files(files_key))
         .with_service(domains::identity::Avatars(links))

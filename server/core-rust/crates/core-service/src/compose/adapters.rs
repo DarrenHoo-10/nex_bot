@@ -109,6 +109,32 @@ impl Links {
         }
     }
 }
+impl domains::approvals::Availability for Links {
+    fn check<'a>(&'a self, tx: &'a mut PgRead, selection: &'a Value) -> Pending<'a, bool> {
+        Box::pin(async move {
+            // Old auto-approval calls modelConfig(undefined, selection ?? {}).
+            // Use the owner default, never a bot's saved model or reasoning.
+            let owner = models::Bot {
+                id: "",
+                connection: None,
+                external: false,
+            };
+            let default = json!({});
+            let input = if selection.is_null() {
+                &default
+            } else {
+                selection
+            };
+            match tx.task_model(&self.cipher, &owner, None, Some(input)).await {
+                Ok(m) => Ok(selection.is_null()
+                    || (selection["connectionId"] == m.selection.connection_id
+                        && selection["model"] == m.selection.model)),
+                Err(CoreError::Legacy { status: 400, .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+    }
+}
 impl sync::Access for Links {
     fn verify<'a>(
         &'a self,

@@ -219,6 +219,7 @@ impl Programs {
             "/api/todos",
             "/api/agents/skills",
             "/api/cli-agents/auto-approval/history",
+            "/api/cli-agents/auto-approval",
         ] {
             pair.compare("GET", path, owner, 200).await;
         }

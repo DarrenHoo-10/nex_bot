@@ -19,6 +19,11 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 pub struct Execution(pub Box<dyn Runtime<PgWrite>>);
+/// Read-only settings need model selection, but never execute a review.
+pub trait Availability: Send + Sync {
+    fn check<'a>(&'a self, tx: &'a mut PgRead, selection: &'a Value) -> Pending<'a, bool>;
+}
+pub struct SettingsModel(pub Box<dyn Availability>);
 pub struct Reviews {
     pub reviewer: Box<dyn Reviewer<PgWrite>>,
     pub model: Box<dyn CompletionPort>,
@@ -77,9 +82,17 @@ async fn settings(
     let mut tx = state.store()?.read(&ctx).await?;
     let key = state.service::<VaultKey>()?;
     let mut v = tx.approval_config(&key).await?;
-    let available = (state.service::<Reviews>()?.available)(&mut tx, &v["selection"])
-        .await?
-        .is_some_and(|m| m.matches(&v["selection"]));
+    let available = if let Some(reviews) = state.optional_service::<Reviews>() {
+        (reviews.available)(&mut tx, &v["selection"])
+            .await?
+            .is_some_and(|m| m.matches(&v["selection"]))
+    } else {
+        state
+            .service::<SettingsModel>()?
+            .0
+            .check(&mut tx, &v["selection"])
+            .await?
+    };
     v["available"] = json!(available);
     Ok(ok(v))
 }

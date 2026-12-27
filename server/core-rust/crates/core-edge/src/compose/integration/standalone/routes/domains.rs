@@ -57,6 +57,31 @@ impl Pair<'_> {
         wid: Uuid,
         session: &str,
     ) {
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents/auto-approval",
+            Value::Null,
+            200,
+            &[
+                "/enabled",
+                "/selection",
+                "/script",
+                "/version",
+                "/available",
+                "/defaultScript",
+            ],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents/auto-approval/history",
+            Value::Null,
+            200,
+            &[""],
+        )
+        .await;
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {
