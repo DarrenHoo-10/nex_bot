@@ -15,7 +15,9 @@ export function protections(ctx, snapshot, records) {
   return Array.from(new Map(records.map(r=>[r.eventId,r])).values()).map(r=>{
     if (sealed.has(r.eventId) && sealed.get(r.eventId)!==r.operationId) throw Error('operation mismatch');
     const committed=sealed.has(r.eventId);
-    const explicit=r.action==='session' || (!r.operationId && r.action==='deleted');
+    // Legacy holds have no operation ID to look up in a frozen export.
+    // They require an isolation marker, never a permanent deletion.
+    const explicit=r.action==='session' || (!r.operationId && (r.action==='deleted' || r.action==='isolate'));
     return {...r, result: committed || explicit ? 'confirmed' : (ctx.offline || ctx.emergency) ? 'unknown' : 'uncommitted'};
   });
 }

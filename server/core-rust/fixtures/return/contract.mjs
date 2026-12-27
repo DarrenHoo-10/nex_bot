@@ -79,7 +79,8 @@ test('online accepts only frozen evidence and reports both damaged logs',()=>fix
   snapshot.frozen=false;
   snapshot.inventory.bots=[{id:'b',status:'archived'}];
   close();
-  const req={ctx,snapshot,records:[],log_issues:{edge:'incomplete',workspace:'corrupt'}};
+  const req={ctx,snapshot,records:[],log_issues:{edge:{issue:'incomplete',retained:0,untrusted_from_ms:0},
+    workspace:{issue:'corrupt',retained:0,untrusted_from_ms:0}}};
   // Even a newer timestamp does not turn a periodic export into a frozen one.
   assert.throws(()=>sanitize(req),/selection/);
   ctx.export.meta.frozen=true;
@@ -106,7 +107,7 @@ test('offline accepts a periodic export only with complete logs',()=>fixture(({c
   snapshot.frozen=false;
   close();
   const req={ctx,snapshot,records:[]};
-  const issues={workspace:'incomplete'};
+  const issues={workspace:{issue:'incomplete',retained:0,untrusted_from_ms:0}};
   assert.throws(()=>sanitize({...req,log_issues:issues}),/offline protection logs/);
   assert.ok(sanitize(req));
   const check={...req,ctx:{...ctx,report:join(ctx.candidate,'verify.json')}};

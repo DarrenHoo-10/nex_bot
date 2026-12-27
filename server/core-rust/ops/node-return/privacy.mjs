@@ -304,6 +304,16 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
     const row=s.get('SELECT bot_id FROM agent_messages WHERE id=?',id);
     if (row) dirty.add(row.bot_id);
   }
+  // A confirmed message-only intent lacks the original privacy preview's
+  // derived selectors. Include citations from current and prior versions
+  // without selecting the whole bot and revoking unrelated access.
+  if (pending.messages.size) {
+    for (const {id} of s.all(`SELECT DISTINCT m.id FROM (
+        SELECT id,refs_json FROM assistant_memories UNION ALL SELECT id,refs_json FROM assistant_memory_versions
+      ) m JOIN json_each(m.refs_json) ref
+      WHERE json_extract(ref.value,'$.id') IN (SELECT value FROM json_each(?))`,
+      JSON.stringify([...pending.messages]))) pending.memories.add(id);
+  }
   const reviewed=reconcileJobs(s,evidence.message_deletion_jobs);
   cleanDerived(s,projection,dirty,isolated,reviewed,evidence,at,isolatedTasks);
   replay(s,privacy,state,pending,clear);

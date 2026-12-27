@@ -80,6 +80,10 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
     "forget": null,
     "intents": {}
   },
+  "log_issues": {
+    "edge": {"issue": "incomplete", "retained": 3, "untrusted_from_ms": 1000},
+    "workspace": {"issue": "corrupt", "retained": 1, "untrusted_from_ms": 1000}
+  },
   "violations": {
     "deletions": 0, "revocations": 0, "forgotten": 0, "tasks": 0, "tools": 0,
     "outbox": 0, "dispatch": 0, "delegations": 0, "wakeups": 0, "routines": 0,
@@ -94,6 +98,9 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 ~~~
 
 - 第二份 kind 固定为 verify。input 中 protection 数组顺序为公共域、主区日志的原始文件摘要，缺失位置为 null。应急时 supplement_sha256 为 null，离线时 frozen_ms 为 null。input.pg_system_id 使用十进制字符串，以保留 PostgreSQL 的 64 位整数精度。
+- `log_issues` 只列有问题的区，`edge` 是公共域，`workspace` 是主区。两份日志都完整时省略该字段，读取时按空对象处理。两阶段分别从文件头核对原文件摘要和每帧，只采用首个异常之前已校验通过的连续记录，绝不跳过坏帧去读后续记录。普通离线切回遇到任何异常就停。在线常规切回须有两区冻结导出，应急须经人工确认。这两种模式均保留已验证前缀，按正常规则核对提交和隔离。核定后文件摘要发生变化仍须停止本次尝试。
+- `issue` 限于 `missing`（缺失）、`unreadable`（无法读取）、`incomplete`（断尾）、`corrupt`（损坏或范围不符）。`retained` 是该区保留的完整帧数，在去重及核对提交前统计，缺失时为 0。首个未验证帧从 1 开始，编号为 `retained + 1`。`untrusted_from_ms` 是需要人工核对的起点，以 Unix 毫秒表示。帧内没有时间，保守取同一切换号、代次的开始时间，无法确定时写 0，显示为“起点未知”。这两个数均为非负安全整数。
+- 控制器逐区逐字段比较 `report.json` 和 `verify.json` 的 `log_issues`，任何不一致均不得启动。即使 ok 为 true，也须在切回结果和状态中向值班人显示每区问题、保留数和核对时间起点。判断是否使用冻结导出或应急流程看 input.emergency，切勿把告警计为阻断项。
 - files 是关闭数据库且已处理 WAL 后的文件原始字节摘要，core、runtime、forget 分别对应 core.db、runtime.db、forget-journal.json。遗忘文件不存在时 forget 为 null。intents 为候选 deleted-workspaces 目录内每个标记的文件名（含 .json）到摘要的映射。不得再写数据库。
 - violations 为每种阻断问题的条数，两份报告都必须覆盖全部 required_checks 且全为零。cursor_base、privacy_base 是实测基数，cursor、privacy 是旧端重置后实际值。控制器自行读取原快照和候选的 sync_state、sync_events、sqlite_sequence，另验完整性和外键。
 - 非阻断提醒与逐表统计可写同一私有目录的 details.json。核对失败时不启动。本次目录作废，重新 rollback 重探 PG 后另建尝试。正式替换前后要核同一组 files，已记录原端启动时禁止再覆盖。

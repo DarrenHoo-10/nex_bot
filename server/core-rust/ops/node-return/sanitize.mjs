@@ -24,7 +24,7 @@ export function sanitize({ctx,snapshot,records,log_issues={},test_only=false},pr
   validateRequest(ctx,'sanitize',snapshot,log_issues);
   validateSchema(snapshot,test_only);
   const missingLogs=Object.keys(log_issues).length;
-  beginAttempt(ctx);
+  beginAttempt(ctx,log_issues);
   snapshot??={state:{},inventory:{},evidence:{},unavailable:['emergency']};
   const source=original(ctx,snapshot);
   const report={version:2,at:Date.now(),reset:source.reset,accounts:{},skipped:{},removed:{},protections:{},

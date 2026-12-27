@@ -38,7 +38,8 @@ export function decisions(ctx,snapshot,records) {
   return records.map(event=>{
     const commit=accepted.has(event.eventId);
     if (commit && accepted.get(event.eventId)!==event.operationId) throw Error('wrong seal');
-    const known=commit || event.action==='session' || (event.action==='deleted' && !event.operationId);
+    const legacyDeny=event.operationId==null && ['isolate','deleted'].includes(event.action);
+    const known=commit || event.action==='session' || legacyDeny;
     return {...event,result:known?'confirmed':ctx.emergency||ctx.offline?'unknown':'uncommitted'};
   });
 }

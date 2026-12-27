@@ -94,18 +94,68 @@ for(const emergency of [false,true]) test('P1-4 automatic approvals revoked, eme
   inspect(f,s=>assert.ok(!s.get("SELECT 1 FROM agent_approval_settings WHERE mode='full' UNION SELECT 1 FROM agent_approval_rules UNION SELECT 1 FROM auto_approval_settings WHERE enabled=1")));
   corrupt(req,"UPDATE agent_approval_settings SET mode='full'");
 }));
+for (const emergency of [false,true]) test('verified prefix revokes, isolates, deletes and forgets, emergency='+emergency,()=>fixture(f=>{
+  const {ctx,s,snapshot}=f;
+  ctx.emergency=emergency;
+  ctx.offline=emergency;
+  message(s);
+  s.run("INSERT INTO assistant_memories(id,bot_id,kind,title,content,refs_json,created_at,updated_at) VALUES('keep','b','fact','other','keep','[]',1,1)");
+  if (!emergency) {
+    s.run("INSERT INTO assistant_memories(id,bot_id,kind,title,content,refs_json,created_at,updated_at) VALUES('mixed','b','fact','revised','current','[]',1,1)");
+    s.run("INSERT INTO assistant_memory_versions VALUES('mixed',1,'prior',?,1)",JSON.stringify([{id:'m'}]));
+  }
+  const [hold,removed]=[randomUUID(),randomUUID()];
+  const registry=new DatabaseSync(ctx.legacy_directory);
+  try {
+    for (const [wid,subject] of [[hold,'held'],[removed,'gone']]) {
+      ctx.accounts[wid]=digest([ctx.issuer,subject]);
+      registry.prepare('INSERT INTO enrollment VALUES(?,?,?,?)').run(wid,ctx.accounts[wid],subject,Buffer.alloc(32,1));
+    }
+  } finally {registry.close();}
+  const token=s.get("SELECT token_hash FROM user_sessions WHERE id='s'").token_hash;
+  snapshot.evidence['app.protection_commit']=[{event_id:'forget',operation_id:'op'}];
+  const records=[
+    {action:'session',eventId:'logout',object:token},
+    {action:'isolate',eventId:'hold',object:hold},
+    {action:'deleted',eventId:'removed',object:removed},
+    {action:'message_forget',eventId:'forget',object:'m',operationId:'op'}
+  ];
+  const log_issues={edge:{issue:'incomplete',retained:3,untrusted_from_ms:700},
+    workspace:{issue:'corrupt',retained:1,untrusted_from_ms:700}};
+  const req=run(f,records,{log_issues});
+  for (const [wid,state] of [[hold,'unknown'],[removed,'confirmed']]) {
+    const marker=join(ctx.candidate,'deleted-workspaces',ctx.accounts[wid]+'.json');
+    assert.equal(JSON.parse(readFileSync(marker)).state,state);
+  }
+  inspect(f,s=>{
+    assert.ok(s.get("SELECT revoked_at FROM user_sessions WHERE id='s'").revoked_at);
+    assert.ok(s.get("SELECT 1 FROM deleted_subjects WHERE subject='gone'"));
+    assert.ok(!s.get("SELECT 1 FROM agent_messages WHERE id='m' AND deleted_at IS NULL AND content='private'"));
+    assert.ok(!s.get("SELECT 1 FROM assistant_memories WHERE id='memo' AND status='active'"));
+    assert.ok(s.get("SELECT 1 FROM assistant_memories WHERE id='keep' AND status='active'"));
+    if (!emergency) assert.ok(!s.get("SELECT 1 FROM assistant_memories WHERE id='mixed' UNION ALL SELECT 1 FROM assistant_memory_versions WHERE id='mixed'"));
+  });
+  for (const file of [ctx.report,verifyRequest(req).ctx.report]) {
+    assert.deepEqual(JSON.parse(readFileSync(file)).log_issues,log_issues);
+  }
+  for (const update of [{retained:0},{issue:'corrupt'},{untrusted_from_ms:701}]) {
+    const altered=structuredClone(log_issues);
+    Object.assign(altered.edge,update);
+    assert.throws(()=>verify({...verifyRequest(req),log_issues:altered}),/changed|mismatch/);
+  }
+  assert.throws(()=>verify({...verifyRequest(req),log_issues:{}}),/changed|mismatch/);
+}));
 test('P1-5 revoked identity quarantined, damaged logs identified in both reports',()=>fixture(f=>{
   const wid=randomUUID(), subject='isolated',key=digest([f.ctx.issuer,subject]);
   f.ctx.accounts={[wid]:key};
   f.snapshot.evidence.identity=[{issuer:f.ctx.issuer,subject,target_wid:wid,revoked_at:4}];
-  const req=run(f,[],{log_issues:{edge:'incomplete',workspace:'corrupt'}});
+  const req=run(f,[],{log_issues:{edge:{issue:'incomplete',retained:0,untrusted_from_ms:0},
+    workspace:{issue:'corrupt',retained:0,untrusted_from_ms:0}}});
   const marker=join(f.ctx.candidate,'deleted-workspaces',key+'.json');
   assert.equal(JSON.parse(readFileSync(marker)).state,'unknown');
   for(const path of [req.ctx.report,verifyRequest(req).ctx.report]){
     const data=JSON.parse(readFileSync(path));
-    assert.equal(data.logIssues.edge,'incomplete');
-    assert.equal(data.logIssues.workspace,'corrupt');
-    assert.ok('untrustedFrom' in data);
+    assert.deepEqual(data.log_issues,req.log_issues);
   }
 }));
 test('P1-6 unknown inventory and evidence values and missing domains fail closed',()=>fixture(f=>{

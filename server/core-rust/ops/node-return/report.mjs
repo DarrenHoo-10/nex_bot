@@ -40,7 +40,7 @@ function measure(dir) {
 
 // The controller supplies the cut's stopped inventory on both calls. Pin
 // the exact pairs, not a count, without persisting account identifiers.
-function accountDigest(ctx) {
+function attemptDigest(ctx,issues) {
   const {accounts}=ctx;
   if (!accounts || typeof accounts!=='object' || Array.isArray(accounts)) throw Error('missing accounts');
   const keys=new Set();
@@ -51,7 +51,15 @@ function accountDigest(ctx) {
     keys.add(key);
     return [wid,key];
   });
-  return digest([ctx.cut_id,ctx.cut_epoch,ctx.input.attempt,ctx.issuer,pairs]);
+  const gaps=Object.keys(issues).sort().map(area=>{
+    const item=issues[area];
+    if (!['edge','workspace'].includes(area) || !item || Object.keys(item).length!==3 ||
+        !['corrupt','incomplete','missing','unreadable'].includes(item.issue) ||
+        !Number.isSafeInteger(item.retained) || item.retained<0 || (item.issue==='missing' && item.retained!==0) ||
+        !Number.isSafeInteger(item.untrusted_from_ms) || item.untrusted_from_ms<0) throw Error('invalid log issue');
+    return [area,item.issue,item.retained,item.untrusted_from_ms];
+  });
+  return digest([ctx.cut_id,ctx.cut_epoch,ctx.input.attempt,ctx.issuer,pairs,gaps]);
 }
 
 export function validateRequest(ctx, kind, snapshot, logIssues) {
@@ -81,12 +89,12 @@ export function validateRequest(ctx, kind, snapshot, logIssues) {
   if (kind==='verify') {
     const marker=join(ctx.candidate,'.sanitizing');
     privateFile(marker);
-    if (readFileSync(marker,'utf8')!==accountDigest(ctx)) throw Error('changed accounts');
+    if (readFileSync(marker,'utf8')!==attemptDigest(ctx,logIssues)) throw Error('changed accounts or log issues');
   }
 }
 
-export function beginAttempt(ctx) {
-  const accounts=accountDigest(ctx);
+export function beginAttempt(ctx,issues) {
+  const binding=attemptDigest(ctx,issues);
   const source=join(ctx.batch_root,'primary');
   privatePath(source,true);
   // Create once before any database write. An interrupted process leaves
@@ -94,7 +102,7 @@ export function beginAttempt(ctx) {
   const names=readdirSync(ctx.candidate);
   if (names.some(k=>!['core.db','runtime.db','forget-journal.json'].includes(k))) throw Error('used candidate');
   const fd=openSync(join(ctx.candidate,'.sanitizing'),'wx',0o600);
-  try {writeFileSync(fd,accounts);fsyncSync(fd);} finally {closeSync(fd);}
+  try {writeFileSync(fd,binding);fsyncSync(fd);} finally {closeSync(fd);}
   if (process.platform!=='win32') {
     const parent=openSync(ctx.candidate,'r');
     try {fsyncSync(parent);} finally {closeSync(parent);}
@@ -161,8 +169,7 @@ export function finish(ctx,kind,checks,reset,actual,issues={}) {
   }
   const ok=Object.values(violations).every(n=>n===0);
   const files=measure(ctx.candidate);
-  const warning=Object.keys(issues).length ? {logIssues:issues,untrustedFrom:ctx.cut_started_ms??0,
-    logPositions:ctx.log_positions??{},logFallback:ctx.emergency?'emergency':'frozen_export'} : {};
+  const warning=Object.keys(issues).length ? {log_issues:issues} : {};
   atomic(ctx.report,JSON.stringify({kind,ok,input:ctx.input,files,violations,...warning,
     cursor_base:reset.base,privacy_base:reset.privacyBase,cursor:actual.seq,privacy:actual.privacy}));
   return ok;

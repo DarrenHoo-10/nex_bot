@@ -64,26 +64,32 @@ fn snapshot(input: &Input, scope: Scope, now: i64) -> Result<Option<Snapshot>> {
     load(&selected.directory, &selected.key_file, scope, meta, now).map(Some)
 }
 
-fn log(
-    path: &Path,
-    scope: Scope,
-    public: bool,
-) -> std::result::Result<Vec<Record>, (&'static str, usize)> {
-    let mut file = File::open(path).map_err(|_| ("unreadable", 1))?;
-    let mut records = Vec::new();
+#[derive(Serialize)]
+struct LogIssue {
+    issue: &'static str,
+    retained: usize,
+    untrusted_from_ms: i64,
+}
+
+// scan visits only verified frames. Keep each visit in the caller even
+// when the next frame fails. Never resume past an invalid frame.
+fn log(path: &Path, scope: Scope, public: bool, records: &mut Vec<Record>) -> Option<&'static str> {
+    let Ok(mut file) = File::open(path) else {
+        return Some("unreadable");
+    };
     let expected = if public { scope.edge } else { scope.wid };
-    let tail = scan(&mut file, scope.cut_id, |record| {
+    match scan(&mut file, scope.cut_id, |record| {
         if record.action.edge() != public || record.wid.unwrap_or(scope.edge) != expected {
             return Err(core_domain::CoreError::Invalid);
         }
         records.push(record);
         Ok(())
-    })
-    .map_err(|_| ("corrupt", records.len() + 1))?;
-    if tail != Tail::Complete {
-        return Err(("incomplete", records.len() + 1));
+    }) {
+        Ok(Tail::Complete) => None,
+        Ok(Tail::Incomplete(_)) => Some("incomplete"),
+        Err(core_domain::CoreError::Busy) => Some("unreadable"),
+        Err(_) => Some("corrupt"),
     }
-    Ok(records)
 }
 
 #[derive(Serialize)]
@@ -92,7 +98,7 @@ struct Request {
     ctx: Value,
     snapshot: Option<Snapshot>,
     records: Vec<Record>,
-    log_issues: BTreeMap<&'static str, &'static str>,
+    log_issues: BTreeMap<&'static str, LogIssue>,
     #[cfg(test)]
     test_only: bool,
 }
@@ -122,15 +128,13 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
     }
     let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
     req.snapshot = snapshot(input, scope, now)?;
-    // A protection frame contains no wall clock. The whole cut is
-    // untrusted for this log if any frame fails. Zero means no bound.
+    // Frames carry no time. Bound the gap conservatively by cut start
+    // even when we retained a verified prefix. Zero means no bound.
     let start = req.ctx["root"]
         .as_str()
         .and_then(|dir| crate::switch::Journal::read(Path::new(dir)).ok())
         .filter(|s| s.cut_id == scope.cut_id && s.cut_epoch == scope.cut_epoch)
         .map_or(0, |s| s.started);
-    req.ctx["cut_started_ms"] = Value::from(start);
-    req.ctx["log_positions"] = serde_json::json!({});
     for (i, path) in input
         .logs
         .as_ref()
@@ -150,30 +154,36 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
         if actual != req.ctx["input"]["protection"][i] {
             return Err(Error::Integrity);
         }
-        let outcome = if actual.is_null() {
-            Err(("missing", 1))
+        let before = req.records.len();
+        let issue = if actual.is_null() {
+            Some("missing")
         } else {
-            log(path, scope, i == 0)
+            log(path, scope, i == 0, &mut req.records)
         };
-        match outcome {
-            Ok(rows) => req.records.extend(rows),
-            Err((issue, frame)) => {
-                let source = if input.emergency == Some(true) {
-                    "emergency"
-                } else if input.offline == Some(false)
-                    && req.snapshot.as_ref().is_some_and(|s| s.frozen)
-                {
-                    "frozen_export"
-                } else {
-                    return Err(Error::Integrity);
-                };
-                let area = if i == 0 { "edge" } else { "workspace" };
-                eprintln!(
-                    "return {action} warning {area} log_{issue} frame={frame} untrusted_from_ms={start} {source}"
-                );
-                req.ctx["log_positions"][area] = Value::from(frame);
-                req.log_issues.insert(area, issue);
-            }
+        if let Some(issue) = issue {
+            let source = if input.emergency == Some(true) {
+                "emergency"
+            } else if input.offline == Some(false)
+                && req.snapshot.as_ref().is_some_and(|s| s.frozen)
+            {
+                "frozen_export"
+            } else {
+                return Err(Error::Integrity);
+            };
+            let area = if i == 0 { "edge" } else { "workspace" };
+            let retained = req.records.len() - before;
+            let frame = retained + 1;
+            eprintln!(
+                "return {action} warning {area} log_{issue} frame={frame} retained={retained} untrusted_from_ms={start} {source}"
+            );
+            req.log_issues.insert(
+                area,
+                LogIssue {
+                    issue,
+                    retained,
+                    untrusted_from_ms: start,
+                },
+            );
         }
     }
     Ok(req)
@@ -412,7 +422,130 @@ pub(crate) const COMMANDS: &[crate::Command] = &[
 mod tests {
     use super::*;
     use crate::import::return_export::archive::Store;
+    use core_domain::domains::identity::{hash, sha};
+    use core_store::domains::identity::protection::Action;
     use serde_json::json;
+
+    pub(super) fn frame(scope: Scope, action: Action, object: &str) -> Vec<u8> {
+        let (wid, operation_id, event_id) = if action.edge() {
+            (
+                None,
+                None,
+                hash(&format!("{}/{}/{object}/1", scope.cut_id, action.name())),
+            )
+        } else {
+            let json =
+                serde_json::to_string(&(scope.cut_id, scope.wid, "op", action, object, 1)).unwrap();
+            (Some(scope.wid), Some("op".into()), hash(&json))
+        };
+        let bytes = serde_json::to_vec(&Record {
+            cut_id: scope.cut_id,
+            event_id,
+            wid,
+            operation_id,
+            action,
+            object: object.into(),
+            version: 1,
+        })
+        .unwrap();
+        let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&bytes);
+        frame.extend(sha(&bytes));
+        frame
+    }
+
+    #[test]
+    fn valid_prefix_survives_truncation_and_corruption_in_both_phases() {
+        let dir = files::Temporary::dir(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let root = dir.path();
+        let scope = Scope {
+            cut_id: Uuid::new_v4(),
+            cut_epoch: 1,
+            edge: Uuid::new_v4(),
+            wid: Uuid::new_v4(),
+        };
+        let edge = ProtectionLog::path(root, scope.cut_id, None);
+        let work = ProtectionLog::path(root, scope.cut_id, Some(scope.wid));
+        let mut public = files::create(&edge).unwrap();
+        let mut private = files::create(&work).unwrap();
+        for action in [Action::Isolate, Action::Deleted] {
+            public
+                .write_all(&frame(scope, action, &Uuid::new_v4().to_string()))
+                .unwrap();
+        }
+        let logout = frame(scope, Action::Session, &"a".repeat(64));
+        public.write_all(&logout).unwrap();
+        public.write_all(&logout[..logout.len() / 2]).unwrap();
+        private
+            .write_all(&frame(scope, Action::MessageForget, "first"))
+            .unwrap();
+        let mut damaged = frame(scope, Action::TopicForget, "bad");
+        *damaged.last_mut().unwrap() ^= 1;
+        private.write_all(&damaged).unwrap();
+        private
+            .write_all(&frame(scope, Action::TopicForget, "after"))
+            .unwrap();
+        drop((public, private));
+        let key = root.join("test-key");
+        files::create(&key).unwrap().write_all(&[34; 32]).unwrap();
+        let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let mut data = Snapshot::new(scope, now);
+        data.public_ready = true;
+        data.frozen = true;
+        let meta = Store::open(root, &key, scope)
+            .unwrap()
+            .publish(&data)
+            .unwrap();
+        let path = meta
+            .path(&super::super::archive::directory(root, scope))
+            .unwrap();
+        let mut ctx = json!({"version":2,"cut_id":scope.cut_id,"cut_epoch":1,"edge":scope.edge,"wid":scope.wid,
+            "node":"node","cleaner_js":"return-cleaner.mjs","cleaner_sha256":"test",
+            "input":{"protection":[files::hash(&edge).unwrap(),files::hash(&work).unwrap()]},
+            "logs":[edge,work],"offline":false,"emergency":false,"supplement":path,"exported_ms":now,
+            "export":{"meta":meta,"scope":scope,"directory":root,"key_file":key}});
+        let read = |action, ctx: &Value| {
+            evidence(
+                action,
+                ctx.clone(),
+                &serde_json::from_value(ctx.clone()).unwrap(),
+            )
+        };
+        for phase in ["sanitize", "verify"] {
+            let mut offline = ctx.clone();
+            offline["offline"] = json!(true);
+            assert!(read(phase, &offline).is_err());
+        }
+        for (emergency, offline) in [(false, false), (true, true), (true, false)] {
+            ctx["offline"] = json!(offline);
+            ctx["emergency"] = json!(emergency);
+            if emergency {
+                for k in ["export", "exported_ms", "supplement"] {
+                    ctx[k] = Value::Null;
+                }
+            }
+            for phase in ["sanitize", "verify"] {
+                let req = read(phase, &ctx).unwrap();
+                assert_eq!(
+                    req.records.iter().map(|r| r.action).collect::<Vec<_>>(),
+                    [
+                        Action::Isolate,
+                        Action::Deleted,
+                        Action::Session,
+                        Action::MessageForget
+                    ]
+                );
+                assert_eq!(req.records[3].object, "first");
+                assert_eq!(
+                    json!(req.log_issues),
+                    json!({
+                        "edge":{"issue":"incomplete","retained":3,"untrusted_from_ms":0},
+                        "workspace":{"issue":"corrupt","retained":1,"untrusted_from_ms":0}
+                    })
+                );
+            }
+        }
+    }
 
     #[test]
     fn stderr_whitelist_and_pinned_operation_program() {
@@ -517,12 +650,15 @@ mod tests {
         ctx["input"]["protection"][1] = json!(files::hash(&work).unwrap());
         assert!(read(&ctx).is_err());
         online["input"] = ctx["input"].clone();
-        assert_eq!(read(&online).unwrap().log_issues["workspace"], "incomplete");
+        assert_eq!(
+            read(&online).unwrap().log_issues["workspace"].issue,
+            "incomplete"
+        );
         std::fs::write(&edge, [255u8; 4]).unwrap();
         online["input"]["protection"][0] = json!(files::hash(&edge).unwrap());
         let fallback = read(&online).unwrap();
-        assert_eq!(fallback.log_issues["edge"], "corrupt");
-        assert_eq!(fallback.log_issues["workspace"], "incomplete");
+        assert_eq!(fallback.log_issues["edge"].issue, "corrupt");
+        assert_eq!(fallback.log_issues["workspace"].issue, "incomplete");
         assert!(fallback.snapshot.unwrap().frozen);
         ctx["input"] = online["input"].clone();
         assert!(read(&ctx).is_err());
@@ -534,7 +670,7 @@ mod tests {
         ctx["offline"] = json!(false);
         let emergency = read(&ctx).unwrap();
         assert!(emergency.snapshot.is_none());
-        assert_eq!(emergency.log_issues["workspace"], "incomplete");
+        assert_eq!(emergency.log_issues["workspace"].issue, "incomplete");
     }
 }
 

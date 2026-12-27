@@ -215,12 +215,14 @@ async fn handback_controller_to_legacy_node() {
         protections::prepare(&dirs, &state).unwrap();
         state.begin_return();
         let selection = export(&db, root, &mut state).await;
-        for (emergency, offline, crash) in [
-            (false, false, false),
-            (false, false, true),
-            (false, true, false),
-            (true, true, false),
-            (true, true, true),
+        for (emergency, offline, crash, damaged) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (true, true, false, false),
+            (true, true, true, false),
+            (false, false, false, true),
+            (true, true, false, true),
         ] {
             let mut s = state.clone();
             s.emergency = emergency;
@@ -232,15 +234,29 @@ async fn handback_controller_to_legacy_node() {
                 s.supplement = None;
                 s.frozen_ms = None;
             }
-            fs::write(
-                dirs.path(s.cut_id, Some(s.wid)),
-                if offline {
-                    unconfirmed_intents(&s)
-                } else {
-                    vec![]
-                },
-            )
-            .unwrap();
+            let mut edge_bytes = vec![];
+            let mut work_bytes = if offline || damaged {
+                unconfirmed_intents(&s)
+            } else {
+                vec![]
+            };
+            let (account, key) = accounts.first_key_value().unwrap();
+            if damaged {
+                use core_store::domains::identity::protection::Action;
+                let scope = Scope {
+                    cut_id: s.cut_id,
+                    cut_epoch: s.cut_epoch,
+                    edge: s.edge,
+                    wid: s.wid,
+                };
+                let hold = super::tests::frame(scope, Action::Isolate, &account.to_string());
+                edge_bytes.extend_from_slice(&hold);
+                edge_bytes.extend_from_slice(&hold[..hold.len() / 2]);
+                work_bytes.extend([255u8; 4]);
+                work_bytes.extend(super::tests::frame(scope, Action::BotDelete, "b"));
+            }
+            fs::write(dirs.path(s.cut_id, None), edge_bytes).unwrap();
+            fs::write(dirs.path(s.cut_id, Some(s.wid)), work_bytes).unwrap();
             let mut interrupted = false;
             loop {
                 s.attempt = Some(Uuid::new_v4());
@@ -278,6 +294,35 @@ async fn handback_controller_to_legacy_node() {
                 ctx["report"] = json!(candidate.join("verify.json"));
                 assert!(invoke("verify", ctx.clone()).unwrap());
                 let details: Value = files::json(&candidate.join("details.json")).unwrap();
+                if damaged {
+                    // Check both independent outputs at the cleaner boundary.
+                    // Publication and boot require a controller that recognises log_issues.
+                    assert_eq!(details["missingLogs"], 2);
+                    let marker: Value = files::json(
+                        &candidate
+                            .join("deleted-workspaces")
+                            .join(format!("{key}.json")),
+                    )
+                    .unwrap();
+                    assert_eq!(marker["state"], "unknown");
+                    let reports = ["report.json", "verify.json"]
+                        .map(|name| files::json::<Value>(&candidate.join(name)).unwrap());
+                    assert_eq!(reports[0]["log_issues"], reports[1]["log_issues"]);
+                    for (area, reason, n) in
+                        [("edge", "incomplete", 1), ("workspace", "corrupt", 2)]
+                    {
+                        let issue = &reports[0]["log_issues"][area];
+                        assert_eq!(issue["issue"], reason);
+                        assert_eq!(issue["retained"], n);
+                        assert!(issue["untrusted_from_ms"].is_i64());
+                    }
+                    assert_eq!(
+                        details["protections"][if offline { "unknown" } else { "uncommitted" }],
+                        2
+                    );
+                    assert_eq!(details["protections"]["confirmed"], 1);
+                    break;
+                }
                 assert_eq!(details["missingLogs"], 0);
                 if offline {
                     assert_eq!(details["protections"]["unknown"], 2);
