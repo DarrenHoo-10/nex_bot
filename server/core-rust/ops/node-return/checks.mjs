@@ -1,6 +1,53 @@
-import { routineReports,blockedJobs,recoveredDispatch,recoveredMail,groupRuns } from './settle.mjs';
-import { unguardedAnswers } from './channels.mjs';
 import { count } from './rows.mjs';
+
+// Reconstruct the legacy restart scans independently from the writer.
+const routineReports=`SELECT t.id FROM agent_task_links l JOIN tasks t ON t.id=l.task_id
+ WHERE l.origin='routine' AND t.ended_at IS NOT NULL
+ AND t.id NOT IN (SELECT task_id FROM memory_forgotten_tasks)
+ AND NOT EXISTS(SELECT 1 FROM agent_messages m WHERE m.task_id=t.id AND
+   (m.source_key LIKE 'answer:%' OR m.source_key LIKE 'error:%' OR m.source_key='routine-report:'||t.id))
+ AND NOT EXISTS(SELECT 1 FROM routine_occurrences o WHERE o.task_id=t.id AND
+   (o.status IN ('skipped','retrying','pending','running') OR (o.status='cancelled' AND t.status<>'cancelled')))
+ AND NOT EXISTS(SELECT 1 FROM routine_occurrences o JOIN routine_occurrence_attempts a ON a.occurrence_id=o.id
+   WHERE a.task_id=t.id AND (o.task_id<>t.id OR o.status IN ('skipped','retrying','pending','running')))`;
+const blockedJobs=`SELECT j.id FROM agent_jobs j WHERE j.stopped_at IS NULL AND
+   (SELECT state='blocked' AND waiting_for IS NOT NULL FROM agent_job_reports
+    WHERE job_id=j.id ORDER BY created_at DESC,rowid DESC LIMIT 1)`;
+const recoveredDispatch=`SELECT d.id FROM cli_team_dispatches d WHERE
+   d.start_op_id IN (SELECT id FROM cli_agent_ops WHERE status IN ('succeeded','failed')) AND
+   (d.status='unknown' OR (d.status='stopped' AND EXISTS(SELECT 1 FROM cli_team_workers w
+     WHERE w.id=d.worker_id AND w.session_key IS NULL)))`;
+const groupRuns=`SELECT r.id FROM cli_team_runs r WHERE r.status IN ('active','paused') AND EXISTS(
+   SELECT 1 FROM bot_cli_dispatches d,json_each(d.team_runs_json) e WHERE d.group_id IS NOT NULL
+   AND d.status='cancelled' AND json_extract(e.value,'$.id')=r.id)`;
+const recoveredMail=`SELECT m.id FROM cli_team_mail m JOIN cli_team_runs r ON r.id=m.run_id
+   WHERE m.status='queued' OR (m.status='held' AND m.hold_reason='uncertain' AND m.outbox_id IS NOT NULL)
+   OR (m.status='read' AND r.status IN ('active','paused') AND coalesce(m.hold_reason,'uncertain')='uncertain'
+     AND EXISTS (SELECT 1 FROM cli_agent_outbox o JOIN cli_agent_workbench b ON b.id=o.workbench_id
+       WHERE b.deleted_at IS NULL AND o.session_key=b.session_key AND o.id=coalesce(m.outbox_id,
+         (SELECT outbox_id FROM cli_agent_send_requests WHERE request_id=m.delivery_request_id))
+       AND (o.request_id LIKE 'team-%mail:%' OR o.request_id LIKE 'team-steer:%')
+       AND (m.delivered_at IS NULL OR m.hold_reason='uncertain' OR o.status IN ('pending','claimed','uncertain','failed'))))`;
+const unguardedAnswers=`WITH RECURSIVE
+  answer(id,task) AS (
+    SELECT a.id,a.task_id FROM agent_messages a LEFT JOIN conversations c ON c.id=a.conversation_id
+      WHERE a.deleted_at IS NULL AND (a.conversation_id IS NULL OR c.status<>'deleted')
+      AND a.task_id NOT IN (SELECT task_id FROM memory_forgotten_tasks)
+      AND NOT EXISTS(SELECT 1 FROM personal_wecom_outbound o WHERE o.answer_id=a.id
+        AND (o.state='unknown' OR (o.state='sent' AND o.source_key='answer:'||a.id)))
+      AND ((EXISTS (SELECT 1 FROM agent_job_reports r WHERE r.task_id=a.task_id AND r.message_id=a.id
+        AND a.source_key='job-report:'||r.id) AND a.role IN ('assistant','system')) OR
+        (a.task_id IN (SELECT task_id FROM personal_wecom_task_origins) AND
+        ((a.role='assistant' AND a.kind='message' AND a.source_key LIKE 'answer:%') OR (a.role='system' AND a.kind='error'))))),
+  parents(child,parent) AS (
+    SELECT child_task_id,parent_task_id FROM a2a_messages UNION SELECT child_task_id,root_task_id FROM a2a_messages
+    UNION SELECT t.id,j.origin_task_id FROM tasks t JOIN agent_jobs j ON t.conversation_id=j.conversation_id),
+  inherited(id,task) AS (SELECT * FROM answer UNION
+    SELECT i.id,p.parent FROM inherited i JOIN parents p ON p.child=i.task
+    WHERE NOT EXISTS (SELECT 1 FROM personal_wecom_task_origins o WHERE o.task_id=i.task))
+  SELECT DISTINCT i.id FROM inherited i JOIN personal_wecom_task_origins o ON o.task_id=i.task
+    JOIN personal_wecom_apps w ON w.connector_id=o.connector_id AND w.bot_id=o.bot_id
+      AND w.receiver_generation=o.receiver_generation`;
 
 const pending = {
   tasks:"ended_at IS NULL OR status NOT IN ('succeeded','failed','cancelled')",

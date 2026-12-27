@@ -29,6 +29,9 @@ fn fixed() -> &'static [&'static [Mapping]] {
         mapping::attachments::TABLES,
         mapping::routines::TABLES,
         mapping::jobs::TABLES,
+        mapping::approvals::TABLES,
+        mapping::models::TABLES,
+        mapping::cli_environment::TABLES,
     ]
 }
 
@@ -39,6 +42,8 @@ enum Purpose {
     Inventory,
     // Recovery needs a small set of identity fields, not the payload.
     Evidence,
+    // Existing memories rewritten when a deleted citation was reviewed.
+    Reviewed,
 }
 
 fn purpose(m: &Mapping) -> Option<Purpose> {
@@ -52,7 +57,10 @@ fn purpose(m: &Mapping) -> Option<Purpose> {
         _ => {}
     }
     Some(match m.source {
-        "workspaces"
+        "agent_approval_settings"
+        | "agent_approval_rules"
+        | "auto_approval_settings"
+        | "workspaces"
         | "users"
         | "memberships"
         | "external_identities"
@@ -104,7 +112,8 @@ fn purpose(m: &Mapping) -> Option<Purpose> {
         | "memory_forgotten_tasks"
         | "memory_forget_rules"
         | "device_calls" => State,
-        "feishu_router_inbox"
+        "message_deletion_jobs"
+        | "feishu_router_inbox"
         | "personal_feishu_messages"
         | "feishu_delivery_parts"
         | "feishu_delivery_reconciliations"
@@ -114,7 +123,9 @@ fn purpose(m: &Mapping) -> Option<Purpose> {
         | "cli_agent_requests"
         | "cli_team_dispatches"
         | "agent_inboxes" => Evidence,
-        "bots"
+        "model_connections"
+        | "cli_agent_accounts"
+        | "bots"
         | "agent_messages"
         | "conversations"
         | "agent_topics"
@@ -163,9 +174,22 @@ fn select_column(m: &Mapping, c: &Column, purpose: Purpose) -> bool {
     }
     match purpose {
         Purpose::State => true,
+        Purpose::Reviewed => matches!(
+            c.source,
+            "bot_id"
+                | "title"
+                | "content"
+                | "refs_json"
+                | "version"
+                | "updated_at"
+                | "sensitivity"
+                | "status"
+        ),
         Purpose::Inventory => matches!(
             c.source,
             "id" | "bot_id"
+                | "is_default"
+                | "credential_ref"
                 | "conversation_id"
                 | "message_id"
                 | "task_id"
@@ -194,6 +218,10 @@ fn select_column(m: &Mapping, c: &Column, purpose: Purpose) -> bool {
         Purpose::Evidence => matches!(
             c.source,
             "id" | "routine_id"
+                | "message_ids"
+                | "bot_id"
+                | "group_id"
+                | "completed_at"
                 | "scheduled_at"
                 | "source_key"
                 | "app_id"
@@ -241,6 +269,15 @@ fn select_column(m: &Mapping, c: &Column, purpose: Purpose) -> bool {
 }
 
 fn predicate(m: &Mapping, purpose: Purpose) -> &'static str {
+    if purpose == Purpose::Reviewed {
+        // The current revision need not mention the deleted source at all.
+        // Select only keys linked to completed reviews via their history.
+        return " AND status='active' AND id IN (
+          SELECT v.id FROM app.assistant_memory_versions v
+          CROSS JOIN LATERAL jsonb_array_elements(v.refs_json::jsonb) ref
+          JOIN app.message_deletion_jobs j ON j.wid=v.wid AND j.completed_at IS NOT NULL
+            AND j.message_ids::jsonb ? (ref->>'id') WHERE v.wid=$1)";
+    }
     if purpose == Purpose::Inventory && m.target == "app.secrets" {
         // Deletions of user-owned keys must be visible even when their
         // ciphertext is deliberately excluded from the status snapshot.
@@ -301,6 +338,10 @@ async fn read_rows(
             name
         });
         columns.push(c);
+    }
+    // The two halves of the legacy id=1 row are both keyed solely by wid.
+    if m.source == "auto_approval_settings" && keys.is_empty() {
+        keys.push("1".to_owned());
     }
     if keys.is_empty() || keys.len() != m.keys.len() {
         return Err(Error::Mapping);
@@ -369,17 +410,34 @@ pub(super) async fn collect(conn: &mut PgConnection, out: &mut Snapshot) -> Resu
         if !definitions.insert(m.target) {
             return Err(Error::Mapping);
         }
-        let rows = read_rows(conn, m, kind, wid).await.inspect_err(|_| {
+        let mut rows = read_rows(conn, m, kind, wid).await.inspect_err(|_| {
             eprintln!("export-return mapping failed ({})", m.target);
         })?;
+        if m.source == "auto_approval_settings" {
+            let singleton = out.state.entry(m.source.to_owned()).or_default();
+            for piece in rows.drain(..) {
+                if singleton.is_empty() {
+                    singleton.push(serde_json::json!({"id":1,"script":""}));
+                }
+                singleton[0]
+                    .as_object_mut()
+                    .ok_or(Error::Mapping)?
+                    .extend(piece.as_object().ok_or(Error::Mapping)?.clone());
+            }
+            continue;
+        }
         if m.target == "app.secrets" {
             let keys = read_rows(conn, m, Purpose::Inventory, wid).await?;
             out.inventory.insert(m.source.to_owned(), keys);
         }
+        if m.target == "app.assistant_memories" {
+            let revised = read_rows(conn, m, Purpose::Reviewed, wid).await?;
+            out.evidence.insert("reviewed_memories".to_owned(), revised);
+        }
         let target = match kind {
             Purpose::Inventory => &mut out.inventory,
             Purpose::State => &mut out.state,
-            Purpose::Evidence => &mut out.evidence,
+            Purpose::Evidence | Purpose::Reviewed => &mut out.evidence,
         };
         target.entry(m.source.to_owned()).or_default().extend(rows);
     }

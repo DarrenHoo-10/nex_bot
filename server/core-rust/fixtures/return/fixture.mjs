@@ -17,7 +17,7 @@ function scenario(name, setup, check) {
   test(name,()=>fixture(f=>{
     const records=setup(f)??[];
     f.close();
-    const request={ctx:f.ctx,snapshot:f.ctx.emergency?null:f.snapshot,records};
+    const request={ctx:f.ctx,snapshot:f.ctx.emergency?null:f.snapshot,records,test_only:true};
     assert.equal(sanitize(request),true);
     assert.equal(verify({...request,ctx:{...f.ctx,report:join(f.ctx.candidate,'verify.json')}}),true);
     const copy=openCopy(f.ctx,'verify');

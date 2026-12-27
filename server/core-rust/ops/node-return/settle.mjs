@@ -84,6 +84,7 @@ function teams(s, at) {
     updated_at=?,version=version+1 WHERE status IN ('pending','claimed') OR (status='uncertain' AND op_id IS NULL)`, at);
   s.run("UPDATE cli_team_call_receipts SET status='unknown',updated_at=? WHERE status='in_progress'", at);
   s.run("UPDATE cli_agent_ops SET status='unknown',finished_at=? WHERE status='sent'", at);
+  s.run('UPDATE cli_agent_abandoned_starts SET stopped=1 WHERE stopped=0');
   s.run("UPDATE cli_agent_spans SET ended_at=? WHERE ended_at IS NULL", at);
   s.run("UPDATE cli_agent_requests SET status='expired' WHERE status='pending'");
   s.run("UPDATE cli_agent_supervision_actions SET status='cancelled',finished_at=? WHERE status='pending'", at);
@@ -92,6 +93,18 @@ function teams(s, at) {
 }
 
 export function settle(s, at, evidence) {
+  // Legacy settle retries even stopped jobs unless a non-todo round has
+  // been dropped. Never manufacture an assistant message or delivery id.
+  for (const row of s.all(`SELECT j.id,t.id AS task FROM tasks t JOIN agent_task_links l ON l.task_id=t.id
+    JOIN agent_jobs j ON j.conversation_id=t.conversation_id LEFT JOIN agent_job_reports r ON r.task_id=t.id
+    WHERE l.origin='job' AND t.ended_at IS NOT NULL AND t.status IN ('succeeded','failed')
+    AND r.message_id IS NULL AND (r.state IS NOT 'dropped' OR j.todo_id IS NOT NULL)`)) {
+    s.run("UPDATE todos SET status='review',task_id=NULL,updated_at=?,version=version+1 WHERE task_id=? AND status='running'",at,row.task);
+    s.run("UPDATE agent_jobs SET stopped_at=coalesce(stopped_at,?),todo_id=NULL WHERE id=?",at,row.id);
+    s.run(`INSERT INTO agent_job_reports(id,job_id,task_id,state,summary,automatic,created_at)
+        VALUES(?,?,?,'dropped','',1,?) ON CONFLICT(task_id) DO UPDATE SET state='dropped',question=NULL,waiting_for=NULL`,
+        'return:'+row.task,row.id,row.task,at);
+  }
   s.run(`UPDATE agent_jobs SET stopped_at=? WHERE stopped_at IS NULL AND
     (conversation_id IN (SELECT conversation_id FROM tasks WHERE ended_at IS NULL OR status='cancelled')
       OR id IN (${blockedJobs}))`, at);

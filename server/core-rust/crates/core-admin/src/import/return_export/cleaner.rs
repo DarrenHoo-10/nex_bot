@@ -64,8 +64,12 @@ fn snapshot(input: &Input, scope: Scope, now: i64) -> Result<Option<Snapshot>> {
     load(&selected.directory, &selected.key_file, scope, meta, now).map(Some)
 }
 
-fn log(path: &Path, scope: Scope, public: bool) -> std::result::Result<Vec<Record>, &'static str> {
-    let mut file = File::open(path).map_err(|_| "unreadable")?;
+fn log(
+    path: &Path,
+    scope: Scope,
+    public: bool,
+) -> std::result::Result<Vec<Record>, (&'static str, usize)> {
+    let mut file = File::open(path).map_err(|_| ("unreadable", 1))?;
     let mut records = Vec::new();
     let expected = if public { scope.edge } else { scope.wid };
     let tail = scan(&mut file, scope.cut_id, |record| {
@@ -75,9 +79,9 @@ fn log(path: &Path, scope: Scope, public: bool) -> std::result::Result<Vec<Recor
         records.push(record);
         Ok(())
     })
-    .map_err(|_| "corrupt")?;
+    .map_err(|_| ("corrupt", records.len() + 1))?;
     if tail != Tail::Complete {
-        return Err("incomplete");
+        return Err(("incomplete", records.len() + 1));
     }
     Ok(records)
 }
@@ -89,6 +93,8 @@ struct Request {
     snapshot: Option<Snapshot>,
     records: Vec<Record>,
     log_issues: BTreeMap<&'static str, &'static str>,
+    #[cfg(test)]
+    test_only: bool,
 }
 
 fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> {
@@ -108,12 +114,23 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
         snapshot: None,
         records: Vec::new(),
         log_issues: BTreeMap::new(),
+        #[cfg(test)]
+        test_only: true,
     };
     if action == "decrypt-probe" {
         return Ok(req);
     }
     let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
     req.snapshot = snapshot(input, scope, now)?;
+    // A protection frame contains no wall clock. The whole cut is
+    // untrusted for this log if any frame fails. Zero means no bound.
+    let start = req.ctx["root"]
+        .as_str()
+        .and_then(|dir| crate::switch::Journal::read(Path::new(dir)).ok())
+        .filter(|s| s.cut_id == scope.cut_id && s.cut_epoch == scope.cut_epoch)
+        .map_or(0, |s| s.started);
+    req.ctx["cut_started_ms"] = Value::from(start);
+    req.ctx["log_positions"] = serde_json::json!({});
     for (i, path) in input
         .logs
         .as_ref()
@@ -134,13 +151,13 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
             return Err(Error::Integrity);
         }
         let outcome = if actual.is_null() {
-            Err("missing")
+            Err(("missing", 1))
         } else {
             log(path, scope, i == 0)
         };
         match outcome {
             Ok(rows) => req.records.extend(rows),
-            Err(issue) => {
+            Err((issue, frame)) => {
                 let source = if input.emergency == Some(true) {
                     "emergency"
                 } else if input.offline == Some(false)
@@ -151,7 +168,10 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
                     return Err(Error::Integrity);
                 };
                 let area = if i == 0 { "edge" } else { "workspace" };
-                eprintln!("return {action} warning {area} log_{issue} {source}");
+                eprintln!(
+                    "return {action} warning {area} log_{issue} frame={frame} untrusted_from_ms={start} {source}"
+                );
+                req.ctx["log_positions"][area] = Value::from(frame);
                 req.log_issues.insert(area, issue);
             }
         }
@@ -249,6 +269,7 @@ fn stage(line: &[u8]) -> Option<&'static str> {
         b"hash" => Some("hash"),
         b"blocked" => Some("blocked"),
         b"error" => Some("error"),
+        b"invalid_state" => Some("invalid_state"),
         _ => None,
     }
 }

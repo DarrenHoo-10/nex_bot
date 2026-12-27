@@ -11,7 +11,7 @@ const outfile=join(resolve(dir),'return-cleaner.mjs');
 const result=await build({
   entryPoints:[fileURLToPath(new URL('./entry.mjs',import.meta.url))],
   outfile,bundle:true,platform:'node',target:'node24',format:'esm',write:false,
-  legalComments:'inline',define:{PI_BUNDLED_NODE:'true'},
+  legalComments:'inline',define:{PI_BUNDLED_NODE:'true',RETURN_PRODUCTION:'true'},
   banner:{js:"import { createRequire as nexCreateRequire } from 'node:module'; const require=nexCreateRequire(import.meta.url);"},
   external:['pdfjs-dist/legacy/build/pdf.mjs','@larksuiteoapi/node-sdk','@google-cloud/speech'],
 });

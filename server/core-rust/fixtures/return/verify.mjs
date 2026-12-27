@@ -24,6 +24,9 @@ const fingerprint = path=>readdirSync(path).filter(name=>name!=='verify.json').s
 test('clean copy verifies twice without any write and each recovery path blocks independently',()=>fixture(f=>{
   seedQueues(f.s);
   seedPrivacy(f.s);
+  // Reopen the same bytes many times. Do not let the next real minute
+  // turn these negative control copies into overdue schedules.
+  f.s.run('UPDATE agent_routines SET next_due_at=?',Date.now()+3600_000);
   f.s.db.exec("INSERT INTO feishu_destinations VALUES('app','chat','group','owner',1,1); INSERT INTO feishu_subscriptions VALUES('subscription','app','chat','stock','[]','[]','public',1,1,1); INSERT INTO feishu_group_settings(app_id,chat_id,updated_at) VALUES('app','chat',1)");
   f.snapshot.state.feishu_destinations=[];
   f.snapshot.state.feishu_subscriptions=[];
@@ -67,7 +70,7 @@ test('clean copy verifies twice without any write and each recovery path blocks 
     blocked(request,code);
     writeFileSync(dbPath,original);
   }
-  assert.ok(verify(request));
+  assert.ok(verify(request),JSON.stringify(JSON.parse(readFileSync(join(candidate,'verify.json'))).violations));
   const report=readFileSync(f.ctx.report,'utf8');
   assert.ok(!report.includes('sensitive'));
   assert.throws(()=>verify({...request,ctx:{...request.ctx,rollback_id:'other'}}));

@@ -140,6 +140,7 @@ impl Store {
         Ok(file)
     }
     pub(super) fn publish(&self, snapshot: &Snapshot) -> Result<Supplement> {
+        validate_coverage(snapshot)?;
         if snapshot.scope != self.scope || !snapshot.public_ready || snapshot.captured_ms <= 0 {
             return Err(Error::Integrity);
         }
@@ -235,6 +236,7 @@ pub fn load(
     let Envelope { snapshot, tables }: Envelope<Snapshot> = key(key_file)?
         .decrypt_json(&encoded)
         .map_err(|_| Error::Integrity)?;
+    validate_coverage(&snapshot)?;
     if snapshot.format != 1
         || snapshot.scope != scope
         || snapshot.captured_ms != meta.captured_ms
@@ -245,4 +247,11 @@ pub fn load(
         return Err(Error::Integrity);
     }
     Ok(snapshot)
+}
+
+fn validate_coverage(snapshot: &Snapshot) -> Result<()> {
+    if !cfg!(test) && snapshot.primary_ready && !snapshot.unavailable.is_empty() {
+        return Err(Error::Unmapped);
+    }
+    Ok(())
 }

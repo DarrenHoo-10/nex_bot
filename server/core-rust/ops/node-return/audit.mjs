@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { relation, tableExists, digest, increment } from './rows.mjs';
-import { intents, protections } from './directory.mjs';
+import { expectedMarkers, decisions, readJournal, checkHistory } from './inspect.mjs';
 import { checkReset, queues } from './checks.mjs';
-import { journal, forgotten } from './privacy.mjs';
+const forgotten='[已遗忘]';
 import { privateFile, probe } from './files.mjs';
 
 // Compare the actual access keys, not counts or a connector display name.
@@ -11,6 +11,9 @@ import { privateFile, probe } from './files.mjs';
 const access = {
   user_sessions:['revoked_at IS NULL','token_hash','user_id','external_identity_id','upstream_session_ref','expires_at','version'],
   external_identities:["status='active'",'issuer','subject','user_id'],
+  agent_approval_settings:["mode='full'",'mode','version'],
+  agent_approval_rules:['1','action','bot_id','target_id','operation','policy_version','resource_version'],
+  auto_approval_settings:['enabled=1','enabled','script','connection_id','model','version'],
   account_flags:['1','value'],
   client_sessions:['1','client_instance_hash'],
   devices:["status='bound'",'owner_user_id','machine_id','session_id'],
@@ -49,6 +52,7 @@ function authorization(s, ctx, snapshot, report, result) {
     const rel=relation(s,table,state[table]??[]);
     result[table]=0;
     for (const old of s.db.prepare('SELECT * FROM '+rel.name+' WHERE '+condition).iterate()) {
+      if (ctx.emergency && table==='external_identities' && s.get('SELECT 1 FROM identity_provider WHERE connected=1 AND external_identity_id=?',old.id)) continue;
       const expected=rel.find(old);
       if (table==='external_bots' && !expected && !old.signal_key_hash && !old.linked_device_id &&
           old.wake_status==='disabled' && report.tokens.has(old.bot_id) && report.tokens.get(old.bot_id)!==old.token_hash) continue;
@@ -113,7 +117,7 @@ const visible = {
   kb_books:"status='active'",kb_links:'1',matter_pages:'1',matter_lookups:'1',library_drafts:'1',
   cli_agent_workbench:'deleted_at IS NULL',cli_agent_notes:'1',cli_agent_pastes:'1',cli_agent_images:'1',
   conversation_note_items:'deleted_at IS NULL',agent_jobs:'stopped_at IS NULL',job_splits:'stopped_at IS NULL AND merged_at IS NULL',
-  assistant_core_memory:'1',assistant_working_notes:'1',
+  assistant_core_memory:'1',assistant_working_notes:'1',cli_agent_accounts:'1',
 };
 
 function deletion(s,projection,snapshot,result) {
@@ -126,12 +130,22 @@ function deletion(s,projection,snapshot,result) {
     for (const old of s.db.prepare(sql).iterate()) {
       const row=rel.find(old);
       if (table==='bots' && !row && s.get("SELECT 1 FROM bot_lifecycle_operations WHERE replacement_id=? AND phase='done'",old.id)) continue;
-      if (!row || row.deleted_at!=null || row.status==='deleted' || row.stopped_at!=null ||
+      if (!row || row.deleted_at!=null || ['deleted','retired','superseded'].includes(row.status) || row.stopped_at!=null ||
         (table==='native_groups' && row.archived) || (table==='bots' && row.status==='archived') ||
         (table==='agent_routines' && row.enabled===0 && old.enabled)) result['deleted.'+table]++;
     }
   }
-  const entries=journal(s);
+  const models=new Map(snapshot.inventory.model_connections?.map(row=>[row.id,row]));
+  for (const row of snapshot.inventory.cli_agent_accounts??[]) {
+    if (row.status!=='ok' && s.get("SELECT 1 FROM cli_agent_accounts WHERE device_id=? AND account_id=? AND (is_default=1 OR status='ok')",
+      row.device_id,row.account_id)) increment(result,'deleted.cli_agent_accounts');
+  }
+  if(snapshot.inventory.model_connections || snapshot.inventory.secrets) for(const row of s.all('SELECT * FROM model_connections WHERE enabled=1 OR is_default=1')) {
+    const current=models.get(row.id);
+    if ((snapshot.inventory.model_connections && (!current || current.status!=='active' || !current.enabled ||
+      current.credential_ref!==row.credential_ref)) || !s.get('SELECT 1 FROM secrets WHERE id=?',row.credential_ref)) increment(result,'deleted.model_connections');
+  }
+  const entries=readJournal(s);
   const logged=new Map(entries.map(r=>[r.id,r.plan.selectorHash]));
   for (const row of [...s.all('SELECT id,selector_hash FROM memory_forget_rules'),...(snapshot.state.memory_forget_rules??[])]) {
     if (logged.get(row.id)!==row.selector_hash) increment(result,'journal');
@@ -161,10 +175,11 @@ function deletion(s,projection,snapshot,result) {
 
 function accounts(s,ctx,snapshot,events,report,result) {
   const dir=join(ctx.candidate,'deleted-workspaces');
-  const expected=intents(s,ctx,snapshot,events,report.at);
+  const expected=expectedMarkers(s,ctx,snapshot,events);
   if ((existsSync(dir)?readdirSync(dir).length:0)!==expected.length) increment(result,'markers');
   for (const row of expected) {
     const path=join(dir,row.key+'.json');
+    if (!existsSync(path)) {increment(result,'markers');continue;}
     privateFile(path);
     const saved=JSON.parse(readFileSync(path,'utf8'));
     if (saved.state!==row.state || saved.key!==row.key || saved.subject!==row.subject || !Number.isSafeInteger(saved.at)) increment(result,'markers');
@@ -193,7 +208,9 @@ export function audit(s,projection,ctx,snapshot,records,source) {
   queues(s,Math.max(Date.now(),report.at),report,result);
   authorization(s,ctx,snapshot,report,result);
   deletion(s,projection,snapshot,result);
-  accounts(s,ctx,snapshot,protections(ctx,snapshot,records),report,result);
+  const events=decisions(ctx,snapshot,records);
+  accounts(s,ctx,snapshot,events,report,result);
+  checkHistory(s,projection,snapshot,events,result);
   result.sync=checkReset(s,report);
   result.privacy=Number(!s.get('SELECT 1 FROM sync_state WHERE id=1 AND privacy_epoch=?',source.reset.privacy));
   for (const [name,db] of [['core',s.db],['runtime',projection.db]]) {
@@ -203,7 +220,11 @@ export function audit(s,projection,ctx,snapshot,records,source) {
   }
   result.login=Number(!s.get(`SELECT 1 FROM workspaces w JOIN users u ON u.id=w.owner_user_id
     JOIN memberships m ON m.user_id=u.id AND w.id=m.workspace_id
-    WHERE w.id='personal' AND u.status='active' AND m.status='active' AND w.status='active'`));
+    JOIN external_identities e ON e.user_id=u.id AND e.protocol='native-v1'
+    JOIN identity_provider p ON p.external_identity_id=e.id AND p.base_url=e.issuer AND p.connected=1
+    WHERE w.id='personal' AND u.status='active' AND m.status='active' AND w.status='active'
+      AND e.status='active' AND e.revoked_at IS NULL AND e.issuer=? AND p.id=1
+      AND NOT EXISTS(SELECT 1 FROM deleted_subjects d WHERE d.issuer=e.issuer AND d.subject=e.subject)`,ctx.issuer));
   result.decryption=Number(!probe(s,true));
   return result;
 }

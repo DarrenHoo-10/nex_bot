@@ -14,6 +14,7 @@ export const stateOrder = [
   'feishu_group_claims','feishu_group_members','feishu_destinations','feishu_subscriptions','feishu_group_settings',
   'feishu_jev_settings','personal_feishu_outbound','feishu_reply_cursors','feishu_task_actions',
   'device_calls','retired_call_keys','cli_team_call_receipts',
+  'agent_approval_settings','agent_approval_rules','auto_approval_settings',
 ];
 
 const disable = {
@@ -33,12 +34,15 @@ const disable = {
   personal_feishu_apps: "connection='disabled',user_token=NULL,bind_code=NULL,bind_expires_at=NULL",
   personal_wecom_apps: "connection='disabled',bind_code=NULL,bind_expires_at=NULL",
   feishu_account_codes: 'consumed_at=coalesce(consumed_at,:at)',
+  feishu_account_bindings: 'enabled=0',
+  agent_approval_settings: "mode='standard',version=version+1",
+  auto_approval_settings: "enabled=0,script='',version=version+1",
   feishu_group_claims: 'enabled=0',
   feishu_destinations: 'enabled=0,version=version+1',
   feishu_subscriptions: 'enabled=0,version=version+1',
   feishu_group_settings: "trigger='never',in_group=0,version=version+1",
 };
-const removeMissing = new Set(['account_flags','identity_revocations','client_sessions','apns_devices','stock_finance_sessions','stock_report_cursors',
+const removeMissing = new Set(['agent_approval_rules','account_flags','identity_revocations','client_sessions','apns_devices','stock_finance_sessions','stock_report_cursors',
   'stock_public_report_cursors','stock_history_cursors','feishu_group_members','feishu_account_bindings']);
 
 function retire(s, rel, table, old, at) {
@@ -158,6 +162,10 @@ export function restore(s, snapshot, at, report) {
       }
     }
     for (const row of rows) {
+      if (table.startsWith('agent_approval_') && !s.get("SELECT 1 FROM bots WHERE id=?",row.bot_id)) {
+        increment(report.skipped,table);
+        continue;
+      }
       if (table==='personal_connectors' && omittedConnectors.has(row.id)) {
         const old=rel.read(row);
         if (old) retire(s,rel,table,old,at);
@@ -186,10 +194,19 @@ export function revokeSession(s, digest, at) {
 
 export function emergency(s, at) {
   for (const table of [...Object.keys(disable),'apns_devices','stock_finance_sessions','stock_report_cursors','stock_public_report_cursors','stock_history_cursors','stock_finance_bindings']) {
-    if (!tableExists(s,table) || table==='identity_provider') continue;
+    if (!tableExists(s,table) || table==='identity_provider' || table==='feishu_account_bindings') continue;
     const rel=relation(s,table);
-    for (const row of s.all('SELECT * FROM '+rel.name)) retire(s,rel,table,row,at);
+    for (const row of s.all('SELECT * FROM '+rel.name)) {
+      if (table==='external_identities' && row.status==='active' && row.revoked_at==null &&
+          s.get(`SELECT 1 FROM identity_provider p JOIN workspaces w ON w.owner_user_id=?
+            WHERE p.connected=1 AND p.external_identity_id=? AND p.base_url=? AND w.id='personal'
+            AND NOT EXISTS(SELECT 1 FROM deleted_subjects WHERE issuer=p.base_url AND subject=?)`,
+            row.user_id,row.id,row.issuer,row.subject)) continue;
+      retire(s,rel,table,row,at);
+    }
   }
+  s.run('UPDATE feishu_account_bindings SET enabled=0,version=version+1 WHERE enabled=1');
+  s.run('DELETE FROM agent_approval_rules');
   s.run("DELETE FROM secrets WHERE id IN ('node-config','host-node-pair')");
   s.run("DELETE FROM feishu_group_members");
 }

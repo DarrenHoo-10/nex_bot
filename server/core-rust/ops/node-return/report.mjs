@@ -117,7 +117,7 @@ function advance(value,delta) {
   return value+delta;
 }
 
-export function original(ctx,snapshot,records) {
+export function original(ctx,snapshot) {
   const src=join(ctx.batch_root,'primary','core.db');
   privateFile(src);
   const db=new DatabaseSync(src,{readOnly:true});
@@ -126,10 +126,6 @@ export function original(ctx,snapshot,records) {
     const head=snapshot.evidence.sync_head?.[0];
     seq=Math.max(seq,head?.cursor_value??0);
     privacy=Math.max(privacy,head?.privacy_epoch??0);
-    for (const r of records) {
-      seq=Math.max(seq,r.cursorValue??0);
-      privacy=Math.max(privacy,r.privacyEpoch??0);
-    }
     const reset={base:seq,privacyBase:privacy,seq:advance(seq,1_000_000_000),privacy:advance(privacy,1_000_000)};
     const tokens=new Map(db.prepare('SELECT bot_id,token_hash FROM external_bots').all().map(r=>[r.bot_id,r.token_hash]));
     const matters=db.prepare('SELECT document_id FROM matter_pages').all().map(r=>r.document_id);
@@ -156,7 +152,7 @@ function groupOf(name) {
 
 // Called after the last SQLite handle closes, once per action. The two
 // reports share no computed results or intermediate JSON.
-export function finish(ctx,kind,checks,reset,actual) {
+export function finish(ctx,kind,checks,reset,actual,issues={}) {
   if (!Number.isSafeInteger(actual.seq) || !Number.isSafeInteger(actual.privacy)) throw Error('invalid clock');
   const violations=Object.fromEntries(required.map(k=>[k,0]));
   for (const [name,n] of Object.entries(checks)) {
@@ -165,7 +161,9 @@ export function finish(ctx,kind,checks,reset,actual) {
   }
   const ok=Object.values(violations).every(n=>n===0);
   const files=measure(ctx.candidate);
-  atomic(ctx.report,JSON.stringify({kind,ok,input:ctx.input,files,violations,
+  const warning=Object.keys(issues).length ? {logIssues:issues,untrustedFrom:ctx.cut_started_ms??0,
+    logPositions:ctx.log_positions??{},logFallback:ctx.emergency?'emergency':'frozen_export'} : {};
+  atomic(ctx.report,JSON.stringify({kind,ok,input:ctx.input,files,violations,...warning,
     cursor_base:reset.base,privacy_base:reset.privacyBase,cursor:actual.seq,privacy:actual.privacy}));
   return ok;
 }

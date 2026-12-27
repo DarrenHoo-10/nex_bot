@@ -1,11 +1,14 @@
 import { audit } from './audit.mjs';
 import { openCopy } from './files.mjs';
-import { validateRequest, original, measured, finish } from './report.mjs';
+import { validateRequest, measured, finish } from './report.mjs';
+import { baseline } from './inspect.mjs';
+import { validateSchema } from './schema.mjs';
 
-export function verify({ctx,snapshot,records,log_issues={}},progress=()=>{}) {
+export function verify({ctx,snapshot,records,log_issues={},test_only=false},progress=()=>{}) {
   validateRequest(ctx,'verify',snapshot,log_issues);
+  validateSchema(snapshot,test_only);
   snapshot??={state:{},inventory:{},evidence:{},unavailable:['emergency']};
-  const source=original(ctx,snapshot,records);
+  const source=baseline(ctx,snapshot);
   const view=openCopy(ctx,'verify');
   let checks,actual;
   try {
@@ -14,5 +17,5 @@ export function verify({ctx,snapshot,records,log_issues={}},progress=()=>{}) {
     actual=measured(view.s);
   } finally {view.close();}
   progress('hash');
-  return finish(ctx,'verify',checks,source.reset,actual);
+  return finish(ctx,'verify',checks,source.reset,actual,log_issues);
 }

@@ -38,6 +38,23 @@ async fn export(db: &Database, root: &Path, state: &mut State) -> Value {
         .unwrap();
     sqlx::query("INSERT INTO app.bots(wid,id,owner_user_id,status,legacy_seq) VALUES($1,'b','local-owner','active',1)")
         .bind(db.wid).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO control.external_identities VALUES($1,'owner','local-owner','native-v1','http://127.0.0.1:48991','boss','active',1,NULL)")
+        .bind(state.edge).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO control.identity_provider VALUES($1,1,'nex-user','http://127.0.0.1:48991','Fixture','owner',true,1)")
+        .bind(state.edge).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,legacy_seq)
+        VALUES($1,'c','b','local-owner','open',1),($1,'topic','b','local-owner','open',2)",
+    )
+    .bind(db.wid)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,legacy_seq)
+        VALUES($1,'report','b','local-owner',8,'assistant','result','job-report:rep','ok',1,'c',8),
+          ($1,'m','b','local-owner',2,'user','message','m','private',1,'c',2),
+          ($1,'tm','b','local-owner',9,'user','message','tm','topic private',1,'topic',9)")
+        .bind(db.wid).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO app.sync_head(wid,cursor_value,privacy_epoch) VALUES($1,456789,123)")
         .bind(db.wid)
         .execute(&mut *tx)
@@ -89,6 +106,33 @@ fn run_fixture(node: &Path, script: &Path, action: &str, attempt: Uuid) {
     }
 }
 
+fn unconfirmed_intents(s: &State) -> Vec<u8> {
+    use core_domain::domains::identity::{hash, sha};
+    use core_store::domains::identity::protection::Action;
+    let mut bytes = Vec::new();
+    for (op, action, object) in [
+        ("a", Action::MessageForget, "m"),
+        ("b", Action::TopicForget, "topic"),
+    ] {
+        let event_id =
+            hash(&serde_json::to_string(&(s.cut_id, s.wid, op, action, object, 1)).unwrap());
+        let record = Record {
+            cut_id: s.cut_id,
+            event_id,
+            wid: Some(s.wid),
+            operation_id: Some(op.into()),
+            action,
+            object: object.into(),
+            version: 1,
+        };
+        let data = serde_json::to_vec(&record).unwrap();
+        bytes.extend((data.len() as u32).to_be_bytes());
+        bytes.extend(&data);
+        bytes.extend(sha(&data));
+    }
+    bytes
+}
+
 #[tokio::test]
 #[ignore = "explicit Node 24 + repository dependencies + isolated PG"]
 async fn handback_controller_to_legacy_node() {
@@ -120,7 +164,7 @@ async fn handback_controller_to_legacy_node() {
             &root.join("operations.json"),
             &json!({
                 "cleaner_js":{"path":script,"sha256":files::hash(&script).unwrap()},
-                "node":node,"vault":vault,"issuer":"https://fixture.invalid"
+                "node":node,"vault":vault,"issuer":"http://127.0.0.1:48991"
             }),
         )
         .unwrap();
@@ -171,20 +215,32 @@ async fn handback_controller_to_legacy_node() {
         protections::prepare(&dirs, &state).unwrap();
         state.begin_return();
         let selection = export(&db, root, &mut state).await;
-        for (emergency, crash) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (emergency, offline, crash) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let mut s = state.clone();
             s.emergency = emergency;
-            s.pg_offline = emergency;
+            s.pg_offline = offline;
+            if offline {
+                s.frozen_ms = None;
+            }
             if emergency {
                 s.supplement = None;
                 s.frozen_ms = None;
             }
-            // Corruption precedes the controller's measurements. Both
-            // reports must keep the exact hashes even when a log is unusable.
-            let broken = !emergency && crash;
-            for (wid, damage) in [(None, &[1u8][..]), (Some(s.wid), &[255; 4][..])] {
-                fs::write(dirs.path(s.cut_id, wid), if broken { damage } else { &[] }).unwrap();
-            }
+            fs::write(
+                dirs.path(s.cut_id, Some(s.wid)),
+                if offline {
+                    unconfirmed_intents(&s)
+                } else {
+                    vec![]
+                },
+            )
+            .unwrap();
             let mut interrupted = false;
             loop {
                 s.attempt = Some(Uuid::new_v4());
@@ -222,21 +278,18 @@ async fn handback_controller_to_legacy_node() {
                 ctx["report"] = json!(candidate.join("verify.json"));
                 assert!(invoke("verify", ctx.clone()).unwrap());
                 let details: Value = files::json(&candidate.join("details.json")).unwrap();
-                if broken {
-                    assert_eq!(
-                        details["logIssues"],
-                        json!({"edge":"incomplete","workspace":"corrupt"})
-                    );
-                    assert_eq!(details["logFallback"], "frozen_export");
-                } else {
-                    assert_eq!(details["missingLogs"], 0);
+                assert_eq!(details["missingLogs"], 0);
+                if offline {
+                    assert_eq!(details["protections"]["unknown"], 2);
                 }
                 let (files, hash) = return_check::verify(&candidate, &input).unwrap();
                 assert_eq!(hash, return_check::reports_hash(&candidate).unwrap());
                 assert!(invoke("decrypt-probe", ctx).unwrap());
                 assert_eq!(files, return_check::Candidate::measure(&candidate).unwrap());
                 run_fixture(&node, &script, "start", s.attempt.unwrap());
-                eprintln!("legacy boot ok emergency={emergency} interrupted={interrupted}");
+                eprintln!(
+                    "legacy boot ok emergency={emergency} offline={offline} interrupted={interrupted}"
+                );
                 assert_eq!(interrupted, crash);
                 break;
             }

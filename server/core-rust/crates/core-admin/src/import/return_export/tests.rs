@@ -143,10 +143,28 @@ async fn inventory_keeps_deletions_and_sync_but_never_new_content_or_unrelated_c
         sqlx::query("INSERT INTO app.protection_commit(wid,cut_id,event_id,operation_id,sealed) VALUES
           ($1,$2,repeat('a',64),'sealed',true),($1,$2,repeat('b',64),'unsealed',false),($1,gen_random_uuid(),repeat('c',64),'wrong',true)")
           .bind(db.wid).bind(db.cut).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO app.auto_approval_settings VALUES($1,false,NULL,NULL,4)")
+            .bind(db.wid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO app.agent_approval_settings VALUES($1,'b','standard',2)")
+            .bind(db.wid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
 
         let out = postgres::fixture(&db.admin, scope).await.unwrap();
         let encoded = serde_json::to_string(&out).unwrap();
+        assert_eq!(out.state["agent_approval_settings"][0]["mode"], "standard");
+        assert_eq!(out.state["auto_approval_settings"][0]["id"], 1);
+        assert_eq!(out.state["auto_approval_settings"][0]["script"], "");
+        assert_eq!(out.state["auto_approval_settings"][0]["enabled"], 0);
+        assert!(out.state["agent_approval_rules"].is_empty());
+        assert!(out.inventory.contains_key("model_connections"));
+        assert!(out.inventory.contains_key("cli_agent_accounts"));
+        assert!(out.evidence.contains_key("message_deletion_jobs"));
         assert!(!encoded.contains("private-value"));
         assert!(!encoded.contains("synthetic-pair"));
         assert_eq!(out.state["secrets"].len(), 2);

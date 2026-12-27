@@ -11,6 +11,7 @@ import { ensureFeishuDeliverySchema } from '../../../personal-os/feishu/delivery
 import { ChatFiles } from '../../../personal-os/chat-files.ts';
 import { StockHistory } from '../../../personal-os/stock-history.ts';
 import { StockFinance } from '../../../personal-os/stock-finance.ts';
+import { owner } from './review-seed.mjs';
 
 export function fixture(run) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'return-site-')));
@@ -20,7 +21,7 @@ export function fixture(run) {
   const vault = join(root, 'key');
   const key = Buffer.alloc(32, 17);
   writeFileSync(vault, key, {mode:0o600});
-  const ctx = {candidate, vault, accounts:{}, report:join(candidate,'report.json'), batch_root:root, issuer:'https://fixture.invalid',
+  const ctx = {candidate, vault, accounts:{}, report:join(candidate,'report.json'), batch_root:root, issuer:'http://127.0.0.1:48991',
     cut_id:'d064307b-a786-4c7e-89b9-c87cc5244721', cut_epoch:3, epoch:4, rollback_id:randomUUID(),pg_system_id:'9223372036854775797',
     edge:'e', wid:'w', primary_started:true, offline:false, emergency:false, legacy_directory:join(root,'legacy-directory.db')};
   const registry = new DatabaseSync(ctx.legacy_directory);
@@ -46,6 +47,7 @@ export function fixture(run) {
     INSERT INTO secrets VALUES('node-config','seed');`);
   s.run("UPDATE secrets SET ciphertext=? WHERE id='node-config'",s.encrypt('{}'));
   s.run("INSERT INTO secrets VALUES('model-key',?)",s.encrypt('synthetic'));
+  owner(s,ctx.issuer);
   const runtime = new ProjectionStore(join(primary,'runtime.db'));
   const snapshot = {format:1,public_ready:true,primary_ready:true,frozen:true,captured_ms:Date.now(),unavailable:[],state:{},evidence:{},inventory:{}};
   for (const name of ['core.db','runtime.db']) chmodSync(join(primary,name),0o600);

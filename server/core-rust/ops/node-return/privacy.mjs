@@ -9,6 +9,9 @@ import { CoreMemory } from '../../../personal-os/core-memory.ts';
 import { CompactionFailures } from '../../../personal-os/compaction-failures.ts';
 import { atomic, privateFile } from './files.mjs';
 import { digest, increment, relation, tableExists } from './rows.mjs';
+import { clearGroup, cleanDerived, reconcileJobs, retireMemory, revokeModels } from './redactions.mjs';
+import { dropVectors } from '../../../personal-os/retrieval-index.ts';
+import { invalidateTaskRecalls } from '../../../personal-os/recall-schema.ts';
 
 export const forgotten='[已遗忘]';
 const parts=['documents','messages','tasks','bots','memories','workspaceMemories','kbBooks','matchedKbBooks'];
@@ -126,13 +129,15 @@ function scrubMatters(s, affected, report) {
 export function privacyCleanup(s, projection, snapshot, records, report) {
   const {state,inventory,evidence}=snapshot;
   const privacy=new MemoryPrivacy(s);
-  const actions=new MessageActions(s,null);
+  const actions=new MessageActions(s,null,(group,rows)=>clearGroup(s,group,rows));
   const pending=Object.fromEntries(parts.map(k=>[k,new Set()]));
   const targets=new Map();
-  const isolated=[];
+  const isolated=new Set(),dirty=new Set(),isolatedTasks=new Set();
   const at=report.at;
   const clear=plan=>clearProjection(s,projection,plan);
   function topic(id) {
+    const bot=s.get('SELECT bot_id FROM conversations WHERE id=?',id);
+    if (bot) dirty.add(bot.bot_id);
     s.run("UPDATE conversations SET status='deleted',title='',version=version+1 WHERE id=? AND status!='deleted'",id);
     for (const row of s.all("SELECT id FROM tasks WHERE conversation_id=?",id)) pending.tasks.add(row.id);
     for (const row of s.all("SELECT id FROM agent_messages WHERE conversation_id=?",id)) pending.messages.add(row.id);
@@ -154,7 +159,7 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
     }[table] ?? [])]);
     for (const old of s.all('SELECT '+[...fields].map(k=>'"'+k+'"').join(',')+' FROM '+rel.name)) {
       const row=rel.find(old);
-      if (!row || row.deleted_at!=null || row.status==='deleted' || (table==='native_groups' && row.archived===1) ||
+      if (!row || row.deleted_at!=null || ['deleted','retired','superseded'].includes(row.status) || (table==='native_groups' && row.archived===1) ||
           (table==='chat_attachments' && old.message_id && row.message_id===null) ||
           (table==='agent_routines' && row.enabled===0) || (table==='bots' && row.status==='archived') ||
           (['job_splits','agent_jobs'].includes(table) && row.stopped_at!=null)) {
@@ -177,18 +182,27 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
     }
     if (r.action==='message_forget') {
       if (r.result==='confirmed') pending.messages.add(r.object);
-      else isolated.push(r.object);
+      else isolated.add(r.object);
     }
     if (r.action==='topic_forget') {
       if (r.result==='confirmed') topic(r.object);
-      else s.run("UPDATE conversations SET status='deleted' WHERE id=?",r.object);
+      else {
+        const topic=s.get('SELECT bot_id FROM conversations WHERE id=?',r.object);
+        if (topic) dirty.add(topic.bot_id);
+        s.run("UPDATE conversations SET status='deleted' WHERE id=?",r.object);
+        for (const {id} of s.all('SELECT id FROM tasks WHERE conversation_id=?',r.object)) isolatedTasks.add(id);
+        for (const {id} of s.all('SELECT id FROM agent_messages WHERE conversation_id=?',r.object)) isolated.add(id);
+      }
     }
   }
   for (const table of ['agent_messages','group_messages']) {
     removed(table,old=>{
       const group=table==='group_messages';
       actions.remove(group?{groupId:old.group_id}:{botId:old.bot_id},[old]);
-      if (!group) clear({bots:[],tasks:[],messages:[old.id]});
+      if (group) {
+        if (old.deleted_at!=null) clearGroup(s,old.group_id,[old]);
+        for (const row of s.all('SELECT bot_id FROM group_conversations WHERE group_id=?',old.group_id)) dirty.add(row.bot_id);
+      } else dirty.add(old.bot_id);
     });
   }
   removed('stock_history_aliases',old=>{
@@ -207,8 +221,14 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
   });
   removed('assistant_topics',old=>pending.memories.add(old.topic_id));
   removed('memory_documents',old=>pending.documents.add(old.id));
-  removed('assistant_memories',old=>pending.memories.add(old.id));
-  removed('workspace_memories',old=>pending.workspaceMemories.add(old.id));
+  removed('assistant_memories',(old,row)=>row?.status==='retired'?retireMemory(s,old.id):pending.memories.add(old.id));
+  removed('workspace_memories',(old,row)=>{
+    if (row?.status!=='superseded') return pending.workspaceMemories.add(old.id);
+    s.run("UPDATE workspace_memories SET status='superseded' WHERE id=? AND status='active'",old.id);
+    s.run('DELETE FROM workspace_memory_search WHERE memory_id=?',old.id);
+    dropVectors(s,'workspace_memory',old.id);
+    invalidateTaskRecalls(s,['memory:'+old.id]);
+  });
   removed('kb_books',old=>{
     pending.kbBooks.add(old.id);
     pending.matchedKbBooks.add(old.id);
@@ -242,13 +262,24 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
     const row=s.get('SELECT version FROM cli_agent_workbench WHERE id=? AND deleted_at IS NULL',old.id);
     if (row) workbench.remove(old.id,row.version);
   });
-  for (const table of ['group_members','group_files','cli_agent_notes','cli_agent_pastes','cli_agent_images',
+  for (const table of ['group_members','group_files','cli_agent_notes','cli_agent_pastes','cli_agent_images','cli_agent_accounts',
     'conversation_note_items','kb_links','library_drafts','matter_pages','matter_lookups','assistant_core_memory','assistant_working_notes']) {
     removed(table,(old,row,rel)=>rel.remove(old));
   }
   removed('secrets',(old,row,rel)=>{
     if (!/^(identity-(session|login):|node-config$|host-node-pair$)/.test(old.id)) rel.remove(old);
   });
+  revokeModels(s,inventory);
+  for(const row of inventory.cli_agent_accounts??[]) {
+    if (row.status!=='ok') s.run('UPDATE cli_agent_accounts SET status=?,is_default=0 WHERE device_id=? AND account_id=?',
+      row.status,row.device_id,row.account_id);
+  }
+  for (const id of isolated) {
+    const row=s.get('SELECT bot_id FROM agent_messages WHERE id=?',id);
+    if (!row) continue;
+    dirty.add(row.bot_id);
+    s.run('UPDATE agent_messages SET deleted_at=coalesce(deleted_at,?) WHERE id=?',at,id);
+  }
   removed('todo_attachments',(old,row,rel)=>{
     s.run('UPDATE todos SET version=version+1,updated_at=? WHERE id=?',at,old.todo_id);
     rel.remove(old);
@@ -259,7 +290,7 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
       const rest=withoutAttachmentReference(message.content,old.id);
       if (!rest) actions.remove({botId:message.bot_id},[message]);
       s.run('UPDATE agent_messages SET content=? WHERE id=?',rest,message.id);
-      clear({bots:[],tasks:[],messages:[message.id]});
+      dirty.add(message.bot_id);
     }
     if (row) {
       s.run('UPDATE chat_attachments SET message_id=NULL WHERE id=?',old.id);
@@ -269,11 +300,16 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
     s.run('DELETE FROM todo_attachments WHERE attachment_id=?',old.id);
     rel.remove(old);
   });
+  for (const id of pending.messages) {
+    const row=s.get('SELECT bot_id FROM agent_messages WHERE id=?',id);
+    if (row) dirty.add(row.bot_id);
+  }
+  const reviewed=reconcileJobs(s,evidence.message_deletion_jobs);
+  cleanDerived(s,projection,dirty,isolated,reviewed,evidence,at,isolatedTasks);
   replay(s,privacy,state,pending,clear);
   for (const key of s.all('SELECT runtime_id FROM group_projection_cleanup')) projection.clear(key.runtime_id);
   s.run('DELETE FROM group_projection_cleanup');
   retire(s,projection,privacy,targets,clear);
   attachments(s,at);
-  for (const id of isolated) s.run('UPDATE agent_messages SET deleted_at=coalesce(deleted_at,?) WHERE id=?',at,id);
   scrubMatters(s,pending.documents.size>0 || targets.size>0 || (state.memory_forget_rules??[]).some(r=>JSON.parse(r.plan_json).documents.length),report);
 }

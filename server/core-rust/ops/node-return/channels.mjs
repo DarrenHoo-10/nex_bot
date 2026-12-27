@@ -1,19 +1,28 @@
+import { channelOrigin } from '../../../personal-os/channel-tasks.ts';
 // Match the answer scan in wecom/module.ts. Keep a durable placeholder:
 // deleting the old outbound row would make the scan send the answer again.
-export const unguardedAnswers = `WITH candidates AS (
+const candidates = `WITH candidates AS (
  SELECT a.id FROM personal_wecom_task_origins o JOIN personal_wecom_apps w ON w.connector_id=o.connector_id
  AND w.bot_id=o.bot_id AND w.receiver_generation=o.receiver_generation JOIN agent_messages a ON a.task_id=o.task_id
  WHERE (a.role='assistant' AND a.kind='message' AND a.source_key LIKE 'answer:%') OR (a.role='system' AND a.kind='error')
  UNION SELECT a.id FROM agent_job_reports r JOIN agent_messages a ON a.id=r.message_id AND a.task_id=r.task_id
  AND a.source_key='job-report:'||r.id WHERE a.role IN ('assistant','system'))
- SELECT a.id,w.wecom_bot_id,o.chat_id FROM candidates p JOIN agent_messages a ON a.id=p.id
- JOIN personal_wecom_task_origins o ON o.task_id=a.task_id JOIN personal_wecom_apps w ON w.connector_id=o.connector_id
- AND w.bot_id=o.bot_id AND w.receiver_generation=o.receiver_generation
+ SELECT a.id,a.task_id FROM candidates p JOIN agent_messages a ON a.id=p.id
  LEFT JOIN conversations c ON c.id=a.conversation_id
  WHERE a.deleted_at IS NULL AND (a.conversation_id IS NULL OR c.status!='deleted')
  AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks WHERE task_id=a.task_id)
  AND NOT EXISTS(SELECT 1 FROM personal_wecom_outbound x WHERE x.answer_id=a.id AND
  (x.state='unknown' OR (x.state='sent' AND x.source_key='answer:'||a.id)))`;
+
+export function* unguardedAnswers(s) {
+  for (const answer of s.all(candidates)) {
+    const origin=channelOrigin(s,answer.task_id,id=>s.get('SELECT * FROM personal_wecom_task_origins WHERE task_id=?',id));
+    if (!origin?.connector_id) continue;
+    const app=s.get('SELECT wecom_bot_id FROM personal_wecom_apps WHERE connector_id=? AND bot_id=? AND receiver_generation=?',
+      origin.connector_id,origin.bot_id,origin.receiver_generation);
+    if (app) yield {id:answer.id,wecom_bot_id:app.wecom_bot_id,chat_id:origin.chat_id};
+  }
+}
 
 export function channels(s, at) {
   s.run("UPDATE login_transactions SET status='expired',secret_ref=NULL,version=version+1 WHERE status='pending'");
@@ -54,7 +63,7 @@ export function channels(s, at) {
     ON CONFLICT(bot_id) DO UPDATE SET seq=excluded.seq`);
   s.run("UPDATE personal_wecom_messages SET state='failed',lease_token=NULL,lease_until=NULL WHERE state='processing'");
   s.run("UPDATE personal_wecom_outbound SET state='unknown',retry_at=NULL WHERE state IN ('sending','retry')");
-  for (const row of s.all(unguardedAnswers)) {
+  for (const row of unguardedAnswers(s)) {
     s.run(`INSERT INTO personal_wecom_outbound(source_key,wecom_bot_id,chat_id,answer_id,created_at,state)
       VALUES(?,?,?,?,?,'unknown') ON CONFLICT(source_key) DO UPDATE SET state='unknown',retry_at=NULL,answer_id=excluded.answer_id`,
       'answer:'+row.id,row.wecom_bot_id,row.chat_id ?? '',row.id,at);

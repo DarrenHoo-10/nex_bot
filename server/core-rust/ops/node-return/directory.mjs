@@ -34,7 +34,9 @@ function subjects(s, ctx, snapshot) {
   // but cannot silently replace an account from that cut.
   for (const [wid,key] of Object.entries(ctx.accounts)) add(wid,undefined,key);
   for (const row of snapshot.evidence.identity ?? []) {
-    if (row.issuer===ctx.issuer && row.target_wid!==ctx.wid) add(row.target_wid,row.subject,digest([ctx.issuer,row.subject]));
+    if (row.issuer!==ctx.issuer || row.target_wid===ctx.wid) continue;
+    add(row.target_wid,row.subject,digest([ctx.issuer,row.subject]));
+    if (row.revoked_at!=null) holds.add(row.target_wid);
   }
   if (ctx.legacy_directory && existsSync(ctx.legacy_directory)) {
     privateFile(ctx.legacy_directory);

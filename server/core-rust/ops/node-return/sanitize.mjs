@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { beginAttempt, validateRequest, original, measured, finish } from './report.mjs';
-import { audit } from './audit.mjs';
+import { postconditions } from './self-check.mjs';
+import { validateSchema } from './schema.mjs';
 import { openCopy, atomic } from './files.mjs';
 
 import { applyDirectory, protections } from './directory.mjs';
@@ -19,12 +20,13 @@ function reset(s,report) {
   });
 }
 
-export function sanitize({ctx,snapshot,records,log_issues={}},progress=()=>{}) {
+export function sanitize({ctx,snapshot,records,log_issues={},test_only=false},progress=()=>{}) {
   validateRequest(ctx,'sanitize',snapshot,log_issues);
+  validateSchema(snapshot,test_only);
   const missingLogs=Object.keys(log_issues).length;
   beginAttempt(ctx);
   snapshot??={state:{},inventory:{},evidence:{},unavailable:['emergency']};
-  const source=original(ctx,snapshot,records);
+  const source=original(ctx,snapshot);
   const report={version:2,at:Date.now(),reset:source.reset,accounts:{},skipped:{},removed:{},protections:{},
     missingLogs,logIssues:log_issues,unavailable:snapshot.unavailable,
     inputs:Object.fromEntries(['state','inventory','evidence'].map(k=>[k,
@@ -65,10 +67,10 @@ export function sanitize({ctx,snapshot,records,log_issues={}},progress=()=>{}) {
     progress('reset');
     reset(s,report);
     progress('checks');
-    report.checks=audit(s,projection,ctx,snapshot,records,source);
+    report.checks=postconditions(s,projection,ctx,snapshot,events,report);
     actual=measured(s);
   } finally {close();}
   atomic(join(ctx.candidate,'details.json'),JSON.stringify(report));
   progress('hash');
-  return finish(ctx,'sanitize',report.checks,source.reset,actual);
+  return finish(ctx,'sanitize',report.checks,source.reset,actual,log_issues);
 }

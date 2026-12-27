@@ -18,6 +18,10 @@
 
 ## 核对口径
 
+应急模式关闭共享飞书、设备授权、自动放行和外部通道，要求重新登录。主人身份仍须连接到主库的有效用户，登录会话失效不会撤销该身份。撤销但未确认注销的其他账号按隔离处理。两份报告遇到坏日志时包含 logIssues、logPositions（从 1 开始的首个异常帧）、logFallback、untrustedFrom。保护帧没有时间字段，整份日志从本次切换开始即不可信，无法读到起点时用 0 表示无可信时间下界。状态值不在允许范围时停止，表名、字段和值只写在候选私有目录 invalid-state.json。
+
+结果未明的遗忘按旧端删除标记隔离正文，撤下附件和派生摘要。关联任务的正文和输入另存为主库 return_isolation 中的密文，旧端不会从该表取上下文。群消息删除会撤回派活截图、重置群游标并清理投影。企微后台报告沿发起任务和委派来源补齐未知回执。核对从冻结副本和最终文件重新查询，无需整理报告或整理阶段推导出的名单。
+
 两阶段按 [控制器报告约定](../control-contract.md#离线整理与核对报告格式codex-27-与控制器共用) 各自在候选目录写 `report.json` 和 `verify.json`，文件模式 0600。两份报告都完整回传 input、17 类阻断计数、同步基数和实测值。数据库关闭后计算 core.db、runtime.db、可选 forget-journal.json 和全部账号标记的原始字节 SHA-256，缺失遗忘文件记为 null。控制器另行重读报告和文件核验。分表输入数、未匹配的父行、删除数、保护记录裁决数、目录操作数、提示和细分异常计数写在 `details.json`。
 
 只有已覆盖的库存允许按旧键差集确认物理删除。软删保险库条目按旧回收站保留密文，已清除的按原外键顺序删除。活跃待办单独引用的附件不会随一条聊天引用消失。旧版迁移 52 已删除 personal_connector_grants，当前权限在 personal_connectors 的 credential、tools_json 和 enabled 中。
@@ -28,6 +32,6 @@
 
 ## 隔离验证
 
-在已安装仓库依赖的环境使用 Node 24，以 `node --experimental-transform-types` 分别运行 `server/core-rust/fixtures/return/` 下的 fixture.mjs、verify.mjs、contract.mjs。三份夹具只在临时目录操作合成数据。
+在已安装仓库依赖的环境使用 Node 24，以 `node --experimental-transform-types` 分别运行 `server/core-rust/fixtures/return/` 下的 fixture.mjs、verify.mjs、contract.mjs、review.mjs 和 mutations.mjs。夹具只在临时目录操作合成数据。mutations.mjs 在内存中逐项替换整理条件，核对模块使用未改动的源码。
 
 Rust 用例使用授权的空 PostgreSQL 测试库，过滤 `return_export::`。Windows 上另显式运行被标为 ignored 的 `handback_controller_to_legacy_node`，提供 `CORE_RETURN_TEST_NODE` 指向 Node 24，依赖在其他仓库副本时用 `CORE_RETURN_TEST_PACKAGES` 指向该副本根目录。夹具调用快照、恢复、控制器校验、凭据探针，并在临时副本启动旧 Node 检查回环健康响应。仅测试使用源码加载器，正式安装须用核定的独立脚本。
