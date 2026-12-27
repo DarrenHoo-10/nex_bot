@@ -29,6 +29,22 @@ enum Step {
     Monitors,
 }
 
+// Rotate independent lanes. Keep the outbox recovery chain in causal
+// order so an unknown exchange can still close its OAuth state this tick.
+// Each step, including those in that chain, keeps its own transaction.
+const LANES: &[&[Step]] = &[
+    &[Step::Expiry],
+    &[
+        Step::Recover,
+        Step::Unknown,
+        Step::Authorization,
+        Step::Abandoned,
+    ],
+    &[Step::Devices],
+    &[Step::Admit],
+    &[Step::Monitors],
+];
+
 impl PgStore {
     /// Each step gets its own transaction, workflow lock and batch budget.
     /// A contended first page cannot consume the next step's allowance.
@@ -39,32 +55,55 @@ impl PgStore {
         svc: &Services<'_>,
         stop: &CancellationToken,
     ) -> Result<(WorkflowBatch, u64)> {
-        let mut deferred = false;
-        let mut more = false;
-        for step in [
-            Step::Recover,
-            Step::Expiry,
-            Step::Unknown,
-            Step::Authorization,
-            Step::Abandoned,
-            Step::Devices,
-            Step::Admit,
-        ]
-        .into_iter()
-        .chain(CLEANUP.map(Step::Cleanup))
-        {
-            if stop.is_cancelled() {
-                return Ok((WorkflowBatch::Complete, 1));
-            }
-            let mut tx = self.write(ctx, fence).await?;
-            more |= tx.connector_step(svc, step).await?;
-            deferred |= tx.commit_workflow_step().await?;
-        }
         if stop.is_cancelled() {
             return Ok((WorkflowBatch::Complete, 1));
         }
         let mut tx = self.write(ctx, fence).await?;
-        more |= tx.connector_step(svc, Step::Monitors).await?;
+        job(&tx)?;
+        tx.lock_workflow().await?;
+        // Commit the new starting position with the first step. It survives
+        // restarts and later contention, and is private to this workspace.
+        let start: i64 = sqlx::query_scalar(
+            "INSERT INTO app.workflow_page AS p(wid,lane,position)
+             VALUES($1,'connectors.rotation','0'::jsonb)
+             ON CONFLICT(wid,lane) DO UPDATE SET position=to_jsonb((p.position::bigint+1)%$2)
+             RETURNING position::bigint",
+        )
+        .bind(ctx.wid())
+        .bind((LANES.len() * CLEANUP.len()) as i64)
+        .fetch_one(tx.connection())
+        .await
+        .map_err(db_error)?;
+        // History cleanup consumes the rows finalized by the work lanes.
+        // Rotate it separately, after those producers, never ahead of them.
+        let (before, after) = LANES.split_at(start as usize % LANES.len());
+        let mut cleanup = CLEANUP.map(Step::Cleanup);
+        cleanup.rotate_left(start as usize % CLEANUP.len());
+        let order: Vec<Step> = after
+            .iter()
+            .chain(before)
+            .copied()
+            .flatten()
+            .copied()
+            .chain(cleanup)
+            .collect();
+        let mut steps = order.into_iter().peekable();
+        let mut deferred = false;
+        let mut more = false;
+        while let Some(step) = steps.next() {
+            if stop.is_cancelled() {
+                return Ok((WorkflowBatch::Complete, 1));
+            }
+            more |= tx.connector_step(svc, step).await?;
+            if steps.peek().is_none() {
+                break;
+            }
+            deferred |= tx.commit_workflow_step().await?;
+            if stop.is_cancelled() {
+                return Ok((WorkflowBatch::Complete, 1));
+            }
+            tx = self.write(ctx, fence).await?;
+        }
         let delay = if more {
             1
         } else {

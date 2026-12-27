@@ -1608,6 +1608,9 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
                 AND (SELECT count(*) FROM app.connector_oauth WHERE wid=$1 AND status='cancelled')=3")
                 .bind(db.wid).bind(format!("m{index}")).bind(format!("auth{index}")).bind(format!("poll{index}")).fetch_one(&db.admin).await.expect("progress");
             assert!(progress, "later steps stalled on tick {index}");
+            let first: i64 = sqlx::query_scalar("SELECT position::bigint FROM app.workflow_page WHERE wid=$1 AND lane='connectors.rotation'")
+                .bind(db.wid).fetch_one(&db.admin).await.expect("rotation");
+            assert_eq!(first, index as i64);
         }
         block.rollback().await.expect("release");
         let (batch, _) = store
@@ -1624,13 +1627,61 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
         assert_eq!(state, json!({"unknown":true}));
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM app.connector_oauth WHERE wid=$1 AND status='cancelled')
-            OR EXISTS(SELECT FROM app.workflow_page WHERE wid=$1 AND lane LIKE '%connectors.%')",
+            OR EXISTS(SELECT FROM app.workflow_page WHERE wid=$1 AND lane LIKE '%connectors.%' AND lane <> 'connectors.rotation')",
         )
         .bind(db.wid)
         .fetch_one(&db.admin)
         .await
         .expect("caught up");
         assert!(!pending);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn maintenance_lanes_rotate_across_restarts_and_wrap() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let head = "SELECT cursor_value FROM app.sync_head WHERE wid=$1";
+        let before: i64 = sqlx::query_scalar(head)
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("before");
+        let mut store = store;
+        let mut f = f;
+        for expected in (0..15i64).chain([0]) {
+            if expected == 4 {
+                sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
+                    .bind(db.wid).execute(&db.admin).await.expect("expire old writer");
+                store = db.fresh_store().await;
+                f = ctx.claim(&store, &call()).await.expect("takeover");
+            }
+            let (batch, _) = store
+                .connector_tick(&ctx, &f, &svc, &stop)
+                .await
+                .expect("tick");
+            assert_eq!(batch, WorkflowBatch::Complete);
+            let start:i64=sqlx::query_scalar("SELECT position::bigint FROM app.workflow_page WHERE wid=$1 AND lane='connectors.rotation'")
+              .bind(db.wid).fetch_one(&db.admin).await.expect("start");
+            assert_eq!(start, expected);
+        }
+        let cursor: i64 = sqlx::query_scalar(head)
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("sync head");
+        assert_eq!(cursor, before);
     }
     isolated(scenario).await;
 }
