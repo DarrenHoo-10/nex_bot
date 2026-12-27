@@ -238,6 +238,7 @@ async fn actual_library_material_apply_review_and_replay() {
         "disable-after",
         "delete-after",
         "changed",
+        "source-turn",
         "forgotten",
         "before-read",
         "mid-write",
@@ -259,6 +260,13 @@ async fn actual_library_material_apply_review_and_replay() {
                 INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
                 VALUES(app.current_wid(),'b','muse','{token}',5,extract(epoch FROM clock_timestamp())*1000,1,1);
                 INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)")).await;
+            if matches!(mode,"matter"|"source-turn") {
+                db.seed(&store,&ctx,&fence,"
+                    INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+                    SELECT app.current_wid(),'d:e:'||k,'d','codex',k,'','/repo','idle',1,1,1 FROM unnest(ARRAY['s','other']) k;
+                    INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,outcome,digest_json,updated_at)
+                    SELECT app.current_wid(),key,'t',1,'end','{}',1 FROM app.cli_agent_sessions").await;
+            }
             if matches!(mode,"group"|"group-busy") {
                 db.seed(&store,&ctx,&fence,"INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
                     INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
@@ -363,6 +371,11 @@ async fn actual_library_material_apply_review_and_replay() {
                 assert!(material.contains(expected),"source {mode} {round}");
                 if matches!(mode,"chapter"|"negative-review") {assert!(material.contains("甲") && material.contains("乙"));}
                 if mode=="changed"{changed.store(true,Ordering::SeqCst);}
+                // Only a change in the selected session invalidates the answer.
+                if matches!(mode,"matter"|"source-turn") {
+                    let key=if mode=="matter" {"d:e:other"} else {"d:e:s"};
+                    db.seed(&store,&ctx,&fence,&format!("UPDATE app.cli_agent_turns SET updated_at=2 WHERE session_key='{key}' AND turn_id='t'")).await;
+                }
                 if mode=="forgotten"{db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await;}
                 if mode=="matter"{
                     let bad=http("POST",&path,json!({"text":{"results":{"1":{"pages":[{"action":"create"}]}}}})).await;
@@ -407,12 +420,12 @@ async fn actual_library_material_apply_review_and_replay() {
                 let first=http("POST",&path,input.clone()).await;
                 if let Some(lock)=lock {lock.rollback().await.unwrap();}
                 assert_eq!(first["done"],true,"{mode} {round} remaining={} issues={}",first["remaining"],first["errors"]);
-                if !matches!(mode,"forgotten"|"changed"){
+                if !matches!(mode,"forgotten"|"changed"|"source-turn"){
                     assert_eq!(first,http("POST",&path,input).await);
                 }
             }
             let status:String=sqlx::query_scalar("SELECT status FROM app.organizer_requests ORDER BY serial DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
-            assert_eq!(status,match mode{"changed"|"forgotten"|"before-read"|"between"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
+            assert_eq!(status,match mode{"changed"|"source-turn"|"forgotten"|"before-read"|"between"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
             if matches!(mode,"chapter"|"negative-review"){
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_drafts WHERE ciphertext IS NOT NULL AND review_cipher=''").fetch_one(&db.admin).await.unwrap();
                 assert_eq!(n,i64::from(mode=="chapter"));

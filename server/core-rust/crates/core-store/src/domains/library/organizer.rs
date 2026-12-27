@@ -26,7 +26,21 @@ impl PgWrite {
         keys.push(format!("bot:{author}"));
         keys.extend(f.pages.iter().map(|p| format!("document:{}", p.id)));
         keys.extend(f.merge_books.keys().map(|id| format!("book:{id}")));
-        keys.extend(f.turn_ids.iter().map(|id| format!("turn:{id}")));
+        for (i, id) in f.turn_ids.iter().enumerate() {
+            // D25's key is (workspace, session, turn). Both IDs can
+            // contain colons, so use the known turn suffix to split the ref.
+            let session = f
+                .turn_refs
+                .get(i)
+                .and_then(|r| r.strip_prefix("cli:"))
+                .and_then(|r| r.strip_suffix(id.as_str()))
+                .and_then(|r| r.strip_suffix(':'))
+                .filter(|s| !s.is_empty());
+            keys.push(match session {
+                Some(session) => format!("cli_turn:{}", json!([session, id])),
+                None => format!("turn:{id}"),
+            });
+        }
         keys.sort_unstable();
         keys.dedup();
         let privacy = self.library_job_revision().await?.1;

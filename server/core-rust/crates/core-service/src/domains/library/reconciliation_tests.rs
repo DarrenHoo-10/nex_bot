@@ -424,12 +424,14 @@ async fn active_workspace_completes_matters_and_chapters_but_discards_changed_in
         let run=||Run{state:command_tests::app(db.wid,store.clone(),&m).with_service(Workers(Box::new(model.clone()))),
             context:ctx.clone(),fence:fence.clone(),phase:Phase::Recover,stop:CancellationToken::new()};
         let chapter=JOBS.iter().find(|j|j.name=="library.drafts").unwrap().run;
+        let (ticks,mut observed)=tokio::sync::watch::channel(0usize);
         let tick=async {
             let mut interval=tokio::time::interval(Duration::from_millis(100));
             for i in 0..600 {
                 interval.tick().await;
                 if i%20==0 {store.renew(&ctx,&fence).await.unwrap()}
                 db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET revision=revision+1 WHERE wid=app.current_wid()").await;
+                ticks.send_replace(i+1);
             }
             interval.tick().await;
         };
@@ -438,6 +440,10 @@ async fn active_workspace_completes_matters_and_chapters_but_discards_changed_in
                 let mut read=store.read(&ctx).await.unwrap();
                 let revision=read.library_job_revision().await.unwrap();
                 let plan=read.library_projects(&m).await.unwrap();
+                // Keep the reader checked out until another connection of
+                // the same fenced store has committed an unrelated update.
+                observed.borrow_and_update();
+                tokio::time::timeout(Duration::from_secs(1),observed.changed()).await.unwrap().unwrap();
                 drop(read);
                 match stage {
                     0=>m.0.lock().unwrap()[0].1.version+=1,
@@ -448,7 +454,6 @@ async fn active_workspace_completes_matters_and_chapters_but_discards_changed_in
                     }
                     _=>{}
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
                 worker::matters_write(run(),revision,plan).await.unwrap();
                 assert_eq!(model.inbox.load(Ordering::SeqCst),usize::from(stage>=2));
             }

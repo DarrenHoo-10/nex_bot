@@ -38,6 +38,35 @@ impl<M: Send> PgTx<M> {
             "SELECT relname::text FROM pg_class WHERE relnamespace='app'::regnamespace AND relname::text=ANY($1)")
             .bind(tables.iter().map(|t|t.1).collect::<Vec<_>>()).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().collect();
         let mut changes = BTreeMap::<String, String>::new();
+        // A turn can have the same ID in two different sessions. Resolve
+        // qualified inputs through the D25 primary key. Keep the old "turn"
+        // lookup below for flights issued before session IDs were available.
+        if let Some(refs) = groups.get("cli_turn") {
+            let mut sessions = Vec::with_capacity(refs.len());
+            let mut turns = Vec::with_capacity(refs.len());
+            for key in refs {
+                let (session, turn): (String, String) =
+                    serde_json::from_str(key).map_err(|_| CoreError::Invalid)?;
+                sessions.push(session);
+                turns.push(turn);
+            }
+            let versions: Vec<(String, String)> = sqlx::query_as(
+                "SELECT k.ref,t.xmin::text
+                   FROM unnest($2::text[],$3::text[],$4::text[]) k(session_key,turn_id,ref)
+                   JOIN app.cli_agent_turns t ON t.wid=$1 AND t.session_key=k.session_key
+                     AND t.turn_id=k.turn_id",
+            )
+            .bind(self.context().wid())
+            .bind(sessions)
+            .bind(turns)
+            .bind(refs)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            for (key, version) in versions {
+                changes.insert(format!("cli_turn:{key}"), version);
+            }
+        }
         for (kind, table, field) in tables {
             let Some(ids) = groups.get(kind) else {
                 continue;
