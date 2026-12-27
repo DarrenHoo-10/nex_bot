@@ -98,8 +98,8 @@ impl Gateway {
         id: Uuid,
     ) -> ResultResponse {
         let edge = state
-            .service::<FinanceEdge>()
-            .map_err(|_| error(503, "此 Core 尚未连接 Stock"))?;
+            .optional_service::<FinanceEdge>()
+            .ok_or_else(|| error(503, "此 Core 尚未连接 Stock"))?;
         if edge.primary != self.network.primary {
             return Err(CoreError::Busy.into());
         }
