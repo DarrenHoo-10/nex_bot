@@ -48,34 +48,45 @@ public struct LoginMethods: Sendable, Equatable {
     /// True when either Google or Apple sign-in is offered for this platform.
     public var hasExternalSignIn: Bool { google || apple }
 
-    /// Offered primary login modes in display order (`邮箱` left, `手机号` right).
-    public var formModes: [LoginMode] { LoginMode.offered(self) }
+    /// All offered login methods in fixed dropdown order (`邮箱`, `手机号`, `Google`, `Apple`).
+    public var availableMethods: [LoginMode] { LoginMode.offered(self) }
+
+    /// True when more than one sign-in method is offered (hides the dropdown when only one exists).
+    public var showsMethodSelector: Bool { availableMethods.count > 1 }
 }
 
-/// The primary form of the login card: 邮箱 + 密码 (default when offered) or 手机号验证码.
+/// Unified sign-in method selector options in fixed display order.
 public enum LoginMode: String, Hashable, Sendable, CaseIterable {
-    case password, phone
+    case email, phone, google, apple
 
-    /// Offered form tabs in display order (`邮箱` left, `手机号` right).
+    /// Offered methods in fixed display order (`邮箱`, `手机号`, `Google`, `Apple`).
     public static func offered(_ methods: LoginMethods) -> [LoginMode] {
-        var forms: [LoginMode] = []
-        if methods.password { forms.append(.password) }
-        if methods.sms { forms.append(.phone) }
-        return forms
+        var result: [LoginMode] = []
+        if methods.password { result.append(.email) }
+        if methods.sms { result.append(.phone) }
+        if methods.google { result.append(.google) }
+        if methods.apple { result.append(.apple) }
+        return result
     }
 
-    /// The chosen mode while the Core offers it, else email first, falling back to phone,
-    /// or `nil` when Core offers only external sign-in methods.
-    public static func current(_ chosen: LoginMode?, _ methods: LoginMethods) -> LoginMode? {
-        switch chosen {
-        case .password? where methods.password: return .password
-        case .phone? where methods.sms: return .phone
-        default:
-            if methods.password { return .password }
-            if methods.sms { return .phone }
-            return nil
-        }
+    /// Keeps the chosen mode while the Core offers it, otherwise falls back to the first offered method.
+    public static func current(_ chosen: LoginMode?, _ methods: LoginMethods) -> LoginMode {
+        let list = offered(methods)
+        if let chosen, list.contains(chosen) { return chosen }
+        return list.first ?? .email
     }
+}
+
+/// Result of `POST /api/auth/email/continue`.
+public enum EmailContinueOutcome: Sendable, Equatable {
+    case login(email: String)
+    case register(email: String, resendAfterSeconds: Double)
+}
+
+/// Result of `POST /api/auth/register` with `autoLogin: true`.
+public enum RegistrationOutcome: Sendable {
+    case connected(Connection)
+    case autoLoginFailed(email: String)
 }
 
 /// A login Core has opened and that waits for the user's next step.
@@ -150,6 +161,14 @@ public struct AccountChoice: Sendable, Equatable {
     public let provider: AccountProvider
     public let pending: PendingLogin
     public let phone: String?
+    public let display: String?
+
+    public init(provider: AccountProvider, pending: PendingLogin, phone: String? = nil, display: String? = nil) {
+        self.provider = provider
+        self.pending = pending
+        self.phone = phone
+        self.display = display
+    }
 }
 
 public enum LoginOutcome: Sendable {
@@ -167,16 +186,37 @@ public enum AccountDecision: Sendable {
 /// Older Cores return a session directly, with no status field.
 enum VerifiedLogin: Decodable, Sendable {
     case session(LoginSession)
-    case choice(AccountProvider, LoginTransaction)
+    case choice(AccountProvider, LoginTransaction, display: String?)
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: AnyKey.self)
         if fields.lenient(.init("status"))?.stringValue == "choose_account" {
             let provider = try fields.decode(AccountProvider.self, forKey: .init("provider"))
-            self = .choice(provider, try LoginTransaction(from: decoder))
+            let display = fields.lenient(.init("display"))?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                ?? fields.lenient(.init("label"))?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                ?? fields.lenient(.init("email"))?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                ?? fields.lenient(.init("phone"))?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            self = .choice(provider, try LoginTransaction(from: decoder), display: display)
         } else {
             self = .session(try LoginSession(from: decoder))
         }
+    }
+}
+
+struct EmailContinueBody: Encodable, Sendable {
+    let email: String
+}
+
+struct EmailContinueReply: Decodable, Sendable {
+    let status: String
+    let email: String?
+    let resendAfterSeconds: Double?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        status = c.lenient(.init("status"))?.stringValue ?? ""
+        email = c.lenient(.init("email"))?.stringValue
+        resendAfterSeconds = c.lenient(.init("resendAfterSeconds"))?.doubleValue
     }
 }
 

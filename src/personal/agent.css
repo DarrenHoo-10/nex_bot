@@ -1344,6 +1344,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .boot { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100dvh; color: var(--bt-fg-3); gap: 8px; }
 .boot h1 { margin: 8px 0 2px; color: var(--bt-fg); }
 .boot p { font-size: 13px; }
+.auth-transient-banner { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 60; display: inline-flex; align-items: center; gap: 10px; max-width: min(480px, calc(100vw - 32px)); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--bt-border); background: var(--bt-card); color: var(--bt-fg); font-size: 13px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14); }
+.auth-transient-banner button { flex: none; padding: 3px 10px; border-radius: 7px; border: 1px solid var(--bt-border); background: transparent; color: var(--bt-fg); font-size: 12px; cursor: pointer; }
 
 /* A2A Markers & Folded Replies */
 .a2a-marker {

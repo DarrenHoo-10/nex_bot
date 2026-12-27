@@ -305,12 +305,17 @@ export function isSessionVersionNewer(current: SessionAuthVersion, reported: Ses
  * is present, emits `nex-auth-check-needed` carrying `reqVersion` so `LoginGate` verifies with the Daemon BEFORE
  * any workspace/SSE teardown; otherwise preserves the fallback browser/Android event (`nex-session-check` or `nex-session-expired`).
  */
+export function hasDesktopAuthAuthority(): boolean {
+  if (typeof window === "undefined") return false;
+  const bridge = desktop ?? (window as unknown as { nex?: Bridge }).nex;
+  return Boolean(bridge?.checkSessionAuth || bridge?.floating);
+}
 export function reportSuspectedAuthFailure(
   reqVersion: SessionAuthVersion = getSessionAuthVersion(),
   fallbackEvent: "nex-session-check" | "nex-session-expired" = "nex-session-check",
 ): void {
   if (typeof window === "undefined") return;
-  if (desktop?.checkSessionAuth || desktop?.floating) {
+  if (hasDesktopAuthAuthority()) {
     window.dispatchEvent(new CustomEvent<SessionAuthVersion>("nex-auth-check-needed", { detail: { ...reqVersion } }));
   } else {
     window.dispatchEvent(new Event(fallbackEvent));

@@ -53,46 +53,105 @@ class CoreClientTest {
     }
 
     @Test
-    fun `registration sends only the requested fields and ignores any existing session`() = runBlocking {
+    fun `continueEmail routes existing and new emails without a bearer`() = runBlocking {
         client.useToken("existing")
-        for (invite in listOf(null, "invitation")) {
-            server.enqueue(json("""{"status":"accepted"}""").setResponseCode(202).setHeader("Set-Cookie", "session=unused"))
-            server.enqueue(json("""{"status":"registered"}""").setResponseCode(201))
-            client.requestRegistrationCode("new@example.test", invite)
-            client.registerEmail("小林", "new@example.test", "012345", " synthetic ", invite)
-            val send = server.takeRequest()
-            val create = server.takeRequest()
-            assertEquals("/api/auth/register/code", send.path)
-            assertEquals("/api/auth/register", create.path)
-            for (request in listOf(send, create)) {
-                assertEquals("POST", request.method)
-                assertNull(request.getHeader("Authorization"))
-                assertNull(request.getHeader("Cookie"))
-            }
-            val optional = if (invite == null) "" else ",\"invite\":\"invitation\""
-            assertEquals(
-                CoreJson.parseToJsonElement("""{"email":"new@example.test"$optional}"""),
-                CoreJson.parseToJsonElement(send.body.readUtf8()),
-            )
-            assertEquals(
-                CoreJson.parseToJsonElement("""{"displayName":"小林","email":"new@example.test","code":"012345","password":" synthetic "$optional}"""),
-                CoreJson.parseToJsonElement(create.body.readUtf8()),
-            )
-            assertEquals("existing", client.token)
+        server.enqueue(json("""{"status":"login","email":"old@example.test"}"""))
+        server.enqueue(json("""{"status":"register","email":"new@example.test","resendAfterSeconds":45}"""))
+        server.enqueue(json("""{"status":"unknown","email":"x@example.test"}"""))
+
+        val login = client.continueEmail("old@example.test")
+        assertEquals(EmailContinueResult.Login("old@example.test"), login)
+        val register = client.continueEmail("new@example.test")
+        assertEquals(EmailContinueResult.Register("new@example.test", 45), register)
+        assertFailsWith<CoreException> { client.continueEmail("x@example.test") }
+
+        val first = server.takeRequest()
+        assertEquals("POST", first.method)
+        assertEquals("/api/auth/email/continue", first.path)
+        assertNull(first.getHeader("Authorization"))
+        assertEquals(
+            CoreJson.parseToJsonElement("""{"email":"old@example.test"}"""),
+            CoreJson.parseToJsonElement(first.body.readUtf8()),
+        )
+        assertEquals("existing", client.token)
+    }
+
+    @Test
+    fun `registration sends unified autoLogin payload and handles signed-in and fallback replies`() = runBlocking {
+        client.useToken("existing")
+        server.enqueue(json("""{"status":"accepted"}""").setResponseCode(202).setHeader("Set-Cookie", "session=unused"))
+        server.enqueue(
+            json("""{"status":"registered","token":"new-tok","sessionId":"sid-1","coreId":"c","expiresAt":999,"needsNickname":true}""")
+                .setResponseCode(201),
+        )
+        server.enqueue(json("""{"status":"registered","autoLoginFailed":true}""").setResponseCode(201))
+
+        client.requestRegistrationCode("new@example.test")
+        val signedIn = client.registerEmail(
+            email = "new@example.test",
+            code = "012345",
+            password = " synthetic ",
+            passwordConfirm = " synthetic ",
+            name = "Pixel",
+            clientInstanceId = "inst-1",
+        )
+        assertTrue(signedIn is EmailRegisterResult.SignedIn)
+        signedIn as EmailRegisterResult.SignedIn
+        assertEquals("new-tok", signedIn.session.token)
+        assertEquals("sid-1", signedIn.session.sessionId)
+        assertEquals("c", signedIn.session.coreId)
+        assertEquals(999L, signedIn.session.expiresAt)
+        assertTrue(signedIn.needsNickname)
+
+        val fallback = client.registerEmail(
+            email = "new@example.test",
+            code = "012345",
+            password = " synthetic ",
+            passwordConfirm = " synthetic ",
+            name = "Pixel",
+            clientInstanceId = null,
+        )
+        assertEquals(EmailRegisterResult.AutoLoginFailed, fallback)
+
+        val send = server.takeRequest()
+        val create = server.takeRequest()
+        val createFallback = server.takeRequest()
+        assertEquals("/api/auth/register/code", send.path)
+        assertEquals("/api/auth/register", create.path)
+        assertEquals("/api/auth/register", createFallback.path)
+        for (request in listOf(send, create, createFallback)) {
+            assertEquals("POST", request.method)
+            assertNull(request.getHeader("Authorization"))
+            assertNull(request.getHeader("Cookie"))
         }
+        assertEquals(
+            CoreJson.parseToJsonElement("""{"email":"new@example.test"}"""),
+            CoreJson.parseToJsonElement(send.body.readUtf8()),
+        )
+        assertEquals(
+            CoreJson.parseToJsonElement(
+                """{"email":"new@example.test","code":"012345","password":" synthetic ","passwordConfirm":" synthetic ","autoLogin":true,"name":"Pixel","clientInstanceId":"inst-1"}""",
+            ),
+            CoreJson.parseToJsonElement(create.body.readUtf8()),
+        )
+        assertEquals("existing", client.token)
     }
 
     @Test
     fun `registration requires the exact response pair and preserves typed errors`() = runBlocking {
         server.enqueue(json("""{"status":"accepted"}""").setResponseCode(201))
         server.enqueue(json("""{"status":"accepted"}""").setResponseCode(201))
-        server.enqueue(json("""{"error":"请输入邀请码","code":"invite_required"}""").setResponseCode(409))
+        server.enqueue(json("""{"error":"两次输入的密码不一致","code":"password_mismatch"}""").setResponseCode(400))
         assertFailsWith<CoreException> { client.requestRegistrationCode("new@example.test") }
-        assertFailsWith<CoreException> { client.registerEmail("林", "new@example.test", "123456", "synthetic") }
-        val failure = assertFailsWith<CoreException> { client.requestRegistrationCode("new@example.test") }
-        assertEquals(409, failure.status)
-        assertEquals("invite_required", failure.code)
-        assertEquals("请输入邀请码", failure.message)
+        assertFailsWith<CoreException> {
+            client.registerEmail("new@example.test", "123456", "synthetic", "synthetic", "Pixel")
+        }
+        val failure = assertFailsWith<CoreException> {
+            client.registerEmail("new@example.test", "123456", "synthetic", "mismatch", "Pixel")
+        }
+        assertEquals(400, failure.status)
+        assertEquals("password_mismatch", failure.code)
+        assertEquals("两次输入的密码不一致", failure.message)
     }
 
     @Test

@@ -4,6 +4,7 @@ import {
 } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -59,19 +60,23 @@ import {
 } from "./win-dpapi-migration.ts";
 import {
   createAesKeySafeStorage,
+  defaultCoreRequest,
   NexBotDesktopDaemon,
   prepareDaemonIpcEndpoint,
   type CoreRequestFn,
 } from "./desktop-daemon.ts";
 import {
+  attemptStoppedDaemonStartupResume,
   ClientDaemonController,
   canRepairDefaultInstallProfile,
   createAuthoritativeSessionApplier,
   createWindowsLogoutCoordinator,
   createWindowsQuitCoordinator,
+  DAEMON_LOG_MAX_BYTES,
   hasAnyActiveProfileForInstall,
   isSessionVersionNewerOrEqual,
   listInstallProfilesStrict,
+  openDaemonLogFd,
   probeSelfCodeSignature,
   promptWindowsQuitChoice,
   registerInstallProfile,
@@ -79,6 +84,8 @@ import {
   resolveClientInstallEntry,
   resolveRequireCodeSignature,
   runUninstallStopHeadless,
+  spawnClientDaemon,
+  STOPPED_RESUME_NETWORK_ERROR,
   verifyPackagedRuntimeBeforeImport,
 } from "../../electron/nex-client-daemon.mjs";
 import {
@@ -559,6 +566,21 @@ describe("Stage 2: Running revocation monitor, Daemon token authority & 4-tier I
         createdNodes.push(node);
         return node;
       },
+      createCleanupBridge: () =>
+        ({
+          setScope: () => {},
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
       tickIntervalMs: 60_000,
     });
     cleanups.push(() => daemon.releaseAndClose());
@@ -5404,6 +5426,17 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(expRes.verified).toBe(true);
     expect(existsSync(expSessionPath)).toBe(false);
     expect(expRes.ledger.clearSessionTarget).toBeUndefined();
+    expect(expRes.ledger.clearedSessionReceipt).toEqual({
+      commandSeq: expRes.ledger.commandSeq,
+      target: {
+        mode: "matching",
+        origin: "https://core.example.com",
+        coreId: "core-exp",
+        sessionId: "sess-exp",
+        loginGeneration: 1,
+        tokenVersion: 1,
+      },
+    });
 
     // (b) Same-generation LOWER tokenVersion (disk=1, target=2) AND HIGHER tokenVersion (disk=2, target=1) -> exact mismatch, file preserved!
     const lowVerDir = makeTempDir("nex-s221-lowver-");
@@ -5449,6 +5482,9 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     const lowVerRes = await lowVerDaemon.start();
     expect(lowVerRes.verified).toBe(true);
     expect(existsSync(lowVerPath)).toBe(true);
+    expect(lowVerRes.ledger.clearSessionTarget).toBeUndefined();
+    // First-time disk mismatch preserves disk V1 and MUST NOT issue a false clearedSessionReceipt for V2!
+    expect(lowVerRes.ledger.clearedSessionReceipt).toBeUndefined();
     const keptLow = JSON.parse(safeStorage.decryptString(readFileSync(lowVerPath))) as { tokenVersion?: number };
     expect(keptLow.tokenVersion).toBe(1);
 
@@ -7925,6 +7961,203 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(resumed.ledger.tokenVersion).toBe(0);
     expect(resumed.ledger.unverifiedTargets).toEqual([]);
     expect(needsCleanupOnly(resumed.ledger)).toBe(false);
+
+    // Unscoped stop deadlock AFTER a completed session-clear receipt (e.g. new session invalidated before binding
+    // while older workspace dirs exist): GUI returns to login, manual interactive re-login MUST recover cleanly
+    // while stale/mismatched receipts, autoRelaunch, and real unverified targets stay fail-closed!
+    const reloginDir = makeTempDir("nex-unscoped-clear-relogin-");
+    for (const [slug, coreId, devId, oldSess] of [
+      ["ws-old-1", "core-old-1", "dev-old-1", "sess-old-1"],
+      ["ws-old-2", "core-old-2", "dev-old-2", "sess-old-2"],
+    ] as const) {
+      const wsDir = path.join(reloginDir, "devices", slug);
+      const nodeDir = path.join(wsDir, "node");
+      mkdirSync(nodeDir, { recursive: true });
+      writeFileSync(path.join(nodeDir, "cli-agents.db"), "local-state");
+      writeFileSync(
+        path.join(wsDir, "binding.bin"),
+        safeStorage.encryptString(
+          JSON.stringify({
+            deviceId: devId,
+            token: `tok-${devId}`,
+            origin: "https://core.example.com",
+            workspaceCoreId: coreId,
+            sessionId: oldSess,
+            credentialId: `cred-${devId}`,
+          }),
+        ),
+      );
+    }
+
+    let reloginAuthOk = true;
+    let reloginStateOk = false;
+    let reloginStateAttempted = false;
+    const epRelogin1 = makeTestIpcEndpoint(reloginDir, "unscoped-relogin-1");
+    const dRelogin1 = new NexBotDesktopDaemon({
+      profileDir: reloginDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: epRelogin1,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          if (!reloginAuthOk) throw Object.assign(new Error("Unauthorized"), { status: 401 });
+          return { authenticated: true, sessionId: "sess-unscoped-new", coreId: "core-new", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") {
+          reloginStateAttempted = true;
+          if (!reloginStateOk) throw new Error("transient network error before binding");
+          return { sync: { coreId: "ws-new" }, devices: [] };
+        }
+        if (route === "/api/devices") return { deviceId: "dev-new", token: "dt-new", credentialId: "cred-new" };
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => dRelogin1.releaseAndClose());
+    await dRelogin1.start();
+
+    const daemonModule = await import("./desktop-daemon.ts");
+    const ctrl1 = new ClientDaemonController({
+      daemonModule,
+      profileDir: reloginDir,
+      runtime: { runtimeDir: reloginDir, nodePath: process.execPath, daemonScript: "" },
+      fixtureMode: true,
+      platform: "linux",
+      endpoint: epRelogin1,
+    });
+    cleanups.push(() => ctrl1.detach());
+    await ctrl1.ensureConnected({ spawnIfNeeded: false });
+    await ctrl1.setSession(
+      {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-unscoped-new",
+        coreId: "core-new",
+        sessionId: "sess-unscoped-new",
+        expiresAt: Date.now() + 3_600_000,
+      },
+      { interactive: true, isNewLogin: true },
+    );
+    await waitUntil(() => reloginStateAttempted, 3_000, "connect attempted before binding");
+    expect(dRelogin1.locks.readDesiredState().scopeKey).toBeNull();
+
+    // New session gets 401 BEFORE binding -> handleForgetLogin clears session.bin, records clearedSessionReceipt,
+    // leaves ONLY UNSCOPED_STOP_LEDGER_REASON, exits Daemon, and returns GUI to login page.
+    let reloginCleared = 0;
+    const forgetCoord = createWindowsLogoutCoordinator({
+      getDaemon: () => ctrl1,
+      getSaved: () => ({
+        origin: "https://core.example.com",
+        coreId: "core-new",
+        sessionId: "sess-unscoped-new",
+        token: "tok-unscoped-new",
+      }),
+      getLoginEpoch: () => 1,
+      bumpLoginEpoch: () => {},
+      getLastAuthoritativeSession: () => ({ loginGeneration: 1, tokenVersion: 1 }),
+      applyAuthoritativeSession: async () => ({ applied: true }),
+      clearCredentialsAndResetWindow: async () => {
+        reloginCleared += 1;
+      },
+    });
+    reloginAuthOk = false;
+    const forgetAfterUnscoped = await forgetCoord.handleForgetLogin();
+    expect(forgetAfterUnscoped).toEqual({ kept: false, reason: "session_cleared_cleanup_unverified" });
+    expect(reloginCleared).toBe(1);
+    await waitUntil(async () => !(await dRelogin1.locks.inspectRuntimeLock()).active, 3_000, "relogin daemon exited");
+
+    const ledgerWithReceipt = dRelogin1.locks.readDesiredState();
+    expect(ledgerWithReceipt.scopeKey).toBeNull();
+    expect(ledgerWithReceipt.clearSessionTarget).toBeUndefined();
+    expect(ledgerWithReceipt.clearedSessionReceipt?.commandSeq).toBe(ledgerWithReceipt.commandSeq);
+    expect(isUnscopedUserStopDeadlock(ledgerWithReceipt)).toBe(true);
+
+    // Stale receipt commandSeq, pending clearSessionTarget, and real unverified targets MUST still be rejected!
+    expect(
+      isUnscopedUserStopDeadlock({
+        ...ledgerWithReceipt,
+        clearedSessionReceipt: {
+          commandSeq: ledgerWithReceipt.commandSeq - 1,
+          target: ledgerWithReceipt.clearedSessionReceipt!.target,
+        },
+      }),
+    ).toBe(false);
+    expect(isUnscopedUserStopDeadlock({ ...ledgerWithReceipt, clearSessionTarget: { mode: "all" } })).toBe(false);
+    expect(
+      isUnscopedUserStopDeadlock({
+        ...ledgerWithReceipt,
+        unverifiedTargets: [{ kind: "herdr_terminal", id: "t-real", reason: "alive" }],
+      }),
+    ).toBe(false);
+
+    // Non-interactive / autoRelaunch stays blocked even with a valid completed receipt.
+    const reloginLocks = new ProfileLockManager(reloginDir);
+    const blockedAuto = await reloginLocks.submitResumeActive({
+      loginGeneration: ledgerWithReceipt.loginGeneration,
+      tokenVersion: ledgerWithReceipt.tokenVersion,
+      interactiveUserAction: true,
+      autoRelaunch: true,
+      expectedCommandSeq: ledgerWithReceipt.commandSeq,
+    });
+    expect(blockedAuto.resumed).toBe(false);
+    expect(blockedAuto.reason).toBe("cleanup_pending");
+
+    // Manual interactive re-login clears the unscoped deadlock and launches a fresh running Daemon accepting set_session!
+    const recoveredLedger = await (
+      ctrl1 as unknown as {
+        tryClearUnscopedUserStopDeadlock(ledger: unknown): Promise<{ desiredState: string; commandSeq: number; clearedSessionReceipt?: unknown } | null>;
+      }
+    ).tryClearUnscopedUserStopDeadlock(ledgerWithReceipt);
+    expect(recoveredLedger).not.toBeNull();
+    expect(recoveredLedger?.desiredState).toBe("active");
+    expect(recoveredLedger?.clearedSessionReceipt).toBeUndefined();
+    expect(needsCleanupOnly(reloginLocks.readDesiredState())).toBe(false);
+
+    reloginAuthOk = true;
+    reloginStateOk = true;
+    const epRelogin2 = makeTestIpcEndpoint(reloginDir, "unscoped-relogin-2");
+    const dRelogin2 = new NexBotDesktopDaemon({
+      profileDir: reloginDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: epRelogin2,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          return { authenticated: true, sessionId: "sess-manual-relogin", coreId: "core-new", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") return { sync: { coreId: "ws-new" }, devices: [] };
+        if (route === "/api/devices") return { deviceId: "dev-relogin", token: "dt-relogin", credentialId: "cred-relogin" };
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => dRelogin2.releaseAndClose());
+    const restarted = await dRelogin2.start();
+    expect(restarted.mode).toBe("running");
+
+    const cliRelogin2 = new DaemonIpcClient({ endpoint: epRelogin2, platform: "linux" });
+    cleanups.push(() => cliRelogin2.close());
+    await cliRelogin2.connect();
+    await cliRelogin2.call("set_session", {
+      interactive: true,
+      isNewLogin: true,
+      session: {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-manual-relogin",
+        coreId: "core-new",
+        sessionId: "sess-manual-relogin",
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    await waitUntil(() => dRelogin2.publicState().deviceId === "dev-relogin", 3_000, "manual relogin bound");
+    expect(dRelogin2.getSessionSnapshot().state).toBe("active");
   });
 
   it("derives targetScopeKey from a uniquely matching verified binding sessionId when stop ledger lacks scopeKey", async () => {
@@ -8225,5 +8458,1228 @@ describe("Native collaboration runtime option wiring", () => {
     await waitUntil(() => tn.configured.length === 1, 3_000, "online confirm reuse");
     expect(capturedOptions).toHaveLength(1);
     expect(tn.configured[0]).toMatchObject({ deviceId: "dev-off", origin, cliAgents: true });
+  });
+
+  it("rejects non-JSON/empty/non-object HTTP 200 responses with 502 in defaultCoreRequest and preserves HTTP error statuses", async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response("<html><body>Captive Portal</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        })) as typeof fetch;
+      await expect(defaultCoreRequest("https://core.example.com", "/api/session")).rejects.toMatchObject({ status: 502 });
+
+      globalThis.fetch = (async () => new Response("", { status: 200 })) as typeof fetch;
+      await expect(defaultCoreRequest("https://core.example.com", "/api/session")).rejects.toMatchObject({ status: 502 });
+
+      globalThis.fetch = (async () =>
+        new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+      await expect(defaultCoreRequest("https://core.example.com", "/api/session")).rejects.toMatchObject({ status: 502 });
+
+      globalThis.fetch = (async () =>
+        new Response("null", { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+      await expect(defaultCoreRequest("https://core.example.com", "/api/session")).rejects.toMatchObject({ status: 502 });
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: "WAF blocked" }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch;
+      await expect(defaultCoreRequest("https://core.example.com", "/api/session")).rejects.toMatchObject({
+        status: 403,
+        message: "WAF blocked",
+      });
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ authenticated: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch;
+      expect(await defaultCoreRequest("https://core.example.com", "/api/session")).toEqual({ authenticated: true });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("never deletes session.bin or triggers device_revoked on HTTP 403 or malformed 200 payloads across checkSessionAuth, binding check, and resume_active", async () => {
+    const profileDir = makeTempDir("nex-403-malformed-");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+    const secretToken = "tok-super-secret-do-not-log-12345";
+    const logs: string[] = [];
+    let sessionMode: "ok" | "http403" | "empty200" | "http401" = "ok";
+    let bindingMode: "bound" | "http403" | "empty200" | "404_bad_state" = "bound";
+
+    const endpoint = makeTestIpcEndpoint(profileDir, "403-malformed");
+    const daemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: endpoint,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          if (sessionMode === "http403") throw Object.assign(new Error("Forbidden"), { status: 403 });
+          if (sessionMode === "empty200") return {};
+          if (sessionMode === "http401") throw Object.assign(new Error("Unauthorized"), { status: 401 });
+          return { authenticated: true, sessionId: "sess-403", coreId: "core-403", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") {
+          if (bindingMode === "404_bad_state") return {};
+          return { sync: { coreId: "ws-403" }, devices: [{ id: "dev-403", status: "bound", credential_id: "cred-403" }] };
+        }
+        if (route === "/api/devices") {
+          return { deviceId: "dev-403", token: "dt-403", credentialId: "cred-403" };
+        }
+        if (route.startsWith("/api/devices/binding")) {
+          if (bindingMode === "http403") throw Object.assign(new Error("Forbidden"), { status: 403 });
+          if (bindingMode === "empty200") return {};
+          if (bindingMode === "404_bad_state") throw Object.assign(new Error("Not Found"), { status: 404 });
+          return { deviceId: "dev-403", status: "bound", credentialId: "cred-403" };
+        }
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      createCleanupBridge: () =>
+        ({
+          setScope: () => {},
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
+      log: (_level, msg) => logs.push(msg),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.releaseAndClose());
+    await daemon.start();
+
+    const cli = new DaemonIpcClient({ endpoint, platform: "linux" });
+    cleanups.push(() => cli.close());
+    await cli.connect();
+    await cli.call("set_session", {
+      interactive: true,
+      isNewLogin: true,
+      session: {
+        origin: "https://core.example.com",
+        name: "My PC",
+        token: secretToken,
+        coreId: "core-403",
+        sessionId: "sess-403",
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    await waitUntil(() => daemon.publicState().deviceId === "dev-403", 3_000, "dev-403 bound");
+    const sessionFile = path.join(profileDir, "daemon", "session.bin");
+    expect(existsSync(sessionFile)).toBe(true);
+
+    // 1. HTTP 403 and empty 200 `{}` during checkSessionAuth return network_error and keep session.bin intact.
+    sessionMode = "http403";
+    expect(await daemon.checkSessionAuth({ loginGeneration: 1, tokenVersion: 1 })).toMatchObject({ action: "network_error" });
+    expect(daemon.getSessionSnapshot().state).toBe("active");
+    expect(existsSync(sessionFile)).toBe(true);
+
+    sessionMode = "empty200";
+    expect(await daemon.checkSessionAuth({ loginGeneration: 1, tokenVersion: 1 })).toMatchObject({ action: "network_error" });
+    expect(daemon.getSessionSnapshot().state).toBe("active");
+    expect(existsSync(sessionFile)).toBe(true);
+
+    // 2. HTTP 403, missing status in /api/devices/binding, and missing devices array in /api/state fallback all return network_offline.
+    sessionMode = "ok";
+    bindingMode = "http403";
+    expect(await daemon.checkDeviceBinding()).toMatchObject({ status: "network_offline" });
+    bindingMode = "empty200";
+    expect(await daemon.checkDeviceBinding()).toMatchObject({ status: "network_offline" });
+    bindingMode = "404_bad_state";
+    expect(await daemon.checkDeviceBinding()).toMatchObject({ status: "network_offline" });
+    expect(daemon.getSessionSnapshot().state).toBe("active");
+    expect(existsSync(sessionFile)).toBe(true);
+
+    // 3. Stop daemon cleanly (`stopped_by_user`), reopen in stopped state, and verify HTTP 403 / empty 200 on resume_active keep session.bin.
+    await daemon.executeStopIntent("stopped_by_user", { reason: "test_stop", revoke: false });
+    await daemon.releaseAndClose();
+
+    const stoppedEp = makeTestIpcEndpoint(profileDir, "403-stopped");
+    const stoppedDaemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: stoppedEp,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          if (sessionMode === "http403") throw Object.assign(new Error("Forbidden"), { status: 403 });
+          if (sessionMode === "empty200") return {};
+          if (sessionMode === "http401") throw Object.assign(new Error("Unauthorized"), { status: 401 });
+          return { authenticated: true, sessionId: "sess-403", coreId: "core-403", expiresAt: Date.now() + 7_200_000 };
+        }
+        return { sync: { coreId: "ws-403" }, devices: [] };
+      },
+      createNode: () => makeTestDeviceNode(),
+      createCleanupBridge: () =>
+        ({
+          setScope: () => {},
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
+      log: (_level, msg) => logs.push(msg),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => stoppedDaemon.releaseAndClose());
+    await stoppedDaemon.start();
+
+    const stoppedSnap = stoppedDaemon.getSessionSnapshot();
+    expect(stoppedSnap.state).toBe("stopped");
+    expect(stoppedSnap.hasPersistedSession).toBe(true);
+    expect(stoppedSnap.origin).toBe("https://core.example.com");
+    expect(stoppedSnap.name).toBe("My PC");
+    expect(stoppedSnap.token).toBeUndefined();
+
+    // Stopped daemon with valid persisted session MUST NOT return invalidated on checkSessionAuth!
+    const stoppedAuth = await stoppedDaemon.checkSessionAuth({ loginGeneration: 1, tokenVersion: 1 });
+    expect(stoppedAuth.action).toBe("network_error");
+    expect(existsSync(sessionFile)).toBe(true);
+
+    const stoppedCli = new DaemonIpcClient({ endpoint: stoppedEp, platform: "linux" });
+    cleanups.push(() => stoppedCli.close());
+    await stoppedCli.connect();
+    const seqStopped = stoppedDaemon.locks.readDesiredState().commandSeq;
+
+    sessionMode = "http403";
+    expect(await stoppedCli.call("resume_active", { interactive: true, expectedCommandSeq: seqStopped })).toMatchObject({
+      resumed: false,
+      reason: "session_verify_failed",
+    });
+    expect(existsSync(sessionFile)).toBe(true);
+
+    sessionMode = "empty200";
+    expect(await stoppedCli.call("resume_active", { interactive: true, expectedCommandSeq: seqStopped })).toMatchObject({
+      resumed: false,
+      reason: "session_verify_failed",
+    });
+    expect(existsSync(sessionFile)).toBe(true);
+
+    // Startup resume helper preserves retryable state on session_verify_failed / thrown errors and recovers once Core is reachable.
+    const fakeCtrl = {
+      sessionSnapshot: () => stoppedDaemon.getSessionSnapshot(),
+      resumeActive: async (opts?: { interactive?: boolean; autoRelaunch?: boolean; expectedCommandSeq?: number }) =>
+        (await stoppedCli.call("resume_active", opts ?? {})) as Record<string, unknown>,
+    };
+    const retryableRes = await attemptStoppedDaemonStartupResume(fakeCtrl, { expectedCommandSeq: seqStopped });
+    expect(retryableRes).toMatchObject({
+      status: "retryable",
+      canRetry: true,
+      error: STOPPED_RESUME_NETWORK_ERROR,
+      hint: { origin: "https://core.example.com", name: "My PC" },
+    });
+
+    sessionMode = "ok";
+    const resumedRes = await attemptStoppedDaemonStartupResume(fakeCtrl, { expectedCommandSeq: seqStopped });
+    expect(resumedRes.status).toBe("resumed");
+    expect(resumedRes.session?.state).toBe("active");
+
+    // Genuine HTTP 401 still invalidates and deletes session.bin cleanly.
+    sessionMode = "http401";
+    expect(await stoppedDaemon.checkSessionAuth({ loginGeneration: 1, tokenVersion: 1 })).toMatchObject({
+      action: "invalidated",
+    });
+    expect(existsSync(sessionFile)).toBe(false);
+
+    // Diagnostic logs must never contain raw Bearer token secrets.
+    expect(logs.join("\n")).not.toContain(secretToken);
+  });
+
+  it("waits on in-flight stop_all commandSeq after IPC timeout without incrementing commandSeq or triggering a second scan", async () => {
+    const profileDir = makeTempDir("nex-inflight-stop-");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+    const endpoint = makeTestIpcEndpoint(profileDir, "inflight-stop");
+    let enteredShutdown!: () => void;
+    const shutdownEntered = new Promise<void>((resolve) => { enteredShutdown = resolve; });
+    let releaseShutdown!: () => void;
+    const shutdownGate = new Promise<void>((resolve) => { releaseShutdown = resolve; });
+    let node!: ReturnType<typeof makeTestDeviceNode>;
+
+    const daemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: endpoint,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          return { authenticated: true, sessionId: "sess-if", coreId: "core-if", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") return { sync: { coreId: "ws-if" }, devices: [] };
+        if (route === "/api/devices") return { deviceId: "dev-if", token: "dt-if", credentialId: "cred-if" };
+        return { ok: true };
+      },
+      createNode: () => {
+        node = makeTestDeviceNode({
+          shutdownBehavior: async () => {
+            enteredShutdown();
+            await shutdownGate;
+            return {
+              verified: true,
+              activeCallsAborted: 0,
+              approvalsClosedGone: 0,
+              cliCleanup: { stopped: [], alreadyExited: [], skipped: [], failed: [], unverified: [], hcListStatus: "verified", runtimesStatus: "verified" },
+              unverifiedCommands: [],
+            };
+          },
+        });
+        return node;
+      },
+      createCleanupBridge: () =>
+        ({
+          setScope: () => {},
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => {
+      releaseShutdown?.();
+      return daemon.releaseAndClose();
+    });
+    await daemon.start();
+
+    const daemonModule = await import("./desktop-daemon.ts");
+    const ctrl = new ClientDaemonController({
+      daemonModule,
+      profileDir,
+      runtime: { runtimeDir: profileDir, nodePath: process.execPath, daemonScript: "" },
+      fixtureMode: true,
+      platform: "linux",
+      endpoint,
+    });
+    cleanups.push(() => ctrl.detach());
+    await ctrl.ensureConnected({ spawnIfNeeded: false });
+    await ctrl.setSession(
+      {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-if",
+        coreId: "core-if",
+        sessionId: "sess-if",
+        expiresAt: Date.now() + 3_600_000,
+      },
+      { interactive: true, isNewLogin: true },
+    );
+    await waitUntil(() => daemon.publicState().deviceId === "dev-if", 3_000, "dev-if bound");
+
+    const seqBefore = daemon.locks.readDesiredState().commandSeq;
+    const ipcClient = (ctrl as unknown as { client: DaemonIpcClient }).client;
+    const origCall = ipcClient.call.bind(ipcClient);
+    ipcClient.call = (async (op: string, params?: Record<string, unknown>, timeoutMs?: number) => {
+      if (op === "stop_all") {
+        // Forward real stop_all to Daemon, wait until cleanup is in progress on seqBefore + 1, then simulate IPC timeout.
+        void origCall(op as "stop_all", params, 10_000).catch(() => {});
+        await shutdownEntered;
+        throw new Error("IPC call stop_all timed out");
+      }
+      return origCall(op as "get_state", params, timeoutMs);
+    }) as typeof ipcClient.call;
+
+    const stopPromise = ctrl.stopAllAndVerify(5_000, {
+      clearSession: true,
+      expectedIdentity: {
+        origin: "https://core.example.com",
+        coreId: "core-if",
+        sessionId: "sess-if",
+        loginGeneration: 1,
+        tokenVersion: 1,
+        expectedCommandSeq: seqBefore,
+      },
+    });
+    await shutdownEntered;
+    // Give stopAllAndVerify a moment to observe the in-flight seq and verify it did NOT increment commandSeq!
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(daemon.locks.readDesiredState().commandSeq).toBe(seqBefore + 1);
+
+    releaseShutdown();
+    const res = await stopPromise;
+    expect(res.verified).toBe(true);
+    expect(res.skipped).toBeFalsy();
+    expect(res.commandSeq).toBe(seqBefore + 1);
+    expect(daemon.locks.readDesiredState().commandSeq).toBe(seqBefore + 1);
+    expect(node.stopAllCalls).toBe(1);
+    expect(existsSync(path.join(profileDir, "daemon", "session.bin"))).toBe(false);
+
+    // Also verify handleForgetLogin uses >= 60s timeout and never reports use_newer_token for non-mismatch skips.
+    const observedTimeouts: number[] = [];
+    const coord = createWindowsLogoutCoordinator({
+      getDaemon: () =>
+        ({
+          readCurrentCommandSeq: () => 5,
+          checkSessionAuth: async () => ({ action: "invalidated" }),
+          stopAllAndVerify: async (timeoutMs?: number) => {
+            if (typeof timeoutMs === "number") observedTimeouts.push(timeoutMs);
+            return {
+              stage: "skipped_session_mismatch",
+              verified: false,
+              skipped: true,
+              reason: "stop_preempted",
+              commandSeq: 6,
+              unverifiedTargets: [],
+            };
+          },
+        }) as unknown as ClientDaemonController,
+      getSaved: () => ({ origin: "https://core.example.com", coreId: "core-if", sessionId: "sess-if", token: "tok-if" }),
+      getLoginEpoch: () => 1,
+      bumpLoginEpoch: () => {},
+      getLastAuthoritativeSession: () => ({ loginGeneration: 1, tokenVersion: 1 }),
+      applyAuthoritativeSession: async () => ({ applied: true }),
+      clearCredentialsAndResetWindow: async () => {},
+    });
+    const forgetRes = await coord.handleForgetLogin();
+    expect(observedTimeouts).toEqual([60_000]);
+    expect(forgetRes).toEqual({ kept: true, reason: "stop_preempted" });
+  });
+
+  it("injects NODE_USE_ENV_PROXY=1 and rotates >2MB daemon.log to daemon.log.1 in spawnClientDaemon with safe fallback", () => {
+    const profileDir = makeTempDir("nex-daemon-log-");
+    const daemonDir = path.join(profileDir, "daemon");
+    mkdirSync(daemonDir, { recursive: true });
+    const logPath = path.join(daemonDir, "daemon.log");
+    const rotatedPath = path.join(daemonDir, "daemon.log.1");
+
+    // Seed an oversized (>2 MB) daemon.log and verify rotation on spawn.
+    writeFileSync(logPath, Buffer.alloc(DAEMON_LOG_MAX_BYTES + 16, "a"));
+    let capturedOpts: Record<string, unknown> | undefined;
+    let unrefCalled = false;
+    const prevProxyEnv = process.env.NODE_USE_ENV_PROXY;
+    delete process.env.NODE_USE_ENV_PROXY;
+    try {
+      spawnClientDaemon({
+        runtime: { nodePath: "/fake/node", daemonScript: "/fake/desktop-daemon.js" },
+        profileDir,
+        profileName: "default",
+        spawnImpl: ((_cmd: string, _args: readonly string[], opts?: Record<string, unknown>) => {
+          capturedOpts = opts;
+          return {
+            unref: () => { unrefCalled = true; },
+          } as unknown as ChildProcess;
+        }) as unknown as typeof import("node:child_process").spawn,
+      });
+    } finally {
+      if (prevProxyEnv !== undefined) process.env.NODE_USE_ENV_PROXY = prevProxyEnv;
+    }
+
+    expect(unrefCalled).toBe(true);
+    expect((capturedOpts?.env as Record<string, string>)?.NODE_USE_ENV_PROXY).toBe("1");
+    expect(Array.isArray(capturedOpts?.stdio)).toBe(true);
+    const stdio = capturedOpts?.stdio as unknown[];
+    expect(stdio[0]).toBe("ignore");
+    expect(typeof stdio[1]).toBe("number");
+    expect(stdio[1]).toBe(stdio[2]);
+    expect(existsSync(rotatedPath)).toBe(true);
+    expect(statSync(rotatedPath).size).toBe(DAEMON_LOG_MAX_BYTES + 16);
+    expect(existsSync(logPath)).toBe(true);
+    expect(statSync(logPath).size).toBe(0);
+
+    // Direct openDaemonLogFd refuses a symlinked daemon.log and falls back cleanly without throwing.
+    const symlinkDir = makeTempDir("nex-daemon-log-sym-");
+    mkdirSync(path.join(symlinkDir, "daemon"), { recursive: true });
+    const outsideFile = path.join(symlinkDir, "outside.txt");
+    writeFileSync(outsideFile, "outside");
+    symlinkSync(outsideFile, path.join(symlinkDir, "daemon", "daemon.log"));
+    expect(openDaemonLogFd(symlinkDir)).toBeNull();
+
+    // Normal openDaemonLogFd returns a valid fd that can be closed cleanly.
+    const fd = openDaemonLogFd(profileDir);
+    expect(typeof fd).toBe("number");
+    if (fd !== null) closeSync(fd);
+  });
+
+  it("adopts verified clearedSessionReceipt when stop_all completes and daemon exits before IPC reply arrives, while rejecting ordinary tray stops and mismatched receipts", async () => {
+    const profileDir = makeTempDir("nex-cleared-receipt-");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+    const endpoint = makeTestIpcEndpoint(profileDir, "cleared-receipt");
+    let sessionAuthorized = true;
+
+    const daemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: endpoint,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          if (!sessionAuthorized) throw Object.assign(new Error("Unauthorized"), { status: 401 });
+          return { authenticated: true, sessionId: "sess-rcpt", coreId: "core-rcpt", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") return { sync: { coreId: "ws-rcpt" }, devices: [] };
+        if (route === "/api/devices") return { deviceId: "dev-rcpt", token: "dt-rcpt", credentialId: "cred-rcpt" };
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      createCleanupBridge: () =>
+        ({
+          setScope: () => {},
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.releaseAndClose());
+    await daemon.start();
+
+    const daemonModule = await import("./desktop-daemon.ts");
+    const ctrl = new ClientDaemonController({
+      daemonModule,
+      profileDir,
+      runtime: { runtimeDir: profileDir, nodePath: process.execPath, daemonScript: "" },
+      fixtureMode: true,
+      platform: "linux",
+      endpoint,
+    });
+    cleanups.push(() => ctrl.detach());
+    await ctrl.ensureConnected({ spawnIfNeeded: false });
+    await ctrl.setSession(
+      {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-rcpt",
+        coreId: "core-rcpt",
+        sessionId: "sess-rcpt",
+        expiresAt: Date.now() + 3_600_000,
+      },
+      { interactive: true, isNewLogin: true },
+    );
+    await waitUntil(() => daemon.publicState().deviceId === "dev-rcpt", 3_000, "dev-rcpt bound");
+
+    const seqBefore = daemon.locks.readDesiredState().commandSeq;
+    const ipcClient = (ctrl as unknown as { client: DaemonIpcClient }).client;
+    const origCall = ipcClient.call.bind(ipcClient);
+    ipcClient.call = (async (op: string, params?: Record<string, unknown>, timeoutMs?: number) => {
+      if (op === "stop_all") {
+        // Complete real stop_all AND wait until daemon fully exits and releases runtime.lock,
+        // THEN simulate the IPC reply dropping right before reaching the GUI!
+        await origCall(op as "stop_all", params, 10_000);
+        await waitUntil(async () => !(await daemon.locks.inspectRuntimeLock()).active, 3_000, "daemon exited after stop_all");
+        throw new Error("IPC socket closed before stop_all reply reached GUI");
+      }
+      return origCall(op as "get_state", params, timeoutMs);
+    }) as typeof ipcClient.call;
+
+    let clearedCredentials = 0;
+    const coord = createWindowsLogoutCoordinator({
+      getDaemon: () => ctrl,
+      getSaved: () => ({
+        origin: "https://core.example.com",
+        coreId: "core-rcpt",
+        sessionId: "sess-rcpt",
+        token: "tok-rcpt",
+      }),
+      getLoginEpoch: () => 1,
+      bumpLoginEpoch: () => {},
+      getLastAuthoritativeSession: () => ({ loginGeneration: 1, tokenVersion: 1 }),
+      applyAuthoritativeSession: async () => ({ applied: true }),
+      clearCredentialsAndResetWindow: async () => {
+        clearedCredentials += 1;
+      },
+    });
+
+    // Core rejects the session with 401 -> handleForgetLogin verifies invalidation, runs stop_all,
+    // daemon finishes cleanup + writes clearedSessionReceipt + exits, then IPC reply drops.
+    sessionAuthorized = false;
+    const forgetRes = await coord.handleForgetLogin();
+    expect(forgetRes).toEqual({ kept: false });
+    expect(clearedCredentials).toBe(1);
+    expect(existsSync(path.join(profileDir, "daemon", "session.bin"))).toBe(false);
+
+    const ledgerAfter = daemon.locks.readDesiredState();
+    expect(ledgerAfter.commandSeq).toBe(seqBefore + 1);
+    expect(ledgerAfter.desiredState).toBe("stopped_by_user");
+    expect(ledgerAfter.cleanupOutcome).toBe("verified");
+    expect(ledgerAfter.clearSessionTarget).toBeUndefined();
+    expect(ledgerAfter.clearedSessionReceipt).toEqual({
+      commandSeq: seqBefore + 1,
+      target: {
+        mode: "matching",
+        origin: "https://core.example.com",
+        coreId: "core-rcpt",
+        sessionId: "sess-rcpt",
+        loginGeneration: 1,
+        tokenVersion: 1,
+      },
+    });
+
+    // Matching receipt is adopted for clearSession: true, while mismatched identity/version and ordinary tray stops (no receipt) are rejected!
+    const exactId = {
+      origin: "https://core.example.com",
+      coreId: "core-rcpt",
+      sessionId: "sess-rcpt",
+      loginGeneration: 1,
+      tokenVersion: 1,
+    };
+    expect(
+      ctrl.findMatchingInFlightStopLedger({ ok: true, ledger: ledgerAfter as unknown as Record<string, unknown> }, seqBefore, {
+        clearSession: true,
+        expectedIdentity: exactId,
+        targetState: "stopped_by_user",
+        lockActive: false,
+      }),
+    ).not.toBeNull();
+    expect(
+      ctrl.findMatchingInFlightStopLedger({ ok: true, ledger: ledgerAfter as unknown as Record<string, unknown> }, seqBefore, {
+        clearSession: true,
+        expectedIdentity: { ...exactId, sessionId: "sess-other" },
+        targetState: "stopped_by_user",
+        lockActive: false,
+      }),
+    ).toBeNull();
+    expect(
+      ctrl.findMatchingInFlightStopLedger({ ok: true, ledger: ledgerAfter as unknown as Record<string, unknown> }, seqBefore, {
+        clearSession: true,
+        expectedIdentity: { ...exactId, tokenVersion: 2 },
+        targetState: "stopped_by_user",
+        lockActive: false,
+      }),
+    ).toBeNull();
+    const { clearedSessionReceipt: _omitted, ...ordinaryTrayLedger } = ledgerAfter;
+    expect(
+      ctrl.findMatchingInFlightStopLedger({ ok: true, ledger: ordinaryTrayLedger as unknown as Record<string, unknown> }, seqBefore, {
+        clearSession: true,
+        expectedIdentity: exactId,
+        targetState: "stopped_by_user",
+        lockActive: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("invalidates and deletes disk session.bin on cold-start stopped_by_user resume_active 401 and authenticated:false without prior recovery", async () => {
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+
+    const seedColdStoppedProfile = async (prefix: string, sessionId: string, token = "tok-cold") => {
+      const profileDir = makeTempDir(prefix);
+      mkdirSync(path.join(profileDir, "daemon"), { recursive: true });
+      const sessionFile = path.join(profileDir, "daemon", "session.bin");
+      writeFileSync(
+        sessionFile,
+        safeStorage.encryptString(
+          JSON.stringify({
+            version: 1,
+            loginGeneration: 1,
+            tokenVersion: 1,
+            sessionId,
+            coreId: "core-cold",
+            origin: "https://core.example.com",
+            name: "Cold PC",
+            token,
+            expiresAt: Date.now() + 3_600_000,
+            refreshCeiling: 0,
+            updatedAt: Date.now(),
+          }),
+        ),
+      );
+      const locks = new ProfileLockManager(profileDir);
+      const activeRt = await locks.acquireRuntimeLock();
+      await locks.recordActiveScope(activeRt, { loginGeneration: 1, tokenVersion: 1, scopeKey: null });
+      activeRt.release();
+      const stop = await locks.submitStopIntent({
+        targetState: "stopped_by_user",
+        reason: "user_stop_before_cold_start",
+      });
+      const rt = await locks.acquireRuntimeLock();
+      await locks.recordCleanupProgress(rt, stop.ledger.commandSeq, {
+        phase: "verified",
+        unverifiedTargets: [],
+        reason: "cleanup_verified",
+      });
+      rt.release();
+      return { profileDir, sessionFile, commandSeq: stop.ledger.commandSeq };
+    };
+
+    // (a) Cold-start from stopped_by_user (sessionRecord === null) -> resume_active hits genuine HTTP 401 before ever recovering.
+    const case401 = await seedColdStoppedProfile("nex-cold-resume-401-", "sess-cold-401");
+    const ep401 = makeTestIpcEndpoint(case401.profileDir, "cold-401");
+    const d401 = new NexBotDesktopDaemon({
+      profileDir: case401.profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: ep401,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") throw Object.assign(new Error("Unauthorized"), { status: 401 });
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => d401.releaseAndClose());
+    await d401.start();
+    expect(d401.getSessionSnapshot()).toMatchObject({ state: "stopped", hasPersistedSession: true });
+
+    const cli401 = new DaemonIpcClient({ endpoint: ep401, platform: "linux" });
+    cleanups.push(() => cli401.close());
+    await cli401.connect();
+    expect(
+      await cli401.call("resume_active", { interactive: true, expectedCommandSeq: case401.commandSeq }),
+    ).toMatchObject({ resumed: false, reason: "session_invalidated" });
+    expect(existsSync(case401.sessionFile)).toBe(false);
+    expect(d401.getSessionSnapshot()).toMatchObject({ state: "invalidated", hasPersistedSession: false });
+    expect(await d401.checkSessionAuth({ loginGeneration: 1, tokenVersion: 1 })).toMatchObject({
+      action: "invalidated",
+    });
+
+    // (b) Cold-start from stopped_by_user -> resume_active receives HTTP 200 { authenticated: false }.
+    const caseFalse = await seedColdStoppedProfile("nex-cold-resume-false-", "sess-cold-false");
+    const epFalse = makeTestIpcEndpoint(caseFalse.profileDir, "cold-false");
+    const dFalse = new NexBotDesktopDaemon({
+      profileDir: caseFalse.profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: epFalse,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") return { authenticated: false };
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => dFalse.releaseAndClose());
+    await dFalse.start();
+    expect(dFalse.getSessionSnapshot()).toMatchObject({ state: "stopped", hasPersistedSession: true });
+
+    const cliFalse = new DaemonIpcClient({ endpoint: epFalse, platform: "linux" });
+    cleanups.push(() => cliFalse.close());
+    await cliFalse.connect();
+    expect(
+      await cliFalse.call("resume_active", { interactive: true, expectedCommandSeq: caseFalse.commandSeq }),
+    ).toMatchObject({ resumed: false, reason: "session_invalidated" });
+    expect(existsSync(caseFalse.sessionFile)).toBe(false);
+    expect(dFalse.getSessionSnapshot()).toMatchObject({ state: "invalidated", hasPersistedSession: false });
+    expect(await dFalse.checkSessionAuth({ loginGeneration: 1, tokenVersion: 1 })).toMatchObject({
+      action: "invalidated",
+    });
+
+    // (c) Concurrent newer session B written to disk while cold-start resume_active 401 is in flight MUST NOT be deleted or invalidated!
+    const caseNewer = await seedColdStoppedProfile("nex-cold-resume-newer-", "sess-cold-old");
+    const epNewer = makeTestIpcEndpoint(caseNewer.profileDir, "cold-newer");
+    const dNewer = new NexBotDesktopDaemon({
+      profileDir: caseNewer.profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: epNewer,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          // Simulate a newer login B replacing session.bin before old candidate's 401 returns.
+          writeFileSync(
+            caseNewer.sessionFile,
+            safeStorage.encryptString(
+              JSON.stringify({
+                version: 1,
+                loginGeneration: 2,
+                tokenVersion: 1,
+                sessionId: "sess-cold-new-b",
+                coreId: "core-cold",
+                origin: "https://core.example.com",
+                name: "Cold PC",
+                token: "tok-cold-new-b",
+                expiresAt: Date.now() + 3_600_000,
+                refreshCeiling: 0,
+                updatedAt: Date.now(),
+              }),
+            ),
+          );
+          throw Object.assign(new Error("Unauthorized"), { status: 401 });
+        }
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => dNewer.releaseAndClose());
+    await dNewer.start();
+    const cliNewer = new DaemonIpcClient({ endpoint: epNewer, platform: "linux" });
+    cleanups.push(() => cliNewer.close());
+    await cliNewer.connect();
+    await cliNewer.call("resume_active", { interactive: true, expectedCommandSeq: caseNewer.commandSeq });
+    expect(existsSync(caseNewer.sessionFile)).toBe(true);
+    const preserved = JSON.parse(safeStorage.decryptString(readFileSync(caseNewer.sessionFile))) as { sessionId?: string };
+    expect(preserved.sessionId).toBe("sess-cold-new-b");
+    expect(dNewer.getSessionSnapshot().state).toBe("stopped");
+  });
+
+  it("treats unknown or missing device status in /api/state and legacy /api/devices/binding as transient network error without logging raw remote strings, while keeping missing-device not_found revocation", async () => {
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+    const { createHash } = await import("node:crypto");
+
+    // Part 1: performBindingCheck 404 fallback -> /api/state unknown/missing status stays network_offline;
+    // valid devices array explicitly missing device id still triggers not_found revocation.
+    const p1Dir = makeTempDir("nex-bind-enum-check-");
+    const p1Logs: string[] = [];
+    let stateDevices: Array<Record<string, unknown>> = [
+      { id: "dev-enum-1", status: "bound", credential_id: "cred-enum-1" },
+    ];
+    let bindingReturns404 = false;
+    const ep1 = makeTestIpcEndpoint(p1Dir, "bind-enum-1");
+    const d1 = new NexBotDesktopDaemon({
+      profileDir: p1Dir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: ep1,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          return { authenticated: true, sessionId: "sess-enum-1", coreId: "core-enum-1", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") {
+          return { sync: { coreId: "ws-enum-1" }, devices: stateDevices };
+        }
+        if (route === "/api/devices") {
+          return { deviceId: "dev-enum-1", token: "dt-enum-1", credentialId: "cred-enum-1" };
+        }
+        if (route.startsWith("/api/devices/binding")) {
+          if (bindingReturns404) throw Object.assign(new Error("Not Found"), { status: 404 });
+          return { deviceId: "dev-enum-1", status: "bound", credentialId: "cred-enum-1" };
+        }
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      createCleanupBridge: () =>
+        ({
+          setScope: () => {},
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
+      log: (_level, msg) => p1Logs.push(msg),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => d1.releaseAndClose());
+    await d1.start();
+    const cli1 = new DaemonIpcClient({ endpoint: ep1, platform: "linux" });
+    cleanups.push(() => cli1.close());
+    await cli1.connect();
+    await cli1.call("set_session", {
+      interactive: true,
+      isNewLogin: true,
+      session: {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-enum-1",
+        coreId: "core-enum-1",
+        sessionId: "sess-enum-1",
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    await waitUntil(() => d1.publicState().deviceId === "dev-enum-1", 3_000, "dev-enum-1 bound");
+
+    bindingReturns404 = true;
+    const rawUntrustedStatus = "weird_gateway_status_blob_xyz";
+    stateDevices = [{ id: "dev-enum-1", status: rawUntrustedStatus, credential_id: "cred-enum-1" }];
+    expect(await d1.checkDeviceBinding()).toMatchObject({ status: "network_offline", detail: "invalid_state_response" });
+    expect(d1.getSessionSnapshot().state).toBe("active");
+    expect(p1Logs.join("\n")).toContain("invalid_state_device_status");
+    expect(p1Logs.join("\n")).not.toContain(rawUntrustedStatus);
+
+    stateDevices = [{ id: "dev-enum-1", credential_id: "cred-enum-1" }];
+    expect(await d1.checkDeviceBinding()).toMatchObject({ status: "network_offline", detail: "invalid_state_response" });
+    expect(d1.getSessionSnapshot().state).toBe("active");
+
+    // Valid devices array explicitly missing dev-enum-1 preserves genuine not_found revocation with fixed reason code.
+    stateDevices = [];
+    expect(await d1.checkDeviceBinding()).toMatchObject({
+      status: "device_revoked",
+      deviceId: "dev-enum-1",
+      detail: "not_found",
+    });
+    expect(p1Logs.join("\n")).toContain("binding_check outcome=device_revoked reason=not_found");
+
+    // Part 2: connectDeviceIfActive on /api/state unknown device status does NOT trigger device_revoked.
+    const p2Dir = makeTempDir("nex-connect-enum-state-");
+    const p2Logs: string[] = [];
+    const ws2Hash = createHash("sha256")
+      .update(JSON.stringify(["https://core.example.com", "core-c2", "workspace", "ws-c2"]))
+      .digest("hex");
+    const ws2Dir = path.join(p2Dir, "devices", ws2Hash);
+    mkdirSync(ws2Dir, { recursive: true });
+    writeFileSync(
+      path.join(ws2Dir, "binding.bin"),
+      safeStorage.encryptString(
+        JSON.stringify({
+          deviceId: "dev-c2",
+          token: "dt-c2",
+          origin: "https://core.example.com",
+          workspaceCoreId: "ws-c2",
+          sessionId: "sess-c2",
+          credentialId: "cred-c2",
+        }),
+      ),
+    );
+    writeFileSync(path.join(ws2Dir, "key.bin"), safeStorage.encryptString(JSON.stringify(randomBytes(32).toString("base64"))));
+    const rawConnectStatus = "unexpected_connect_status_abc";
+    const ep2 = makeTestIpcEndpoint(p2Dir, "connect-enum-2");
+    const d2 = new NexBotDesktopDaemon({
+      profileDir: p2Dir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: ep2,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          return { authenticated: true, sessionId: "sess-c2", coreId: "core-c2", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") {
+          return { sync: { coreId: "ws-c2" }, devices: [{ id: "dev-c2", status: rawConnectStatus, credential_id: "cred-c2" }] };
+        }
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      log: (_level, msg) => p2Logs.push(msg),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => d2.releaseAndClose());
+    await d2.start();
+    const cli2 = new DaemonIpcClient({ endpoint: ep2, platform: "linux" });
+    cleanups.push(() => cli2.close());
+    await cli2.connect();
+    await cli2.call("set_session", {
+      interactive: true,
+      isNewLogin: true,
+      session: {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-c2",
+        coreId: "core-c2",
+        sessionId: "sess-c2",
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    await waitUntil(() => p2Logs.some((line) => line.includes("invalid_state_device_status")), 3_000, "connect state invalid status logged");
+    expect(d2.locks.readDesiredState().desiredState).toBe("active");
+    expect(d2.canAcceptNewWork()).toBe(true);
+    expect(p2Logs.join("\n")).not.toContain(rawConnectStatus);
+
+    // Part 3: connectDeviceIfActive on legacy POST /api/devices/binding returning unknown status stays retryable (NOT revoked).
+    const p3Dir = makeTempDir("nex-connect-enum-legacy-");
+    const p3Logs: string[] = [];
+    const ws3Hash = createHash("sha256")
+      .update(JSON.stringify(["https://core.example.com", "core-c3", "workspace", "ws-c3"]))
+      .digest("hex");
+    const ws3Dir = path.join(p3Dir, "devices", ws3Hash);
+    mkdirSync(ws3Dir, { recursive: true });
+    writeFileSync(
+      path.join(ws3Dir, "binding.bin"),
+      safeStorage.encryptString(
+        JSON.stringify({
+          deviceId: "dev-c3",
+          token: "dt-c3",
+          origin: "https://core.example.com",
+          workspaceCoreId: "ws-c3",
+          sessionId: "sess-c3",
+        }),
+      ),
+    );
+    writeFileSync(path.join(ws3Dir, "key.bin"), safeStorage.encryptString(JSON.stringify(randomBytes(32).toString("base64"))));
+    const rawLegacyStatus = "garbled_legacy_status_999";
+    const ep3 = makeTestIpcEndpoint(p3Dir, "connect-enum-3");
+    const d3 = new NexBotDesktopDaemon({
+      profileDir: p3Dir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: ep3,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          return { authenticated: true, sessionId: "sess-c3", coreId: "core-c3", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") {
+          return { sync: { coreId: "ws-c3" }, devices: [{ id: "dev-c3", status: "bound" }] };
+        }
+        if (route === "/api/devices/binding") {
+          return { status: rawLegacyStatus };
+        }
+        return { ok: true };
+      },
+      createNode: () => makeTestDeviceNode(),
+      log: (_level, msg) => p3Logs.push(msg),
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => d3.releaseAndClose());
+    await d3.start();
+    const cli3 = new DaemonIpcClient({ endpoint: ep3, platform: "linux" });
+    cleanups.push(() => cli3.close());
+    await cli3.connect();
+    await cli3.call("set_session", {
+      interactive: true,
+      isNewLogin: true,
+      session: {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-c3",
+        coreId: "core-c3",
+        sessionId: "sess-c3",
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    await waitUntil(() => p3Logs.some((line) => line.includes("invalid_legacy_binding_status")), 3_000, "legacy invalid status logged");
+    expect(d3.locks.readDesiredState().desiredState).toBe("active");
+    expect(d3.canAcceptNewWork()).toBe(true);
+    expect(d3.publicState().deviceStatus).toBe("网络暂不可用，等待重连核验设备绑定");
+    expect(p3Logs.join("\n")).not.toContain(rawLegacyStatus);
+  });
+
+  it("lets handleForgetLogin exit dead workspace when session credential is cleared even if a terminal remains unverified, while preserving partial_unknown ledger and rejecting session_clear failure or receipt mismatch", async () => {
+    const profileDir = makeTempDir("nex-partial-forget-");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+    const endpoint = makeTestIpcEndpoint(profileDir, "partial-forget");
+    let sessionAuthorized = true;
+
+    const daemon = new NexBotDesktopDaemon({
+      profileDir,
+      safeStorage,
+      platform: "linux",
+      ipcEndpoint: endpoint,
+      ipcPolicy: { platform: "linux", expectedUid: 1000, fixtureMode: true, allowedFixturePids: [process.pid] },
+      inspectSocketPeer: () => ({ pid: process.pid, uid: 1000 }),
+      request: async (_origin, route) => {
+        if (route === "/api/session") {
+          if (!sessionAuthorized) throw Object.assign(new Error("Unauthorized"), { status: 401 });
+          return { authenticated: true, sessionId: "sess-pf", coreId: "core-pf", expiresAt: Date.now() + 7_200_000 };
+        }
+        if (route === "/api/state") return { sync: { coreId: "ws-pf" }, devices: [] };
+        if (route === "/api/devices") return { deviceId: "dev-pf", token: "dt-pf", credentialId: "cred-pf" };
+        return { ok: true };
+      },
+      createNode: () =>
+        makeTestDeviceNode({
+          shutdownBehavior: async () => ({
+            verified: false,
+            activeCallsAborted: 0,
+            approvalsClosedGone: 0,
+            cliCleanup: {
+              stopped: [],
+              alreadyExited: [],
+              skipped: [],
+              failed: [],
+              unverified: [{ launchId: "launch-stuck-1", address: "t-stuck-1", detail: "process still alive" }],
+              hcListStatus: "verified",
+              runtimesStatus: "verified",
+            },
+            unverifiedCommands: [],
+          }),
+        }),
+      createCleanupBridge: () =>
+        ({
+          setScope: () => {},
+          stopAllOwned: async () => ({
+            stopped: [],
+            alreadyExited: [],
+            skipped: [],
+            failed: [],
+            unverified: [{ launchId: "launch-stuck-1", address: "t-stuck-1", detail: "process still alive" }],
+            hcListStatus: "verified" as const,
+            runtimesStatus: "verified" as const,
+          }),
+          detach: async () => {},
+          waitForClosed: async () => true,
+        }) as unknown as CliAgentBridge,
+      tickIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.releaseAndClose());
+    await daemon.start();
+
+    const daemonModule = await import("./desktop-daemon.ts");
+    const ctrl = new ClientDaemonController({
+      daemonModule,
+      profileDir,
+      runtime: { runtimeDir: profileDir, nodePath: process.execPath, daemonScript: "" },
+      fixtureMode: true,
+      platform: "linux",
+      endpoint,
+    });
+    cleanups.push(() => ctrl.detach());
+    await ctrl.ensureConnected({ spawnIfNeeded: false });
+    await ctrl.setSession(
+      {
+        origin: "https://core.example.com",
+        name: "PC",
+        token: "tok-pf",
+        coreId: "core-pf",
+        sessionId: "sess-pf",
+        expiresAt: Date.now() + 3_600_000,
+      },
+      { interactive: true, isNewLogin: true },
+    );
+    await waitUntil(() => daemon.publicState().deviceId === "dev-pf", 3_000, "dev-pf bound");
+    const seqBefore = daemon.locks.readDesiredState().commandSeq;
+
+    let clearedCredentials = 0;
+    const coord = createWindowsLogoutCoordinator({
+      getDaemon: () => ctrl,
+      getSaved: () => ({
+        origin: "https://core.example.com",
+        coreId: "core-pf",
+        sessionId: "sess-pf",
+        token: "tok-pf",
+      }),
+      getLoginEpoch: () => 1,
+      bumpLoginEpoch: () => {},
+      getLastAuthoritativeSession: () => ({ loginGeneration: 1, tokenVersion: 1 }),
+      applyAuthoritativeSession: async () => ({ applied: true }),
+      clearCredentialsAndResetWindow: async () => {
+        clearedCredentials += 1;
+      },
+    });
+
+    // Core confirms genuine 401 -> Daemon clears session.bin & broadcasts logged_out, but one terminal stays unverified.
+    // GUI MUST exit dead workspace (kept: false) while desired-state.json remains partial_unknown (NOT verified!) for retry.
+    sessionAuthorized = false;
+    const forgetRes = await coord.handleForgetLogin();
+    expect(forgetRes).toEqual({ kept: false, reason: "session_cleared_cleanup_unverified" });
+    expect(clearedCredentials).toBe(1);
+    expect(existsSync(path.join(profileDir, "daemon", "session.bin"))).toBe(false);
+
+    const ledgerAfter = daemon.locks.readDesiredState();
+    expect(ledgerAfter.commandSeq).toBe(seqBefore + 1);
+    expect(ledgerAfter.desiredState).toBe("stopping");
+    expect(ledgerAfter.cleanupOutcome).toBe("partial_unknown");
+    expect(ledgerAfter.cleanupCompletedSeq).toBeLessThan(ledgerAfter.commandSeq);
+    expect(needsCleanupOnly(ledgerAfter)).toBe(true);
+    expect(ledgerAfter.unverifiedTargets.some((item) => item.kind === "session_clear")).toBe(false);
+    expect(ledgerAfter.unverifiedTargets.length).toBeGreaterThan(0);
+    expect(ledgerAfter.clearSessionTarget).toBeUndefined();
+    expect(ledgerAfter.clearedSessionReceipt).toEqual({
+      commandSeq: seqBefore + 1,
+      target: {
+        mode: "matching",
+        origin: "https://core.example.com",
+        coreId: "core-pf",
+        sessionId: "sess-pf",
+        loginGeneration: 1,
+        tokenVersion: 1,
+      },
+    });
+
+    // Negative cases: if session_clear itself remained unverified OR receipt identity/version mismatches, handleForgetLogin keeps kept: true!
+    let negCleared = 0;
+    const makeCoordWithStop = (stopResult: Record<string, unknown>) =>
+      createWindowsLogoutCoordinator({
+        getDaemon: () =>
+          ({
+            readCurrentCommandSeq: () => 5,
+            checkSessionAuth: async () => ({ action: "invalidated" }),
+            stopAllAndVerify: async () => stopResult,
+          }) as unknown as ClientDaemonController,
+        getSaved: () => ({
+          origin: "https://core.example.com",
+          coreId: "core-pf",
+          sessionId: "sess-pf",
+          token: "tok-pf",
+        }),
+        getLoginEpoch: () => 1,
+        bumpLoginEpoch: () => {},
+        getLastAuthoritativeSession: () => ({ loginGeneration: 1, tokenVersion: 1 }),
+        applyAuthoritativeSession: async () => ({ applied: true }),
+        clearCredentialsAndResetWindow: async () => {
+          negCleared += 1;
+        },
+      });
+
+    const sessionClearFailed = await makeCoordWithStop({
+      stage: "cleanup_partial_unknown",
+      verified: false,
+      commandSeq: 6,
+      unverifiedTargets: [{ kind: "session_clear", id: "session.bin", reason: "EACCES" }],
+      ledger: {
+        commandSeq: 6,
+        cleanupOutcome: "partial_unknown",
+        clearedSessionReceipt: {
+          commandSeq: 6,
+          target: {
+            mode: "matching",
+            origin: "https://core.example.com",
+            coreId: "core-pf",
+            sessionId: "sess-pf",
+            loginGeneration: 1,
+            tokenVersion: 1,
+          },
+        },
+      },
+      session: { state: "logged_out", loginGeneration: 1, tokenVersion: 1 },
+    }).handleForgetLogin();
+    expect(sessionClearFailed).toEqual({ kept: true, reason: "stop_unverified" });
+
+    const receiptMismatched = await makeCoordWithStop({
+      stage: "cleanup_partial_unknown",
+      verified: false,
+      commandSeq: 6,
+      unverifiedTargets: [{ kind: "herdr_terminal", id: "t-stuck-1", reason: "alive" }],
+      ledger: {
+        commandSeq: 6,
+        cleanupOutcome: "partial_unknown",
+        clearedSessionReceipt: {
+          commandSeq: 6,
+          target: {
+            mode: "matching",
+            origin: "https://core.example.com",
+            coreId: "core-pf",
+            sessionId: "sess-other",
+            loginGeneration: 1,
+            tokenVersion: 1,
+          },
+        },
+      },
+      session: { state: "logged_out", loginGeneration: 1, tokenVersion: 1 },
+    }).handleForgetLogin();
+    expect(receiptMismatched).toEqual({ kept: true, reason: "stop_unverified" });
+    expect(negCleared).toBe(0);
   });
 });

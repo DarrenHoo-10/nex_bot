@@ -12,7 +12,14 @@ struct LoginView: View {
         return trimmed.isEmpty ? CoreOrigin.defaultString : trimmed
     }
 
-    private var privacyURL: URL { CoreOrigin.privacyPolicyURL(for: originLabel) }
+    private var serverEditDisabled: Bool {
+        model.accountChoice != nil
+            || model.isWaitingForBrowser
+            || model.isLoggingIn
+            || model.isSendingCode
+            || model.isContinuingEmail
+            || model.isRegisteringEmail
+    }
 
     var body: some View {
         ZStack {
@@ -55,30 +62,21 @@ struct LoginView: View {
                     .cardStyle(radius: IOSToneRadius.xl)
                     .frame(maxWidth: 420)
 
-                HStack(spacing: 10) {
-                    Button {
-                        originDraft = originLabel
-                        editingOrigin = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("服务器：\(originLabel)")
-                            Image(systemName: "pencil").font(.caption2)
-                        }
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 8).padding(.vertical, 6)
-                        .contentShape(Rectangle())
+                Button {
+                    originDraft = originLabel
+                    editingOrigin = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("服务器：\(originLabel)")
+                        Image(systemName: "pencil").font(.caption2)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(model.accountChoice != nil || model.isLoggingIn || model.isSendingCode)
-
-                    Text("·").font(.caption).foregroundStyle(Theme.muted)
-
-                    Link("隐私政策", destination: privacyURL)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 4).padding(.vertical, 6)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(serverEditDisabled)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 20).padding(.vertical, 40)

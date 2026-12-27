@@ -18,7 +18,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const f of fixtures.splice(0)) { await f.app.close(); await f.provider.close(); if (path.dirname(f.root) === os.tmpdir() && path.basename(f.root).startsWith("nex-login-fixture-")) rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
-async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider" | "userServiceSecret" | "publicOrigin"> = {}) {
+async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider" | "userServiceSecret" | "publicOrigin" | "phoneLoginEnabled"> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-login-fixture-")), provider = await startFakeIdentity(), key = randomBytes(32);
   provider.state.nexbotSessions = true;
   provider.state.maxAge = 120 * 86400;
@@ -286,7 +286,7 @@ describe("mandatory built-in account login", () => {
     // With a publicOrigin and missing trusted client IP (public Host + trustProxy=false):
     // Core must never attest "127.0.0.1" to the user center and must rate-limit in the "unknown" bucket.
     const secret = randomBytes(32);
-    const pub = await fixture({ publicOrigin: "https://bot.example.test", userServiceSecret: secret });
+    const pub = await fixture({ publicOrigin: "https://bot.example.test", userServiceSecret: secret, phoneLoginEnabled: true });
     Object.assign(pub.provider.state, { coreSecret: secret, phone: true, nexbotSessions: true });
     expect((await login(pub.app, await bootstrap(pub.app))).status).toBe(200);
     pub.provider.state.attestations.length = 0;
@@ -305,7 +305,7 @@ describe("mandatory built-in account login", () => {
     await pub.app.close();
     pub.app = await createPersonalApp({
       dir: pub.root, key: pub.key, token: "synthetic-bootstrap", memoryRuntime: false,
-      identity: { fixtureOrigin: pub.provider.origin }, publicOrigin: "https://bot.example.test", trustProxy: true, userServiceSecret: secret,
+      identity: { fixtureOrigin: pub.provider.origin }, publicOrigin: "https://bot.example.test", trustProxy: true, userServiceSecret: secret, phoneLoginEnabled: true,
     });
     pub.provider.state.attestations.length = 0;
     expect((await postRaw(pub.app, { method: "sms", account: "13800000001", name: "远程设备" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" })).status).toBe(503);
@@ -428,7 +428,7 @@ describe("mandatory built-in account login", () => {
 describe("phone login", () => {
   const userServiceSecret = randomBytes(32), ownerPhone = "+8613800000000";
   async function linked() {
-    const f = await fixture({ userServiceSecret });
+    const f = await fixture({ userServiceSecret, phoneLoginEnabled: true });
     f.provider.state.coreSecret = userServiceSecret;
     f.provider.state.phoneSubjects.set(ownerPhone, "synthetic-owner-uid");
     expect((await login(f.app, await bootstrap(f.app))).status).toBe(200);
@@ -436,15 +436,22 @@ describe("phone login", () => {
   }
   const wrongCode = (code: string | undefined) => code === "000000" ? "111111" : "000000";
 
-  it("is offered only when Core shares a secret with the user center", async () => {
+  it("is offered only when Core shares a secret with the user center and phone login is explicitly enabled", async () => {
     const plain = await fixture();
     expect((await request(plain.app, "client/identity")).body).toMatchObject({ loginMethods: ["password"] });
     expect((await request(plain.app, "auth/start", { method: "sms", account: "13800000000" })).status).toBe(503);
-    const phone = await fixture({ userServiceSecret });
+    // Disabled by default even when Core shares a secret and upstream advertises phone login.
+    const defaultOff = await fixture({ userServiceSecret });
+    Object.assign(defaultOff.provider.state, { coreSecret: userServiceSecret, google: true, apple: true, appleNative: true });
+    expect((await request(defaultOff.app, "client/identity")).body).toMatchObject({ loginMethods: ["password", "browser:google", "browser:apple", "apple"] });
+    const refused = await request(defaultOff.app, "auth/start", { method: "sms", account: "13800000000" });
+    expect(refused.status).toBe(503);
+    expect(refused.body).toMatchObject({ error: "手机号登录暂未开放" });
+    const phone = await fixture({ userServiceSecret, phoneLoginEnabled: true });
     phone.provider.state.coreSecret = userServiceSecret;
     expect((await request(phone.app, "client/identity")).body).toMatchObject({ loginMethods: ["password", "sms"] });
     // The offer follows the user center (cached for five minutes).
-    const all = await fixture({ userServiceSecret });
+    const all = await fixture({ userServiceSecret, phoneLoginEnabled: true });
     Object.assign(all.provider.state, { coreSecret: userServiceSecret, google: true, apple: true, appleNative: true });
     expect((await request(all.app, "client/identity")).body).toMatchObject({ loginMethods: ["password", "sms", "browser:google", "browser:apple", "apple"] });
   });
@@ -483,6 +490,10 @@ describe("phone login", () => {
     const signedIn = await request(app, "auth/respond", link);
     expect(signedIn.body.token).toBeTruthy();
     expect(provider.state.phoneSubjects.get(ownerPhone)).toBe("synthetic-owner-uid");
+    expect((await request(app, "auth/status", undefined, { Authorization: `Bearer ${signedIn.body.token}` })).body).toMatchObject({
+      authenticated: true,
+      account: { needsNickname: false },
+    });
     expect((await request(app, "auth/respond", { ...link, choice: "register" })).status).toBe(401);
   });
   it("requires the original authenticated session, password and OTP for a settings binding", async () => {
@@ -716,32 +727,160 @@ describe("email registration", () => {
       }
     }
 
-    // Requesting a code for an already-registered email still returns 202 without enumerating accounts.
+    // Requesting a code for an already-registered email returns 409 without issuing a code.
     const existingCode = await request(app, "auth/register/code", { email: "owner@example.test" });
-    expect(existingCode.status).toBe(202);
-    expect(existingCode.body).toEqual({ status: "accepted" });
+    expect(existingCode.status).toBe(409);
+    expect(existingCode.body).toEqual({ error: "该邮箱已注册，请直接登录" });
     expect(provider.state.registerCodes.has("owner@example.test")).toBe(false);
   });
 
-  it("allows an in-place retry with an invitation only for a provider requiring one", async () => {
+  it("ignores client invite parameters and handles legacy invite-gated upstreams without asking for invite codes", async () => {
     const { app, provider } = await fixture({ trustProxy: true });
     expect((await login(app, await bootstrap(app))).status).toBe(200);
-    const invite = "ABCDEFGH-JKLMNOPQ-RSTUVWXY", email = "invited@example.test";
-    provider.state.requiredInvite = invite;
-    const payload = { email, displayName: "新用户", code: "123456", password: "valid-password" };
-    for (const route of ["auth/register/code", "auth/register"]) {
-      const missing = await request(app, route, payload);
-      expect(missing.status).toBe(409);
-      expect(missing.body).toEqual({ error: "请输入有效的邀请码", code: "invite_required" });
-      expect((await request(app, route, { ...payload, invite: "bad\ninvite" })).status).toBe(400);
-    }
-    const sent = await request(app, "auth/register/code", { email, invite: invite.toLowerCase(), role: "admin" });
+    const email = "noinvite@example.test";
+    // Malformed or arbitrary invite values are ignored and never forwarded upstream.
+    const sent = await request(app, "auth/register/code", { email, invite: "bad\ninvite", role: "admin" });
     expect(sent.status).toBe(202);
-    expect(provider.state.registerRequests.at(-1)?.body).toEqual({ email, invite });
-    const created = await request(app, "auth/register", { ...payload, invite, code: provider.state.registerCodes.get(email) });
+    expect(provider.state.registerRequests.at(-1)?.body).toEqual({ email });
+    const code = provider.state.registerCodes.get(email);
+    // Optional displayName defaults to the email local part, and matching passwordConfirm is accepted.
+    const created = await request(app, "auth/register", {
+      email,
+      code,
+      password: "valid-password",
+      passwordConfirm: "valid-password",
+      invite: "bad\ninvite",
+    });
     expect(created.status).toBe(201);
     expect(created.body).toEqual({ status: "registered" });
-    expect(created.cookie).toBeUndefined();
+    expect(provider.state.registerRequests.at(-1)?.body).toEqual({
+      email,
+      displayName: "noinvite",
+      code,
+      password: "valid-password",
+    });
+
+    // Legacy upstream returning invalid_invite or invite_required: register routes report registration unavailable
+    // (never asking the user for an invite code), and email/continue degrades to password login.
+    const legacyEmail = "invited@example.test";
+    const payload = { email: legacyEmail, displayName: "新用户", code: "123456", password: "valid-password" };
+    provider.state.requiredInvite = "ABCDEFGH-JKLMNOPQ-RSTUVWXY";
+    for (const route of ["auth/register/code", "auth/register"]) {
+      const blocked = await request(app, route, payload);
+      expect(blocked.status).toBe(503);
+      expect(blocked.body).toEqual({ error: "邮箱注册暂未开放", code: "identity_unavailable" });
+    }
+    const contInvalidInvite = await request(app, "auth/email/continue", { email: legacyEmail });
+    expect(contInvalidInvite.status).toBe(200);
+    expect(contInvalidInvite.body).toEqual({ status: "login", email: legacyEmail });
+
+    provider.state.requiredInvite = undefined;
+    provider.state.registerError = { status: 409, error: "invite_required" };
+    for (const route of ["auth/register/code", "auth/register"]) {
+      const blocked = await request(app, route, payload);
+      expect(blocked.status).toBe(503);
+      expect(blocked.body).toEqual({ error: "邮箱注册暂未开放", code: "identity_unavailable" });
+    }
+    const contInviteRequired = await request(app, "auth/email/continue", { email: legacyEmail });
+    expect(contInviteRequired.status).toBe(200);
+    expect(contInviteRequired.body).toEqual({ status: "login", email: legacyEmail });
+  });
+
+  it("routes email/continue between login and registration with safe degradation and policy enforcement", async () => {
+    // 1. Unconfigured Core refuses email/continue.
+    const unconfiguredRoot = mkdtempSync(path.join(os.tmpdir(), "nex-login-fixture-"));
+    const unconfigured = await createPersonalApp({ dir: unconfiguredRoot, key: randomBytes(32), token: "synthetic-bootstrap", memoryRuntime: false, identity: false });
+    try {
+      expect((await request(unconfigured, "auth/email/continue", { email: "newbie@example.test" })).status).toBe(401);
+    } finally {
+      await unconfigured.close();
+      rmSync(unconfiguredRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+
+    // 2. Uninitialized Core returns { status: "login", email } without calling upstream.
+    const unlinked = await fixture();
+    const unlinkedRes = await request(unlinked.app, "auth/email/continue", { email: "  Owner@Example.Test  " });
+    expect(unlinkedRes.status).toBe(200);
+    expect(unlinkedRes.body).toEqual({ status: "login", email: "owner@example.test" });
+    expect(unlinked.provider.state.registerCodeCount).toBe(0);
+
+    // 3. Initialized Core: invalid email -> 400; unregistered -> register (code sent); registered -> login (no code sent).
+    const { app, provider } = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test" });
+    await initializePublicFixture(app);
+    const ip = (n: number) => ({ Host: "bot.example.test", "X-Forwarded-For": `10.0.40.${n}` });
+    for (const bad of ["", "not-an-email", "a\nb@example.test"]) {
+      const res = await postRaw(app, "auth/email/continue", { email: bad }, ip(1));
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ error: "请输入有效的邮箱地址" });
+    }
+    expect(provider.state.registerCodeCount).toBe(0);
+
+    const unregistered = await postRaw(app, "auth/email/continue", { email: "  FreshUser@Example.Test  " }, ip(2));
+    expect(unregistered.status).toBe(200);
+    expect(unregistered.body).toEqual({ status: "register", email: "freshuser@example.test", resendAfterSeconds: 60 });
+    expect(provider.state.registerCodes.get("freshuser@example.test")).toMatch(/^[0-9]{6}$/);
+
+    const existing = await postRaw(app, "auth/email/continue", { email: "  OWNER@Example.Test " }, ip(2));
+    expect(existing.status).toBe(200);
+    expect(existing.body).toEqual({ status: "login", email: "owner@example.test" });
+    expect(provider.state.registerCodes.has("owner@example.test")).toBe(false);
+
+    // 4. Graceful degradation on 503 / legacy 404; propagate 429 and unexpected upstream HTTP errors (500/502/504 -> 502).
+    provider.state.registerError = { status: 503, error: "registration_unavailable" };
+    expect((await postRaw(app, "auth/email/continue", { email: "degrade@example.test" }, ip(3))).body).toEqual({ status: "login", email: "degrade@example.test" });
+
+    for (const unexpected of [
+      { status: 500, error: "internal_error" },
+      { status: 502, error: "bad_gateway" },
+      { status: 504, error: "gateway_timeout" },
+    ]) {
+      provider.state.registerError = unexpected;
+      const failed = await postRaw(app, "auth/email/continue", { email: `upstream${unexpected.status}@example.test` }, ip(3));
+      expect(failed.status).toBe(502);
+      expect(failed.body).toEqual({ error: "用户中心服务异常，请稍后重试" });
+    }
+
+    provider.state.registerError = { status: 429, error: "rate_limited" };
+    expect((await postRaw(app, "auth/email/continue", { email: "limited@example.test" }, ip(3))).status).toBe(429);
+
+    provider.state.registerError = undefined;
+    provider.state.nexbotSessions = false;
+    expect((await postRaw(app, "auth/email/continue", { email: "old@example.test" }, ip(3))).body).toEqual({ status: "login", email: "old@example.test" });
+    provider.state.nexbotSessions = true;
+
+    // 5. Cross-origin, cross-site, non-JSON, remote HTTP 426, and rate limiting.
+    expect((await request(app, "auth/email/continue", { email: "a@example.test" }, { Origin: "https://evil.example" })).status).toBe(403);
+    expect((await request(app, "auth/email/continue", { email: "a@example.test" }, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
+    const plain = await fetch(app.origin + "/api/auth/email/continue", { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ email: "a@example.test" }) });
+    expect(plain.status).toBe(403);
+    expect((await request(app, "auth/email/continue", { email: "a@example.test" }, { "X-Forwarded-For": "203.0.113.9" })).status).toBe(426);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      expect((await postRaw(app, "auth/email/continue", { email: "owner@example.test" }, ip(4))).status).toBe(200);
+    }
+    expect((await postRaw(app, "auth/email/continue", { email: "owner@example.test" }, ip(4))).status).toBe(429);
+  });
+
+  it("falls back to autoLoginFailed and revokes the upstream session when single-workspace Core rejects the new account", async () => {
+    const { app, provider } = await fixture();
+    expect((await login(app, await bootstrap(app))).status).toBe(200);
+    const email = "singlews-new@example.test";
+    const cont = await request(app, "auth/email/continue", { email });
+    expect(cont.status).toBe(200);
+    expect(cont.body).toEqual({ status: "register", email, resendAfterSeconds: 60 });
+    const code = provider.state.registerCodes.get(email);
+    const logoutsBefore = provider.state.logoutCount;
+    const reg = await request(app, "auth/register", {
+      email,
+      code,
+      password: "valid-password",
+      passwordConfirm: "valid-password",
+      autoLogin: true,
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.body).toEqual({ status: "registered", autoLoginFailed: true });
+    expect(reg.cookie).toBeUndefined();
+    expect(provider.state.logoutCount).toBe(logoutsBefore + 1);
+    expect([...provider.sessions.entries()].filter(([token, s]) => token.startsWith("nexbot_") && s.subject.startsWith("synthetic-reg-") && s.active)).toHaveLength(0);
   });
 
   it("distinguishes unavailable registration, already-registered email and upstream errors", async () => {
@@ -792,7 +931,7 @@ describe("email registration", () => {
       expect((await postRaw(app, "auth/register/code", { email }, ip(1))).status).toBe(400);
       expect((await postRaw(app, "auth/register", { ...base, email }, ip(2))).status).toBe(400);
     }
-    for (const displayName of ["", "   ", "bad\nname", "名".repeat(81)]) {
+    for (const displayName of ["bad\nname", "名".repeat(81), 123]) {
       expect((await postRaw(app, "auth/register", { ...base, displayName }, ip(3))).status).toBe(400);
     }
     for (const code of ["", "12345", "1234567", "12345a"]) {
@@ -800,6 +939,11 @@ describe("email registration", () => {
     }
     for (const password of ["short7", "密".repeat(43)]) {
       expect((await postRaw(app, "auth/register", { ...base, password }, ip(5))).status).toBe(400);
+    }
+    for (const passwordConfirm of ["", "different-password", null, 12345678]) {
+      const mismatch = await postRaw(app, "auth/register", { ...base, passwordConfirm }, ip(6));
+      expect(mismatch.status).toBe(400);
+      expect(mismatch.body).toEqual({ error: "两次输入的密码不一致" });
     }
     expect(provider.state.registerCodeCount).toBe(0);
     expect(provider.state.registerCount).toBe(0);

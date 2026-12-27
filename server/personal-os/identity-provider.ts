@@ -76,8 +76,9 @@ async function errorCode(response: Response) {
 }
 function failure(route: string, status: number, code: string) {
   if (route === REGISTER_CODE_ROUTE || route === REGISTER_ROUTE) {
-    if (code === "invalid_invite") return new IdentityError(409, "请输入有效的邀请码", { code: "invite_required" });
-    if (code === "registration_unavailable") return new IdentityError(503, "邮箱注册暂未开放");
+    if (code === "invalid_invite" || code === "invite_required" || code === "registration_unavailable") {
+      return new IdentityError(503, "邮箱注册暂未开放");
+    }
     if (status === 409) return new IdentityError(409, "该邮箱已注册，请直接登录");
     if (status === 400) {
       return new IdentityError(
@@ -93,8 +94,9 @@ function failure(route: string, status: number, code: string) {
       );
     }
     if (status === 503 && code === "email_unavailable") return new IdentityError(503, "邮件暂时无法发送，请稍后重试");
+    if (status === 503) return new IdentityError(503, "用户中心暂时不可用，请稍后重试");
     if (status === 404 || status === 403) return new IdentityError(503, "邮箱注册暂未开放");
-    return new IdentityError(503, "用户中心暂时不可用，请稍后重试");
+    return new IdentityError(502, "用户中心服务异常，请稍后重试");
   }
   if (route === SMS_CODE_ROUTE || route === SMS_LOGIN_ROUTE) {
     if (status === 400) return new IdentityError(400, code === "unsupported_phone_region" ? "目前仅支持中国大陆手机号" : "请输入有效的手机号");

@@ -26,7 +26,7 @@ import {
   type ViewerFrame,
 } from "../../../shared/computer-preview";
 import { safeFetch, userErrorText } from "../../lib/http-errors";
-import { api, type State } from "../api";
+import { api, getSessionAuthVersion, hasDesktopAuthAuthority, reportSuspectedAuthFailure, type State } from "../api";
 import {
   CLOSE_TRY_AGAIN,
   CLOSE_UNAUTHORIZED,
@@ -54,6 +54,8 @@ export const STOP_TRANSPORT_TIMEOUT_MS = 15_000;
 export const STOP_CONFIRM_TIMEOUT_MS = 8_000;
 export const RESYNC_BASE_COOLDOWN_MS = 2_000;
 export const RESYNC_MAX_COOLDOWN_MS = 8_000;
+export const AUTH_RETRY_MAX_SAME_VERSION = 2;
+export const AUTH_RETRY_BASE_DELAY_MS = 1_500;
 const SESSION_CHECK_TIMEOUT_MS = 5_000;
 const TASK_STATUS_TIMEOUT_MS = 5_000;
 
@@ -280,9 +282,12 @@ export interface ComputerPreviewSurfaceProps {
   pointerMark?: PointerMark;
   freezePointer?: boolean;
   privacyMask?: boolean;
+  verifyingAuth?: boolean;
+  authRetryExhausted?: boolean;
   stopError?: string;
   onFrameLoad?: () => void;
   onFrameError?: () => void;
+  onReconnect?: () => void;
   onStop: () => void;
   onClose: () => void;
 }
@@ -296,13 +301,17 @@ export function ComputerPreviewSurface({
   pointerMark,
   freezePointer = false,
   privacyMask = false,
+  verifyingAuth = false,
+  authRetryExhausted = false,
   stopError,
   onFrameLoad,
   onFrameError,
+  onReconnect,
   onStop,
   onClose,
 }: ComputerPreviewSurfaceProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const reconnectButtonRef = useRef<HTMLButtonElement>(null);
   const actionButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -318,14 +327,19 @@ export function ComputerPreviewSurface({
         return;
       }
       if (event.key === "Tab") {
-        const focusables = [closeButtonRef.current, actionButtonRef.current].filter(
+        const focusables = [closeButtonRef.current, reconnectButtonRef.current, actionButtonRef.current].filter(
           (el): el is HTMLButtonElement => Boolean(el && !el.disabled),
         );
         if (focusables.length === 0) return;
         event.preventDefault();
         const index = focusables.indexOf(document.activeElement as HTMLButtonElement);
-        const next = focusables[(index + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length];
-        next?.focus();
+        const nextIndex =
+          index === -1
+            ? event.shiftKey
+              ? focusables.length - 1
+              : 0
+            : (index + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+        focusables[nextIndex]?.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
@@ -336,12 +350,21 @@ export function ComputerPreviewSurface({
   }, []);
 
   const privacyState = isPrivacyRedactedState(state);
-  const redacted = privacyMask || privacyState;
-  const hasImage = !redacted && Boolean(frameUrl);
   const ended = isPreviewEnded(state);
+  const authPending = Boolean(verifyingAuth && !ended);
+  const redacted = privacyMask || privacyState || authPending;
+  const hasImage = !redacted && Boolean(frameUrl);
   const dimFrame = hasImage && shouldDimPreviewFrame(state);
-  const pill = statusPillSpec(state, delayed);
-  const placeholder = placeholderSpec(state, hasImage);
+  const pill = authPending
+    ? authRetryExhausted
+      ? { spinning: false, dotColor: "#FBBF24", label: "连接受限" }
+      : { spinning: true, label: "核实登录中" }
+    : statusPillSpec(state, delayed);
+  const placeholder = authPending
+    ? authRetryExhausted
+      ? { spinning: false, icon: "wifi-off" as const, title: "暂时无法恢复画面" }
+      : { spinning: true, title: "正在核实登录状态…" }
+    : placeholderSpec(state, hasImage);
   const subtitle = windowSubtitle(state);
   const displayDevice = state.deviceName?.trim() || "电脑";
   const latestStep = state.steps[0];
@@ -416,11 +439,21 @@ export function ComputerPreviewSurface({
 
         {redacted ? (
           <div className="cpv-dim-scrim is-opaque">
-            {privacyState && placeholder ? (
+            {(privacyState || (!privacyMask && authPending)) && placeholder ? (
               <div className="cpv-placeholder">
                 <PlaceholderIcon kind={placeholder.icon} spinning={placeholder.spinning} />
                 <p className="cpv-placeholder-title">{placeholder.title}</p>
                 {placeholder.detail ? <p className="cpv-placeholder-detail">{placeholder.detail}</p> : null}
+                {authPending && !privacyMask && onReconnect ? (
+                  <button
+                    ref={reconnectButtonRef}
+                    type="button"
+                    className="cpv-reconnect-btn"
+                    onClick={onReconnect}
+                  >
+                    重新连接
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -547,6 +580,8 @@ export function ComputerPreviewViewer({
   );
   const [frameUrl, setFrameUrl] = useState<string | undefined>(undefined);
   const [delayed, setDelayed] = useState(false);
+  const [verifyingAuth, setVerifyingAuth] = useState(false);
+  const [authRetryExhausted, setAuthRetryExhausted] = useState(false);
   const [stopError, setStopError] = useState("");
 
   const stateRef = useRef<ComputerPreviewState>(state);
@@ -574,6 +609,11 @@ export function ComputerPreviewViewer({
   const resyncPendingRef = useRef(false);
   const resyncTimerRef = useRef<number | undefined>(undefined);
   const notifiedExpiredRef = useRef(false);
+  const awaitingAuthCheckRef = useRef(false);
+  const authRetryTimerRef = useRef<number | undefined>(undefined);
+  const authRetryDeferredWhileHiddenRef = useRef(false);
+  const sameVersionAuthFailuresRef = useRef<{ key: string; count: number }>({ key: "", count: 0 });
+  const startStreamRef = useRef<(() => void) | null>(null);
 
   const clearStopTimers = useCallback(() => {
     if (stopRequestTimerRef.current !== undefined) {
@@ -790,6 +830,8 @@ export function ComputerPreviewViewer({
   useEffect(() => {
     disposedRef.current = false;
     notifiedExpiredRef.current = false;
+    awaitingAuthCheckRef.current = false;
+    setVerifyingAuth(false);
     lastResyncAtRef.current = undefined;
     clearPendingResync(true);
     let unsubscribe: (() => void) | null = null;
@@ -800,6 +842,14 @@ export function ComputerPreviewViewer({
         window.clearInterval(delayTicker);
         delayTicker = undefined;
       }
+    };
+
+    const clearAuthRetryTimer = () => {
+      if (authRetryTimerRef.current !== undefined) {
+        window.clearTimeout(authRetryTimerRef.current);
+        authRetryTimerRef.current = undefined;
+      }
+      authRetryDeferredWhileHiddenRef.current = false;
     };
 
     const stopActiveStream = (markIdle: boolean) => {
@@ -821,10 +871,50 @@ export function ComputerPreviewViewer({
       }
     };
 
+    const versionKeyOf = (version: { loginGeneration: number; tokenVersion: number }) =>
+      `${version.loginGeneration}:${version.tokenVersion}`;
+
+    const enterDesktopAuthPending = (streamVersion: { loginGeneration: number; tokenVersion: number }, at: number) => {
+      clearAuthRetryTimer();
+      stopAttemptRef.current += 1;
+      activeStopRequestIdRef.current = 0;
+      clearStopTimers();
+      clearPendingResync(true);
+      stopActiveStream(false);
+      clearDisplayedFrame();
+      setStopError("");
+      setDelayed(false);
+      // Desktop client: immediately scrub frame & sensitive preview metadata AND clear stale stopping flags,
+      // then wait for Daemon authority before ever marking ended/session_lost or showing "登录已失效".
+      dispatchState({ type: "auth_pending", now: at });
+      awaitingAuthCheckRef.current = true;
+      setVerifyingAuth(true);
+      const key = versionKeyOf(streamVersion);
+      if (sameVersionAuthFailuresRef.current.key === key) {
+        sameVersionAuthFailuresRef.current.count += 1;
+      } else {
+        sameVersionAuthFailuresRef.current = { key, count: 1 };
+      }
+      if (sameVersionAuthFailuresRef.current.count > AUTH_RETRY_MAX_SAME_VERSION) {
+        setAuthRetryExhausted(true);
+        return;
+      }
+      setAuthRetryExhausted(false);
+      if (!notifiedExpiredRef.current) {
+        notifiedExpiredRef.current = true;
+        reportSuspectedAuthFailure(streamVersion, "nex-session-expired");
+      }
+    };
+
     const checkSession = onCheckSession ?? (!createSocket ? defaultCheckSession : undefined);
 
     const startActiveStream = () => {
       if (disposedRef.current || streamRef.current || isPreviewEnded(stateRef.current)) return;
+      clearAuthRetryTimer();
+      awaitingAuthCheckRef.current = false;
+      setVerifyingAuth(false);
+      setAuthRetryExhausted(false);
+      const streamVersion = getSessionAuthVersion();
       const stream = new ComputerPreviewStream({
         taskId,
         createSocket,
@@ -836,23 +926,27 @@ export function ComputerPreviewViewer({
         const at = Date.now();
         switch (event.type) {
           case "link":
-            dispatchState({ type: "link", phase: event.phase, code: event.code, now: at });
             if (event.phase === "closed" && event.code === CLOSE_UNAUTHORIZED) {
+              if (hasDesktopAuthAuthority()) {
+                enterDesktopAuthPending(streamVersion, at);
+                break;
+              }
               stopAttemptRef.current += 1;
+              activeStopRequestIdRef.current = 0;
               clearStopTimers();
               clearPendingResync(true);
               stopActiveStream(false);
               clearDisplayedFrame();
               setStopError("");
               setDelayed(false);
+              dispatchState({ type: "link", phase: event.phase, code: event.code, now: at });
               if (!notifiedExpiredRef.current) {
                 notifiedExpiredRef.current = true;
-                if (typeof window !== "undefined") {
-                  window.dispatchEvent(new Event("nex-session-expired"));
-                }
+                reportSuspectedAuthFailure(streamVersion, "nex-session-expired");
               }
               break;
             }
+            dispatchState({ type: "link", phase: event.phase, code: event.code, now: at });
             if (event.phase === "reconnecting" && event.code === CLOSE_TRY_AGAIN) {
               clearDisplayedFrame();
               setDelayed(false);
@@ -860,6 +954,7 @@ export function ComputerPreviewViewer({
             }
             if (isPreviewEnded(stateRef.current)) {
               stopAttemptRef.current += 1;
+              activeStopRequestIdRef.current = 0;
               clearStopTimers();
               clearPendingResync(true);
               clearDelayTicker();
@@ -869,6 +964,21 @@ export function ComputerPreviewViewer({
             }
             break;
           case "message": {
+            const sessionLost =
+              event.message.type === "state" &&
+              event.message.status === "ended" &&
+              event.message.reason === "session_lost";
+            if (sessionLost && hasDesktopAuthAuthority()) {
+              // Real Core sends `{ type: "state", status: "ended", reason: "session_lost" }` right before close(4401),
+              // and stream.ts emits closed/1000 after ended: route this message into the exact same desktop pending-auth flow!
+              enterDesktopAuthPending(streamVersion, at);
+              break;
+            }
+            if (!sessionLost) {
+              sameVersionAuthFailuresRef.current = { key: "", count: 0 };
+              notifiedExpiredRef.current = false;
+              setAuthRetryExhausted(false);
+            }
             let clearsFrame = false;
             let cancelsDecode = false;
             if (event.message.type === "state") {
@@ -882,7 +992,6 @@ export function ComputerPreviewViewer({
               const privacyPaused =
                 event.message.status === "paused" &&
                 (event.message.reason === "screen_locked" || event.message.reason === "permission");
-              const sessionLost = event.message.status === "ended" && event.message.reason === "session_lost";
               clearsFrame =
                 deviceChanged ||
                 event.message.status === "waiting" ||
@@ -902,6 +1011,7 @@ export function ComputerPreviewViewer({
             }
             if (isPreviewEnded(stateRef.current)) {
               stopAttemptRef.current += 1;
+              activeStopRequestIdRef.current = 0;
               clearStopTimers();
               clearPendingResync(true);
               clearDelayTicker();
@@ -913,6 +1023,9 @@ export function ComputerPreviewViewer({
             break;
           }
           case "frame":
+            sameVersionAuthFailuresRef.current = { key: "", count: 0 };
+            notifiedExpiredRef.current = false;
+            setAuthRetryExhausted(false);
             enqueueFrame(event.frame);
             break;
           case "frame_invalid":
@@ -927,9 +1040,15 @@ export function ComputerPreviewViewer({
         setDelayed(isPreviewDelayed(stateRef.current, Date.now()));
       }, 1_000);
     };
+    startStreamRef.current = startActiveStream;
 
     const hideViewer = () => {
       if (disposedRef.current) return;
+      if (authRetryTimerRef.current !== undefined) {
+        window.clearTimeout(authRetryTimerRef.current);
+        authRetryTimerRef.current = undefined;
+        authRetryDeferredWhileHiddenRef.current = true;
+      }
       setIsHidden(true);
       clearDisplayedFrame();
       dispatchState({ type: "frame_cleared" });
@@ -942,7 +1061,10 @@ export function ComputerPreviewViewer({
         hideViewer();
       } else {
         setIsHidden(false);
-        startActiveStream();
+        if (!awaitingAuthCheckRef.current || authRetryDeferredWhileHiddenRef.current) {
+          authRetryDeferredWhileHiddenRef.current = false;
+          startActiveStream();
+        }
       }
     };
 
@@ -950,10 +1072,53 @@ export function ComputerPreviewViewer({
       hideViewer();
     };
 
+    const onSessionRotated = () => {
+      if (disposedRef.current || !awaitingAuthCheckRef.current) return;
+      const latestKey = versionKeyOf(getSessionAuthVersion());
+      const failed = sameVersionAuthFailuresRef.current;
+      // Truly newer session version/generation: recover immediately with zero artificial delay.
+      if (!failed.key || latestKey !== failed.key) {
+        clearAuthRetryTimer();
+        sameVersionAuthFailuresRef.current = { key: "", count: 0 };
+        notifiedExpiredRef.current = false;
+        setAuthRetryExhausted(false);
+        awaitingAuthCheckRef.current = false;
+        setVerifyingAuth(false);
+        if (!isDocumentHidden() && !isPreviewEnded(stateRef.current)) {
+          startActiveStream();
+        }
+        return;
+      }
+      // Same-version `valid`: cap consecutive auto-retries and back off to avoid infinite check/reconnect loops.
+      if (failed.count > AUTH_RETRY_MAX_SAME_VERSION) {
+        clearAuthRetryTimer();
+        setAuthRetryExhausted(true);
+        return;
+      }
+      if (authRetryTimerRef.current !== undefined) return;
+      const delayMs = AUTH_RETRY_BASE_DELAY_MS * (2 ** Math.max(0, failed.count - 1));
+      authRetryTimerRef.current = window.setTimeout(() => {
+        authRetryTimerRef.current = undefined;
+        if (disposedRef.current || !awaitingAuthCheckRef.current || isPreviewEnded(stateRef.current)) return;
+        if (isDocumentHidden()) {
+          authRetryDeferredWhileHiddenRef.current = true;
+          return;
+        }
+        notifiedExpiredRef.current = false;
+        startActiveStream();
+      }, delayMs);
+    };
+
     const onSessionExpired = () => {
       if (disposedRef.current) return;
+      clearAuthRetryTimer();
+      sameVersionAuthFailuresRef.current = { key: "", count: 0 };
+      awaitingAuthCheckRef.current = false;
+      setVerifyingAuth(false);
+      setAuthRetryExhausted(false);
       notifiedExpiredRef.current = true;
       stopAttemptRef.current += 1;
+      activeStopRequestIdRef.current = 0;
       clearStopTimers();
       clearPendingResync(true);
       stopActiveStream(false);
@@ -968,6 +1133,7 @@ export function ComputerPreviewViewer({
     }
     if (typeof window !== "undefined") {
       window.addEventListener("pagehide", onPageHide);
+      window.addEventListener("nex-session-rotated", onSessionRotated);
       window.addEventListener("nex-session-expired", onSessionExpired);
     }
     if (isDocumentHidden()) {
@@ -983,11 +1149,14 @@ export function ComputerPreviewViewer({
     }
 
     return () => {
+      clearAuthRetryTimer();
+      startStreamRef.current = null;
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
       if (typeof window !== "undefined") {
         window.removeEventListener("pagehide", onPageHide);
+        window.removeEventListener("nex-session-rotated", onSessionRotated);
         window.removeEventListener("nex-session-expired", onSessionExpired);
       }
       stopActiveStream(false);
@@ -1028,6 +1197,23 @@ export function ComputerPreviewViewer({
     cleanupResources();
     onClose();
   }, [cleanupResources, onClose]);
+
+  const handleReconnect = useCallback(() => {
+    if (disposedRef.current || isPreviewEnded(stateRef.current)) return;
+    if (authRetryTimerRef.current !== undefined) {
+      window.clearTimeout(authRetryTimerRef.current);
+      authRetryTimerRef.current = undefined;
+    }
+    authRetryDeferredWhileHiddenRef.current = false;
+    sameVersionAuthFailuresRef.current = { key: "", count: 0 };
+    awaitingAuthCheckRef.current = false;
+    notifiedExpiredRef.current = false;
+    setVerifyingAuth(false);
+    setAuthRetryExhausted(false);
+    if (!isDocumentHidden()) {
+      startStreamRef.current?.();
+    }
+  }, []);
 
   const reconcileTerminalTask = useCallback(
     async (attempt: number): Promise<boolean> => {
@@ -1169,9 +1355,12 @@ export function ComputerPreviewViewer({
       delayed={delayed}
       pointerMark={visiblePointer}
       privacyMask={isHidden}
+      verifyingAuth={verifyingAuth}
+      authRetryExhausted={authRetryExhausted}
       stopError={stopError}
       onFrameLoad={handleFrameLoad}
       onFrameError={handleDecodeFailure}
+      onReconnect={handleReconnect}
       onStop={handleStop}
       onClose={handleClose}
     />

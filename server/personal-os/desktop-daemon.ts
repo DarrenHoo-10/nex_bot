@@ -296,9 +296,28 @@ export interface DesktopDaemonOptions {
   onExit?: (code: number) => void;
 }
 
+// Core rejects expired/revoked sessions with HTTP 401; HTTP 403 from proxies/WAFs is treated as transient.
 function isLoginHttpRejected(error: unknown): boolean {
   const status = (error as { status?: number })?.status;
-  return status === 401 || status === 403;
+  return status === 401;
+}
+
+type KnownBindingStatus = "bound" | "revoked" | "not_found";
+const KNOWN_BINDING_STATUSES = new Set<KnownBindingStatus>(["bound", "revoked", "not_found"]);
+
+function parseKnownBindingStatus(value: unknown): KnownBindingStatus | null {
+  return typeof value === "string" && KNOWN_BINDING_STATUSES.has(value as KnownBindingStatus)
+    ? (value as KnownBindingStatus)
+    : null;
+}
+
+function errorStatusAndType(error: unknown): { status?: number; type: string } {
+  const rawStatus = (error as { status?: unknown })?.status;
+  const status = typeof rawStatus === "number" && Number.isFinite(rawStatus) ? rawStatus : undefined;
+  const name = error instanceof Error && error.name ? error.name : typeof error;
+  const code = (error as { code?: unknown })?.code;
+  const type = typeof code === "string" && code ? `${name}:${code}` : name;
+  return { ...(status !== undefined ? { status } : {}), type };
 }
 
 function isPrivateOrigin(origin: string): boolean {
@@ -441,16 +460,23 @@ export async function defaultCoreRequest(
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
-  let parsed: Record<string, unknown> = {};
+  let parsed: Record<string, unknown> | null = null;
   try {
     const raw = (await response.json()) as unknown;
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>;
+    }
   } catch {
-    // non-JSON proxy error
+    // non-JSON proxy / captive portal / empty body
   }
   if (!response.ok) {
-    throw Object.assign(new Error(typeof parsed.error === "string" ? parsed.error : `HTTP ${response.status}`), {
+    throw Object.assign(new Error(typeof parsed?.error === "string" ? parsed.error : `HTTP ${response.status}`), {
       status: response.status,
+    });
+  }
+  if (!parsed) {
+    throw Object.assign(new Error("服务返回了无效响应，请稍后重试"), {
+      status: 502,
     });
   }
   return parsed;
@@ -1713,7 +1739,11 @@ export class NexBotDesktopDaemon {
    * - Distinguishes `"missing"`, `"mismatch"`, `"cleared"`, `"read_failed"`, and `"delete_failed"` so failures
    *   surface to callers (`verified: false`) and retain `clearSessionTarget` for retry.
    */
-  private applyClearSessionTargetUnderRuntimeLock(target: ClearSessionTarget | null | undefined): ClearSessionDiskOutcome {
+  private applyClearSessionTargetUnderRuntimeLock(
+    target: ClearSessionTarget | null | undefined,
+    options: { clearMemoryRecord?: boolean } = {},
+  ): ClearSessionDiskOutcome {
+    const clearMemoryRecord = options.clearMemoryRecord !== false;
     if (!target) return { status: "missing" };
     if (!this.runtimeLock?.isHeld()) {
       return { status: "delete_failed", reason: "runtime.lock is not held" };
@@ -1727,8 +1757,10 @@ export class NexBotDesktopDaemon {
       if (!delLegacy.ok) {
         return { status: "delete_failed", reason: delLegacy.reason };
       }
-      this.sessionRecord = null;
-      this.pendingLogoutRevokeTarget = null;
+      if (clearMemoryRecord) {
+        this.sessionRecord = null;
+        this.pendingLogoutRevokeTarget = null;
+      }
       return { status: "cleared" };
     }
     const disk = this.readDiskSessionForClear();
@@ -1741,6 +1773,7 @@ export class NexBotDesktopDaemon {
         return legacyRes;
       }
       if (
+        clearMemoryRecord &&
         this.sessionRecord &&
         (!target.origin || this.sessionRecord.origin === target.origin) &&
         (!target.coreId || this.sessionRecord.coreId === target.coreId) &&
@@ -1751,6 +1784,7 @@ export class NexBotDesktopDaemon {
         this.sessionRecord = null;
       }
       if (
+        clearMemoryRecord &&
         this.pendingLogoutRevokeTarget &&
         (!target.origin || this.pendingLogoutRevokeTarget.origin === target.origin) &&
         (!target.coreId || this.pendingLogoutRevokeTarget.coreId === target.coreId) &&
@@ -1780,10 +1814,11 @@ export class NexBotDesktopDaemon {
     if (legacyRes.status === "read_failed" || legacyRes.status === "delete_failed") {
       return legacyRes;
     }
-    if (this.sessionRecord && NexBotDesktopDaemon.sameSessionRecord(this.sessionRecord, persisted)) {
+    if (clearMemoryRecord && this.sessionRecord && NexBotDesktopDaemon.sameSessionRecord(this.sessionRecord, persisted)) {
       this.sessionRecord = null;
     }
     if (
+      clearMemoryRecord &&
       this.pendingLogoutRevokeTarget &&
       NexBotDesktopDaemon.sameSessionRecord(this.pendingLogoutRevokeTarget, persisted)
     ) {
@@ -1967,6 +2002,7 @@ export class NexBotDesktopDaemon {
     let failedRevokeDeviceIds: string[] | undefined;
     let failedRevokeReasons: Record<string, string> | undefined;
     let logoutClearSessionTarget: ClearSessionTarget | null = null;
+    let settledClearTarget: ClearSessionTarget | null = null;
     if (effectiveLedger.targetStopState === "logged_out") {
       const diskSession = this.readDiskSessionForClear();
       const legacyDisk = diskSession.status === "missing" ? this.readLegacyConnectionForClear() : null;
@@ -2014,6 +2050,11 @@ export class NexBotDesktopDaemon {
           });
           if (!reconciled.settled) {
             logoutClearSessionTarget = exactClearTarget;
+          } else if (
+            effectiveLedger.clearSessionTarget &&
+            (delRes.status === "cleared" || delRes.status === "missing")
+          ) {
+            settledClearTarget = effectiveLedger.clearSessionTarget;
           }
         } else {
           // Retain strictly as `revokeOnly: true` ONLY if `session.bin` already existed and still belongs to `session` (S2.19 / S2.21).
@@ -2073,21 +2114,37 @@ export class NexBotDesktopDaemon {
           });
           if (!reconciled.settled) {
             logoutClearSessionTarget = effectiveLedger.clearSessionTarget;
+          } else if (clearRes.status === "cleared" || clearRes.status === "missing") {
+            settledClearTarget = effectiveLedger.clearSessionTarget;
           }
         }
       }
     } else if (effectiveLedger.clearSessionTarget) {
       const clearRes = this.applyClearSessionTargetUnderRuntimeLock(effectiveLedger.clearSessionTarget);
-      this.reconcileSessionClearOutcome(unverified, clearRes, {
+      const reconciled = this.reconcileSessionClearOutcome(unverified, clearRes, {
         hadPriorSessionClear,
       });
+      if (reconciled.settled && (clearRes.status === "cleared" || clearRes.status === "missing")) {
+        settledClearTarget = effectiveLedger.clearSessionTarget;
+      }
     }
 
     const verified = unverified.length === 0 && !this.dbCloseUnverified;
     const recorded = await this.locks.recordCleanupProgress(this.runtimeLock, effectiveTargetSeq, {
       phase: verified ? "verified" : "partial_unknown",
       unverifiedTargets: unverified,
-      ...(!verified && logoutClearSessionTarget ? { clearSessionTarget: logoutClearSessionTarget } : {}),
+      ...(verified
+        ? settledClearTarget
+          ? { clearedSessionReceipt: { commandSeq: effectiveTargetSeq, target: settledClearTarget } }
+          : {}
+        : logoutClearSessionTarget
+          ? { clearSessionTarget: logoutClearSessionTarget }
+          : settledClearTarget
+            ? {
+                clearSessionTarget: null,
+                clearedSessionReceipt: { commandSeq: effectiveTargetSeq, target: settledClearTarget },
+              }
+            : {}),
       reason: verified ? "cleanup_only_verified" : "cleanup_only_partial_unknown",
     });
     return {
@@ -2794,12 +2851,14 @@ export class NexBotDesktopDaemon {
     }
   }
 
-  private peekHasPersistedSession(): boolean {
+  private peekPersistedSession(): AuthoritativeSessionRecord | null {
     const ledgerRes = this.locks.tryReadDesiredState();
-    if (!ledgerRes.ok) return false;
+    if (!ledgerRes.ok) return null;
     const minGen = ledgerRes.ledger.loginGeneration;
     const minVer = ledgerRes.ledger.tokenVersion ?? 0;
     if (
+      this.sessionState !== "invalidated" &&
+      this.sessionState !== "logged_out" &&
       this.sessionRecord &&
       this.sessionRecord.revokeOnly !== true &&
       this.sessionRecord.expiresAt > this.nowFn() &&
@@ -2807,9 +2866,13 @@ export class NexBotDesktopDaemon {
         this.sessionRecord.loginGeneration > minGen ||
         (this.sessionRecord.loginGeneration === minGen && this.sessionRecord.tokenVersion >= minVer))
     ) {
-      return true;
+      return this.sessionRecord;
     }
-    return this.loadPersistedSession({ minLoginGeneration: minGen, minTokenVersion: minVer }) !== null;
+    return this.loadPersistedSession({ minLoginGeneration: minGen, minTokenVersion: minVer });
+  }
+
+  private peekHasPersistedSession(): boolean {
+    return this.peekPersistedSession() !== null;
   }
 
   private noteSessionVersion(loginGeneration: number, tokenVersion: number): void {
@@ -2859,6 +2922,7 @@ export class NexBotDesktopDaemon {
       // Preserve exact ordered-pair `(loginGeneration, tokenVersion)` on `logged_out`/`invalidated`/`stopped`
       // so GUI's monotonic snapshot guard accepts verified logout instead of rejecting `tokenVersion: 0` (R6.02)!
       const best = this.resolveMonotonicVersion(rec, ledgerRes.ok ? ledgerRes.ledger : null);
+      const persisted = this.sessionState === "stopped" ? this.peekPersistedSession() : null;
       return {
         state: this.sessionState,
         loginGeneration: best.loginGeneration,
@@ -2866,7 +2930,8 @@ export class NexBotDesktopDaemon {
         refreshing: this.refreshInFlight !== null,
         hasAuthoritativeSessionFile: hasAuthFile,
         authoritativeSessionStatus: authStatus,
-        hasPersistedSession: this.sessionState === "stopped" ? this.peekHasPersistedSession() : false,
+        hasPersistedSession: persisted !== null,
+        ...(persisted ? { origin: persisted.origin, name: persisted.name } : {}),
         ...(this.sessionInvalidReason ? { reason: this.sessionInvalidReason } : {}),
       };
     }
@@ -2911,6 +2976,7 @@ export class NexBotDesktopDaemon {
     const gen = current.loginGeneration;
     const ver = current.tokenVersion;
     this.refreshRetryAfter = nowMs + REFRESH_RETRY_BACKOFF_MS;
+    const startedAt = this.nowFn();
 
     const work = (async () => {
       try {
@@ -3030,10 +3096,14 @@ export class NexBotDesktopDaemon {
           }
         }
         if (!this.closed && this.sessionRecord && this.sessionRecord.loginGeneration === rotated.loginGeneration && this.sessionRecord.tokenVersion === rotated.tokenVersion) {
+          this.log("info", `auth_refresh outcome=rotated gen=${rotated.loginGeneration} ver=${rotated.tokenVersion} durationMs=${Math.max(0, this.nowFn() - startedAt)}`);
           this.broadcastSessionChanged();
         }
       } catch (error) {
+        const errInfo = errorStatusAndType(error);
+        const durationMs = Math.max(0, this.nowFn() - startedAt);
         if (isLoginHttpRejected(error)) {
+          this.log("warn", `auth_refresh outcome=rejected status=${errInfo.status ?? 401} type=${errInfo.type} gen=${gen} ver=${ver} durationMs=${durationMs}`);
           if (
             !this.closed &&
             this.acceptingWork &&
@@ -3049,6 +3119,8 @@ export class NexBotDesktopDaemon {
               tokenVersion: ver,
             });
           }
+        } else {
+          this.log("warn", `auth_refresh outcome=transient_error status=${errInfo.status ?? "none"} type=${errInfo.type} gen=${gen} ver=${ver} durationMs=${durationMs}`);
         }
       }
     })();
@@ -3071,11 +3143,21 @@ export class NexBotDesktopDaemon {
     }
     const current = this.sessionRecord;
     if (!current || this.sessionState !== "active") {
+      if (this.sessionState === "stopped" && this.peekHasPersistedSession()) {
+        this.log("info", "check_session_auth outcome=deferred reason=daemon_stopped_persisted_session");
+        return {
+          action: "network_error",
+          session: this.getSessionSnapshot(),
+          reason: "后台服务未启动，请重新连接",
+        };
+      }
+      this.log("info", `check_session_auth outcome=invalidated reason=state_${this.sessionState}`);
       return { action: "invalidated", session: this.getSessionSnapshot(), reason: this.sessionInvalidReason || "未登录" };
     }
     const reqGen = typeof reported.loginGeneration === "number" ? reported.loginGeneration : 0;
     const reqVer = typeof reported.tokenVersion === "number" ? reported.tokenVersion : 0;
     if (current.loginGeneration > reqGen || (current.loginGeneration === reqGen && current.tokenVersion > reqVer)) {
+      this.log("info", `check_session_auth outcome=use_newer_token gen=${current.loginGeneration} ver=${current.tokenVersion}`);
       return { action: "use_newer_token", session: this.getSessionSnapshot() };
     }
     const gen = current.loginGeneration;
@@ -3103,8 +3185,10 @@ export class NexBotDesktopDaemon {
       tokenVersion: ver,
     };
     const check = (async (): Promise<SessionAuthCheckResult> => {
+      const startedAt = this.nowFn();
       try {
         if (current.expiresAt <= this.nowFn()) {
+          this.log("warn", `check_session_auth outcome=expired gen=${gen} ver=${ver}`);
           await this.handleSessionInvalidated("登录已过期", expectedMatch);
           if (supersededByNewerSession()) {
             return { action: "use_newer_token", session: this.getSessionSnapshot() };
@@ -3112,13 +3196,27 @@ export class NexBotDesktopDaemon {
           return { action: "invalidated", session: this.getSessionSnapshot(), reason: "登录已过期" };
         }
         const res = await this.requestFn(current.origin, "/api/session", { token: current.token });
+        const durationMs = Math.max(0, this.nowFn() - startedAt);
         // Re-check if session rotated or switched concurrently while `/api/session` was in flight (S2.09)!
         if (supersededByNewerSession()) {
+          this.log("info", `check_session_auth outcome=use_newer_token durationMs=${durationMs}`);
           return { action: "use_newer_token", session: this.getSessionSnapshot() };
         }
-        if (res.authenticated === true && res.coreId === current.coreId && res.sessionId === current.sessionId) {
-          return { action: "valid", session: this.getSessionSnapshot() };
+        if (typeof res.authenticated !== "boolean") {
+          this.log("warn", `check_session_auth outcome=network_error reason=missing_authenticated_boolean gen=${gen} ver=${ver} durationMs=${durationMs}`);
+          return { action: "network_error", reason: "服务返回了无效响应，请稍后重试" };
         }
+        if (res.authenticated === true) {
+          if (res.coreId === current.coreId && res.sessionId === current.sessionId) {
+            this.log("info", `check_session_auth outcome=valid gen=${gen} ver=${ver} durationMs=${durationMs}`);
+            return { action: "valid", session: this.getSessionSnapshot() };
+          }
+          if (typeof res.coreId !== "string" || typeof res.sessionId !== "string") {
+            this.log("warn", `check_session_auth outcome=network_error reason=incomplete_identity_fields gen=${gen} ver=${ver} durationMs=${durationMs}`);
+            return { action: "network_error", reason: "服务返回了无效响应，请稍后重试" };
+          }
+        }
+        this.log("warn", `check_session_auth outcome=invalidated authenticated=${String(res.authenticated)} gen=${gen} ver=${ver} durationMs=${durationMs}`);
         await this.handleSessionInvalidated("登录已失效，请重新登录", expectedMatch);
         // Re-check AFTER awaiting runtime close: if B logged in during A's close, return `use_newer_token` (S2.09)!
         if (supersededByNewerSession()) {
@@ -3126,16 +3224,20 @@ export class NexBotDesktopDaemon {
         }
         return { action: "invalidated", session: this.getSessionSnapshot(), reason: "登录已失效，请重新登录" };
       } catch (error) {
+        const errInfo = errorStatusAndType(error);
+        const durationMs = Math.max(0, this.nowFn() - startedAt);
         if (supersededByNewerSession()) {
           return { action: "use_newer_token", session: this.getSessionSnapshot() };
         }
         if (isLoginHttpRejected(error)) {
+          this.log("warn", `check_session_auth outcome=invalidated status=${errInfo.status ?? 401} type=${errInfo.type} gen=${gen} ver=${ver} durationMs=${durationMs}`);
           await this.handleSessionInvalidated("登录已失效，请重新登录", expectedMatch);
           if (supersededByNewerSession()) {
             return { action: "use_newer_token", session: this.getSessionSnapshot() };
           }
           return { action: "invalidated", session: this.getSessionSnapshot(), reason: "登录已失效，请重新登录" };
         }
+        this.log("warn", `check_session_auth outcome=network_error status=${errInfo.status ?? "none"} type=${errInfo.type} gen=${gen} ver=${ver} durationMs=${durationMs}`);
         return { action: "network_error", reason: error instanceof Error ? error.message : String(error) };
       }
     })();
@@ -3151,7 +3253,7 @@ export class NexBotDesktopDaemon {
   private matchesExpectedSession(
     expected: ExpectedSessionIdentity,
     ledgerHint?: DesiredStateLedger,
-    options: { allowPendingLogoutTarget?: boolean } = {},
+    options: { allowPendingLogoutTarget?: boolean; allowDiskFallback?: boolean } = {},
   ): boolean {
     const cur = this.sessionRecord;
     const ledger = ledgerHint ?? (() => {
@@ -3168,11 +3270,24 @@ export class NexBotDesktopDaemon {
         return false;
       }
     }
+    let diskFallback: AuthoritativeSessionRecord | null = null;
+    if (!cur && options.allowDiskFallback) {
+      const disk = this.readDiskSessionForClear();
+      if (disk.status === "present" && disk.record.revokeOnly !== true) {
+        diskFallback = disk.record;
+      } else if (disk.status === "missing") {
+        const legacy = this.readLegacyConnectionForClear();
+        if (legacy.status === "present") {
+          diskFallback = this.legacyRecordToReadOnlySession(legacy.record);
+        }
+      }
+    }
+    const usedDiskFallback = !cur && !options.allowPendingLogoutTarget && diskFallback !== null;
     const subject =
       cur ??
       (options.allowPendingLogoutTarget
         ? (this.pendingLogoutRevokeTarget ?? this.loadPersistedSession({ includeRevokeOnly: true }))
-        : null);
+        : diskFallback);
     if (!subject) {
       // Fail closed when no matching session record is loaded and caller expects a specific session identity (S2.09 / S2.19).
       if (expected.origin || expected.coreId || expected.sessionId) return false;
@@ -3182,13 +3297,20 @@ export class NexBotDesktopDaemon {
     if (expected.coreId && subject.coreId !== expected.coreId) return false;
     if (expected.sessionId && subject.sessionId !== expected.sessionId) return false;
     if (typeof expected.loginGeneration === "number") {
-      if (subject.loginGeneration > expected.loginGeneration) return false;
-      if (
-        subject.loginGeneration === expected.loginGeneration &&
-        typeof expected.tokenVersion === "number" &&
-        subject.tokenVersion > expected.tokenVersion
-      ) {
-        return false;
+      if (usedDiskFallback) {
+        if (subject.loginGeneration !== expected.loginGeneration) return false;
+        if (typeof expected.tokenVersion === "number" && subject.tokenVersion !== expected.tokenVersion) {
+          return false;
+        }
+      } else {
+        if (subject.loginGeneration > expected.loginGeneration) return false;
+        if (
+          subject.loginGeneration === expected.loginGeneration &&
+          typeof expected.tokenVersion === "number" &&
+          subject.tokenVersion > expected.tokenVersion
+        ) {
+          return false;
+        }
       }
     }
     return true;
@@ -3231,14 +3353,25 @@ export class NexBotDesktopDaemon {
     return { superseded: false, session: auth };
   }
 
-  private async handleSessionInvalidated(reason: string, expected?: ExpectedSessionIdentity): Promise<void> {
-    if (expected && !this.matchesExpectedSession(expected)) {
+  private async handleSessionInvalidated(
+    reason: string,
+    expected?: ExpectedSessionIdentity,
+    options: { allowDiskCandidateMatch?: boolean } = {},
+  ): Promise<void> {
+    const matchOpts = options.allowDiskCandidateMatch ? { allowDiskFallback: true } : {};
+    if (expected && !this.matchesExpectedSession(expected, undefined, matchOpts)) {
       // A newer login/account already superseded the invalidated session: do NOT touch B's state or session.bin (S2.09 / S2.21)!
       return;
     }
+    this.log(
+      "warn",
+      `session_invalidated gen=${this.sessionRecord?.loginGeneration ?? expected?.loginGeneration ?? 0} ver=${this.sessionRecord?.tokenVersion ?? expected?.tokenVersion ?? 0}`,
+    );
     this.bindingGeneration += 1;
     if (this.sessionRecord) {
       this.noteSessionVersion(this.sessionRecord.loginGeneration, this.sessionRecord.tokenVersion);
+    } else if (typeof expected?.loginGeneration === "number") {
+      this.noteSessionVersion(expected.loginGeneration, expected.tokenVersion ?? 0);
     }
     this.pendingLedgerVersionSync = null;
     this.sessionState = "invalidated";
@@ -3248,7 +3381,24 @@ export class NexBotDesktopDaemon {
       // Runtime closed without `stopOwnedCli: true`; flag so any subsequent full stop verifies persisted scope targets (S2.06).
       this.hadPriorInvalidatedRuntime = true;
     }
-    this.deletePersistedSession();
+    if (expected && (expected.origin || expected.coreId || expected.sessionId || typeof expected.loginGeneration === "number")) {
+      // Conditionally remove ONLY the matching on-disk credential under runtime.lock while keeping
+      // the invalidated in-memory identity so a follow-up `stop_all({ expectedIdentity })` from
+      // `handleForgetLogin` still matches and completes cleanup (S2.09 / S2.21).
+      this.applyClearSessionTargetUnderRuntimeLock(
+        {
+          mode: "matching",
+          ...(expected.origin ? { origin: expected.origin } : {}),
+          ...(expected.coreId ? { coreId: expected.coreId } : {}),
+          ...(expected.sessionId ? { sessionId: expected.sessionId } : {}),
+          ...(typeof expected.loginGeneration === "number" ? { loginGeneration: expected.loginGeneration } : {}),
+          ...(typeof expected.tokenVersion === "number" ? { tokenVersion: expected.tokenVersion } : {}),
+        },
+        { clearMemoryRecord: false },
+      );
+    } else {
+      this.deletePersistedSession();
+    }
     await this.closeActiveRuntime({ stopOwnedCli: false, reason });
     if (expected && this.sessionRecord && !this.matchesExpectedSession(expected)) {
       return;
@@ -3283,7 +3433,8 @@ export class NexBotDesktopDaemon {
       return { status: "ok", deviceId: binding?.deviceId ?? "", credentialId: binding?.credentialId ?? null };
     }
 
-    let remote: { status: string; credentialId: string | null; tokenMatchesActive?: boolean } | null = null;
+    const startedAt = this.nowFn();
+    let remote: { status: KnownBindingStatus; credentialId: string | null; tokenMatchesActive?: boolean } | null = null;
     try {
       const res = binding.credentialId
         ? await this.requestFn(
@@ -3298,31 +3449,63 @@ export class NexBotDesktopDaemon {
             { id: binding.deviceId, deviceToken: binding.token },
             session.token,
           );
+      const parsedStatus = parseKnownBindingStatus(res.status);
+      if (!parsedStatus) {
+        this.log(
+          "warn",
+          `binding_check outcome=network_offline reason=invalid_binding_status durationMs=${Math.max(0, this.nowFn() - startedAt)}`,
+        );
+        return { status: "network_offline", detail: "invalid_binding_response" };
+      }
       remote = {
-        status: typeof res.status === "string" ? res.status : "not_found",
+        status: parsedStatus,
         credentialId: typeof res.credentialId === "string" && res.credentialId ? res.credentialId : null,
         ...(typeof res.tokenMatchesActive === "boolean" ? { tokenMatchesActive: res.tokenMatchesActive } : {}),
       };
     } catch (error) {
-      const status = (error as { status?: number })?.status;
+      const errInfo = errorStatusAndType(error);
+      const status = errInfo.status;
       if (status === 404) {
         // Older Core without `/api/devices/binding`: fall back to `/api/state`.
         try {
           const stateRes = await this.requestFn(session.origin, "/api/state", undefined, session.token);
-          const devices = Array.isArray(stateRes.devices) ? (stateRes.devices as Array<Record<string, unknown>>) : [];
+          if (!Array.isArray(stateRes.devices)) {
+            this.log(
+              "warn",
+              `binding_check outcome=network_offline reason=invalid_state_devices durationMs=${Math.max(0, this.nowFn() - startedAt)}`,
+            );
+            return { status: "network_offline", detail: "invalid_state_response" };
+          }
+          const devices = stateRes.devices as Array<Record<string, unknown>>;
           const found = devices.find((d) => String(d.id ?? "") === binding.deviceId);
-          remote = found
-            ? {
-                status: String(found.status ?? "unknown"),
-                credentialId: typeof found.credential_id === "string" && found.credential_id ? found.credential_id : null,
-              }
-            : { status: "not_found", credentialId: null };
+          if (found) {
+            const foundStatus = parseKnownBindingStatus(found.status);
+            if (!foundStatus) {
+              this.log(
+                "warn",
+                `binding_check outcome=network_offline reason=invalid_state_device_status durationMs=${Math.max(0, this.nowFn() - startedAt)}`,
+              );
+              return { status: "network_offline", detail: "invalid_state_response" };
+            }
+            remote = {
+              status: foundStatus,
+              credentialId: typeof found.credential_id === "string" && found.credential_id ? found.credential_id : null,
+            };
+          } else {
+            remote = { status: "not_found", credentialId: null };
+          }
         } catch (stateErr) {
+          const stateErrInfo = errorStatusAndType(stateErr);
+          const durationMs = Math.max(0, this.nowFn() - startedAt);
           if (isLoginHttpRejected(stateErr)) {
             const auth = await this.checkSessionAuth({ loginGeneration: session.loginGeneration, tokenVersion: session.tokenVersion });
             if (auth.action === "invalidated") return { status: "session_invalidated", detail: auth.reason ?? "登录已失效" };
             if (auth.action === "use_newer_token") return { status: "ok", deviceId: binding.deviceId, credentialId: binding.credentialId ?? null };
           }
+          this.log(
+            "warn",
+            `binding_check outcome=network_offline route=/api/state status=${stateErrInfo.status ?? "none"} type=${stateErrInfo.type} durationMs=${durationMs}`,
+          );
           return { status: "network_offline", detail: stateErr instanceof Error ? stateErr.message : String(stateErr) };
         }
       } else if (isLoginHttpRejected(error)) {
@@ -3331,6 +3514,10 @@ export class NexBotDesktopDaemon {
         if (auth.action === "use_newer_token") return { status: "ok", deviceId: binding.deviceId, credentialId: binding.credentialId ?? null };
         return { status: "network_offline", detail: auth.reason ?? "网络暂不可用" };
       } else {
+        this.log(
+          "warn",
+          `binding_check outcome=network_offline status=${status ?? "none"} type=${errInfo.type} durationMs=${Math.max(0, this.nowFn() - startedAt)}`,
+        );
         return { status: "network_offline", detail: error instanceof Error ? error.message : String(error) };
       }
     }
@@ -3341,13 +3528,19 @@ export class NexBotDesktopDaemon {
     }
 
     if (!remote || remote.status !== "bound") {
+      const reasonCode = remote?.status === "revoked" ? "revoked" : "not_found";
+      this.log(
+        "warn",
+        `binding_check outcome=device_revoked reason=${reasonCode} durationMs=${Math.max(0, this.nowFn() - startedAt)}`,
+      );
       await this.freezeOnDeviceRevocation("device_revoked", "此电脑已被撤销，请重新登录后连接");
-      return { status: "device_revoked", deviceId: binding.deviceId, detail: remote?.status ?? "not_found" };
+      return { status: "device_revoked", deviceId: binding.deviceId, detail: reasonCode };
     }
 
     // Legacy binding without `credentialId`: prove correspondence via `tokenMatchesActive` before ever backfilling (S2.15)!
     if (!binding.credentialId) {
       if (remote.tokenMatchesActive === false) {
+        this.log("warn", `binding_check outcome=credential_superseded reason=legacy_token_mismatch durationMs=${Math.max(0, this.nowFn() - startedAt)}`);
         await this.freezeOnDeviceRevocation("credential_superseded", "此电脑已在其他登录重新配对，当前连接已停止");
         return {
           status: "credential_superseded",
@@ -3361,6 +3554,7 @@ export class NexBotDesktopDaemon {
         this.encryptWrite(path.join(this.bindingFolder, "binding.bin"), this.bindingRecord);
       }
     } else if (remote.credentialId && remote.credentialId !== binding.credentialId) {
+      this.log("warn", `binding_check outcome=credential_superseded durationMs=${Math.max(0, this.nowFn() - startedAt)}`);
       await this.freezeOnDeviceRevocation("credential_superseded", "此电脑已在其他登录重新配对，当前连接已停止");
       return {
         status: "credential_superseded",
@@ -3450,6 +3644,9 @@ export class NexBotDesktopDaemon {
       }
       const verified = await this.requestFn(session.origin, "/api/session", { token: session.token });
       if (isStale()) return;
+      if (typeof verified.authenticated !== "boolean") {
+        throw Object.assign(new Error("服务返回了无效响应，请稍后重试"), { status: 502 });
+      }
       if (verified.authenticated !== true || verified.sessionId !== session.sessionId || verified.coreId !== session.coreId) {
         const check = await this.checkSessionAuth({ loginGeneration: sessionGen, tokenVersion: sessionVer });
         if (check.action === "use_newer_token") {
@@ -3465,9 +3662,12 @@ export class NexBotDesktopDaemon {
       });
       const state = await this.requestFn(session.origin, "/api/state", undefined, activeToken);
       if (isStale()) return;
+      if (!Array.isArray(state.devices)) {
+        throw Object.assign(new Error("服务返回了无效响应，请稍后重试"), { status: 502 });
+      }
       const syncObj = state.sync && typeof state.sync === "object" ? (state.sync as Record<string, unknown>) : {};
       const workspaceId = typeof syncObj.coreId === "string" && syncObj.coreId ? syncObj.coreId : undefined;
-      const devices = Array.isArray(state.devices) ? (state.devices as Array<Record<string, unknown>>) : [];
+      const devices = state.devices as Array<Record<string, unknown>>;
 
       this.consentFile = path.join(this.devicesDir, `consent-${consentScope(session.origin, session.coreId, workspaceId || session.sessionId)}.bin`);
       const existingConsent = this.decryptRead<{ allowed?: boolean; paused?: boolean }>(this.consentFile);
@@ -3517,7 +3717,16 @@ export class NexBotDesktopDaemon {
 
       if (record) {
         const remote = devices.find((d) => String(d.id ?? "") === record!.deviceId);
-        const remoteBound = remote && remote.status === "bound";
+        let remoteStatus: KnownBindingStatus = "not_found";
+        if (remote) {
+          const parsedRemoteStatus = parseKnownBindingStatus(remote.status);
+          if (!parsedRemoteStatus) {
+            this.log("warn", "connect_device outcome=network_offline reason=invalid_state_device_status");
+            throw Object.assign(new Error("服务返回了无效响应，请稍后重试"), { status: 502 });
+          }
+          remoteStatus = parsedRemoteStatus;
+        }
+        const remoteBound = remoteStatus === "bound";
         const remoteCredId = remote && typeof remote.credential_id === "string" && remote.credential_id ? remote.credential_id : null;
         const credMismatch = Boolean(record.credentialId && remoteCredId && record.credentialId !== remoteCredId);
         if (!remoteBound || credMismatch) {
@@ -3532,14 +3741,14 @@ export class NexBotDesktopDaemon {
         } else if (!record.credentialId) {
           // Legacy binding without `credentialId`: prove correspondence via `POST /api/devices/binding` (`deviceToken`)
           // BEFORE ever backfilling `credentialId` or connecting (S2.15)!
-          let proof: { status?: string; credentialId?: string | null; tokenMatchesActive?: boolean } | null = null;
+          let proof: { status?: unknown; credentialId?: string | null; tokenMatchesActive?: boolean } | null = null;
           try {
             proof = (await this.requestFn(
               session.origin,
               "/api/devices/binding",
               { id: record.deviceId, deviceToken: record.token },
               activeToken,
-            )) as { status?: string; credentialId?: string | null; tokenMatchesActive?: boolean };
+            )) as { status?: unknown; credentialId?: string | null; tokenMatchesActive?: boolean };
           } catch (proofErr) {
             if (isStale()) return;
             if (isLoginHttpRejected(proofErr)) {
@@ -3554,7 +3763,14 @@ export class NexBotDesktopDaemon {
             return;
           }
           if (isStale()) return;
-          if (proof?.status && proof.status !== "bound") {
+          const proofStatus = parseKnownBindingStatus(proof?.status);
+          if (!proofStatus) {
+            this.log("warn", "connect_device outcome=network_offline reason=invalid_legacy_binding_status");
+            this.deviceStatus = "网络暂不可用，等待重连核验设备绑定";
+            this.publishState();
+            return;
+          }
+          if (proofStatus !== "bound") {
             await this.freezeOnDeviceRevocation("device_revoked", "此电脑已被撤销，请重新登录后连接");
             return;
           }
@@ -4368,6 +4584,7 @@ export class NexBotDesktopDaemon {
       let failedRevokeIds: string[] | undefined;
       let failedRevokeReasons: Record<string, string> | undefined;
       let runtimeTornDown = false;
+      const stopStartedAt = this.nowFn();
 
       try {
       for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -4473,6 +4690,10 @@ export class NexBotDesktopDaemon {
 
         // Adopt the persisted ledger returned by `recordCleanupProgress` AND loop on `superseded` so
         // every live target captured on the first stop enters `verifyPersistedScopeCleanup` (S2.03 / S2.09)!
+        this.log(
+          "info",
+          `stop_cleanup_start target=${targetLedger.targetStopState ?? targetLedger.desiredState} seq=${targetSeq} attempt=${attempt} targets=${pendingCleanup.length}`,
+        );
         const inProgress = await this.locks.recordCleanupProgress(this.runtimeLock, targetSeq, {
           phase: "in_progress",
           pendingCleanup,
@@ -4728,6 +4949,7 @@ export class NexBotDesktopDaemon {
         const hadPriorSessionClear =
           targetLedger.unverifiedTargets.some((u) => u.kind === "session_clear" && u.id === "session.bin") ||
           this.carriedLiveUnverified.some((c) => c.item.kind === "session_clear" && c.item.id === "session.bin");
+        let settledClearTarget: ClearSessionTarget | null = null;
         if (effectiveRevoke) {
           const diskSession = this.readDiskSessionForClear();
           const legacyDisk = diskSession.status === "missing" ? this.readLegacyConnectionForClear() : null;
@@ -4770,6 +4992,11 @@ export class NexBotDesktopDaemon {
               });
               if (!reconciled.settled) {
                 logoutClearSessionTarget = exactClearTarget;
+              } else if (
+                targetLedger.clearSessionTarget &&
+                (delRes.status === "cleared" || delRes.status === "missing")
+              ) {
+                settledClearTarget = targetLedger.clearSessionTarget;
               }
             } else {
               // Retain token ONLY as `revokeOnly: true` AND ONLY if disk/memory still matches `sessionToRevoke` (NEVER overwrites B, S2.19)!
@@ -4827,6 +5054,11 @@ export class NexBotDesktopDaemon {
               });
               if (!reconciled.settled) {
                 logoutClearSessionTarget = clearTarget;
+              } else if (
+                targetLedger.clearSessionTarget &&
+                (delRes.status === "cleared" || delRes.status === "missing")
+              ) {
+                settledClearTarget = targetLedger.clearSessionTarget;
               }
               reconciledNoSessionClear = true;
             }
@@ -4837,6 +5069,8 @@ export class NexBotDesktopDaemon {
               });
               if (!reconciled.settled) {
                 logoutClearSessionTarget = targetLedger.clearSessionTarget;
+              } else if (delRes.status === "cleared" || delRes.status === "missing") {
+                settledClearTarget = targetLedger.clearSessionTarget;
               }
             }
           }
@@ -4850,6 +5084,9 @@ export class NexBotDesktopDaemon {
             hadPriorSessionClear,
           });
           if (reconciled.settled) {
+            if (clearRes.status === "cleared" || clearRes.status === "missing") {
+              settledClearTarget = targetLedger.clearSessionTarget;
+            }
             if (!this.sessionRecord) {
               this.sessionState = "logged_out";
               this.broadcastSessionChanged();
@@ -4865,7 +5102,18 @@ export class NexBotDesktopDaemon {
         const recorded = await this.locks.recordCleanupProgress(this.runtimeLock, targetSeq, {
           phase: verified ? "verified" : "partial_unknown",
           unverifiedTargets: unverified,
-          ...(!verified && logoutClearSessionTarget ? { clearSessionTarget: logoutClearSessionTarget } : {}),
+          ...(verified
+            ? settledClearTarget
+              ? { clearedSessionReceipt: { commandSeq: targetSeq, target: settledClearTarget } }
+              : {}
+            : logoutClearSessionTarget
+              ? { clearSessionTarget: logoutClearSessionTarget }
+              : settledClearTarget
+                ? {
+                    clearSessionTarget: null,
+                    clearedSessionReceipt: { commandSeq: targetSeq, target: settledClearTarget },
+                  }
+                : {}),
           reason: verified ? "cleanup_verified" : "cleanup_partial_unknown",
         });
         if (recorded.superseded) {
@@ -4892,6 +5140,10 @@ export class NexBotDesktopDaemon {
               }
             : {}),
         };
+        this.log(
+          verified ? "info" : "warn",
+          `stop_cleanup_done stage=${recorded.stage} verified=${String(verified)} seq=${targetSeq} targets=${pendingCleanup.length} unverified=${unverified.length} durationMs=${Math.max(0, this.nowFn() - stopStartedAt)}`,
+        );
         break;
       }
       } finally {
@@ -5592,6 +5844,8 @@ export class NexBotDesktopDaemon {
           const minGen = beforeLedger.loginGeneration;
           const minVer = beforeLedger.tokenVersion ?? 0;
           const memCandidate =
+            this.sessionState !== "invalidated" &&
+            this.sessionState !== "logged_out" &&
             this.sessionRecord &&
             this.sessionRecord.revokeOnly !== true &&
             (minGen <= 0 ||
@@ -5621,40 +5875,67 @@ export class NexBotDesktopDaemon {
           };
 
           this.assertOriginAllowed(candidate.origin);
+          const resumeStartedAt = this.nowFn();
           try {
             const verified = await this.requestFn(candidate.origin, "/api/session", { token: candidate.token });
+            const durationMs = Math.max(0, this.nowFn() - resumeStartedAt);
             if (rotatedOrChanged()) {
               return { resumed: false, reason: "rotated_concurrently", state: this.publicState(), session: this.getSessionSnapshot() };
+            }
+            if (typeof verified.authenticated !== "boolean") {
+              this.log("warn", `resume_active outcome=session_verify_failed reason=missing_authenticated_boolean gen=${candidateGen} ver=${candidateVer} durationMs=${durationMs}`);
+              return { resumed: false, reason: "session_verify_failed", state: this.publicState(), session: this.getSessionSnapshot() };
+            }
+            if (
+              verified.authenticated === false ||
+              (typeof verified.sessionId === "string" && verified.sessionId !== candidate.sessionId) ||
+              (typeof verified.coreId === "string" && verified.coreId !== candidate.coreId)
+            ) {
+              this.log("warn", `resume_active outcome=session_invalidated authenticated=${String(verified.authenticated)} gen=${candidateGen} ver=${candidateVer} durationMs=${durationMs}`);
+              await this.handleSessionInvalidated(
+                "登录已失效，请重新登录",
+                {
+                  origin: candidate.origin,
+                  coreId: candidate.coreId,
+                  sessionId: candidate.sessionId,
+                  loginGeneration: candidateGen,
+                  tokenVersion: candidateVer,
+                },
+                { allowDiskCandidateMatch: true },
+              );
+              return { resumed: false, reason: "session_invalidated", state: this.publicState(), session: this.getSessionSnapshot() };
             }
             if (
               verified.authenticated !== true ||
               verified.sessionId !== candidate.sessionId ||
               verified.coreId !== candidate.coreId
             ) {
-              await this.handleSessionInvalidated("登录已失效，请重新登录", {
-                origin: candidate.origin,
-                coreId: candidate.coreId,
-                sessionId: candidate.sessionId,
-                loginGeneration: candidateGen,
-                tokenVersion: candidateVer,
-              });
-              return { resumed: false, reason: "session_invalidated", state: this.publicState(), session: this.getSessionSnapshot() };
+              this.log("warn", `resume_active outcome=session_verify_failed reason=incomplete_identity_fields gen=${candidateGen} ver=${candidateVer} durationMs=${durationMs}`);
+              return { resumed: false, reason: "session_verify_failed", state: this.publicState(), session: this.getSessionSnapshot() };
             }
           } catch (error) {
+            const errInfo = errorStatusAndType(error);
+            const durationMs = Math.max(0, this.nowFn() - resumeStartedAt);
             if (rotatedOrChanged()) {
               // Stale candidate 401 MUST NEVER invalidate a newer rotated session (S2.16)!
               return { resumed: false, reason: "rotated_concurrently", state: this.publicState(), session: this.getSessionSnapshot() };
             }
             if (isLoginHttpRejected(error)) {
-              await this.handleSessionInvalidated("登录已失效，请重新登录", {
-                origin: candidate.origin,
-                coreId: candidate.coreId,
-                sessionId: candidate.sessionId,
-                loginGeneration: candidateGen,
-                tokenVersion: candidateVer,
-              });
+              this.log("warn", `resume_active outcome=session_invalidated status=${errInfo.status ?? 401} type=${errInfo.type} gen=${candidateGen} ver=${candidateVer} durationMs=${durationMs}`);
+              await this.handleSessionInvalidated(
+                "登录已失效，请重新登录",
+                {
+                  origin: candidate.origin,
+                  coreId: candidate.coreId,
+                  sessionId: candidate.sessionId,
+                  loginGeneration: candidateGen,
+                  tokenVersion: candidateVer,
+                },
+                { allowDiskCandidateMatch: true },
+              );
               return { resumed: false, reason: "session_invalidated", state: this.publicState(), session: this.getSessionSnapshot() };
             }
+            this.log("warn", `resume_active outcome=session_verify_failed status=${errInfo.status ?? "none"} type=${errInfo.type} gen=${candidateGen} ver=${candidateVer} durationMs=${durationMs}`);
             return { resumed: false, reason: "session_verify_failed", state: this.publicState(), session: this.getSessionSnapshot() };
           }
 
@@ -5692,6 +5973,10 @@ export class NexBotDesktopDaemon {
           this.pendingLedgerVersionSync = null;
           this.sessionState = "active";
           this.sessionInvalidReason = "";
+          this.log(
+            "info",
+            `resume_active outcome=resumed gen=${candidateGen} ver=${candidateVer} seq=${resume.ledger.commandSeq} durationMs=${Math.max(0, this.nowFn() - resumeStartedAt)}`,
+          );
           this.broadcastSessionChanged();
           this.enqueueConnect();
           return { resumed: true, state: this.publicState(), session: this.getSessionSnapshot() };
@@ -6243,7 +6528,7 @@ async function runCli(): Promise<void> {
     autoRelaunch,
     cleanupOnly,
     agentEnvPromise,
-    log: (level, msg) => process.stderr.write(`[${level}] ${msg}\n`),
+    log: (level, msg) => process.stderr.write(`${new Date().toISOString()} [${level}] ${msg}\n`),
     onExit: (code) => process.exit(code),
   });
 
@@ -6255,6 +6540,9 @@ async function runCli(): Promise<void> {
   });
 
   const started = await daemon.start();
+  process.stderr.write(
+    `${new Date().toISOString()} [info] [desktop-daemon] daemon_started mode=${started.mode} desiredState=${started.ledger.desiredState} seq=${started.ledger.commandSeq}\n`,
+  );
   if (started.mode === "cleanup_only") {
     process.exit(started.verified ? 0 : 1);
   }

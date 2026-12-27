@@ -10,7 +10,7 @@ import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
 import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
 import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, defaultUserAppearance, parseAppearance, parseUserAppearance, storedUserAppearance, type UserAvatarPreference } from "../../shared/personal-appearance.ts";
-import { defaultNicknameFromIdentity, looksLikeEmail, NICKNAME_MONTHLY_LIMIT, NICKNAME_WINDOW_MS, nicknameLimitErrorMessage, parseNicknameInput, type UserNicknameQuota, type UserProfile } from "../../shared/user-profile.ts";
+import { defaultNicknameFromIdentity, looksLikeEmail, NICKNAME_MONTHLY_LIMIT, NICKNAME_WINDOW_MS, nicknameLimitErrorMessage, parseNicknameInput, sanitizeSuggestedNickname, type UserNicknameQuota, type UserProfile } from "../../shared/user-profile.ts";
 import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
@@ -44,6 +44,8 @@ import { matterProjectSchema, matterSchema } from "./matter-schema.ts";
 import { memorySharesSchema } from "./memory-shares-schema.ts";
 import { documentChunksSchema } from "./document-chunks-schema.ts";
 import { applyDocumentAccessMigration, documentAccessMigrationSql } from "./document-access.ts";
+
+const NICKNAME_ONBOARDING_PREF = "user.nickname.onboarding";
 
 export type Row = Record<string, string | number | null>;
 export class NicknameRateLimitError extends Error {
@@ -1916,6 +1918,42 @@ CREATE TABLE personal_connector_deliveries (
     const resetAt = used >= NICKNAME_MONTHLY_LIMIT ? Number(rows[0].changed_at) + NICKNAME_WINDOW_MS : null;
     return { used, limit: NICKNAME_MONTHLY_LIMIT, remaining, resetAt, window: "month" };
   }
+  markNicknameOnboardingPending(suggestedNickname = "", userId = this.owner) {
+    return this.transaction(() => {
+      if (userId !== this.owner) return;
+      const row = this.get("SELECT nickname FROM users WHERE id=?", userId);
+      if (!row) return;
+      const hasCustom = typeof row.nickname === "string" && row.nickname.trim().length > 0;
+      if (hasCustom) return;
+      const cleanSuggested = sanitizeSuggestedNickname(suggestedNickname);
+      const value = cleanSuggested ? { pending: true, suggestedNickname: cleanSuggested } : { pending: true };
+      this.run(
+        `INSERT INTO user_preferences(key,value_json,updated_at) VALUES(?,?,?)
+         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,version=version+1,updated_at=excluded.updated_at`,
+        NICKNAME_ONBOARDING_PREF,
+        JSON.stringify(value),
+        now(),
+      );
+    });
+  }
+  nicknameOnboardingState(userId = this.owner): { pending: boolean; suggestedNickname?: string } {
+    if (userId !== this.owner) return { pending: false };
+    const row = this.get("SELECT nickname FROM users WHERE id=?", userId);
+    const hasCustom = typeof row?.nickname === "string" && row.nickname.trim().length > 0;
+    if (hasCustom) return { pending: false };
+    const pref = this.get("SELECT value_json FROM user_preferences WHERE key=?", NICKNAME_ONBOARDING_PREF);
+    if (!pref?.value_json) return { pending: false };
+    try {
+      const parsed = JSON.parse(String(pref.value_json)) as { pending?: unknown; suggestedNickname?: unknown };
+      if (parsed?.pending !== true) return { pending: false };
+      const suggestedNickname = sanitizeSuggestedNickname(
+        typeof parsed.suggestedNickname === "string" ? parsed.suggestedNickname : undefined,
+      );
+      return suggestedNickname ? { pending: true, suggestedNickname } : { pending: true };
+    } catch {
+      return { pending: false };
+    }
+  }
   userProfile(userId = this.owner, at = now()): UserProfile {
     const row = this.get("SELECT display_name, nickname, email, version FROM users WHERE id=?", userId);
     const custom = typeof row?.nickname === "string" && row.nickname.trim() ? row.nickname.trim() : "";
@@ -1923,11 +1961,14 @@ CREATE TABLE personal_connector_deliveries (
       displayName: typeof row?.display_name === "string" ? row.display_name : undefined,
       email: typeof row?.email === "string" ? row.email : undefined,
     });
+    const onboarding = userId === this.owner && !custom ? this.nicknameOnboardingState(userId) : { pending: false };
     return {
       nickname,
       isCustom: Boolean(custom),
       version: Number(row?.version ?? 1),
       quota: this.userNicknameQuota(userId, at),
+      needsNickname: onboarding.pending,
+      ...(onboarding.pending && onboarding.suggestedNickname ? { suggestedNickname: onboarding.suggestedNickname } : {}),
     };
   }
   syncUpstreamUserIdentity(input: { displayName?: string; email?: string }, userId = this.owner) {
@@ -1961,6 +2002,25 @@ CREATE TABLE personal_connector_deliveries (
     return this.transaction(() => {
       const row = this.get("SELECT id, display_name, nickname, email, version FROM users WHERE id=?", userId);
       if (!row) throw new Error("用户不存在");
+      const onboarding = userId === this.owner ? this.nicknameOnboardingState(userId) : { pending: false };
+      if (onboarding.pending) {
+        this.run("UPDATE users SET nickname=?, display_name=?, version=version+1 WHERE id=?", nickname, nickname, userId);
+        this.run(
+          `INSERT INTO user_preferences(key,value_json,updated_at) VALUES(?,?,?)
+           ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,version=version+1,updated_at=excluded.updated_at`,
+          NICKNAME_ONBOARDING_PREF,
+          JSON.stringify({ pending: false }),
+          at,
+        );
+        const updated = this.userProfile(userId, at);
+        this.audit("user.nickname.update", "user", userId, {
+          version: updated.version,
+          used: updated.quota.used,
+          limit: updated.quota.limit,
+          onboarding: true,
+        });
+        return updated;
+      }
       const current = this.userProfile(userId, at);
       if (nickname === current.nickname) {
         return current;

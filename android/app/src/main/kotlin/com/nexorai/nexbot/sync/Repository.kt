@@ -9,6 +9,8 @@ import com.nexorai.nexbot.core.CoreClient
 import com.nexorai.nexbot.core.CoreException
 import com.nexorai.nexbot.core.CoreOrigin
 import com.nexorai.nexbot.core.CoreState
+import com.nexorai.nexbot.core.EmailContinueResult
+import com.nexorai.nexbot.core.EmailRegisterResult
 import com.nexorai.nexbot.core.IdentityInfo
 import com.nexorai.nexbot.core.LiveFrame
 import com.nexorai.nexbot.core.LoginResult
@@ -44,6 +46,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -147,8 +150,9 @@ class Repository(
         val sms: SmsCode? = null,
         /** The provider (`google`, `apple`) of a browser login waiting for its result. */
         val browserLogin: String? = null,
-        /** Only the verified provider is public. The binding token stays in memory here. */
+        /** Only the verified provider and its masked display label are public. The binding token stays in memory here. */
         val choiceProvider: String? = null,
+        val choiceDisplay: String? = null,
     ) {
         val selectedBot: BotRow? get() = bots.firstOrNull { it.id == selectedBotId }
 
@@ -409,18 +413,119 @@ class Repository(
         enterReady(core)
     }
 
-    // The form owns these cancellable requests. They never enter the login/session or device flow.
+    // Validates the Core address before any email auth request.
     private fun registrationClient(originInput: String): CoreClient = when (val parsed = CoreOrigin.parse(originInput)) {
         is CoreOrigin.Result.Invalid -> throw CoreException(0, parsed.reason)
         is CoreOrigin.Result.Valid -> clientFactory(parsed.origin)
     }
 
-    suspend fun requestRegistrationCode(originInput: String, email: String, invite: String?) =
-        registrationClient(originInput).requestRegistrationCode(email, invite)
+    suspend fun continueEmail(originInput: String, email: String): EmailContinueResult =
+        registrationClient(originInput).continueEmail(email.trim())
 
+    suspend fun requestRegistrationCode(originInput: String, email: String) =
+        registrationClient(originInput).requestRegistrationCode(email.trim())
+
+    /**
+     * Registers an email account with auto-login enabled. The network call and
+     * [finishLogin] run on [scope] so entering [Phase.Ready] and disposing the
+     * login UI never interrupts session persistence or live stream startup.
+     */
     suspend fun registerEmail(
-        originInput: String, displayName: String, email: String, code: String, password: String, invite: String?,
-    ) = registrationClient(originInput).registerEmail(displayName, email, code, password, invite)
+        originInput: String,
+        email: String,
+        code: String,
+        password: String,
+        passwordConfirm: String,
+    ): EmailRegisterResult {
+        registrationClient(originInput)
+        val trimmed = email.trim()
+        val job = scope.async<Result<EmailRegisterResult>> {
+            var acquired = false
+            while (true) {
+                val current = _state.value
+                if (current.busy || pendingChoice != null || current.browserLogin != null) {
+                    break
+                }
+                if (_state.compareAndSet(current, current.copy(busy = true, error = null))) {
+                    acquired = true
+                    break
+                }
+            }
+            if (!acquired) return@async Result.failure(CoreException(0, "当前有正在进行的登录操作，请稍候"))
+            try {
+                val prepared = try {
+                    prepare(originInput, "password", "后端不支持密码登录")
+                } catch (failure: IllegalStateException) {
+                    throw CoreException(0, failure.message ?: "无法连接 Core，请检查地址与网络")
+                }
+                val result = prepared.core.registerEmail(
+                    email = trimmed,
+                    code = code,
+                    password = password,
+                    passwordConfirm = passwordConfirm,
+                    name = deviceName(),
+                    clientInstanceId = store.clientInstanceId(),
+                )
+                when (result) {
+                    is EmailRegisterResult.SignedIn -> {
+                        if (result.session.coreId != prepared.identity.coreId) {
+                            throw CoreException(0, "Core 身份在登录期间发生变化")
+                        }
+                        try {
+                            finishLogin(prepared, trimmed, result.session)
+                            Result.success(result)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            // Core already created the account (201 registered); never route back
+                            // to the registration form where a retry would collide with the new account.
+                            val hasPendingCleanup = synchronized(cleanupLock) {
+                                failedCleanupSpec != null || pendingCleanupJob?.isActive == true
+                            } || failure.message == CLEANUP_TIMEOUT_ERROR || runCatching {
+                                withContext(persistDispatcher) {
+                                    synchronized(persistenceLock) { store.loadPendingCleanupNamespaces().isNotEmpty() }
+                                }
+                            }.getOrDefault(false)
+                            val reason = failure.message?.trim().orEmpty()
+                            val message = if (hasPendingCleanup) {
+                                "账号已创建，清理上一账号本地数据后请输入密码登录"
+                            } else {
+                                "账号已创建，本地登录未完成，请输入密码登录"
+                            }
+                            _state.update {
+                                it.copy(
+                                    busy = false,
+                                    hasPendingCleanupRetry = hasPendingCleanup || it.hasPendingCleanupRetry,
+                                    error = if (hasPendingCleanup) reason.ifEmpty { CLEANUP_TIMEOUT_ERROR } else null,
+                                )
+                            }
+                            Result.success(
+                                EmailRegisterResult.LocalLoginFailed(
+                                    message = message,
+                                    needsCleanupRetry = hasPendingCleanup,
+                                ),
+                            )
+                        }
+                    }
+                    EmailRegisterResult.AutoLoginFailed -> {
+                        _state.update { it.copy(busy = false, error = null) }
+                        Result.success(result)
+                    }
+                    is EmailRegisterResult.LocalLoginFailed -> {
+                        _state.update { it.copy(busy = false, error = null) }
+                        Result.success(result)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                _state.update { it.copy(busy = false) }
+                throw cancelled
+            } catch (failure: Exception) {
+                _state.update { it.copy(busy = false) }
+                Result.failure(failure)
+            }
+        }
+        return job.await().getOrThrow()
+    }
 
     fun resetAuthForm(clearSms: Boolean) {
         if (_state.value.busy || pendingChoice != null || _state.value.browserLogin != null) return
@@ -462,7 +567,9 @@ class Repository(
             } catch (_: Exception) {
                 return@launch
             }
-            _state.update { it.copy(loginMethods = methods, loginMethodsFor = originInput) }
+            if (methodsOrigin == originInput) {
+                _state.update { it.copy(loginMethods = methods, loginMethodsFor = originInput) }
+            }
         }
     }
 
@@ -629,8 +736,16 @@ class Repository(
                 }
                 val pending = PendingChoice(prepared, account, result)
                 pendingChoice = pending
+                val display = if (provider == "phone") maskVerifiedPhone(pending.account) else null
                 _state.update {
-                    it.copy(busy = false, sms = null, browserLogin = null, notice = null, choiceProvider = provider)
+                    it.copy(
+                        busy = false,
+                        sms = null,
+                        browserLogin = null,
+                        notice = null,
+                        choiceProvider = provider,
+                        choiceDisplay = display,
+                    )
                 }
                 choiceExpiry = scope.launch {
                     delay(result.expiresAt - clock())
@@ -680,7 +795,7 @@ class Repository(
 
     private fun clearChoice(error: String?) {
         dropChoice()
-        _state.update { it.copy(choiceProvider = null, busy = false, error = error) }
+        _state.update { it.copy(choiceProvider = null, choiceDisplay = null, busy = false, error = error) }
     }
 
     /** The one ending of every sign-in method: keep the session and open the workspace. */
@@ -745,6 +860,7 @@ class Repository(
                         sms = null,
                         browserLogin = null,
                         choiceProvider = null,
+                        choiceDisplay = null,
                     )
                 }
             }
@@ -2005,6 +2121,11 @@ class Repository(
     fun close() {
         bootstrapJob?.cancel()
         bootstrapJob = null
+        methodsJob?.cancel()
+        methodsJob = null
+        browserJob?.cancel()
+        browserJob = null
+        dropChoice()
         stopLive()
     }
 
@@ -2927,6 +3048,18 @@ class Repository(
         /** Consecutive 429 / 5xx poll failures tolerated before failing browser sign-in. */
         const val BROWSER_POLL_MAX_429 = 3
         const val BROWSER_POLL_MAX_5XX = 5
+
+        private val CHINA_PHONE_PREFIX = Regex("^\\+86\\s*")
+
+        internal fun maskVerifiedPhone(raw: String): String? {
+            val digits = raw.trim().replaceFirst(CHINA_PHONE_PREFIX, "").filter { it in '0'..'9' }
+            if (digits.isEmpty()) return null
+            return if (digits.length >= 7) {
+                "+86 ${digits.take(3)}****${digits.takeLast(4)}"
+            } else {
+                "+86 $digits"
+            }
+        }
     }
 }
 

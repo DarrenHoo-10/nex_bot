@@ -220,211 +220,1226 @@ final class AuthTests: XCTestCase {
     func testLoginModeDefaultsToEmailAndDegradesToAvailableCapabilities() {
         for flow in [LoginMethods.AppleFlow.native, .browser] {
             let all = LoginMethods(["sms", "password", "browser:google", "browser:apple", "apple"], appleFlow: flow)
-            XCTAssertEqual(all.formModes, [.password, .phone], "email is left/default and phone is right")
+            XCTAssertEqual(all.availableMethods, [.email, .phone, .google, .apple], "fixed dropdown order")
+            XCTAssertTrue(all.showsMethodSelector)
             XCTAssertTrue(all.hasPrimaryForm)
             XCTAssertTrue(all.hasExternalSignIn)
-            XCTAssertEqual(LoginMode.current(nil, all), .password)
-            XCTAssertEqual(LoginMode.current(.password, all), .password)
+            XCTAssertEqual(LoginMode.current(nil, all), .email)
+            XCTAssertEqual(LoginMode.current(.email, all), .email)
             XCTAssertEqual(LoginMode.current(.phone, all), .phone)
+            XCTAssertEqual(LoginMode.current(.google, all), .google)
+            XCTAssertEqual(LoginMode.current(.apple, all), .apple)
+
+            let defaultNoSMS = LoginMethods(["password", "browser:google", "browser:apple", "apple"], appleFlow: flow)
+            XCTAssertEqual(defaultNoSMS.availableMethods, [.email, .google, .apple])
+            XCTAssertTrue(defaultNoSMS.showsMethodSelector)
+            XCTAssertEqual(LoginMode.current(.phone, defaultNoSMS), .email)
         }
 
         let passwordOnly = LoginMethods(["password"])
-        XCTAssertEqual(passwordOnly.formModes, [.password])
+        XCTAssertEqual(passwordOnly.availableMethods, [.email])
+        XCTAssertFalse(passwordOnly.showsMethodSelector)
         XCTAssertTrue(passwordOnly.hasPrimaryForm)
         XCTAssertFalse(passwordOnly.hasExternalSignIn)
-        XCTAssertEqual(LoginMode.current(nil, passwordOnly), .password)
-        XCTAssertEqual(LoginMode.current(.phone, passwordOnly), .password)
+        XCTAssertEqual(LoginMode.current(nil, passwordOnly), .email)
+        XCTAssertEqual(LoginMode.current(.phone, passwordOnly), .email)
 
         let smsOnly = LoginMethods(["sms"])
-        XCTAssertEqual(smsOnly.formModes, [.phone])
+        XCTAssertEqual(smsOnly.availableMethods, [.phone])
+        XCTAssertFalse(smsOnly.showsMethodSelector)
         XCTAssertTrue(smsOnly.hasPrimaryForm)
         XCTAssertFalse(smsOnly.hasExternalSignIn)
         XCTAssertEqual(LoginMode.current(nil, smsOnly), .phone)
-        XCTAssertEqual(LoginMode.current(.password, smsOnly), .phone)
+        XCTAssertEqual(LoginMode.current(.email, smsOnly), .phone)
 
         let googleOnly = LoginMethods(["browser:google"])
-        XCTAssertEqual(googleOnly.formModes, [])
+        XCTAssertEqual(googleOnly.availableMethods, [.google])
+        XCTAssertFalse(googleOnly.showsMethodSelector)
         XCTAssertFalse(googleOnly.hasPrimaryForm)
         XCTAssertTrue(googleOnly.hasExternalSignIn)
-        XCTAssertNil(LoginMode.current(nil, googleOnly))
-        XCTAssertNil(LoginMode.current(.password, googleOnly))
-        XCTAssertNil(LoginMode.current(.phone, googleOnly))
+        XCTAssertEqual(LoginMode.current(nil, googleOnly), .google)
+        XCTAssertEqual(LoginMode.current(.email, googleOnly), .google)
 
         let nativeAppleOnly = LoginMethods(["apple"], appleFlow: .native)
-        XCTAssertFalse(nativeAppleOnly.hasPrimaryForm)
-        XCTAssertTrue(nativeAppleOnly.hasExternalSignIn)
-        XCTAssertNil(LoginMode.current(nil, nativeAppleOnly))
+        XCTAssertEqual(nativeAppleOnly.availableMethods, [.apple])
+        XCTAssertFalse(nativeAppleOnly.showsMethodSelector)
+        XCTAssertEqual(LoginMode.current(nil, nativeAppleOnly), .apple)
 
         let browserAppleOnly = LoginMethods(["browser:apple"], appleFlow: .browser)
-        XCTAssertFalse(browserAppleOnly.hasPrimaryForm)
-        XCTAssertTrue(browserAppleOnly.hasExternalSignIn)
-        XCTAssertNil(LoginMode.current(nil, browserAppleOnly))
+        XCTAssertEqual(browserAppleOnly.availableMethods, [.apple])
+        XCTAssertFalse(browserAppleOnly.showsMethodSelector)
+        XCTAssertEqual(LoginMode.current(nil, browserAppleOnly), .apple)
 
         let unsupportedOnly = LoginMethods(["one-time-code"])
-        XCTAssertEqual(unsupportedOnly.formModes, [.password])
-        XCTAssertEqual(LoginMode.current(nil, unsupportedOnly), .password)
+        XCTAssertEqual(unsupportedOnly.availableMethods, [.email])
+        XCTAssertFalse(unsupportedOnly.showsMethodSelector)
+        XCTAssertEqual(LoginMode.current(nil, unsupportedOnly), .email)
     }
 
-    @MainActor func testRegistrationPostsOnlyEmailThenCreatesWithoutLogin() async throws {
-        let core = StubCore(), store = InMemoryCredentialStore()
+    @MainActor func testContinueEmailRoutesLoginAndRegisterAndValidatesEmail() async throws {
+        let core = StubCore()
         core.handle { request in
-            request.path == "/api/auth/register/code"
-                ? .json(["status": "accepted"], status: 202)
-                : .json(["status": "registered"], status: 201)
+            switch request.path {
+            case "/api/client/identity":
+                return .json(self.identityJSON())
+            case "/api/auth/email/continue":
+                let email = request.json["email"] as? String ?? ""
+                if email == "old@example.com" {
+                    return .json(["status": "login", "email": email])
+                }
+                return .json(["status": "register", "email": email, "resendAfterSeconds": 60])
+            default:
+                return .json(["ok": true])
+            }
         }
-        let model = appModel(core, store: store)
+        let model = appModel(core)
         await model.start()
-        model.beginRegistration()
+
+        let invalid = await model.continueEmail("not-an-email")
+        XCTAssertNil(invalid)
+        XCTAssertEqual(model.phase, .loggedOut(error: "请输入有效的邮箱地址"))
+        XCTAssertTrue(core.recorded("/api/auth/email/continue").isEmpty)
+
+        let loginOutcome = await model.continueEmail("  OLD@Example.com ")
+        XCTAssertEqual(loginOutcome, .login(email: "old@example.com"))
+        XCTAssertEqual(model.emailLoginAddress, "old@example.com")
+        XCTAssertNil(model.registration)
+        XCTAssertEqual(model.phase, .loggedOut(error: nil))
+
+        model.cancelEmailStep()
+        XCTAssertNil(model.emailLoginAddress)
+
+        let regOutcome = await model.continueEmail("  NEW@Example.com ")
+        XCTAssertEqual(regOutcome, .register(email: "new@example.com", resendAfterSeconds: 60))
+        XCTAssertNil(model.emailLoginAddress)
         let draft = try XCTUnwrap(model.registration)
-        draft.displayName = "  小明  "
-        draft.email = "  test@example.com "
-        draft.password = "  password  "
-        draft.invite = "ignored"
-        var prefill: String?
-        let send = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
-        XCTAssertNil(model.performRegistration(.sendCode) { _ in XCTFail() })
-        await send.value
+        XCTAssertEqual(draft.email, "new@example.com")
         let deadline = try XCTUnwrap(draft.resendAt)
         XCTAssertEqual(draft.resendWait(at: deadline.addingTimeInterval(-59.5)), 60)
         XCTAssertEqual(draft.resendWait(at: deadline), 0)
-        XCTAssertNil(model.performRegistration(.sendCode) { _ in XCTFail() })
-        draft.code = "012345"
-        let create = try XCTUnwrap(model.performRegistration(.createAccount) { prefill = $0 })
-        XCTAssertNil(model.performRegistration(.createAccount) { _ in XCTFail() })
-        await create.value
-        XCTAssertEqual(prefill, "test@example.com")
-        XCTAssertNil(model.registration)
-        XCTAssertEqual(draft.password, ""); XCTAssertEqual(draft.code, ""); XCTAssertEqual(draft.invite, "")
-        XCTAssertEqual(model.phase, .loggedOut(error: nil))
-        XCTAssertNil(model.credential); XCTAssertNil(try store.load())
-        let requests = core.recorded()
-        XCTAssertEqual(requests.map(\.path), ["/api/auth/register/code", "/api/auth/register"])
-        for request in requests {
-            XCTAssertEqual(request.method, "POST"); XCTAssertTrue(request.query.isEmpty)
-            XCTAssertTrue(request.headers.keys.allSatisfy { !["authorization", "cookie"].contains($0.lowercased()) })
-        }
-        XCTAssertEqual(requests.first?.json as? [String: String], ["email": "test@example.com"])
-        XCTAssertEqual(requests.last?.json as? [String: String],
-                       ["email": "test@example.com", "displayName": "小明", "code": "012345", "password": "  password  "])
     }
 
-    @MainActor func testRegistrationRequiresBothInviteStatusAndCode() async throws {
-        let core = StubCore()
-        let model = appModel(core)
-        await model.start()
-        model.beginRegistration()
-        let draft = try XCTUnwrap(model.registration)
-        draft.email = "test@example.com"
-        draft.displayName = "小明"; draft.password = "password"; draft.code = "123456"
-        for (status, text) in [(409, "该邮箱已注册"), (401, "验证码错误或已过期"), (429, "请稍后重试")] {
-            core.handle { _ in .json(["error": text, "code": status == 409 ? "conflict" : "invite_required"], status: status) }
-            let attempt = try XCTUnwrap(model.performRegistration(.createAccount) { _ in XCTFail() })
-            await attempt.value
-            XCTAssertEqual(draft.error, text)
-            XCTAssertFalse(draft.requiresInvite)
-            XCTAssertEqual(model.phase, .loggedOut(error: nil))
+    @MainActor func testEmailRegistrationValidatesPasswordConfirmResendsCodeAndAutoLogsIn() async throws {
+        let core = StubCore(), store = InMemoryCredentialStore()
+        core.handle { request in
+            switch request.path {
+            case "/api/client/identity":
+                return .json(self.identityJSON())
+            case "/api/auth/email/continue":
+                return .json(["status": "register", "email": "new@example.com", "resendAfterSeconds": 0])
+            case "/api/auth/register/code":
+                return .json(["status": "accepted"], status: 202)
+            case "/api/auth/register":
+                return .json([
+                    "status": "registered",
+                    "token": "REG-TOKEN",
+                    "sessionId": "reg-sess",
+                    "expiresAt": 1_760_000_000_000,
+                    "coreId": coreID,
+                    "needsNickname": true,
+                ], status: 201)
+            case "/api/auth/status":
+                return .json([
+                    "authenticated": true,
+                    "account": [
+                        "displayName": "new",
+                        "needsNickname": true,
+                        "suggestedNickname": "小新",
+                    ],
+                ])
+            case "/api/user/nickname":
+                return .json([
+                    "nickname": request.json["nickname"] as? String ?? "",
+                    "isCustom": true,
+                    "version": 1,
+                    "needsNickname": false,
+                    "quota": ["used": 0, "limit": 3, "remaining": 3, "window": "month"],
+                ])
+            case "/api/state":
+                return .json(stateJSON())
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
         }
-        core.handle { _ in .json(["code": "invite_required"], status: 409) }
-        let refused = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
-        await refused.value
-        XCTAssertTrue(draft.requiresInvite)
-        XCTAssertNil(core.recorded().last?.json["invite"])
-        XCTAssertNil(model.performRegistration(.sendCode) { _ in XCTFail() })
-        draft.invite = "  ABC  "
-        core.handle { _ in .json(["status": "accepted"], status: 202) }
-        let sent = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
-        await sent.value
-        XCTAssertEqual(core.recorded().last?.json["invite"] as? String, "ABC")
-        draft.code = "654321"
-        core.handle { _ in .json(["status": "registered"], status: 201) }
-        let create = try XCTUnwrap(model.performRegistration(.createAccount) { _ in })
+        let model = appModel(core, store: store)
+        await model.start()
+        _ = await model.continueEmail("new@example.com")
+        let draft = try XCTUnwrap(model.registration)
+
+        // Resend code posts only email (no invite).
+        let send = try XCTUnwrap(model.performRegistration(.sendCode))
+        XCTAssertNil(model.performRegistration(.sendCode))
+        await send.value
+        XCTAssertEqual(core.recorded("/api/auth/register/code").last?.json as? [String: String], ["email": "new@example.com"])
+        XCTAssertNotNil(draft.resendAt)
+        XCTAssertNil(model.performRegistration(.sendCode))
+
+        // Local validations: 6-digit code, >= 8 chars, <= 128 UTF-8 bytes, password confirmation match.
+        draft.code = "123"
+        draft.password = "password1"
+        draft.passwordConfirm = "password1"
+        XCTAssertNil(model.performRegistration(.createAccount))
+        XCTAssertEqual(draft.error, "请输入 6 位邮箱验证码")
+
+        draft.code = "012345"
+        draft.password = "short"
+        draft.passwordConfirm = "short"
+        XCTAssertNil(model.performRegistration(.createAccount))
+        XCTAssertEqual(draft.error, "密码至少 8 个字符")
+
+        draft.password = String(repeating: "a", count: 129)
+        draft.passwordConfirm = draft.password
+        XCTAssertNil(model.performRegistration(.createAccount))
+        XCTAssertEqual(draft.error, "密码过长，请缩短后重试")
+
+        draft.password = "password123"
+        draft.passwordConfirm = "password456"
+        XCTAssertNil(model.performRegistration(.createAccount))
+        XCTAssertEqual(draft.error, "两次输入的密码不一致")
+
+        draft.passwordConfirm = "password123"
+        let create = try XCTUnwrap(model.performRegistration(.createAccount))
+        XCTAssertNil(model.performRegistration(.createAccount))
         await create.value
-        XCTAssertEqual(core.recorded().last?.json["invite"] as? String, "ABC")
+
         XCTAssertNil(model.registration)
+        XCTAssertEqual(draft.password, ""); XCTAssertEqual(draft.passwordConfirm, ""); XCTAssertEqual(draft.code, "")
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertTrue(model.needsNickname)
+        XCTAssertEqual(model.credential?.token, "REG-TOKEN")
+        XCTAssertEqual(try store.load()?.token, "REG-TOKEN")
+
+        let registerRequest = try XCTUnwrap(core.recorded("/api/auth/register").last)
+        XCTAssertEqual(registerRequest.json["email"] as? String, "new@example.com")
+        XCTAssertEqual(registerRequest.json["code"] as? String, "012345")
+        XCTAssertEqual(registerRequest.json["password"] as? String, "password123")
+        XCTAssertEqual(registerRequest.json["passwordConfirm"] as? String, "password123")
+        XCTAssertEqual(registerRequest.json["autoLogin"] as? Bool, true)
+        XCTAssertEqual(registerRequest.json["name"] as? String, "Test iPhone")
+        XCTAssertNil(registerRequest.json["displayName"])
+        XCTAssertNil(registerRequest.json["invite"])
+
+        // Step 4: complete onboarding nickname clears needsNickname without consuming monthly quota.
+        let profile = try await model.completeOnboardingNickname("  林舟  ")
+        XCTAssertEqual(profile.nickname, "林舟")
+        XCTAssertEqual(profile.needsNickname, false)
+        XCTAssertFalse(model.needsNickname)
+        XCTAssertNil(model.suggestedNickname)
+        XCTAssertEqual(core.recorded("/api/user/nickname").last?.json["nickname"] as? String, "林舟")
+
+        await model.logout()
+        XCTAssertFalse(model.needsNickname)
+        XCTAssertNil(model.suggestedNickname)
+    }
+
+    @MainActor func testEmailRegistrationAutoLoginFailedFallsBackToPasswordStep() async throws {
+        let core = StubCore(), store = InMemoryCredentialStore()
+        core.handle { request in
+            switch request.path {
+            case "/api/client/identity":
+                return .json(self.identityJSON())
+            case "/api/auth/email/continue":
+                return .json(["status": "register", "email": "fallback@example.com", "resendAfterSeconds": 60])
+            case "/api/auth/register":
+                return .json(["status": "registered", "autoLoginFailed": true], status: 201)
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let model = appModel(core, store: store)
+        await model.start()
+        _ = await model.continueEmail("fallback@example.com")
+        let draft = try XCTUnwrap(model.registration)
+        draft.code = "123456"
+        draft.password = "password123"
+        draft.passwordConfirm = "password123"
+
+        let create = try XCTUnwrap(model.performRegistration(.createAccount))
+        await create.value
+
+        XCTAssertNil(model.registration)
+        XCTAssertEqual(model.emailLoginAddress, "fallback@example.com")
+        XCTAssertEqual(model.phase, .loggedOut(error: "账号已创建，请输入密码登录"))
+        XCTAssertNil(model.credential)
+        XCTAssertNil(try store.load())
     }
 
     @MainActor func testRegistrationRejectsUnexpectedResponseAndUnsafeOrigin() async throws {
         let core = StubCore()
+        core.handle { request in
+            switch request.path {
+            case "/api/client/identity":
+                return .json(self.identityJSON())
+            case "/api/auth/email/continue":
+                return .json(["status": "register", "email": "test@example.com", "resendAfterSeconds": 0])
+            default:
+                return .json(["status": "accepted"], status: 200)
+            }
+        }
         let model = appModel(core)
         await model.start()
-        model.beginRegistration()
+        _ = await model.continueEmail("test@example.com")
         let draft = try XCTUnwrap(model.registration)
-        draft.email = "test@example.com"
         for (status, reply) in [(200, "accepted"), (202, "registered")] {
             core.handle { _ in .json(["status": reply], status: status) }
-            let send = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+            let send = try XCTUnwrap(model.performRegistration(.sendCode))
             await send.value
             XCTAssertNil(draft.resendAt); XCTAssertNotNil(draft.error)
         }
         model.origin = "http://public.example.org"
-        model.beginRegistration()
-        let next = try XCTUnwrap(model.registration)
-        next.email = "test@example.com"
-        let invalid = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
-        await invalid.value
-        XCTAssertEqual(next.error, "请填写 HTTPS 或私有网络 HTTP 的 Core 根地址")
+        let invalid = await model.continueEmail("test@example.com")
+        XCTAssertNil(invalid)
+        XCTAssertEqual(model.phase, .loggedOut(error: "请填写 HTTPS 或私有网络 HTTP 的 Core 根地址"))
     }
 
-    @MainActor func testRegistrationAndSMSHaveIndependentDraftsAndDeadlines() async throws {
-        let core = methodsCore()
-        let model = appModel(core)
-        await model.start()
-        await model.loadLoginMethods()
-        model.beginRegistration()
-        let draft = try XCTUnwrap(model.registration)
-        draft.email = "test@example.com"; draft.displayName = "小明"; draft.password = "password"
-        let sent = await model.sendSMSCode(phone: "13800138000")
-        XCTAssertTrue(sent)
-        let sms = try XCTUnwrap(model.smsLogin)
-        core.handle { _ in .json(["status": "accepted"], status: 202) }
-        let send = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
-        await send.value
-        XCTAssertEqual(model.smsLogin, sms)
-        XCTAssertNotNil(draft.resendAt); XCTAssertEqual(draft.displayName, "小明")
-        draft.code = "123456"
-        let rejected = try XCTUnwrap(model.performRegistration(.createAccount) { _ in XCTFail() })
-        await rejected.value
-        XCTAssertNotNil(draft.error)
-        XCTAssertTrue(model.registration === draft)
-        model.cancelRegistration()
-        XCTAssertNil(model.smsLogin); XCTAssertNil(draft.resendAt)
-    }
-
-    @MainActor func testRegistrationResetsOnEmailChangeBackAndCoreChange() async throws {
+    @MainActor func testRegistrationResetsOnCancelAndCoreChange() async throws {
         let core = StubCore()
+        let gate = AsyncStream<Void>.makeStream()
+        core.handle { request in
+            switch request.path {
+            case "/api/client/identity":
+                return .json(self.identityJSON())
+            case "/api/auth/email/continue":
+                return .json(["status": "register", "email": "test@example.com", "resendAfterSeconds": 0])
+            case "/api/auth/register":
+                var reply = StubResponse.json(["status": "registered", "autoLoginFailed": true], status: 201)
+                reply.release = gate.stream
+                return reply
+            case "/api/auth/register/code":
+                return .json(["status": "accepted"], status: 202)
+            default:
+                return .json(["ok": true])
+            }
+        }
         let model = appModel(core)
         await model.start()
-        model.beginRegistration()
+        _ = await model.continueEmail("test@example.com")
         let draft = try XCTUnwrap(model.registration)
-        draft.email = "test@example.com"
-        core.handle { _ in .json(["status": "accepted"], status: 202) }
-        let sent = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
-        await sent.value
         draft.code = "123456"
-        draft.email = "new@example.com"
-        XCTAssertNil(draft.resendAt); XCTAssertEqual(draft.code, "")
-        let gate = AsyncStream<Void>.makeStream()
-        core.handle { _ in
-            var reply = StubResponse.json(["status": "registered"], status: 201)
-            reply.release = gate.stream
-            return reply
-        }
-        draft.displayName = "小明"; draft.password = "password"; draft.code = "123456"
-        let create = try XCTUnwrap(model.performRegistration(.createAccount) { _ in XCTFail() })
+        draft.password = "password123"
+        draft.passwordConfirm = "password123"
+
+        let create = try XCTUnwrap(model.performRegistration(.createAccount))
         await eventually { !core.recorded("/api/auth/register").isEmpty }
-        model.cancelRegistration()
-        model.beginRegistration()
-        let next = try XCTUnwrap(model.registration)
-        next.email = "next@example.com"
+        model.cancelEmailStep()
         gate.continuation.finish()
         await create.value
-        XCTAssertTrue(model.registration === next)
-        XCTAssertEqual(draft.password, ""); XCTAssertEqual(draft.code, "")
-        let pending = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        XCTAssertNil(model.registration)
+        XCTAssertNil(model.emailLoginAddress)
+        XCTAssertEqual(draft.password, ""); XCTAssertEqual(draft.passwordConfirm, ""); XCTAssertEqual(draft.code, "")
+
+        _ = await model.continueEmail("test@example.com")
+        let next = try XCTUnwrap(model.registration)
+        let pending = try XCTUnwrap(model.performRegistration(.sendCode))
         model.origin = StubCore().origin.string
         await pending.value
         XCTAssertNil(model.registration); XCTAssertNil(next.resendAt); XCTAssertNil(next.error)
-        XCTAssertEqual(next.email, "")
+    }
+
+    @MainActor func testAccountStatusNeedsNicknameSyncsAfterOAuthRegisterAndClearsOnLogout() async throws {
+        let core = StubCore()
+        core.handle { [unowned core] r in
+            switch r.path {
+            case "/api/client/identity": return .json(self.identityJSON(methods: AuthTests.allMethods))
+            case "/api/auth/start":
+                return .json(["transactionId": "t2", "bindingToken": "b2", "stepId": "s2", "challenge": "apple_id_token", "nonce": "n1", "expiresAt": 9_999_999_999_999])
+            case "/api/auth/respond":
+                return core.recorded("/api/auth/respond").count == 1
+                    ? AuthTests.choice("apple")
+                    : .json(AuthTests.session)
+            case "/api/auth/status":
+                return .json([
+                    "authenticated": true,
+                    "account": [
+                        "displayName": "Apple User",
+                        "needsNickname": true,
+                        "suggestedNickname": "  Alex  ",
+                    ],
+                ])
+            case "/api/state": return .json(stateJSON())
+            case "/api/events": return .text("")
+            default: return .json(["ok": true])
+            }
+        }
+        let model = appModel(core)
+        await model.start()
+        await model.loginWithApple { _ in AppleIDCredential(identityToken: "id", authorizationCode: nil) }
+        XCTAssertEqual(model.accountChoice?.provider, .apple)
+        try await model.completeAccountChoice(.register)
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertTrue(model.needsNickname)
+        XCTAssertEqual(model.suggestedNickname, "Alex")
+
+        await model.logout()
+        XCTAssertFalse(model.needsNickname)
+        XCTAssertNil(model.suggestedNickname)
+    }
+
+    @MainActor func testDelayedStateSnapshotDoesNotRevertCompletedOnboardingNickname() async throws {
+        let core = StubCore()
+        let stateGate = AsyncStream<Void>.makeStream()
+        core.handle { request in
+            switch request.path {
+            case "/api/client/identity":
+                return .json(self.identityJSON())
+            case "/api/auth/email/continue":
+                return .json(["status": "register", "email": "race@example.com", "resendAfterSeconds": 60])
+            case "/api/auth/register":
+                return .json([
+                    "status": "registered",
+                    "token": "RACE-TOKEN",
+                    "sessionId": "race-sess",
+                    "expiresAt": 9_999_999_999_999,
+                    "coreId": coreID,
+                    "needsNickname": true,
+                ], status: 201)
+            case "/api/auth/status":
+                return .json([
+                    "authenticated": true,
+                    "account": ["displayName": "race", "needsNickname": true],
+                ])
+            case "/api/user/nickname":
+                return .json([
+                    "nickname": "林舟",
+                    "isCustom": true,
+                    "version": 1,
+                    "needsNickname": false,
+                    "quota": ["used": 0, "limit": 3, "remaining": 3, "window": "month"],
+                ])
+            case "/api/state":
+                var json = stateJSON()
+                json["userProfile"] = [
+                    "nickname": "race",
+                    "isCustom": false,
+                    "version": 0,
+                    "needsNickname": true,
+                    "quota": ["used": 0, "limit": 3, "remaining": 3, "window": "month"],
+                ]
+                var reply = StubResponse.json(json)
+                reply.release = stateGate.stream
+                return reply
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = InMemoryCredentialStore()
+        let model = appModel(core, store: store)
+        await model.start()
+        _ = await model.continueEmail("race@example.com")
+        let draft = try XCTUnwrap(model.registration)
+        draft.code = "123456"; draft.password = "password123"; draft.passwordConfirm = "password123"
+        let create = try XCTUnwrap(model.performRegistration(.createAccount))
+        await create.value
+        XCTAssertTrue(model.needsNickname)
+
+        // Wait until the pre-mutation `/api/state` request is in flight.
+        await eventually { !core.recorded("/api/state").isEmpty }
+
+        // Complete onboarding while the stale `/api/state` (needsNickname=true, version=0) is still pending.
+        let updated = try await model.completeOnboardingNickname("林舟")
+        XCTAssertEqual(updated.nickname, "林舟")
+        XCTAssertFalse(model.needsNickname)
+        XCTAssertEqual(try store.load()?.needsNickname, false)
+
+        // Release the delayed stale snapshot and verify it cannot regress `needsNickname` or `userProfile`.
+        stateGate.continuation.finish()
+        await eventually { model.workspace?.state != nil }
+        XCTAssertFalse(model.needsNickname)
+        XCTAssertEqual(model.workspace?.state?.userProfile?.nickname, "林舟")
+        XCTAssertEqual(model.workspace?.state?.userProfile?.needsNickname, false)
+        XCTAssertEqual(model.workspace?.account?.displayName, "林舟")
+        await model.logout()
+    }
+
+    @MainActor func testLateOnboardingCompletionFromWorkspaceADoesNotDismissWorkspaceB() async throws {
+        let coreA = StubCore()
+        let nicknameGateA = AsyncStream<Void>.makeStream()
+        coreA.handle { r in
+            switch r.path {
+            case "/api/session":
+                return .json(["authenticated": true, "coreId": "core-A", "sessionId": "sess-A", "expiresAt": 9_999_999_999_000])
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "A", "needsNickname": true, "suggestedNickname": "建议A"]])
+            case "/api/user/nickname":
+                var reply = StubResponse.json([
+                    "nickname": "完成A",
+                    "isCustom": true,
+                    "version": 1,
+                    "needsNickname": false,
+                    "quota": ["used": 0, "limit": 3, "remaining": 3, "window": "month"],
+                ])
+                reply.release = nicknameGateA.stream
+                return reply
+            case "/api/state":
+                return .json(stateJSON(sync: syncJSON(cursor: 10, core: "core-A"), bots: ["bot-A"]))
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let coreB = StubCore()
+        coreB.handle { r in
+            switch r.path {
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "B", "needsNickname": true, "suggestedNickname": "建议B"]])
+            case "/api/state":
+                return .json(stateJSON(sync: syncJSON(cursor: 20, core: "core-B"), bots: ["bot-B"]))
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let credA = StoredCredential(
+            origin: coreA.origin.string, name: "Mac", token: "TOK-A", coreId: "core-A", sessionId: "sess-A",
+            expiresAt: 9_999_999_999_000, loginGeneration: 1, tokenVersion: 1, needsNickname: true, suggestedNickname: "建议A"
+        )
+        let credB = StoredCredential(
+            origin: coreB.origin.string, name: "Mac", token: "TOK-B", coreId: "core-B", sessionId: "sess-B",
+            expiresAt: 9_999_999_999_000, loginGeneration: 2, tokenVersion: 1, needsNickname: true, suggestedNickname: "建议B"
+        )
+        let store = InMemoryCredentialStore(credA)
+        let model = AppModel(
+            options: LaunchOptions(profile: "test-nick-switch", origin: nil, fixture: true, autoRelaunch: false),
+            store: store,
+            session: coreA.session,
+            deviceName: "Mac",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        await model.start()
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertTrue(model.needsNickname)
+        let keyA = try XCTUnwrap(model.activeSessionKey)
+
+        let submitA = Task { @MainActor in
+            try await model.completeOnboardingNickname("完成A")
+        }
+        await eventually { !coreA.recorded("/api/user/nickname").isEmpty }
+
+        // Switch to Workspace B while Workspace A's `/api/user/nickname` is still in flight.
+        XCTAssertTrue(model.applyAuthoritativeSession(credB))
+        let wsB = try XCTUnwrap(model.workspace)
+        let keyB = try XCTUnwrap(model.activeSessionKey)
+        XCTAssertNotEqual(keyA, keyB, "activeSessionKey must change across account switches to reset onboarding view state")
+        XCTAssertTrue(model.needsNickname)
+        XCTAssertEqual(model.suggestedNickname, "建议B")
+
+        nicknameGateA.continuation.finish()
+        _ = try await submitA.value
+
+        XCTAssertTrue(model.workspace === wsB)
+        XCTAssertTrue(model.needsNickname, "late completion for workspace A must not close workspace B onboarding")
+        XCTAssertEqual(model.suggestedNickname, "建议B")
+        await model.logout()
+    }
+
+    @MainActor func testPersistedNeedsNicknameSurvivesOfflineColdStartAndGatesUnknownStatus() async throws {
+        // 1. Register persists `needsNickname = true`; cold restart while offline immediately stays on onboarding.
+        let registerCore = StubCore()
+        registerCore.handle { request in
+            switch request.path {
+            case "/api/client/identity": return .json(self.identityJSON())
+            case "/api/auth/email/continue": return .json(["status": "register", "email": "persist@example.com", "resendAfterSeconds": 60])
+            case "/api/auth/register":
+                return .json([
+                    "status": "registered",
+                    "token": "PERSIST-TOKEN",
+                    "sessionId": "persist-sess",
+                    "expiresAt": 9_999_999_999_999,
+                    "coreId": coreID,
+                    "needsNickname": true,
+                    "suggestedNickname": "小存",
+                ], status: 201)
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "persist", "needsNickname": true, "suggestedNickname": "小存"]])
+            case "/api/state": return .json(stateJSON())
+            case "/api/events": return .text("")
+            default: return .json(["ok": true])
+            }
+        }
+        let store = InMemoryCredentialStore()
+        let firstLaunch = appModel(registerCore, store: store)
+        await firstLaunch.start()
+        _ = await firstLaunch.continueEmail("persist@example.com")
+        let draft = try XCTUnwrap(firstLaunch.registration)
+        draft.code = "123456"; draft.password = "password123"; draft.passwordConfirm = "password123"
+        let create = try XCTUnwrap(firstLaunch.performRegistration(.createAccount))
+        await create.value
+        XCTAssertEqual(try store.load()?.needsNickname, true)
+        XCTAssertEqual(try store.load()?.suggestedNickname, "小存")
+        firstLaunch.workspace?.stop()
+
+        // Relaunch on iOS (`resumesFromSavedLogin = true`) while offline (all requests fail 503).
+        let offlineCore = StubCore()
+        offlineCore.handle { _ in .json(["error": "offline"], status: 503) }
+        var offlineCred = try XCTUnwrap(store.load())
+        offlineCred.origin = offlineCore.origin.string
+        try store.save(offlineCred)
+        let offlineLaunch = AppModel(
+            options: LaunchOptions(),
+            store: store,
+            session: offlineCore.session,
+            deviceName: "Test iPhone",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        offlineLaunch.resumesFromSavedLogin = true
+        await offlineLaunch.start()
+        XCTAssertEqual(offlineLaunch.phase, .connected)
+        XCTAssertTrue(offlineLaunch.needsNickname)
+        XCTAssertFalse(offlineLaunch.isResolvingNicknameStatus)
+        XCTAssertEqual(offlineLaunch.suggestedNickname, "小存")
+        offlineLaunch.workspace?.stop()
+
+        // 2. Legacy credential (`needsNickname == nil`) with slow `/api/auth/status` blocks workspace until resolved.
+        let slowCore = StubCore()
+        let statusGate = AsyncStream<Void>.makeStream()
+        slowCore.handle { request in
+            switch request.path {
+            case "/api/auth/status":
+                var reply = StubResponse.json([
+                    "authenticated": true,
+                    "account": ["displayName": "legacy", "needsNickname": true, "suggestedNickname": "迟到昵称"],
+                ])
+                reply.release = statusGate.stream
+                return reply
+            case "/api/state": return .json(stateJSON())
+            case "/api/events": return .text("")
+            default: return .json(["ok": true])
+            }
+        }
+        let legacyStore = InMemoryCredentialStore(
+            StoredCredential(origin: slowCore.origin.string, name: "Test iPhone", token: "LEGACY", coreId: coreID, sessionId: "legacy-sess", expiresAt: 9_999_999_999_999)
+        )
+        let slowLaunch = AppModel(
+            options: LaunchOptions(),
+            store: legacyStore,
+            session: slowCore.session,
+            deviceName: "Test iPhone",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        slowLaunch.resumesFromSavedLogin = true
+        await slowLaunch.start()
+        XCTAssertEqual(slowLaunch.phase, .connected)
+        XCTAssertTrue(slowLaunch.isResolvingNicknameStatus, "unknown status must block workspace before auth/status resolves")
+        XCTAssertFalse(slowLaunch.needsNickname)
+
+        statusGate.continuation.finish()
+        await eventually { !slowLaunch.isResolvingNicknameStatus }
+        XCTAssertTrue(slowLaunch.needsNickname)
+        XCTAssertEqual(slowLaunch.suggestedNickname, "迟到昵称")
+        await eventually { (try? legacyStore.load()?.needsNickname) == true }
+        await slowLaunch.logout()
+    }
+
+    @MainActor func testNicknameLengthUsesUnicodeScalarsAndClampsOnCharacterBoundaries() async throws {
+        let seventeenWaves = String(repeating: "👋🏽", count: 17)
+        XCTAssertEqual(seventeenWaves.count, 17)
+        XCTAssertEqual(AppModel.nicknameScalarCount(seventeenWaves), 34)
+        let clamped = AppModel.clampNickname(seventeenWaves)
+        XCTAssertEqual(clamped, String(repeating: "👋🏽", count: 16))
+        XCTAssertEqual(AppModel.nicknameScalarCount(clamped), 32)
+        XCTAssertEqual(clamped.count, 16)
+
+        let core = loginCore()
+        let model = appModel(core)
+        await model.start()
+        await model.login(account: "a@example.com", password: "secret")
+        do {
+            _ = try await model.completeOnboardingNickname(seventeenWaves)
+            XCTFail("Expected > 32 Unicode scalar nickname to fail validation")
+        } catch let error as CoreError {
+            XCTAssertEqual(error.message, "昵称不能超过 32 个字符")
+        }
+        XCTAssertTrue(core.recorded("/api/user/nickname").isEmpty)
+        await model.logout()
+    }
+
+    @MainActor func testLegacyNilNeedsNicknameDual503SurfacesRecoverableErrorAndRecovers() async throws {
+        // 1. Legacy credential (needsNickname == nil) starts offline with both /api/auth/status and /api/state returning 503.
+        //    Then network recovers with an older Core returning userProfile WITHOUT needsNickname: reload must still re-run /api/auth/status.
+        let core = StubCore()
+        core.handle { request in
+            switch request.path {
+            case "/api/auth/status", "/api/state":
+                return .json(["error": "temporarily unavailable"], status: 503)
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = InMemoryCredentialStore(
+            StoredCredential(origin: core.origin.string, name: "Test iPhone", token: "LEGACY", coreId: coreID, sessionId: "legacy-503", expiresAt: 9_999_999_999_999)
+        )
+        let model = AppModel(
+            options: LaunchOptions(),
+            store: store,
+            session: core.session,
+            deviceName: "Test iPhone",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        model.resumesFromSavedLogin = true
+        await model.start()
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertTrue(model.isResolvingNicknameStatus)
+        await eventually { model.nicknameStatusError != nil }
+        XCTAssertTrue(model.isResolvingNicknameStatus, "workspace remains gated while onboarding status failed")
+
+        // Network recovers; /api/state delivers userProfile without needsNickname (populating workspace.account),
+        // yet WorkspaceStore must still re-run /api/auth/status because accountStatusResolved is still false.
+        core.handle { request in
+            switch request.path {
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "legacy-user"]])
+            case "/api/state":
+                var json = stateJSON()
+                json["userProfile"] = [
+                    "nickname": "legacy-user",
+                    "isCustom": true,
+                    "version": 1,
+                    "quota": ["used": 0, "limit": 3, "remaining": 3, "window": "month"],
+                ]
+                return .json(json)
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        _ = await model.workspace?.refresh()
+        await eventually { !model.isResolvingNicknameStatus }
+        XCTAssertEqual(model.nicknameRequirement, .satisfied)
+        XCTAssertNil(model.nicknameStatusError)
+        XCTAssertFalse(model.needsNickname)
+        await eventually { (try? store.load()?.needsNickname) == false }
+        await model.logout()
+
+        // 2. Explicit retryNicknameStatus recovers from 503 to required onboarding.
+        let retryCore = StubCore()
+        retryCore.handle { request in
+            switch request.path {
+            case "/api/auth/status", "/api/state":
+                return .json(["error": "offline"], status: 503)
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let retryStore = InMemoryCredentialStore(
+            StoredCredential(origin: retryCore.origin.string, name: "Test iPhone", token: "RETRY", coreId: coreID, sessionId: "retry-503", expiresAt: 9_999_999_999_999)
+        )
+        let retryModel = AppModel(
+            options: LaunchOptions(),
+            store: retryStore,
+            session: retryCore.session,
+            deviceName: "Test iPhone",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        retryModel.resumesFromSavedLogin = true
+        await retryModel.start()
+        await eventually { retryModel.nicknameStatusError != nil }
+
+        retryCore.handle { request in
+            switch request.path {
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "new", "needsNickname": true, "suggestedNickname": "恢复昵称"]])
+            case "/api/state":
+                return .json(stateJSON())
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        await retryModel.retryNicknameStatus()
+        XCTAssertTrue(retryModel.needsNickname)
+        XCTAssertNil(retryModel.nicknameStatusError)
+        XCTAssertEqual(retryModel.suggestedNickname, "恢复昵称")
+        await eventually { (try? retryStore.load()?.needsNickname) == true }
+        await retryModel.logout()
+    }
+
+    @MainActor func testMacColdStartDaemonSessionPreservesDiskNeedsNickname() async throws {
+        let core = StubCore()
+        core.handle { r in
+            switch r.path {
+            case "/api/session":
+                return .json(["authenticated": true, "coreId": coreID, "sessionId": "sess-mac", "expiresAt": 9_999_999_999_000])
+            case "/api/state":
+                return .json(stateJSON())
+            case "/api/events":
+                return .text("")
+            default:
+                // Leave `/api/auth/status` unauthenticated/minimal so disk merge alone must supply onboarding state.
+                return .json(["ok": true])
+            }
+        }
+        let diskCred = StoredCredential(
+            origin: core.origin.string,
+            name: "Mac",
+            token: "OLD-V1",
+            coreId: coreID,
+            sessionId: "sess-mac",
+            expiresAt: 9_999_999_999_000,
+            loginGeneration: 1,
+            tokenVersion: 1,
+            needsNickname: true,
+            suggestedNickname: "冷启昵称"
+        )
+        let daemonLiveCred = StoredCredential(
+            origin: core.origin.string,
+            name: "Mac",
+            token: "NEW-V2",
+            coreId: coreID,
+            sessionId: "sess-mac",
+            expiresAt: 9_999_999_999_000,
+            loginGeneration: 1,
+            tokenVersion: 2
+        )
+        let store = InMemoryCredentialStore(diskCred)
+        let model = AppModel(
+            options: LaunchOptions(profile: "test-mac-cold", origin: nil, fixture: true, autoRelaunch: false),
+            store: store,
+            session: core.session,
+            deviceName: "Mac",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        model.externalSessionAuthority = true
+        model.onBootstrapExternalSession = { daemonLiveCred }
+
+        await model.start()
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(model.credential?.token, "NEW-V2")
+        XCTAssertEqual(model.credential?.tokenVersion, 2)
+        XCTAssertTrue(model.needsNickname, "cold-start Daemon snapshot without nickname fields must preserve disk needsNickname=true")
+        XCTAssertEqual(model.suggestedNickname, "冷启昵称")
+        XCTAssertEqual(try store.load()?.token, "NEW-V2")
+        XCTAssertEqual(try store.load()?.needsNickname, true)
+        XCTAssertEqual(try store.load()?.suggestedNickname, "冷启昵称")
+        await model.logout()
+    }
+
+    func testPersistOnboardingStateInvalidatesStaleDeferredWriteback() async throws {
+        final class LockableStore: CredentialStore, @unchecked Sendable {
+            private let lock = NSLock()
+            var locked = false
+            var stored: StoredCredential?
+            init(_ initial: StoredCredential?) { stored = initial }
+            func load() throws -> StoredCredential? { lock.withLock { stored } }
+            func loadSilent() -> KeychainReadOutcome<StoredCredential> {
+                lock.withLock {
+                    if locked { return .temporarilyUnavailable(status: errSecInteractionNotAllowed) }
+                    if let stored { return .found(stored) }
+                    return .notFound
+                }
+            }
+            func save(_ credential: StoredCredential) throws {
+                try lock.withLock {
+                    if locked { throw KeychainError(status: errSecInteractionNotAllowed) }
+                    stored = credential
+                }
+            }
+            func delete() throws { lock.withLock { stored = nil } }
+        }
+
+        let core = StubCore()
+        let base = StoredCredential(
+            origin: core.origin.string,
+            name: "Mac",
+            token: "TOK-1",
+            coreId: coreID,
+            sessionId: "sess-defer",
+            expiresAt: 9_999_999_999_000,
+            loginGeneration: 1,
+            tokenVersion: 1
+        )
+        let store = LockableStore(base)
+        let svc = LoginService(store: store, session: core.session)
+        _ = await svc.bootstrap(deviceName: "Mac")
+
+        // 1. Keychain locked: queue `needsNickname = true`.
+        store.locked = true
+        await svc.persistOnboardingState(for: base, needsNickname: true, suggestedNickname: "待填")
+
+        // 2. Keychain unlocks and onboarding completes (`needsNickname = false`) BEFORE flushDeferredWriteback runs.
+        store.locked = false
+        await svc.persistOnboardingState(for: base, needsNickname: false, suggestedNickname: nil)
+        XCTAssertEqual(try store.load()?.needsNickname, false)
+
+        // 3. Stale deferred writeback must be cleared and MUST NOT write `needsNickname = true` back.
+        let flushedAfterSave = await svc.flushDeferredWriteback()
+        XCTAssertFalse(flushedAfterSave)
+        XCTAssertEqual(try store.load()?.needsNickname, false)
+
+        // 4. If locked through both transitions, flush must write the latest `current` state (`false`), not stale `true`.
+        store.locked = true
+        await svc.persistOnboardingState(for: base, needsNickname: true, suggestedNickname: "待填2")
+        await svc.persistOnboardingState(for: base, needsNickname: false, suggestedNickname: nil)
+        store.locked = false
+        let flushedLatest = await svc.flushDeferredWriteback()
+        XCTAssertTrue(flushedLatest)
+        XCTAssertEqual(try store.load()?.needsNickname, false)
+        XCTAssertNil(try store.load()?.suggestedNickname)
+    }
+
+    @MainActor func testOnboardingAndStatusErrorLogoutCompletesDelayedRequestsWhenCallerCancelled() async throws {
+        // 1. Logout from Step 4 onboarding (`needsNickname == true`) completes delayed push unregister & `/api/auth/logout`
+        //    even if the caller's Task is cancelled immediately (simulating SwiftUI view teardown).
+        let pushGate1 = AsyncStream<Void>.makeStream()
+        let logoutGate1 = AsyncStream<Void>.makeStream()
+        let core1 = StubCore()
+        core1.handle { r in
+            switch r.path {
+            case "/api/session":
+                return .json(["authenticated": true, "coreId": coreID, "sessionId": "sess-onboard-logout", "expiresAt": 9_999_999_999_000])
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "u", "needsNickname": true, "suggestedNickname": "小退"]])
+            case "/api/state":
+                var json = stateJSON()
+                json["apnsTopic"] = "cn.nexorai.nexbot"
+                return .json(json)
+            case "/api/client/push/unregister":
+                var reply = StubResponse.json(["ok": true])
+                reply.release = pushGate1.stream
+                return reply
+            case "/api/auth/logout":
+                var reply = StubResponse.json(["ok": true])
+                reply.release = logoutGate1.stream
+                return reply
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store1 = InMemoryCredentialStore(
+            StoredCredential(
+                origin: core1.origin.string,
+                name: "Test Device",
+                token: "TOK-ONBOARD-LOGOUT",
+                coreId: coreID,
+                sessionId: "sess-onboard-logout",
+                expiresAt: 9_999_999_999_000,
+                needsNickname: true,
+                suggestedNickname: "小退"
+            )
+        )
+        let model1 = appModel(core1, store: store1)
+        await model1.start()
+        XCTAssertTrue(model1.needsNickname)
+        await eventually { model1.workspace?.state != nil }
+        let keyBeforeLogout1 = try XCTUnwrap(model1.activeSessionKey)
+
+        let caller1 = Task { @MainActor in await model1.logout() }
+        await eventually { model1.isLoggingOut }
+        XCTAssertEqual(model1.activeSessionKey, keyBeforeLogout1, "activeSessionKey stays stable while logout is in flight")
+        caller1.cancel()
+
+        #if os(iOS)
+        await eventually { !core1.recorded("/api/client/push/unregister").isEmpty }
+        pushGate1.continuation.finish()
+        #else
+        pushGate1.continuation.finish()
+        #endif
+
+        await eventually { !core1.recorded("/api/auth/logout").isEmpty }
+        XCTAssertEqual(core1.recorded("/api/auth/logout").first?.headers["Authorization"], "Bearer TOK-ONBOARD-LOGOUT")
+        logoutGate1.continuation.finish()
+
+        await caller1.value
+        XCTAssertEqual(model1.phase, .loggedOut(error: nil))
+        XCTAssertFalse(model1.isLoggingOut)
+        XCTAssertNil(model1.activeSessionKey)
+        XCTAssertNil(try store1.load())
+
+        // 2. Logout from unknown-status error gate (`isResolvingNicknameStatus && nicknameStatusError != nil`)
+        //    also completes delayed push unregister & `/api/auth/logout` when caller Task is cancelled.
+        let pushGate2 = AsyncStream<Void>.makeStream()
+        let logoutGate2 = AsyncStream<Void>.makeStream()
+        let core2 = StubCore()
+        core2.handle { r in
+            switch r.path {
+            case "/api/auth/status":
+                return .json(["error": "temporarily unavailable"], status: 503)
+            case "/api/state":
+                var json = stateJSON()
+                json["apnsTopic"] = "cn.nexorai.nexbot"
+                return .json(json)
+            case "/api/client/push/unregister":
+                var reply = StubResponse.json(["ok": true])
+                reply.release = pushGate2.stream
+                return reply
+            case "/api/auth/logout":
+                var reply = StubResponse.json(["ok": true])
+                reply.release = logoutGate2.stream
+                return reply
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store2 = InMemoryCredentialStore(
+            StoredCredential(
+                origin: core2.origin.string,
+                name: "Test Device",
+                token: "TOK-STATUS-ERR-LOGOUT",
+                coreId: coreID,
+                sessionId: "sess-status-err-logout",
+                expiresAt: 9_999_999_999_000
+            )
+        )
+        let model2 = appModel(core2, store: store2)
+        model2.resumesFromSavedLogin = true
+        await model2.start()
+        await eventually { model2.nicknameStatusError != nil && model2.workspace?.state != nil }
+        XCTAssertTrue(model2.isResolvingNicknameStatus)
+
+        let caller2 = Task { @MainActor in await model2.logout() }
+        await eventually { model2.isLoggingOut }
+        caller2.cancel()
+
+        #if os(iOS)
+        await eventually { !core2.recorded("/api/client/push/unregister").isEmpty }
+        pushGate2.continuation.finish()
+        #else
+        pushGate2.continuation.finish()
+        #endif
+
+        await eventually { !core2.recorded("/api/auth/logout").isEmpty }
+        XCTAssertEqual(core2.recorded("/api/auth/logout").first?.headers["Authorization"], "Bearer TOK-STATUS-ERR-LOGOUT")
+        logoutGate2.continuation.finish()
+
+        await caller2.value
+        XCTAssertEqual(model2.phase, .loggedOut(error: nil))
+        XCTAssertNil(model2.nicknameStatusError)
+        XCTAssertNil(model2.activeSessionKey)
+        XCTAssertNil(try store2.load())
+    }
+
+    @MainActor func testConcurrentAuthoritativeSessionDuringLogoutFiltersStaleAndAdoptsNewerSession() async throws {
+        let logoutGateA = AsyncStream<Void>.makeStream()
+        let coreA = StubCore()
+        coreA.handle { r in
+            switch r.path {
+            case "/api/session":
+                return .json(["authenticated": true, "coreId": "core-A", "sessionId": "sess-A", "expiresAt": 9_999_999_999_000])
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "A", "needsNickname": true, "suggestedNickname": "旧A"]])
+            case "/api/auth/logout":
+                var reply = StubResponse.json(["ok": true])
+                reply.release = logoutGateA.stream
+                return reply
+            case "/api/state":
+                return .json(stateJSON(sync: syncJSON(cursor: 10, core: "core-A"), bots: ["bot-A"]))
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let coreB = StubCore()
+        coreB.handle { r in
+            switch r.path {
+            case "/api/auth/status":
+                return .json(["authenticated": true, "account": ["displayName": "B", "needsNickname": true, "suggestedNickname": "新B"]])
+            case "/api/state":
+                return .json(stateJSON(sync: syncJSON(cursor: 20, core: "core-B"), bots: ["bot-B"]))
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+
+        let credA = StoredCredential(
+            origin: coreA.origin.string,
+            name: "Mac",
+            token: "TOK-A",
+            coreId: "core-A",
+            sessionId: "sess-A",
+            expiresAt: 9_999_999_999_000,
+            loginGeneration: 1,
+            tokenVersion: 1,
+            needsNickname: true,
+            suggestedNickname: "旧A"
+        )
+        let credB = StoredCredential(
+            origin: coreB.origin.string,
+            name: "Mac",
+            token: "TOK-B",
+            coreId: "core-B",
+            sessionId: "sess-B",
+            expiresAt: 9_999_999_999_000,
+            loginGeneration: 2,
+            tokenVersion: 1,
+            needsNickname: true,
+            suggestedNickname: "新B"
+        )
+        let store = InMemoryCredentialStore(credA)
+        let model = AppModel(
+            options: LaunchOptions(profile: "test-logout-takeover", origin: nil, fixture: true, autoRelaunch: false),
+            store: store,
+            session: coreA.session,
+            deviceName: "Mac",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        model.externalSessionAuthority = true
+        await model.start()
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(model.credential?.sessionId, "sess-A")
+
+        let logoutCall = Task { @MainActor in await model.logout() }
+        await eventually { !coreA.recorded("/api/auth/logout").isEmpty }
+        XCTAssertTrue(model.isLoggingOut)
+
+        // Late snapshot of the outgoing session A must be rejected while A is logging out.
+        XCTAssertFalse(model.applyAuthoritativeSession(credA))
+        XCTAssertTrue(model.isLoggingOut)
+
+        // A strictly newer session B supersedes the in-flight logout and mounts a fresh workspace immediately.
+        XCTAssertTrue(model.applyAuthoritativeSession(credB))
+        let wsB = try XCTUnwrap(model.workspace)
+        let expectedKeyB = "\(coreB.origin.string)|core-B|sess-B"
+        XCTAssertFalse(model.isLoggingOut)
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(model.credential?.sessionId, "sess-B")
+        XCTAssertEqual(model.activeSessionKey, expectedKeyB)
+        XCTAssertTrue(model.needsNickname)
+        XCTAssertEqual(model.suggestedNickname, "新B")
+        await eventually { (try? store.load()?.sessionId) == "sess-B" }
+
+        // Release A's delayed `/api/auth/logout`: must NOT forget B's credential or corrupt B's workspace/phase!
+        logoutGateA.continuation.finish()
+        await logoutCall.value
+
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertTrue(model.workspace === wsB)
+        XCTAssertEqual(model.credential?.sessionId, "sess-B")
+        XCTAssertEqual(model.activeSessionKey, expectedKeyB)
+        XCTAssertTrue(model.needsNickname)
+        XCTAssertEqual(model.suggestedNickname, "新B")
+        XCTAssertEqual(try store.load()?.sessionId, "sess-B")
+        await model.logout()
+    }
+
+    @MainActor func testMacLockedColdStartDaemonSnapshotPreservesDiskNeedsNicknameAfterUnlockFlush() async throws {
+        final class LockableStore: CredentialStore, @unchecked Sendable {
+            private let lock = NSLock()
+            var locked: Bool
+            var stored: StoredCredential?
+            init(_ initial: StoredCredential?, locked: Bool) {
+                self.stored = initial
+                self.locked = locked
+            }
+            func load() throws -> StoredCredential? { lock.withLock { stored } }
+            func loadSilent() -> KeychainReadOutcome<StoredCredential> {
+                lock.withLock {
+                    if locked { return .temporarilyUnavailable(status: errSecInteractionNotAllowed) }
+                    if let stored { return .found(stored) }
+                    return .notFound
+                }
+            }
+            func save(_ credential: StoredCredential) throws {
+                try lock.withLock {
+                    if locked { throw KeychainError(status: errSecInteractionNotAllowed) }
+                    stored = credential
+                }
+            }
+            func delete() throws { lock.withLock { stored = nil } }
+        }
+
+        let core = StubCore()
+        core.handle { r in
+            switch r.path {
+            case "/api/session":
+                return .json(["authenticated": true, "coreId": coreID, "sessionId": "sess-mac-locked", "expiresAt": 9_999_999_999_000])
+            case "/api/auth/status":
+                return .json(["error": "offline"], status: 503)
+            case "/api/state":
+                var json = stateJSON()
+                json["userProfile"] = [
+                    "nickname": "mac",
+                    "isCustom": false,
+                    "version": 0,
+                    "needsNickname": true,
+                    "quota": ["used": 0, "limit": 3, "remaining": 3, "window": "month"],
+                ]
+                return .json(json)
+            case "/api/events":
+                return .text("")
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let diskCred = StoredCredential(
+            origin: core.origin.string,
+            name: "Mac",
+            token: "OLD-LOCKED-V1",
+            coreId: coreID,
+            sessionId: "sess-mac-locked",
+            expiresAt: 9_999_999_999_000,
+            loginGeneration: 1,
+            tokenVersion: 1,
+            needsNickname: true,
+            suggestedNickname: "锁屏保留昵称"
+        )
+        let daemonCred = StoredCredential(
+            origin: core.origin.string,
+            name: "Mac",
+            token: "NEW-DAEMON-V2",
+            coreId: coreID,
+            sessionId: "sess-mac-locked",
+            expiresAt: 9_999_999_999_000,
+            loginGeneration: 1,
+            tokenVersion: 2
+        )
+        let store = LockableStore(diskCred, locked: true)
+        let model = AppModel(
+            options: LaunchOptions(profile: "test-mac-locked-cold", origin: nil, fixture: true, autoRelaunch: false),
+            store: store,
+            session: core.session,
+            deviceName: "Mac",
+            timing: SyncTiming(debounce: 0.01, fallbackInterval: 100, backoff: Backoff(initial: 0.01, maximum: 0.01))
+        )
+        model.externalSessionAuthority = true
+        model.onBootstrapExternalSession = { daemonCred }
+
+        await model.start()
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(model.credential?.token, "NEW-DAEMON-V2")
+        XCTAssertEqual(model.credential?.tokenVersion, 2)
+        // `/api/state` returns `userProfile.needsNickname = true` (without `suggestedNickname`) while Keychain is still locked,
+        // transitioning the model to `.required` with `suggestedNickname == nil`.
+        await eventually { model.nicknameRequirement == .required }
+        // Let the locked `persistOnboardingState(needsNickname: true, suggestedNickname: nil)` enqueue before unlock.
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(model.needsNickname)
+        XCTAssertNil(model.suggestedNickname)
+        // Disk still retains the old token while Keychain is locked.
+        XCTAssertEqual(try store.load()?.token, "OLD-LOCKED-V1")
+
+        // Unlock Keychain before `/api/auth/status` has succeeded and flush deferred writeback.
+        store.locked = false
+        await model.flushDeferredCredentialWriteback()
+
+        // Disk and model (even though already `.required`) must now have the new Daemon token + version
+        // AND independently backfill disk's `suggestedNickname` instead of overwriting it with nil!
+        let saved = try XCTUnwrap(try store.load())
+        XCTAssertEqual(saved.token, "NEW-DAEMON-V2")
+        XCTAssertEqual(saved.tokenVersion, 2)
+        XCTAssertEqual(saved.needsNickname, true)
+        XCTAssertEqual(saved.suggestedNickname, "锁屏保留昵称")
+        XCTAssertTrue(model.needsNickname)
+        XCTAssertEqual(model.suggestedNickname, "锁屏保留昵称")
+        XCTAssertFalse(model.isResolvingNicknameStatus)
+        await model.logout()
     }
 
     func testAppleThroughTheBrowserNeedsBrowserApple() async throws {
@@ -547,6 +1562,9 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: "https://self.example.com").absoluteString, "https://self.example.com/privacy.html")
         XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: "http://127.0.0.1:8799"), CoreOrigin.defaultPrivacyPolicyURL)
         XCTAssertEqual(CoreOrigin.privacyPolicyURL(for: ""), CoreOrigin.defaultPrivacyPolicyURL)
+        XCTAssertEqual(CoreOrigin.termsOfServiceURL(for: "https://self.example.com").absoluteString, "https://self.example.com/terms.html")
+        XCTAssertEqual(CoreOrigin.termsOfServiceURL(for: "http://127.0.0.1:8799"), CoreOrigin.defaultTermsOfServiceURL)
+        XCTAssertEqual(CoreOrigin.termsOfServiceURL(for: ""), CoreOrigin.defaultTermsOfServiceURL)
     }
 
     @MainActor func testAppModelAppleLoginAndCancel() async throws {

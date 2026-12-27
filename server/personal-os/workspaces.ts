@@ -23,7 +23,8 @@ type App = Awaited<ReturnType<typeof createPersonalApp>>;
 export async function createWorkspaceService(options: AppOptions) {
   if (options.identity === false) throw new Error("账号工作区必须启用 NexorAI 登录");
   const dictationGlobalLimit: DictationConcurrencyLimit = { active: 0, max: 8 };
-  const primary = await createPersonalApp({ ...options, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
+  const phoneLoginEnabled = options.phoneLoginEnabled ?? (process.env.NEXBOT_ENABLE_PHONE_LOGIN === "1");
+  const primary = await createPersonalApp({ ...options, phoneLoginEnabled, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
   const workspaces = new Map<string, App>(), pending = new Map<string, Promise<App>>();
   const deleting = new Set<string>(), quarantined = new Set<string>(), retiredKeys = new Set<string>(), retiring = new Set<Promise<void>>();
   const directory = path.join(options.dir, "account-workspaces");
@@ -353,7 +354,7 @@ export async function createWorkspaceService(options: AppOptions) {
       // Subject-derived directory names are server-owned; never accept a path from HTTP.
       const keyMaterial = createHmac("sha256", options.key).update("nexbot-workspace-v1:" + key).digest();
       // Every workspace has its own authenticated stream handler and borrows the Core's recognizer.
-      const app = await createPersonalApp({ ...options, dictationProvider: primary.dictation.provider ?? null, dictationGlobalLimit, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
+      const app = await createPersonalApp({ ...options, phoneLoginEnabled, dictationProvider: primary.dictation.provider ?? null, dictationGlobalLimit, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
         listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false, accountWorkspaces: true, isAdmin: false });
       const subject = existingSubject(app);
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
@@ -769,12 +770,12 @@ export async function createWorkspaceService(options: AppOptions) {
       const session = await target.finance.accept(grant, () => target.agents.finance().botId, target !== primary);
       target.runtime.startRecovered(); target.changed(); return session;
     };
-    primary.identity!.routeVerified = async (upstream, client) => {
+    primary.identity!.routeVerified = async (upstream, client, loginOptions) => {
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
       if (isDeletedSubject(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
       const target = existingSubject(primary) === upstream.subject ? primary : await load(workspaceKey(upstream.subject));
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
-      const login = target.identity!.acceptVerified(upstream, client);
+      const login = target.identity!.acceptVerified(upstream, client, loginOptions);
       target.runtime.startRecovered(); target.changed(); return login;
     };
     primary.setRequestRouter(async (request, response) => {
@@ -842,7 +843,7 @@ export async function createWorkspaceService(options: AppOptions) {
         if (!target || target === primary) return false;
         await target.handleRequest(request, response); return true;
       }
-      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/auth/register/code", "/api/auth/register", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
+      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/auth/email/continue", "/api/auth/register/code", "/api/auth/register", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
       if (route === "/api/session" && request.method === "POST") token = String((await requestBody(request)).token ?? "");
       const target = workspaceForSession(token);

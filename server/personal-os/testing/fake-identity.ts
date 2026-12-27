@@ -23,6 +23,7 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
     registerRequests: [] as Array<{ route: string; body: Record<string, unknown>; cookie?: string; csrf?: string; origin?: string }>,
     registerError: undefined as { status: number; error: string } | undefined,
     requiredInvite: undefined as string | undefined,
+    failNextLogin: false,
   };
   const server = createServer((request, response) => {
     void (async () => {
@@ -83,6 +84,7 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
       }
       if (route === "/v1/login" && request.method === "POST") {
         const data = await readBody(); state.loginCount++;
+        if (state.failNextLogin) { state.failNextLogin = false; send(503); return; }
         const normalizedEmail = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
         const registered = state.registeredUsers.get(normalizedEmail);
         if (registered && data.password === registered.password) {
@@ -110,9 +112,10 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
         if (Object.keys(data).some((key) => key !== "email" && !(state.requiredInvite && key === "invite")) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
           send(400, { error: "invalid_request" }); return;
         }
-        if (!["owner@example.test", "other@example.test"].includes(email) && !state.registeredUsers.has(email)) {
-          state.registerCodes.set(email, String(randomInt(0, 1_000_000)).padStart(6, "0"));
+        if (["owner@example.test", "other@example.test"].includes(email) || state.registeredUsers.has(email)) {
+          send(409, { error: "conflict" }); return;
         }
+        state.registerCodes.set(email, String(randomInt(0, 1_000_000)).padStart(6, "0"));
         send(202, { status: "accepted" }); return;
       }
       if (scoped && route === "/v1/register" && request.method === "POST") {

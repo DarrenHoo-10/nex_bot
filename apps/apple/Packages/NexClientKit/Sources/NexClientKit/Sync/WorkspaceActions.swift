@@ -76,6 +76,9 @@ extension WorkspaceStore {
     @discardableResult
     public func updateUserNickname(_ nickname: String) async throws -> UserProfile {
         let profile = try await act(refresh: false) { try await client.updateUserNickname(nickname) }
+        guard !ended else { return profile }
+        nicknameMutationSerial += 1
+        committedUserProfile = profile
         applyUserProfile(profile)
         return profile
     }

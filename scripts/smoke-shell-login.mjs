@@ -76,18 +76,26 @@ async function launch() {
   instance.command = (method, params = {}) => new Promise((resolve, reject) => { const id = ++instance.sequence; const timer = setTimeout(() => { instance.replies.delete(id); reject(new Error("Shell command timed out")); }, 30_000); instance.replies.set(id, { resolve: (result) => { clearTimeout(timer); resolve(result); }, reject: (error) => { clearTimeout(timer); reject(error); } }); instance.ws.send(JSON.stringify({ id, method, params })); });
   instance.evaluate = async (expression) => { const result = await instance.command("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text); return result.result.value; };
   await instance.command("Runtime.addBinding", { name: "fixtureWebLoginShown" });
-  await instance.command("Page.addScriptToEvaluateOnNewDocument", { source: "new MutationObserver(()=>{if(document.querySelector('.login-form:not(#connection)'))window.fixtureWebLoginShown('shown')}).observe(document,{childList:true,subtree:true});" });
+  await instance.command("Page.addScriptToEvaluateOnNewDocument", { source: "new MutationObserver(()=>{if(!document.body.classList.contains('login-host')&&document.querySelector('.login-form')&&!document.querySelector('[aria-label=\"设置昵称\"]'))window.fixtureWebLoginShown('shown')}).observe(document,{childList:true,subtree:true});" });
   instance.quit = async () => { await instance.evaluate("void window.nex.quit();true"); await until(() => instance.exited); instance.ws.close(); };
   return instance;
 }
 async function showEmailLogin(instance) {
   await until(() => instance.evaluate("!!document.querySelector('body.ready #checking[hidden]')"));
-  await until(() => instance.evaluate("!!document.querySelector('#connection:not([hidden]) #connect:enabled')?.checkVisibility()"));
+  await until(() => instance.evaluate("!!document.querySelector('#connection:not([hidden]) #email-continue:enabled')?.checkVisibility()"));
   if (await instance.evaluate("document.querySelector('#origin').value") !== core.origin) throw new Error("Login is not targeting the fixture Core");
 }
 async function login(instance, password, account = "owner@example.test") {
-  await showEmailLogin(instance);
-  await instance.evaluate(`document.querySelector('#name').value='示例电脑';document.querySelector('#email').value=${JSON.stringify(account)};document.querySelector('#password').value=${JSON.stringify(password)};document.querySelector('#connect').click();true`);
+  const normalized = account.trim().toLowerCase();
+  const onPasswordStep = await instance.evaluate(`!!document.querySelector('#step-email-login:not([hidden])') && document.querySelector('#identity-text')?.textContent===${JSON.stringify(normalized)}`);
+  if (!onPasswordStep) {
+    const onSubstep = await instance.evaluate("!!document.querySelector('#btn-back')?.checkVisibility()");
+    if (onSubstep) await instance.evaluate("document.querySelector('#btn-back').click();true");
+    await showEmailLogin(instance);
+    await instance.evaluate(`document.querySelector('#name').value='示例电脑';document.querySelector('#email').value=${JSON.stringify(account)};document.querySelector('#email-continue').click();true`);
+    await until(() => instance.evaluate("!!document.querySelector('#step-email-login:not([hidden]) #connect:enabled')?.checkVisibility()"));
+  }
+  await instance.evaluate(`document.querySelector('#name').value='示例电脑';document.querySelector('#password').value=${JSON.stringify(password)};document.querySelector('#connect').click();true`);
 }
 try {
   const first = await launch(); await until(() => first.evaluate("!!document.querySelector('#connection')"));
@@ -97,23 +105,44 @@ try {
     await first.command("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
     await first.command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
     if (await first.evaluate("/后端|高级/.test(document.body.innerText)||document.querySelector('#origin').type!=='hidden'")) throw new Error("Login still exposes connection settings");
-    if (!await first.evaluate("document.querySelector('h1').textContent==='登录 NexBot'&&document.querySelector('#name').type==='hidden'&&document.querySelector('#signup #register')?.checkVisibility()&&document.querySelector('#signup').textContent==='没有账号？去注册'&&!document.querySelector('#sms-note')&&document.querySelector('#email').placeholder==='输入邮箱地址'&&document.querySelector('.login-password .login-reveal')?.checkVisibility()&&getComputedStyle(document.querySelector('#connect')).backgroundColor==='rgb(53, 105, 232)'")) throw new Error("Shell login does not match the new design");
+    if (!await first.evaluate("document.querySelector('h1').textContent==='登录或注册 NexBot'&&document.querySelector('#name').type==='hidden'&&!document.querySelector('select')&&document.querySelector('#email').placeholder==='输入邮箱地址'&&document.querySelector('#legal-footer')?.textContent.includes('服务条款')&&document.querySelector('#legal-footer')?.textContent.includes('隐私政策')&&getComputedStyle(document.querySelector('#email-continue')).backgroundColor==='rgb(53, 105, 232)'")) throw new Error("Shell login does not match the new design");
     await capture(first, "personal-client-mac", "shell-login.png");
-    if (!await first.evaluate("(()=>{const input=document.querySelector('#password'),btn=document.querySelector('.login-password .login-reveal');input.value='sample';btn.click();const shown=input.type==='text'&&btn.getAttribute('aria-pressed')==='true'&&btn.getAttribute('aria-label')==='隐藏密码';btn.click();const hidden=input.type==='password'&&btn.getAttribute('aria-pressed')==='false'&&btn.getAttribute('aria-label')==='显示密码';input.value='';btn.blur();return shown&&hidden})()")) throw new Error("Shell login password reveal toggle failed");
+    await first.evaluate("document.querySelector('#email').value='owner@example.test';document.querySelector('#email-continue').click();true");
+    await until(() => first.evaluate("!!document.querySelector('#step-email-login:not([hidden]) #toggle-password')?.checkVisibility()"));
+    if (!await first.evaluate("(()=>{const input=document.querySelector('#password'),btn=document.querySelector('#toggle-password');input.value='sample';btn.click();const shown=input.type==='text'&&btn.getAttribute('aria-pressed')==='true'&&btn.getAttribute('aria-label')==='隐藏密码';btn.click();const hidden=input.type==='password'&&btn.getAttribute('aria-pressed')==='false'&&btn.getAttribute('aria-label')==='显示密码';input.value='';btn.blur();return shown&&hidden})()")) throw new Error("Shell login password reveal toggle failed");
+    await first.evaluate("document.querySelector('#btn-back').click();true");
+    await showEmailLogin(first);
   }
   if (await first.evaluate("!!document.querySelector('.workspace-brand')||typeof window.nex.configureNode!=='undefined'")) throw new Error("Shell exposes business/device state without login");
   if (!await first.evaluate("window.nex.deviceState().then(s=>s.available===false&&!s.deviceId,()=>true)")) throw new Error("Unauthenticated renderer can inspect device state");
   await showEmailLogin(first);
-  await first.evaluate("document.querySelector('#register').click();true");
-  if (!await first.evaluate("document.querySelector('#display-name').checkVisibility() && document.querySelector('#password').autocomplete==='new-password' && !document.querySelector('#invite').checkVisibility()")) throw new Error("Shell registration must open on the local email form");
   const signupAddress = "signup@example.test";
-  await first.evaluate(`document.querySelector('#email').value=${JSON.stringify(signupAddress)};document.querySelector('#send-email-code').click();true`);
-  await until(() => first.evaluate("document.querySelector('#email-hint').checkVisibility() && !document.querySelector('#connect').disabled"));
+  await first.evaluate(`document.querySelector('#email').value=${JSON.stringify(signupAddress)};document.querySelector('#email-continue').click();true`);
+  await until(() => first.evaluate("!!document.querySelector('#step-email-register:not([hidden]) #email-code')?.checkVisibility()"));
+  if (!await first.evaluate("document.querySelector('h1').textContent==='创建账号' && document.querySelector('#reg-password').autocomplete==='new-password' && document.querySelector('#reg-password-confirm').checkVisibility() && !document.querySelector('#display-name') && !document.querySelector('#invite')")) throw new Error("Shell registration must open Step 2b without nickname or invite fields");
   const signupCode = provider.state.registerCodes.get(signupAddress);
   if (!signupCode) throw new Error("No registration code at the fixture");
-  await first.evaluate(`document.querySelector('#display-name').value='示例用户';document.querySelector('#email-code').value=${JSON.stringify(signupCode)};document.querySelector('#password').value='synthetic registration';document.querySelector('#connect').click();true`);
-  await until(() => first.evaluate("document.querySelector('#return-login').checkVisibility()"));
-  if (!await first.evaluate(`document.querySelector('#return-login').click();document.querySelector('#email').value===${JSON.stringify(signupAddress)} && !document.querySelector('#password').value && !document.querySelector('#email-code').value && document.querySelector('#password').autocomplete==='current-password'`)) throw new Error("Shell registration must return to login with only the email");
+  await first.evaluate(`document.querySelector('#email-code').value=${JSON.stringify(signupCode)};document.querySelector('#reg-password').value='synthetic registration';document.querySelector('#reg-password-confirm').value='mismatch';document.querySelector('#register-submit').click();true`);
+  await until(() => first.evaluate("document.querySelector('#error').textContent==='两次输入的密码不一致'"));
+  await first.evaluate("document.querySelector('#reg-password-confirm').value='synthetic registration';document.querySelector('#register-submit').click();true");
+  if (accountWorkspaces) {
+    await until(() => first.evaluate("document.querySelector('h1')?.textContent==='怎么称呼你' && !!document.querySelector('input[name=nickname]')?.checkVisibility()"));
+    await first.evaluate("(() => { const el=document.querySelector('input[name=nickname]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'示例用户'); el.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('.login-form button.primary').click(); })()");
+    await until(() => first.evaluate("!!document.querySelector('.workspace-brand')"));
+    await first.evaluate("document.querySelector('.workspace-account-settings').click();true");
+    await until(() => first.evaluate("!!document.querySelector('.preferences-nav')"));
+    await first.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(el=>el.textContent==='账号与登录设备').click();true");
+    await until(() => first.evaluate("!!document.querySelector('.preferences-account .ds-account-actions button')?.checkVisibility()"));
+    await first.evaluate("[...document.querySelectorAll('.preferences-account button')].find(el=>el.textContent==='退出登录').click();true");
+    await until(() => first.evaluate("!!document.querySelector('.account-logout-modal[open]')"));
+    await first.evaluate("document.querySelector('.account-logout-modal .primary').click();true");
+    await until(() => first.evaluate("!!document.querySelector('#connection') && !document.querySelector('.workspace-brand')"));
+  } else {
+    await until(() => first.evaluate("!!document.querySelector('#step-email-login:not([hidden])') && document.querySelector('#login-notice').textContent==='账号已创建，请输入密码登录'"));
+    if (!await first.evaluate(`document.querySelector('#identity-text').textContent===${JSON.stringify(signupAddress)} && !document.querySelector('#password').value && document.querySelector('#password').autocomplete==='current-password'`)) throw new Error("Auto-login fallback must enter Step 2a with only the email");
+    await first.evaluate("document.querySelector('#btn-back').click();true");
+    await showEmailLogin(first);
+  }
   cases.push("in-app-email-registration");
   await login(first, "wrong"); await until(() => first.evaluate("document.querySelector('#error').textContent.includes('密码')&&document.querySelector('#password').value===''&&document.querySelector('#password').type==='password'"));
   const savedFiles = () => [path.join(profile, "daemon", "session.bin"), path.join(profile, "connection.bin")].filter(existsSync);
@@ -323,7 +352,7 @@ try {
   await until(() => second.evaluate("!!document.querySelector('#connection')&&!document.querySelector('.workspace-brand')"));
   if (second.webLoginFrames) throw new Error("Logout flashed a second login form");
   await new Promise(resolve => setTimeout(resolve, 31_000));
-  if (!await second.evaluate("!!document.querySelector('#connection')&&document.querySelector('h1').textContent==='登录 NexBot'")) throw new Error("Idle login changed after refresh interval");
+  if (!await second.evaluate("!!document.querySelector('#connection')&&document.querySelector('h1').textContent==='登录或注册 NexBot'")) throw new Error("Idle login changed after refresh interval");
   cases.push("styled-logout-cancel-confirm", "no-intermediate-web-login", "idle-login-stable-after-refresh-interval");
   if (savedFiles().length > 0 || (await fetch(core.origin + "/api/state", { headers: { Authorization: "Bearer " + cookie } })).status !== 401) throw new Error("Logout retained access");
   await second.quit(); cases.push("unified-memory-settings-visible", "logout-clears-shell-and-Core-session");
@@ -337,7 +366,7 @@ try {
   await third.command("Emulation.setFocusEmulationEnabled", { enabled: true });
   await until(() => third.evaluate("document.visibilityState==='visible'"));
   await third.evaluate("document.dispatchEvent(new Event('visibilitychange'))").catch(error => { if (!/Inspected target navigated|Execution context was destroyed/.test(error.message)) throw error; });
-  await until(() => third.evaluate("!!document.querySelector('#connection')&&document.querySelector('h1').textContent==='登录 NexBot'"));
+  await until(() => third.evaluate("!!document.querySelector('#connection')&&document.querySelector('h1').textContent==='登录或注册 NexBot'"));
   if (third.webLoginFrames || savedFiles().length > 0) throw new Error("Expired session showed web login or kept saved login");
   cases.push("active-session-expiry-uses-canonical-login");
   await login(third, " synthetic password "); await until(() => third.evaluate("!!document.querySelector('.workspace-brand')")); await third.quit();

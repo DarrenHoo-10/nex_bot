@@ -44,6 +44,9 @@ public struct StoredCredential: Codable, Sendable, Equatable {
     /// Monotonic session authority generation & token version (optional for backwards compatibility).
     public var loginGeneration: Int?
     public var tokenVersion: Int?
+    /// Session-scoped Step 4 nickname onboarding state persisted across cold restarts (optional for backwards compatibility).
+    public var needsNickname: Bool?
+    public var suggestedNickname: String?
 
     public var version: SessionVersion {
         SessionVersion(loginGeneration: loginGeneration ?? 0, tokenVersion: tokenVersion ?? 0)
@@ -62,10 +65,13 @@ public struct StoredCredential: Codable, Sendable, Equatable {
         sessionId: String,
         expiresAt: Double,
         loginGeneration: Int? = nil,
-        tokenVersion: Int? = nil
+        tokenVersion: Int? = nil,
+        needsNickname: Bool? = nil,
+        suggestedNickname: String? = nil
     ) {
         self.origin = origin; self.name = name; self.token = token; self.coreId = coreId; self.sessionId = sessionId; self.expiresAt = expiresAt
         self.loginGeneration = loginGeneration; self.tokenVersion = tokenVersion
+        self.needsNickname = needsNickname; self.suggestedNickname = suggestedNickname
     }
 }
 

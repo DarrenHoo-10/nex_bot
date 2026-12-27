@@ -4672,4 +4672,104 @@ describe("Claude collaboration injection and guard PATH", () => {
     expect(resumedTerm.argv).toContain("--mcp-config");
     expect(resumedTerm.env.NEX_TEAM_ROLE).toBe("worker");
   });
+
+  it("stops multiple independent owned terminals with bounded concurrency during stopAllOwned", async () => {
+    claudeWritesTranscript();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const t = setup({
+      endProcess: async (pid) => {
+        inFlight += 1;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        try {
+          return hc.killPid(pid);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    await t.start();
+    const terminals: string[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      const started = await t.call("start", { engine: "claude", cwd: workDir });
+      expect(started.ok).toBe(true);
+      terminals.push((started.result as { terminal: string }).terminal);
+    }
+
+    const summary = await t.bridge.stopAllOwned();
+    expect(summary.failed).toEqual([]);
+    expect(summary.unverified).toEqual([]);
+    expect(summary.stopped).toHaveLength(12);
+    for (const addr of terminals) {
+      expect(summary.stopped).toContain(addr);
+      expect(hc.terminals.get(addr)?.state).toBe("stopped");
+    }
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(peakInFlight).toBeLessThanOrEqual(8);
+  });
+
+  it("records unverified and continues remaining targets when store.endTerminal throws during superseded and runtime provenance cleanup", async () => {
+    claudeWritesTranscript();
+    const t = setup({
+      verifyProcessTreeExited: async () => "exited",
+    });
+    await t.start();
+    const started = await t.call("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const liveAddr = (started.result as { terminal: string }).terminal;
+    const scopeKey = t.bridge.getScopeKey();
+
+    type InternalStore = {
+      recordLaunchIntent(i: { launchId: string; scopeKey: string; engine: string; nativeId: string }): void;
+      completeLaunchIntent(u: { launchId: string; address: string; pid?: number | null; processCreateTime?: string | null }): void;
+      endTerminal(address: string, exitCode?: number | null, scope?: { launchId?: string | null; scopeKey?: string }): void;
+      provenanceByLaunchId(launchId: string): { endedAt: number | null } | null;
+    };
+    const store = (t.bridge as unknown as { store: InternalStore }).store;
+
+    // Seed 10 superseded open provenances at the reused address AND 10 persisted runtime provenances
+    // (more than STOP_ALL_CONCURRENCY=8 so runners must loop and continue processing remaining items after a throw).
+    for (let i = 1; i <= 10; i += 1) {
+      const supId = `launch-sup-err-${i}`;
+      store.recordLaunchIntent({ launchId: supId, scopeKey, engine: "claude", nativeId: CID(200 + i) });
+      store.completeLaunchIntent({
+        launchId: supId,
+        address: liveAddr,
+        pid: 880_000 + i,
+        processCreateTime: `2026-12-26T00:00:${String(i).padStart(2, "0")}Z`,
+      });
+
+      const rtId = `launch-rt-err-${i}`;
+      store.recordLaunchIntent({ launchId: rtId, scopeKey, engine: "agy", nativeId: `rt-native-${i}` });
+      store.completeLaunchIntent({
+        launchId: rtId,
+        address: `runtime:agy-${i}`,
+        pid: 2_000_000_000 + i,
+        processCreateTime: `2026-12-26T00:01:${String(i).padStart(2, "0")}Z`,
+      });
+    }
+
+    const origEndTerminal = store.endTerminal.bind(store);
+    store.endTerminal = (address, exitCode, scope) => {
+      if (scope?.launchId === "launch-sup-err-1" || scope?.launchId === "launch-rt-err-1") {
+        throw new Error("SQLITE_BUSY: simulated write failure");
+      }
+      origEndTerminal(address, exitCode, scope);
+    };
+
+    const summary = await t.bridge.stopAllOwned();
+
+    // Failures MUST be recorded in unverified and refuse runtimesStatus === "verified".
+    expect(summary.runtimesStatus).toBe("unverified");
+    expect(summary.unverified.some((u) => u.launchId === "launch-sup-err-1")).toBe(true);
+    expect(summary.unverified.some((u) => u.launchId === "launch-rt-err-1")).toBe(true);
+
+    // Every subsequent target in both batches MUST still be processed cleanly (no abandoned items).
+    for (let i = 2; i <= 10; i += 1) {
+      expect(store.provenanceByLaunchId(`launch-sup-err-${i}`)?.endedAt).not.toBeNull();
+      expect(store.provenanceByLaunchId(`launch-rt-err-${i}`)?.endedAt).not.toBeNull();
+      expect(summary.stopped).toContain(`runtime:agy-${i}`);
+    }
+  });
 });

@@ -8,8 +8,11 @@ import {
   VIEWER_FRAME_KIND,
   encodeViewerFrame,
 } from "../../../shared/computer-preview";
+import { resetSessionAuthVersion, updateSessionAuthVersion, type SessionAuthVersion } from "../api";
 import { ComputerPreviewEntry } from "./ComputerPreviewEntry";
 import {
+  AUTH_RETRY_BASE_DELAY_MS,
+  AUTH_RETRY_MAX_SAME_VERSION,
   ComputerPreviewSurface,
   ComputerPreviewViewer,
   RESYNC_BASE_COOLDOWN_MS,
@@ -1259,6 +1262,323 @@ describe("ComputerPreviewViewer", () => {
         resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
       }
       fetchSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("routes desktop Core session_lost + 4401 through auth_pending with full scrubbing, resets stopping, keeps Tab focus accessible, and recovers on rotation/reconnect", () => {
+    const sockets: FakeSocket[] = [];
+    const onExpired = vi.fn();
+    let resolveCancel!: () => void;
+    const onCancelTask = vi.fn(() => new Promise<void>((resolve) => { resolveCancel = resolve; }));
+    const authChecks: Array<SessionAuthVersion | undefined> = [];
+    const onAuthCheckNeeded = (event: Event) => {
+      authChecks.push((event as CustomEvent<SessionAuthVersion | undefined>).detail);
+    };
+    const winWithNex = window as unknown as { nex?: { checkSessionAuth?: ReturnType<typeof vi.fn> } };
+    const previousNex = winWithNex.nex;
+    winWithNex.nex = { checkSessionAuth: vi.fn() };
+    resetSessionAuthVersion();
+    updateSessionAuthVersion({ loginGeneration: 3, tokenVersion: 5 });
+    window.addEventListener("nex-session-expired", onExpired);
+    window.addEventListener("nex-auth-check-needed", onAuthCheckNeeded);
+    try {
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId: "t-desktop-4401",
+            deviceId: "win-1",
+            deviceName: "Office PC",
+            devicePlatform: "windows",
+            onClose: vi.fn(),
+            onCancelTask,
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      const ws1 = sockets[0]!;
+      act(() => {
+        ws1.open();
+        ws1.receive(
+          JSON.stringify({
+            type: "state",
+            taskId: "t-desktop-4401",
+            status: "live",
+            deviceId: "win-1",
+            deviceName: "Office PC",
+            devicePlatform: "windows",
+            app: "Edge",
+            title: "Sensitive Window",
+          }),
+        );
+        ws1.receive(
+          JSON.stringify({
+            type: "step",
+            taskId: "t-desktop-4401",
+            callId: "c1",
+            text: "正在填写机密表单",
+            status: "running",
+            at: Date.now(),
+          }),
+        );
+        ws1.receive(
+          encodeViewerFrame({
+            seq: 1,
+            width: 640,
+            height: 360,
+            capturedAt: Date.now(),
+            jpeg: makeJpeg(640, 360, 1),
+          }).buffer,
+        );
+      });
+      act(() => {
+        FakeImage.instances.at(-1)?.finishLoad();
+      });
+      const dialog = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+      expect(dialog.querySelector("img.cpv-frame-img")).not.toBeNull();
+      expect(dialog.querySelector(".cpv-steps")?.textContent).toContain("正在填写机密表单");
+      expect(dialog.querySelector(".cpv-device-name")?.textContent).toBe("Office PC");
+      expect(dialog.querySelector(".cpv-window-subtitle")?.textContent).toContain("Sensitive Window");
+
+      // Click stop while live -> stop button enters stopping/disabled state before Core sends session_lost + 4401.
+      const stopBtnBefore = dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")!;
+      act(() => {
+        stopBtnBefore.click();
+      });
+      expect(stopBtnBefore.disabled).toBe(true);
+      expect(stopBtnBefore.textContent).toContain("正在停止…");
+
+      // 1. Simulate REAL Core endViewer order: `{ type: "state", status: "ended", reason: "session_lost" }` BEFORE close(4401)!
+      //    Desktop MUST scrub frame + ALL metadata (matching browser 4401), reset isStopping/stopAccepted,
+      //    enter pending-auth (NEVER "登录已失效"), and dispatch nex-auth-check-needed once.
+      act(() => {
+        ws1.receive(
+          JSON.stringify({
+            type: "state",
+            taskId: "t-desktop-4401",
+            status: "ended",
+            reason: "session_lost",
+          }),
+        );
+        ws1.drop(CLOSE_UNAUTHORIZED);
+      });
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(authChecks).toEqual([{ loginGeneration: 3, tokenVersion: 5 }]);
+      expect(dialog.querySelector("img.cpv-frame-img")).toBeNull();
+      expect(dialog.querySelector(".cpv-dim-scrim.is-opaque")).not.toBeNull();
+      expect(dialog.querySelector(".cpv-steps")).toBeNull();
+      expect(dialog.querySelector(".cpv-window-subtitle")).toBeNull();
+      expect(dialog.querySelector(".cpv-device-name")?.textContent).toBe("电脑");
+      expect(revokedBlobs).toContain("blob:cpv-1");
+      expect(dialog.querySelector(".cpv-status-pill")?.textContent).toContain("核实登录中");
+      expect(dialog.querySelector(".cpv-placeholder-title")?.textContent).toBe("正在核实登录状态…");
+      expect(dialog.querySelector(".cpv-placeholder-title")?.textContent).not.toBe("登录已失效");
+
+      // Stopping state MUST be cleared so the stop button is not permanently stuck disabled!
+      const stopBtnPending = dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")!;
+      expect(stopBtnPending.disabled).toBe(false);
+      expect(stopBtnPending.textContent).toContain("停止");
+
+      // Focus trap Tab / Shift+Tab MUST include close -> reconnect -> stop -> close!
+      const closeBtn = dialog.querySelector<HTMLButtonElement>("button.cpv-close-btn")!;
+      const reconnectBtnPending = dialog.querySelector<HTMLButtonElement>("button.cpv-reconnect-btn")!;
+      expect(reconnectBtnPending.textContent).toBe("重新连接");
+      closeBtn.focus();
+      expect(document.activeElement).toBe(closeBtn);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(reconnectBtnPending);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(stopBtnPending);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(closeBtn);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(stopBtnPending);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(reconnectBtnPending);
+
+      // 2. Authority confirms newer rotated version -> nex-session-rotated immediately resumes preview stream!
+      act(() => {
+        updateSessionAuthVersion({ loginGeneration: 3, tokenVersion: 6 });
+        window.dispatchEvent(new Event("nex-session-rotated"));
+      });
+      expect(sockets).toHaveLength(2);
+      const ws2 = sockets[1]!;
+      act(() => {
+        ws2.open();
+        ws2.receive(
+          JSON.stringify({
+            type: "state",
+            taskId: "t-desktop-4401",
+            status: "live",
+            deviceId: "win-1",
+            deviceName: "Office PC",
+            devicePlatform: "windows",
+            app: "Edge",
+          }),
+        );
+      });
+      expect(dialog.querySelector(".cpv-status-pill")?.textContent).toContain("实时");
+      expect(dialog.querySelector(".cpv-device-name")?.textContent).toBe("Office PC");
+      expect(dialog.querySelector("button.cpv-reconnect-btn")).toBeNull();
+      expect(dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.disabled).toBe(false);
+
+      // 3. Another WS 4401 -> manual "重新连接" button recovers stream directly (e.g. after transient network_error).
+      act(() => {
+        ws2.drop(CLOSE_UNAUTHORIZED);
+      });
+      expect(authChecks).toEqual([
+        { loginGeneration: 3, tokenVersion: 5 },
+        { loginGeneration: 3, tokenVersion: 6 },
+      ]);
+      const reconnectBtn = dialog.querySelector<HTMLButtonElement>("button.cpv-reconnect-btn");
+      expect(reconnectBtn).not.toBeNull();
+      act(() => {
+        reconnectBtn!.click();
+      });
+      expect(sockets).toHaveLength(3);
+
+      // 4. Confirmed invalidation via nex-session-expired -> transitions to ended/session_lost and displays "登录已失效".
+      const ws3 = sockets[2]!;
+      act(() => {
+        ws3.open();
+        ws3.drop(CLOSE_UNAUTHORIZED);
+      });
+      act(() => {
+        window.dispatchEvent(new Event("nex-session-expired"));
+      });
+      expect(dialog.querySelector(".cpv-placeholder-title")?.textContent).toBe("登录已失效");
+      expect(dialog.querySelector("button.cpv-reconnect-btn")).toBeNull();
+    } finally {
+      resolveCancel?.();
+      window.removeEventListener("nex-session-expired", onExpired);
+      window.removeEventListener("nex-auth-check-needed", onAuthCheckNeeded);
+      if (previousNex === undefined) {
+        delete winWithNex.nex;
+      } else {
+        winWithNex.nex = previousNex;
+      }
+      resetSessionAuthVersion();
+    }
+  });
+
+  it("backs off and caps repeated same-version desktop auth rejections on valid/nex-session-rotated, and resets after normal traffic", () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const authChecks: Array<SessionAuthVersion | undefined> = [];
+    const onAuthCheckNeeded = (event: Event) => {
+      authChecks.push((event as CustomEvent<SessionAuthVersion | undefined>).detail);
+    };
+    const winWithNex = window as unknown as { nex?: { checkSessionAuth?: ReturnType<typeof vi.fn> } };
+    const previousNex = winWithNex.nex;
+    winWithNex.nex = { checkSessionAuth: vi.fn() };
+    resetSessionAuthVersion();
+    updateSessionAuthVersion({ loginGeneration: 2, tokenVersion: 4 });
+    window.addEventListener("nex-auth-check-needed", onAuthCheckNeeded);
+    try {
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId: "t-desktop-loop-guard",
+            deviceId: "win-2",
+            deviceName: "Lab PC",
+            devicePlatform: "windows",
+            onClose: vi.fn(),
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      expect(AUTH_RETRY_MAX_SAME_VERSION).toBe(2);
+
+      // Rejection #1 on version 2:4 -> dispatches auth check #1; same-version nex-session-rotated waits base backoff.
+      act(() => {
+        sockets[0]!.drop(CLOSE_UNAUTHORIZED);
+      });
+      expect(authChecks).toHaveLength(1);
+      act(() => {
+        window.dispatchEvent(new Event("nex-session-rotated"));
+      });
+      expect(sockets).toHaveLength(1);
+      act(() => {
+        vi.advanceTimersByTime(AUTH_RETRY_BASE_DELAY_MS - 1);
+      });
+      expect(sockets).toHaveLength(1);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(sockets).toHaveLength(2);
+
+      // Rejection #2 immediately on same version 2:4 -> auth check #2; backs off 2x base delay.
+      act(() => {
+        sockets[1]!.drop(CLOSE_UNAUTHORIZED);
+      });
+      expect(authChecks).toHaveLength(2);
+      act(() => {
+        window.dispatchEvent(new Event("nex-session-rotated"));
+      });
+      act(() => {
+        vi.advanceTimersByTime(AUTH_RETRY_BASE_DELAY_MS);
+      });
+      expect(sockets).toHaveLength(2);
+      act(() => {
+        vi.advanceTimersByTime(AUTH_RETRY_BASE_DELAY_MS);
+      });
+      expect(sockets).toHaveLength(3);
+
+      // Rejection #3 immediately on same version 2:4 -> exceeds cap: stops firing nex-auth-check-needed AND stops auto-reconnecting!
+      act(() => {
+        sockets[2]!.drop(CLOSE_UNAUTHORIZED);
+      });
+      expect(authChecks).toHaveLength(2);
+      const dialog = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+      expect(dialog.querySelector(".cpv-status-pill")?.textContent).toContain("连接受限");
+      expect(dialog.querySelector(".cpv-placeholder-title")?.textContent).toBe("暂时无法恢复画面");
+
+      act(() => {
+        window.dispatchEvent(new Event("nex-session-rotated"));
+        vi.advanceTimersByTime(AUTH_RETRY_BASE_DELAY_MS * 8);
+      });
+      expect(sockets).toHaveLength(3);
+      expect(authChecks).toHaveLength(2);
+
+      // Manual reconnect works and normal live state message resets consecutive failure counter.
+      act(() => {
+        dialog.querySelector<HTMLButtonElement>("button.cpv-reconnect-btn")!.click();
+      });
+      expect(sockets).toHaveLength(4);
+      act(() => {
+        sockets[3]!.open();
+        sockets[3]!.receive(
+          JSON.stringify({
+            type: "state",
+            taskId: "t-desktop-loop-guard",
+            status: "live",
+            deviceId: "win-2",
+            deviceName: "Lab PC",
+            devicePlatform: "windows",
+            app: "Edge",
+          }),
+        );
+      });
+      act(() => {
+        sockets[3]!.drop(CLOSE_UNAUTHORIZED);
+      });
+      expect(authChecks).toHaveLength(3);
+    } finally {
+      window.removeEventListener("nex-auth-check-needed", onAuthCheckNeeded);
+      if (previousNex === undefined) {
+        delete winWithNex.nex;
+      } else {
+        winWithNex.nex = previousNex;
+      }
+      resetSessionAuthVersion();
       vi.useRealTimers();
     }
   });

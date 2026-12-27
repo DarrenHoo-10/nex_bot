@@ -5,25 +5,38 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nexorai.nexbot.core.CoreException
+import com.nexorai.nexbot.core.EmailRegisterResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
-/** One visit to registration on one Core. Never saved in a Bundle or the session store. */
-internal class EmailRegistration {
+private val EmailPattern = Regex("""[^\s@]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}""")
+
+internal fun isValidEmail(value: String): Boolean {
+    val trimmed = value.trim()
+    if (trimmed.isEmpty() || trimmed.length > 254) return false
+    if (trimmed.any { it.code in 0..0x1f || it.code == 0x7f }) return false
+    return EmailPattern.matches(trimmed)
+}
+
+/**
+ * Step 2b (create account) form state for one confirmed email address.
+ * Never saved in a Bundle or the session store.
+ */
+internal class EmailRegistration(
+    email: String,
+    initialResendAt: Long = 0L,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
     enum class Operation { SendCode, Create }
 
-    var displayName by mutableStateOf("")
-    var email by mutableStateOf("")
-        private set
+    val email: String = email.trim()
     var code by mutableStateOf("")
     var password by mutableStateOf("")
-    var invite by mutableStateOf("")
-    var inviteRequired by mutableStateOf(false)
-        private set
-    var resendAt by mutableLongStateOf(0L)
+    var passwordConfirm by mutableStateOf("")
+    var resendAt by mutableLongStateOf(initialResendAt)
         private set
     var error by mutableStateOf<String?>(null)
     var operation by mutableStateOf<Operation?>(null)
@@ -31,98 +44,93 @@ internal class EmailRegistration {
     private var request: Job? = null
     private var closed = false
 
-    val busy get() = operation != null
-    val canSend get() = !closed && !busy && email.isNotBlank() && (!inviteRequired || invite.isNotBlank())
-    val canCreate get() = canSend && displayName.isNotBlank() && code.length == 6 && password.isNotEmpty()
-
-    fun editEmail(value: String) {
-        if (value.trim() != email.trim()) {
-            code = ""
-            resendAt = 0L
-        }
-        email = value
-        error = null
-    }
+    val busy: Boolean get() = operation != null
+    val canSend: Boolean get() = !closed && !busy && email.isNotBlank()
+    val canCreate: Boolean
+        get() = !closed && !busy && email.isNotBlank() && code.length == 6 &&
+            password.isNotEmpty() && passwordConfirm.isNotEmpty()
 
     fun close() {
         closed = true
         request?.cancel()
+        request = null
         password = ""
+        passwordConfirm = ""
         code = ""
-        invite = ""
-        displayName = ""
-        email = ""
         error = null
         resendAt = 0L
-        inviteRequired = false
     }
 
-    fun sendCode(scope: CoroutineScope, send: suspend (email: String, invite: String?) -> Unit) {
-        if (!canSend || System.currentTimeMillis() < resendAt) return
-        runRequest(scope, Operation.SendCode, send) {
-            code = ""
-            resendAt = System.currentTimeMillis() + 60_000
+    fun sendCode(scope: CoroutineScope, send: suspend (email: String) -> Unit) {
+        if (!canSend || clock() < resendAt) return
+        if (!isValidEmail(email)) {
+            error = "请输入有效的邮箱地址"
+            return
+        }
+        operation = Operation.SendCode
+        error = null
+        request = scope.launch {
+            try {
+                send(email)
+                ensureActive()
+                if (!closed) {
+                    code = ""
+                    resendAt = clock() + RESEND_COOLDOWN_MS
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: CoreException) {
+                if (!closed) error = failure.message
+            } catch (_: Exception) {
+                if (!closed) error = "无法连接 Core，请检查地址与网络"
+            } finally {
+                if (operation == Operation.SendCode) operation = null
+            }
         }
     }
 
     fun create(
         scope: CoroutineScope,
-        register: suspend (name: String, email: String, code: String, password: String, invite: String?) -> Unit,
-        onRegistered: (String) -> Unit,
-    ) {
-        if (!canCreate) return
-        val name = displayName.trim()
-        error = when {
-            name.codePointCount(0, name.length) > 80 -> "昵称不能超过 80 个字符"
-            password.codePointCount(0, password.length) < 8 -> "密码至少 8 个字符"
-            password.toByteArray().size > 128 -> "密码过长，请缩短后重试"
-            else -> null
-        }
-        if (error != null) return
-        runRequest(scope, Operation.Create, { address, invitation ->
-            register(name, address, code, password, invitation)
-        }, onRegistered)
-    }
-
-    private fun runRequest(
-        scope: CoroutineScope,
-        action: Operation,
-        execute: suspend (String, String?) -> Unit,
-        success: (String) -> Unit,
+        register: suspend (email: String, code: String, password: String, passwordConfirm: String) -> EmailRegisterResult,
+        onResult: (EmailRegisterResult) -> Unit,
     ) {
         if (closed || busy) return
-        val address = email.trim()
-        if (address.length > 254 || !EmailPattern.matches(address)) {
-            error = "请输入有效的邮箱地址"
+        val trimmedCode = code.trim()
+        val validationError = when {
+            !isValidEmail(email) -> "请输入有效的邮箱地址"
+            trimmedCode.length != 6 || !trimmedCode.all { it in '0'..'9' } -> "请输入 6 位验证码"
+            password.codePointCount(0, password.length) < 8 -> "密码至少 8 个字符"
+            password.toByteArray(Charsets.UTF_8).size > 128 -> "密码过长，请缩短后重试"
+            passwordConfirm.isEmpty() -> "请再次输入密码"
+            password != passwordConfirm -> "两次输入的密码不一致"
+            else -> null
+        }
+        if (validationError != null) {
+            error = validationError
             return
         }
-        val invitation = if (inviteRequired) invite.trim() else null
-        operation = action
+        operation = Operation.Create
         error = null
+        val submittedPassword = password
+        val submittedConfirm = passwordConfirm
         request = scope.launch {
             try {
-                execute(address, invitation)
+                val result = register(email, trimmedCode, submittedPassword, submittedConfirm)
                 ensureActive()
-                if (!closed && address == email.trim()) success(address)
+                if (!closed) onResult(result)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: CoreException) {
-                if (closed || address != email.trim()) return@launch
-                if (failure.status == 409 && failure.code == "invite_required") {
-                    inviteRequired = true
-                    error = if (invitation == null) "请输入邀请码" else "请检查邀请码后重试"
-                } else {
-                    error = failure.message
-                }
+                if (!closed) error = failure.message
             } catch (_: Exception) {
                 if (!closed) error = "无法连接 Core，请检查地址与网络"
             } finally {
-                operation = null
+                if (operation == Operation.Create) operation = null
             }
         }
     }
 
     private companion object {
-        val EmailPattern = Regex("""[^\s@]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}""")
+        const val RESEND_COOLDOWN_MS = 60_000L
     }
 }

@@ -49,9 +49,12 @@ public struct LoginSession: Codable, Sendable, Equatable {
     public var sessionId: String
     /// Epoch milliseconds.
     public var expiresAt: Double
+    public var needsNickname: Bool?
+    public var suggestedNickname: String?
 
-    public init(token: String, coreId: String, sessionId: String, expiresAt: Double) {
+    public init(token: String, coreId: String, sessionId: String, expiresAt: Double, needsNickname: Bool? = nil, suggestedNickname: String? = nil) {
         self.token = token; self.coreId = coreId; self.sessionId = sessionId; self.expiresAt = expiresAt
+        self.needsNickname = needsNickname; self.suggestedNickname = suggestedNickname
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -60,6 +63,10 @@ public struct LoginSession: Codable, Sendable, Equatable {
         coreId = c.lenient(.init("coreId"))?.stringValue ?? ""
         sessionId = c.lenient(.init("sessionId"))?.stringValue ?? ""
         expiresAt = c.lenient(.init("expiresAt"))?.doubleValue ?? 0
+        needsNickname = c.lenient(.init("needsNickname"))?.boolValue
+        suggestedNickname = c.lenient(.init("suggestedNickname"))?.stringValue
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -204,9 +211,10 @@ public struct UserProfile: Codable, Sendable, Equatable {
     public var isCustom: Bool
     public var version: Int
     public var quota: UserNicknameQuota
+    public var needsNickname: Bool?
 
-    public init(nickname: String, isCustom: Bool = false, version: Int = 1, quota: UserNicknameQuota = UserNicknameQuota()) {
-        self.nickname = nickname; self.isCustom = isCustom; self.version = version; self.quota = quota
+    public init(nickname: String, isCustom: Bool = false, version: Int = 1, quota: UserNicknameQuota = UserNicknameQuota(), needsNickname: Bool? = nil) {
+        self.nickname = nickname; self.isCustom = isCustom; self.version = version; self.quota = quota; self.needsNickname = needsNickname
     }
 
     public init(from decoder: Decoder) throws {
@@ -215,6 +223,7 @@ public struct UserProfile: Codable, Sendable, Equatable {
         isCustom = c.lenient(.init("isCustom"))?.boolValue ?? false
         version = c.lenient(.init("version"))?.intValue ?? 1
         quota = (try? c.decode(UserNicknameQuota.self, forKey: .init("quota"))) ?? UserNicknameQuota()
+        needsNickname = c.lenient(.init("needsNickname"))?.boolValue
     }
 }
 
@@ -226,9 +235,25 @@ public struct AccountStatus: Decodable, Sendable, Equatable {
     public var deviceName: String?
     public var expiresAt: Double?
     public var nicknameQuota: UserNicknameQuota?
+    public var needsNickname: Bool?
+    public var suggestedNickname: String?
 
-    public init(authenticated: Bool, displayName: String? = nil, deviceName: String? = nil, expiresAt: Double? = nil, nicknameQuota: UserNicknameQuota? = nil) {
-        self.authenticated = authenticated; self.displayName = displayName; self.deviceName = deviceName; self.expiresAt = expiresAt; self.nicknameQuota = nicknameQuota
+    public init(
+        authenticated: Bool,
+        displayName: String? = nil,
+        deviceName: String? = nil,
+        expiresAt: Double? = nil,
+        nicknameQuota: UserNicknameQuota? = nil,
+        needsNickname: Bool? = nil,
+        suggestedNickname: String? = nil
+    ) {
+        self.authenticated = authenticated
+        self.displayName = displayName
+        self.deviceName = deviceName
+        self.expiresAt = expiresAt
+        self.nicknameQuota = nicknameQuota
+        self.needsNickname = needsNickname
+        self.suggestedNickname = suggestedNickname
     }
 
     public init(from decoder: Decoder) throws {
@@ -238,6 +263,11 @@ public struct AccountStatus: Decodable, Sendable, Equatable {
         let account = c.lenient(.init("account"))?.objectValue
         displayName = account?["displayName"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         deviceName = account?["deviceName"]?.stringValue
+        needsNickname = account?["needsNickname"]?.boolValue ?? c.lenient(.init("needsNickname"))?.boolValue
+        let rawSuggested = account?["suggestedNickname"]?.stringValue ?? c.lenient(.init("suggestedNickname"))?.stringValue
+        suggestedNickname = rawSuggested
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         if let quotaObj = account?["nicknameQuota"]?.objectValue {
             let used = quotaObj["used"]?.intValue ?? 0
             let limit = quotaObj["limit"]?.intValue ?? 3

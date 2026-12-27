@@ -6,6 +6,7 @@ public struct CoreOrigin: Hashable, Sendable, CustomStringConvertible {
     public static let defaultString = "https://bot.nexorai.com.cn"
     public static let `default` = CoreOrigin(unchecked: defaultString)
     public static let defaultPrivacyPolicyURL = URL(string: "\(defaultString)/privacy.html")!
+    public static let defaultTermsOfServiceURL = URL(string: "\(defaultString)/terms.html")!
 
     /// Normalized `scheme://host[:port]` without a trailing slash.
     public let string: String
@@ -19,6 +20,14 @@ public struct CoreOrigin: Hashable, Sendable, CustomStringConvertible {
     }
     public static func privacyPolicyURL(for value: String) -> URL {
         (try? CoreOrigin(value).privacyPolicyURL) ?? defaultPrivacyPolicyURL
+    }
+    /// Terms of service URL for HTTPS origins; HTTP origins fall back to the official HTTPS terms.
+    public var termsOfServiceURL: URL {
+        guard isHTTPS, let target = URL(string: "\(string)/terms.html") else { return Self.defaultTermsOfServiceURL }
+        return target
+    }
+    public static func termsOfServiceURL(for value: String) -> URL {
+        (try? CoreOrigin(value).termsOfServiceURL) ?? defaultTermsOfServiceURL
     }
     public var host: String { URLComponents(string: string)?.host.map(Self.bareHost) ?? "" }
     public var isPrivateHost: Bool { Self.isPrivate(host: host) }

@@ -1,3 +1,54 @@
+export function createWorkspaceFloatReadinessGate(options: {
+  isQuitting?: () => boolean;
+  getLoginEpoch: () => number;
+  getOrigin: () => string | undefined;
+  getSaved: () => { origin?: string; coreId?: string; sessionId?: string; token?: string } | undefined;
+  getDaemon?: () => {
+    sessionSnapshot?: () => {
+      state?: string;
+      origin?: string;
+      coreId?: string;
+      sessionId?: string;
+      token?: string;
+    } | null | undefined;
+  } | undefined;
+  requestAuthStatus: (origin: string, token: string) => Promise<{
+    authenticated?: boolean;
+    coreId?: string;
+    sessionId?: string;
+    account?: { needsNickname?: boolean };
+  }>;
+  onReset?: () => void;
+  onReady?: () => void;
+}): {
+  floatOrigin(): string | undefined;
+  reset(): void;
+  ensureReady(): Promise<boolean>;
+};
+
+export function createRegistrationResumeGuard(options?: {
+  getSaved?: () => { origin?: string; coreId?: string; sessionId?: string } | undefined;
+  getDaemon?: () => {
+    sessionSnapshot?: () => {
+      state?: string;
+      origin?: string;
+      coreId?: string;
+      sessionId?: string;
+    } | null | undefined;
+  } | undefined;
+  createId?: () => string;
+}): {
+  get(): { id: string; origin: string; coreId: string; sessionId: string } | undefined;
+  clear(): boolean;
+  arm(identity: { origin?: string; coreId?: string; sessionId?: string } | null | undefined): { id: string; origin: string; coreId: string; sessionId: string } | undefined;
+  isSuperseded(target?: { origin?: string; coreId?: string; sessionId?: string }): boolean;
+  clearIfDifferent(identity?: { origin?: string; coreId?: string; sessionId?: string } | null): boolean;
+  resolveManualResume(requestedResumeId?: unknown):
+    | { mode: "normal" }
+    | { mode: "cancelled" }
+    | { mode: "registration"; expected: { id: string; origin: string; coreId: string; sessionId: string } };
+};
+
 export function isSessionVersionNewerOrEqual(
   next: { loginGeneration?: number; tokenVersion?: number } | null | undefined,
   current: { loginGeneration?: number; tokenVersion?: number } | null | undefined,
@@ -186,6 +237,58 @@ export function verifyPackagedRuntimeBeforeImport(options: {
   manifestSigned: boolean;
 };
 
+export const STOPPED_RESUME_NETWORK_ERROR: string;
+
+export function attemptStoppedDaemonStartupResume(
+  daemon: {
+    sessionSnapshot?: () => {
+      state?: string;
+      hasPersistedSession?: boolean;
+      origin?: string;
+      name?: string;
+      token?: string;
+    } | null | undefined;
+    resumeActive: (options?: {
+      interactive?: boolean;
+      autoRelaunch?: boolean;
+      expectedCommandSeq?: number;
+    }) => Promise<Record<string, unknown>>;
+  },
+  options?: {
+    interactive?: boolean;
+    autoRelaunch?: boolean;
+    expectedCommandSeq?: number;
+  },
+): Promise<{
+  status: "resumed" | "retryable" | "invalidated";
+  canRetry: boolean;
+  reason?: string;
+  error?: string;
+  session?: Record<string, unknown>;
+  hint?: { origin?: string; name?: string };
+}>;
+
+export const DAEMON_LOG_MAX_BYTES: number;
+
+export function openDaemonLogFd(profileDir: string, maxBytes?: number): number | null;
+
+export function spawnClientDaemon(
+  options: {
+    runtime: { nodePath: string; daemonScript: string; winIpcHelper?: string };
+    profileDir: string;
+    profileName: string;
+    endpoint?: string;
+    machineId?: string;
+    appVersion?: string;
+    guiExecutable?: string;
+    uninstallerExecutable?: string;
+    fixtureMode?: boolean;
+    requireCodeSignature?: boolean;
+    spawnImpl?: typeof import("node:child_process").spawn;
+  },
+  flags?: { autoRelaunch?: boolean; cleanupOnly?: boolean },
+): ReturnType<typeof import("node:child_process").spawn>;
+
 export function resolveDaemonRuntime(options: {
   daemonModule?: Record<string, unknown>;
   resourceRoot: string;
@@ -248,6 +351,22 @@ export class ClientDaemonController {
     unverifiedTargets?: unknown[];
     session?: Record<string, unknown>;
   }>;
+  findMatchingInFlightStopLedger(
+    ledgerRes: { ok: boolean; ledger?: Record<string, unknown> } | null | undefined,
+    seqBeforeIpc: number | undefined,
+    options?: {
+      clearSession?: boolean;
+      expectedIdentity?: {
+        origin?: string;
+        coreId?: string;
+        sessionId?: string;
+        loginGeneration?: number;
+        tokenVersion?: number;
+      };
+      targetState?: string;
+      lockActive?: boolean;
+    },
+  ): Record<string, unknown> | null;
   stopAllAndVerify(
     timeoutMs?: number,
     options?: {
