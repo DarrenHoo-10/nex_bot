@@ -1,6 +1,22 @@
 use super::*;
 use core_wire::domains::identity::Challenge;
 
+#[cfg(test)]
+mod expiry_tests;
+
+// Closed browser challenges must stop the client's poll loop, even for
+// historical rows that persisted 5xx, 429 or a missing/invalid status.
+fn terminal_reason(status: Option<u64>, message: &str) -> (u16, String) {
+    match status {
+        Some(s @ (400 | 401 | 403 | 409 | 410)) => (s as u16, message.to_owned()),
+        _ if message.contains("重新登录") => (401, message.to_owned()),
+        _ => (
+            401,
+            format!("{}，请重新登录", message.trim_end_matches("，请稍后重试")),
+        ),
+    }
+}
+
 pub struct PendingLogin {
     pub configuration_valid: bool,
     pub id: String,
@@ -14,6 +30,28 @@ pub struct PendingLogin {
     pub version: i64,
 }
 impl<M: Send> PgTx<M> {
+    pub async fn login_exchange_saved(
+        &mut self,
+        effect: &str,
+        id: &str,
+        kind: &str,
+    ) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.identity_effect WHERE wid=$1 AND id=$2 AND ref=$3 AND kind=$4 AND state='done')")
+            .bind(self.context().wid()).bind(effect).bind(id).bind(kind).fetch_one(self.connection()).await.map_err(db_error)
+    }
+    pub async fn exchange_may_have_run(&mut self, id: &str, kind: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.identity_effect WHERE wid=$1 AND kind=$2 AND ref=$3
+            AND state IN ('sending','unknown','done'))",
+        )
+        .bind(self.context().wid())
+        .bind(kind)
+        .bind(id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn pending_login(
         &mut self,
         id: Option<&str>,
@@ -63,13 +101,10 @@ impl<M: Send> PgTx<M> {
                 "pending" => {}
                 _ => {
                     if let Some(msg) = step["errorMessage"].as_str().filter(|s| !s.is_empty()) {
-                        let code = step["errorStatus"]
-                            .as_u64()
-                            .filter(|s| matches!(s, 400 | 401 | 403 | 409 | 410 | 503))
-                            .unwrap_or(503);
+                        let (status, message) = terminal_reason(step["errorStatus"].as_u64(), msg);
                         return Err(CoreError::Identity {
-                            status: code as u16,
-                            message: msg.to_owned().into(),
+                            status,
+                            message: message.into(),
                             code: None,
                         });
                     }
@@ -86,7 +121,9 @@ impl<M: Send> PgTx<M> {
         let configuration_valid = hash(&secret.nonce) == nonce
             && matches!(secret.purpose.as_str(), "login" | "link")
             && self.provider().await?.version == secret.version;
-        if !configuration_valid && state.is_none() {
+        // An undelivered grant must terminate through the bound login
+        // handler, which schedules its cleanup in the denial transaction.
+        if !configuration_valid && state.is_none() && !secret.legacy_grant {
             return Err(error(409, "用户中心配置已变化，请重新登录"));
         }
         Ok(PendingLogin {
@@ -186,24 +223,66 @@ impl PgWrite {
         Ok(())
     }
     pub async fn hold_login(&mut self, p: &PendingLogin, vault: &Vault) -> Result<()> {
-        let sql = "UPDATE control.identity_secrets k SET ciphertext=$3 FROM control.login_transactions t
-                   WHERE t.wid=$1 AND k.wid=t.wid AND t.secret_ref=k.id AND t.id=$2 AND t.status='pending' AND t.expires_at>$4 AND t.attempts=1 AND t.version=$5";
-        let n = sqlx::query(sql)
-            .bind(self.context().wid())
-            .bind(&p.id)
-            .bind(vault.seal(&p.secret)?)
-            .bind(now())
-            .bind(p.version + 1)
-            .execute(self.connection())
+        self.store_login_secret(p, &p.secret, vault).await
+    }
+    pub async fn freeze_legacy_grant(
+        &mut self,
+        p: &PendingLogin,
+        target: Uuid,
+        upstream: &core_wire::domains::identity::Upstream,
+        vault: &Vault,
+    ) -> Result<()> {
+        let mut secret = p.secret.clone();
+        secret.upstream = Some(upstream.clone());
+        secret.legacy_grant = true;
+        self.store_login_secret(p, &secret, vault).await?;
+        self.reserve_grant(&p.id, target, upstream, vault, true)
             .await
-            .map_err(db_error)?
-            .rows_affected();
+    }
+    async fn store_login_secret(
+        &mut self,
+        p: &PendingLogin,
+        secret: &Challenge,
+        vault: &Vault,
+    ) -> Result<()> {
+        // For an existing challenge: owner (if needed), login row, login
+        // secret, then grant/effects. UPDATE ... FROM only locks its target.
+        // Keep the login row locked through the grant reservation and commit.
+        let wid = self.context().wid();
+        let (reference, expires) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT secret_ref,expires_at FROM control.login_transactions
+             WHERE wid=$1 AND id=$2 AND status='pending' AND expires_at>$3
+               AND version=$4 AND attempts=$5 AND attempts>0 AND client_binding_hash=$6
+             FOR UPDATE",
+        )
+        .bind(wid)
+        .bind(&p.id)
+        .bind(now())
+        .bind(p.version)
+        .bind(p.attempts)
+        .bind(&p.binding)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or_else(invalid_challenge)?;
+        if expires <= now() {
+            return Err(invalid_challenge());
+        }
+        let n =
+            sqlx::query("UPDATE control.identity_secrets SET ciphertext=$3 WHERE wid=$1 AND id=$2")
+                .bind(wid)
+                .bind(reference)
+                .bind(vault.seal(secret)?)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?
+                .rows_affected();
         if n != 1 {
             return Err(invalid_challenge());
         }
         Ok(())
     }
-    pub async fn confirm_browser_exchange(
+    pub async fn confirm_login_exchange(
         &mut self,
         id: &str,
         login: &str,
@@ -217,14 +296,33 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub async fn finish_legacy_grant(&mut self, effect: &str, grant: &str) -> Result<()> {
+        self.finish_identity_effect(effect, "done").await?;
+        // A matching response proves delivery of this exact grant even if
+        // a previous response was lost before the directory write.
+        sqlx::query("UPDATE control.identity_effect SET state='closed',updated_at=$3,resolution='grant_confirmed'
+            WHERE wid=$1 AND kind='accept' AND ref=$2 AND state IN ('unknown','sending')")
+            .bind(self.context().wid()).bind(grant).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
     pub async fn close_login(&mut self, id: &str) -> Result<()> {
+        self.end_login(id, false).await?;
+        self.retire_interactive_grant(id).await?;
+        Ok(())
+    }
+    pub async fn consume_login(&mut self, id: &str) -> Result<()> {
+        self.end_login(id, true).await
+    }
+    async fn end_login(&mut self, id: &str, consumed: bool) -> Result<()> {
         let w = self.context().wid();
-        let sql = "UPDATE control.login_transactions SET status='denied',secret_ref=NULL,version=version+1
+        let sql = "UPDATE control.login_transactions SET status=CASE WHEN $4 THEN 'consumed' ELSE 'denied' END,
+                   consumed_at=CASE WHEN $4 THEN $3::bigint END,secret_ref=NULL,version=version+1
                    WHERE wid=$1 AND id=$2 AND status='pending' AND expires_at>$3";
         let n = sqlx::query(sql)
             .bind(w)
             .bind(id)
             .bind(now())
+            .bind(consumed)
             .execute(self.connection())
             .await
             .map_err(db_error)?
@@ -232,33 +330,86 @@ impl PgWrite {
         if n != 1 {
             return Err(error(401, "登录事务已使用，请重新登录"));
         }
+        self.drop_login_secret(id).await
+    }
+    async fn drop_login_secret(&mut self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM control.identity_secrets WHERE wid=$1 AND id=$2")
-            .bind(w)
+            .bind(self.context().wid())
             .bind(format!("identity-login:{id}"))
             .execute(self.connection())
             .await
             .map_err(db_error)?;
         Ok(())
     }
-    pub async fn terminal_login(&mut self, id: &str, status: u16, message: &str) -> Result<()> {
+    pub async fn terminal_login(
+        &mut self,
+        id: &str,
+        status: u16,
+        message: &str,
+    ) -> Result<(u16, String)> {
+        let (status, message) = terminal_reason(Some(status.into()), message);
         sqlx::query("UPDATE control.login_transactions SET challenge_json=(coalesce(challenge_json,'{}')::jsonb || $3::jsonb)::text WHERE wid=$1 AND id=$2 AND status='denied'")
             .bind(self.context().wid()).bind(id).bind(serde_json::json!({"errorStatus":status,"errorMessage":message}))
             .execute(self.connection()).await.map_err(db_error)?;
+        Ok((status, message))
+    }
+    async fn expire_logins(&mut self, at: i64) -> Result<()> {
+        let w = self.context().wid();
+        let expired: Vec<String> = sqlx::query_scalar(
+            "UPDATE control.login_transactions SET status='expired',secret_ref=NULL
+             WHERE wid=$1 AND status='pending' AND expires_at<=$2 RETURNING id",
+        )
+        .bind(w)
+        .bind(at)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for id in expired {
+            // A separate statement sees the reservation even if the UPDATE
+            // waited for a concurrent freeze. Ordinary expiry still needs the
+            // login secret; a grant has its own encrypted upstream session.
+            let reserved: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM control.identity_effect
+                 WHERE wid=$1 AND id=$2 AND kind='grant_pending' AND state='ready')",
+            )
+            .bind(w)
+            .bind(format!("grant_logout:{id}"))
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if reserved {
+                self.drop_login_secret(&id).await?;
+                self.retire_interactive_grant(&id).await?;
+            } else {
+                self.queue_identity("expire_login", &id).await?;
+            }
+        }
         Ok(())
     }
-    pub async fn consume_login(&mut self, id: &str) -> Result<()> {
-        let sql = "UPDATE control.login_transactions SET status='consumed',consumed_at=$3
-                   WHERE wid=$1 AND id=$2 AND status='denied' AND expires_at>$3";
-        let n = sqlx::query(sql)
-            .bind(self.context().wid())
-            .bind(id)
-            .bind(now())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?
-            .rows_affected();
-        if n != 1 {
-            return Err(invalid_challenge());
+    // Earlier writers could commit a paused reservation after expiry had
+    // already run. Reconcile these only on startup, never on each tick.
+    async fn recover_orphan_grants(&mut self) -> Result<()> {
+        let w = self.context().wid();
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT substr(f.id,length('grant_logout:')+1) FROM control.identity_effect f
+             WHERE f.wid=$1 AND f.kind='grant_pending' AND f.state='ready'
+               AND starts_with(f.id,'grant_logout:')
+               AND NOT EXISTS (SELECT FROM control.login_transactions t WHERE t.wid=f.wid
+                    AND t.id=substr(f.id,length('grant_logout:')+1) AND t.status='pending')",
+        )
+        .bind(w)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for id in ids {
+            self.drop_login_secret(&id).await?;
+            if self.retire_interactive_grant(&id).await? {
+                // The reservation now owns cleanup, including upstream revoke.
+                sqlx::query("UPDATE control.identity_effect SET state='closed',resolution='grant_cleanup',updated_at=$3
+                    WHERE wid=$1 AND id=$2 AND kind='expire_login' AND state IN ('ready','sending','unknown')")
+                    .bind(w).bind(format!("expire_login:{id}")).bind(now())
+                    .execute(self.connection()).await.map_err(db_error)?;
+            }
         }
         Ok(())
     }
@@ -266,8 +417,30 @@ impl PgWrite {
         &mut self,
         recover: bool,
     ) -> Result<Option<(String, Option<String>)>> {
+        self.maintain_identity_until(
+            recover,
+            &tokio_util::sync::CancellationToken::new(),
+            Uuid::new_v4(),
+        )
+        .await
+    }
+    pub async fn maintain_identity_until(
+        &mut self,
+        recover: bool,
+        stop: &tokio_util::sync::CancellationToken,
+        attempt: Uuid,
+    ) -> Result<Option<(String, Option<String>)>> {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let w = self.context().wid();
         let at = now();
+        // Acquire expired login rows before touching effects, in the same
+        // order as hold_login, freeze_legacy_grant and close_login.
+        self.expire_logins(at).await?;
+        if recover {
+            self.recover_orphan_grants().await?;
+        }
         sqlx::query("DELETE FROM control.refresh_receipt WHERE wid=$1 AND expires<=$2")
             .bind(w)
             .bind(at)
@@ -300,20 +473,29 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        // Auto-login has no challenge row. Once the upstream session has
-        // expired, retire its uncertain cleanup without asserting success.
+        // The one-shot revoke may have been sent before a crash. Do not
+        // retain its cookie or resubmit it when its outcome is unknown.
+        sqlx::query(
+            "DELETE FROM control.identity_secrets s USING control.identity_effect f
+            WHERE f.wid=$1 AND s.wid=f.wid AND f.kind='register_revoke'
+            AND f.state='unknown' AND s.id='identity-session:grant:'||f.ref",
+        )
+        .bind(w)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        // Expiry is the only automatic close for an uncertain upstream revoke.
         sqlx::query("UPDATE control.identity_effect SET state='closed',resolution='session_expired',updated_at=$2
             WHERE wid=$1 AND kind='register_revoke' AND state='unknown' AND valid_until<=$2")
-            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='auto_login_closed',updated_at=$2
-            FROM control.identity_effect l WHERE f.wid=$1 AND l.wid=f.wid AND l.id=f.ref AND f.state='unknown'
-            AND f.kind='accept' AND l.kind='register_login' AND l.state IN ('failed','closed')")
             .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         // A consumed, expired or cancelled login cannot be continued. Close
         // its attempt without pretending to know the provider outcome.
         sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='login_closed',updated_at=$2
             FROM control.login_transactions t WHERE f.wid=$1 AND t.wid=f.wid AND t.id=f.ref AND f.state='unknown'
-            AND f.kind<>'delete' AND (t.status<>'pending' OR t.expires_at<=$2)")
+            AND f.kind NOT IN ('delete','register_revoke') AND (t.status<>'pending' OR t.expires_at<=$2)
+            AND (f.kind<>'accept' OR NOT EXISTS(
+                SELECT FROM control.identity_effect g WHERE g.wid=f.wid
+                  AND g.id='grant_logout:'||f.ref AND g.state IN ('ready','sending','unknown')))")
             .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at)
                 SELECT wid,'legacy_hold:'||id,'legacy_hold',json_build_array(ref,id)::text,'ready',$2
@@ -321,16 +503,19 @@ impl PgWrite {
                 ON CONFLICT DO NOTHING").bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         // A permanently removed destination cannot acknowledge old work.
         // Retire even paused heads so they cannot hide later entries.
-        sqlx::query("UPDATE control.identity_effect f
+        let retired: Vec<String> = sqlx::query_scalar("UPDATE control.identity_effect f
             SET state='done',resolution='target_deleted',paused=false,updated_at=$2
             WHERE f.wid=$1 AND f.legacy_target IS NOT NULL AND f.state='ready' AND (
                EXISTS(SELECT FROM control.identity i WHERE i.wid=f.wid AND i.target_wid=f.legacy_target AND i.revoked_at IS NOT NULL)
                OR EXISTS(SELECT FROM control.identity_effect d WHERE d.wid=f.wid AND d.kind='delete'
-                  AND d.ref=f.legacy_target::text AND d.state='done'))")
-            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+                  AND d.ref=f.legacy_target::text AND d.state='done')) RETURNING f.id")
+            .bind(w).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
+        for id in retired {
+            self.settle_auto_grant(&id).await?;
+        }
         sqlx::query("DELETE FROM control.identity_nonce WHERE wid=$1 AND deadline<$2")
             .bind(w)
-            .bind(at)
+            .bind(at - 60_000)
             .execute(self.connection())
             .await
             .map_err(db_error)?;
@@ -342,18 +527,6 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        let sql = "UPDATE control.login_transactions SET status='expired',secret_ref=NULL
-                   WHERE wid=$1 AND status='pending' AND expires_at<=$2
-                   RETURNING id";
-        let expired: Vec<String> = sqlx::query_scalar(sql)
-            .bind(w)
-            .bind(at)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?;
-        for id in expired {
-            self.queue_identity("expire_login", &id).await?;
-        }
         let sql = "INSERT INTO control.identity_effect SELECT wid,'logout:'||session_id,'logout',session_id,'ready',$2 FROM control.identity_revocations
                    WHERE wid=$1 AND next_attempt_at<=$2
                    ON CONFLICT DO NOTHING";
@@ -363,12 +536,16 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let sql = "SELECT f.id,s.ciphertext FROM control.identity_effect f
                    LEFT JOIN control.identity_revocations r ON f.kind='logout' AND r.wid=f.wid AND r.session_id=f.ref
                    LEFT JOIN control.identity_secrets s ON f.wid=s.wid AND s.id=CASE WHEN f.kind='logout'
-                     THEN r.secret_ref ELSE 'identity-login:'||f.ref END
+                     THEN r.secret_ref WHEN f.kind='register_revoke' THEN 'identity-session:grant:'||f.ref
+                     ELSE 'identity-login:'||f.ref END
                      AND f.attempts<3 AND (f.kind<>'logout' OR (r.attempts<3 AND r.expires_at>$2))
-                   WHERE f.wid=$1 AND f.kind IN ('expire_login','logout') AND f.state='ready' AND f.due_ms<=$2
+                   WHERE f.wid=$1 AND f.kind IN ('expire_login','logout','register_revoke') AND f.state='ready' AND f.due_ms<=$2
                    ORDER BY f.updated_at,f.id LIMIT 1 FOR UPDATE OF f SKIP LOCKED";
         let row = sqlx::query_as::<_, (String, Option<String>)>(sql)
             .bind(w)
@@ -377,8 +554,12 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         if let Some((id, _)) = &row {
-            sqlx::query("UPDATE control.identity_effect SET state='sending',updated_at=$3,attempts=attempts+1
-                        WHERE wid=$1 AND id=$2").bind(w).bind(id).bind(at)
+            if stop.is_cancelled() {
+                return Ok(None);
+            }
+            sqlx::query("UPDATE control.identity_effect SET state='sending',updated_at=$3,attempts=attempts+1,
+                        dispatch_id=$4,dispatch_result=NULL
+                        WHERE wid=$1 AND id=$2").bind(w).bind(id).bind(at).bind(attempt)
                 .execute(self.connection()).await.map_err(db_error)?;
             if let Some(s) = id.strip_prefix("logout:") {
                 sqlx::query("UPDATE control.identity_revocations SET attempts=attempts+1,next_attempt_at=$3 WHERE wid=$1 AND session_id=$2")
@@ -390,9 +571,11 @@ impl PgWrite {
     pub async fn retry_change(&mut self, id: &str, rejection: Option<Rejection>) -> Result<()> {
         let n = sqlx::query(
             "UPDATE control.identity_effect SET state='ready',updated_at=$3,
-                    rejection=coalesce($4,rejection),attempts=attempts+($4::text IS NOT NULL)::int,
+                    rejection=coalesce($4,rejection),
+                    attempts=attempts+($4::text IS NOT NULL OR starts_with(id,'grant_logout:'))::int,
                     paused=($4 IS NOT NULL AND attempts>=9),
-                    due_ms=CASE WHEN $4 IS NULL THEN 0 ELSE $3+1000*(1 << least(8,attempts)) END
+                    due_ms=CASE WHEN $4 IS NULL AND NOT starts_with(id,'grant_logout:') THEN 0
+                        ELSE $3+1000*(1 << least(8,attempts)) END
                     WHERE wid=$1 AND id=$2 AND state='sending' AND kind IN
                     ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold')",
         )
@@ -411,6 +594,15 @@ impl PgWrite {
     // None means a missing/corrupt/expired secret. Retire only that item.
     pub async fn finish_revoke(&mut self, id: &str, success: Option<bool>) -> Result<()> {
         let w = self.context().wid();
+        if let Some(grant) = id.strip_prefix("register_revoke:") {
+            let state = match success {
+                Some(true) => "done",
+                Some(false) => "unknown",
+                None => "failed",
+            };
+            self.finish_identity_effect(id, state).await?;
+            return self.drop_grant_secret(grant).await;
+        }
         if success == Some(false) {
             let at = now();
             let n=sqlx::query("UPDATE control.identity_effect f SET state='ready',updated_at=$3,due_ms=$3+60000

@@ -198,6 +198,15 @@ async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
         let cfg=Config{ports:Arc::new(Finance(false)),..config(PathBuf::new())};
         let state=AppState::new(Default::default(),HttpConfig{core_id:"test".into(),now:SystemTime::now},store.clone(),auth).with_service(cfg);
         let app=http::router(&[ROUTES],state);
+        let mut bodies=Vec::new();
+        for path in ["/api/memory/items","/api/memory/items/"] {
+            let response=app.clone().oneshot(Request::get(path).header("authorization","owner").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status().as_u16(),200);
+            bodies.push(serde_json::from_slice::<Value>(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap());
+        }
+        assert_eq!(bodies[0],bodies[1]);
+        let post=app.clone().oneshot(Request::post("/api/memory/items/").header("authorization","owner").body(Body::empty()).unwrap()).await.unwrap();
+        assert!(!post.status().is_success());
         let bridge=LibraryBridge{wid:db.wid,gate:Arc::new(Owner)};
         for phase in ["before","pending","completed"] {
             if phase=="pending" {
@@ -273,7 +282,14 @@ async fn delegated_finance_rejected_on_all_memory_routes() {
         )
         .with_service(config(PathBuf::new()));
         let app = http::router(&[ROUTES], state);
-        let gets = ["core", "document", "retrieval", "items", "items/status"];
+        let gets = [
+            "core",
+            "document",
+            "retrieval",
+            "items",
+            "items/",
+            "items/status",
+        ];
         let posts = [
             "",
             "auto-context",

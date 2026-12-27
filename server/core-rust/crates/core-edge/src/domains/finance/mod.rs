@@ -25,8 +25,6 @@ use uuid::Uuid;
 pub trait Transfer: Send + Sync {
     /// Signed, one-use handoff to W. Its response contains only the assistant id.
     fn accept<'a>(&'a self, wid: Uuid, session: &'a str, grant: &'a Value) -> Reply<'a, String>;
-    /// D02 installs the legacy locator before returning N's response.
-    fn legacy<'a>(&'a self, wid: Uuid, session: &'a str, grant: &'a Value) -> Reply<'a, Value>;
     fn verify<'a>(
         &'a self,
         wid: Uuid,
@@ -120,12 +118,11 @@ async fn exchange(
     // Persist exactly one disposition. An uncertain registration must
     // never trigger a second, contradictory failure write or a new redeem.
     let outcome = match &result {
-        Ok(Redeemed::Local { digest, grant, .. }) => ExchangeOutcome::Local {
+        Ok(Redeemed { digest, grant, .. }) => ExchangeOutcome::Local {
             digest,
             grant,
             primary: api.primary,
         },
-        Ok(Redeemed::Legacy(_)) => ExchangeOutcome::Legacy,
         Err(CoreError::StaleFence) => return Err(CoreError::StaleFence.into()),
         Err(_) => failure,
     };
@@ -140,10 +137,7 @@ async fn exchange(
             },
         )
         .await;
-    let body = match settle_exchange(result, registered)? {
-        Redeemed::Legacy(value) => value,
-        Redeemed::Local { body, .. } => body,
-    };
+    let body = settle_exchange(result, registered)?.body;
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
 
@@ -156,13 +150,10 @@ fn settle_exchange<T>(result: Result<T>, registered: Result<()>) -> Result<T> {
     }
 }
 
-enum Redeemed {
-    Legacy(Value),
-    Local {
-        body: Value,
-        grant: Value,
-        digest: String,
-    },
+struct Redeemed {
+    body: Value,
+    grant: Value,
+    digest: String,
 }
 
 impl FinanceEdge {
@@ -174,18 +165,19 @@ impl FinanceEdge {
             tx.session_owner(&issuer, s(&reply["subject"]), self.primary)
                 .await?
         };
+        // Stock delegations can be shared across sessions. Discard the
+        // response without persisting or renewing either token.
+        if target != self.primary {
+            return Err(error(403, "该账号暂不支持从 Stock 登录"));
+        }
         let grant = json!({"issuer":reply["issuer"],"subject":reply["subject"],"instanceId":self.stock.instance,"coreId":self.stock.core,
             "delegationId":reply["delegationId"],"expiresAt":reply["expiresAt"],"delegationToken":field(&reply["delegationToken"],1024)?,"refreshToken":field(&reply["refreshToken"],1024)?});
-        if target != self.primary {
-            let value = self.transfer.legacy(target, session, &grant).await?;
-            return Ok(Redeemed::Legacy(value));
-        }
         let bot = self.transfer.accept(target, session, &grant).await?;
         if bot.is_empty() {
             return Err(CoreError::Forbidden);
         }
         let bearer = format!("stock_{}", token()?);
-        Ok(Redeemed::Local {
+        Ok(Redeemed {
             digest: hash(&bearer),
             body: json!({"botId":bot,"token":bearer,"expiresAt":grant["expiresAt"]}),
             grant,

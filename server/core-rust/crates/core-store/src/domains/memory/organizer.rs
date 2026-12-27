@@ -2,6 +2,7 @@
 //! and retries. An organizer never receives a manager context.
 use super::*;
 use std::sync::Arc;
+pub mod d22;
 
 // Only D27 purposes with a legacy background equivalent can leave the
 // workspace. Topic work (including correction) and deduplication use

@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod api;
 mod chat;
 mod delegate;
+mod desk;
 mod devices;
 mod fetch;
 mod holds;
@@ -28,6 +29,10 @@ pub use registration::ExternalResult;
 mod wake;
 pub use wake::Dispatch;
 type Port = dyn Runtime<PgWrite>;
+impl organizer::Writer for PgWrite {
+    type Reader = PgRead;
+}
+pub use desk::TaskView;
 pub struct Services<'a> {
     pub port: &'a Port,
     pub key: &'a VaultKey,
@@ -153,83 +158,30 @@ impl<M: Send> PgTx<M> {
  FROM app.external_bots e JOIN app.bots b ON b.wid=e.wid AND b.id=e.bot_id WHERE e.wid=$1 AND b.status<>'deleted' ORDER BY e.created_at,e.bot_id")
  .bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)
     }
+
     pub async fn external_reachable(&mut self, bot: &str) -> Result<bool> {
         trusted(self.context())?;
-        let Some(r) = self.external_snapshot(bot).await? else {
+        let row:Option<(Value,i64)> = sqlx::query_as("SELECT jsonb_build_object(
+            'status',b.status,'wake_url',e.wake_url,'wake_status',e.wake_status,
+            'wake_failures',e.wake_failures,'last_wake_at',e.last_wake_at,
+            'signal_key_hash',e.signal_key_hash IS NOT NULL,'checkin_every_minutes',e.checkin_every_minutes,
+            'last_seen_at',e.last_seen_at,'signal_last_seen_at',e.signal_last_seen_at),
+            floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+            FROM app.external_bots e JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id)
+            WHERE e.wid=$1 AND e.bot_id=$2 AND b.owner_user_id='local-owner'")
+            .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((r, now)) = row else {
             return Ok(false);
         };
-        let now = self.external_now().await?;
         Ok(r["status"] == "active"
             && ((r["wake_url"].is_string() && r["wake_status"] == "active" && wake::due(&r, now))
-                || ((!r["signal_key_hash"].is_null() || !r["checkin_every_minutes"].is_null())
+                || ((r["signal_key_hash"] == true || !r["checkin_every_minutes"].is_null())
                     && now
                         - r["last_seen_at"]
                             .as_i64()
                             .unwrap_or_default()
                             .max(r["signal_last_seen_at"].as_i64().unwrap_or_default())
                         < 600000)))
-    }
-}
-
-impl PgWrite {
-    /// Quiesce admissions and drain before this snapshot, then fence the issuing boot.
-    pub async fn external_cutover(&mut self) -> Result<ReturnLedger> {
-        if !matches!(self.context().principal(), Principal::Job(_)) {
-            return Err(CoreError::Forbidden);
-        }
-        self.lock_workflow().await?;
-        let wid = self.context().wid();
-        let now = self.external_now().await?;
-        // Retain the outbox evidence. A hold ceases to have any authority
-        // after 660s, even if its original sender died before saving a reply.
-        let mut uncertain:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox o
-            LEFT JOIN app.external_wakes w ON w.wid=o.wid AND w.id=o.payload_ref
-            WHERE o.wid=$1 AND o.kind IN ('external.wake','groups.external') AND o.state NOT IN ('sent','failed')
-            AND NOT (o.kind='external.wake' AND o.state='unknown' AND (coalesce(w.kind='hold' AND (w.created_at<=$2 OR w.result->>'acknowledged'='true'),false)
-                OR (w.id IS NOT NULL AND NOT EXISTS(SELECT FROM app.external_bots b WHERE b.wid=w.wid AND b.bot_id=w.bot_id)))))")
-            .bind(wid).bind(now-660000).fetch_one(self.connection()).await.map_err(db_error)?;
-        let mut devices = vec![];
-        let holds: Vec<(String, Value)> =
-            sqlx::query_as("SELECT device_id,state FROM app.external_holds WHERE wid=$1")
-                .bind(wid)
-                .fetch_all(self.connection())
-                .await
-                .map_err(db_error)?;
-        for (device, mut state) in holds {
-            holds::expire(&mut state, now);
-            uncertain |= state["unknown"] == true
-                || state["release"] == true
-                || state["pending"].is_object();
-            if state["current"].is_object() {
-                devices.push(device);
-            }
-        }
-        let bots=sqlx::query_scalar("SELECT to_jsonb(e)-'wid' FROM app.external_bots e JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id) WHERE e.wid=$1 AND b.status='active'").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-        let codes = sqlx::query_scalar(
-            "SELECT to_jsonb(c)-'wid' FROM app.external_bot_pairing_codes c WHERE wid=$1",
-        )
-        .bind(wid)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        let cursors = sqlx::query_scalar(
-            "SELECT to_jsonb(c)-'wid' FROM app.external_bot_group_cursors c WHERE wid=$1",
-        )
-        .bind(wid)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        let calls=sqlx::query_scalar("SELECT to_jsonb(c)-'wid'-'wait_until' FROM app.external_bot_delegations c WHERE wid=$1").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-        Ok(ReturnLedger {
-            wid,
-            cut_epoch: self.context().cut_epoch(),
-            uncertain,
-            bots,
-            codes,
-            cursors,
-            calls,
-            devices,
-        })
     }
 }
 

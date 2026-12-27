@@ -375,7 +375,9 @@ async fn deletion_and_episode_never_reach_the_external_queue_or_material() {
             let mut tx=writer(&store,&owner).await;
             tx.lock_workflow().await.unwrap();
             if kind=="message-deletion" {
-                tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
+                tx.lock_workflow().await.unwrap();
+        sqlx::query("INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at) VALUES(app.current_wid(),'removal','a',$1,1)").bind(json!(["msg"]).to_string()).execute(tx.connection()).await.unwrap();
+        tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
             }else{
                 for sql in "DELETE FROM app.memory_work; DELETE FROM app.message_deletion_jobs;
                     DELETE FROM app.assistant_topic_evidence; DELETE FROM app.assistant_topics; DELETE FROM app.assistant_memories;

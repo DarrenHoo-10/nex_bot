@@ -1,0 +1,148 @@
+{
+  "copies": [
+    [
+      "demo_bot",
+      "demo-bot-git",
+      true
+    ],
+    [
+      "repo",
+      "repo_copy-12",
+      true
+    ],
+    [
+      "ab",
+      "ab-copy",
+      false
+    ],
+    [
+      "前端页面",
+      "前端页面二",
+      false
+    ],
+    [
+      "Demo",
+      "Ｄｅｍｏ-Backup",
+      true
+    ],
+    [
+      "alpha",
+      "alpha-doc",
+      false
+    ]
+  ],
+  "notes": [
+    "id1"
+  ],
+  "edited": "## 已定的\n- 用户修改\n- 修订（记录 01-01）\n\n## 查明的\n- 保留（记录 01-01）",
+  "protected": {
+    "kept": [
+      "d37a42a8c1a7b94c05c80f5de25cd9a6201f2486de1013bcb766f00e47acdb79"
+    ],
+    "deleted": [
+      "ddf3e8e65a9e777d18fe496b2a3f7a60376c281b7160dd5da6f6b666800ef396"
+    ]
+  },
+  "input": {
+    "turns": [
+      {
+        "speaker": "user",
+        "ref": "T1",
+        "date": "1970-01-01",
+        "prompt": "用户采用",
+        "reply": "好"
+      }
+    ],
+    "index": [
+      {
+        "slug": "guide",
+        "title": "测试",
+        "conclusion": "旧"
+      }
+    ],
+    "details": [
+      {
+        "slug": "guide",
+        "aliases": [],
+        "ongoing": false,
+        "open": "",
+        "size": "18/3000",
+        "body": "L1: ## 已定的\nL2: - 用户修改\nL3: - 未改"
+      }
+    ]
+  },
+  "prompts": [
+    "95f35e0b2309667f8d053715b9864fa23922b57bb0ecc2a1fb8a9454f6a488a3",
+    "51a8a4ed543d8456b6614799080e637dbacca8f3b4bdc11f7dfcf3d7ff67b295",
+    "a012e7b4fab918061239778401751618606b06677cb2b935701b065a7786922a",
+    "2d69c156c95ef3892d4342ca619e2ecfa635d86423564c84796f3124d0a23981",
+    "c579fbec1464f8d0ce5fdad6e99154172c5e08b042422818e639abbce7f286b9"
+  ],
+  "toc": [
+    "1ea8d2195c5f3a55ff12f55bb49e0fdcc841f51d22860f66ddef3018f73cdcd5",
+    1,
+    252,
+    250,
+    true
+  ],
+  "links": [
+    "832f9be039a36181a7fc2766e53bd54fbb408d48021a1ae853e88ceb3c05c0f7",
+    1,
+    252,
+    250,
+    true
+  ],
+  "ranked": [
+    "d11",
+    "d12",
+    "d13",
+    "d14",
+    "d15",
+    "d16",
+    "d17",
+    "d18",
+    "d19",
+    "d20",
+    "d21",
+    "d22",
+    "d23",
+    "d24",
+    "d25",
+    "d26",
+    "d27",
+    "d28",
+    "d29",
+    "d30",
+    "d31",
+    "d32",
+    "d33",
+    "d34",
+    "d35",
+    "d36",
+    "d37",
+    "d38",
+    "d39",
+    "d40",
+    "d41",
+    "d42",
+    "d43",
+    "d44",
+    "d45",
+    "d46",
+    "d47",
+    "d48",
+    "d49"
+  ],
+  "lanes": [
+    "begin:z",
+    "begin:b",
+    "end:z",
+    "end:b",
+    "begin:a",
+    "end:a",
+    "begin:c",
+    "end:c",
+    "begin:d",
+    "end:d"
+  ]
+}

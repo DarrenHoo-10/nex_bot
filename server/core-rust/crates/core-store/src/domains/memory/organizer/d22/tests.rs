@@ -433,3 +433,20 @@ async fn current_matches_material_digest_and_rejects_stale_sources() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn dedupe_binding_accepts_cross_bot_user_leaves_only() {
+    isolated(|db|async move{
+        let (store,owner)=setup(&db).await;
+        let mut tx=writer(&store,&owner).await;
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("UPDATE app.assistant_memories SET bot_id='b' WHERE id='t'").execute(tx.connection()).await.unwrap();
+        sqlx::query("UPDATE app.assistant_topics SET bot_id='b',maintainer='a' WHERE topic_id='t'").execute(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,last_seq,created_at,organizer)
+            VALUES(app.current_wid(),'fold','a','dedupe-v1',ARRAY['parent','t'],'input',7,0,1,'b')").execute(tx.connection()).await.unwrap();
+        let item=source("fold",7);
+        assert!(binding(&mut tx,"b",&item,"hash").await.unwrap().is_some());
+        sqlx::query("UPDATE app.assistant_topics SET owner='bot' WHERE topic_id='t'").execute(tx.connection()).await.unwrap();
+        assert!(binding(&mut tx,"b",&item,"hash").await.unwrap().is_none());
+    }).await
+}

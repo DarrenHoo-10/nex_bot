@@ -94,10 +94,14 @@ impl PgWrite {
             // Imports may load the journal before tasks and note edits.
             // Bind their small projection keys before the first scrub,
             // not after the corresponding history has been destroyed.
-            exec!(self,"INSERT INTO app.memory_pending_targets(wid,rule_id,kind,target_id)
+            exec!(
+                self,
+                "INSERT INTO app.memory_pending_targets(wid,rule_id,kind,target_id)
                 SELECT s.wid,s.rule_id,s.kind,s.target_id FROM app.memory_erasure_scope s
-                WHERE s.wid=app.current_wid() AND s.rule_id=$1 AND s.kind IN ('conversations','editors')
-                ON CONFLICT DO NOTHING",key);
+                WHERE s.wid=app.current_wid() AND s.rule_id=$1 AND s.kind IS NOT NULL
+                ON CONFLICT DO NOTHING",
+                key
+            );
             if val!(self,"SELECT NOT chat_bound OR EXISTS(SELECT FROM app.tasks t JOIN app.memory_pending_targets p
                 ON p.wid=t.wid AND p.kind='tasks' AND p.target_id=t.id WHERE p.rule_id=$1 AND NOT EXISTS(
                  SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id))
@@ -298,15 +302,28 @@ impl PgWrite {
     }
 
     async fn expand_forget(&mut self, key: &str) -> Result<u64> {
-        Ok(exec!(
+        // D07 may already have replaced the body. The identifier remains
+        // necessary for dependent receipts and the frozen hook scope.
+        let messages = exec!(
             self,
             "INSERT INTO app.memory_pending_targets(wid,rule_id,kind,target_id)
+          SELECT m.wid,$1,'messages',m.id FROM app.message m JOIN app.memory_pending_targets p
+          ON p.wid=m.wid AND p.kind='tasks' AND p.target_id=m.task_id AND p.rule_id=$1
+          WHERE m.wid=app.current_wid() AND NOT EXISTS(SELECT FROM app.memory_pending_targets h
+           WHERE h.wid=m.wid AND h.rule_id=$1 AND h.kind='messages' AND h.target_id=m.id)
+          ON CONFLICT DO NOTHING",
+            key
+        );
+        Ok(messages
+            + exec!(
+                self,
+                "INSERT INTO app.memory_pending_targets(wid,rule_id,kind,target_id)
           SELECT s.wid,s.rule_id,s.kind,s.target_id FROM app.memory_erasure_scope s
           WHERE s.rule_id=$1 AND NOT EXISTS(SELECT FROM app.memory_pending_targets p
             WHERE p.wid=s.wid AND p.rule_id=$1 AND p.kind=s.kind AND p.target_id=s.target_id)
           ON CONFLICT DO NOTHING",
-            key
-        ))
+                key
+            ))
     }
 
     async fn forget_scope(&mut self, key: &str) -> Result<ForgetPlan> {
@@ -317,20 +334,25 @@ impl PgWrite {
         );
         let mut plan: ForgetPlan = serde_json::from_str(&raw).map_err(|_| CoreError::Internal)?;
         let targets:Vec<(String,Vec<String>)>=sqlx::query_as("SELECT kind,array_agg(target_id ORDER BY target_id COLLATE \"C\")
-             FROM app.memory_pending_targets WHERE rule_id=$1 AND kind IN ('messages','documents','memories','workspaceMemories')
+             FROM app.memory_pending_targets WHERE rule_id=$1 AND kind IN ('messages','tasks','bots','kbBooks','matchedKbBooks','documents','memories','workspaceMemories')
              GROUP BY kind").bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
         for (kind, ids) in targets {
-            match kind.as_str() {
-                "messages" => {
-                    plan.messages.extend(ids);
-                    plan.messages.sort_unstable();
-                    plan.messages.dedup();
-                }
-                "memories" => plan.memories = ids,
-                "documents" => plan.documents = ids,
-                "workspaceMemories" => plan.workspace_memories = ids,
+            let set = match kind.as_str() {
+                "messages" => &mut plan.messages,
+                "memories" => &mut plan.memories,
+                "documents" => &mut plan.documents,
+                "workspaceMemories" => &mut plan.workspace_memories,
+                "bots" => &mut plan.bots,
+                "tasks" => &mut plan.tasks,
+                "kbBooks" => &mut plan.kb_books,
+                "matchedKbBooks" => plan
+                    .matched_kb_books
+                    .get_or_insert_with(|| plan.kb_books.clone()),
                 _ => return Err(CoreError::Internal),
-            }
+            };
+            set.extend(ids);
+            set.sort_unstable();
+            set.dedup();
         }
         Ok(plan)
     }

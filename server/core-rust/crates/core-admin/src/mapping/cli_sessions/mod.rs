@@ -201,33 +201,37 @@ pub const TABLES: &[Mapping] = &[
             Column::legacy_seq(),
         ],
     ),
-    Mapping::copy(
-        "cli_agent_ops",
-        "app.cli_agent_ops",
-        &["id"],
-        &[
-            Column::new("id", Kind::Text),
-            Column::new("device_id", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("session_key", Kind::Text)
-            },
-            Column::new("op", Kind::Text),
-            Column::new("args_json", Kind::Text),
-            Column::new("status", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("error_code", Kind::Text)
-            },
-            Column::new("created_by", Kind::Text),
-            Column::new("created_at", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("finished_at", Kind::Integer)
-            },
-            Column::legacy_seq(),
-        ],
-    ),
+    Mapping {
+        // Used while a start is in flight; the result lives in group_cli_sessions.
+        ignored: &["group_id"],
+        ..Mapping::copy(
+            "cli_agent_ops",
+            "app.cli_agent_ops",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("device_id", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("session_key", Kind::Text)
+                },
+                Column::new("op", Kind::Text),
+                Column::new("args_json", Kind::Text),
+                Column::new("status", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("error_code", Kind::Text)
+                },
+                Column::new("created_by", Kind::Text),
+                Column::new("created_at", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("finished_at", Kind::Integer)
+                },
+                Column::legacy_seq(),
+            ],
+        )
+    },
     Mapping::copy(
         "cli_agent_requests",
         "app.cli_agent_requests",
@@ -612,42 +616,46 @@ pub const TABLES: &[Mapping] = &[
             Column::legacy_seq(),
         ],
     ),
-    Mapping::copy(
-        "cli_session_attention",
-        "app.cli_session_attention",
-        &["session_key"],
-        &[
-            Column::new("session_key", Kind::Text),
-            Column::new("workspace_id", Kind::Text),
-            Column::new("owner_user_id", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("phase", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("phase_since", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("turn_ended_at", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("turn_device_ended_at", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("turn_reason", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("turn_error", Kind::Text)
-            },
-            Column::new("turn_by_bot", Kind::Integer),
-            Column::new("seen_at", Kind::Integer),
-        ],
-    ),
+    Mapping {
+        // Phone notices are queued in cli_mobile_pending instead.
+        ignored: &["mobile_seen_at"],
+        ..Mapping::copy(
+            "cli_session_attention",
+            "app.cli_session_attention",
+            &["session_key"],
+            &[
+                Column::new("session_key", Kind::Text),
+                Column::new("workspace_id", Kind::Text),
+                Column::new("owner_user_id", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("phase", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("phase_since", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("turn_ended_at", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("turn_device_ended_at", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("turn_reason", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("turn_error", Kind::Text)
+                },
+                Column::new("turn_by_bot", Kind::Integer),
+                Column::new("seen_at", Kind::Integer),
+            ],
+        )
+    },
 ];
 
 #[cfg(test)]

@@ -104,9 +104,6 @@ impl Transfer for Target {
             Ok("b".into())
         })
     }
-    fn legacy<'a>(&'a self, _: Uuid, _: &'a str, _: &'a Value) -> Reply<'a, Value> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
     fn verify<'a>(
         &'a self,
         wid: Uuid,
@@ -301,10 +298,18 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
         INSERT INTO control.memberships VALUES(app.current_wid(),'personal','local-owner','active',1,1);
         INSERT INTO control.external_identities VALUES(app.current_wid(),'ext','local-owner','native-v1','iss','u','active',1,NULL);
         INSERT INTO control.identity_provider VALUES(app.current_wid(),1,'nex-user','iss','Test','ext',TRUE,1);").await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO control.identity(wid,issuer,subject,target_wid,verified_at,version)
+            VALUES(app.current_wid(),'iss','old',app.current_wid(),now(),1)").await;
+        let calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed=calls.clone();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr=listener.local_addr().unwrap();
         let server=tokio::spawn(async move{
             let fake=Router::new().route("/api/v1/finance/session-exchanges/redeem",post(|Json(req):Json<Value>|async move{
+                if req["code"]=="legacy" {
+                    return Ok(Json(json!({"issuer":"iss","subject":"old","instanceId":"i","coreId":"core","delegationId":"legacy-id",
+                        "expiresAt":now()+60000,"delegationToken":"test-old-grant","refreshToken":"test-old-refresh"})))
+                }
                 if req["code"]=="throttle" {
                     return Err(axum::http::StatusCode::TOO_MANY_REQUESTS);
                 }
@@ -313,6 +318,9 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
                 }
                 assert_eq!(req,json!({"code":"code","coreId":"core"}));
                 Ok(Json(json!({"issuer":"iss","subject":"u","instanceId":"i","coreId":"core","delegationId":"g","expiresAt":now()+60000,"delegationToken":"grant","refreshToken":"refresh","extra":"private"})))
+            })).layer(axum::middleware::from_fn(move |request:axum::extract::Request,next:axum::middleware::Next|{
+                observed.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                async move{next.run(request).await}
             }));
             axum::serve(listener,fake).await.unwrap();
         });
@@ -344,6 +352,23 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
             assert_eq!(state().await.unwrap(),"closed");
             assert_eq!(send(false).await.unwrap().status(),409);
         }
+        // The old target receives neither credential. Only one redeem may
+        // reach Stock, even if the client replays the same one-use code.
+        let old=||router.clone().oneshot(req().body(Body::from(r#"{"instanceId":"i","code":"legacy"}"#)).unwrap());
+        let before=calls.load(std::sync::atomic::Ordering::SeqCst);
+        let response=old().await.unwrap();
+        assert_eq!(response.status(),403);
+        let denied:Value=serde_json::from_slice(&to_bytes(response.into_body(),2048).await.unwrap()).unwrap();
+        assert_eq!(denied,json!({"error":"该账号暂不支持从 Stock 登录"}));
+        assert_eq!(old().await.unwrap().status(),409);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),before+1);
+        let clean:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM control.user_sessions)
+          AND NOT EXISTS(SELECT FROM app.stock_finance_sessions)
+          AND NOT EXISTS(SELECT FROM app.stock_finance_bindings)
+          AND NOT EXISTS(SELECT FROM control.finance_exchange f WHERE to_jsonb(f)::text LIKE '%test-old-%')
+          AND NOT EXISTS(SELECT FROM app.audit_records a WHERE to_jsonb(a)::text LIKE '%test-old-%')")
+          .fetch_one(&db.admin).await.unwrap();
+        assert!(clean);
         let payload=||Body::from(r#"{"instanceId":"i","code":"code"}"#);
         let response=router.clone().oneshot(req().header("origin","https://example.org").body(payload()).unwrap()).await.unwrap();
         assert_eq!(response.status(),403);

@@ -193,6 +193,69 @@ impl Shelf {
         found
     }
 }
+pub struct PageVector {
+    pub id: String,
+    pub model: String,
+    pub dims: usize,
+    pub digest: String,
+    pub bytes: Vec<u8>,
+}
+pub fn document_digest(title: &str, content: &str) -> String {
+    // JS slice(0, 3000) counts UTF-16 units, including a split surrogate.
+    let s = String::from_utf16_lossy(
+        &title
+            .encode_utf16()
+            .chain([10])
+            .chain(content.encode_utf16())
+            .take(3000)
+            .collect::<Vec<_>>(),
+    );
+    crate::legacy_digest::hash(&s)
+}
+/// Keep the global first 50, then verify against live content, then take
+/// 40 for fusion. Invalidated vectors must not be replaced by rank 51.
+#[derive(Default)]
+pub struct PageScan(Vec<(String, String, f64)>);
+impl PageScan {
+    pub fn batch(
+        &mut self,
+        ids: &[String],
+        rows: Vec<PageVector>,
+        vec: &Vector,
+        retrieval: &dyn Retrieval,
+    ) {
+        for row in rows {
+            if !ids.contains(&row.id)
+                || row.model != vec.model
+                || row.dims != vec.values.len()
+                || row.bytes.len() != row.dims * 4
+            {
+                continue;
+            }
+            if let Some(score) = retrieval
+                .similarity(vec, &row.bytes)
+                .filter(|v| v.is_finite())
+            {
+                self.0.push((row.id, row.digest, score))
+            }
+        }
+        self.0.sort_by(|a, b| b.2.total_cmp(&a.2));
+        self.0.truncate(50)
+    }
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|v| v.0.as_str())
+    }
+    pub fn verified(self, docs: &[&Page]) -> Vec<(String, f64)> {
+        self.0
+            .into_iter()
+            .filter_map(|(id, digest, score)| {
+                let p = docs.iter().find(|p| p.id == id)?;
+                (document_digest(&p.title, &p.content) == digest).then_some((id, score))
+            })
+            .take(40)
+            .collect()
+    }
+}
 pub struct Hit {
     pub value: Value,
     pub score: f64,
@@ -205,25 +268,29 @@ pub fn candidates(
     query: &str,
     retrieval: &dyn Retrieval,
     dense: &HashMap<(String, i64), f64>,
+    lexical: &[String],
 ) -> Vec<Hit> {
     let docs = books
         .iter()
         .flat_map(|b| b.pages.iter().map(move |p| (b, p)))
         .collect::<Vec<_>>();
-    let fields = docs
-        .iter()
-        .map(|(_, p)| (p.title.as_str(), p.content.as_str()))
-        .collect::<Vec<_>>();
-    let lexical = retrieval.lexical(query, &fields, 4);
+    let mut best = HashMap::<&str, f64>::new();
+    for ((id, _), &score) in dense {
+        if score.is_finite() {
+            best.entry(id)
+                .and_modify(|v| *v = v.max(score))
+                .or_insert(score);
+        }
+    }
     let mut vectors = docs
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, p))| dense.get(&(p.id.clone(), -1)).map(|v| (i, *v)))
+        .filter_map(|(i, (_, p))| best.get(p.id.as_str()).map(|v| (i, *v)))
         .collect::<Vec<_>>();
     vectors.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut out = vec![];
     for (i, (b, p)) in docs.iter().enumerate() {
-        let lex = lexical.iter().take(40).position(|k| *k == i);
+        let lex = lexical.iter().take(40).position(|k| *k == p.id);
         let vec = vectors.iter().take(40).position(|v| v.0 == i);
         if lex.is_none() && vec.is_none() {
             continue;
@@ -268,16 +335,34 @@ pub fn candidates(
         let value = json!({"bookId":b.id,"bookSlug":b.slug,"bookTitle":b.title,"documentId":p.id,"pageSlug":p.slug,"pageTitle":p.title,"summary":p.summary,"snippet":excerpt,"version":p.version,"updatedAt":p.updated_at,"stages":stages});
         let rerank = best.map_or_else(
             || format!("{}\n{}", p.title, p.content),
-            |c| format!("{}\n{}\n{}", p.title, c.heading, c.content),
+            |c| {
+                if c.heading.is_empty() {
+                    format!("{}\n{}", p.title, c.content)
+                } else {
+                    format!("{}\n{}\n{}", p.title, c.heading, c.content)
+                }
+            },
         );
         out.push(Hit {
             value,
             score,
             similarity: vec.map(|v| vectors[v].1),
-            rerank,
+            rerank: prompts::clip_tokens(&rerank, 512).into(),
             hash: stamp(b, p),
         })
     }
+    // JS Map insertion order breaks ties in lexical, then vector, rank order.
+    out.sort_by_key(|h| {
+        lexical
+            .iter()
+            .position(|id| h.value["documentId"] == *id)
+            .unwrap_or_else(|| {
+                40 + vectors
+                    .iter()
+                    .position(|v| h.value["documentId"] == docs[v.0].1.id)
+                    .unwrap_or(40)
+            })
+    });
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     out.truncate(20);
     out

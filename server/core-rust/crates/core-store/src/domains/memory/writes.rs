@@ -58,6 +58,11 @@ impl PgWrite {
         let bot = required(data, "botId", 100)?;
         self.memory_bot(owner, bot).await?;
         if let Some(call) = call {
+            if val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls c WHERE c.wid=app.current_wid() AND c.id=$1 AND
+               (EXISTS(SELECT FROM app.memory_pending_targets t WHERE t.wid=c.wid AND t.kind='tasks' AND t.target_id=c.task_id)
+                OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id)))",call){
+                return Err(CoreError::Conflict)
+            }
             let saved:Option<Value>=opt!(self,"SELECT jsonb_build_object('documentId',memory_document_id,'version',committed_version,'saved',true)
         FROM app.memory_write_receipts WHERE tool_call_id=$1 AND owner_user_id=$2 AND bot_id=$3",call,owner,bot);
             if let Some(v) = saved {

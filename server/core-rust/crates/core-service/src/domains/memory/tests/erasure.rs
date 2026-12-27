@@ -90,14 +90,16 @@ impl Hooks<PgRead, PgWrite> for Local {
     ) -> Pending<'a, Value> {
         panic!("local export needs no external hook")
     }
+    fn export_group<'a>(&'a self, _: &'a mut PgRead, _: &'a Selection) -> Pending<'a, Value> {
+        panic!("not used")
+    }
     fn copy_files<'a>(
         &'a self,
-        tx: &'a mut PgWrite,
-        source: &'a str,
-        target: &'a str,
-        content: &'a str,
-    ) -> Pending<'a, String> {
-        panic!("local export needs no external hook")
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a mut [(String, String)],
+    ) -> Pending<'a, ()> {
+        panic!("not used")
     }
 }
 
@@ -178,7 +180,7 @@ impl ForgetHooks<PgWrite> for Cleanup {
     }
 }
 
-async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFence) {
+async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, _fence: &WriteFence) {
     let reader = Reader {
         owner: OWNER,
         bot: "b",
@@ -252,7 +254,7 @@ async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFenc
         json!([])
     );
     drop(read);
-    let mut tx = store.write(ctx, fence).await.unwrap();
+    let mut tx = store.read(ctx).await.unwrap();
     let selection = Selection {
         bot_id: Some("b".into()),
         mode: "merged".into(),
@@ -260,7 +262,7 @@ async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFenc
         ..Default::default()
     };
     assert!(matches!(
-        tx.message_action("export", selection, &Local).await,
+        tx.export_messages(selection, &Local).await,
         Err(CoreError::Legacy { message, .. }) if matches!(message.as_ref(),"选中的消息已变化"|"选中的消息已删除")
     ));
 }
@@ -304,8 +306,8 @@ async fn chat_withdrawal_rolls_back_with_the_rule_and_survives_replay() {
         assert!(read.search_history("b","message:m2",&Local).await.unwrap().to_string().contains("保留消息"));
         let state:(i64,i64,i64,i64)=sqlx::query_as("SELECT
             (SELECT count(*) FROM app.memory_forgotten_tasks WHERE task_id='t'),
-            (SELECT count(*) FROM app.message_deletion_jobs WHERE id LIKE 'memory:%' AND message_ids::jsonb ? 'm1'),
-            (SELECT count(*) FROM app.message_deletion_jobs WHERE id NOT LIKE 'memory:%'),
+            (SELECT count(*) FROM app.memory_deletion_reviews r JOIN app.message_deletion_jobs j ON j.wid=r.wid AND j.id=r.job_id WHERE j.message_ids::jsonb ? 'm1'),
+            (SELECT count(*) FROM app.message_deletion_jobs),
             (SELECT count(*) FROM app.conversations WHERE title='旧标题')")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(state,(1,1,1,0));
@@ -423,6 +425,11 @@ async fn run_erasure(size: usize) {
         drop(guard);
         eprintln!("D27 erasure barrier {:?}",started.elapsed());
         check_hidden(&store,&ctx,&fence).await;
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.run_lease(wid,conversation_id,run_id,generation,runtime_id,owner_epoch,checkpoint_id,through,deadline_ms,created_ms)
+            SELECT app.current_wid(),'chat','new-run',2,'session',1,branch_head,through,9999999,10
+            FROM app.session_checkpoint WHERE conversation_id='chat' ORDER BY through DESC LIMIT 1"#).await;
+        check_runtime(&store,&ctx).await;
+        db.seed(&store,&ctx,&fence,"DELETE FROM app.run_lease WHERE run_id='new-run'").await;
         let pending=read_cost(&store,&ctx).await;
         eprintln!("D27 read size={size} median_ms (document, note, message, memory) idle={baseline:?} pending={pending:?}");
         let mut interrupted=0;
@@ -602,6 +609,78 @@ async fn read_cost(store: &PgStore, ctx: &WorkspaceContext) -> Vec<f64> {
     medians
 }
 
-async fn drain_chat(_store: &PgStore, _ctx: &WorkspaceContext, _fence: &WriteFence) {
-    panic!("synchronous D07 left an unfinished withdrawal");
+async fn drain_chat(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFence) {
+    let mut n = 0;
+    loop {
+        if n % 10 == 0 {
+            store.renew(ctx, fence).await.unwrap();
+        }
+        let mut tx = store.write(ctx, fence).await.unwrap();
+        let more = tx.drain_erasure().await.unwrap();
+        tx.commit().await.unwrap();
+        if !more {
+            break;
+        }
+        n += 1;
+        assert!(n < 3000);
+    }
+    eprintln!("D07 pages={n}");
+}
+
+async fn check_runtime(store: &PgStore, ctx: &WorkspaceContext) {
+    use core_domain::domains::runtime::Run;
+    use core_wire::runner::v1::{ApiProtocol, AuthScheme, Mode, StartRun};
+    let run = Run {
+        id: "new-run".into(),
+        generation: 2,
+        task: None,
+        bot: "b".into(),
+        conversation: "chat".into(),
+        runtime: "session".into(),
+        deadline: 9999999,
+        through: 3,
+    };
+    let start = StartRun {
+        conversation_id: "chat".into(),
+        task_id: None,
+        mode: Mode::Maintain,
+        maintain_reason: None,
+        task_input_ids: vec![],
+        inputs: vec![],
+        tools: vec![],
+        api_protocol: ApiProtocol::OpenaiCompletions,
+        auth_scheme: AuthScheme::Bearer,
+        policy_ref: "test".into(),
+        provider: "test".into(),
+        endpoint: "".into(),
+        model: "model".into(),
+        system_prompt: "".into(),
+        volatile_prompt: "".into(),
+        context_window: 4096,
+        max_output_tokens: 256,
+        reasoning: None,
+        image_input: false,
+        context_budget: None,
+        calibration: None,
+        calibration_trusted: false,
+        blocked_ranges: vec![],
+        opening_gap: None,
+        prepared_handover: None,
+        handover_idle_timeout_ms: None,
+        handover_total_timeout_ms: None,
+        handover_extended_timeout_ms: None,
+        restrict_private_network: true,
+        allowed_private_model_hosts: vec![],
+        committed_through: 3,
+        deadline: 9999999,
+    };
+    let spec = store
+        .read(ctx)
+        .await
+        .unwrap()
+        .load_run(&run, start)
+        .await
+        .unwrap();
+    assert!(!json!(spec.history.events).to_string().contains("清除样本"));
+    assert_eq!(spec.history.checkpoint.through, 3);
 }

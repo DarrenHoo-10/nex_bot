@@ -1,19 +1,10 @@
 use super::*;
 
-/// The baseline D26 Snapshot still lacks owner_user_id. Ship the owner and
-/// data together so the caller never needs to infer it from the first page.
 pub struct LibrarySnapshot {
     pub owner_user_id: String,
     pub source: Snapshot,
 }
-pub struct PageVector {
-    pub id: String,
-    pub model: String,
-    pub dims: usize,
-    pub digest: String,
-    pub bytes: Vec<u8>,
-}
-
+pub use lib::search::PageVector;
 pub(super) fn page_visibility(device: bool) -> String {
     let device = if device {
         "AND d.scope='workspace' AND d.id NOT LIKE 'nexagent-%' AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions' AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'"
@@ -174,7 +165,9 @@ impl PgWrite {
             self,
             r#"SELECT id FROM app.kb_books
           WHERE wid=app.current_wid() AND owner_user_id=$1 AND workspace_id='personal' AND status='active'
-            AND (id=$2 OR id=$3) ORDER BY id COLLATE "C" FOR UPDATE"#,
+            AND (id=$2 OR id=$3)
+          AND NOT EXISTS (SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id=kb_books.id)
+          ORDER BY id COLLATE "C" FOR UPDATE"#,
             owner,
             source.as_deref(),
             destination

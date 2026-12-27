@@ -66,12 +66,19 @@ pub struct Delivery<'a> {
     pub content: &'a str,
     pub task: bool,
 }
+/// Only check the local projection, in the caller's transaction. Writes
+/// lock the matching rows. Read snapshots never acquire row locks.
 pub trait SessionCheck<T>: Send + Sync {
-    fn check_session<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, bool>;
-}
-/// Write-side port also used by identity when revoking a session.
-pub trait Runtime<T>: Send + Sync {
     fn session<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, bool>;
+}
+pub trait Runtime<T, R>: SessionCheck<T> + SessionCheck<R> {
+    /// Consult G outside any database transaction.
+    fn active<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, bool>;
     fn route<'a>(&'a self, tx: &'a mut T, change: RouteChange<'a>) -> Pending<'a, ()>;
     fn deliver<'a>(&'a self, tx: &'a mut T, event: Delivery<'a>) -> Pending<'a, Option<String>>;
     fn audit<'a>(&'a self, tx: &'a mut T, action: &'static str, id: &'a str) -> Pending<'a, ()>;

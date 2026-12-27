@@ -34,6 +34,9 @@ pub(super) async fn lock_workspace(conn: &mut PgConnection, wid: Uuid) -> Result
     Ok(key)
 }
 
+pub(super) const BOTS_TABLE: &str = "app.\"bots\"";
+pub(super) const INBOX_TABLE: &str = "app.\"inbox\"";
+
 pub(super) struct Destination {
     wid: Uuid,
     pub batch: Uuid,
@@ -42,11 +45,14 @@ pub(super) struct Destination {
 pub(super) fn write_error(err: sqlx::Error) -> Error {
     match err.as_database_error().and_then(|e| e.code()).as_deref() {
         Some("23505" | "23503" | "23514" | "23502") => Error::Integrity,
-        _ => Error::Database,
+        _ => err.into(),
     }
 }
 
-async fn scoped(conn: &mut PgConnection, wid: Uuid) -> Result<Transaction<'_, Postgres>> {
+pub(super) async fn scoped(
+    conn: &mut PgConnection,
+    wid: Uuid,
+) -> Result<Transaction<'_, Postgres>> {
     let mut tx = conn.begin().await?;
     let value = wid.to_string();
     let bound: String = sqlx::query_scalar(
@@ -62,20 +68,30 @@ async fn scoped(conn: &mut PgConnection, wid: Uuid) -> Result<Transaction<'_, Po
 }
 
 impl Destination {
-    pub async fn begin(
-        conn: &mut PgConnection,
+    // Caller owns the transaction and commits the reservation only with
+    // the first chunk, or with verified completion for an empty plan.
+    pub async fn start(
+        tx: &mut PgConnection,
         wid: Uuid,
         snapshot: &[u8],
         version: &str,
     ) -> Result<Self> {
-        let mut tx = scoped(conn, wid).await?;
         let batch = sqlx::query_scalar("SELECT control.start_batch($1,$2)")
             .bind(snapshot)
             .bind(version)
             .fetch_one(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(Self { wid, batch })
+            .await
+            .map_err(
+                |e| match e.as_database_error().and_then(|e| e.code()).as_deref() {
+                    Some("23505") => Error::BatchConflict,
+                    Some("P7002") => Error::AlreadySealed,
+                    Some("P7003") => Error::NewDatabaseRequired,
+                    _ => e.into(),
+                },
+            )?;
+        let dst = Self { wid, batch };
+        dst.bind(tx).await?;
+        Ok(dst)
     }
 
     pub async fn transaction<'a>(
@@ -83,19 +99,47 @@ impl Destination {
         conn: &'a mut PgConnection,
     ) -> Result<Transaction<'a, Postgres>> {
         let mut tx = scoped(conn, self.wid).await?;
+        self.bind(&mut tx).await?;
+        Ok(tx)
+    }
+    pub(super) async fn bind(&self, tx: &mut PgConnection) -> Result<()> {
         sqlx::query("SELECT control.bind_batch($1)")
             .bind(self.batch)
-            .execute(&mut *tx)
+            .execute(tx)
             .await?;
-        Ok(tx)
+        Ok(())
     }
 
     pub async fn order(
-        &self,
         conn: &mut PgConnection,
         names: Vec<String>,
+        rebuildable: &BTreeSet<String>,
     ) -> Result<Vec<order::Group>> {
-        let mut tx = self.transaction(conn).await?;
+        let mut tx = conn.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL transaction_timeout='300s'")
+            .execute(&mut *tx)
+            .await?;
+        if !rebuildable.is_empty() {
+            let list: Vec<String> = rebuildable.iter().cloned().collect();
+            let referenced: bool = sqlx::query_scalar(
+                "WITH targets AS (SELECT name::regclass AS id FROM unnest($1::text[]) AS t(name))
+                 SELECT EXISTS(
+                     SELECT FROM pg_constraint f
+                     JOIN targets p ON f.confrelid = p.id
+                     WHERE f.contype = 'f'
+                       AND f.conrelid NOT IN (SELECT id FROM targets)
+                 )",
+            )
+            .bind(&list)
+            .fetch_one(&mut *tx)
+            .await?;
+            if referenced {
+                return Err(Error::Mapping);
+            }
+        }
         let edges = sqlx::query_as(
             "WITH targets AS (SELECT name,name::regclass AS id FROM unnest($1::text[]) AS t(name))
              SELECT a.name,b.name,f.condeferrable FROM pg_constraint f
@@ -109,8 +153,52 @@ impl Destination {
         order::groups(&names, &edges)
     }
 
-    pub async fn finish(&self, conn: &mut PgConnection) -> Result<()> {
+    // Each expected key was verified exactly once. Equal cardinalities rule
+    // out leftovers from a different plan that reused the same version.
+    pub async fn check_inventory(
+        &self,
+        conn: &mut PgConnection,
+        chunks: i64,
+        watermarks: i64,
+    ) -> Result<()> {
         let mut tx = self.transaction(conn).await?;
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM control.import_chunk WHERE wid=$1 AND batch_id=$2),
+                    (SELECT count(*) FROM control.import_watermark WHERE wid=$1 AND batch_id=$2)",
+        )
+        .bind(self.wid)
+        .bind(self.batch)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if counts != (chunks, watermarks) {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
+    pub async fn ensure_bot_inboxes(&self, tx: &mut PgConnection) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id)
+             SELECT b.wid,b.id,b.owner_user_id,b.workspace_id
+             FROM app.bots b
+             WHERE b.wid=$1
+               AND NOT EXISTS (
+                   SELECT 1 FROM app.inbox i WHERE i.wid=b.wid AND i.bot_id=b.id
+               )
+             ON CONFLICT(wid,bot_id) DO NOTHING",
+        )
+        .bind(self.wid)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        Ok(())
+    }
+
+    pub async fn finish(&self, conn: &mut PgConnection) -> Result<()> {
+        // finish_batch checks scope, cut and batch, and treats a matching
+        // sealed row as its receipt. bind_batch alone requires loading.
+        let mut tx = scoped(conn, self.wid).await?;
         sqlx::query("SELECT control.finish_batch($1)")
             .bind(self.batch)
             .execute(&mut *tx)
@@ -328,36 +416,50 @@ impl Table {
             .checkpoint(tx, &input.key, number, page)
             .await?
             .ok_or(Error::Integrity)?;
-        let join = if self.pk.is_empty() {
+        let (from, and_keys) = if self.pk.is_empty() {
             if page.rows.len() != 1 {
                 return Err(Error::Integrity);
             }
-            String::from("ON true")
+            (String::from("(SELECT 0 AS __pos)"), String::new())
         } else {
-            let keys = self.stage(tx, m, page, true).await?;
-            format!("USING({keys})")
+            let _ = self.stage(tx, m, page, true).await?;
+            let pred = self
+                .pk
+                .iter()
+                .map(|k| {
+                    let q = quote(k);
+                    format!("AND t.{q}=p.{q}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (self.stage.clone(), pred)
         };
-        let columns = m
+        let inner = m
             .columns
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 let column = format!("t.{}", quote(c.target));
-                if c.kind == Kind::Jsonb {
+                let expr = if c.kind == Kind::Jsonb {
                     canonical_jsonb(&column)
                 } else {
                     column
-                }
+                };
+                format!("{expr} AS c{i}")
             })
             .collect::<Vec<_>>()
             .join(",");
-        let from = if self.pk.is_empty() {
-            String::from("(SELECT 0 AS __pos)")
-        } else {
-            self.stage.clone()
-        };
+        let outer = (0..m.columns.len())
+            .map(|i| format!("r.c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Use a LATERAL LIMIT 1 probe per staged PK so PostgreSQL always
+        // executes indexed point lookups against the primary key instead of
+        // choosing a Hash Join + full-table scan before ANALYZE runs.
         let rows = sqlx::query(&format!(
-            "SELECT {columns} FROM {} t JOIN {from} p {join}
-             WHERE t.wid=$1 ORDER BY p.__pos",
+            "SELECT {outer} FROM {from} p
+             JOIN LATERAL (SELECT {inner} FROM {} t WHERE t.wid=$1 {and_keys} LIMIT 1) r ON true
+             ORDER BY p.__pos",
             m.table()?
         ))
         .bind(dst.wid)
@@ -391,6 +493,7 @@ impl Table {
         dst: &Destination,
         m: &Mapping,
         verified: i64,
+        backfill_bot_inboxes: bool,
     ) -> Result<()> {
         if verified != self.total {
             return Err(Error::Integrity);
@@ -406,8 +509,41 @@ impl Table {
                 .bind(dst.wid)
                 .fetch_one(&mut *tx)
                 .await?;
-        if pair != (self.total, self.max.unwrap_or(0)) {
+        if table == INBOX_TABLE && backfill_bot_inboxes {
+            let (bots, defaults): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM app.bots WHERE wid=$1),
+                        (SELECT count(*) FROM app.inbox i
+                         JOIN app.bots b ON (b.wid,b.id)=(i.wid,i.bot_id)
+                         WHERE i.wid=$1
+                           AND i.owner_id=b.owner_user_id
+                           AND i.workspace_id=b.workspace_id
+                           AND i.active_task_id IS NULL
+                           AND i.read_seq=0
+                           AND i.next_seq=1)",
+            )
+            .bind(dst.wid)
+            .fetch_one(&mut *tx)
+            .await?;
+            let added = bots.checked_sub(self.total).ok_or(Error::Integrity)?;
+            if pair != (bots, self.max.unwrap_or(0)) || defaults < added {
+                return Err(Error::Integrity);
+            }
+        } else if pair != (self.total, self.max.unwrap_or(0)) {
             return Err(Error::Integrity);
+        }
+        if table == BOTS_TABLE && backfill_bot_inboxes {
+            let missing_inbox: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT FROM app.bots b WHERE b.wid=$1
+                      AND NOT EXISTS(SELECT FROM app.inbox i WHERE i.wid=b.wid AND i.bot_id=b.id)
+                )",
+            )
+            .bind(dst.wid)
+            .fetch_one(&mut *tx)
+            .await?;
+            if missing_inbox {
+                return Err(Error::Integrity);
+            }
         }
         // Also audit pre-existing rows and NOT VALID foreign keys. Any
         // nullable component exempts a MATCH SIMPLE reference.
@@ -481,7 +617,7 @@ async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Resul
         .map_err(|err| {
             match err.as_database_error().and_then(|e| e.code()).as_deref() {
                 Some("22P05" | "22P02" | "22003") => m.invalid_source(c),
-                _ => Error::Database,
+                _ => err.into(),
             }
         })?;
         json.push((i, canonical.into_iter()));

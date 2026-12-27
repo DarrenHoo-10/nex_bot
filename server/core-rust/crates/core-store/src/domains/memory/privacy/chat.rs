@@ -4,40 +4,42 @@
 use super::steps::STEPS;
 use super::*;
 
-// D07 posts one Change::RevokeMessages callback per 64 messages. Retain
-// each page's exact receipt and idempotency key, but flush them in one SQL
-// statement before returning to the caller. This scope is limited to the
-// borrowed writer and the current future. It cannot cross a task boundary.
-#[derive(Default)]
-struct Reviews {
-    writer: usize,
-    keys: Vec<String>,
-    bots: Vec<String>,
-    messages: Vec<String>,
-}
-tokio::task_local! {
-    static REVIEWS: std::cell::RefCell<Reviews>;
-}
-
-impl PgWrite {
-    pub(in crate::domains::memory) fn batch_memory_review(
-        &self,
-        key: &str,
+// Compatibility port for the baseline before D07 installs its inherent
+// forget_chat. Only use explicit frozen IDs. Do not look up newer turns by
+// conversation. Refuse incomplete coverage rather than acknowledging it.
+trait FrozenChat {
+    async fn forget_chat(
+        &mut self,
         bot: &str,
-        messages: &str,
-    ) -> bool {
-        REVIEWS
-            .try_with(|pending| {
-                let mut batch = pending.borrow_mut();
-                if batch.writer != std::ptr::from_ref(self).addr() {
-                    return false;
-                }
-                batch.keys.push(key.to_owned());
-                batch.bots.push(bot.to_owned());
-                batch.messages.push(messages.to_owned());
-                true
-            })
-            .unwrap_or(false)
+        tasks: &[String],
+        conversations: &[String],
+        messages: &[String],
+        hooks: &Services,
+    ) -> Result<Option<String>>;
+}
+impl FrozenChat for PgWrite {
+    async fn forget_chat(
+        &mut self,
+        bot: &str,
+        tasks: &[String],
+        conversations: &[String],
+        messages: &[String],
+        hooks: &Services,
+    ) -> Result<Option<String>> {
+        let result = self.revoke_chat(bot, messages, false, hooks).await?;
+        if result["ok"] != true {
+            return Err(CoreError::Conflict);
+        }
+        if val!(self,"SELECT EXISTS(SELECT FROM unnest($1::text[]) t(id) WHERE NOT EXISTS(
+                 SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=app.current_wid() AND f.task_id=t.id))
+              OR EXISTS(SELECT FROM app.conversation_handovers WHERE conversation_id=ANY($2))
+              OR EXISTS(SELECT FROM app.context_checkpoints WHERE conversation_id=ANY($2))",tasks,conversations) {
+            return Err(CoreError::MissingService)
+        }
+        Ok(result
+            .get("jobId")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
     }
 }
 
@@ -50,31 +52,14 @@ impl ForgetChat for PgWrite {
     ) -> Reply<'a, Option<String>> {
         Box::pin(async move {
             let chat = chat.ok_or(CoreError::MissingService)?;
-            let reviews = Reviews {
-                writer: std::ptr::from_ref(&*self).addr(),
-                ..Default::default()
-            };
-            let (result, batch) = REVIEWS
-                .scope(std::cell::RefCell::new(reviews), async {
-                    let result = self
-                        .revoke_chat(scope.bot, scope.messages, false, chat)
-                        .await?;
-                    Ok::<_, CoreError>((result, REVIEWS.with(|buffer| buffer.take())))
-                })
-                .await?;
-            if !batch.keys.is_empty() {
-                exec!(self,"INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at)
-                 SELECT app.current_wid(),key,bot,ids,$4 FROM unnest($1::text[],$2::text[],$3::text[]) pages(key,bot,ids)
-                 ON CONFLICT DO NOTHING",&batch.keys,&batch.bots,&batch.messages,now());
-                self.notify_on_commit("memory.due");
-            }
-            if result["ok"] != true {
-                return Err(CoreError::Conflict);
-            }
-            Ok(result
-                .get("jobId")
-                .and_then(Value::as_str)
-                .map(str::to_owned))
+            self.forget_chat(
+                scope.bot,
+                scope.tasks,
+                scope.conversations,
+                scope.messages,
+                chat,
+            )
+            .await
         })
     }
 }
@@ -98,15 +83,9 @@ impl PgWrite {
                 AND t.id IN (SELECT target_id FROM targets WHERE kind='tasks')
             ), messages AS (
                 SELECT m.bot_id,m.id FROM app.message m JOIN targets p ON p.kind='messages' AND p.target_id=m.id
-                WHERE m.wid=app.current_wid() AND m.deleted_ms IS NULL AND m.content IS DISTINCT FROM '[已遗忘]'
-                UNION
-                -- One live seed per task suffices. D07 expands it to all
-                -- task messages and copies before publishing its fence.
-                SELECT seed.bot_id,seed.id FROM selected t CROSS JOIN LATERAL (
-                  SELECT m.bot_id,m.id FROM app.message m
-                  WHERE m.wid=app.current_wid() AND m.task_id=t.id AND m.deleted_ms IS NULL
-                    AND m.content IS DISTINCT FROM '[已遗忘]' ORDER BY m.id LIMIT 1
-                ) seed
+                WHERE m.wid=app.current_wid()
+                UNION SELECT m.bot_id,m.id FROM app.message m JOIN selected t ON t.id=m.task_id
+                  WHERE m.wid=app.current_wid()
             ), targets_by_bot AS (
                 SELECT bot_id,array_agg(id ORDER BY id) tasks FROM selected GROUP BY bot_id
             ), messages_by_bot AS (
@@ -145,28 +124,6 @@ impl PgWrite {
                     return Err(CoreError::Conflict);
                 }
                 jobs.push(job);
-            } else if !messages.is_empty() {
-                return Err(CoreError::Conflict);
-            }
-            // D07 removes handovers and obsolete context in the same
-            // transaction. A message-free legacy session may require
-            // the provider's task/session adapter, not a successful no-op.
-            if !conversations.is_empty()
-                && val!(
-                    self,
-                    "SELECT EXISTS(SELECT FROM app.conversation_handovers
-                WHERE conversation_id=ANY($1)) OR EXISTS(SELECT FROM app.context_checkpoints
-                WHERE conversation_id=ANY($1))",
-                    &conversations
-                )
-            {
-                return Err(CoreError::MissingService);
-            }
-            // A task with no surviving message is not necessarily covered
-            // by the message-based D07 entry point. Fail closed in that case.
-            if !tasks.is_empty() && val!(self,"SELECT EXISTS(SELECT FROM unnest($1::text[]) t(id) WHERE NOT EXISTS(
-                SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=app.current_wid() AND f.task_id=t.id))",&tasks) {
-                return Err(CoreError::MissingService);
             }
         }
         exec!(
@@ -175,15 +132,8 @@ impl PgWrite {
             key,
             &jobs
         );
-        // Only the small projections belong in this transaction. Any tail
-        // stays at the head of STEPS and is verified again before release.
-        let mut remaining = 64;
         for step in STEPS.iter().take_while(|step| step.name != "task_recall") {
-            if remaining == 0 {
-                break;
-            }
-            let (count, _) = step.run(self, key, "", remaining).await?;
-            remaining -= count;
+            step.seal(self, key).await?;
         }
         Ok(())
     }

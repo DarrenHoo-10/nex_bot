@@ -11,7 +11,7 @@ workspace = true
 core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 core-store = { path = "../core-store" }
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

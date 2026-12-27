@@ -75,6 +75,23 @@ impl Step {
             self.table, self.predicate
         ))
     }
+    // These small projections have no independent read barrier. Scrub the
+    // complete set atomically before publishing a rule. A timeout fails the
+    // entire write. The paged pass still catches edits after publication.
+    pub(super) async fn seal(&self, tx: &mut PgWrite, rule: &str) -> Result<()> {
+        let sql = if self.action.is_empty() {
+            format!("DELETE {}", self.scope())
+        } else {
+            format!(
+                "UPDATE app.{} t SET {} WHERE t.wid=app.current_wid() AND ({})",
+                self.table,
+                self.action,
+                self.expand(self.predicate)
+            )
+        };
+        exec!(tx, &sql, rule);
+        Ok(())
+    }
     pub fn heavy(&self) -> bool {
         matches!(
             self.table,

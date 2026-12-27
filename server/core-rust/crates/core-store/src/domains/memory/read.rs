@@ -17,19 +17,24 @@ pub(super) const SOURCES: &str = r#"
    SELECT e.*,concat_ws(E'\n',e.title,e.summary,e.open_items,e.refs_json,e.detail_json) AS body
    FROM app.conversation_episodes e JOIN app.bots b ON b.id=e.bot_id
    WHERE b.owner_user_id=$1 AND b.status<>'deleted'
-    AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='episodes' AND h.ids ? e.id)
+    AND NOT EXISTS(SELECT FROM hidden h WHERE (h.kind='episodes' AND h.ids ? e.id) OR (h.kind='bots' AND h.ids ? e.bot_id))
     AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=e.conversation_id AND c.status='deleted')
     AND (NOT $2 OR e.conversation_id IN (SELECT conversation_id FROM public_chat))
     AND NOT EXISTS(SELECT FROM app.message m LEFT JOIN app.memory_forgotten_tasks f ON m.task_id=f.task_id
      WHERE m.conversation_id=e.conversation_id AND (f.task_id IS NOT NULL OR m.deleted_ms IS NOT NULL OR m.content='[已遗忘]')
        AND m.created_ms BETWEEN e.started_at AND e.ended_at)
+ ), pending_references AS MATERIALIZED (
+    SELECT jsonb_object_agg(ref.id,true) AS ids
+    FROM app.memory_pending_reviews r CROSS JOIN LATERAL
+       jsonb_array_elements_text(r.message_ids::jsonb) ref(id)
+    WHERE ref.id IS NOT NULL
  ), originals AS NOT MATERIALIZED (
    SELECT m.id,m.content,m.bot_id,m.created_at,m.role FROM app.chat_visible m JOIN app.bots b ON b.id=m.bot_id
     WHERE m.owner_user_id=$1 AND b.owner_user_id=$1 AND b.status<>'deleted' AND m.content<>'[已遗忘]'
     AND NOT EXISTS(SELECT FROM app.memory_pending_targets h WHERE h.wid=app.current_wid() AND h.kind='messages' AND h.target_id=m.id)
     AND NOT EXISTS(SELECT FROM app.memory_pending_targets h WHERE h.wid=app.current_wid() AND h.kind='tasks' AND h.target_id=m.task_id)
     AND (NOT $2 OR m.conversation_id IN (SELECT conversation_id FROM public_chat))
-    AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
+    AND ((SELECT ids FROM pending_references) ? m.id) IS NOT TRUE
  )
 "#;
 // Keep the primary-key probe inside the scalar subquery. PostgreSQL can

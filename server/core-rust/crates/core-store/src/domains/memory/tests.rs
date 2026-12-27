@@ -943,7 +943,12 @@ async fn deletion_review_never_replays_deleted_sources() {
          UPDATE app.assistant_memories SET refs_json=(refs_json::jsonb||jsonb_build_array(jsonb_build_object('id','live','hash',encode(sha256(convert_to('仍在','UTF8')),'hex'))))::text WHERE id='f';
          UPDATE app.message SET deleted_ms=3,content='[已遗忘]' WHERE id='msg'").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at) VALUES(app.current_wid(),'removal','a',$1,1)").bind(json!(["msg"]).to_string()).execute(tx.connection()).await.unwrap();
         tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
+        sqlx::query("UPDATE app.message_deletion_jobs SET cursor=999,completed_at=4 WHERE id='removal'").execute(tx.connection()).await.unwrap();
+        let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.memory_pending_reviews WHERE id='removal' AND cursor=0)").fetch_one(tx.connection()).await.unwrap();
+        assert!(pending);
         for _ in 0..3{
             let v=tx.review_batch("fixture","a").await.unwrap().remove(0);
             assert!(!v["evidence"].to_string().contains("msg"));
@@ -955,6 +960,8 @@ async fn deletion_review_never_replays_deleted_sources() {
         assert!(tx.review_batch("fixture","a").await.unwrap().is_empty());
         let refs:String=sqlx::query_scalar("SELECT refs_json FROM app.assistant_memories WHERE id='f' AND version=2").fetch_one(tx.connection()).await.unwrap();
         assert!(!refs.contains("msg") && refs.contains("live"));
+        let done:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.memory_deletion_reviews) AND EXISTS(SELECT FROM app.message_deletion_jobs WHERE id='removal' AND cursor=999 AND completed_at=4)").fetch_one(tx.connection()).await.unwrap();
+        assert!(done);
     }).await;
 }
 
@@ -1387,6 +1394,8 @@ async fn keep_removes_only_dead_evidence_and_hidden_index_does_not_stall() {
          SELECT wid,k,'a','fact',k,'旧结论',(CASE WHEN k='mixed' THEN refs_json::jsonb ELSE '[]'::jsonb END||'[{"id":"gone","hash":"x"}]'::jsonb)::text,1,1
          FROM app.assistant_memories CROSS JOIN unnest(ARRAY['mixed','orphan']) k WHERE id='f'"#).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at) VALUES(app.current_wid(),'removal','a',$1,1)").bind(json!(["gone"]).to_string()).execute(tx.connection()).await.unwrap();
         tx.memory_revoke_messages("a",&["gone".into()]).await.unwrap();
         for _ in 0..2{
             let src=tx.review_batch("fixture","a").await.unwrap().remove(0);

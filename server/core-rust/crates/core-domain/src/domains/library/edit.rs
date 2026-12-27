@@ -292,6 +292,11 @@ pub fn edit_page(
         }
         if body["content"].is_string() && (!edit || !string(&body["content"]).trim().is_empty()) {
             let content = text(&body["content"], 50000)?;
+            let content = if actor == "nexagent-matters" {
+                string(&body["content"])
+            } else {
+                content
+            };
             if p.content != content {
                 p.summary.clear()
             }

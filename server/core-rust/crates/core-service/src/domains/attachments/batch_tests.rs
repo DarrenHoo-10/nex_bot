@@ -8,6 +8,7 @@ async fn locked_uploads_do_not_move_the_unvisited_sweep_cursor() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, MESSAGES).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id)
             SELECT app.current_wid(),'aa'||i,'b','fixture','text','text/plain',1,i,'m' FROM generate_series(1,14) i").await;
         let proof = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));

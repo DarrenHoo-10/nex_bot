@@ -1,6 +1,38 @@
 use super::*;
 use crate::postgres::registration::{Registration, sealed};
 
+impl crate::postgres::PgRead {
+    /// The authorized owner's call can have exactly one body. Do not fall
+    /// back to a device copy if a tool result has been retired or scrubbed.
+    pub async fn device_call_result(
+        &mut self,
+        owner: &Owner,
+        device: &str,
+        call: &str,
+    ) -> Result<Option<String>> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT CASE WHEN d.result_in_tool THEN t.result_json ELSE d.result_json END
+             FROM app.device_calls d
+             LEFT JOIN app.tool_calls t ON d.result_in_tool AND t.wid=d.wid AND t.id=d.id
+               AND t.workspace_id=d.workspace_id AND t.owner_user_id=d.owner_user_id
+               AND t.bot_id=d.bot_id AND t.target_kind='device' AND t.target_id=d.device_id
+               AND t.retention_stage=0 AND t.result_hash=d.result_hash
+             WHERE d.wid=$1 AND d.workspace_id=$2 AND d.owner_user_id=$3
+               AND d.device_id=$4 AND d.id=$5 AND d.received_at IS NOT NULL
+               AND d.status IN ('succeeded','failed')",
+        )
+        .bind(self.context().wid())
+        .bind(&owner.workspace)
+        .bind(&owner.user)
+        .bind(device)
+        .bind(call)
+        .fetch_optional(self.connection())
+        .await
+        .map(Option::flatten)
+        .map_err(db_error)
+    }
+}
+
 /// Runtime is the same-transaction D08 repository. It must only use the
 /// supplied transaction. Masking and the socket ACK stay outside the write.
 pub struct DeviceReceipt<'a> {

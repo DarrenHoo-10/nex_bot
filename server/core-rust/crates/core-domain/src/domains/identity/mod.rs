@@ -8,6 +8,64 @@ use std::{collections::BTreeSet, future::Future, pin::Pin};
 use uuid::Uuid;
 
 pub const MONTH: i64 = 30 * 86_400_000;
+
+/// Only a G/W-signed nonce may carry a financial scope. Plain native and
+/// resource nonces keep their existing wire format.
+pub fn finance_scope(salt: &str) -> Result<Option<&str>> {
+    let Some((random, tag)) = salt.split_once('~') else {
+        return Ok(None);
+    };
+    if !tag.split('~').any(|part| part == "finance") {
+        return Ok(None);
+    }
+    let scope = tag.strip_prefix("finance~").ok_or(CoreError::Forbidden)?;
+    if random.len() != 43
+        || scope.len() != 64
+        || !scope
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(CoreError::Forbidden);
+    }
+    Ok(Some(scope))
+}
+pub fn bind_finance_scope(nonce: &mut String, scope: &str) -> Result<()> {
+    let (salt, path) = nonce.split_once('.').ok_or(CoreError::Invalid)?;
+    let tagged = format!("{salt}~finance~{scope}");
+    if finance_scope(&tagged)? != Some(scope) {
+        return Err(CoreError::Forbidden);
+    }
+    *nonce = format!("{tagged}.{path}");
+    Ok(())
+}
+pub fn finance_capability(scope: &str) -> String {
+    format!("finance:{scope}")
+}
+pub fn finance_capability_scope(ctx: &crate::access::WorkspaceContext) -> Option<&str> {
+    ctx.capabilities()
+        .iter()
+        .find_map(|entry| entry.strip_prefix("finance:"))
+}
+
+#[test]
+fn finance_nonce_scope_is_canonical_and_distinct_from_native_and_resource_grants() {
+    let salt = "x".repeat(43);
+    let scope = hash("fixture");
+    let mut nonce = format!("{salt}.{}", hash("/api/agents/topics?bot=a"));
+    bind_finance_scope(&mut nonce, &scope).unwrap();
+    let (tagged, path) = nonce.split_once('.').unwrap();
+    assert_eq!(path, hash("/api/agents/topics?bot=a"));
+    assert_eq!(finance_scope(tagged).unwrap(), Some(scope.as_str()));
+    assert!(finance_scope(&format!("{tagged}~native")).is_err());
+    assert!(finance_scope(&format!("{salt}~finance~bad")).is_err());
+    assert!(finance_scope(&format!("{salt}~native~finance~{scope}")).is_err());
+    assert_eq!(finance_scope(&format!("{salt}~native")).unwrap(), None);
+    assert_eq!(
+        finance_scope(&format!("{salt}~ext~{scope}~1")).unwrap(),
+        None
+    );
+}
+
 pub fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
@@ -167,6 +225,11 @@ pub trait LegacyAccounts: Send + Sync {
         call: &'a Call,
     ) -> Pending<'a, ()>;
     fn accept<'a>(&'a self, grant: LegacyGrant<'a>, call: &'a Call) -> Pending<'a, Login>;
+    /// Retire this undelivered grant, including a possible late accept.
+    /// An unconnected adapter cannot acknowledge cleanup on N's behalf.
+    fn cancel_grant<'a>(&'a self, _wid: Uuid, _grant: Uuid, _call: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
     /// N revalidates the original credential and the exact session before
     /// granting G permission to block a different client or isolate an account.
     fn prepare_revoke<'a>(

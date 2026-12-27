@@ -1,10 +1,11 @@
 //! Dedicated D26 resolver for D22. Only a verified callback can see this
-//! catalog. The general-purpose LibraryBridge never grants ExternalBot
-//! access and the task reader exposes no editing or indexing capability.
+//! catalog. Only apply can access the separately locked mutation scope.
 use super::*;
 use crate::domains::library::LibraryAttempt;
 use core_domain::domains::library::{self as lib, Document, Policy, Snapshot};
 use std::collections::HashMap;
+
+mod edits;
 
 type Selector = dyn Fn(&str) -> Option<String> + Send + Sync;
 type Resolver = dyn Sources<PgWrite>;
@@ -21,6 +22,7 @@ struct Binding {
     task: String,
 }
 struct Grant {
+    edit: Option<Arc<edits::EditScope>>,
     metadata_only: bool,
     identity: Arc<Identity>,
     tx: usize,
@@ -68,6 +70,7 @@ impl LibraryOrganizer {
 
     fn scope<M: Send>(&self, tx: &PgTx<M>, bot: &str) -> Grant {
         Grant {
+            edit: None,
             metadata_only: false,
             identity: self.identity.clone(),
             tx: std::ptr::from_ref(tx).addr(),
@@ -286,6 +289,17 @@ impl Sources<PgWrite> for LibraryOrganizer {
             let Some(grant) = self.authorize(tx, bot, s, None, false).await? else {
                 return Ok(Check::Dropped);
             };
+            let mut grant = grant;
+            let Some(binding) = self
+                .prepared
+                .as_ref()
+                .and_then(|p| p.get(&(s.id.clone(), s.version)))
+            else {
+                return Ok(Check::Dropped);
+            };
+            if !grant.enable_writes(tx, s, binding).await? {
+                return Ok(Check::Dropped);
+            }
             ACTIVE
                 .scope(grant, self.inner.apply(tx, bot, s, answer))
                 .await
@@ -481,20 +495,20 @@ impl lib::MemoryWrite<PgWrite> for Reader {
     }
     fn change<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: lib::Change<'a>,
-        _: &'a str,
-        _: i64,
+        tx: &'a mut PgWrite,
+        c: lib::Change<'a>,
+        actor: &'a str,
+        at: i64,
     ) -> Reply<'a, ()> {
-        denied()
+        Box::pin(async move { self.apply_change(tx, c, actor, at).await })
     }
     fn write_memory<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a Value,
+        tx: &'a mut PgWrite,
+        op: &'a str,
+        input: &'a Value,
     ) -> Reply<'a, Value> {
-        denied()
+        Box::pin(async move { self.apply_notes(tx, op, input).await })
     }
 }
 

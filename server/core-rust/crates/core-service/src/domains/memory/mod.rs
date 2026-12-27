@@ -44,6 +44,11 @@ pub struct Config {
     pub erasers: Option<Arc<core_store::domains::memory::Erasers>>,
     pub chat: Option<Arc<core_store::domains::conversations::Services>>,
 }
+/// Install the memory service and return its exact route group. The
+/// registry already references ROUTES, so mount the group only once.
+pub fn install(state: AppState, config: Config) -> (AppState, &'static [Route]) {
+    (state.with_service(config), ROUTES)
+}
 pub const ROUTES: &[Route] = &[
     Route::new("/api/memory", Timeout::Normal, || post(write)),
     Route::new("/api/memory/auto-context", Timeout::Normal, || post(write)),
@@ -59,6 +64,7 @@ pub const ROUTES: &[Route] = &[
     }),
     Route::new("/api/memory/import", Timeout::Normal, || post(write)),
     Route::new("/api/memory/items", Timeout::Normal, || get(read)),
+    Route::new("/api/memory/items/", Timeout::Normal, || get(read)),
     Route::new("/api/memory/items/create", Timeout::Normal, || post(write)),
     Route::new("/api/memory/items/delete", Timeout::Normal, || post(write)),
     Route::new("/api/memory/items/embed", Timeout::Normal, || post(write)),
@@ -193,7 +199,7 @@ async fn read(
             .await?
             .view()
             .clone(),
-        "items" => {
+        "items" | "items/" => {
             let rows = tx
                 .memory_rows(
                     &Reader::owner(OWNER),

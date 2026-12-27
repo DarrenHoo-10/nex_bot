@@ -3,26 +3,14 @@ use read::SOURCES;
 
 impl PgWrite {
     /// D07 Change::RevokeMessages, inside the revocation transaction.
-    pub async fn memory_revoke_messages(&mut self, bot: &str, ids: &[String]) -> Result<()> {
+    pub async fn memory_revoke_messages(&mut self, _bot: &str, ids: &[String]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
         self.lock_workflow().await?;
         self.check_internal()?;
-        let key = format!("memory:{}", hash(&canonical(&json!([bot, ids]))));
-        let messages = json!(ids).to_string();
-        if self.batch_memory_review(&key, bot, &messages) {
-            return Ok(());
-        }
-        exec!(
-            self,
-            "INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at)
-            VALUES(app.current_wid(),$1,$2,$3,$4) ON CONFLICT DO NOTHING",
-            key,
-            bot,
-            messages,
-            now()
-        );
+        // D07 inserts the immutable job after its callbacks. Its trigger
+        // creates exactly one review, even for a multi-page withdrawal.
         self.notify_on_commit("memory.due");
         Ok(())
     }
@@ -39,11 +27,13 @@ impl PgWrite {
     ) -> Result<Vec<Value>> {
         let sql = format!(
             r#"WITH RECURSIVE {TOPIC_CTES},{SOURCES}, job AS (
-           SELECT j.* FROM app.message_deletion_jobs j WHERE j.bot_id=$3 AND j.completed_at IS NULL AND j.next_attempt<=$4
+           SELECT j.id,j.created_at,j.message_ids,r.cursor,r.document_cursor
+           FROM app.memory_deletion_reviews r JOIN app.message_deletion_jobs j ON j.wid=r.wid AND j.id=r.job_id
+           WHERE r.wid=app.current_wid() AND r.bot_id=$3 AND r.next_attempt<=$4
              AND NOT EXISTS(SELECT FROM app.message x WHERE j.message_ids::jsonb ? x.id AND
               (EXISTS(SELECT FROM app.tasks k WHERE k.id=x.task_id AND k.ended_at IS NULL)
                OR EXISTS(SELECT FROM app.agent_topic_inputs i WHERE i.message_id=x.id AND i.status='pending')))
-           ORDER BY j.next_attempt,j.created_at,j.id LIMIT 1 FOR UPDATE
+           ORDER BY r.next_attempt,j.created_at,j.id LIMIT 1 FOR UPDATE OF r
         ), pending AS (
            SELECT j.id AS job,j.cursor,m.id,m.version,m.legacy_seq AS seq,m.title,m.content,m.refs_json::jsonb AS refs
            FROM job j JOIN app.assistant_memories m ON m.status='active' AND m.legacy_seq>j.cursor
@@ -73,9 +63,8 @@ impl PgWrite {
             }
             exec!(
                 self,
-                "UPDATE app.message_deletion_jobs SET completed_at=$2 WHERE id=$1",
-                string(&v, "job"),
-                now()
+                "DELETE FROM app.memory_deletion_reviews WHERE wid=app.current_wid() AND job_id=$1",
+                string(&v, "job")
             );
             return Ok(vec![]);
         }
@@ -186,7 +175,7 @@ impl PgWrite {
         if exec!(
             self,
             &format!(
-                "UPDATE app.message_deletion_jobs SET {field}=$3,attempts=0,next_attempt=0 WHERE id=$1 AND {field}=$2 AND completed_at IS NULL"
+                "UPDATE app.memory_deletion_reviews SET {field}=$3,attempts=0,next_attempt=0 WHERE wid=app.current_wid() AND job_id=$1 AND {field}=$2"
             ),
             string(v, "job"),
             v["cursor"].as_i64(),

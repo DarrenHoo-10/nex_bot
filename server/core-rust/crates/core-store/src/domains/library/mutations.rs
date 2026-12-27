@@ -36,8 +36,8 @@ impl Mutation {
 impl PgWrite {
     pub(super) async fn insert_book(&mut self, inv: &Inventory, b: &Book, at: i64) -> Result<()> {
         sqlx::query("INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,cover,index_document_id,status,version,created_at,updated_at,project_key)
-         VALUES($1,$2,$3,'local-owner',$4,$5,$6,$7,$8,$9,$10,'active',1,$11,$11,$12)")
-        .bind(self.context().wid()).bind(&b.id).bind(&inv.source.workspace).bind(&b.slug).bind(&b.title).bind(&b.description).bind(&b.scope).bind(&b.bot_id).bind(&b.cover).bind(&b.index_document_id).bind(at).bind(&b.project_key).execute(self.connection()).await.map_err(db_error)?;
+         VALUES($1,$2,$3,$13,$4,$5,$6,$7,$8,$9,$10,'active',1,$11,$11,$12)")
+        .bind(self.context().wid()).bind(&b.id).bind(&inv.source.workspace).bind(&b.slug).bind(&b.title).bind(&b.description).bind(&b.scope).bind(&b.bot_id).bind(&b.cover).bind(&b.index_document_id).bind(at).bind(&b.project_key).bind(&inv.source.owner_user_id).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub(super) async fn persist_book(&mut self, b: &Book, at: i64) -> Result<()> {
@@ -54,17 +54,32 @@ impl PgWrite {
     }
     pub async fn library_links(&mut self, b: &Book) -> Result<()> {
         let wid = self.context().wid();
-        sqlx::query("DELETE FROM app.kb_links WHERE wid=$1 AND book_id=$2")
-            .bind(wid)
-            .bind(&b.id)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        for batch in b.graph().links.chunks(256) {
-            let data=batch.iter().map(|e|json!({"src":b.pages[e.from].id,"dst":b.pages[e.to].id,"label":e.label,"kind":e.kind})).collect::<Vec<_>>();
-            sqlx::query("INSERT INTO app.kb_links(wid,book_id,from_document_id,to_document_id,link_text,kind) SELECT $1,$2,src,dst,label,kind FROM jsonb_to_recordset($3::jsonb) r(src text,dst text,label text,kind text)")
-             .bind(wid).bind(&b.id).bind(json!(data)).execute(self.connection()).await.map_err(db_error)?;
-        }
+        // A rename may retarget inbound links from other chapters. Resolve
+        // the graph once, but never rewrite or lock unchanged edge rows.
+        let links = b
+            .graph()
+            .links
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "src":b.pages[e.from].id,"dst":b.pages[e.to].id,"label":e.label,"kind":e.kind
+                })
+            })
+            .collect::<Vec<_>>();
+        sqlx::query("WITH desired AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset($3) AS l(src text,dst text,label text,kind text)
+          ), removed AS (
+            DELETE FROM app.kb_links k WHERE k.wid=$1 AND k.book_id=$2
+              AND NOT EXISTS(SELECT FROM desired d WHERE
+                (k.from_document_id,k.to_document_id,k.kind)=(d.src,d.dst,d.kind))
+          )
+          INSERT INTO app.kb_links(wid,book_id,from_document_id,to_document_id,link_text,kind)
+            SELECT $1,$2,d.src,d.dst,d.label,d.kind FROM desired d WHERE NOT EXISTS(
+              SELECT FROM app.kb_links k WHERE k.wid=$1 AND k.book_id=$2
+              AND (k.from_document_id,k.to_document_id,k.kind,k.link_text)=(d.src,d.dst,d.kind,d.label))
+          ON CONFLICT(wid,from_document_id,to_document_id,kind) DO UPDATE
+            SET book_id=excluded.book_id,link_text=excluded.link_text")
+            .bind(wid).bind(&b.id).bind(json!(links)).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     async fn promote(
@@ -129,9 +144,9 @@ impl PgWrite {
             .map(|b| b["id"].clone())
             .collect::<Vec<_>>();
         sqlx::query("WITH old AS (DELETE FROM app.library_reading WHERE wid=$1 AND book_id=$2 RETURNING saved,opened_at)
-         INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at)
-         SELECT $1,$3,$4,bool_or(saved),$5,$6,CASE WHEN max(opened_at) IS NOT NULL THEN $7 END,CASE WHEN max(opened_at) IS NOT NULL AND $7::text IS NOT NULL THEN 0 END,max(opened_at) FROM old HAVING count(*)>0")
-            .bind(self.context().wid()).bind(old).bind(chapter).bind(&b.id).bind(seen.then_some(rev)).bind(seen.then(||json!(ids).to_string())).bind(ids.first().and_then(Value::as_str)).execute(self.connection()).await.map_err(db_error)?;
+         INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at,source_ref)
+         SELECT $1,$3,$4,bool_or(saved),$5,$6,CASE WHEN max(opened_at) IS NOT NULL THEN $7 END,CASE WHEN max(opened_at) IS NOT NULL AND $7::text IS NOT NULL THEN 0 END,max(opened_at),$8 FROM old HAVING count(*)>0")
+            .bind(self.context().wid()).bind(old).bind(chapter).bind(&b.id).bind(seen.then_some(rev)).bind(seen.then(||json!(ids).to_string())).bind(ids.first().and_then(Value::as_str)).bind(id).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn library_edit(
@@ -200,7 +215,7 @@ impl PgWrite {
             if whole {
                 let mut members = removed
                     .iter()
-                    .map(|page| (page.id.as_str(), page.version))
+                    .map(|p| (p.id.as_str(), p.version))
                     .collect::<Vec<_>>();
                 members.sort_unstable();
                 memory
@@ -219,9 +234,8 @@ impl PgWrite {
                     )
                     .await?;
             }
-            for page in &removed {
-                self.library_invalidate(&page.id, true).await?;
-            }
+            let ids = removed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>();
+            self.library_forget_pages(&ids).await?;
             if b.index_document_id
                 .as_ref()
                 .is_none_or(|id| removed.iter().any(|p| &p.id == id))
@@ -291,7 +305,9 @@ impl PgWrite {
             )
             .await?;
         self.library_invalidate(&page.id, false).await?;
-        self.library_chunks(page).await
+        self.library_chunks(page).await?;
+        self.library_cache_pages(b, std::slice::from_ref(page))
+            .await
     }
     pub async fn library_share(
         &mut self,
@@ -321,6 +337,15 @@ impl PgWrite {
                 )
                 .await?;
             self.library_invalidate(&page.id, false).await?;
+            let src = memory.snapshot(self).await?;
+            if let Some(d) = src.documents.iter().find(|d| d.page.id == page.id)
+                && let Some(b) = inv.books.iter().find(|b| {
+                    b.id == d.book_id.as_deref().unwrap_or(&d.page.id) && b.scope == d.scope
+                })
+            {
+                self.library_cache_pages(b, std::slice::from_ref(&d.page))
+                    .await?;
+            }
         }
         Ok(res)
     }

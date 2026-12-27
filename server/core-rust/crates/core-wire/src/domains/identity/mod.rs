@@ -8,6 +8,10 @@ pub const CHECK: &str = "/internal/identity/check";
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Login {
+    // N returns this only after accepting onboarding in the grant transaction.
+    // G exposes it only on the registration response.
+    #[serde(default, skip_serializing)]
+    pub needs_nickname: bool,
     pub token: String,
     pub session_id: String,
     pub expires_at: i64,
@@ -49,6 +53,12 @@ pub struct Choice {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Challenge {
+    // Only persisted inside the encrypted login secret. Retries may use
+    // a completed response only for the same submitted step and browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_digest: Option<String>,
+    #[serde(default)]
+    pub legacy_grant: bool,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_hash: Option<String>,

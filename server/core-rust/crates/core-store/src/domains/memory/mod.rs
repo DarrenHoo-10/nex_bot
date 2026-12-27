@@ -6,11 +6,12 @@ pub const DOCUMENT_VISIBLE: &str = r#"
  AND d.status='active' AND (NOT $2::boolean OR d.access_level IN ('L1','L2'))
  AND NOT EXISTS(SELECT FROM app.tool_calls tc WHERE tc.wid=d.wid
      AND tc.id=d.source_json::jsonb->>'callId' AND (
-       EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=tc.wid AND f.task_id=tc.task_id)
-       OR EXISTS(SELECT FROM app.message_deletion_jobs j
+       EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.wid=tc.wid AND p.kind='tasks' AND p.target_id=tc.task_id)
+       OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=tc.wid AND f.task_id=tc.task_id)
+       OR EXISTS(SELECT FROM app.memory_pending_reviews j
            CROSS JOIN LATERAL jsonb_array_elements_text(j.message_ids::jsonb) id(value)
            JOIN app.message m ON m.id=id.value AND m.wid=tc.wid
-           WHERE j.wid=tc.wid AND j.completed_at IS NULL AND m.task_id=tc.task_id)))
+           WHERE j.wid=tc.wid AND m.task_id=tc.task_id)))
  AND d.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='documents')
 "#;
 

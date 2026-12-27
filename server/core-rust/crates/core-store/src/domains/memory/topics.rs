@@ -84,7 +84,7 @@ impl PgWrite {
               JOIN app.assistant_memory_migrations q ON q.bot_id=m.bot_id AND q.name='topics-v1'
               WHERE m.bot_id=$3 AND m.kind IN ('fact','experience','observation') AND m.status='active'
               AND m.legacy_seq>q.triaged_rowid AND m.legacy_seq<=q.snapshot_rowid AND {TOPIC_VISIBLE}
-              AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? (ref->>'id'))
+              AND NOT EXISTS(SELECT FROM app.memory_pending_reviews j CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref WHERE j.message_ids::jsonb ? (ref->>'id'))
               AND NOT {VERIFIED} ORDER BY m.legacy_seq LIMIT 40");
             let orphans: Vec<String> = vals!(self, &orphan_sql, owner, false, bot);
             if !orphans.is_empty() {

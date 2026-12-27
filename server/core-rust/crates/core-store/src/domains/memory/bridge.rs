@@ -12,6 +12,7 @@ use core_domain::{
 use std::{collections::HashMap, sync::Arc};
 mod notes;
 mod pages;
+mod sources;
 pub use notes::NoteIndexInput;
 use pages::page_visibility;
 pub use pages::{LibrarySnapshot, PageVector};
@@ -89,6 +90,7 @@ impl LibraryBridge {
         let device = matches!(tx.context().principal(), Principal::Device(_));
         let mut result = Snapshot {
             workspace: "personal".into(),
+            owner_user_id: owner.clone(),
             enabled: tx.memory_settings(&owner).await?["enabled"] == 1,
             ..Default::default()
         };
@@ -247,17 +249,6 @@ impl LibraryBridge {
         self.load(tx, true, false, &[]).await
     }
 }
-impl Sources<PgRead> for LibraryBridge {
-    fn snapshot<'a>(&'a self, tx: &'a mut PgRead) -> Reply<'a, Snapshot> {
-        Box::pin(async move { Ok(self.owned_snapshot(tx).await?.source) })
-    }
-}
-impl Sources<PgWrite> for LibraryBridge {
-    fn snapshot<'a>(&'a self, tx: &'a mut PgWrite) -> Reply<'a, Snapshot> {
-        Box::pin(async move { Ok(self.locked_snapshot(tx).await?.source) })
-    }
-}
-
 impl<M: Send> PgTx<M> {
     async fn add_profile_materials(
         &mut self,
@@ -320,7 +311,7 @@ impl<M: Send> PgTx<M> {
         };
         let q:Option<String>=opt!(self,"SELECT content FROM app.chat_visible WHERE NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=chat_visible.task_id) AND owner_user_id=$1 AND bot_id=$2 AND id=$3 AND role='user' AND kind='message'
     AND length(content)<=320 AND content<>'[已遗忘]' AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages')
-    AND encode(sha256(convert_to(content,'UTF8')),'hex')=$4 AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL AND message_ids::jsonb ? $3)",
+    AND encode(sha256(convert_to(content,'UTF8')),'hex')=$4 AND NOT EXISTS(SELECT FROM app.memory_pending_reviews WHERE message_ids::jsonb ? $3)",
     owner,string(m,"botId"),string(source,"id"),string(source,"hash"));
         if let Some(text) = q
             && !text.trim().is_empty()
@@ -334,6 +325,48 @@ impl<M: Send> PgTx<M> {
 }
 
 impl MemoryWrite<PgWrite> for LibraryBridge {
+    fn document_ids_after<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async move { self.source_ids(tx, after, limit, false).await })
+    }
+    fn note_ids_after<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async move { self.source_ids(tx, after, limit, true).await })
+    }
+    fn lock_delete_target<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        whole: bool,
+    ) -> Reply<'a, Vec<(String, i64)>> {
+        Box::pin(async move { LibraryBridge::lock_delete_target(self, tx, id, whole).await })
+    }
+    fn automatic_body<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        version: i64,
+    ) -> Reply<'a, Option<String>> {
+        Box::pin(async move {
+            let owner = self.authorize(tx.context())?;
+            tx.check_owner(&owner)?;
+            let acl = page_visibility(matches!(tx.context().principal(), Principal::Device(_)));
+            let sql=format!("SELECT v.content FROM app.memory_documents d JOIN app.matter_pages p
+                ON p.wid=d.wid AND p.document_id=d.id JOIN app.memory_document_versions v ON
+                v.wid=d.wid AND v.document_id=d.id AND v.version=p.auto_version
+                WHERE {acl} AND d.id=$3 AND p.auto_version=$4 AND v.version>0 AND d.version>v.version
+                AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id=d.book_id)");
+            Ok(opt!(tx, &sql, &owner, false, id, version))
+        })
+    }
     fn delete_book_pages<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -383,174 +416,7 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
         Box::pin(async move {
             tx.lock_workflow().await?;
             let owner = self.authorize(tx.context())?;
-            let device = matches!(tx.context().principal(), Principal::Device(_));
-            let (page, previous) = match &change {
-                Change::Put {
-                    book,
-                    page,
-                    previous,
-                } => {
-                    if book.scope == "bot" {
-                        if device {
-                            return Err(CoreError::Forbidden);
-                        }
-                        tx.memory_bot(&owner, book.bot_id.as_deref().ok_or(CoreError::Invalid)?)
-                            .await?;
-                    }
-                    if previous.map_or(1, |v| v.saturating_add(1)) != page.version {
-                        return Err(stale());
-                    }
-                    (*page, *previous)
-                }
-                Change::Share { page, .. }
-                | Change::Delete { page, .. }
-                | Change::Move { page, .. } => (*page, Some(page.version)),
-            };
-            let source_book = match &change {
-                Change::Delete { source_book, .. } => {
-                    let locked = self.lock_delete_target(tx, &page.id, false).await?;
-                    if locked.first().map(|(_, version)| *version) != Some(page.version)
-                       || !val!(tx,"SELECT EXISTS(SELECT FROM app.memory_documents
-                         WHERE wid=app.current_wid() AND id=$1 AND owner_user_id=$2 AND book_id IS NOT DISTINCT FROM $3)",&page.id,&owner,*source_book) {
-                        return Err(stale());
-                    }
-                    *source_book
-                }
-                Change::Put { book, .. } => {
-                    let expected = (!book.legacy).then_some(book.id.as_str());
-                    tx.lock_page_books(&owner, &page.id, expected).await?;
-                    expected
-                }
-                Change::Move { source_book, .. } | Change::Share { source_book, .. } => {
-                    let destination = match &change {
-                        Change::Move { book_id, .. } => Some(*book_id),
-                        _ => None,
-                    };
-                    if tx
-                        .lock_page_books(&owner, &page.id, destination)
-                        .await?
-                        .as_deref()
-                        != *source_book
-                    {
-                        return Err(stale());
-                    }
-                    *source_book
-                }
-            };
-            if !matches!(change, Change::Delete { .. })
-                && let Some(version) = previous
-            {
-                let live = tx
-                    .memory_rows(
-                        &Reader::owner(&owner),
-                        Pool::Document,
-                        &Filter {
-                            ids: std::slice::from_ref(&page.id),
-                            ..Default::default()
-                        },
-                        1,
-                    )
-                    .await?
-                    .pop()
-                    .ok_or_else(stale)?;
-                if live.version != version {
-                    return Err(stale());
-                }
-                if device && live.extra["scope"] != "workspace" {
-                    return Err(CoreError::Forbidden);
-                }
-            }
-            let key = &page.id;
-            let action = match change {
-                Change::Put { book, .. } => {
-                    validate_content(&page.title, &page.content)?;
-                    let digest = hash(&page.content);
-                    let book_id = (!book.legacy).then_some(book.id.as_str());
-                    let slug = book_id.map(|_| page.slug.as_str());
-                    let changed = if let Some(old) = previous {
-                        exec!(tx,"UPDATE app.memory_documents SET title=$2,content_hash=$3,source_json=$4,updated_at=$5,version=version+1,page_slug=$6,page_order=$7,summary=$8,access_level=$9
-            WHERE id=$1 AND status='active' AND version=$10 AND owner_user_id=$11 AND book_id IS NOT DISTINCT FROM $12",
-            key,&page.title,&digest,page.source.to_string(),at,slug,page.page_order,&page.summary,&page.access_level,old,&owner,book_id)
-                    } else {
-                        exec!(tx,"INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,storage_key,content_hash,source_json,status,created_at,updated_at,book_id,page_slug,page_order,summary,access_level)
-            VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7,$8,'active',$9,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING",
-            key,&owner,&book.scope,&book.bot_id,&page.title,format!("memory/{key}"),&digest,page.source.to_string(),at,book_id,slug,page.page_order,&page.summary,&page.access_level)
-                    };
-                    if changed != 1 {
-                        return Err(stale());
-                    }
-                    exec!(
-                        tx,
-                        "INSERT INTO app.memory_content VALUES(app.current_wid(),$1,$2) ON CONFLICT(wid,document_id) DO UPDATE SET content=excluded.content",
-                        key,
-                        &page.content
-                    );
-                    exec!(
-                        tx,
-                        "INSERT INTO app.memory_document_versions VALUES(app.current_wid(),$1,$2,$3,$4,$5)",
-                        key,
-                        page.version,
-                        &page.content,
-                        &page.title,
-                        digest
-                    );
-                    if previous.is_some() {
-                        "kb.page.update"
-                    } else {
-                        "kb.page.create"
-                    }
-                }
-                Change::Delete { .. } => {
-                    tx.delete_authorized_document(&owner, key, page.version)
-                        .await?;
-                    "kb.page.delete"
-                }
-                Change::Share { level, .. } => {
-                    if device || !matches!(level, "L1" | "L2" | "L3") {
-                        return Err(CoreError::Forbidden);
-                    }
-                    if exec!(
-                        tx,
-                        "UPDATE app.memory_documents SET access_level=$2 WHERE id=$1 AND version=$3 AND status='active' AND access_level=$4 AND book_id IS NOT DISTINCT FROM $5",
-                        key,
-                        level,
-                        page.version,
-                        &page.access_level,
-                        &source_book
-                    ) != 1
-                    {
-                        return Err(stale());
-                    }
-                    "kb.page.share"
-                }
-                Change::Move {
-                    book_id,
-                    slug,
-                    order,
-                    ..
-                } => {
-                    if exec!(tx,"UPDATE app.memory_documents d SET book_id=$2,page_slug=$3,page_order=$4,updated_at=$5,version=d.version+1
-           WHERE d.wid=app.current_wid() AND d.id=$1 AND version=$6 AND status='active' AND d.book_id IS NOT DISTINCT FROM $7
-           AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id IN ($2,d.book_id))
-           AND EXISTS(SELECT FROM app.kb_books k WHERE k.id=$2 AND k.status='active' AND k.scope=d.scope AND k.bot_id IS NOT DISTINCT FROM d.bot_id AND k.owner_user_id=d.owner_user_id)",
-           key,book_id,slug,order,at,page.version,&source_book)!=1{return Err(stale());}
-                    if exec!(tx,"INSERT INTO app.memory_document_versions(wid,document_id,version,content,title,content_hash)
-                      SELECT d.wid,d.id,d.version,c.content,d.title,d.content_hash FROM app.memory_documents d
-                      JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id WHERE d.wid=app.current_wid() AND d.id=$1",key)!=1 {
-                        return Err(stale());
-                    }
-                    "kb.page.move"
-                }
-            };
-            if action != "kb.page.delete" {
-                tx.invalidate_authorized_document(&owner, key, false)
-                    .await?;
-            }
-            let version = page
-                .version
-                .checked_add(i64::from(action == "kb.page.move"))
-                .ok_or_else(stale)?;
-            tx.memory_audit(action, actor, key, version, at).await
+            self.apply_page(tx, owner, change, actor, at).await
         })
     }
     fn write_memory<'a>(
@@ -567,9 +433,10 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
             }
             let key = string(input, "id");
             let reply = match op {
-                "project-delete-notes" | "project-merge-notes" | "project-unmerge-notes" => {
-                    tx.project_notes(&owner, op, input).await?
-                }
+                "project-delete-notes"
+                | "project-merge-notes"
+                | "project-unmerge-notes"
+                | "project-move-notes" => tx.project_notes(&owner, op, input).await?,
                 "memory-add" | "memory-fix" | "memory-delete"
                     if op == "memory-add" || key.starts_with("core:") =>
                 {
@@ -713,7 +580,12 @@ impl PgWrite {
         WHERE owner_user_id=$1 AND id=ANY($2) AND status='active' AND scope<>'bot' AND id NOT IN(SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') ON CONFLICT DO NOTHING",owner,ids);
         Ok(())
     }
-    async fn project_notes(&mut self, owner: &str, op: &str, v: &Value) -> Result<Value> {
+    pub(in crate::domains::memory) async fn project_notes(
+        &mut self,
+        owner: &str,
+        op: &str,
+        v: &Value,
+    ) -> Result<Value> {
         let key = required(v, "key", 100)?;
         let source = if op == "project-unmerge-notes" {
             required(v, "into", 100)?
@@ -724,6 +596,23 @@ impl PgWrite {
       AND id NOT IN(SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories')
       AND ($3::jsonb IS NULL OR $3::jsonb ? id) ORDER BY id FOR UPDATE",owner,source,v.get("notes"));
         match op {
+            "project-move-notes" => {
+                let target = required(v, "into", 100)?;
+                let notes = v["notes"].as_array().ok_or(CoreError::Invalid)?;
+                if notes.len() != ids.len()
+                    || val!(
+                        self,
+                        "SELECT EXISTS(SELECT FROM app.workspace_memories WHERE id=ANY($1)
+                    AND ($2::bigint IS NOT NULL AND created_at>=$2))",
+                        &ids,
+                        v["before"].as_i64()
+                    )
+                {
+                    return Err(stale());
+                }
+                self.move_note_ids(owner, &ids, (target != "日常").then_some(target))
+                    .await?;
+            }
             "project-delete-notes" => self.retract(&ids, false).await?,
             "project-merge-notes" => {
                 let target = required(v, "into", 100)?;
@@ -850,5 +739,185 @@ impl PgWrite {
         self.drop_refs(&[mid.to_owned()], &[]).await?;
         self.notify_on_commit("memory.due");
         Ok(())
+    }
+}
+
+impl LibraryBridge {
+    pub(in crate::domains::memory) async fn apply_page(
+        &self,
+        tx: &mut PgWrite,
+        owner: String,
+        change: Change<'_>,
+        actor: &str,
+        at: i64,
+    ) -> Result<()> {
+        let device = matches!(tx.context().principal(), Principal::Device(_));
+        let (page, previous) = match &change {
+            Change::Put {
+                book,
+                page,
+                previous,
+            } => {
+                if book.scope == "bot" {
+                    if device {
+                        return Err(CoreError::Forbidden);
+                    }
+                    tx.memory_bot(&owner, book.bot_id.as_deref().ok_or(CoreError::Invalid)?)
+                        .await?;
+                }
+                if previous.map_or(1, |v| v.saturating_add(1)) != page.version {
+                    return Err(stale());
+                }
+                (*page, *previous)
+            }
+            Change::Share { page, .. }
+            | Change::Delete { page, .. }
+            | Change::Move { page, .. } => (*page, Some(page.version)),
+        };
+        let source_book = match &change {
+            Change::Delete { source_book, .. } => {
+                let locked = self.lock_delete_target(tx, &page.id, false).await?;
+                if locked.first().map(|(_, version)| *version) != Some(page.version)
+                       || !val!(tx,"SELECT EXISTS(SELECT FROM app.memory_documents
+                         WHERE wid=app.current_wid() AND id=$1 AND owner_user_id=$2 AND book_id IS NOT DISTINCT FROM $3)",&page.id,&owner,*source_book) {
+                        return Err(stale());
+                    }
+                *source_book
+            }
+            Change::Put { book, .. } => {
+                let expected = (!book.legacy).then_some(book.id.as_str());
+                tx.lock_page_books(&owner, &page.id, expected).await?;
+                expected
+            }
+            Change::Move { source_book, .. } | Change::Share { source_book, .. } => {
+                let destination = match &change {
+                    Change::Move { book_id, .. } => Some(*book_id),
+                    _ => None,
+                };
+                if tx
+                    .lock_page_books(&owner, &page.id, destination)
+                    .await?
+                    .as_deref()
+                    != *source_book
+                {
+                    return Err(stale());
+                }
+                *source_book
+            }
+        };
+        if !matches!(change, Change::Delete { .. })
+            && let Some(version) = previous
+        {
+            let live = tx
+                .memory_rows(
+                    &Reader::owner(&owner),
+                    Pool::Document,
+                    &Filter {
+                        ids: std::slice::from_ref(&page.id),
+                        ..Default::default()
+                    },
+                    1,
+                )
+                .await?
+                .pop()
+                .ok_or_else(stale)?;
+            if live.version != version {
+                return Err(stale());
+            }
+            if device && live.extra["scope"] != "workspace" {
+                return Err(CoreError::Forbidden);
+            }
+        }
+        let key = &page.id;
+        let action = match change {
+            Change::Put { book, .. } => {
+                validate_content(&page.title, &page.content)?;
+                let digest = hash(&page.content);
+                let book_id = (!book.legacy).then_some(book.id.as_str());
+                let slug = book_id.map(|_| page.slug.as_str());
+                let changed = if let Some(old) = previous {
+                    exec!(tx,"UPDATE app.memory_documents SET title=$2,content_hash=$3,source_json=$4,updated_at=$5,version=version+1,page_slug=$6,page_order=$7,summary=$8,access_level=$9
+            WHERE id=$1 AND status='active' AND version=$10 AND owner_user_id=$11 AND book_id IS NOT DISTINCT FROM $12",
+            key,&page.title,&digest,page.source.to_string(),at,slug,page.page_order,&page.summary,&page.access_level,old,&owner,book_id)
+                } else {
+                    exec!(tx,"INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,storage_key,content_hash,source_json,status,created_at,updated_at,book_id,page_slug,page_order,summary,access_level)
+            VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7,$8,'active',$9,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING",
+            key,&owner,&book.scope,&book.bot_id,&page.title,format!("memory/{key}"),&digest,page.source.to_string(),at,book_id,slug,page.page_order,&page.summary,&page.access_level)
+                };
+                if changed != 1 {
+                    return Err(stale());
+                }
+                exec!(
+                    tx,
+                    "INSERT INTO app.memory_content VALUES(app.current_wid(),$1,$2) ON CONFLICT(wid,document_id) DO UPDATE SET content=excluded.content",
+                    key,
+                    &page.content
+                );
+                exec!(
+                    tx,
+                    "INSERT INTO app.memory_document_versions VALUES(app.current_wid(),$1,$2,$3,$4,$5)",
+                    key,
+                    page.version,
+                    &page.content,
+                    &page.title,
+                    digest
+                );
+                if previous.is_some() {
+                    "kb.page.update"
+                } else {
+                    "kb.page.create"
+                }
+            }
+            Change::Delete { .. } => {
+                tx.delete_authorized_document(&owner, key, page.version)
+                    .await?;
+                "kb.page.delete"
+            }
+            Change::Share { level, .. } => {
+                if device || !matches!(level, "L1" | "L2" | "L3") {
+                    return Err(CoreError::Forbidden);
+                }
+                if exec!(
+                    tx,
+                    "UPDATE app.memory_documents SET access_level=$2 WHERE id=$1 AND version=$3 AND status='active' AND access_level=$4 AND book_id IS NOT DISTINCT FROM $5",
+                    key,
+                    level,
+                    page.version,
+                    &page.access_level,
+                    &source_book
+                ) != 1
+                {
+                    return Err(stale());
+                }
+                "kb.page.share"
+            }
+            Change::Move {
+                book_id,
+                slug,
+                order,
+                ..
+            } => {
+                if exec!(tx,"UPDATE app.memory_documents d SET book_id=$2,page_slug=$3,page_order=$4,updated_at=$5,version=d.version+1
+           WHERE d.wid=app.current_wid() AND d.id=$1 AND version=$6 AND status='active' AND d.book_id IS NOT DISTINCT FROM $7
+           AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id IN ($2,d.book_id))
+           AND EXISTS(SELECT FROM app.kb_books k WHERE k.id=$2 AND k.status='active' AND k.scope=d.scope AND k.bot_id IS NOT DISTINCT FROM d.bot_id AND k.owner_user_id=d.owner_user_id)",
+           key,book_id,slug,order,at,page.version,&source_book)!=1{return Err(stale());}
+                if exec!(tx,"INSERT INTO app.memory_document_versions(wid,document_id,version,content,title,content_hash)
+                      SELECT d.wid,d.id,d.version,c.content,d.title,d.content_hash FROM app.memory_documents d
+                      JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id WHERE d.wid=app.current_wid() AND d.id=$1",key)!=1 {
+                        return Err(stale());
+                    }
+                "kb.page.move"
+            }
+        };
+        if action != "kb.page.delete" {
+            tx.invalidate_authorized_document(&owner, key, false)
+                .await?;
+        }
+        let version = page
+            .version
+            .checked_add(i64::from(action == "kb.page.move"))
+            .ok_or_else(stale)?;
+        tx.memory_audit(action, actor, key, version, at).await
     }
 }

@@ -1,19 +1,10 @@
 use super::*;
 
-/// Repository projection for the D26 note index. Never contains the rest
-/// of the note, source receipts or previous versions.
-pub struct NoteIndexInput {
-    pub id: String,
-    pub version: i64,
-    pub title: String,
-    pub first_line: String,
-    pub aliases: Vec<String>,
-    pub sensitivity: String,
-}
+pub use lib::NoteIndexInput;
 
 // Check the source again in this statement. A catalog from a previous
 // transaction cannot authorize indexing a now-withdrawn document.
-fn visible_note() -> String {
+pub(super) fn visible_note() -> String {
     let doc = page_visibility(false);
     format!(
         r#"n.wid=app.current_wid() AND n.owner_user_id=$1 AND n.workspace_id='personal'

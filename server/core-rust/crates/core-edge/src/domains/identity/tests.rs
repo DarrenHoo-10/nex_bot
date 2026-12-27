@@ -19,7 +19,12 @@ use tower::ServiceExt;
 mod contention;
 mod csp;
 mod delivery;
+mod feishu;
+mod finance_proxy;
+mod login_recovery;
 mod resolution;
+mod route_inventory;
+mod speech;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
@@ -44,6 +49,7 @@ impl LegacyAccounts for Dependencies {
     ) -> Pending<'a, Login> {
         Box::pin(async move {
             Ok(Login {
+                needs_nickname: false,
                 session_id: s.id.clone(),
                 token: "legacy-next".into(),
                 version: 1,
@@ -90,6 +96,7 @@ impl LegacyAccounts for Dependencies {
                 assert!(g.new_account.is_none());
             }
             Ok(Login {
+                needs_nickname: g.new_account.is_some(),
                 token: "enrolled".into(),
                 session_id: "new-client".into(),
                 version: 1,
@@ -151,7 +158,15 @@ struct Counters {
     public_account: std::sync::atomic::AtomicBool,
     resume: tokio::sync::Notify,
     status: AtomicUsize,
+    slow_status: std::sync::atomic::AtomicBool,
+    slow_started: tokio::sync::Notify,
+    session_response: AtomicUsize,
+    password_exchanges: AtomicUsize,
+    apple_enabled: std::sync::atomic::AtomicBool,
+    apple_exchanges: AtomicUsize,
     logout: AtomicUsize,
+    hold_logout: std::sync::atomic::AtomicBool,
+    logout_started: tokio::sync::Notify,
     logout_response: AtomicUsize,
     registrations: AtomicUsize,
     sms: AtomicUsize,
@@ -160,6 +175,9 @@ struct Counters {
     choice: AtomicUsize,
     delete: AtomicUsize,
     delete_sent: AtomicUsize,
+    hold_delete: std::sync::atomic::AtomicBool,
+    delete_started: tokio::sync::Notify,
+    links: AtomicUsize,
 }
 struct Fixture {
     auth: Arc<WorkspaceAuth>,
@@ -223,16 +241,35 @@ async fn fixture_with_receivers(
     receiver: Arc<dyn IdentityChanges>,
     node_router: Option<Router>,
 ) -> Fixture {
-    fixture_settings(db, receiver, node_router, false).await
+    fixture_settings(db, receiver, node_router, false, None).await
 }
 async fn sms_fixture(db: &Database) -> Fixture {
-    fixture_settings(db, Arc::new(Dependencies), None, true).await
+    fixture_settings(db, Arc::new(Dependencies), None, true, None).await
 }
 async fn fixture_settings(
     db: &Database,
     receiver: Arc<dyn IdentityChanges>,
     node_router: Option<Router>,
     phone_enabled: bool,
+    workspace_router: Option<Router>,
+) -> Fixture {
+    fixture_routes(
+        db,
+        receiver,
+        node_router,
+        phone_enabled,
+        workspace_router,
+        &[("GET", "/api/thing/{id}")],
+    )
+    .await
+}
+async fn fixture_routes(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+    phone_enabled: bool,
+    workspace_router: Option<Router>,
+    templates: &[(&'static str, &'static str)],
 ) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
@@ -276,7 +313,8 @@ async fn fixture_settings(
     use axum::{Extension, http::StatusCode, response::IntoResponse};
     type Stats = Extension<Arc<Counters>>;
     let server=Router::new()
-        .route(provider::PASSWORD,post(move |Json(v):Json<Value>|async move{
+        .route(provider::PASSWORD,post(move |Extension(stats):Stats,Json(v):Json<Value>|async move{
+            stats.password_exchanges.fetch_add(1,SeqCst);
             match v["email"].as_str() {
                 Some("badpassword@example.org")=>return StatusCode::UNAUTHORIZED.into_response(),
                 Some("new@example.org")=>login("new","4"),
@@ -290,14 +328,36 @@ async fn fixture_settings(
             assert!(cookie.starts_with("nexbot_session="));
             let id=if cookie.ends_with('3'){"old"}else if cookie.ends_with('4'){"new"}else{"one"};
             stats.status.fetch_add(1,SeqCst);
+            if stats.slow_status.swap(false,SeqCst) {
+                stats.slow_started.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":!stats.public_account.load(SeqCst)}}))
+            let status=stats.session_response.swap(0,SeqCst);
+            if status>=400 {return StatusCode::from_u16(status as u16).unwrap().into_response();}
+            let id=if status==1 {"different"}else{id};
+            Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":!stats.public_account.load(SeqCst)}})).into_response()
         }))
-        .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{c.logout.fetch_add(1,SeqCst);(StatusCode::from_u16(c.logout_response.load(SeqCst) as u16).unwrap_or(StatusCode::OK),Json(json!({})))}))
+        .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{
+            c.logout.fetch_add(1,SeqCst);
+            if c.hold_logout.load(SeqCst) {
+                c.logout_started.notify_one();
+                c.resume.notified().await;
+            }
+            (StatusCode::from_u16(c.logout_response.load(SeqCst) as u16).unwrap_or(StatusCode::OK),Json(json!({})))
+        }))
         .route(provider::DELETE,post(|Extension(c):Stats|async move{
             c.delete_sent.fetch_add(1,SeqCst);
+            if c.hold_delete.load(SeqCst) {
+                c.delete_started.notify_one();
+                c.resume.notified().await;
+            }
             let status=c.delete.load(SeqCst) as u16;
             (StatusCode::from_u16(status).unwrap(),Json(json!({"error":"admin_cannot_delete"})))
+        }))
+        .route(provider::APPLE,post(move|Extension(c):Stats|async move{
+            c.apple_exchanges.fetch_add(1,SeqCst);
+            login("one","1")
         }))
         .route(provider::SMS,post(|Extension(c):Stats|async move{c.sms.fetch_add(1,SeqCst);Json(json!({}))}))
         .route(provider::SMS_LOGIN,post(|Extension(c):Stats|async move{
@@ -312,14 +372,34 @@ async fn fixture_settings(
         }))
         .route(provider::EXCHANGE,post(move |Extension(c):Stats,Json(v):Json<Value>|async move{
             c.exchange.fetch_add(1,SeqCst);
+            match v["code"].as_str() {
+                Some("provider-error-503")=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                Some("provider-error-502")=>return StatusCode::BAD_GATEWAY.into_response(),
+                Some("provider-error-429")=>return StatusCode::TOO_MANY_REQUESTS.into_response(),
+                Some("provider-timeout")=>return std::future::pending().await,
+                _=>{}
+            }
+            if v["code"]=="old-account-12345" {return login("old","3").into_response();}
+            if v["code"]=="choose-account-1234" {
+                return (StatusCode::ACCEPTED,Json(json!({"status":"choose_account","provider":"google","ticket":"g".repeat(43),"expiresAt":now()+60000}))).into_response();
+            }
             if v["code"]!="zyxwvutsrqponmlk" {return StatusCode::NOT_FOUND.into_response()}
             tokio::time::sleep(std::time::Duration::from_millis(70)).await;
             login("one","1").into_response()
         }))
+        .route("/v1/nexbot/account/link/start",post(|Extension(c):Stats,Json(v):Json<Value>|async move{
+            if v["password"]=="unavailable" {return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            let ticket=if c.links.fetch_add(1,SeqCst)==0 {"t"} else {"u"};
+            Json(json!({"ticket":ticket.repeat(43),"expiresAt":now()+60000})).into_response()
+        }))
+        .route("/v1/nexbot/account/link/confirm",post(|Json(v):Json<Value>|async move{
+            if v["ticket"]=="t".repeat(43) {return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            Json(json!({"status":"linked"})).into_response()
+        }))
         .layer(Extension(counters))
         .route(
             "/v1/nexbot/providers",
-            get(|| async { Json(json!({"google":true,"phone":true})) }),
+            get(|Extension(c):Stats| async move { ([("connection","close")],Json(json!({"google":true,"phone":true,"appleNative":c.apple_enabled.load(SeqCst)}))) }).layer(Extension(counts.clone())),
         )
         .route(
             "/v1/nexbot/register/code",
@@ -378,7 +458,7 @@ async fn fixture_settings(
         Backend::new(Endpoint::Loopback(workspace_addr), key(1), 10).unwrap(),
         Backend::new(Endpoint::Loopback(node), key(2), 10).unwrap(),
         key(3),
-        &[("GET", "/api/thing/{id}")],
+        templates,
     )
     .unwrap();
 
@@ -438,10 +518,12 @@ async fn fixture_settings(
         db.other.clone(),
         auth.clone(),
     )
-    .with_service(core_service::domains::identity::ChangeReceiver(receiver));
+    .with_service(core_service::domains::identity::ChangeReceiver(receiver))
+    .with_service(auth.clone());
     let workspace = wh::router(
         &[
             core_service::domains::identity::ROUTES,
+            finance_proxy::WORKSPACE,
             &[
                 wh::Route::new("/api/devices/claim", wh::Timeout::Normal, || {
                     post(
@@ -566,7 +648,7 @@ async fn fixture_settings(
     let servers = vec![
         serve(issuer, server),
         serve(edge, private.clone()),
-        serve(w, workspace.clone()),
+        serve(w, workspace_router.unwrap_or_else(|| workspace.clone())),
         serve(n, node_router.unwrap_or_else(|| old.fallback(csp::content))),
     ];
     Fixture {
@@ -843,6 +925,15 @@ async fn node_and_workspace_have_disjoint_credentials_and_failure_boundaries() {
         let mut tx = f.g.write(&call()).await.unwrap();
         tx.tombstone(&l).await.unwrap();
         tx.commit().await.unwrap();
+        let feishu: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.feishu_cleanup WHERE issuer=$1 AND subject=$2)",
+        )
+        .bind(&l.issuer)
+        .bind(&l.subject)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(feishu, "a deleted account releases its Feishu bindings");
         assert!(matches!(
             f.g.read()
                 .await
@@ -1205,8 +1296,8 @@ async fn denied_browser_poll_is_terminal_and_only_visible_with_binding() {
         let uri = format!("/api/auth/callback?state={state}&code=abcdefghijklmnop");
         run(&f.public, req(&uri, "", None), 200).await;
         for _ in 0..2 {
-            let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 503).await;
-            assert_eq!(v["error"], "该登录方式暂未开放");
+            let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 401).await;
+            assert_eq!(v["error"], "该登录方式暂未开放，请重新登录");
         }
         p["bindingToken"] = json!("bad");
         let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p)), 401).await;
@@ -1478,9 +1569,10 @@ async fn validation_order_and_terminal_state_messages() {
             .await;
             let mut tx = f.g.write(&call()).await.unwrap();
             let id = p["transactionId"].as_str().unwrap();
-            tx.close_login(id).await.unwrap();
             if state == "consumed" {
                 tx.consume_login(id).await.unwrap();
+            } else {
+                tx.close_login(id).await.unwrap();
             }
             tx.commit().await.unwrap();
             if state == "expired" {
@@ -1802,13 +1894,14 @@ async fn maintenance_recovers_internal_only_and_bounds_provider_retries() {
         let mut tx = f.g.write(&call()).await.unwrap();
         let (broken, cipher) = tx.maintain_identity(true).await.unwrap().unwrap();
         assert!(cipher.is_none());
-        let outcome = f.g.revoke_pending(&broken, cipher).await;
-        assert!(outcome.is_none());
-        tx.finish_revoke(&broken, outcome).await.unwrap();
-        assert!(
-            f.g.revoke_pending("logout:bad", Some("not a ciphertext".into()))
-                .await
-                .is_none()
+        let stop = CancellationToken::new();
+        let outcome = f.g.revoke_pending(&broken, cipher, &stop).await;
+        assert_eq!(outcome, DispatchOutcome::Revoked(None));
+        tx.finish_revoke(&broken, None).await.unwrap();
+        assert_eq!(
+            f.g.revoke_pending("logout:bad", Some("not a ciphertext".into()), &stop)
+                .await,
+            DispatchOutcome::Revoked(None)
         );
         assert_eq!(
             tx.claim_identity_change().await.unwrap().unwrap().id,
@@ -2451,10 +2544,25 @@ async fn oauth_directory_tracks_both_providers_and_consumption() {
 }
 
 #[tokio::test]
+async fn missing_grant_retirement_port_never_acknowledges_a_cleanup() {
+    assert_eq!(
+        Dependencies
+            .cancel_grant(Uuid::new_v4(), Uuid::new_v4(), &call())
+            .await,
+        Err(CoreError::MissingService)
+    );
+}
+
+#[tokio::test]
 async fn image_ports_forward_the_original_transaction_and_result() {
     use core_domain::domains::models::{Change as ModelChange, Links, network::Network};
 
     struct Images;
+    impl core_domain::domains::models::SessionCheck for Images {
+        fn recheck<'a>(&'a self, _: &'a WorkspaceContext) -> Pending<'a, ()> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+    }
     impl ModelEvents for Images {
         fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
             Box::pin(async { Err(CoreError::MissingService) })
@@ -2501,6 +2609,7 @@ async fn image_ports_forward_the_original_transaction_and_result() {
     }
     isolated(|db| async move {
         let links = ModelLinks {
+            auth: Arc::new(Images),
             events: Images,
             network: Network::Local,
         };
@@ -2560,6 +2669,7 @@ async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants()
     isolated(|db| async move {
         let f = fixture(&db).await;
         let links = ModelLinks {
+            auth: f.auth.clone(),
             network: Network::Public { exceptions: vec![] },
             events: Unused,
         };
@@ -2632,6 +2742,7 @@ async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants()
                 native
             );
             assert!(identity.phone_active(&ctx, "s", &call()).await.unwrap());
+            links.recheck(&ctx).await.unwrap();
             let mut read = db.other.read(&ctx).await.unwrap();
             let user = links.authorize_read(&mut read, None).await.unwrap();
             assert!(user.owner);
@@ -2644,6 +2755,27 @@ async fn model_links_and_phone_share_scope_but_require_native_proof_for_grants()
             let fence = ctx.claim(&db.other, &call()).await.unwrap();
             let mut tx = db.other.write(&ctx, &fence).await.unwrap();
             assert!(links.authorize(&mut tx, None).await.unwrap() == user);
+            drop(tx);
+            if internal {
+                run(
+                    &f.public,
+                    req("/api/auth/logout", "synthetic", Some(json!({}))),
+                    200,
+                )
+                .await;
+                // Even a still-current W projection cannot authorize a late model result.
+                assert_eq!(
+                    db.other
+                        .read(&ctx)
+                        .await
+                        .unwrap()
+                        .projected_version("s")
+                        .await
+                        .unwrap(),
+                    Some(9)
+                );
+                assert_eq!(links.recheck(&ctx).await, Err(CoreError::Unauthorized));
+            }
         }
     })
     .await

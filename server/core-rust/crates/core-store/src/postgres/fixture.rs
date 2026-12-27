@@ -126,6 +126,21 @@ async fn as_role(
 pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
     case: impl FnOnce(Database) -> F + Send + 'static,
 ) {
+    isolated_sources(case, false).await
+}
+
+/// D26 unit tests can supply an in-memory Sources port. Those documents
+/// have no D27 body rows. Exercise D26's supported standalone schema there
+/// and reserve isolated() for every test backed by real D27 sources.
+pub async fn isolated_with_memory_double<F: Future<Output = ()> + Send + 'static>(
+    case: impl FnOnce(Database) -> F + Send + 'static,
+) {
+    isolated_sources(case, true).await
+}
+async fn isolated_sources<F: Future<Output = ()> + Send + 'static>(
+    case: impl FnOnce(Database) -> F + Send + 'static,
+    memory_double: bool,
+) {
     let Ok(url) = std::env::var("CORE_RUST_TEST_DATABASE_URL") else {
         use std::io::Write;
         let _ = writeln!(
@@ -170,9 +185,23 @@ pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
             .await
             .expect("fixture connection");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
-        migrate(&admin, Migration::Apply(&path))
-            .await
-            .expect("migrations");
+        if memory_double {
+            let mut schema = sqlx::migrate::Migrator::new(path)
+                .await
+                .expect("migration files");
+            schema
+                .migrations
+                .to_mut()
+                .retain(|m| !(830..=845).contains(&m.version));
+            schema.run(&admin).await.expect("standalone D26 migrations");
+            migrate(&admin, Migration::VerifyImport)
+                .await
+                .expect("standalone scope");
+        } else {
+            migrate(&admin, Migration::Apply(&path))
+                .await
+                .expect("migrations");
+        }
         let wid = Uuid::new_v4();
         let cut = Uuid::new_v4();
         let other_wid = Uuid::new_v4();

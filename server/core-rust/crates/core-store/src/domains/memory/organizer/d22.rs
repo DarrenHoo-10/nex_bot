@@ -122,17 +122,20 @@ async fn binding(
           FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2)
           AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE (h.kind='messages' AND h.id=m.id)
             OR (h.kind='tasks' AND h.id=m.task_id))
-          AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
+          AND NOT EXISTS(SELECT FROM app.memory_pending_reviews j WHERE j.message_ids::jsonb ? m.id)
           AND NOT EXISTS(SELECT FROM app.topic_delegations d WHERE d.task_id=m.task_id
             AND (m.role='peer' OR (m.role='assistant' AND m.created_at>=d.created_at))) ORDER BY m.id",bot,&ids)
     } else {
         vals!(tx,"SELECT jsonb_build_array(m.id,m.version,m.updated_at,m.sensitivity,t.role,t.owner,t.parent_id,t.sensitivity)
           FROM app.assistant_memories m LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
-          WHERE m.wid=app.current_wid() AND m.bot_id=$1 AND m.id=ANY($2) AND m.status='active'
+          WHERE m.wid=app.current_wid() AND (m.bot_id=$1 OR ($3 AND m.kind='topic' AND t.owner='user'
+              AND t.role='leaf' AND t.special IS NULL AND EXISTS(SELECT FROM app.bots b WHERE b.wid=m.wid
+                AND b.id=m.bot_id AND b.owner_user_id='local-owner' AND b.status='active')))
+            AND m.id=ANY($2) AND m.status='active'
           AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='memories' AND h.id=m.id)
           AND NOT EXISTS(SELECT FROM jsonb_array_elements(m.refs_json::jsonb) r JOIN app.memory_blocked h
             ON (h.kind='messages' AND h.id=r->>'id') OR (h.kind='episodes' AND 'episode:'||h.id=r->>'id'))
-          ORDER BY m.id",bot,&ids)
+          ORDER BY m.id",bot,&ids,kind=="dedupe-v1")
     };
     if ids.is_empty() || revisions.len() != ids.len() {
         return Ok(None);

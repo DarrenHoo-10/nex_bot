@@ -125,7 +125,7 @@ pub fn entries(inv: &Inventory, materials: &[Value]) -> Vec<Value> {
         out.push(json!({"id":id,"project":key,"title":title,"conclusion":if normalize(&conclusion)==normalize(&title){""}else{&conclusion},"open":clean(string(&matter["open"])),"updatedAt":matter["concluded_at"].as_i64().unwrap_or(number(&item["updatedAt"])),"scope":item["scope"],"assistants":item["assistants"],"can":can,"body":content,"chapter":chapter,"documentId":m["documentId"],"matter":!matter.is_null(),"origins":origins}));
     }
     for n in &inv.source.notes {
-        if absorbed.contains(string(&n["id"])) {
+        if n["scope"] == "bot" || absorbed.contains(string(&n["id"])) {
             continue;
         }
         let id = format!("note:{}", string(&n["id"]));

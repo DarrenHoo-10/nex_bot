@@ -486,20 +486,39 @@ impl ProviderClient {
         }
         cache.1.clone()
     }
-    pub async fn login(&self, path: &str, payload: &Value, ip: Option<IpAddr>) -> Result<Verified> {
-        let mut acquired = None;
-        let result = self.login_captured(path, payload, ip, &mut acquired).await;
-        if result.is_err()
-            && let Some(s) = acquired
-        {
-            let _ = self.revoke(&s).await;
-        }
-        result
+    /// Exchange the single-use credential before any status probe. The
+    /// caller must persist the session and validate it before issuing it.
+    pub(super) async fn exchange(
+        &self,
+        path: &str,
+        payload: &Value,
+        ip: Option<IpAddr>,
+    ) -> Result<Verified> {
+        self.exchange_captured(path, payload, ip, &mut None).await
     }
-
     /// Expose a cookie even if verification of the returned subject fails.
     /// The caller owns cleanup and must never repeat a failed exchange.
     pub(super) async fn login_captured(
+        &self,
+        path: &str,
+        payload: &Value,
+        ip: Option<IpAddr>,
+        acquired: &mut Option<Upstream>,
+    ) -> Result<Verified> {
+        let verified = self.exchange_captured(path, payload, ip, acquired).await?;
+        let Verified::Session(mut s) = verified else {
+            return Ok(verified);
+        };
+        let checked = self.status(&s).await?;
+        if checked.subject != s.subject {
+            return Err(error(502, "用户中心身份不一致"));
+        }
+        s.display_name = checked.display;
+        s.email = checked.email.or(s.email);
+        s.is_internal = checked.is_internal;
+        Ok(Verified::Session(s))
+    }
+    async fn exchange_captured(
         &self,
         path: &str,
         payload: &Value,
@@ -540,17 +559,9 @@ impl ProviderClient {
         field(&v["csrfToken"], 256)?;
         s.subject = u.subject;
         s.email = u.email;
-        let checked = match self.status(&s).await {
-            Ok(user) if user.subject == s.subject => user,
-            other => {
-                return Err(other
-                    .err()
-                    .unwrap_or_else(|| error(502, "用户中心身份不一致")));
-            }
-        };
-        s.display_name = checked.display;
-        s.email = checked.email.or(s.email);
-        s.is_internal = checked.is_internal;
+        s.display_name = u.display;
+        s.is_internal = u.is_internal;
+        *acquired = Some(s.clone());
         Ok(Verified::Session(s))
     }
     pub async fn action(

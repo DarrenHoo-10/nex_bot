@@ -3,7 +3,30 @@
 use super::*;
 use core_domain::domains::routines::trusted;
 
+use core_domain::domains::groups::PendingAnswer;
+
 impl PgWrite {
+    pub async fn team_pending_answers(&mut self, group: &str) -> Result<Vec<PendingAnswer>> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        let rows:Vec<(String,String,String,String)>=sqlx::query_as("SELECT id,bot_id,group_message_id,answer_ref
+            FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.group_id=$1 AND d.status='needs_user'
+            AND d.group_message_id IS NOT NULL AND d.answer_ref IS NOT NULL AND NOT d.send_uncertain
+            AND NOT EXISTS (SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+              WHERE e.wid=d.wid AND e.bot_dispatch_id=d.id AND e.operation='bot-send'
+              AND o.state IN ('ready','claimed','sending','unknown')) ORDER BY d.id FOR UPDATE")
+            .bind(group).fetch_all(self.connection()).await.map_err(db_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, bot, message, answer)| PendingAnswer {
+                id,
+                bot,
+                message,
+                answer,
+            })
+            .collect())
+    }
+
     pub async fn team_group_dispatch(&mut self, group: &str, op: &str, a: &V) -> Result<bool> {
         trusted(self.context())?;
         self.lock_workflow().await?;
@@ -121,15 +144,26 @@ impl PgWrite {
                     )
                     .await?;
                 }
-                // Keep confirmed dispatches active and their reconciliation intact.
-                cancelled.len() as u64
-                    + exec!(
-                        self,
-                        "UPDATE app.bot_cli_dispatches SET bot_id=$2,conversation_id=NULL,session_id=NULL,shots_off=1,shots_json=NULL,answer_ref=NULL,answer_text=NULL,answer_at=NULL,answered_id=NULL,updated_at=$3 WHERE wid=app.current_wid() AND group_id=$1 AND bot_id<>$2 AND status IN ('running','needs_user','reviewing')",
-                        group,
-                        lead,
-                        now
-                    )
+                // D13 validates the quoted message and moves its delivery before
+                // this callback. Never adopt a new or unverified reference.
+                let answers = match a.get("answers") {
+                    Some(V::Array(items)) => items.as_slice(),
+                    None => &[],
+                    _ => return Err(CoreError::Invalid),
+                };
+                cancelled.len() as u64 + exec!(self,
+                    "WITH moves AS (SELECT item->>'id' AS id,item->>'answerRef' AS answer
+                        FROM jsonb_array_elements($4::jsonb) item),
+                    accepted AS (SELECT d.id FROM app.bot_cli_dispatches d JOIN moves m ON m.id=d.id AND m.answer=d.answer_ref
+                        WHERE d.wid=app.current_wid() AND d.group_id=$1 AND d.status='needs_user'
+                          AND d.group_message_id IS NOT NULL)
+                    UPDATE app.bot_cli_dispatches SET bot_id=$2,conversation_id=NULL,session_id=NULL,shots_off=1,shots_json=NULL,
+                        answer_ref=CASE WHEN id IN (SELECT id FROM accepted) THEN answer_ref END,
+                        answer_text=CASE WHEN id IN (SELECT id FROM accepted) THEN answer_text END,
+                        answer_at=CASE WHEN id IN (SELECT id FROM accepted) THEN answer_at END,
+                        answered_id=CASE WHEN id IN (SELECT id FROM accepted) THEN answered_id END,updated_at=$3
+                    WHERE wid=app.current_wid() AND group_id=$1 AND bot_id<>$2 AND status IN ('running','needs_user','reviewing')",
+                    group,lead,now,json!(answers))
             }
             _ => return Err(CoreError::Invalid),
         };

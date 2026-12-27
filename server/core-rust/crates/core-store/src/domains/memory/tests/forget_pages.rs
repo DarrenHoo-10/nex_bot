@@ -92,6 +92,14 @@ async fn rule_before_task_filters_late_conversation_and_message() {
         let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
         assert!(read.memory_rows(&reader,Pool::Message,&Filter{ids:&["late".into()],exact:true,..Default::default()},10).await.unwrap().is_empty());
         drop(read);
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1)").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let monitor=tx.memory_monitor("fixture","a").await.unwrap();
+        assert_eq!(monitor["pending"],0);
+        sqlx::query("UPDATE app.assistant_memory_settings SET cursor_seq=2 WHERE bot_id='a'").execute(tx.connection()).await.unwrap();
+        assert!(tx.memory_import("fixture",&json!({"botId":"a","fromTime":2,"toTime":3})).await.is_err());
+        drop(tx);
         complete_rule(&store,&ctx,&fence,"imported").await;
         assert_empty(&store,&ctx).await;
     }).await;
@@ -118,6 +126,8 @@ async fn rule_commit_scrubs_six_projections_for_runtime() {
             VALUES(app.current_wid(),'chat','note',1,'b','rule','机密','old',1,2);
           INSERT INTO app.conversation_note_item_history(wid,id,conversation_id,item_id,bot_id,kind,text,task_id,edited_by_task_id,created_at,archived_at)
             VALUES(app.current_wid(),'history','chat','note','b','rule','机密','old','edit',1,2);
+          INSERT INTO app.conversation_note_item_history(wid,id,conversation_id,item_id,bot_id,kind,text,task_id,edited_by_task_id,created_at,archived_at)
+            SELECT app.current_wid(),'old'||i,'chat','note','b','rule','机密','old','edit',1,2+i FROM generate_series(1,80)i;
           INSERT INTO app.conversation_handovers(wid,conversation_id,bot_id,first_entry,last_entry,started_at,ended_at,body,model,notes_snapshot_json,gathered_at,created_at)
             VALUES(app.current_wid(),'chat','b','start','end',1,2,'机密','model','{}',2,2);
           INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)

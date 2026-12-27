@@ -4,17 +4,19 @@ use super::{
     wiki::*,
     *,
 };
+use crate::zone::Zone;
 use crate::{legacy_crypto::WorkspaceCipher, legacy_digest::hash};
-use chrono::{DateTime, Timelike};
-use chrono_tz::Tz;
 use indexmap::IndexMap;
+use jiff::ToSpan;
 use serde_json::json;
 use std::collections::HashSet;
 const DAY: i64 = 86400000;
 const KINDS: [&str; 5] = ["review", "todo", "chapter", "connection", "audit"];
+#[derive(Clone)]
 pub struct Reminders {
     pub version: i64,
     pub state: Value,
+    zone: Zone,
 }
 #[derive(Default)]
 pub struct Inputs {
@@ -50,17 +52,8 @@ pub trait Publisher<T>: Reader<T> {
         at: i64,
     ) -> Reply<'a, bool>;
 }
-fn clock(at: i64, zone: &str) -> Result<(String, u32, String)> {
-    let zone = zone.parse::<Tz>().map_err(|_| error(400, "提醒时区无效"))?;
-    let time = DateTime::from_timestamp_millis(at)
-        .ok_or(CoreError::Invalid)?
-        .with_timezone(&zone);
-    let date = time.date_naive();
-    Ok((
-        date.to_string(),
-        time.hour(),
-        (date + chrono::Days::new(3)).to_string(),
-    ))
+fn reminder_zone(name: &str) -> Result<Zone> {
+    Zone::parse(name).map_err(|_| error(400, "提醒时区无效"))
 }
 pub(super) fn norm(t: &str) -> String {
     normalize(t)
@@ -110,7 +103,10 @@ impl Reminders {
         if let Some(map) = state["options"].as_object() {
             opts.as_object_mut().unwrap().extend(map.clone())
         }
-        if let Some(raw) = state["encryptedInterests"].as_str() {
+        if let Some(raw) = state["encryptedInterests"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
             let private: Value = cipher.decrypt_json(raw)?;
             for k in ["focus", "muted", "mutedKinds"] {
                 if let Some(v) = private.get(k) {
@@ -122,7 +118,12 @@ impl Reminders {
         if state["marks"].is_null() {
             state["marks"] = json!({})
         }
-        Ok(Self { version, state })
+        let zone = reminder_zone(string(&state["options"]["timeZone"]))?;
+        Ok(Self {
+            version,
+            state,
+            zone,
+        })
     }
     pub fn encode(&self, cipher: &WorkspaceCipher) -> Result<String> {
         let mut state = self.state.clone();
@@ -241,7 +242,7 @@ impl Reminders {
     }
     pub fn view(&self, bots: &[Value], candidates: &[Value], at: i64) -> Result<Value> {
         let mut view = self.state["options"].clone();
-        let (day, _, _) = clock(at, string(&view["timeZone"]))?;
+        let day = self.zone.local_date(at)?.to_string();
         let mut items = vec![];
         for c in candidates {
             let mark = &self.state["marks"][string(&c["key"])];
@@ -337,7 +338,15 @@ impl Reminders {
                 self.state["options"]["mutedKinds"] = json!(kinds)
             } else {
                 self.state["marks"][k] = match string(action) {
-                    "later" => json!({"later":clock(at,string(&view["timeZone"]))?.2}),
+                    "later" => {
+                        // Three calendar days may span 71 or 73 hours.
+                        let later = self
+                            .zone
+                            .local_date(at)?
+                            .checked_add(3.days())
+                            .map_err(|_| CoreError::Invalid)?;
+                        json!({"later":later.to_string()})
+                    }
                     "reviewed" => json!({"reviewed":at}),
                     _ => json!({"dismissed":true}),
                 }
@@ -354,7 +363,11 @@ impl Reminders {
             {
                 return Err(error(400, "提醒设置无效"));
             }
-            clock(at, string(&body["timeZone"]))?;
+            let zone = if body["timeZone"] == opts["timeZone"] {
+                self.zone.clone()
+            } else {
+                reminder_zone(string(&body["timeZone"]))?
+            };
             if body["enabled"] == true
                 && !array(&view["bots"])
                     .iter()
@@ -398,6 +411,7 @@ impl Reminders {
                     return Err(error(400, "提醒类别无效"));
                 }
             }
+            self.zone = zone;
             self.state["options"] = opts
         }
         Ok(())
@@ -410,8 +424,9 @@ impl Reminders {
         {
             return Ok(None);
         }
-        let (day, hour, _) = clock(at, string(&opts["timeZone"]))?;
-        Ok((opts["hour"] == hour).then_some(day))
+        let clock = self.zone.wall(at)?;
+        let day = clock.date().to_string();
+        Ok((opts["hour"] == clock.hour() && self.state["reviewedDay"] != day).then_some(day))
     }
     pub fn can_notify(
         &self,
@@ -425,8 +440,9 @@ impl Reminders {
         if opts["enabled"] != true || opts["botId"] != bot || last == 0 {
             return Ok(false);
         }
-        let (day, hour, _) = clock(at, string(&opts["timeZone"]))?;
-        if opts["hour"] != hour
+        let clock = self.zone.wall(at)?;
+        let day = clock.date().to_string();
+        if opts["hour"] != clock.hour()
             || self.state["lastDay"] != day
             || source != format!("knowledge-reminder:{day}")
         {
@@ -440,14 +456,19 @@ impl Reminders {
         }))
     }
     pub fn due(&self, at: i64) -> Result<bool> {
+        Ok(self.due_day(at)?.is_some())
+    }
+    fn due_day(&self, at: i64) -> Result<Option<String>> {
         let o = &self.state["options"];
         if o["enabled"] != true {
-            return Ok(false);
+            return Ok(None);
         }
-        let (day, hour, _) = clock(at, string(&o["timeZone"]))?;
-        Ok(o["hour"] == hour
+        let clock = self.zone.wall(at)?;
+        let day = clock.date().to_string();
+        Ok((o["hour"] == clock.hour()
             && self.state["lastDay"] != day
-            && at - number(&self.state["lastAt"]) >= 72000000)
+            && at.saturating_sub(number(&self.state["lastAt"])) >= 72000000)
+            .then_some(day))
     }
     pub fn digest(
         &mut self,
@@ -455,12 +476,11 @@ impl Reminders {
         unread: bool,
         at: i64,
     ) -> Result<Option<(String, String)>> {
-        if !self.due(at)? {
+        let Some(day) = self.due_day(at)? else {
             return Ok(None);
-        }
+        };
         let o = &self.state["options"];
-        let day = clock(at, string(&o["timeZone"]))?.0;
-        let elapsed = at - number(&self.state["lastAt"]);
+        let elapsed = at.saturating_sub(number(&self.state["lastAt"]));
         let quiet = elapsed < 3 * DAY || unread && elapsed < 7 * DAY;
         let mut pending = vec![];
         let mut auto = vec![];

@@ -1,0 +1,224 @@
+use super::*;
+use contracts::jobs::Reader as _;
+use core_wire::domains::conversations::{History, Selection};
+use routines::Reader as _;
+
+async fn hidden(d: &Driver, run: &Run, start: &StartRun, entries: &[&str]) {
+    let bridge = bridge();
+    let mut read = d.store.read(&d.ctx).await.unwrap();
+    let mut spec = read.load_run(run, start.clone()).await.unwrap();
+    spec.history.project().unwrap();
+    assert!(!json!(spec.history.events).to_string().contains("PRIVATE"));
+    let job = bridge.transcript(&mut read, "c").await.unwrap();
+    let routine = bridge.detail(&mut read, "t").await.unwrap();
+    assert!(
+        bridge
+            .visual(&mut read, "tr-visual")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for data in [
+        json!([job.tasks, job.messages, job.steps, job.streaming]),
+        json!([
+            routine.task,
+            routine.messages,
+            routine.steps,
+            routine.streaming
+        ]),
+        read.transcript("c").await.unwrap(),
+        read.chat_messages(
+            History {
+                bot: "b".into(),
+                ..Default::default()
+            },
+            &Local,
+        )
+        .await
+        .unwrap(),
+        read.search_chat("PRIVATE", None, &Local).await.unwrap(),
+        read.search_history("b", "PRIVATE", &Local).await.unwrap(),
+        read.topics("b", false, None).await.unwrap(),
+    ] {
+        assert!(!data.to_string().contains("PRIVATE"));
+    }
+    for entry in entries {
+        assert_eq!(
+            read.search_history("b", &format!("entry:{entry}"), &Local)
+                .await
+                .unwrap(),
+            json!([])
+        );
+    }
+    for id in ["m1", "m2", "m3"] {
+        assert_eq!(
+            read.search_history("b", &format!("message:{id}"), &Local)
+                .await
+                .unwrap(),
+            json!([])
+        );
+        let export = read
+            .export_messages(
+                Selection {
+                    bot_id: Some("b".into()),
+                    message_ids: vec![id.into()],
+                    ..Default::default()
+                },
+                &Local,
+            )
+            .await;
+        assert!(!export.is_ok_and(|v| v.to_string().contains("PRIVATE")));
+    }
+}
+
+async fn erase(db: &Database, d: &Driver, delete: bool, entries: &[&str]) {
+    let ids: Vec<_> = (1..=65).map(|n| format!("m{n}")).collect();
+    let mut tx = d.tx().await;
+    tx.revoke_chat("b", &ids, delete, &Local).await.unwrap();
+    tx.commit().await.unwrap();
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM app.chat_erase_batch)
+        AND EXISTS(SELECT FROM app.message WHERE content LIKE '%PRIVATE%')",
+    )
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert!(waiting);
+    let mut tx = d.tx().await;
+    tx.accept_chat("c", "new turn", "fresh", "s", None, &Local)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (run, start) = d.claim(false).await;
+    hidden(d, &run, &start, entries).await;
+    for _ in 0..8 {
+        let mut tx = d.tx().await;
+        let moved = tx.drain_erasure().await.unwrap();
+        tx.commit().await.unwrap();
+        if !moved {
+            break;
+        }
+    }
+    hidden(d, &run, &start, entries).await;
+    let cleared:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.chat_erase_batch)
+        AND NOT EXISTS(SELECT FROM app.chat_transcript_erase)
+        AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
+        AND NOT EXISTS(SELECT FROM app.transcript WHERE content LIKE '%PRIVATE%' OR stream_progress LIKE '%PRIVATE%')
+        AND NOT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%PRIVATE%')")
+        .fetch_one(&db.admin).await.unwrap();
+    assert!(cleared);
+}
+
+const MESSAGES:&str="
+    UPDATE app.tasks SET status='succeeded',ended_at=101 WHERE id='t';
+    INSERT INTO app.assistant_conversations VALUES(app.current_wid(),'b','c');
+    INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+    SELECT app.current_wid(),'m'||i,'personal','b','fixture',i,'assistant','message','PRIVATE-'||i,
+       CASE i WHEN 1 THEN 'feishu-report:old' WHEN 2 THEN 'legacy:tr-legacy' WHEN 3 THEN 'visual:private' ELSE 'old:'||i END,
+       100,CASE WHEN i<>2 THEN 'c' END FROM generate_series(1,65) i;
+    UPDATE app.inbox SET next_seq=66";
+
+#[tokio::test]
+async fn taskless_publication_is_hidden_from_transcript_jobs_and_visuals_before_and_after_scrub() {
+    for delete in [true, false] {
+        isolated(move |db| async move {
+            let d=driver(&db).await;
+            db.seed(&d.store,&d.ctx,&d.fence,MESSAGES).await;
+            db.seed(&d.store,&d.ctx,&d.fence,r#"INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at,stream_progress) VALUES
+             (app.current_wid(),'tr-report','c','assistant','PRIVATE-1','feishu-report:old',1,'PRIVATE-PROGRESS'),
+             (app.current_wid(),'tr-legacy','c','assistant','PRIVATE-2','old-format',2,NULL),
+             (app.current_wid(),'tr-visual','c','assistant','{"text":"PRIVATE-3"}','visual:private',3,NULL),
+             (app.current_wid(),'tr-via-id','c','assistant','PRIVATE-4','message:m4',4,NULL),
+             (app.current_wid(),'tr-keep','c','assistant','KEEP','unrelated',5,NULL)"#).await;
+            let mut read=d.store.read(&d.ctx).await.unwrap();
+            assert!(read.transcript("c").await.unwrap().to_string().contains("PRIVATE-1"));
+            assert!(bridge().visual(&mut read,"tr-visual").await.unwrap().is_some());
+            drop(read);
+            erase(&db,&d,delete,&[]).await;
+            assert!(d.store.read(&d.ctx).await.unwrap().transcript("c").await.unwrap().to_string().contains("KEEP"));
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn direct_forget_and_late_publication_share_the_same_transcript_fence() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        db.seed(&d.store, &d.ctx, &d.fence, MESSAGES).await;
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "
+            INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at)
+              VALUES(app.current_wid(),'existing','c','assistant','PRIVATE','feishu-report:old',1),
+                    (app.current_wid(),'existing-null','c','assistant','PRIVATE','visual:private',1);
+            UPDATE app.message SET task_id='t' WHERE id='m1';
+            UPDATE app.message SET content='[已遗忘]' WHERE id IN ('m1','m2','m3','m4');
+            INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at,task_id)
+              VALUES(app.current_wid(),'tr-legacy','c','assistant','PRIVATE','late',2,'t'),
+                    (app.current_wid(),'late-null','c','assistant','PRIVATE','message:m4',3,NULL);",
+        )
+        .await;
+        for pending in [true, false] {
+            let mut read = d.store.read(&d.ctx).await.unwrap();
+            assert_eq!(read.transcript("c").await.unwrap()["messages"], json!([]));
+            assert!(
+                bridge()
+                    .transcript(&mut read, "c")
+                    .await
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+            drop(read);
+            let left: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM app.transcript WHERE content='PRIVATE'")
+                    .fetch_one(&db.admin)
+                    .await
+                    .unwrap();
+            assert_eq!(left, if pending { 4 } else { 0 });
+            if pending {
+                let mut tx = d.tx().await;
+                assert!(tx.drain_erasure().await.unwrap());
+                tx.commit().await.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn compacted_out_message_removes_descendant_summaries_without_an_exact_match() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,MESSAGES).await;
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+          INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms) VALUES
+            (app.current_wid(),'c',1,'sum','root',1,'summary','{"from":0,"through":0,"content":[{"type":"text","text":"PRIVATE-1"}]}',1),
+            (app.current_wid(),'c',2,'handover','sum',1,'handover','{"history_through":1,"from":0,"through":1,"summary":"PRIVATE-2",
+               "source_first_id":"root","source_first_ms":0,"source_last_id":"sum","source_last_ms":1,
+               "checkpoint":"cp","keep_from":"sum"}',2),
+            (app.current_wid(),'c',3,'last','handover',1,'summary','{"history_through":2,"from":0,"through":2,"content":[{"type":"text","text":"PRIVATE-3"}]}',3);
+          UPDATE app.session_checkpoint SET through=3,branch_head='last',summary_id='last';
+          UPDATE app.session_branch SET head_id='last';"#).await;
+        erase(&db,&d,true,&["sum","handover","last"]).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn no_event_hit_preserves_an_unrelated_excerpt() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,MESSAGES).await;
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+          INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref) VALUES
+            (app.current_wid(),'c',1,'kept','root',1,'notice','{"role":"user","content":[{"type":"text","text":"kept"}]}',1,'message:another'),
+            (app.current_wid(),'c',2,'clip','kept',1,'excerpt','{"target_id":"kept","content":[{"type":"text","text":"KEEP-CLIP"}]}',2,NULL);
+          UPDATE app.session_checkpoint SET through=2,branch_head='clip';
+          UPDATE app.session_branch SET head_id='clip';"#).await;
+        erase(&db,&d,true,&[]).await;
+        let value=d.store.read(&d.ctx).await.unwrap().search_history("b","entry:clip",&Local).await.unwrap();
+        assert!(value.to_string().contains("KEEP-CLIP"));
+    }).await;
+}

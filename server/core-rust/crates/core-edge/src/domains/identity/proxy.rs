@@ -48,12 +48,14 @@ impl Backend {
             limit: Arc::new(Semaphore::new(limit)),
         })
     }
-    pub(super) async fn send(&self, req: Request) -> Result<Response> {
-        let permit = self
-            .limit
+    pub(super) fn reserve(&self) -> Result<OwnedSemaphorePermit> {
+        self.limit
             .clone()
             .try_acquire_owned()
-            .map_err(|_| CoreError::Busy)?;
+            .map_err(|_| CoreError::Busy)
+    }
+    pub(super) async fn send(&self, req: Request) -> Result<Response> {
+        let permit = self.reserve()?;
         match &self.endpoint {
             #[cfg(unix)]
             Endpoint::Unix(p) => {
@@ -193,7 +195,7 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
         }),
     ))
 }
-fn is_ws(h: &HeaderMap) -> bool {
+pub(super) fn is_ws(h: &HeaderMap) -> bool {
     h.get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
         && h.get_all(header::CONNECTION)
@@ -256,6 +258,15 @@ fn strip(h: &mut HeaderMap) {
 }
 #[derive(Default)]
 struct Templates(HashMap<Method, matchit::Router<&'static str>>);
+#[test]
+fn proxy_template_methods_must_be_uppercase() {
+    for method in ["get", "Get", "pATCH", ""] {
+        assert!(matches!(
+            Templates::new(&[(method, "/api/items/{id}")]),
+            Err(CoreError::Invalid)
+        ));
+    }
+}
 #[test]
 fn static_siblings_only_win_for_their_registered_methods() {
     let routes = Templates::new(&[
@@ -354,6 +365,10 @@ pub struct Network {
     templates: Templates,
 }
 impl Network {
+    #[cfg(test)]
+    pub(super) fn probe_template(&self, method: &Method, path: &'static str) -> &'static str {
+        self.templates.resolve(method, path)
+    }
     /// Register W's (method, template) pairs, including static siblings.
     /// Resolve the method before path specificity when signing the route.
     pub fn new(
@@ -438,6 +453,16 @@ impl Network {
         };
         let session = match check {
             Check::Session { session, .. } => Some(session),
+            Check::Finance { session, .. } => {
+                if target != self.main()
+                    || parts.headers.contains_key(header::UPGRADE)
+                    || parts.headers.contains_key(header::COOKIE)
+                    || parts.headers.contains_key(header::AUTHORIZATION)
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                Some(session)
+            }
             _ => None,
         };
         let mut env = envelope(
@@ -448,6 +473,9 @@ impl Network {
             format!("{} {template}", parts.method),
             uri.as_str(),
         )?;
+        if let Check::Finance { scope, .. } = check {
+            bind_finance_scope(&mut env.nonce, scope)?;
+        }
         if let Check::Resource {
             kind,
             digest,

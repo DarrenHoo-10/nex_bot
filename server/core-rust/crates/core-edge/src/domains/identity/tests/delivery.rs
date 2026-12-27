@@ -39,9 +39,12 @@ impl CallbackSink for Receiver {
     }
 }
 
-async fn edge_tick(f: &Fixture, recover: bool) {
+pub(super) async fn edge_tick(f: &Fixture, recover: bool) {
+    edge_tick_with_stop(f, recover, CancellationToken::new()).await;
+}
+
+async fn edge_tick_with_stop(f: &Fixture, recover: bool, stop: CancellationToken) {
     use http::jobs::{Phase, Run};
-    let stop = CancellationToken::new();
     let run = Run {
         state: f.g.clone().install(stop.clone()).0,
         context: f.g.ctx.clone(),
@@ -51,6 +54,10 @@ async fn edge_tick(f: &Fixture, recover: bool) {
     };
     (JOBS[0].run)(run).await.unwrap();
 }
+
+mod grants;
+mod revocation;
+mod shutdown;
 
 async fn workspace_tick(
     f: &Fixture,
