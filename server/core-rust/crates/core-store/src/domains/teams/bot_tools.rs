@@ -3,7 +3,11 @@
 use super::settings::{conflict, invalid};
 use super::*;
 use crate::domains::groups::ToolPermission;
-use core_domain::domains::{groups, routines::trusted};
+use core_domain::domains::{
+    groups,
+    routines::trusted,
+    runtime::{catalog::Origin, source::Source},
+};
 use std::collections::{HashMap, HashSet};
 
 pub const WAITING_SESSION_ERROR: &str =
@@ -17,8 +21,6 @@ pub struct BotCallInfo {
     pub session_id: String,
     pub group_id: Option<String>,
     pub public_topic: bool,
-    pub finance_session: bool,
-    pub external_task: bool,
     pub job_title: Option<String>,
     pub task_objective: String,
     pub defaults: V,
@@ -63,51 +65,43 @@ impl PgWrite {
         Ok(row.and_then(|(group, exec)| (exec == 1).then_some(group)))
     }
 
-    async fn bot_public_topic(&mut self, task: &str) -> Result<bool> {
-        let mut current = task.to_owned();
-        for _ in 0..4 {
-            let row: Option<(bool, Option<String>)> = sqlx::query_as(
-                "SELECT EXISTS(
-                    SELECT FROM app.agent_topics p
-                    WHERE p.wid=t.wid AND p.audience='public'
-                      AND p.conversation_id=coalesce(
-                        (SELECT ch.root_conversation_id FROM app.agent_topic_children ch
-                         WHERE ch.wid=t.wid AND ch.conversation_id=t.conversation_id),
-                        t.conversation_id)
-                 ),
-                 (SELECT a.parent_task_id FROM app.a2a_messages a
-                  WHERE a.wid=t.wid AND a.child_task_id=t.id LIMIT 1)
-                 FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1",
-            )
-            .bind(&current)
-            .fetch_optional(self.connection())
-            .await
-            .map_err(db_error)?;
-            let Some((public, parent)) = row else {
-                break;
-            };
-            if public {
-                return Ok(true);
-            }
-            let Some(next) = parent else { break };
-            current = next;
+    // The source matrix is the outer gate. A financial grant is historical
+    // evidence, so also check the current session and connector before use.
+    async fn bot_audience(&mut self, task: &str, session: &str, action: &str) -> Result<bool> {
+        let caller = self.tool_caller(task).await?;
+        if caller.source == Source::Group && action == "cli.approve" {
+            return Err(invalid("群协作的权限请求只能由主人处理"));
         }
-        Ok(false)
-    }
-
-    async fn bot_is_external_task(&mut self, task: &str, conversation: &str) -> Result<bool> {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM app.chat_external WHERE conversation_id=$2)
-             OR EXISTS(SELECT FROM app.personal_feishu_messages WHERE wid=app.current_wid() AND task_id=$1)
-             OR EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE wid=app.current_wid() AND task_id=$1)
-             OR EXISTS(SELECT FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1 AND t.authorized_session_id='external-bot')
-             OR EXISTS(SELECT FROM app.conversation_inputs i WHERE i.wid=app.current_wid() AND i.task_id=$1 AND i.client_message_id LIKE 'ext-bot:%')",
-        )
-        .bind(task)
-        .bind(conversation)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
+        if caller.external
+            || caller.source == Source::Unknown
+            || !caller.permits(action)
+            || (caller.role == Origin::Group && caller.source != Source::Group)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        if caller.source == Source::Finance
+            && (caller.channel.is_some()
+                || self.projected_version(session).await?.is_none()
+                || !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(
+                  SELECT FROM app.stock_finance_sessions f
+                  JOIN app.stock_finance_bindings b USING(wid,instance_id,grant_id)
+                  JOIN app.personal_connectors c ON (c.wid,c.id)=(b.wid,b.connector_id)
+                  JOIN app.tasks t ON (t.wid,t.authorized_session_id)=(f.wid,f.session_id)
+                  WHERE f.wid=app.current_wid() AND t.id=$1 AND f.session_id=$2 AND f.history_active
+                    AND c.kind='stock-finance' AND c.enabled=1 AND c.owner_user_id='local-owner'
+                    AND c.workspace_id='personal' AND b.expires_at>$3)",
+                )
+                .bind(task)
+                .bind(session)
+                .bind(self.team_time().await?)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(caller.public)
     }
 
     /// Load authoritative call, bot, conversation, group, topic and finance context.
@@ -124,7 +118,7 @@ impl PgWrite {
                 'botId',c.bot_id,'botName',b.name,'conversationId',c.conversation_id,
                 'taskId',c.task_id,'sessionId',t.authorized_session_id,
                 'objective',t.objective,'jobTitle',j.title,
-                'callStatus',c.status,'taskStatus',t.status,'endedAt',t.ended_at
+                'callStatus',c.status,'action',c.tool_name,'taskStatus',t.status,'endedAt',t.ended_at
              )
              FROM app.tool_calls c
              JOIN app.tasks t ON (t.wid,t.id,t.bot_id,t.conversation_id)=(c.wid,c.task_id,c.bot_id,c.conversation_id)
@@ -149,10 +143,8 @@ impl PgWrite {
         let conversation_id = s(&row, "conversationId").to_owned();
         let session_id = s(&row, "sessionId").to_owned();
         let group_id = self.bot_group_origin(port, &task_id).await?;
-        let public_topic = self.bot_public_topic(&task_id).await?;
-        let finance_session = self.is_finance_session(&session_id).await?;
-        let external_task = self
-            .bot_is_external_task(&task_id, &conversation_id)
+        let public_topic = self
+            .bot_audience(&task_id, &session_id, s(&row, "action"))
             .await?;
         let defaults = self.team_defaults().await?;
         let team_settings = self.team_settings().await?;
@@ -164,8 +156,6 @@ impl PgWrite {
             session_id,
             group_id,
             public_topic,
-            finance_session,
-            external_task,
             job_title: row["jobTitle"]
                 .as_str()
                 .map(str::trim)
@@ -245,9 +235,7 @@ impl PgWrite {
     ) -> Result<BotListScope> {
         trusted(self.context())?;
         self.lock_workflow().await?;
-        if self.is_finance_session(session_id).await? {
-            return Err(CoreError::Forbidden);
-        }
+        self.bot_audience(task, session_id, "cli.list").await?;
         let input = match device_filter {
             Some(d) => json!({"deviceId": d}),
             None => json!({}),
@@ -358,8 +346,13 @@ impl PgWrite {
         }
         let bot_id = s(&meta, "botId");
         let conv = s(&meta, "conversationId");
-        let session = s(&meta, "sessionId");
-        if self.is_finance_session(session).await? || self.bot_is_external_task(task, conv).await? {
+        let caller = self.tool_caller(task).await?;
+        if caller.external
+            || caller.channel.is_some()
+            || matches!(caller.source, Source::Unknown | Source::Finance)
+            || caller.role == Origin::Routine
+            || !caller.permits("cli.status")
+        {
             return Ok(vec![]);
         }
         if let ToolPermission::ConsentRequired(reason) = self

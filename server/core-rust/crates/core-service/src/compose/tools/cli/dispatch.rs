@@ -247,13 +247,6 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
         Ok(i) => i,
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
-    if info.finance_session {
-        return Ok(err_dispatch(
-            &op.call_id,
-            "此账号没有使用 Agent 会话的权限",
-            None,
-        ));
-    }
     if args["team"] == true && (info.group_id.is_some() || info.public_topic) {
         return Ok(err_dispatch(&op.call_id, "多 Agent 协作派活仅限私聊", None));
     }
@@ -835,13 +828,6 @@ pub(super) async fn send_or_review(
         Ok(i) => i,
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
-    if info.finance_session {
-        return Ok(err_dispatch(
-            &op.call_id,
-            "此账号没有使用 Agent 会话的权限",
-            None,
-        ));
-    }
     let key = args["key"].as_str().unwrap_or("");
     let (device, rest) = session_key(key).ok_or(CoreError::Invalid)?;
     let engine = rest.split(':').next().unwrap_or("");
@@ -972,13 +958,6 @@ pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) ->
         Ok(i) => i,
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
-    if info.finance_session {
-        return Ok(err_dispatch(
-            &op.call_id,
-            "此账号没有使用 Agent 会话的权限",
-            None,
-        ));
-    }
     let key = args["key"].as_str().unwrap_or("");
     let verdict = args["verdict"].as_str().unwrap_or("");
     let fence = services.job.claim(&services.store, call).await?;
@@ -1039,13 +1018,6 @@ pub(super) async fn interrupt(
         Ok(i) => i,
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
-    if info.finance_session {
-        return Ok(err_dispatch(
-            &op.call_id,
-            "此账号没有使用 Agent 会话的权限",
-            None,
-        ));
-    }
     let key = args["key"].as_str().unwrap_or("");
     let (device, rest) = session_key(key).ok_or(CoreError::Invalid)?;
     let link = match services.hub.live_link(device)? {

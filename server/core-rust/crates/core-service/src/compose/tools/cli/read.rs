@@ -41,9 +41,6 @@ async fn scope(
     }
     let port = services.workspace.bridge();
     let info = tx.team_bot_call_info(&port, &op.call_id).await?;
-    if info.finance_session || info.external_task {
-        return Err(CoreError::Forbidden);
-    }
     if let ToolPermission::ConsentRequired(reason) = tx
         .check_group_tool(&port, &info.task_id, "cli.read", args)
         .await?

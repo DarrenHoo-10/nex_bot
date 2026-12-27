@@ -584,7 +584,7 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             .unwrap_err();
         assert_eq!(err.public().status, 403);
 
-        // Finance session is forbidden.
+        // An unprojected or revoked finance session cannot use the device.
         h.seed(
             "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,url,transport,created_at)
              VALUES(app.current_wid(),'conn-f','personal','local-owner','stock-finance','Stock','https://fixture.invalid','http',1);
@@ -611,6 +611,16 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             h.run_local("bot-fin", "conv-fin", "fin-sess", &fin_op).await.unwrap_err(),
             CoreError::Forbidden
         );
+        h.seed("INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+            INSERT INTO app.user_sessions VALUES(app.current_wid(),'fin-sess','personal','local-owner','native-v1',9999999999999,NULL,1);
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
+              VALUES(app.current_wid(),'d-fin','bot-fin','dev-1:pi:priv','conv-fin','private','running',1,1,1);").await;
+        let allowed=h.run_local("bot-fin","conv-fin","fin-sess",&fin_op).await.unwrap();
+        assert_eq!(allowed["total"],1);
+        let status=h.seed_task_and_call("bot-fin","conv-fin","task-fin","fin-sess","call-fin-status","cli.status",&json!({"action":"cli.status"}),Some("owner")).await;
+        assert_eq!(h.run_local("bot-fin","conv-fin","fin-sess",&status).await.unwrap()["dispatches"],json!([]));
+        h.seed("UPDATE app.user_sessions SET revoked_at=1 WHERE id='fin-sess'").await;
+        assert_eq!(h.run_local("bot-fin","conv-fin","fin-sess",&fin_op).await.unwrap_err(),CoreError::Forbidden);
     })
     .await;
 }
@@ -668,6 +678,20 @@ async fn cli_status_enforces_ownership_cross_check_and_redaction() {
         let out = h.run_local("bot-a", "conv-topic", "owner-sess", &topic_op).await.unwrap();
         assert_eq!(out["dispatches"].as_array().unwrap().len(), 1);
         assert_eq!(out["dispatches"][0]["dispatchId"], "d-topic");
+        // Public audience alone is not proof of a channel. An inherited
+        // Feishu origin on the same task must suppress the dispatch summary.
+        h.seed("UPDATE app.agent_topics SET audience='public' WHERE conversation_id='conv-topic'").await;
+        assert_eq!(h.run_local("bot-a","conv-topic","owner-sess",&topic_op).await.unwrap()["dispatches"][0]["dispatchId"],"d-topic");
+        h.seed("INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot-a','local-owner');
+          INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'background','bot-a','local-owner','open');
+          INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at) VALUES(app.current_wid(),'job','bot-a','background','task-topic','label','{}','job-key',1);
+          INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
+           VALUES(app.current_wid(),'d-job','bot-a','dev-1:pi:job','background','job','running',1,1,1);").await;
+        let job=h.seed_task_and_call("bot-a","background","task-job","owner-sess","call-job","cli.status",&json!({"action":"cli.status"}),Some("job")).await;
+        assert_eq!(h.run_local("bot-a","background","owner-sess",&job).await.unwrap()["dispatches"][0]["dispatchId"],"d-job");
+        h.seed("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,task_id,state,conversation_id)
+               VALUES(app.current_wid(),'a','c','m','p2p','alice',1,'task-topic','routed','conv-topic')").await;
+        assert_eq!(h.run_local("bot-a","background","owner-sess",&job).await.unwrap()["dispatches"],json!([]));
 
         // Mismatched dispatchId + key fails.
         let bad_op = h
