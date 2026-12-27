@@ -37,6 +37,13 @@ impl Resolved {
     }
 }
 pub fn credential(headers: &HeaderMap) -> Result<&str> {
+    let selected = selected(headers)?;
+    if selected.is_empty() || selected.encode_utf16().count() > 200 {
+        return Err(CoreError::Unauthorized);
+    }
+    Ok(selected)
+}
+pub(super) fn selected(headers: &HeaderMap) -> Result<&str> {
     // IncomingMessage keeps the first Authorization, including an empty
     // value. Only the absence of that field enables Cookie selection.
     let selected = if let Some(v) = headers.get("authorization") {
@@ -46,9 +53,6 @@ pub fn credential(headers: &HeaderMap) -> Result<&str> {
     } else {
         cookie(headers, "nex").ok_or(CoreError::Unauthorized)?
     };
-    if selected.is_empty() || selected.encode_utf16().count() > 200 {
-        return Err(CoreError::Unauthorized);
-    }
     Ok(selected)
 }
 pub(super) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -76,6 +80,10 @@ impl Gateway {
     }
     pub async fn resolve_token(&self, token: &str, fresh: bool, call: &Call) -> Result<Resolved> {
         call.check()?;
+        // Never promote a financial delegation to a native/legacy login.
+        if token.starts_with("stock_") {
+            return Err(error(403, core_domain::domains::finance::FORBIDDEN));
+        }
         if token.is_empty() || token.encode_utf16().count() > 200 {
             return Err(CoreError::Unauthorized);
         }
@@ -233,7 +241,7 @@ impl GrantVerifier for Local<'_> {
         ))
     }
 }
-async fn local(
+pub(super) async fn local(
     wid: Uuid,
     epoch: u64,
     id: Uuid,
@@ -288,35 +296,45 @@ impl http::RequestAuth for PublicAuth {
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
         Box::pin(async move {
             let g = &self.0;
+            if route.0 == core_wire::domains::dictation::PATH {
+                if !super::proxy::is_ws(&p.headers) || p.uri.query().is_some() {
+                    return Err(CoreError::NotFound);
+                }
+                if !p.headers.contains_key(header::ORIGIN)
+                    && !p.headers.get(header::AUTHORIZATION).is_some_and(|v| {
+                        v.as_bytes().starts_with(b"Bearer ") && v.as_bytes().len() > 7
+                    })
+                {
+                    return Err(CoreError::Forbidden);
+                }
+            }
             let resolved = g
                 .resolve_token(credential(&p.headers)?, false, call)
                 .await?;
-            // Legacy routing is not permission to run an edge-local user action.
-            if matches!(resolved, Resolved::Old(_)) {
-                #[cfg(feature = "local-compose")]
-                if route.0 == core_wire::domains::dictation::PATH {
-                    return Err(CoreError::Legacy {
-                        status: 503,
-                        message: "D05 dictation 服务不可用".into(),
-                        code: Some("domain_unavailable"),
-                    });
+            // Only D05's authenticate-only relay may use the N wid as a
+            // quota key. All database operations still use G's own context.
+            let (wid, owner) = match &resolved {
+                Resolved::Main(..) => (g.ctx.wid(), "local-owner"),
+                Resolved::Old(l)
+                    if route.0 == core_wire::domains::dictation::PATH
+                        && p.method == axum::http::Method::GET
+                        && p.uri.path() == route.0 =>
+                {
+                    (l.wid, speech::LEGACY_OWNER)
                 }
-                return Err(if route.0 == "/api/{*path}" {
-                    CoreError::NotFound
-                } else {
-                    CoreError::Forbidden
-                });
-            }
+                Resolved::Old(_) if route.0 == "/api/{*path}" => return Err(CoreError::NotFound),
+                Resolved::Old(_) => return Err(CoreError::Forbidden),
+            };
             let id = p
                 .extensions
                 .get::<http::RequestId>()
                 .ok_or(CoreError::Internal)?
                 .0;
             local(
-                g.ctx.wid(),
+                wid,
                 g.ctx.cut_epoch(),
                 id,
-                Principal::User("local-owner".into()),
+                Principal::User(owner.into()),
                 Some(resolved.session().clone()),
                 BTreeSet::new(),
                 call,
@@ -417,6 +435,30 @@ impl GrantVerifier for InternalAuth {
         let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
         let tag = salt.split_once('~').map(|(_, t)| t);
         let mut caps = BTreeSet::new();
+        if let Some(scope) = finance_scope(salt)? {
+            if path != CHECK {
+                return Err(CoreError::Forbidden);
+            }
+            let session = Session {
+                id: e.session_id.clone().ok_or(CoreError::Unauthorized)?,
+                version: e.session_version.ok_or(CoreError::Unauthorized)?,
+            };
+            let mut tx = g.write(call).await?;
+            tx.consume_nonce(&e.nonce, e.deadline).await?;
+            tx.commit().await?;
+            g.finance
+                .recheck(g, e.request_id, &session, scope)
+                .await
+                .map_err(confirmed_failure)?;
+            caps.insert(finance_capability(scope));
+            return Ok(v.grant(
+                dest,
+                Principal::User("local-owner".into()),
+                caps,
+                g.network.epoch,
+                Some(session),
+            ));
+        }
         if let Some(role) = service {
             if e.session_id.is_some() {
                 return Err(CoreError::Busy);
@@ -517,6 +559,15 @@ pub(super) async fn check(
     Ok(match ctx.principal() {
         Principal::User(owner) => {
             let s = ctx.session().ok_or(CoreError::Busy)?;
+            if finance_capability_scope(&ctx).is_some() {
+                let f = app
+                    .service::<Arc<Gateway>>()?
+                    .read()
+                    .await?
+                    .finance_facts(s)
+                    .await?;
+                return Ok(reply(200, json!({"owner":owner,"session":f})));
+            }
             let f = app
                 .service::<Arc<Gateway>>()?
                 .read()

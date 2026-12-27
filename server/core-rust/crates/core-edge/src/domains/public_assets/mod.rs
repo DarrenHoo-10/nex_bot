@@ -97,6 +97,14 @@ fn answer(mime: &'static str, cache: &'static str, body: impl Into<Body>) -> Res
 async fn resource(State(state): State<http::AppState>, req: Request) -> Answer {
     let assets = state.service::<Assets>()?;
     let path = req.uri().path();
+    if req.method() == "HEAD"
+        && matches!(
+            path,
+            "/html-preview.html" | "/api/client/downloads" | "/api/client/update"
+        )
+    {
+        return Err(CoreError::NotFound.into());
+    }
     let origin = req
         .extensions()
         .get::<RequestOrigin>()

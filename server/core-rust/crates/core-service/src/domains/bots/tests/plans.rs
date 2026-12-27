@@ -17,7 +17,11 @@ async fn cleanup_plans(db: Database) {
         INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
         VALUES(app.current_wid(),'msg','group','root','test','','[]','','',1,0);
         INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
-        SELECT app.current_wid(),'b'||n,'personal','local-owner','active' FROM generate_series(0,99) n;").await;
+        SELECT app.current_wid(),'b'||n,'personal','local-owner','active' FROM generate_series(0,99) n;
+        INSERT INTO app.inbox(wid,bot_id,owner_id)
+        SELECT app.current_wid(),'b'||n,'local-owner' FROM generate_series(0,99) n;
+        INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,status)
+        VALUES(app.current_wid(),'c','personal','local-owner','b0','open');").await;
     let fixtures = [
         "chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at) SELECT app.current_wid(),n::text,'n','text/plain',1,'b'||(n%100),'s',1",
         "archive_upload(wid,id,session_id,bot_id,name,mime,size,updated) SELECT app.current_wid(),n::text,'s','b'||(n%100),'n','text/plain',1,1",

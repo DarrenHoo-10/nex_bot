@@ -211,7 +211,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         ),
     ]);
     eprintln!(
-        "G unavailable: D01 downloads / D03 APNs / D04 client list / D05 legacy relay / D18 D20 D21"
+        "G unavailable: D01 downloads / D03 APNs / D04 client list / D18 D20 D21"
     );
     Ok(Application {
         public: public

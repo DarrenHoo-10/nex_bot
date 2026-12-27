@@ -419,7 +419,12 @@ async fn compose(
     )
     .with_service(cipher)
     .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
-    let links = Arc::new(adapters::Links::new(auth, origin, state.service()?, store)?);
+    let links = Arc::new(adapters::Links::new(
+        auth.clone(),
+        origin,
+        state.service()?,
+        store,
+    )?);
     let mut sync = links.sync(workspace_core);
     let gateway = devices::gateway(owner, links.clone(), collector);
     sync.push = apple.map(|apple| {
@@ -446,7 +451,7 @@ async fn compose(
         .with_service(links.files(files_key))
         .with_service(domains::identity::Avatars(links))
         .with_unavailable(unavailable);
-    let state = bridge::install(state, job.clone())?;
+    let state = bridge::install(state, job.clone(), auth)?;
     let state = cli::install(state, job.clone())?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.

@@ -68,9 +68,13 @@ pub fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-/// All hooks receive the same scoped transaction. D02 must recheck the session,
-/// owner, account flags and any deleted bot before returning network policy.
+/// Only this operation may contact G. The caller must first release the database snapshot.
+pub trait SessionCheck: Send + Sync {
+    fn recheck<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext) -> Pending<'a, ()>;
+}
+/// D02 checks the local session projection, owner and bot inside the supplied transaction.
 pub trait Links<W, R>: Send + Sync {
+    fn recheck<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext) -> Pending<'a, ()>;
     /// Repeat the same session and scope checks in a read-only snapshot, without row locks.
     fn authorize_read<'a>(&'a self, tx: &'a mut R, bot: Option<&'a str>) -> Pending<'a, Account>;
     fn authorize<'a>(&'a self, tx: &'a mut W, bot: Option<&'a str>) -> Pending<'a, Account>;

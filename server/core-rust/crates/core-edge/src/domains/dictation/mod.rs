@@ -96,9 +96,23 @@ async fn open(
     )?;
     let mut call = stream.operation();
     call.deadline = tokio::time::Instant::now() + HANDSHAKE;
-    let relay = tokio::time::timeout_at(call.deadline, gate.proxy.handshake(&ctx, &headers, &call))
-        .await
-        .map_err(|_| CoreError::Busy)??;
+    let handshake = async {
+        if matches!(ctx.principal(),core_domain::access::Principal::User(id)
+            if id == super::identity::speech::LEGACY_OWNER)
+        {
+            let gateway = state.service::<Arc<super::identity::Gateway>>()?;
+            gateway
+                .legacy_speech(&ctx, &headers, &call, &gate.permits, stream.clone())
+                .await
+        } else {
+            gate.proxy.handshake(&ctx, &headers, &call).await
+        }
+    };
+    let relay = tokio::select! {
+        biased;
+        ()=ticket.cancelled.cancelled()=>return Err(CoreError::Unauthorized.into()),
+        result=tokio::time::timeout_at(call.deadline,handshake)=>result.map_err(|_|CoreError::Busy)??,
+    };
     Ok(http::websocket(
         upgrade.max_message_size(FRAME_LIMIT),
         stream,
@@ -108,7 +122,7 @@ async fn open(
                     tokio::select! {
                         biased;
                         ()=ticket.cancelled.cancelled()=>true,
-                        _=relay.forward(client)=>false,
+                        result=relay.forward(client)=>matches!(result, Err(CoreError::Unauthorized)),
                     }
                 } else {
                     ticket.cancelled.is_cancelled()

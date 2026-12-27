@@ -1,4 +1,4 @@
-use crate::import::{Column, Kind, Mapping, preferences};
+use crate::import::{Column, Disposition, Kind, Mapping, Value, preferences};
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
         "todos",
@@ -78,7 +78,16 @@ pub const TABLES: &[Mapping] = &[
             Column::new("created_at", Kind::Integer),
         ],
     ),
-    preferences::TABLES[0],
+    Mapping {
+        disposition: Disposition::Split,
+        filter: |row| {
+            Ok(!matches!(
+                row.get("key")?,
+                Value::Text(key) if key == "user.nickname.onboarding"
+            ))
+        },
+        ..preferences::TABLES[0]
+    },
 ];
 
 #[cfg(test)]
@@ -126,6 +135,8 @@ INSERT INTO todo_tool_receipts VALUES('t','h','x');"#).expect("schema");
                 secrets: None,
                 seal: false,
             };
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, &tables)
+                .await;
             for _ in 0..2 {
                 let report = plan
                     .run(

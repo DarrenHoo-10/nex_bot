@@ -464,8 +464,8 @@ async fn scenario(db: Database, end: End) {
         .send()
         .await
         .unwrap();
-    assert_eq!(old_d05.status(), 503);
-    assert!(old_d05.text().await.unwrap().contains("D05"));
+    // D02 admits the old account to D05. This plain GET lacks a websocket upgrade.
+    assert_eq!(old_d05.status(), 400);
     assert_eq!(
         get("/api/dictation/stream").send().await.unwrap().status(),
         401

@@ -64,15 +64,12 @@ impl Runtime<PgWrite> for Unavailable {
     fn prepare<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Operation> {
         not_connected()
     }
-    fn masked<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: Value) -> Pending<'a, Value> {
-        not_connected()
-    }
     fn settle<'a>(
         &'a self,
         _: &'a mut PgWrite,
         _: &'a ReceiptProof<'a>,
-        _: &'a Value,
-    ) -> Pending<'a, bool> {
+        _: MaskedResult<'a>,
+    ) -> Pending<'a, Settled> {
         not_connected()
     }
     fn reviewed<'a>(

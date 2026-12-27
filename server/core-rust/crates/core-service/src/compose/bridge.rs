@@ -180,13 +180,20 @@ use core_store::{
     postgres::PgWrite,
 };
 
-pub(super) fn install(state: http::AppState, job: WorkspaceContext) -> Result<http::AppState> {
+pub(super) fn install(
+    state: http::AppState,
+    job: WorkspaceContext,
+    auth: Arc<super::WorkspaceAuth>,
+) -> Result<http::AppState> {
     use domains::identity::{ChangeReceiver, WorkspaceChanges};
     let receiver = WorkspaceChanges {
         store: state.store()?.clone(),
         context: job.clone(),
-        devices: state.service()?,
-        connectors: Arc::new(ConnectorLinks(ConnectorDependencies)),
+        devices: state.service::<domains::devices::Gateway>()?,
+        connectors: Arc::new(ConnectorLinks {
+            events: ConnectorDependencies,
+            auth,
+        }),
         downstream: Arc::new(Notifications {
             state: state.clone(),
             job,

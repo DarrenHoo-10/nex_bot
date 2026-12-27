@@ -62,6 +62,7 @@ impl Links {
     }
     pub fn models(self: &Arc<Self>) -> domains::models::Models {
         let links = core_store::domains::identity::ModelLinks {
+            auth: self.auth.clone(),
             events: ModelEvents,
             network: models::network::Network::Public { exceptions: vec![] },
         };
