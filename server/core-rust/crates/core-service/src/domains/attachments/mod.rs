@@ -168,31 +168,76 @@ impl Files {
         }
         Ok(row)
     }
-    pub(crate) async fn bytes(&self, blob: Blob, row: &Record) -> Result<Vec<u8>> {
+    /// Read and verify one encrypted attachment object from remote OSS storage.
+    /// Matches legacy `ChatFiles.readObject(fileId, key, digest)`: checks workspace-scoped
+    /// key binding, downloads outside any DB transaction, and verifies SHA-256 digest.
+    pub async fn read_object(&self, id: &str, key: &str, digest: &str) -> Result<String> {
+        let oss = self.objects.as_ref().ok_or_else(|| unavailable("OSS"))?;
+        if key != oss.key(id)? {
+            return Err(denied());
+        }
+        let value = oss.get(key).await?.ok_or(bad("附件存储不可用"))?;
+        if hash(&value) != digest {
+            return Err(bad("附件完整性校验失败"));
+        }
+        Ok(value)
+    }
+
+    /// Read and decrypt a `Blob::Local` or `Blob::Remote` attachment into raw bytes,
+    /// enforcing `max_bytes` and optional exact `expected_size`. Never call inside a
+    /// DB transaction when `blob` is `Blob::Remote`.
+    pub async fn read_blob(
+        &self,
+        id: &str,
+        blob: Blob,
+        max_bytes: usize,
+        expected_size: Option<i64>,
+    ) -> Result<Vec<u8>> {
         let chunks = match blob {
             Blob::Local(parts) => parts,
-            Blob::Remote { key, digest } => {
-                let oss = self.objects.as_ref().ok_or_else(|| unavailable("OSS"))?;
-                if key != oss.key(&row.file.id)? {
-                    return Err(denied());
-                }
-                let value = oss.get(&key).await?.ok_or(bad("附件存储不可用"))?;
-                if hash(&value) != digest {
-                    return Err(bad("附件完整性校验失败"));
-                }
-                vec![value]
-            }
+            Blob::Remote { key, digest } => vec![self.read_object(id, &key, &digest).await?],
         };
+        let max_b64 = (max_bytes as u128)
+            .saturating_div(3)
+            .saturating_add(2)
+            .saturating_mul(4);
         let mut out = Vec::new();
         for chunk in chunks {
+            let plain = self.key.decrypt(&chunk)?;
+            if (plain.len() as u128) > max_b64 {
+                return Err(CoreError::TooLarge);
+            }
             STANDARD
-                .decode_vec(self.key.decrypt(&chunk)?.as_bytes(), &mut out)
+                .decode_vec(plain.as_bytes(), &mut out)
                 .map_err(|_| CoreError::Internal)?;
+            if out.len() > max_bytes {
+                return Err(CoreError::TooLarge);
+            }
         }
-        if out.len() as i64 != row.file.size {
+        if let Some(size) = expected_size
+            && out.len() as i64 != size
+        {
             return Err(bad("附件完整性校验失败"));
         }
         Ok(out)
+    }
+
+    /// Read and decrypt a `Blob::Local` or `Blob::Remote` attachment into its
+    /// standard base64 payload (used by `user.avatar` and `sticker.save`).
+    pub async fn read_blob_base64(
+        &self,
+        id: &str,
+        blob: Blob,
+        max_bytes: usize,
+        expected_size: Option<i64>,
+    ) -> Result<String> {
+        let bytes = self.read_blob(id, blob, max_bytes, expected_size).await?;
+        Ok(STANDARD.encode(bytes))
+    }
+
+    pub async fn bytes(&self, blob: Blob, row: &Record) -> Result<Vec<u8>> {
+        self.read_blob(&row.file.id, blob, usize::MAX, Some(row.file.size))
+            .await
     }
 }
 #[cfg(test)]

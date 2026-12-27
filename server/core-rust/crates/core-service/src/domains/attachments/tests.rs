@@ -1251,6 +1251,116 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
     isolated(run).await
 }
 
+#[tokio::test]
+async fn read_blob_supports_local_and_remote_objects_with_integrity_and_size_checks() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = Arc::new(LocalOss::default());
+    let mut oss = storage("workspace");
+    oss::localhost(&mut oss, listener.local_addr().unwrap());
+    let local = axum::Router::new()
+        .route("/{*path}", axum::routing::any(object))
+        .with_state(server.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, local).await.unwrap() });
+
+    let (ctx, _) = workspace(Uuid::new_v4(), 1);
+    let proof = Arc::new(Proof(ctx, AtomicBool::new(true)));
+    let cipher = WorkspaceCipher::from_workspace_key(&[9; 32]).unwrap();
+    let payload = b"synthetic-avatar-or-sticker-bytes";
+    let b64 = STANDARD.encode(payload);
+    let ciphertext = cipher.encrypt(&b64).unwrap();
+    let digest = hash(&ciphertext);
+    let id = "11111111-1111-1111-1111-111111111111";
+    let key = oss.key(id).unwrap();
+    assert_eq!(
+        oss.put(&key, ciphertext.as_bytes().to_vec()).await.unwrap(),
+        200
+    );
+
+    let files = Files {
+        key: WorkspaceCipher::from_workspace_key(&[9; 32]).unwrap(),
+        objects: Some(oss),
+        root: None,
+        auth: proof.clone(),
+        references: proof.clone(),
+    };
+
+    // Local blob read & base64 round-trip.
+    assert_eq!(
+        files
+            .read_blob(
+                id,
+                Blob::Local(vec![ciphertext.clone()]),
+                1024,
+                Some(payload.len() as i64)
+            )
+            .await
+            .unwrap(),
+        payload
+    );
+    assert_eq!(
+        files
+            .read_blob_base64(
+                id,
+                Blob::Remote {
+                    key: key.clone(),
+                    digest: digest.clone(),
+                },
+                1024,
+                Some(payload.len() as i64),
+            )
+            .await
+            .unwrap(),
+        b64
+    );
+
+    // Enforces size limit, digest integrity, and object-key binding.
+    assert!(matches!(
+        files
+            .read_blob(
+                id,
+                Blob::Remote {
+                    key: key.clone(),
+                    digest: digest.clone(),
+                },
+                8,
+                None,
+            )
+            .await,
+        Err(CoreError::TooLarge)
+    ));
+    assert!(
+        files
+            .read_object(id, &key, "0".repeat(64).as_str())
+            .await
+            .is_err()
+    );
+    assert!(
+        files
+            .read_object("22222222-2222-2222-2222-222222222222", &key, &digest)
+            .await
+            .is_err()
+    );
+
+    // Without OSS configured, remote reads fail closed with named 503.
+    let no_oss = Files {
+        key: WorkspaceCipher::from_workspace_key(&[9; 32]).unwrap(),
+        objects: None,
+        root: None,
+        auth: proof.clone(),
+        references: proof,
+    };
+    assert!(matches!(
+        no_oss.read_object(id, &key, &digest).await,
+        Err(CoreError::Legacy {
+            status: 503,
+            code: Some("domain_unavailable"),
+            ..
+        })
+    ));
+
+    task.abort();
+}
+
 #[path = "batch_tests.rs"]
 mod batch_tests;
 #[path = "delete_tests.rs"]
