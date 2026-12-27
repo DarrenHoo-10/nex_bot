@@ -1,35 +1,53 @@
 use super::{
     adapters::{Links, not_connected},
-    domains::devices::{Gateway, Ports},
+    domains::{
+        cli_environment::stats,
+        devices::{Gateway, Ports},
+        identity::DeviceIdentity,
+    },
     missing,
 };
 use core_domain::{
-    access::WorkspaceContext,
+    CoreError, Result,
+    access::{Principal, WorkspaceContext},
     domains::{devices::*, sync_push::Pending},
     ports::Call,
 };
-use core_store::postgres::{PgRead, PgWrite};
+use core_store::{
+    Store,
+    postgres::{PgRead, PgWrite},
+};
 use core_wire::domains::devices::WakeInfo;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
-pub(super) fn gateway(owner: Owner, links: Arc<Links>) -> Gateway {
+pub(super) fn gateway(
+    owner: Owner,
+    links: Arc<Links>,
+    collector: Option<stats::Client>,
+) -> Gateway {
     let blocked = Arc::new(Unavailable);
+    let identity = Arc::new(DeviceIdentity {
+        auth: links.auth.clone(),
+        local_node: false,
+        platform: None,
+    });
+    let nodes = Arc::new(LocalServices {
+        owner: owner.clone(),
+        identity: identity.clone(),
+        collector,
+    });
     Gateway::new(
         owner,
         Ports {
-            identity: Arc::new(super::domains::identity::DeviceIdentity {
-                auth: links.auth.clone(),
-                local_node: false,
-                platform: None,
-            }),
+            identity,
             finance: Arc::new(core_store::domains::finance::FinanceSessions),
             runtime: blocked.clone(),
             views: blocked.clone(),
             wake: blocked.clone(),
             auxiliary: Arc::new(super::domains::identity::RemoteDirectory {
                 auth: links.auth.clone(),
-                nodes: blocked.clone(),
+                nodes,
             }),
             updates: blocked,
             cli: None,
@@ -116,26 +134,109 @@ impl WakePort<PgRead> for Unavailable {
         not_connected()
     }
 }
-impl AuxiliaryPort for Unavailable {
-    fn available(&self) -> core_domain::Result<()> {
-        // Report DCP not_configured before registering any outbox operation.
-        Err(missing("D04 auxiliary"))
+struct LocalServices {
+    owner: Owner,
+    identity: Arc<DeviceIdentity>,
+    collector: Option<stats::Client>,
+}
+
+fn refused(code: &'static str) -> CoreError {
+    CoreError::Legacy {
+        status: 503,
+        code: Some(code),
+        message: "采集服务暂时不可用".into(),
     }
+}
+
+impl LocalServices {
+    async fn label(&self, ctx: &WorkspaceContext, link: &Link, call: &Call) -> Result<String> {
+        let auth = &self.identity.auth;
+        if ctx.wid() != auth.wid
+            || ctx.cut_epoch() != auth.epoch
+            || !matches!(ctx.principal(), Principal::Device(id) if id == &link.device)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        if link.phone
+            && !self
+                .identity
+                .phone_active(
+                    ctx,
+                    link.session.as_deref().ok_or(CoreError::Forbidden)?,
+                    call,
+                )
+                .await?
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let mut read = auth.store.read(ctx).await?;
+        read.check_device_connection(link).await?;
+        let row = read
+            .devices(&self.owner, Some(&link.device))
+            .await?
+            .pop()
+            .filter(|d| d.status == "bound" && d.connection == Some(link.socket))
+            .ok_or(CoreError::Forbidden)?;
+        Ok(row.name)
+    }
+
+    async fn bootstrap(&self, ctx: &WorkspaceContext, link: &Link, call: &Call) -> Result<Value> {
+        let client = self
+            .collector
+            .as_ref()
+            .ok_or_else(|| missing("D04 collector"))?;
+        let before_send = |_| refused("collector_preflight_failed");
+        let owner = self
+            .identity
+            .auth
+            .collector_owner(call)
+            .await
+            .map_err(before_send)?
+            .ok_or_else(|| refused("workspace_unlinked"))?;
+        let label = self.label(ctx, link, call).await.map_err(before_send)?;
+        call.check().map_err(before_send)?;
+        let payload = client.bootstrap_collector(&owner, &label).await?;
+        // A rotation, revocation or owner change during the external request
+        // must not deliver the reply to a new device generation or account.
+        let current = self.identity.auth.collector_owner(call).await?;
+        if current.is_none_or(|b| b.subject != owner.subject) {
+            return Err(CoreError::UnknownEffect);
+        }
+        self.label(ctx, link, call).await?;
+        call.check()?;
+        Ok(payload)
+    }
+}
+impl AuxiliaryPort for LocalServices {
+    fn available_for(&self, op: &Auxiliary) -> Result<()> {
+        match op {
+            Auxiliary::Bootstrap { .. } if self.collector.is_some() => Ok(()),
+            Auxiliary::Bootstrap { .. } => Err(missing("D04 collector")),
+            _ => Err(CoreError::Forbidden),
+        }
+    }
+
     fn directory_applied<'a>(
         &'a self,
         _: &'a WorkspaceContext,
         _: &'a str,
         _: &'a Call,
     ) -> Pending<'a, bool> {
-        not_connected()
+        Box::pin(async { Err(CoreError::Forbidden) })
     }
+
     fn perform<'a>(
         &'a self,
-        _: &'a WorkspaceContext,
+        ctx: &'a WorkspaceContext,
         _: &'a str,
-        _: Auxiliary,
-        _: &'a Call,
+        op: Auxiliary,
+        call: &'a Call,
     ) -> Pending<'a, Value> {
-        not_connected()
+        Box::pin(async move {
+            let Auxiliary::Bootstrap { link } = op else {
+                return Err(CoreError::Forbidden);
+            };
+            self.bootstrap(ctx, &link, call).await
+        })
     }
 }

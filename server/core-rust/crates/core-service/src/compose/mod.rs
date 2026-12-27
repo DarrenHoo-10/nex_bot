@@ -49,6 +49,7 @@ pub struct Settings {
     pub cipher: WorkspaceCipher,
     pub files_key: WorkspaceCipher,
     pub apple: Option<push::Apple>,
+    pub collector: Option<domains::cli_environment::stats::Client>,
     pub vault: VaultKey,
 }
 pub struct Application {
@@ -359,6 +360,7 @@ async fn compose(
         cipher,
         files_key,
         apple,
+        collector,
         vault,
     } = settings;
     let local = match &auth.endpoint {
@@ -419,7 +421,7 @@ async fn compose(
     .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
     let links = Arc::new(adapters::Links::new(auth, origin, state.service()?, store)?);
     let mut sync = links.sync(workspace_core);
-    let gateway = devices::gateway(owner, links.clone());
+    let gateway = devices::gateway(owner, links.clone(), collector);
     sync.push = apple.map(|apple| {
         apple.install(
             links.auth.clone(),
@@ -564,6 +566,8 @@ pub async fn start() -> io::Result<()> {
             files_key: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
             // Authoritative D07/D08 notification content is not installed yet.
             apple: None,
+            collector: domains::cli_environment::stats::Client::from_env()
+                .map_err(|_| invalid())?,
             vault: VaultKey::from_root(&*root, None).map_err(|_| invalid())?,
         },
         shutdown,

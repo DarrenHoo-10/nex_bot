@@ -646,7 +646,7 @@ impl Socket {
                         let response = tokio::select! {
                             biased;
                             ()=socket.c.stop.cancelled()=>return,
-                            result=request.auxiliary("device.collector",&link.device,Auxiliary::Bootstrap{device:link.device.clone()})=>result,
+                            result=request.auxiliary("device.collector",&link.device,Auxiliary::Bootstrap{link:link.clone()})=>result,
                         };
                         if socket
                             .g
@@ -750,6 +750,10 @@ fn bootstrap_response(response: Result<Value>) -> Value {
         }) => {
             json!({"type":"collector.bootstrap.result","ok":false,"error":"not_configured"})
         }
+        Err(CoreError::Legacy {
+            code: Some("workspace_unlinked"),
+            ..
+        }) => json!({"type":"collector.bootstrap.result","ok":false,"error":"workspace_unlinked"}),
         Ok(payload) => json!({"type":"collector.bootstrap.result","ok":true,"payload":payload}),
         Err(_) => {
             json!({"type":"collector.bootstrap.result","ok":false,"error":"bootstrap_failed"})

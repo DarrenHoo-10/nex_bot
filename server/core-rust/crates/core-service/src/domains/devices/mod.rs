@@ -408,10 +408,14 @@ impl Request<'_> {
         )
         .await
         .unwrap_or(Err(CoreError::UnknownEffect));
-        let receipt = if result.is_ok() {
-            OutboxResult::Sent(&attempt, "accepted")
-        } else {
-            OutboxResult::Unknown(&attempt)
+        let receipt = match &result {
+            Ok(_) => OutboxResult::Sent(&attempt, "accepted"),
+            // These two decisions are made before contacting the collector service.
+            Err(CoreError::Legacy {
+                code: Some("workspace_unlinked" | "collector_preflight_failed"),
+                ..
+            }) if kind == "device.collector" => OutboxResult::Failed(&attempt),
+            _ => OutboxResult::Unknown(&attempt),
         };
         self.app
             .store()?

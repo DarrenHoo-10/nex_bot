@@ -169,9 +169,11 @@ async fn change_cursor(stream: &mut reqwest::Response, pending: &mut Vec<u8>) ->
     }
 }
 
+mod collector;
 mod compare;
 mod standalone;
 enum End {
+    Collector,
     Occupied,
     Processes(compare::Peer),
     Compare(compare::Peer),
@@ -428,6 +430,11 @@ async fn scenario(db: Database, end: End) {
         return;
     }
     let root = core_domain::domains::identity::random::<32>().unwrap();
+    let collector = if matches!(end, End::Collector) {
+        Some(collector::Probe::start().await)
+    } else {
+        None
+    };
     let wcfg = workspace::Settings {
         protection: ProtectionLog::open_workspace(&dir.0, db.cut, primary).unwrap(),
         auth: WorkspaceAuth {
@@ -445,6 +452,7 @@ async fn scenario(db: Database, end: End) {
         cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
         apple: None,
+        collector: collector.as_ref().map(collector::Probe::client),
         vault: VaultKey::from_root(&root, None).unwrap(),
     };
     let shutdown = CancellationToken::new();
@@ -839,35 +847,15 @@ async fn scenario(db: Database, end: End) {
     let bound: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(bound["type"], "bound");
     assert_eq!(bound["deviceId"], device.device_id);
-    socket
-        .send(Message::text(r#"{"type":"collector.bootstrap"}"#))
-        .await
-        .unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(Ok(frame)) = socket.next().await {
-            if frame.is_text() {
-                let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                if value["type"] == "collector.bootstrap.result" {
-                    return value;
-                }
-            }
-        }
-        panic!("missing bootstrap reply");
-    })
-    .await
-    .unwrap();
-    assert_eq!(result["error"], "not_configured");
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='device.collector'"
-        )
-        .bind(primary)
-        .fetch_one(&db.admin)
-        .await
-        .unwrap(),
-        0
-    );
+    if let Some(probe) = collector.as_ref() {
+        probe.check(&mut socket, &db, primary, &device.token).await;
+    } else {
+        let result = collector::request(&mut socket).await;
+        assert_eq!(result["error"], "not_configured");
+        assert_eq!(collector::counts(&db, primary).await, (0, 0, 0, 0));
+    }
     match end {
+        End::Collector => {}
         End::Occupied | End::Processes(_) => unreachable!(),
         End::Rotate => {
             // Simulate losing the wake after the receipt was committed. Only

@@ -35,6 +35,7 @@ pub fn is_self_revoke(input: &Value) -> bool {
         || input.get("deviceToken").is_some()
 }
 
+#[derive(Clone)]
 pub struct Link {
     pub device: String,
     pub credential: String,
@@ -245,7 +246,8 @@ pub enum Auxiliary {
         input: Value,
     },
     Bootstrap {
-        device: String,
+        // The link comes from the authenticated socket, never the frame.
+        link: Link,
     },
     /// D02 applies this snapshot atomically, keyed by workspace + device.
     /// Ignore older versions even if a delayed registration follows revocation.
