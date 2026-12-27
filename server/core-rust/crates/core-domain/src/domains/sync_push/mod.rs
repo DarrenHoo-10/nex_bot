@@ -180,7 +180,8 @@ impl Section {
             ],
             Self::Work => &["routines", "occurrences"],
             Self::Journal => &["journal"],
-            Self::Owner => &["todoSummary", "userAvatar", "userProfile", "activityItems"],
+            // G adds userProfile after verifying the owner session on the main workspace.
+            Self::Owner => &["todoSummary", "userAvatar", "activityItems"],
             Self::History => &["historySeq"],
         }
     }
@@ -209,8 +210,7 @@ impl Section {
                 | "cliAgents"
                 | "node"
                 | "todoSummary"
-                | "userAvatar"
-                | "userProfile" => value.is_object(),
+                | "userAvatar" => value.is_object(),
                 _ => value.is_array(),
             };
             if !valid || out.insert(name.into(), value).is_some() {

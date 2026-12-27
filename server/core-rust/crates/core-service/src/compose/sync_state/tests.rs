@@ -200,3 +200,43 @@ async fn overview_and_settings_expose_public_fields_only() {
     })
     .await;
 }
+
+#[path = "compare.rs"]
+mod compare;
+
+/// Twice the measured main workspace (1,090 messages and 1,017 tasks).
+#[tokio::test]
+async fn full_projection_at_twice_the_workspace_volume() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=context(db.wid,Principal::User("local-owner".into())).await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&SEED.replace("'fixture'","'local-owner'")).await;
+        db.seed(&store,&ctx,&fence,LOGIN).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id,next_seq)
+          VALUES(app.current_wid(),'b','local-owner','personal',2181)").await;
+        for start in (1..=2180).step_by(128) {
+            let end=(start+127).min(2180);
+            let batch=format!("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at,objective)
+              SELECT app.current_wid(),'t'||n,'b','local-owner','c','succeeded',n,n+2,n+1,'bounded'
+              FROM generate_series({start},{end}) n WHERE n<=2034;
+              INSERT INTO app.message(wid,id,bot_id,workspace_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+              SELECT app.current_wid(),'m'||n,'b','personal','local-owner',n,'assistant','result','answer:'||n,
+              repeat('a',CASE WHEN n%5=0 THEN 4096 ELSE 400 END),n,'c' FROM generate_series({start},{end}) n");
+            db.seed(&store,&ctx,&fence,&batch).await;
+        }
+        let start=std::time::Instant::now();
+        let mut tx=store.read(&ctx).await.unwrap();
+        let selection=sync::Selection::new(&Query::default()).unwrap();
+        let mut result=serde_json::Map::new();
+        for section in selection.sections(true){
+            result.extend(project(&mut tx,section,Query::default()).await.as_object().unwrap().clone());
+        }
+        let cursor=tx.sync_head("core","personal",sync::now_ms()).await.unwrap().snapshot.cursor;
+        eprintln!("D03 2180 messages, 2034 tasks, full projection {:?}, cursor {cursor}",start.elapsed());
+        assert_eq!(result["tasks"].as_array().unwrap().len(),200);
+        assert_eq!(result["tasks"][0]["id"],"t2034");
+        assert_eq!(result["bots"][0]["unread_count"],2180);
+        assert_eq!(result["bots"][0]["notification_seq"],2180);
+    }).await;
+}

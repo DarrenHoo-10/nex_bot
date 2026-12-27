@@ -2,6 +2,8 @@
 use super::*;
 #[path = "sync_state/overview.rs"]
 mod overview;
+#[path = "sync_state/owner.rs"]
+mod owner;
 #[path = "sync_state/preview.rs"]
 mod preview;
 #[path = "sync_state/roster.rs"]
@@ -75,7 +77,7 @@ async fn read(
         Roster => roster::roster(tx, selection.view == sync::View::Workspace, live).await?,
         Models => tx.state_models().await?.0,
         Overview => overview::overview(tx, cipher, live).await?,
-        Owner => return Err(missing("D03 state / D02 owner")),
+        Owner => owner::fields(tx, live).await?,
         Tasks => json!({"tasks":tx.state_tasks().await?}),
         Chat => chat(tx, selection).await?,
         Settings => overview::settings(tx, live).await?,

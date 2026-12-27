@@ -157,3 +157,14 @@ impl PgWrite {
         Ok(count == 64)
     }
 }
+
+impl crate::postgres::PgRead {
+    pub async fn state_activity(&mut self, at: i64) -> Result<Vec<serde_json::Value>> {
+        core_domain::domains::todos::owner(self.context())?;
+        sqlx::query_scalar(include_str!("activity.sql"))
+            .bind(at)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+}
