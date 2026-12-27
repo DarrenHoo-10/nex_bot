@@ -19,6 +19,7 @@ pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
 mod wecom;
+mod wecom_live;
 use crate::{
     domains::{
         self,
@@ -65,7 +66,7 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 17] {
+const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 18] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -84,6 +85,7 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 17] {
         domains::external_bots::JOBS,
         domains::teams::JOBS,
         domains::feishu::JOBS,
+        domains::wecom::JOBS,
         domains::groups::JOBS,
         domains::cli_environment::JOBS,
         domains::cli_sessions::JOBS.split_at(6).1.split_at(2).0,

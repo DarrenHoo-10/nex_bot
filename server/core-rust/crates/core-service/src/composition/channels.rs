@@ -313,6 +313,7 @@ impl WorkspaceState {
             approvals: c.approvals,
             session: c.session,
             changed: Notify::new(),
+            endpoint: core_domain::domains::wecom::ENDPOINT.into(),
         }))
     }
     pub fn with_finance(self, c: WorkspaceFinance) -> Result<Self> {

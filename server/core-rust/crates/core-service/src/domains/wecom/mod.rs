@@ -43,6 +43,7 @@ pub struct Wecom {
     pub approvals: Arc<dyn Runtime<PgWrite>>,
     pub session: String,
     pub changed: Notify,
+    pub endpoint: String,
 }
 pub const ROUTES: &[Route] = &[
     Route::new("/api/wecom", Timeout::Normal, || get(list)),
@@ -278,9 +279,17 @@ impl Channel {
     async fn run(&self, stop: CancellationToken) -> Result<()> {
         let mut failures = 0;
         let mut auth = 0;
+        let revoked = self.run.state.store()?.revoked();
         loop {
+            if revoked.is_cancelled() {
+                return Err(CoreError::StaleFence);
+            }
             let Some(row) = stop.run_until_cancelled(self.row()).await else {
-                return Ok(());
+                return if revoked.is_cancelled() {
+                    Err(CoreError::StaleFence)
+                } else {
+                    Ok(())
+                };
             };
             let row = row?;
             let reg = |op| {
@@ -297,14 +306,25 @@ impl Channel {
                         prepare_dial(&row, reg, self.register(ChannelResult::Claimed(&self.r)))
                             .await?;
                         self.row().await?;
+                        self.run
+                            .state
+                            .store()?
+                            .validate(&self.run.context, &self.run.fence)
+                            .await?;
                         let secret = self.api.key.decrypt(s(&row["bot_secret"]))?;
-                        let socket = transport::connect(ENDPOINT, &self.r.account, &secret).await?;
+                        let socket =
+                            transport::connect(&self.api.endpoint, &self.r.account, &secret)
+                                .await?;
                         reg("verify").await?;
                         Ok::<_, CoreError>(socket)
                     }))
                     .await
                 else {
-                    return Ok(());
+                    return if revoked.is_cancelled() {
+                        Err(CoreError::StaleFence)
+                    } else {
+                        Ok(())
+                    };
                 };
                 let socket = socket.map_err(|_| CoreError::Timeout)??;
                 self.register(ChannelResult::Connected(&self.r)).await?;
@@ -320,6 +340,9 @@ impl Channel {
                 .await
             }
             .await;
+            if revoked.is_cancelled() || session == Err(CoreError::StaleFence) {
+                return Err(CoreError::StaleFence);
+            }
             if stop.is_cancelled() {
                 return Ok(());
             }
@@ -455,6 +478,10 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
     let run = Arc::new(run);
     let api = run.state.service::<Wecom>()?;
     let db = run.state.store()?;
+    let revoked = db.revoked();
+    if revoked.is_cancelled() {
+        return Err(CoreError::StaleFence);
+    }
     let recover = matches!(run.phase, jobs::Phase::Recover);
     let mut active = Active::new();
     let slots = Arc::new(Semaphore::new(4));
@@ -462,6 +489,10 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
     let mut audit = Instant::now();
     let mut after = String::new();
     loop {
+        if revoked.is_cancelled() {
+            stop_obsolete(workers, &mut active, &HashMap::new()).await?;
+            return Err(CoreError::StaleFence);
+        }
         let pass = async {
             if Instant::now() >= prune {
                 loop {
@@ -517,7 +548,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
                         slots: slots.clone(),
                         downloads: Arc::new(Semaphore::new(2)),
                     };
-                    let stop = CancellationToken::new();
+                    let stop = revoked.child_token();
                     let token = stop.clone();
                     Running {
                         receiver: r,
@@ -596,16 +627,32 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
         };
         // Include the registry audit, the whole release page and its receipt
         // writes in cancellation. Unregistered releases remain due on restart.
-        match run.stop.run_until_cancelled(pass).await {
-            None => break,
-            Some(Ok(_)) if recover => return Ok(None),
-            Some(Ok(true)) => continue,
-            Some(Err(e)) if recover || e == CoreError::StaleFence => return Err(e),
+        let outcome = tokio::select! {
+            biased;
+            () = revoked.cancelled() => {
+                stop_obsolete(workers, &mut active, &HashMap::new()).await?;
+                return Err(CoreError::StaleFence);
+            }
+            () = run.stop.cancelled() => break,
+            res = pass => res,
+        };
+        match outcome {
+            Ok(_) if recover => return Ok(None),
+            Ok(true) => continue,
+            Err(e) if recover || e == CoreError::StaleFence => {
+                stop_obsolete(workers, &mut active, &HashMap::new()).await?;
+                return Err(e);
+            }
             // A failed snapshot is not an empty desired set. Retain healthy
             // workers and wait before retrying.
             _ => (),
         }
         tokio::select! {
+            biased;
+            _=revoked.cancelled()=>{
+                stop_obsolete(workers, &mut active, &HashMap::new()).await?;
+                return Err(CoreError::StaleFence);
+            }
             _=run.stop.cancelled()=>break,
             _=api.changed.notified()=>(),
             _=sleep(Duration::from_secs(15))=>()

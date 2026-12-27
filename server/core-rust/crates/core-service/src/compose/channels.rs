@@ -23,6 +23,7 @@ pub struct ChannelKeys {
     feishu: WorkspaceCipher,
     vault: VaultKey,
     finance: WorkspaceCipher,
+    wecom: WorkspaceCipher,
 }
 impl ChannelKeys {
     pub fn from_root(root: &[u8]) -> Result<Self> {
@@ -30,6 +31,7 @@ impl ChannelKeys {
             feishu: WorkspaceCipher::from_root(root, None)?,
             vault: VaultKey::from_root(root, None)?,
             finance: WorkspaceCipher::from_root(root, None)?,
+            wecom: WorkspaceCipher::from_root(root, None)?,
         })
     }
 }
@@ -164,6 +166,7 @@ pub(super) fn install(
         channels: ports,
         shared,
     })?;
+    let state = super::wecom::install(state, auth.clone(), keys.wecom)?;
     let state = if let Some(stock) = stock {
         let chat = state.service::<domains::conversations::Links>()?.0.clone();
         let summary = Summary(summary::Summary::new(

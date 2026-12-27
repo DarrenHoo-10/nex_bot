@@ -1,9 +1,10 @@
 //! Local control-plane paths remain usable while delivery, registry and
 //! D07/D08 dependencies of the live WeCom supervisor are absent.
 use super::{
+    WorkspaceAuth,
     adapters::owner,
     http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, legacy},
-    missing,
+    wecom_live,
 };
 use axum::{
     extract::State,
@@ -11,6 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use core_domain::{
+    Result as CoreResult,
     access::{WorkspaceContext, WriteFence},
     domains::wecom::text,
     legacy_crypto::WorkspaceCipher,
@@ -18,6 +20,15 @@ use core_domain::{
 use core_store::{Store, WriteTx};
 use core_wire::public::LegacyResponse;
 use serde_json::Value;
+use std::sync::Arc;
+
+pub(super) fn install(
+    state: AppState,
+    auth: Arc<WorkspaceAuth>,
+    key: WorkspaceCipher,
+) -> CoreResult<AppState> {
+    wecom_live::install(state, auth, key)
+}
 
 pub(super) fn local(route: Route) -> Route {
     match route.path() {
@@ -51,11 +62,13 @@ async fn toggle(
         .wecom_app_at_version(id, &data["version"])
         .await?;
     if data["enabled"] == true {
-        return Err(missing("D20 wecom / D02 registry / D07 D08").into());
+        let body = wecom_live::enable(&state, &ctx, &fence, id, &data).await?;
+        return Ok(legacy(LegacyResponse { status: 200, body }));
     }
     let key = state.service::<WorkspaceCipher>()?;
     let mut tx = store.write(&ctx, &fence).await?;
     let body = tx.wecom_disable(id, &data, &key).await?;
     tx.commit().await?;
+    wecom_live::notify_disabled(&state);
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
