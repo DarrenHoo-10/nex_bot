@@ -118,6 +118,7 @@ pub struct PushActivityCli {
     pub turn_reason: Option<String>,
     pub turn_error: Option<String>,
     pub has_req: bool,
+    pub has_any_req: bool,
     pub has_decide: bool,
 }
 
@@ -244,9 +245,11 @@ impl<M: Send> PgTx<M> {
              JOIN app.cli_agent_sessions s ON (s.wid,s.key)=(r.wid,r.session_key)
              LEFT JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status<>'revoked'
              WHERE r.wid=$1 AND r.id=$2 AND r.status='pending' AND NOT r.team_held
-               AND r.expires_at>$3 AND s.hidden=0 AND s.state<>'stopped'
+               AND r.expires_at>$3 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
                AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
-                 WHERE w.wid=s.wid AND w.session_key=s.key AND (w.archived=1 OR w.deleted_at IS NOT NULL))",
+                 WHERE w.wid=s.wid AND w.session_key=s.key
+                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)",
         )
         .bind(wid)
         .bind(card_id)
@@ -347,6 +350,20 @@ impl<M: Send> PgTx<M> {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM app.cli_agent_requests
               WHERE wid=$1 AND session_key=$2 AND status='pending' AND NOT team_held AND expires_at>$3)",
+        )
+        .bind(wid)
+        .bind(key)
+        .bind(at)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
+    pub async fn push_cli_has_any_pending_request(&mut self, key: &str, at: i64) -> Result<bool> {
+        let wid = self.context().wid();
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.cli_agent_requests
+              WHERE wid=$1 AND session_key=$2 AND status='pending' AND expires_at>$3)",
         )
         .bind(wid)
         .bind(key)
@@ -576,6 +593,8 @@ impl<M: Send> PgTx<M> {
                     a.phase AS att_phase, a.phase_since, a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
                     EXISTS(SELECT FROM app.cli_agent_requests q
                       WHERE q.wid=s.wid AND q.session_key=s.key AND q.status='pending' AND NOT q.team_held AND q.expires_at>$2) AS has_req,
+                    EXISTS(SELECT FROM app.cli_agent_requests q
+                      WHERE q.wid=s.wid AND q.session_key=s.key AND q.status='pending' AND q.expires_at>$2) AS has_any_req,
                     EXISTS(SELECT FROM app.cli_team_reviews g JOIN app.cli_team_runs tr ON (tr.wid,tr.id)=(g.wid,g.run_id)
                       WHERE g.wid=s.wid AND tr.lead_key=s.key AND tr.status IN ('active','paused') AND g.phase='needs_decision') AS has_decide
              FROM app.cli_agent_sessions s
@@ -615,6 +634,7 @@ impl<M: Send> PgTx<M> {
                     turn_reason: row.try_get("turn_reason").map_err(db_error)?,
                     turn_error: row.try_get("turn_error").map_err(db_error)?,
                     has_req: row.try_get("has_req").map_err(db_error)?,
+                    has_any_req: row.try_get("has_any_req").map_err(db_error)?,
                     has_decide: row.try_get("has_decide").map_err(db_error)?,
                 })
             })

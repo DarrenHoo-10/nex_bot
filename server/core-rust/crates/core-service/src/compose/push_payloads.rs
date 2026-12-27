@@ -381,18 +381,22 @@ impl Authoritative {
 
         let active = match phase.as_str() {
             "done" | "asked" => {
-                row.turn_ended_at >= since
+                !matches!(row.state.as_str(), "running" | "waiting")
+                    && row.turn_ended_at == since
                     && row.seen_at < since
                     && row.turn_reason.as_deref() != Some("interrupted")
             }
             "error" => {
-                row.turn_ended_at >= since
+                !matches!(row.state.as_str(), "running" | "waiting")
+                    && row.turn_ended_at == since
                     && row.seen_at < since
                     && row.turn_reason.as_deref() == Some("error")
             }
             "decide" => tx.push_cli_has_decide(&key, decision_id.as_deref()).await?,
             "needs_you" => {
-                row.state == "waiting" || tx.push_cli_has_pending_request(&key, at).await?
+                tx.push_cli_has_pending_request(&key, at).await?
+                    || (row.state == "waiting"
+                        && !tx.push_cli_has_any_pending_request(&key, at).await?)
             }
             _ => false,
         };
@@ -745,7 +749,7 @@ impl Authoritative {
                     row.phase_since.unwrap_or(row.last_activity),
                     "需要你拍板决定".to_owned(),
                 ))
-            } else if row.state == "waiting" {
+            } else if row.state == "waiting" && !row.has_any_req {
                 Some((
                     "needs_you",
                     10,
@@ -1580,6 +1584,200 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cli_filters_stale_turns_team_held_waiting_and_subsession_or_worker_cards() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[7; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary":"读取配置"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','办公电脑','mac','1','bound','[]',1,1);
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:turn','dev1','pi','turn','','/src','主会话','idle',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:held','dev1','pi','held','','/src','托管会话','waiting',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:derived','dev1','pi','derived','','/src','派生会话','waiting',true,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:side','dev1','pi','side','','/src','侧会话','waiting',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:worker','dev1','pi','worker','','/src','工人会话','waiting',false,{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_reason,seen_at)
+                       VALUES(app.current_wid(),'dev1:pi:turn','personal','local-owner','done',2000,2000,'end',500);
+                     INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,created_at,updated_at)
+                       VALUES(app.current_wid(),'wb-side','dev1:pi:side','dev1','pi','side',1,1);
+                     INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tr-1','dev1:pi:turn','dev1','协作','/src','{{}}','active',1,1);
+                     INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tw-1','tr-1','w1','pi','dev1','dev1:pi:worker','/src','default','active',1,1);
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,team_held,created_at,expires_at) VALUES
+                       (app.current_wid(),'req-held','dev1:pi:held','permission','read','{req_summary}','pending',true,{now},{exp}),
+                       (app.current_wid(),'card-derived','dev1:pi:derived','permission','read','{req_summary}','pending',false,{now},{exp}),
+                       (app.current_wid(),'card-side','dev1:pi:side','permission','read','{req_summary}','pending',false,{now},{exp}),
+                       (app.current_wid(),'card-worker','dev1:pi:worker','permission','read','{req_summary}','pending',false,{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "ef".repeat(32);
+            let live_token = "01".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // 1. Stale turn (since=1000 != turn_ended_at=2000) is suppressed; exact turn (2000) fires while idle.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:turn:done:1000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:turn:done:2000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            // Once a new turn starts (state='running'), even exact turn_ended_at=2000 is suppressed.
+            sqlx::query("UPDATE app.cli_agent_sessions SET state='running' WHERE wid=$1 AND key='dev1:pi:turn'")
+                .bind(db.wid)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:turn:done:2000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 2. Waiting session with only a team_held request does NOT trigger needs_you alert or Live Activity waiting.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:held:needs_you:1000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 0);
+
+            // 3. Derived sub-session, side workbench, and team worker cards are all blocked.
+            for card in ["card:card-derived", "card:card-side", "card:card-worker"] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: card.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call()
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{card} must be filtered"
+                );
+            }
         })
         .await;
     }
