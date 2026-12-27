@@ -201,7 +201,6 @@ fn unavailable() -> http::UnavailableRoutes {
         (routines::ROUTES, "D11 routines / D08 runtime"),
         (jobs::ROUTES, "D12 jobs / D08 runtime"),
         (groups::ROUTES, "D13 groups / D08 runtime"),
-        (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
         (finance::ROUTES, "D21 finance / Stock"),
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
@@ -234,6 +233,14 @@ fn unavailable() -> http::UnavailableRoutes {
         "/dcp/v1/connect",
     ] {
         map.remove(&(Method::GET, path));
+    }
+    // Fill decisions enqueue a D08 task wakeup. Viewing and editing an
+    // existing item, including a single-use reveal, only require D16.
+    for path in [
+        "/api/secret-requests/{id}/submit",
+        "/api/secret-requests/{id}/dismiss",
+    ] {
+        map.insert((Method::POST, path), "D16 vault / D08 wakeups");
     }
     map.remove(&(Method::POST, "/api/todos/daily-panel"));
     map.remove(&(Method::POST, "/api/wecom/toggle"));
@@ -430,10 +437,17 @@ async fn compose(
             job.clone(),
         )
     });
+    let cancel = state.shutdown.clone();
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
         .with_service(domains::identity::Publisher(links.auth.clone()))
         .with_service(vault)
+        .with_service(core_domain::domains::vault::Identity(Box::new(
+            adapters::VaultSessions {
+                links: links.clone(),
+                shutdown: cancel,
+            },
+        )))
         .with_service(gateway)
         .with_service(sync)
         .with_service(domains::dictation::Dictation {

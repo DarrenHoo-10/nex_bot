@@ -135,6 +135,36 @@ impl domains::approvals::Availability for Links {
         })
     }
 }
+pub(super) struct VaultSessions {
+    pub links: Arc<Links>,
+    pub shutdown: CancellationToken,
+}
+impl core_domain::domains::vault::Sessions for VaultSessions {
+    fn verify<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+    ) -> Pending<'a, core_domain::domains::vault::SessionInfo> {
+        Box::pin(async move {
+            let session = owner(ctx)?;
+            let call = Call {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                cancel: self.shutdown.child_token(),
+            };
+            self.links.auth.recheck(ctx, &call).await?;
+            let mut read = self.links.store.read(ctx).await?;
+            let login = read.verified_login(false, None).await?;
+            let finance = read.is_finance_session(session).await?;
+            call.check()?;
+            Ok(core_domain::domains::vault::SessionInfo {
+                finance,
+                device: login
+                    .client
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+            })
+        })
+    }
+}
 impl sync::Access for Links {
     fn verify<'a>(
         &'a self,

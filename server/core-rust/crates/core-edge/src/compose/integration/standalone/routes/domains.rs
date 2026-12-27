@@ -95,6 +95,42 @@ impl Pair<'_> {
             )
             .await;
         }
+        self.fields(
+            user,
+            "GET",
+            "/api/secrets",
+            Value::Null,
+            200,
+            &["/items", "/deleted"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/secrets/fixture",
+            Value::Null,
+            400,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/secrets/sec_aaaaaaaaaaaa",
+            Value::Null,
+            404,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/secrets/sec_aaaaaaaaaaaa/reveal-ticket",
+            json!({}),
+            404,
+            &["/error"],
+        )
+        .await;
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {

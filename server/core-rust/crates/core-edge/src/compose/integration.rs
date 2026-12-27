@@ -670,6 +670,26 @@ async fn scenario(db: Database, end: End) {
     .fetch_one(&db.admin)
     .await
     .unwrap();
+    if matches!(end, End::Logout) {
+        let list = || get("/api/secrets").bearer_auth(token).send();
+        assert_eq!(list().await.unwrap().status(), 200);
+        db.seed(&db.other, &wctx, &wf, &format!(
+            "INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+            VALUES(app.current_wid(),'fixture','local','fixture','g','fixture',4102444800000,'local');
+            INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
+            VALUES(app.current_wid(),'{sid}','fixture','g','fixture')"
+        )).await;
+        assert_eq!(list().await.unwrap().status(), 403);
+        db.seed(
+            &db.other,
+            &wctx,
+            &wf,
+            "DELETE FROM app.stock_finance_sessions WHERE instance_id='fixture';
+            DELETE FROM app.stock_finance_bindings WHERE instance_id='fixture'",
+        )
+        .await;
+        assert_eq!(list().await.unwrap().status(), 200);
+    }
     let file = Uuid::new_v4();
     db.seed(&db.other,&wctx,&wf,&format!("INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
         INSERT INTO app.chat_attachments(wid,id,name,mime,size,session_id,bot_id,created_at) VALUES(app.current_wid(),'{file}','fixture.txt','text/plain',4,'{sid}','b',1);
@@ -801,6 +821,8 @@ async fn scenario(db: Database, end: End) {
         ("/api/bots/lifecycle/preview", "D06"),
         ("/api/approvals", "D09"),
         ("/api/todos/save", "D10"),
+        ("/api/secret-requests/fixture/submit", "D16"),
+        ("/api/secret-requests/fixture/dismiss", "D16"),
         ("/api/jobs/input", "D12"),
         ("/api/groups/list", "D13"),
         ("/api/connections/save", "D15"),
