@@ -261,6 +261,9 @@ async fn source(
     }
     let name = text(q.path.as_deref(), 1024)?;
     drop(tx);
+    if raw && files.root.is_none() {
+        return Err(super::unavailable("共享目录"));
+    }
     if let Some(root) = files.root.clone() {
         let target = name.clone();
         if let Some(file) = tokio::task::spawn_blocking(move || local(&root, &target, raw))

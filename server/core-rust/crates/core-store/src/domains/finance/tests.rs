@@ -102,12 +102,14 @@ async fn history_and_report_replay() {
         let grant=grant();
         let catalog=json!([]);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(!tx.has_finance_binding().await.unwrap());
         tx.finance_accept(Accepted{grant:&grant,session:"s",origin:"http://localhost",tools:&catalog,starts:vec![(Feed::Private,40),(Feed::Public,8)]},&cipher).await.unwrap();
         tx.commit().await.unwrap();
         let mut read=store.read(&ctx).await.unwrap();
         assert!(FinanceSessions.has_session(&mut read,"s").await.unwrap());
         assert!(!FinanceSessions.has_session(&mut read,"other").await.unwrap());
         assert_eq!(read.finance_session("s").await.unwrap()["grant_id"],"g");
+        assert!(read.has_finance_binding().await.unwrap());
         let b=read.finance_binding("i").await.unwrap().unwrap();
         drop(read);
         assert!(db.other.read(&ctx).await.is_err());

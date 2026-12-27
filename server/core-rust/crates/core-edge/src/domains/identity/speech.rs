@@ -38,11 +38,12 @@ const MAX_STREAM: Duration = Duration::from_secs(330);
 pub(super) struct Sessions(Arc<std::sync::Mutex<HashMap<Uuid, ActiveSpeech>>>);
 struct ActiveSpeech {
     wid: Uuid,
+    workspace: Uuid,
     session: String,
     digest: String,
     permits: Permits,
 }
-struct Subscription(Sessions, Uuid);
+pub(crate) struct Subscription(Sessions, Uuid);
 impl Drop for Subscription {
     fn drop(&mut self) {
         if let Ok(mut entries) = self.0.0.lock() {
@@ -67,7 +68,7 @@ impl Sessions {
         }
     }
     pub(super) fn isolate(&self, wid: Uuid) {
-        self.cancel(|entry| entry.wid == wid);
+        self.cancel(|entry| entry.workspace == wid);
     }
     pub(super) async fn revocations(
         &self,
@@ -94,7 +95,9 @@ impl Sessions {
                 .any(|(wid, id)| *wid == entry.wid && *id == entry.session)
                 || changes.iter().any(|change| match change.action {
                     Action::Session => change.object == entry.digest,
-                    Action::Isolate | Action::Deleted => change.object == entry.wid.to_string(),
+                    Action::Isolate | Action::Deleted => {
+                        change.object == entry.workspace.to_string()
+                    }
                     _ => false,
                 })
         });
@@ -112,6 +115,45 @@ struct SpeechRelay {
     _capacity: OwnedSemaphorePermit,
 }
 impl Gateway {
+    // Subscribe before the second credential check so revocation cannot slip
+    // between authentication and publication of the live websocket.
+    #[cfg(feature = "local-compose")]
+    pub(crate) async fn primary_speech(
+        &self,
+        ctx: &WorkspaceContext,
+        headers: &HeaderMap,
+        permits: &Permits,
+    ) -> Result<Subscription> {
+        let session = ctx.session().ok_or(CoreError::Unauthorized)?;
+        if ctx.wid() != self.ctx.wid()
+            || !matches!(ctx.principal(),core_domain::access::Principal::User(id) if id=="local-owner")
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let digest = hash(auth::credential(headers)?);
+        let subscription = self.speech.subscribe(
+            ctx.request_id(),
+            ActiveSpeech {
+                wid: ctx.wid(),
+                workspace: self.network.primary,
+                session: session.id.clone(),
+                digest: digest.clone(),
+                permits: permits.clone(),
+            },
+        )?;
+        self.bindings.protection.check(&digest)?;
+        let live = self
+            .read()
+            .await?
+            .primary(Some(&digest), None)
+            .await?
+            .ok_or(CoreError::Unauthorized)?;
+        if live.session != *session {
+            return Err(CoreError::Unauthorized);
+        }
+        Ok(subscription)
+    }
+
     pub(crate) async fn legacy_speech(
         self: &Arc<Self>,
         ctx: &WorkspaceContext,
@@ -136,6 +178,7 @@ impl Gateway {
             id,
             ActiveSpeech {
                 wid,
+                workspace: wid,
                 session: session.id.clone(),
                 digest: digest.clone(),
                 permits: permits.clone(),

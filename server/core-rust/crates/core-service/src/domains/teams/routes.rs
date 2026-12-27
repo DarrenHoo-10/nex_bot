@@ -79,6 +79,14 @@ async fn panel(
     LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &ctx, path.as_str())?;
+    if path.as_str().ends_with("/dispatch-defaults") {
+        return Ok(ok(state
+            .store()?
+            .read(&ctx)
+            .await?
+            .dispatch_defaults()
+            .await?));
+    }
     let cipher = state.service::<WorkspaceCipher>()?;
     let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
     let mut tx = state.store()?.read(&ctx).await?;
@@ -94,11 +102,18 @@ async fn configure(
     a: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &ctx, path.as_str())?;
-    let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
+    // Dispatch defaults are stored preferences. Only the team settings
+    // view requires a live D25 snapshot of installed engines.
+    let facts = if path.as_str().ends_with("/team-settings") {
+        Some(state.service::<Teams>()?.0.snapshot(&ctx)?)
+    } else {
+        None
+    };
     let mut tx = state.store()?.write(&ctx, &fence).await?;
-    let result = tx
-        .team_configure(&facts, path.as_str().ends_with("/team-settings"), &a.value)
-        .await?;
+    let result = match facts {
+        Some(facts) => tx.team_configure(&facts, true, &a.value).await?,
+        None => tx.save_dispatch_defaults(&a.value).await?,
+    };
     tx.commit().await?;
     Ok(ok(result))
 }

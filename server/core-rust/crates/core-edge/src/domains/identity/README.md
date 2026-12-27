@@ -26,7 +26,7 @@ G 通过已签名的 `/internal/legacy/accept` 传递新账号引导参数。邮
 
 G 通过 `network.changes(control)` 构造主工作区的 IdentityChanges 发送端。切勿把其他账号的删除与隔离事件发给 W，公共控制事件应由 G 处理。W 的 WorkspaceAuth 注入同一个工作区的 PgStore。G 与 W 之间分别使用独立签名密钥和受限私有套接字，禁止将 /internal 路由挂到公网。
 
-W 组装 DeviceIdentity 与 RemoteDirectory，后者的 nodes 由设备域实现本地 Node 和 Bootstrap。授权复核和回执人工处理使用 pending_reviews、resolve_review。用 WorkspaceAuth 构造 Publisher 服务，注册 identity.callbacks。用 W 的后台任务上下文、设备 Gateway、连接器 Runtime 以及幂等事件消费者构造 WorkspaceChanges 并包装为 ChangeReceiver。投递确认以 W 提交为准。模型和连接器分别使用 ModelLinks、ConnectorLinks，其他业务回调由相应域实现 ModelEvents、ConnectorEvents。
+W 组装 DeviceIdentity 与 RemoteDirectory，主区与旧版多工作区模式一致，禁用本机 Node 配置和对账，已登录请求返回 403。采集器通过当前 DCP 连接请求 Bootstrap，W 对照数据库中的绑定、连接和凭据代次，设备名取自绑定记录。未配置 TokenDance 时直接返回 not_configured，不登记出箱。授权复核和回执人工处理使用 pending_reviews、resolve_review。用 WorkspaceAuth 构造 Publisher 服务，注册 identity.callbacks。用 W 的后台任务上下文、设备 Gateway、连接器 Runtime 以及幂等事件消费者构造 WorkspaceChanges 并包装为 ChangeReceiver。投递确认以 W 提交为准。模型和连接器分别使用 ModelLinks、ConnectorLinks，其他业务回调由相应域实现 ModelEvents、ConnectorEvents。
 
 ## 结果不明和恢复
 
@@ -35,6 +35,18 @@ W 组装 DeviceIdentity 与 RemoteDirectory，后者的 nodes 由设备域实现
 - 同一对象由用户重新发起时，原交互尝试保留原编号并审计为 closed。注册邮箱和绑定票据使用目录密钥生成摘要。登录挑战耗尽有效期、已取消或已消费时，关联尝试也按 closed 结清。旧令牌刷新使用原回执，不因超时换第二套令牌。
 - 注销单独隔离受影响的旧分区，禁止用活跃会话、HTTP 超时或普通登录状态推断删除结果。G 的可信控制层可注入 DeletionVerifier，查询必须独立于注销命令并匹配原分区、操作 UUID 和非空凭据。查询间隔由 Core 从 5 秒起指数退避，最多十次。不提供核对源时只允许受信控制器带证据调用 Gateway::reconcile_deleted 或 reconcile_not_deleted。后者先确认 N 已解除对应隔离，再在 G 结清。两者都不能向公网开放。
 - 上游退出仍按三次、间隔一分钟处理。达到次数后保留本地封禁和远端未确认的审计，清理本地密文。只读查询不会触发补发。
+
+## 内部服务身份
+
+推送目录、企微登记和采集器所有者查询只在 G 的内部监听器受理。W 沿用 D02 回签密钥和工作区代次，签名覆盖确切的 POST 方法、路径、发送方工作区和请求正文。禁止附带用户会话、Cookie、Authorization 或查询参数。正文摘要取实际发送字节的 SHA-256 小写十六进制值。沿用目录请求的 nonce 结构 `随机串~身份~正文摘要.路径摘要`。
+
+| 签名身份 | 允许的 POST 路径 | 授权范围 |
+| --- | --- | --- |
+| `push` | `/internal/push/bind`、`/internal/push/check` | 仅签名工作区的推送绑定，正文 target 必须一致 |
+| `wecom` | `/internal/wecom/registry` | 目标只取自已核验的工作区，登记写入仍要求该区已参加切换 |
+| `collector` | `/internal/collector/owner` | 正文只能包含与签名工作区一致的 target。G 通过 cli_stats_binding 读取当前主区所有者的 subject 和 display，未绑定时返回空值 |
+
+G 校验身份、签名、路径、代次和期限，消费一次性 nonce。随后以 G 自身的数据库分区和写权处理控制表。业务处理前再次按原始字节核对正文。推送 check 只读绑定，不改变归属。任何其他服务身份或路径组合均拒绝。
 
 ## 内部投递
 

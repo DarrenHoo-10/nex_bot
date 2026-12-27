@@ -195,12 +195,24 @@ impl<M> PgTx<M> {
         })
     }
 }
+impl PgRead {
+    pub async fn dispatch_defaults(&mut self) -> Result<V> {
+        owner(self.context(), false)?;
+        self.team_defaults().await
+    }
+}
 impl PgWrite {
     pub async fn team_configure(&mut self, facts: &Snapshot, team: bool, a: &V) -> Result<V> {
+        self.configure(team.then_some(facts), a).await
+    }
+    pub async fn save_dispatch_defaults(&mut self, a: &V) -> Result<V> {
+        self.configure(None, a).await
+    }
+    async fn configure(&mut self, team: Option<&Snapshot>, a: &V) -> Result<V> {
         owner(self.context(), false)?;
         self.lock_workflow().await?;
         let now = self.team_time().await?;
-        let result = if team {
+        let result = if let Some(facts) = team {
             let mut cfg = patch(self.team_settings().await?, a);
             installed(&mut cfg, facts);
             exec!(

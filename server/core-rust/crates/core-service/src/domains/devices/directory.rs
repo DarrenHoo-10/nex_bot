@@ -47,6 +47,7 @@ impl Request<'_> {
         let _ = timeout_at(until, self.send_directory(Some(device))).await;
     }
     async fn send_directory(&self, device: Option<&str>) -> Result<bool> {
+        self.g.ports.auxiliary.available()?;
         let mut tx = self.write().await?;
         let Some((attempt, op)) = tx.take_directory(device).await? else {
             return Ok(false);
@@ -73,6 +74,7 @@ impl Request<'_> {
         Ok(true)
     }
     pub(super) async fn probe_directory(&self) -> Result<()> {
+        self.g.ports.auxiliary.available()?;
         // Independent keyset scan. An unavailable receipt cannot starve
         // later probes or ordinary registrations.
         let cursor = self

@@ -35,6 +35,7 @@ pub fn is_self_revoke(input: &Value) -> bool {
         || input.get("deviceToken").is_some()
 }
 
+#[derive(Clone)]
 pub struct Link {
     pub device: String,
     pub credential: String,
@@ -262,7 +263,8 @@ pub enum Auxiliary {
         input: Value,
     },
     Bootstrap {
-        device: String,
+        // The link comes from the authenticated socket, never the frame.
+        link: Link,
     },
     /// D02 applies this snapshot atomically, keyed by workspace + device.
     /// Ignore older versions even if a delayed registration follows revocation.
@@ -277,6 +279,14 @@ pub enum Auxiliary {
     },
 }
 pub trait AuxiliaryPort: Send + Sync {
+    /// Reject unavailable capabilities before reserving a delivery key.
+    fn available(&self) -> crate::Result<()> {
+        Ok(())
+    }
+    /// A directory can be online before local node services are installed.
+    fn available_for(&self, _op: &Auxiliary) -> crate::Result<()> {
+        self.available()
+    }
     /// Read the directory's durable receipt for this effect key. False requires
     /// proof of non-execution. Inconclusive lookups must return an error.
     fn directory_applied<'a>(

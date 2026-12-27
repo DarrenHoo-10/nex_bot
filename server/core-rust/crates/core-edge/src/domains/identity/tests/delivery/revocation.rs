@@ -238,6 +238,7 @@ async fn five_minute_callback_tolerates_slow_g_without_blocking_workspace_writes
             Uuid::new_v4(),
             Principal::Callback("oauth.gmail".into()),
             None,
+            Default::default(),
             &call(),
         )
         .await
@@ -370,6 +371,7 @@ async fn rejected_revocation_cannot_authorize_oauth_from_a_stale_workspace_proje
             Uuid::new_v4(),
             Principal::Callback("oauth.gmail".into()),
             None,
+            Default::default(),
             &call(),
         )
         .await

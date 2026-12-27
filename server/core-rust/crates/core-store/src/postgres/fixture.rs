@@ -144,7 +144,8 @@ pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
         JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema')")
         .bind(base.get_database()).fetch_one(&root).await.expect("check test database");
     assert!(empty, "dedicated empty test database required");
-    let name = format!("core_test_{}", Uuid::new_v4().simple());
+    // Match the strict test-only database name accepted by local-compose.
+    let name = format!("test_core_{}", Uuid::new_v4().simple());
     let runtime = format!("{name}_runtime");
     let import = format!("{name}_import");
     root.execute(format!("CREATE DATABASE {name} TEMPLATE template0").as_str())

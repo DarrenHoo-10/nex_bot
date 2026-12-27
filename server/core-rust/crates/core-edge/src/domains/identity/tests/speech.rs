@@ -409,3 +409,56 @@ async fn blocked_speech_client_loses_its_permit_after_five_seconds() {
     })
     .await
 }
+
+#[cfg(feature = "local-compose")]
+#[tokio::test]
+async fn primary_logout_cancels_the_admitted_speech_before_delivery() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let active =
+            f.g.read()
+                .await
+                .unwrap()
+                .primary(Some(&hash("synthetic")), None)
+                .await
+                .unwrap()
+                .unwrap();
+        let ctx = auth::local(
+            f.g.ctx.wid(),
+            1,
+            Uuid::new_v4(),
+            Principal::User("local-owner".into()),
+            Some(active.session.clone()),
+            Default::default(),
+            &call(),
+        )
+        .await
+        .unwrap();
+        let pool = Permits::default();
+        let ticket = pool
+            .acquire(ctx.wid(), &active.session.id, ctx.request_id(), 2)
+            .unwrap();
+        let request = req(PATH, "synthetic", None);
+        let _subscription =
+            f.g.primary_speech(&ctx, request.headers(), &pool)
+                .await
+                .unwrap();
+        ticket.activate().unwrap();
+        assert!(!ticket.cancelled.is_cancelled());
+        // Rotating the credential preserves the session and the stream.
+        // A subsequent logout protects the new digest, not the one admitted.
+        let mut tx = f.g.write(&call()).await.unwrap();
+        let next = hash("rotated-primary");
+        tx.rotate(&active, &next, active.expires + 1).await.unwrap();
+        f.g.commit_login(tx, &next).await.unwrap();
+        assert!(!ticket.cancelled.is_cancelled());
+        run(
+            &f.public,
+            req("/api/auth/logout", "rotated-primary", Some(json!({}))),
+            200,
+        )
+        .await;
+        assert!(ticket.cancelled.is_cancelled());
+    })
+    .await
+}

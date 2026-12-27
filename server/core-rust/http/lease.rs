@@ -35,6 +35,15 @@ pub async fn supervise_with(
         state.shutdown.cancel();
         return Err(io::Error::other("workspace lease unavailable"));
     }
+    // Listeners are bound, the whole registry was validated, and this
+    // generation owns the writer. No jobs or request handlers run yet.
+    if let Some(log) = state.protection_log()
+        && (log.activate(store).await.is_err() || store.renew_current().await.is_err())
+    {
+        store.revoke();
+        state.shutdown.cancel();
+        return Err(io::Error::other("protection log unavailable"));
+    }
     let revoked = store.revoked();
     tokio::pin!(server);
     let lease = monitor(start, now, || store.renew_current());

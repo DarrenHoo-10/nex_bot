@@ -1,5 +1,5 @@
 use super::*;
-use axum::http::request::Parts;
+use axum::http::{Method, request::Parts};
 use core_domain::{Result, access::WorkspaceContext};
 use core_store::postgres::PgStore;
 use futures_util::future::BoxFuture;
@@ -32,6 +32,8 @@ pub struct AppState {
     configured: Option<Arc<Services>>,
     services: Arc<axum::http::Extensions>,
 }
+pub type UnavailableRoutes = std::collections::HashMap<(Method, &'static str), &'static str>;
+struct Unavailable(UnavailableRoutes);
 struct Services {
     config: Config,
     store: PgStore,
@@ -69,6 +71,25 @@ impl AppState {
         self
     }
 
+    /// Missing domains are decided at composition time. Protected requests
+    /// still pass through the normal credential and CSRF checks first.
+    pub fn with_unavailable(self, routes: UnavailableRoutes) -> Self {
+        self.with_service(Unavailable(routes))
+    }
+
+    pub(super) fn unavailable(&self, method: &Method, path: &'static str) -> Option<&'static str> {
+        let method = if method == Method::HEAD {
+            Method::GET
+        } else {
+            method.clone()
+        };
+        self.services
+            .get::<Arc<Unavailable>>()?
+            .0
+            .get(&(method, path))
+            .copied()
+    }
+
     pub fn service<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
         self.services.get::<Arc<T>>().cloned().ok_or_else(|| {
             eprintln!(
@@ -77,6 +98,12 @@ impl AppState {
             );
             CoreError::MissingService
         })
+    }
+
+    pub(super) fn protection_log(
+        &self,
+    ) -> Option<&Arc<core_store::domains::identity::protection::ProtectionLog>> {
+        self.services.get()
     }
 
     pub fn store(&self) -> Result<&PgStore> {

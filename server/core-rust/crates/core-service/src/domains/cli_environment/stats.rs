@@ -104,6 +104,7 @@ struct Entry {
 pub struct Client {
     http: reqwest::Client,
     base: String,
+    public_base: String,
     secret: Zeroizing<String>,
     cache: Mutex<VecDeque<Entry>>,
 }
@@ -146,21 +147,22 @@ impl Client {
             return Ok(None);
         }
         let connect = env("NEX_TOKENDANCE_CONNECT_HOST", "TOKENDANCE_CONNECT_HOST");
-        Self::new(&base, secret, &connect).map(Some)
+        let public = env(
+            "NEX_TOKENDANCE_PUBLIC_BASE_URL",
+            "TOKENDANCE_PUBLIC_BASE_URL",
+        );
+        Self::new(&base, secret, &connect)?
+            .with_public_base(&public)
+            .map(Some)
     }
     pub fn new(base: &str, secret: Zeroizing<String>, connect: &str) -> Result<Self> {
-        let url = reqwest::Url::parse(base).map_err(|_| CoreError::Invalid)?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || secret.is_empty()
-        {
+        let url = Self::base_url(base)?;
+        if secret.is_empty() {
             return Err(CoreError::Invalid);
         }
         let mut builder = reqwest::ClientBuilder::new()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(8));
         if !connect.is_empty() {
             let host = url.host_str().ok_or(CoreError::Invalid)?;
@@ -170,13 +172,135 @@ impl Client {
             );
             builder = builder.no_proxy().resolve(host, addr);
         }
+        let base = base.trim_end_matches('/').to_owned();
         Ok(Self {
             http: builder.build().map_err(|_| CoreError::Internal)?,
-            base: base.trim_end_matches('/').into(),
+            public_base: base.clone(),
+            base,
             secret,
             cache: Mutex::new(VecDeque::new()),
         })
     }
+
+    fn base_url(base: &str) -> Result<reqwest::Url> {
+        let url = reqwest::Url::parse(base).map_err(|_| CoreError::Invalid)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(CoreError::Invalid);
+        }
+        Ok(url)
+    }
+
+    pub fn with_public_base(mut self, public: &str) -> Result<Self> {
+        if !public.is_empty() {
+            Self::base_url(public)?;
+            self.public_base = public.trim_end_matches('/').into();
+        }
+        Ok(self)
+    }
+
+    fn signed_request(
+        &self,
+        method: reqwest::Method,
+        uri: &str,
+        subject: &str,
+        display: Option<&str>,
+        body: &str,
+    ) -> reqwest::RequestBuilder {
+        let ts = iso(now_ms());
+        let canonical = format!("{method}\n{uri}\n{ts}\n{subject}\n{}", hash(body));
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.secret.as_bytes());
+        let signature = hmac::sign(&key, canonical.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let mut request = self
+            .http
+            .request(method, format!("{}{uri}", self.base))
+            .header("Accept", "application/json")
+            .header("X-Nex-User-Id", subject)
+            .header("X-Nex-Timestamp", ts)
+            .header("X-Nex-Signature", signature);
+        if let Some(name) = display {
+            let name = name
+                .chars()
+                .filter(|c| (' '..='~').contains(c))
+                .collect::<String>();
+            let name = name.trim().chars().take(80).collect::<String>();
+            if !name.is_empty() {
+                request = request.header("X-Nex-Display-Name", name)
+            }
+        }
+        request
+    }
+
+    /// This grants a new collector session. It never uses the GET cache,
+    /// follows redirects or retries a request after an ambiguous response.
+    pub async fn bootstrap_collector(
+        &self,
+        owner: &core_wire::domains::identity::CollectorOwner,
+        label: &str,
+    ) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            session_token: String,
+            grant_token: String,
+            expires_at: String,
+        }
+        let body = json!({"deviceLabel":label}).to_string();
+        let request = self
+            .signed_request(
+                reqwest::Method::POST,
+                "/api/internal/nex/collector-bootstrap",
+                &owner.subject,
+                owner.display.as_deref(),
+                &body,
+            )
+            .header("content-type", "application/json")
+            .body(body);
+        let mut response = request.send().await.map_err(|_| CoreError::UnknownEffect)?;
+        if !response.status().is_success() {
+            return Err(CoreError::UnknownEffect);
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| CoreError::UnknownEffect)?
+        {
+            if bytes.len() + chunk.len() > 64 * 1024 {
+                return Err(CoreError::UnknownEffect);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| CoreError::UnknownEffect)?;
+        let expiry = OffsetDateTime::parse(
+            &reply.expires_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .map_err(|_| CoreError::UnknownEffect)?;
+        if expiry <= OffsetDateTime::now_utc()
+            || [&reply.session_token, &reply.grant_token]
+                .iter()
+                .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err(CoreError::UnknownEffect);
+        }
+        Ok(json!({
+            "apiBaseUrl": self.public_base,
+            "sessionBearer": reply.session_token,
+            "deviceGrantToken": reply.grant_token,
+            "bindingStatusVersion": 1,
+            "expiresAt": reply.expires_at,
+        }))
+    }
+
     async fn get(&self, wid: Uuid, owner: &Owner, uri: String, day: &str) -> Result<Value> {
         let now = now_ms();
         if let Some(hit) = self
@@ -194,31 +318,13 @@ impl Client {
         {
             return Ok(hit.value.clone());
         }
-        let ts = iso(now);
-        let canonical = format!("GET\n{uri}\n{ts}\n{}\n{}", owner.subject, hash(""));
-        let key = hmac::Key::new(hmac::HMAC_SHA256, self.secret.as_bytes());
-        let signature = hmac::sign(&key, canonical.as_bytes())
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        let mut request = self
-            .http
-            .get(format!("{}{uri}", self.base))
-            .header("Accept", "application/json")
-            .header("X-Nex-User-Id", &owner.subject)
-            .header("X-Nex-Timestamp", ts)
-            .header("X-Nex-Signature", signature);
-        if let Some(name) = &owner.display {
-            let name = name
-                .chars()
-                .filter(|c| (' '..='~').contains(c))
-                .collect::<String>();
-            let name = name.trim().chars().take(80).collect::<String>();
-            if !name.is_empty() {
-                request = request.header("X-Nex-Display-Name", name)
-            }
-        }
+        let request = self.signed_request(
+            reqwest::Method::GET,
+            &uri,
+            &owner.subject,
+            owner.display.as_deref(),
+            "",
+        );
         let mut res = request.send().await.map_err(|_| CoreError::Timeout)?;
         if res.status() == 404 {
             return Err(CoreError::NotFound);
@@ -350,6 +456,49 @@ mod tests {
     use super::*;
     use axum::{Json, Router, http::HeaderMap, routing::get};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn collector_never_retries_or_exposes_a_malformed_grant() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post};
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let endpoint = "/api/internal/nex/collector-bootstrap";
+        let server = Router::new().route(
+            endpoint,
+            post(move |h: HeaderMap| {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(h["x-nex-display-name"], "ASCII");
+                    match n {
+                        0 => (StatusCode::TEMPORARY_REDIRECT, [("location", "/api/internal/nex/collector-bootstrap")]).into_response(),
+                        1 => (StatusCode::BAD_GATEWAY,"private diagnostic").into_response(),
+                        2 => Json(json!({"sessionToken":"sample","grantToken":"sample","expiresAt":"2000-01-01T00:00:00Z"})).into_response(),
+                        3 => Json(json!({"sessionToken":"sample","expiresAt":"2099-01-01T00:00:00Z"})).into_response(),
+                        _ => "x".repeat(65537).into_response(),
+                    }
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://local.invalid:{}",
+            socket.local_addr().unwrap().port()
+        );
+        let task = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+        let client = Client::new(&base, Zeroizing::new("fixture".into()), "127.0.0.1").unwrap();
+        let owner = core_wire::domains::identity::CollectorOwner {
+            subject: "fixture".into(),
+            display: Some(" 用户 ASCII ".into()),
+        };
+        for expected in 1..=5 {
+            assert_eq!(
+                client.bootstrap_collector(&owner, "fixture").await.err(),
+                Some(CoreError::UnknownEffect)
+            );
+            assert_eq!(count.load(Ordering::SeqCst), expected);
+        }
+        task.abort();
+    }
+
     #[tokio::test]
     async fn signed_loopback_cache_is_scoped_by_workspace_and_day() {
         let count = Arc::new(AtomicUsize::new(0));

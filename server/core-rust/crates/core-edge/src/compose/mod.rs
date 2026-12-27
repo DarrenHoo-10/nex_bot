@@ -1,0 +1,362 @@
+//! Public G and return-only G use different verifiers and one PG lease.
+mod bridge;
+mod speech;
+use crate::{
+    domains::{
+        identity::{
+            self, Backend, Bindings, Endpoint, Gateway, Network, ProtectionLog, ProviderClient,
+        },
+        public_assets::{Assets, Downloads},
+    },
+    http,
+};
+use core_domain::domains::identity::Key;
+use core_domain::{CoreError, Result, domains::identity::Vault, ports::Call};
+use core_service::compose::{admission, workspace_routes};
+use core_store::postgres::{Permit, PgStore};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub wid: Uuid,
+    pub cut_id: Uuid,
+    pub cut_epoch: u64,
+    pub core_id: String,
+    pub primary: Uuid,
+    pub workspace_epoch: u64,
+    pub legacy: HashSet<Uuid>,
+    pub workspace: SocketAddr,
+    pub node: SocketAddr,
+    #[cfg(unix)]
+    pub workspace_socket: Option<PathBuf>,
+    #[cfg(unix)]
+    pub node_socket: Option<PathBuf>,
+    pub issuer: SocketAddr,
+    pub origin: String,
+    pub ui: Option<PathBuf>,
+    pub protection: PathBuf,
+    pub g_to_w: PathBuf,
+    pub w_to_g: PathBuf,
+    pub g_to_n: PathBuf,
+    pub bridge: PathBuf,
+    pub index: PathBuf,
+    pub root: PathBuf,
+}
+pub struct Application {
+    pub public: http::AppState,
+    pub internal: http::AppState,
+}
+impl Application {
+    #[cfg(test)]
+    async fn serve(self, public: TcpListener, internal: TcpListener) -> io::Result<()> {
+        if !admission::endpoint(public.local_addr()?)
+            || !admission::endpoint(internal.local_addr()?)
+        {
+            return Err(io::Error::other("local composition requires loopback"));
+        }
+        self.serve_bound(public, internal).await
+    }
+
+    async fn bind(self, public: SocketAddr, internal: SocketAddr) -> io::Result<()> {
+        let public = TcpListener::bind(public).await?;
+        #[cfg(unix)]
+        if std::env::var_os("CORE_EDGE_INTERNAL_SOCKET").is_some() {
+            let (listener, _socket) =
+                http::private_socket::bind("CORE_EDGE_INTERNAL_SOCKET").await?;
+            return self.serve_bound(public, listener).await;
+        }
+        self.serve_bound(public, TcpListener::bind(internal).await?)
+            .await
+    }
+
+    async fn serve_bound<L>(self, public: TcpListener, internal: L) -> io::Result<()>
+    where
+        L: axum::serve::Listener,
+        L::Addr: std::fmt::Debug,
+    {
+        let shutdown = self.public.shutdown.clone();
+        let server = serve_pair(
+            shutdown.clone(),
+            http::serve_tcp(public, crate::router(self.public.clone()), shutdown.clone()),
+            http::serve(internal, crate::internal_router(self.internal), shutdown),
+        );
+        http::supervise_with(&self.public, &[identity::JOBS], server).await
+    }
+}
+
+#[cfg(test)]
+async fn assemble(store: PgStore, c: Settings, shutdown: CancellationToken) -> Result<Application> {
+    use core_store::Store;
+    let call = Call {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancel: shutdown.child_token(),
+    };
+    let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
+    if store.read(&job).await?.provider().await?.base != format!("http://{}", c.issuer) {
+        return Err(CoreError::Invalid);
+    }
+    compose(store, c, shutdown).await
+}
+
+async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Result<Application> {
+    if c.wid.is_nil()
+        || c.cut_id.is_nil()
+        || !admission::origin(&c.origin)
+        || !admission::endpoint(c.issuer)
+        || c.cut_epoch == 0
+        || c.workspace_epoch == 0
+        || !admission::endpoint(c.workspace)
+        || !admission::endpoint(c.node)
+        || c.workspace == c.node
+        || c.issuer == c.workspace
+        || c.issuer == c.node
+    {
+        return Err(CoreError::Invalid);
+    }
+    let mut keys = vec![];
+    for path in [&c.g_to_w, &c.w_to_g, &c.g_to_n, &c.bridge, &c.index] {
+        let (key, _) = admission::key(path)?;
+        if keys.iter().any(|other| key.same_as(other)) {
+            return Err(CoreError::Invalid);
+        }
+        keys.push(key);
+    }
+    let (master, root) = admission::key(&c.root)?;
+    if keys.iter().any(|key| key.same_as(&master)) {
+        return Err(CoreError::Invalid);
+    }
+    let vault = Vault::new(&*root, None)?;
+    let workspace = Endpoint::Loopback(c.workspace);
+    let node = Endpoint::Loopback(c.node);
+    #[cfg(unix)]
+    let workspace = c.workspace_socket.map_or(workspace, Endpoint::Unix);
+    #[cfg(unix)]
+    let node = c.node_socket.map_or(node, Endpoint::Unix);
+    #[cfg(unix)]
+    if matches!((&workspace,&node),(Endpoint::Unix(w),Endpoint::Unix(n)) if w==n) {
+        return Err(CoreError::Invalid);
+    }
+    let network = Network::new(
+        c.primary,
+        c.workspace_epoch,
+        c.legacy,
+        Backend::new(workspace.clone(), keys[0].clone(), 64)?,
+        Backend::new(node, keys[2].clone(), 64)?,
+        keys[1].clone(),
+        &workspace_routes(),
+    )?;
+    let legacy = Arc::new(network.accounts());
+    let link = Arc::new(bridge::Bridge::new(
+        workspace.clone(),
+        keys[3].clone(),
+        c.primary,
+        c.workspace_epoch,
+    )?);
+    let call = Call {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancel: shutdown.child_token(),
+    };
+    let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
+    let events = Arc::new(network.changes(Arc::new(bridge::Control)));
+    let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
+    let gateway = Arc::new(Gateway::new(
+        store,
+        job,
+        network,
+        ProviderClient::loopback(c.issuer)?,
+        vault,
+        (&c.core_id, &c.origin),
+        Bindings {
+            legacy,
+            protection: protection.clone(),
+            index_key: keys[4].clone(),
+            devices: link,
+            events,
+        },
+    )?);
+    let speech = speech::gate(
+        &c.origin,
+        workspace,
+        keys[0].clone(),
+        c.primary,
+        c.workspace_epoch,
+        gateway.clone(),
+    )?;
+    let (public, internal) = gateway.install(shutdown);
+    let assets = Assets::new(
+        c.ui.as_deref(),
+        &c.origin,
+        false,
+        true,
+        Downloads::new(None)?,
+    )?;
+    use axum::http::Method;
+    let disabled = HashMap::from([
+        (
+            (Method::GET, "/api/feishu/accounts"),
+            "D19 Feishu directory",
+        ),
+        ((Method::GET, "/api/client/downloads"), "D01 release mirror"),
+        ((Method::GET, "/api/client/update"), "D01 release mirror"),
+        (
+            (Method::GET, "/api/client/installer/{platform}/{file}"),
+            "D01 release mirror",
+        ),
+    ]);
+    eprintln!("G unavailable: D01 downloads / D03 APNs / D04 client list / D18 D20 D21");
+    Ok(Application {
+        public: public
+            .with_service(protection)
+            .with_service(assets)
+            .with_service(speech)
+            .with_unavailable(disabled),
+        internal,
+    })
+}
+pub async fn start() -> io::Result<()> {
+    let invalid = || io::Error::other("invalid edge startup configuration");
+    let file = std::env::var_os("CORE_EDGE_CONFIG").ok_or_else(invalid)?;
+    let c: Settings = serde_json::from_slice(&std::fs::read(file)?).map_err(|_| invalid())?;
+    let public = http::listen_addr("CORE_EDGE_ADDR", 8800)?;
+    let internal = http::listen_addr("CORE_EDGE_INTERNAL_ADDR", 8802)?;
+    let endpoints = [public, internal, c.workspace, c.node, c.issuer];
+    if !endpoints.iter().copied().all(admission::endpoint)
+        || endpoints.into_iter().collect::<HashSet<_>>().len() != endpoints.len()
+        || !admission::origin(&c.origin)
+    {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    admission::private_address(
+        "CORE_EDGE_INTERNAL_SOCKET",
+        &[c.workspace_socket.as_deref(), c.node_socket.as_deref()],
+    )
+    .map_err(|_| invalid())?;
+    let permit = Permit {
+        wid: c.wid,
+        cut_id: c.cut_id,
+        cut_epoch: c.cut_epoch,
+        revoked: CancellationToken::new(),
+    };
+    let store = admission::connect(
+        "CORE_EDGE_TEST_DATABASE_URL",
+        permit,
+        admission::Process::Edge(c.issuer),
+    )
+    .await
+    .map_err(|_| invalid())?;
+    let app = compose(store, c, CancellationToken::new())
+        .await
+        .map_err(|_| invalid())?;
+    app.bind(public, internal).await
+}
+
+async fn serve_pair(
+    shutdown: CancellationToken,
+    public: impl Future<Output = std::io::Result<()>>,
+    private: impl Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    // Even an error before a listener enters graceful shutdown must wake its
+    // peer. Keep polling both futures until both have drained.
+    let (a, b) = tokio::join!(
+        async {
+            let result = public.await;
+            shutdown.cancel();
+            result
+        },
+        async {
+            let result = private.await;
+            shutdown.cancel();
+            result
+        },
+    );
+    a.and(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_and_workspace_templates_are_complete() {
+        let paths = core_service::compose::workspace_paths();
+        let routes = workspace_routes();
+        let mut matcher = matchit::Router::new();
+        for path in &paths {
+            matcher.insert(*path, *path).unwrap();
+        }
+        for route in core_service::domains::REGISTRY
+            .iter()
+            .flat_map(|r| r.iter())
+        {
+            let path = route.path();
+            if !path.starts_with("/internal/") {
+                assert!(
+                    routes.iter().any(|&(_, template)| template == path),
+                    "no proxy method for {path}"
+                );
+            }
+            let example = path
+                .split('/')
+                .map(|part| {
+                    if part.starts_with('{') {
+                        "fixture"
+                    } else {
+                        part
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            assert_eq!(*matcher.at(&example).unwrap().value, path);
+        }
+        let mut all: HashSet<_> = paths.into_iter().collect();
+        all.extend(
+            crate::domains::REGISTRY
+                .iter()
+                .flat_map(|r| r.iter().map(http::Route::path)),
+        );
+        let omitted: Vec<_> = core_service::compose::LEGACY
+            .lines()
+            .filter(|l| l.starts_with('/'))
+            .filter_map(|l| l.split_once(' '))
+            .map(|(path, _)| path)
+            .filter(|path| !all.contains(path))
+            .collect();
+        assert!(omitted.is_empty(), "unregistered legacy paths: {omitted:?}");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn listener_error_waits_for_peer_in_both_directions() {
+        for public_fails in [false, true] {
+            let shutdown = CancellationToken::new();
+            let start = tokio::time::Instant::now();
+            let fail = async { Err(std::io::Error::other("listener failed")) };
+            let peer = async {
+                shutdown.cancelled().await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                Ok(())
+            };
+            let result = if public_fails {
+                serve_pair(shutdown.clone(), fail, peer).await
+            } else {
+                serve_pair(shutdown.clone(), peer, fail).await
+            };
+            assert!(result.is_err());
+            assert_eq!(start.elapsed().as_secs(), 3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod integration;

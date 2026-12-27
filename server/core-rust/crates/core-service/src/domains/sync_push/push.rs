@@ -1,6 +1,6 @@
 use super::*;
 use crate::http::BoundedBody;
-use axum::http::{HeaderMap, Uri};
+use axum::http::Uri;
 use core_domain::access::WriteFence;
 use core_store::domains::sync_push::{PushBindingResult, PushResult};
 use core_store::postgres::Outcome;
@@ -14,18 +14,16 @@ pub(super) async fn register(
     Required(fence): Required<WriteFence>,
     Required(call): Required<Call>,
     uri: Uri,
-    headers: HeaderMap,
     body: BoundedBody,
 ) -> Result<Response, ApiError> {
     let id = session(&ctx)?;
+    // Only D02's verified G proof can attest the client credential.
+    if !ctx.capabilities().contains("native-bearer") {
+        return Err(error(403, "仅限本人登录的客户端").into());
+    }
     let sync = app.service::<Sync>()?;
     let client = sync.access.verify(&ctx, "", "", &call).await?;
-    if !client.owner
-        || client.device_id.is_none()
-        || !headers
-            .get("authorization")
-            .is_some_and(|s| s.as_bytes().starts_with(b"Bearer "))
-    {
+    if !client.owner || client.device_id.is_none() {
         return Err(error(403, "仅限本人登录的客户端").into());
     }
     let Some((push, topic)) = sync
@@ -109,13 +107,14 @@ async fn preflight(
         version: p.version,
         hashes: vec![p.digest.clone()],
     };
+    if !push.directory.current(&binding, call).await? {
+        return Ok(Preflight::Transferred);
+    }
+    // Payload preparation may consume the per-session sound window.
     let payload = push
         .provider
         .prepare(wid, p, address.as_ref().map(|a| a.session.as_str()), call)
         .await?;
-    if !push.directory.current(&binding, call).await? {
-        return Ok(Preflight::Transferred);
-    }
     let Some(payload) = payload else {
         return Ok(Preflight::Skip);
     };

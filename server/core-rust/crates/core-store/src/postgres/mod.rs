@@ -170,6 +170,17 @@ impl PgStore {
         })
     }
 
+    pub(crate) fn check_log_writer(&self, cut: Uuid, wid: Uuid, edge: bool) -> Result<()> {
+        if self.generation.get().is_none()
+            || self.permit.revoked.is_cancelled()
+            || self.permit.cut_id != cut
+            || self.permit.wid != wid
+            || self.edge != edge
+        {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
     pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
     }

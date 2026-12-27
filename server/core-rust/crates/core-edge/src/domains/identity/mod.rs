@@ -22,6 +22,16 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 mod auth;
+
+/// Compare the original wire bytes before an authenticated private handler
+/// reads or modifies the global registry.
+pub(crate) fn check_service_body(ctx: &WorkspaceContext, raw: &[u8]) -> Result<()> {
+    if !ctx.capabilities().contains(&hex(&sha(raw))) {
+        return Err(CoreError::Forbidden);
+    }
+    Ok(())
+}
+
 mod resolution;
 pub use resolution::{DeletionChecks, DeletionReceipt, DeletionVerifier};
 mod directory;
@@ -395,6 +405,12 @@ pub const PROXY_ROUTES: &[Route] = &[
 ];
 pub const INTERNAL_ROUTES: &[Route] = &[
     Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only(),
+    Route::new(
+        core_wire::domains::identity::COLLECTOR_OWNER,
+        Timeout::Normal,
+        || post(auth::collector_owner),
+    )
+    .authenticate_only(),
     Route::new(DIRECTORY, Timeout::Normal, || post(directory::command)).authenticate_only(),
 ];
 pub const PUBLIC_SECURITY: Option<crate::PublicSecurity> = Some(security::layer);

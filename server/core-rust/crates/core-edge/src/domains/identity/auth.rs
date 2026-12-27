@@ -5,7 +5,7 @@ use core_domain::{
     ports::{Authorize, CredentialKind, CredentialRef, Directory},
 };
 use core_wire::{
-    domains::identity::{CHECK, ENVELOPE, SIGNATURE},
+    domains::identity::{CHECK, COLLECTOR_OWNER, CollectorOwner, ENVELOPE, SIGNATURE},
     internal::{RouteTarget, Target},
     public::RouteId,
 };
@@ -226,6 +226,7 @@ struct Local<'a> {
     epoch: u64,
     principal: Principal,
     session: Option<Session>,
+    capabilities: BTreeSet<String>,
 }
 impl GrantVerifier for Local<'_> {
     async fn verify(&self, v: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -234,7 +235,7 @@ impl GrantVerifier for Local<'_> {
         Ok(v.grant(
             self.scope,
             self.principal.clone(),
-            BTreeSet::new(),
+            self.capabilities.clone(),
             self.epoch,
             self.session.clone(),
         ))
@@ -246,6 +247,7 @@ pub(super) async fn local(
     id: Uuid,
     principal: Principal,
     session: Option<Session>,
+    capabilities: BTreeSet<String>,
     call: &Call,
 ) -> Result<WorkspaceContext> {
     let scope = RouteTarget {
@@ -267,6 +269,7 @@ pub(super) async fn local(
         epoch,
         principal,
         session,
+        capabilities,
     }
     .check(p.signed(), "LOCAL", RouteId("/local"), call)
     .await
@@ -278,6 +281,7 @@ pub async fn job_context(wid: Uuid, epoch: u64, call: &Call) -> Result<Workspace
         Uuid::new_v4(),
         Principal::Job("identity".into()),
         None,
+        BTreeSet::new(),
         call,
     )
     .await
@@ -332,12 +336,39 @@ impl http::RequestAuth for PublicAuth {
                 id,
                 Principal::User(owner.into()),
                 Some(resolved.session().clone()),
+                BTreeSet::new(),
                 call,
             )
             .await
         })
     }
 }
+// Only the service endpoints below execute under G's database scope.
+// The two existing D02 endpoints use the verified peer scope directly.
+fn edge_service(path: &str) -> Result<Option<&'static str>> {
+    use crate::domains::{sync_push, wecom};
+    match path {
+        CHECK | DIRECTORY => Ok(None),
+        sync_push::BIND | sync_push::CHECK => Ok(Some("push")),
+        wecom::REGISTRY => Ok(Some("wecom")),
+        COLLECTOR_OWNER => Ok(Some("collector")),
+        _ => Err(CoreError::Busy),
+    }
+}
+
+fn body_digest<'a>(tag: Option<&'a str>, expected: &str) -> Result<&'a str> {
+    let (role, digest) = tag.and_then(|s| s.split_once('~')).ok_or(CoreError::Busy)?;
+    if role != expected
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(CoreError::Busy);
+    }
+    Ok(digest)
+}
+
 pub struct InternalAuth(pub Arc<Gateway>);
 impl http::RequestAuth for InternalAuth {
     fn authorize<'a>(
@@ -348,7 +379,8 @@ impl http::RequestAuth for InternalAuth {
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
         Box::pin(async move {
             let h = &p.headers;
-            if !matches!(route.0, CHECK | DIRECTORY)
+            let service = edge_service(route.0)?;
+            if p.method != axum::http::Method::POST
                 || p.uri.path_and_query().is_none_or(|v| v.as_str() != route.0)
                 || h.contains_key("authorization")
                 || h.contains_key("cookie")
@@ -367,9 +399,26 @@ impl http::RequestAuth for InternalAuth {
                 Ok(s)
             };
             let proof = Proof::decode(one(ENVELOPE)?, one(SIGNATURE)?)?;
-            self.check(proof.signed(), p.method.as_str(), route, call)
+            let peer = self
+                .check(proof.signed(), p.method.as_str(), route, call)
                 .await
-                .map_err(private_failure)
+                .map_err(private_failure)?;
+            if service.is_none() {
+                return Ok(peer);
+            }
+            // The envelope proves W's identity and epoch. The control tables
+            // belong to G, whose own permit can have a different epoch.
+            let edge = &self.0.ctx;
+            local(
+                edge.wid(),
+                edge.cut_epoch(),
+                peer.request_id(),
+                peer.principal().clone(),
+                None,
+                peer.capabilities().clone(),
+                call,
+            )
+            .await
         })
     }
 }
@@ -378,18 +427,16 @@ impl GrantVerifier for InternalAuth {
         let g = &self.0;
         let e = v.envelope;
         let dest = g.network.main();
-        let directory = e.route == format!("POST {DIRECTORY}");
-        g.network.return_key.verify(
-            v.signed,
-            e,
-            dest,
-            g.network.epoch,
-            if directory { DIRECTORY } else { CHECK },
-        )?;
+        let path = e.route.strip_prefix("POST ").ok_or(CoreError::Busy)?;
+        let service = edge_service(path)?;
+        g.network
+            .return_key
+            .verify(v.signed, e, dest, g.network.epoch, path)?;
         let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
+        let tag = salt.split_once('~').map(|(_, t)| t);
         let mut caps = BTreeSet::new();
         if let Some(scope) = finance_scope(salt)? {
-            if directory {
+            if path != CHECK {
                 return Err(CoreError::Forbidden);
             }
             let session = Session {
@@ -412,17 +459,30 @@ impl GrantVerifier for InternalAuth {
                 Some(session),
             ));
         }
-        if directory {
-            let (_, body) = salt.split_once("~directory~").ok_or(CoreError::Busy)?;
-            if body.len() != 64 {
+        if let Some(role) = service {
+            if e.session_id.is_some() {
                 return Err(CoreError::Busy);
             }
-            caps.insert(body.to_owned());
+            caps.insert(body_digest(tag, role)?.to_owned());
+        } else if path == DIRECTORY {
+            caps.insert(body_digest(tag, "directory")?.to_owned());
+        } else if e.session_id.is_some() && !matches!(tag, None | Some("native")) {
+            return Err(CoreError::Busy);
         }
         if e.session_id.is_none() {
-            let principal = if directory {
+            let principal = if let Some(role) = service {
+                // Consuming a nonce must never implicitly activate a cold
+                // edge for a read-only push check or registry lookup.
+                drop(g.read().await?);
+                let peer = format!("{role}:{}", dest.wid);
+                if role == "push" {
+                    caps.insert(peer.clone());
+                }
+                Principal::Callback(peer)
+            } else if path == DIRECTORY {
                 Principal::Job("identity.directory".into())
-            } else if let Some((_, body)) = salt.split_once("~changes~") {
+            } else if tag.is_some_and(|t| t.starts_with("changes~")) {
+                let body = body_digest(tag, "changes")?;
                 Principal::Callback(format!("identity.changes:{body}"))
             } else {
                 g.resource_principal(&e.nonce).await?
@@ -464,6 +524,34 @@ impl GrantVerifier for InternalAuth {
         ))
     }
 }
+pub(super) async fn collector_owner(
+    State(state): State<http::AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    input: http::LegacyJson<Value>,
+) -> ResultResponse {
+    check_service_body(&ctx, &input.raw)?;
+    let g = state.service::<Arc<Gateway>>()?;
+    let primary = g.network.main().wid;
+    if ctx.principal() != &Principal::Callback(format!("collector:{primary}"))
+        || input.value != json!({"target":primary})
+    {
+        return Err(CoreError::Forbidden.into());
+    }
+    // The identity rows belong to G. Never use the W wid as a G SQL scope.
+    let binding = state.store()?.read(&ctx).await?.cli_stats_binding().await?;
+    let owner = match binding {
+        Some(b) if b.wid == ctx.wid() && b.workspace == "personal" && b.user == "local-owner" => {
+            Some(CollectorOwner {
+                subject: b.subject,
+                display: b.display,
+            })
+        }
+        Some(_) => return Err(CoreError::Forbidden.into()),
+        None => None,
+    };
+    Ok(reply(200, json!({"owner":owner})))
+}
+
 pub(super) async fn check(
     axum::extract::State(app): axum::extract::State<http::AppState>,
     http::Required(ctx): http::Required<WorkspaceContext>,

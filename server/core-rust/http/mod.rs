@@ -28,7 +28,7 @@ pub mod private_socket;
 pub use extract::{BoundedBody, LegacyJson, LegacyPath, LegacyQuery, Required, VaultJson};
 mod state;
 mod streams;
-pub use state::{AppState, Config, RequestAuth};
+pub use state::{AppState, Config, RequestAuth, UnavailableRoutes};
 use streams::Drain;
 pub use streams::{StreamContext, websocket};
 
@@ -89,6 +89,9 @@ impl Route {
             csrf: None,
             render: errors::api,
         }
+    }
+    pub const fn path(&self) -> &'static str {
+        self.path
     }
     pub const fn body_limit(mut self, bytes: usize) -> Self {
         self.limit = bytes;
@@ -177,13 +180,52 @@ pub fn router(registry: &[&[Route]], state: AppState) -> Router {
     )
 }
 
+fn bounded_methods(route: Route, state: &AppState) -> MethodRouter<AppState> {
+    (route.methods)().layer(middleware::from_fn_with_state(
+        (route, state.clone()),
+        bounded,
+    ))
+}
+
 pub(crate) fn routes(registry: &[&[Route]], state: &AppState) -> Router {
+    let entries = registry.iter().flat_map(|routes| routes.iter().copied());
+    // Axum resolves a static path before it tests the method. W also allows
+    // an action name to be a real resource ID. Only a method miss may fall
+    // through, never a handler's rejection or 404.
+    let mut items = std::collections::HashMap::new();
+    if crate::OWNER == jobs::Owner::Workspace {
+        for route in entries.clone() {
+            if let Some((prefix, segment)) = route.path.rsplit_once('/')
+                && !prefix.contains('{')
+                && segment.starts_with('{')
+                && !segment.starts_with("{*")
+                && segment.ends_with('}')
+            {
+                items.insert(prefix, route);
+            }
+        }
+    }
     let mut app = Router::new();
-    for &route in registry.iter().flat_map(|routes| routes.iter()) {
-        let methods = (route.methods)().layer(middleware::from_fn_with_state(
-            (route, state.clone()),
-            bounded,
-        ));
+    for route in entries {
+        let mut methods = bounded_methods(route, state);
+        if !route.path.contains('{')
+            && let Some((prefix, _)) = route.path.rsplit_once('/')
+            && let Some(&item) = items.get(prefix)
+        {
+            let fallback = Router::new()
+                .route(item.path, bounded_methods(item, state))
+                .method_not_allowed_fallback(missing)
+                .with_state(state.clone());
+            // This is a fresh match on the original URI, not a nested path.
+            // Keep the query, signed headers, request ID and untouched body.
+            let retry = axum::routing::any_service::<_, ()>(fallback).layer(
+                middleware::map_request(|mut req: Request| async move {
+                    req.extensions_mut().remove::<axum::extract::MatchedPath>();
+                    req
+                }),
+            );
+            methods = methods.fallback_service(retry);
+        }
         app = app.route(route.path, methods);
     }
     app.with_state(state.clone())
@@ -294,6 +336,15 @@ async fn dispatch(
             });
         }
     }
+    if let Some(domain) = state.unavailable(&parts.method, route.path) {
+        // Route-specific renderers (e.g. GitHub hooks) can collapse
+        // unrelated failures to 400. Missing dependencies always use 503.
+        return Ok(errors::api(CoreError::Legacy {
+            status: 503,
+            message: format!("{domain} 服务不可用").into(),
+            code: Some("domain_unavailable"),
+        }));
+    }
     if let Some(ctx) = context {
         if matches!(route.access, Access::Write)
             || (matches!(route.access, Access::Protected)
@@ -364,11 +415,36 @@ where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Debug,
 {
-    let (sender, mut drain) = tokio::sync::mpsc::channel(1);
+    let (sender, drain) = tokio::sync::mpsc::channel(1);
     let router = router.layer(axum::Extension(Drain { _sender: sender }));
     let server = axum::serve(listener, router.into_make_service())
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();
+    drain_server(server, drain, shutdown).await
+}
+
+/// G needs the real peer before it can trust any proxy header.
+pub async fn serve_tcp(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let (sender, drain) = tokio::sync::mpsc::channel(1);
+    let router = router.layer(axum::Extension(Drain { _sender: sender }));
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+    .into_future();
+    drain_server(server, drain, shutdown).await
+}
+
+async fn drain_server(
+    server: impl Future<Output = io::Result<()>>,
+    mut drain: tokio::sync::mpsc::Receiver<()>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
     tokio::pin!(server);
     let completed = tokio::select! {
         result = &mut server => Some(result),

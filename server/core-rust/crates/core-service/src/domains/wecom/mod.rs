@@ -96,11 +96,11 @@ async fn change(
     let prev = if new {
         Value::Null
     } else {
-        db.read(&ctx).await?.wecom_app(&id).await?
+        db.read(&ctx)
+            .await?
+            .wecom_app_at_version(&id, &d["version"])
+            .await?
     };
-    if !new && prev["version"] != d["version"] {
-        return Err(invalid(STALE).into());
-    }
     let account = text(
         if new {
             &d["wecomBotId"]

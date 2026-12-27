@@ -242,6 +242,9 @@ fn strip(h: &mut HeaderMap) {
         "transfer-encoding",
         "upgrade",
         "x-request-id",
+        "native-bearer",
+        "x-native-bearer",
+        "x-nexbot-native-bearer",
     ] {
         h.remove(n);
     }
@@ -497,6 +500,20 @@ impl Network {
         {
             let (salt, uri) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
             env.nonce = format!("{salt}~native.{uri}");
+        } else if target.target == Target::Workspace
+            && parts.method == "POST"
+            && matches!(
+                path,
+                "/api/client/push/register" | "/api/client/push/unregister"
+            )
+        {
+            // Even a disabled delivery service requires a native login.
+            // Reject browser sessions before the W availability check.
+            return Err(CoreError::Legacy {
+                status: 403,
+                message: "仅限本人登录的客户端".into(),
+                code: None,
+            });
         }
         let (raw, sig) = backend.key.sign(&env)?.encode();
         let mut out = Request::builder()

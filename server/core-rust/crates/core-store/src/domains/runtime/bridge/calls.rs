@@ -92,6 +92,61 @@ async fn device_attempt(tx: &mut PgWrite, id: &str) -> Result<Attempt> {
 }
 impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
     fn task_label<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, String> {
+        devices::Runtime::task_label(&DeviceRecovery, tx, id)
+    }
+    fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, devices::Operation> {
+        Box::pin(async move {
+            tx.lock_workflow().await?;
+            let epoch = number(tx.fence().epoch())?;
+            self.device_operation(tx, id, Some(epoch)).await
+        })
+    }
+    fn settle<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        proof: &'a devices::ReceiptProof<'a>,
+        masked: devices::MaskedResult<'a>,
+    ) -> Pending<'a, devices::Settled> {
+        devices::Runtime::settle(&DeviceRecovery, tx, proof, masked)
+    }
+    fn reviewed<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        review: &'a devices::ReceiptReview,
+        decision: devices::Resolution,
+    ) -> Pending<'a, ()> {
+        devices::Runtime::reviewed(&DeviceRecovery, tx, review, decision)
+    }
+    fn unknown<'a>(&'a self, tx: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
+        devices::Runtime::unknown(&DeviceRecovery, tx, ids)
+    }
+    fn retired<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        proof: &'a devices::ReceiptProof<'a>,
+    ) -> Pending<'a, bool> {
+        devices::Runtime::retired(&DeviceRecovery, tx, proof)
+    }
+}
+
+/// Replay and settle only previously recorded dispatches. This port cannot
+/// authorize new commands or manufacture missing original dispatch proofs.
+pub struct DeviceRecovery;
+
+// An interrupted call has no body. Actual receipts go through D04 masks and
+// settlement::settle. Never let this path store an unmasked response.
+impl ToolResultMask<PgWrite> for DeviceRecovery {
+    fn mask_result<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a mut ToolResult,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+}
+impl devices::Runtime<PgWrite> for DeviceRecovery {
+    fn task_label<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, String> {
         Box::pin(async move {
             let row: Option<(String,)> = get!(
                 tx,
@@ -104,12 +159,8 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
             ))
         })
     }
-    fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, devices::Operation> {
-        Box::pin(async move {
-            tx.lock_workflow().await?;
-            let epoch = number(tx.fence().epoch())?;
-            self.device_operation(tx, id, Some(epoch)).await
-        })
+    fn prepare<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, devices::Operation> {
+        Box::pin(async { Err(CoreError::MissingService) })
     }
     fn settle<'a>(
         &'a self,
@@ -139,7 +190,7 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
                 if live {
                     let op = tx.operation(id).await?;
                     let attempt = device_attempt(tx, id).await?;
-                    tx.settle_tool_effect(&attempt, &op, Dispatch::Unknown, &*self.ports)
+                    tx.record_tool(&attempt, &op, &Dispatch::Unknown, self)
                         .await?;
                 }
             }

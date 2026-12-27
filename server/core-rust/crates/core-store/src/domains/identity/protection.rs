@@ -9,7 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as Lock},
+    sync::{Arc, Mutex as Lock, OnceLock},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -246,6 +246,11 @@ pub struct ProtectionLog {
     workspace: Option<Uuid>,
     wid: Uuid,
     read_only: bool,
+    directory: Option<PathBuf>,
+    opened: Arc<OnceLock<Opened>>,
+}
+#[derive(Clone)]
+struct Opened {
     tail: Tail,
     state: Arc<Lock<State>>,
     journal: Arc<Lock<Journal>>,
@@ -278,7 +283,45 @@ impl ProtectionLog {
         Self::open_scoped(dir, cut, edge_wid, None, false)
     }
     pub fn tail(&self) -> Tail {
-        self.tail
+        self.opened
+            .get()
+            .map_or(Tail::Incomplete(0), |data| data.tail)
+    }
+    /// Construct the shared handle without opening or repairing a file.
+    /// Every clone fails closed until the listener owner activates it.
+    pub fn pending(dir: &Path, cut: Uuid, wid: Uuid, edge: bool) -> Result<Self> {
+        if cut.is_nil() || wid.is_nil() || !dir.is_absolute() {
+            return Err(CoreError::Invalid);
+        }
+        Ok(Self {
+            cut,
+            wid,
+            workspace: (!edge).then_some(wid),
+            read_only: false,
+            directory: Some(dir.to_owned()),
+            opened: Arc::default(),
+        })
+    }
+    fn ready(&self) -> Result<&Opened> {
+        self.opened.get().ok_or(CoreError::Busy)
+    }
+    pub async fn activate(&self, store: &crate::postgres::PgStore) -> Result<()> {
+        let Some(dir) = self.directory.clone() else {
+            return Ok(());
+        };
+        let (cut, wid, workspace) = (self.cut, self.wid, self.workspace);
+        store.check_log_writer(cut, wid, workspace.is_none())?;
+        if self.opened.get().is_some() {
+            return Ok(());
+        }
+        let log =
+            tokio::task::spawn_blocking(move || Self::open_scoped(&dir, cut, wid, workspace, true))
+                .await
+                .map_err(|_| CoreError::Internal)??;
+        store.check_log_writer(cut, wid, workspace.is_none())?;
+        self.opened
+            .set(log.ready()?.clone())
+            .map_err(|_| CoreError::Conflict)
     }
     fn open_scoped(
         dir: &Path,
@@ -373,12 +416,15 @@ impl ProtectionLog {
             cut,
             wid,
             read_only: !create,
-            tail,
             workspace,
-            state: Arc::new(Lock::new(state)),
-            journal: Arc::new(Lock::new(Journal {
-                file: Some(file),
-                ..Default::default()
+            directory: None,
+            opened: Arc::new(OnceLock::from(Opened {
+                tail,
+                state: Arc::new(Lock::new(state)),
+                journal: Arc::new(Lock::new(Journal {
+                    file: Some(file),
+                    ..Default::default()
+                })),
             })),
         })
     }
@@ -388,15 +434,18 @@ impl ProtectionLog {
             cut,
             wid,
             read_only: false,
-            tail: Tail::Complete,
             workspace: None,
-            state: Default::default(),
-            journal: Default::default(),
+            directory: None,
+            opened: Arc::new(OnceLock::from(Opened {
+                tail: Tail::Complete,
+                state: Default::default(),
+                journal: Default::default(),
+            })),
         }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_once(&self) {
-        self.journal.lock().unwrap().fail_next = true;
+        self.ready().unwrap().journal.lock().unwrap().fail_next = true;
     }
     pub fn cut_id(&self) -> Uuid {
         self.cut
@@ -413,7 +462,7 @@ impl ProtectionLog {
         if wid.is_nil() || !valid_id(operation_id) {
             return Err(CoreError::Invalid);
         }
-        let state = self.state.lock().map_err(|_| CoreError::Busy)?;
+        let state = self.ready()?.state.lock().map_err(|_| CoreError::Busy)?;
         Ok(state
             .operations
             .get(&(wid, operation_id.to_owned()))
@@ -422,6 +471,7 @@ impl ProtectionLog {
     }
     pub fn check(&self, object: &str) -> Result<()> {
         if self
+            .ready()?
             .state
             .lock()
             .map_err(|_| CoreError::Busy)?
@@ -437,7 +487,8 @@ impl ProtectionLog {
         Ok(())
     }
     pub fn confirm_replacement(&self, digest: &str) -> Result<()> {
-        self.state
+        self.ready()?
+            .state
             .lock()
             .map_err(|_| CoreError::Busy)?
             .denied
@@ -445,6 +496,7 @@ impl ProtectionLog {
         Ok(())
     }
     fn records(&self, wid: Uuid, operation: &str, changes: Vec<Protection>) -> Result<Vec<Record>> {
+        self.ready()?;
         if self.read_only || self.wid != wid || !valid_id(operation) {
             return Err(CoreError::Invalid);
         }
@@ -474,8 +526,8 @@ impl ProtectionLog {
         if records.is_empty() {
             return Ok(());
         }
-        let index = self.state.clone();
-        let journal = self.journal.clone();
+        let index = self.ready()?.state.clone();
+        let journal = self.ready()?.journal.clone();
         tokio::task::spawn_blocking(move || {
             // Serialize file appends, but keep lookups and unrelated session
             // checks independent of disk latency. Publish only after sync.
@@ -590,6 +642,7 @@ impl ProtectionLog {
             || record.action.edge() != self.workspace.is_none()
             || record.digest()? != record.event_id
             || !self
+                .ready()?
                 .state
                 .lock()
                 .map_err(|_| CoreError::Busy)?
@@ -687,8 +740,8 @@ mod tests {
     fn lookups_do_not_wait_on_the_append_lock() {
         let wid = Uuid::new_v4();
         let log = ProtectionLog::memory(Uuid::new_v4(), wid);
-        let _writing = log.journal.lock().unwrap();
-        assert!(log.state.try_lock().is_ok());
+        let _writing = log.ready().unwrap().journal.lock().unwrap();
+        assert!(log.ready().unwrap().state.try_lock().is_ok());
         assert!(log.check(&hash("other")).is_ok());
         assert!(log.operation(wid, "op").unwrap().is_empty());
     }

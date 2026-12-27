@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+const VERIFIED: &str = r#"{"action":"verified"}"#;
 struct Callback(Uuid);
 impl GrantVerifier for Callback {
     async fn verify(&self, v: Verification<'_>, _: &Call) -> core_domain::Result<Grant> {
@@ -28,7 +29,7 @@ impl GrantVerifier for Callback {
                 target: Target::Workspace,
             },
             Principal::Callback(format!("wecom:{}", self.0)),
-            Default::default(),
+            [core_domain::domains::identity::hash(VERIFIED)].into(),
             1,
             None,
         ))
@@ -84,7 +85,7 @@ async fn registry_query_does_not_activate_an_unclaimed_edge() {
         let router = http::router(&[INTERNAL_ROUTES], state);
         let request = Request::post("/internal/wecom/registry")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"action":"verified"}"#))
+            .body(Body::from(VERIFIED))
             .unwrap();
         // With no active lease the read must fail closed. A middleware
         // claim would have activated this edge and returned an empty list.

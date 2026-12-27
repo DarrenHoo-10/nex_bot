@@ -8,6 +8,7 @@ use core_domain::domains::{
 };
 use std::sync::Arc;
 mod calls;
+pub use calls::DeviceRecovery;
 mod collaboration;
 mod origin;
 mod settlement;
