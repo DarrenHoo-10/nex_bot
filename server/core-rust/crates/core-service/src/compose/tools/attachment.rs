@@ -3,6 +3,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use core_domain::domains::attachments as files;
 use core_store::Store;
 
+#[path = "pdf.rs"]
+mod pdf;
+
 const MAX_READ_CHARS: usize = 80_000;
 
 pub(super) const ENTRIES: &[Entry] = &[stateful("attachment.read", Task, Direct, prepare)];
@@ -54,7 +57,7 @@ fn prepare<'a>(
                     Ok(m) => m,
                     Err(e) => return Ok(failed(call_id, e)),
                 };
-                match format_file(&row, &bytes, &masks) {
+                match format_file(&row, bytes, &masks).await {
                     Ok(result) => Ok(delivered(call_id, result)),
                     Err(e) => Ok(failed(call_id, e)),
                 }
@@ -64,12 +67,12 @@ fn prepare<'a>(
     })
 }
 
-fn format_file(
+async fn format_file(
     row: &files::Record,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     masks: &core_domain::domains::vault::Masks,
 ) -> Result<Value> {
-    let sniffed = files::mime(bytes);
+    let sniffed = files::mime(&bytes);
     let mime = if sniffed.starts_with("image/") {
         sniffed
     } else {
@@ -84,9 +87,9 @@ fn format_file(
         }));
     }
     if mime.starts_with("image/") {
-        let encoded = STANDARD.encode(bytes);
+        let encoded = STANDARD.encode(&bytes);
         let tainted =
-            masks.contains(&encoded) || masks.contains(&String::from_utf8_lossy(bytes));
+            masks.contains(&encoded) || masks.contains(&String::from_utf8_lossy(&bytes));
         let images = if tainted {
             vec![]
         } else {
@@ -102,22 +105,24 @@ fn format_file(
             "note": "这是视频附件，已在对话中渲染展示并支持播放和下载。",
         }));
     }
-    if row.file.mime == "application/pdf" || sniffed == "application/pdf" {
-        return Err(missing("D14 PDF 解析"));
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Ok(json!({
-            "name": row.file.name,
-            "error": "此格式暂不支持内容解析，可下载原文件",
-        }));
+    let content = if row.file.mime == "application/pdf" || sniffed == "application/pdf" {
+        pdf::extract_text(bytes).await?
+    } else {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(json!({
+                "name": row.file.name,
+                "error": "此格式暂不支持内容解析，可下载原文件",
+            }));
+        };
+        if text.contains('\0') {
+            return Ok(json!({
+                "name": row.file.name,
+                "error": "此格式暂不支持内容解析，可下载原文件",
+            }));
+        }
+        text.to_owned()
     };
-    if text.contains('\0') {
-        return Ok(json!({
-            "name": row.file.name,
-            "error": "此格式暂不支持内容解析，可下载原文件",
-        }));
-    }
-    let redacted = masks.redact(text);
+    let redacted = masks.redact(&content);
     let mut chars = redacted.chars();
     let sliced: String = chars.by_ref().take(MAX_READ_CHARS).collect();
     let truncated = chars.next().is_some();
@@ -269,6 +274,18 @@ mod tests {
             .unwrap();
             let draft_id = unbound.file.id.clone();
 
+            let pdf_stream = "BT /F1 12 Tf 60 750 Td (PDF secret=fixture-att-secret ok) Tj ET";
+            let pdf_bytes = format!(
+                "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length {} >>\nstream\n{pdf_stream}\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+                pdf_stream.len()
+            );
+            let pdf_up = upload(
+                &json!({"botId": "b1", "name": "note.pdf", "data": STANDARD.encode(&pdf_bytes)}),
+                &cipher,
+            )
+            .unwrap();
+            let pdf_id = pdf_up.file.id.clone();
+
             let mut tx = store.write(&job, &fence).await.unwrap();
             tx.vault_create(
                 &vault,
@@ -283,13 +300,14 @@ mod tests {
             .await
             .unwrap();
             tx.save_attachment(up, "sess-1", 0, None).await.unwrap();
+            tx.save_attachment(pdf_up, "sess-1", 0, None).await.unwrap();
             tx.save_attachment(unbound, "sess-1", 0, None).await.unwrap();
             let mid = tx
                 .publish_chat(core_store::domains::conversations::Publication {
                     bot: "b1",
                     role: "user",
                     kind: "message",
-                    content: &format!("[doc.txt](/api/attachments/{fid})"),
+                    content: &format!("[doc.txt](/api/attachments/{fid}) [note.pdf](/api/attachments/{pdf_id})"),
                     source: "msg-att-1",
                     task: Some("t1"),
                     conversation: Some("c1"),
@@ -297,7 +315,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            tx.bind_attachments(std::slice::from_ref(&fid), "b1", "sess-1", &mid)
+            tx.bind_attachments(&[fid.clone(), pdf_id.clone()], "b1", "sess-1", &mid)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
@@ -345,6 +363,30 @@ mod tests {
             };
             assert_eq!(res.outcome, ToolOutcome::Succeeded);
             assert!(!res.result["text"].as_str().unwrap().contains("fixture-att-secret"));
+
+            let pdf_op = Operation {
+                call_id: "call-pdf".into(),
+                task: "t1".into(),
+                action: "attachment.read".into(),
+                args: json!({"action": "attachment.read", "attachmentId": pdf_id})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                hash: "a".repeat(64),
+                target: "b1".into(),
+                version: 1,
+            };
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg.outbound(&ws, &mut tx, &pdf_op).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected delivered pdf");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            let pdf_text = res.result["text"].as_str().unwrap();
+            assert!(pdf_text.contains("[1]"));
+            assert!(pdf_text.contains("PDF"));
+            assert!(!pdf_text.contains("fixture-att-secret"));
 
             let denied_op = Operation {
                 call_id: "call-draft".into(),
