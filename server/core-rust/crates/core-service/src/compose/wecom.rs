@@ -12,7 +12,7 @@ use axum::{
 };
 use core_domain::{
     access::{WorkspaceContext, WriteFence},
-    domains::wecom::{STALE, invalid, text},
+    domains::wecom::text,
     legacy_crypto::WorkspaceCipher,
 };
 use core_store::{Store, WriteTx};
@@ -45,10 +45,11 @@ async fn toggle(
     let data = input.value;
     let id = text(&data["id"], 100)?;
     let store = state.store()?;
-    let current = store.read(&ctx).await?.wecom_app(id).await?;
-    if current["version"] != data["version"] {
-        return Err(invalid(STALE).into());
-    }
+    store
+        .read(&ctx)
+        .await?
+        .wecom_app_at_version(id, &data["version"])
+        .await?;
     if data["enabled"] == true {
         return Err(missing("D20 wecom / D02 registry / D07 D08").into());
     }

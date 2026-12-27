@@ -21,6 +21,12 @@ mod results;
 pub use delivery::*;
 pub use results::ChannelResult;
 const APP: &str = "SELECT (to_jsonb(a)-'wid')||jsonb_build_object('version',c.version,'enabled',c.enabled=1,'bot_status',b.status,'bot_name',b.name) FROM app.personal_wecom_apps a JOIN app.personal_connectors c ON c.wid=a.wid AND c.id=a.connector_id JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id WHERE a.wid=$1 AND c.kind='wecom' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' AND b.owner_user_id=c.owner_user_id AND b.workspace_id=c.workspace_id AND b.status<>'deleted'";
+fn checked_version(row: Value, expected: &Value) -> Result<Value> {
+    if row["version"] != *expected {
+        return Err(invalid(STALE));
+    }
+    Ok(row)
+}
 impl<M: Send> PgTx<M> {
     async fn wecom_check_owner(
         &mut self,
@@ -77,7 +83,15 @@ impl<M: Send> PgTx<M> {
         Ok(())
     }
     pub async fn wecom_app(&mut self, id: &str) -> Result<Value> {
-        one!(self, &format!("{APP} AND a.connector_id=$2"), id).ok_or_else(|| invalid(STALE))
+        self.load_wecom_app(id, false).await
+    }
+    async fn load_wecom_app(&mut self, id: &str, lock: bool) -> Result<Value> {
+        let suffix = if lock { " FOR UPDATE OF a,c" } else { "" };
+        one!(self, &format!("{APP} AND a.connector_id=$2{suffix}"), id)
+            .ok_or_else(|| invalid(STALE))
+    }
+    pub async fn wecom_app_at_version(&mut self, id: &str, version: &Value) -> Result<Value> {
+        checked_version(self.wecom_app(id).await?, version)
     }
     pub async fn wecom_page(&mut self, after: &str) -> Result<Vec<Value>> {
         Ok(all!(
@@ -212,16 +226,7 @@ impl PgWrite {
         let app = if new {
             Value::Null
         } else {
-            let row = one!(
-                self,
-                &format!("{APP} AND a.connector_id=$2 FOR UPDATE OF a,c"),
-                id
-            )
-            .ok_or_else(|| invalid(STALE))?;
-            if row["version"] != d["version"] {
-                return Err(invalid(STALE));
-            }
-            row
+            checked_version(self.load_wecom_app(id, true).await?, &d["version"])?
         };
         match op {
             "save" => {
