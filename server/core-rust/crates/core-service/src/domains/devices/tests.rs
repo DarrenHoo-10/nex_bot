@@ -1446,7 +1446,7 @@ async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
             );
             tx.commit().await.unwrap();
             let row: (String, bool, i64) = sqlx::query_as(
-                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json IS NULL,
+                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json='null',
                 (SELECT count(*) FROM app.device_late_receipts WHERE call_id=$1 AND wire_hash=$2)
                 FROM app.device_calls WHERE id=$1",
             )

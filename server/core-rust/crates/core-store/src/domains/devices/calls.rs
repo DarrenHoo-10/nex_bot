@@ -622,10 +622,10 @@ impl PgWrite {
           .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         }
         self.notify_on_commit("device.steps");
-        // Bind the large field last so appending metadata cannot cause a
-        // second full-size allocation and copy inside the workflow lock.
+        // This ledger retains only proof. If no tool owns the body, discard
+        // it rather than creating a copy outside the tool's privacy lifecycle.
         sqlx::query(
-            "UPDATE app.device_calls SET status=$3,result_json=$8,result_in_tool=$4,
+            "UPDATE app.device_calls SET status=$3,result_in_tool=$4,
             result_hash=$5,wire_hash=$6,received_at=$7,version=version+1 WHERE wid=$1 AND id=$2",
         )
         .bind(f.wid())
@@ -635,7 +635,6 @@ impl PgWrite {
         .bind(&result.digest)
         .bind(proof.wire_hash)
         .bind(now_ms())
-        .bind(if shared { "null" } else { &result.encoded })
         .execute(self.connection())
         .await
         .map_err(db_error)?;

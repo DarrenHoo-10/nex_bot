@@ -8,8 +8,8 @@ use core_store::{
     postgres::PgStore,
 };
 
-// Both storage paths time registration through COMMIT, after masking and
-// encoding. Allow for disk variance while staying below the 2 s transaction limit.
+// Both tests time registration through COMMIT. Masking and encoding must
+// finish outside the write transaction. Leave room for disk variance.
 const LARGE_RECEIPT_WRITE_LIMIT: Duration = Duration::from_secs(1);
 
 const TOOL: &str = "
@@ -99,20 +99,20 @@ async fn large_device_receipt_stays_well_inside_the_write_limit() {
             "D04 35 MiB with 1024-byte mask, preparation {prep:?}, registration including commit {elapsed:?}"
         );
         assert_eq!(status, ReceiptStatus::Settled);
-        let (len,redacted):(i32,bool)=sqlx::query_as("SELECT octet_length(result_json),right(result_json,6)='[已隐藏]\"' FROM app.device_calls WHERE id='large'")
-          .fetch_one(&db.admin).await.unwrap();
-        assert_eq!(len as usize, size + "\"[已隐藏]\"".len());
-        assert!(redacted);
-        let body = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .device_call_result(&owner(), &link.device, "large")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(body.len(), len as usize);
-        assert!(body.ends_with("[已隐藏]\""));
+        let expected = hash(&format!(r#""{}[已隐藏]""#, "A".repeat(size)));
+        let kept: bool = sqlx::query_scalar(
+            "SELECT status='succeeded' AND result_json='null' AND NOT result_in_tool
+             AND result_hash=$1 AND wire_hash=$2 AND received_at IS NOT NULL
+             AND NOT EXISTS(SELECT FROM app.tool_calls WHERE id='large')
+             FROM app.device_calls WHERE id='large'",
+        )
+        .bind(&expected)
+        .bind(&wire)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(kept);
+        assert_ne!(expected, wire);
         assert!(elapsed < LARGE_RECEIPT_WRITE_LIMIT, "{elapsed:?}");
     }
     isolated(run).await;
@@ -152,7 +152,7 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         ));
         assert_eq!(fixture.count.load(Ordering::SeqCst), 0);
         let untouched: bool = sqlx::query_scalar(
-            "SELECT d.received_at IS NULL AND d.result_json IS NULL
+            "SELECT d.received_at IS NULL AND d.result_json='null'
             AND d.result_hash IS NULL AND d.wire_hash IS NULL AND t.status='executing'
             AND t.result_json IS NULL AND t.result_hash IS NULL
             FROM app.device_calls d JOIN app.tool_calls t USING(wid,id) WHERE d.id='rotated'",
@@ -193,14 +193,13 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
             rotate
         );
         assert_eq!(outcome.unwrap(), ReceiptStatus::Settled);
-        let stored = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .device_call_result(&owner(), &link.device, "rotated")
-            .await
-            .unwrap()
-            .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "SELECT result_json FROM app.tool_calls WHERE wid=$1 AND id='rotated'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
         assert_eq!(stored, r#"{"text":"[已隐藏]","masked":1}"#);
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
     }
@@ -266,22 +265,16 @@ async fn tool_owns_one_large_body_and_duplicate_ack_reuses_the_digest() {
              AND t.result_json IS NOT NULL, d.result_hash FROM app.device_calls d JOIN app.tool_calls t USING(wid,id)
              WHERE d.id='tool'").bind(&wire).fetch_one(&db.admin).await.unwrap();
         assert!(single);
-        let mut read = store.read(&ctx).await.unwrap();
-        let json = read
-            .device_call_result(&owner(), &link.device, "tool")
-            .await
-            .unwrap()
-            .unwrap();
+        let json: String =
+            sqlx::query_scalar("SELECT result_json FROM app.tool_calls WHERE wid=$1 AND id='tool'")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
         assert_eq!(json.len(), size + "\"[已隐藏]\"".len());
         assert!(json.ends_with("[已隐藏]\""));
         assert_eq!(hash(&json), stored_hash);
         assert_ne!(wire, stored_hash);
-        assert!(
-            read.device_call_result(&owner(), "wrong", "tool")
-                .await
-                .unwrap()
-                .is_none()
-        );
         assert!(elapsed < LARGE_RECEIPT_WRITE_LIMIT, "{elapsed:?}");
     }
     isolated(run).await;
@@ -442,17 +435,182 @@ async fn stopped_task_receipt_settles_once_without_reopening_the_task() {
         .await
         .unwrap();
         assert!(settled);
-        let body = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .device_call_result(&owner(), &link.device, "stopped")
-            .await
-            .unwrap()
-            .unwrap();
+        let body: String = sqlx::query_scalar(
+            "SELECT result_json FROM app.tool_calls WHERE wid=$1 AND id='stopped'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
         assert_eq!(body, r#"{"2":1,"z":0}"#);
     }
     isolated(run).await;
+}
+
+#[tokio::test]
+async fn device_ledger_rejects_sql_null_and_result_bodies() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        pending_call(&store, &ctx, &f, &"a".repeat(64), "pending").await;
+        db.seed(&store, &ctx, &f, r#"DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT FROM app.device_calls WHERE id='pending' AND result_json='null') THEN
+                    RAISE EXCEPTION 'missing JSON null default';
+                END IF;
+                BEGIN
+                    UPDATE app.device_calls SET result_json='{}' WHERE id='pending';
+                    RAISE EXCEPTION 'accepted a result body';
+                EXCEPTION WHEN check_violation THEN NULL;
+                END;
+                BEGIN
+                    UPDATE app.device_calls SET result_json=NULL WHERE id='pending';
+                    RAISE EXCEPTION 'accepted SQL null';
+                EXCEPTION WHEN not_null_violation THEN NULL;
+                END;
+            END $$"#).await;
+    }
+    isolated(run).await;
+}
+
+#[derive(Clone, Copy)]
+enum Privacy {
+    Forgetting,
+    Scrubbed,
+    DeletedBot,
+    DeletedTool,
+}
+
+#[tokio::test]
+async fn forgetting_before_settlement_rejects_the_body_before_background_cleanup() {
+    isolated(|db| privacy(db, Privacy::Forgetting)).await;
+}
+
+#[tokio::test]
+async fn replay_cannot_restore_a_scrubbed_tool_body() {
+    isolated(|db| privacy(db, Privacy::Scrubbed)).await;
+}
+
+#[tokio::test]
+async fn replay_cannot_restore_a_deleted_bots_result() {
+    isolated(|db| privacy(db, Privacy::DeletedBot)).await;
+}
+
+#[tokio::test]
+async fn replay_cannot_restore_a_deleted_tool_result() {
+    isolated(|db| privacy(db, Privacy::DeletedTool)).await;
+}
+
+async fn privacy(db: Database, state: Privacy) {
+    use core_domain::domains::bots::{Cleaner, CleanupOwner, Phase};
+    use core_store::domains::bots::{Cleaners, fixture::FixtureCleaner};
+    let store = db.store().await;
+    let (ctx, _) = workspace(db.wid, 1);
+    let f = ctx.claim(&store, &call()).await.unwrap();
+    db.seed(&store, &ctx, &f, SEED).await;
+    let (fixture, link) = pending_call(&store, &ctx, &f, &"d".repeat(64), "private").await;
+    db.seed(&store, &ctx, &f, TOOL).await;
+    let marker = "fixture-private-receipt";
+    let raw = json!({"text":marker});
+    let wire = hash(&raw.to_string());
+    let proof = ReceiptProof {
+        id: "private",
+        device: &link.device,
+        digest: &hash("{}"),
+        wire_hash: &wire,
+        failed: false,
+    };
+    let result = prepared(&store, &ctx, raw).await;
+    let receipt = DeviceReceipt {
+        link: &link,
+        proof: &proof,
+        result: &result,
+        runtime: &fixture,
+    };
+
+    if matches!(state, Privacy::Forgetting) {
+        // The foreground privacy barrier wins before registration. The
+        // asynchronous cleaner has not changed retention_stage yet.
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.memory_forgotten_tasks(wid,task_id)
+            VALUES(app.current_wid(),'task')",
+        )
+        .await;
+        assert!(matches!(
+            store.register_result(&ctx, &f, &receipt).await,
+            Err(CoreError::Conflict)
+        ));
+        let pending: bool = sqlx::query_scalar(
+            "SELECT d.received_at IS NULL AND d.result_json='null'
+            AND t.retention_stage=0 AND t.result_json IS NULL AND t.result_hash IS NULL
+            FROM app.device_calls d JOIN app.tool_calls t USING(wid,id) WHERE d.id='private'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(pending);
+    } else {
+        assert_eq!(
+            store.register_result(&ctx, &f, &receipt).await.unwrap(),
+            ReceiptStatus::Settled
+        );
+        let only_in_tool:bool = sqlx::query_scalar("SELECT d.result_json='null' AND d.result_in_tool
+            AND strpos(t.result_json,$1)>0 FROM app.device_calls d JOIN app.tool_calls t USING(wid,id)
+            WHERE d.id='private'").bind(marker).fetch_one(&db.admin).await.unwrap();
+        assert!(only_in_tool);
+        match state {
+            Privacy::Scrubbed => db.seed(&store,&ctx,&f,
+                "UPDATE app.tool_calls SET retention_stage=2,result_json='null' WHERE id='private'").await,
+            Privacy::DeletedTool => db.seed(&store,&ctx,&f,
+                "DELETE FROM app.tool_calls WHERE id='private'").await,
+            Privacy::DeletedBot => {
+                // D06 authorizes changes to a deleted bot only while dispatching
+                // its own cleanup operation. Enter at the D08 task step.
+                let mut owners=std::collections::BTreeSet::new();
+                let mut phase=Phase::References;
+                loop {
+                    owners.extend(phase.owners().iter().copied());
+                    if phase==Phase::Finish {
+                        break;
+                    }
+                    phase=Phase::parse(phase.next()).unwrap();
+                }
+                let cleaners=Cleaners::new(owners.into_iter().map(|owner| {
+                    let handler:Arc<dyn Cleaner<PgWrite>>=Arc::new(FixtureCleaner(owner));
+                    (owner,handler)
+                })).unwrap();
+                let step=Phase::Tasks.owners().iter().position(|owner| *owner==CleanupOwner::D08).unwrap();
+                db.seed(&store,&ctx,&f,&format!("INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase,cleanup_step)
+                    VALUES(app.current_wid(),'op','preview','b',1,'tasks',{step});
+                    UPDATE app.bots SET status='deleted' WHERE id='b'")).await;
+                let mut tx = store.write(&ctx,&f).await.unwrap();
+                let work=tx.next_cleanup().await.unwrap().unwrap();
+                tx.clean_bot(&cleaners,&work).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            Privacy::Forgetting => unreachable!(),
+        }
+        assert_eq!(
+            store.register_result(&ctx, &f, &receipt).await.unwrap(),
+            ReceiptStatus::Settled
+        );
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
+    }
+    let absent: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM app.device_calls WHERE id='private' AND result_json='null')
+         AND NOT EXISTS (SELECT FROM app.device_calls d WHERE strpos(to_jsonb(d)::text,$1)>0)
+         AND NOT EXISTS (SELECT FROM app.tool_calls t WHERE strpos(to_jsonb(t)::text,$1)>0)",
+    )
+    .bind(marker)
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert!(absent);
 }
 
 pub(super) async fn inject(tx: &mut PgWrite, op: &mut Operation) -> Result<()> {
@@ -595,14 +753,12 @@ async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) 
         .unwrap();
         assert!(g.injections.lock().unwrap().is_empty());
     }
-    let saved = store
-        .read(&ctx)
-        .await
-        .unwrap()
-        .device_call_result(&owner(), &c.link.device, "injected")
-        .await
-        .unwrap()
-        .unwrap();
+    let saved: String =
+        sqlx::query_scalar("SELECT result_json FROM app.tool_calls WHERE wid=$1 AND id='injected'")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
     let expected = if edit && restart {
         json!("结果含已失效的密钥，未保存")
     } else if edit {
