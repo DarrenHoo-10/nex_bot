@@ -408,3 +408,55 @@ async fn a_busy_receipt_read_recovers_without_another_device_notification() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn approval_survives_three_seconds_of_database_pressure_exactly_once() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let mut events = h.0.events.subscribe();
+        let mut frames = IncomingFrames::new(Round::default());
+        let mut hold = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_agent_requests IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let card = json!({"type":"cli.request","ref":"pi:test","id":"permission","tool":"Write","kind":"permission","summary":"test"});
+        let send = async {
+            h.receive_frame("d", socket, &mut frames, &mut card.clone())
+                .await
+                .unwrap();
+        };
+        let pressure = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            hold.commit().await.unwrap();
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(send, pressure)
+        })
+        .await
+        .unwrap();
+        let event = timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["type"], "requests");
+        assert_eq!(event["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(event["requests"][0]["id"], "permission");
+        h.receive_frame("d", socket, &mut frames, &mut card.clone())
+            .await
+            .unwrap();
+        frames.approvals.take().unwrap().finish().await.unwrap();
+        assert!(events.try_recv().is_err());
+        let cards =
+            h.0.store
+                .read(&h.0.job)
+                .await
+                .unwrap()
+                .cli_requests(Some(KEY), &h.0.cipher)
+                .await
+                .unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(h.current("d", socket));
+    }
+    isolated(run).await;
+}

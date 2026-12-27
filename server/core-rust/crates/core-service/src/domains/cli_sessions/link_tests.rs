@@ -913,8 +913,13 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
         let now = now_ms();
         let mut events = h.0.events.subscribe();
         let request = json!({"type":"cli.request","ref":"pi:test","id":"card","tool":"Write","kind":"permission","summary":"test","expiresAt":1});
-        history(&h, socket, request.clone()).await;
-        history(&h, socket, request).await;
+        let mut approvals = IncomingFrames::new(Round::default());
+        for _ in 0..2 {
+            h.receive_frame("d", socket, &mut approvals, &mut request.clone())
+                .await
+                .unwrap();
+        }
+        approvals.approvals.take().unwrap().finish().await.unwrap();
         assert!(events.try_recv().is_err());
         let held = hooks.0.lock().unwrap().clone();
         assert_eq!(held.len(), 1);
