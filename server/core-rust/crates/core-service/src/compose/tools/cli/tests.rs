@@ -361,6 +361,9 @@ impl Harness {
         )
         .await
         .unwrap();
+        for (key, turn) in &turns {
+            tx.cli_accept_end(key, &json!({"turn":turn,"endedAt":500,"reason":"end"})).await.unwrap();
+        }
         tx.commit().await.unwrap();
         let cap = CliAgentsCapability::parse(&json!({
             "version": 1,
