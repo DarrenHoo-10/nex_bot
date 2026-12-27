@@ -191,6 +191,9 @@ pub(crate) fn live_hash(path: &Path) -> Result<String> {
 }
 fn file_hash(path: &Path) -> Result<String> {
     let mut f = File::open(path).map_err(|_| Failure::Backup)?;
+    hash_stream(&mut f)
+}
+pub(crate) fn hash_stream(f: &mut File) -> Result<String> {
     let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0; 65536];
     loop {

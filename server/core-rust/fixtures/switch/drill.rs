@@ -539,7 +539,7 @@ impl Platform for Node {
                     db.execute("UPDATE user_sessions SET revoked_at=1", [])
                         .unwrap();
                 } else {
-                    for r in protections::assess(&self.log, s)?.0 {
+                    for r in protections::assess(&self.log, s)?.records {
                         if r.action.name() == "session" {
                             db.execute(
                                 "UPDATE user_sessions SET revoked_at=1 WHERE token_hash=?",
@@ -560,7 +560,7 @@ impl Platform for Node {
                             input: return_check::inputs(s, &self.log, None)?,
                             files: return_check::Candidate::measure(path)?,
                             log_issues: protections::assess(&self.log, s)?
-                                .1
+                                .broken
                                 .into_iter()
                                 .map(|scope| {
                                     (

@@ -120,14 +120,11 @@ pub fn inputs(
     dirs: &ProtectionDirs,
     seals: Option<&postgres::ScopedSeals>,
 ) -> Result<Inputs> {
-    let mut sums = [None, None];
-    for (i, scope) in [None, Some(s.wid)].into_iter().enumerate() {
-        let path = dirs.path(s.cut_id, scope);
-        if path.try_exists().map_err(|_| Failure::Ledger)? {
-            sums[i] = Some(files::hash(&path)?);
-        }
-    }
-    let (records, broken) = protections::assess(dirs, s)?;
+    let protections::Assessment {
+        records,
+        broken,
+        sums,
+    } = protections::assess(dirs, s)?;
     if !broken.is_empty() {
         if !s.emergency && (s.pg_offline || !s.supplement.as_ref().is_some_and(|v| v.frozen)) {
             return Err(Failure::ProtectionUnavailable);

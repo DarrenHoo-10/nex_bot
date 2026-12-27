@@ -110,6 +110,8 @@ cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结�
 
 子进程退出 0 时 stdout 只能是 JSON 布尔值，false 表示报告中有必须拦截的问题。非零退出视为程序错误。
 
+整理前候选文件保持与闭库快照逐字节一致。控制器只读核对上次换入时遗留的已确认注销标记，按 UTF-8 字节序去重排序后将同一份 retired_subjects 数组分别传给 sanitize 和 verify，没有时传 []。待核对的标记不得进入数组。整理器负责合并注销名单并把数组绑定到尝试摘要，账号原文不得写入控制器日志。
+
 两次调用共用一份新尝试目录。动作 sanitize 写入 candidate/report.json，再由 verify 只读检查并写 candidate/verify.json。stdin 的 report 是本次须写的绝对路径。每次需返回退出码 0、stdout 的 JSON 布尔值 true 和对应的 0600 报告。其他结果均不得启动。报告是 UTF-8 JSON，唯一结构如下，示意字符串须换为实际 UUID 或 64 位小写 SHA-256。控制器把完整 input 和 required_checks 一起传入，两次报告均须逐项核实 input。禁止在报告中带用户正文、原始标识或本机路径。
 
 ~~~json

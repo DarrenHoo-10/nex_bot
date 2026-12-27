@@ -343,31 +343,72 @@ fn wal_sources_are_read_after_checkpoint_without_new_sidecars() {
     }
 }
 
+// Use the complete v143 DDL or a private copy of the synthetic Node-created
+// fixture. Never open the source SQLite database through the controller.
+fn empty_workspace_sample(x: &Sample) {
+    let dir = x.dir(1);
+    files::directory(&dir).unwrap();
+    if let Some(sample) = std::env::var_os("CORE_EMPTY_NODE_FIXTURE") {
+        for db in ["core.db", "runtime.db"] {
+            for ext in ["", "-wal"] {
+                let name = format!("{db}{ext}");
+                let source = Path::new(&sample).join(&name);
+                if ext.is_empty() || source.is_file() {
+                    let mut input = fs::File::open(source).unwrap();
+                    let mut output = files::create(&dir.join(name)).unwrap();
+                    std::io::copy(&mut input, &mut output).unwrap();
+                }
+            }
+        }
+        return;
+    }
+    let db = Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch(include_str!(
+        "../../../../../fixtures/legacy/schema-143.sql"
+    ))
+    .unwrap();
+    db.execute_batch("INSERT INTO identity_provider(id,type,base_url,display_name)
+            VALUES(1,'nex-user','issuer','test');
+        INSERT INTO users(id,display_name,status,created_at) VALUES('local-owner','Owner','active',1);
+        INSERT INTO workspaces(id,core_id,owner_user_id,name,status,created_at)
+            VALUES('personal','bootstrap','local-owner','Personal','active',1);
+        INSERT INTO sync_state VALUES(1,0);
+        INSERT INTO sync_events(kind,created_at) VALUES('state',1);
+        INSERT INTO agent_bootstrap VALUES(1,1);
+        INSERT INTO library_settings(id) VALUES(1);
+        INSERT INTO group_defaults(id,rules) VALUES(1,'{}');
+        INSERT INTO matter_sorting(id,since) VALUES(1,1);").unwrap();
+    Connection::open(dir.join("runtime.db"))
+        .unwrap()
+        .execute_batch("VACUUM")
+        .unwrap();
+}
+
 #[test]
 fn never_connected_empty_workspace_is_visible_but_never_imported() {
     let x = Sample::new();
-    x.add(1);
-    let c = Connection::open(x.dir(1).join("core.db")).unwrap();
-    c.execute_batch(
-        "UPDATE identity_provider SET connected=0, external_identity_id=NULL;
-            DELETE FROM external_identities;
-            ALTER TABLE workspaces ADD COLUMN name DEFAULT 'Personal';
-            ALTER TABLE workspaces ADD COLUMN version DEFAULT 1;
-            UPDATE workspaces SET owner_user_id='local-owner';
-            CREATE TABLE users(id,display_name,status,version,email,nickname);
-            INSERT INTO users VALUES('local-owner','Owner','active',1,NULL,NULL);
-            CREATE TABLE sync_state(id,privacy_epoch);
-            INSERT INTO sync_state VALUES(1,0);
-            CREATE TABLE sync_events(kind);
-            INSERT INTO sync_events VALUES('state');",
-    )
-    .unwrap();
+    empty_workspace_sample(&x);
+    let file = x.dir(1).join("core.db");
     let (active, skipped) = scan_mode(&x.data(), "issuer", &x.primary, x.uid, false).unwrap();
     assert!(active.is_empty());
     assert_eq!(skipped, BTreeSet::from([legacy_id(&key(1))]));
     let report = audit(&operations(&x)).unwrap();
     assert_eq!(report[0]["connected"], false);
     assert_eq!(report[0]["key_prefix"], &key(1)[..12]);
+    let c = Connection::open(&file).unwrap();
+    for sql in [
+        "UPDATE users SET nickname='non-default'",
+        "UPDATE agent_bootstrap SET completed_at=0",
+        "UPDATE library_settings SET compose_enabled=1",
+        "UPDATE group_defaults SET rules='[]'",
+        "UPDATE matter_sorting SET failures=1",
+        "INSERT INTO memory_search(document_id,title,content) VALUES('1','title','item')",
+    ] {
+        c.execute_batch("SAVEPOINT edit").unwrap();
+        c.execute_batch(sql).unwrap();
+        assert!(!node_db::empty_store(&c).unwrap(), "{sql}");
+        c.execute_batch("ROLLBACK TO edit; RELEASE edit").unwrap();
+    }
     c.execute_batch("UPDATE users SET nickname='non-default'")
         .unwrap();
     assert!(x.scan().is_err());
@@ -375,7 +416,7 @@ fn never_connected_empty_workspace_is_visible_but_never_imported() {
     assert!(x.scan().unwrap().is_empty());
     Connection::open(x.dir(1).join("runtime.db"))
         .unwrap()
-        .execute_batch("INSERT INTO history VALUES(1)")
+        .execute_batch("CREATE TABLE test_history(id); INSERT INTO test_history VALUES(1)")
         .unwrap();
     assert!(x.scan().is_err());
 }

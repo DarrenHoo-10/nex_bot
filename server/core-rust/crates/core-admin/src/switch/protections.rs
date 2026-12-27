@@ -61,7 +61,7 @@ impl ProtectionDirs {
         ProtectionLog::path(&self.entry(workspace).dir, cut_id, workspace)
     }
 
-    fn distinct_dirs(&self, allow_missing: bool) -> Result<[bool; 2]> {
+    fn distinct_dirs(&self, allow_unavailable: bool) -> Result<[bool; 2]> {
         self.validate()?;
         let mut seen = BTreeSet::new();
         let mut present = [false; 2];
@@ -69,17 +69,30 @@ impl ProtectionDirs {
             .into_iter()
             .enumerate()
         {
-            // In confirmed emergency mode an absent log has a null digest.
-            // A link, an unreadable entry or a shared directory is never absence.
-            if allow_missing
-                && dir
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                continue;
-            }
-            files::private(dir, true)?;
-            if !seen.insert(fs::canonicalize(dir).map_err(|_| Failure::Permission)?) {
+            // An inaccessible scope cannot authorize a read. With a frozen
+            // export or explicit emergency, still verify the other scope.
+            let checked = files::private(dir, true).and_then(|()| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if dir
+                        .symlink_metadata()
+                        .map_err(|_| Failure::Permission)?
+                        .mode()
+                        & 0o7777
+                        != 0o700
+                    {
+                        return Err(Failure::Permission);
+                    }
+                }
+                fs::canonicalize(dir).map_err(|_| Failure::Permission)
+            });
+            let canonical = match checked {
+                Ok(path) => path,
+                Err(_) if allow_unavailable => continue,
+                Err(e) => return Err(e),
+            };
+            if !seen.insert(canonical) {
                 return Err(Failure::Permission);
             }
             present[i] = true;
@@ -175,7 +188,7 @@ fn open_readonly(path: &Path, expected_uid: Option<u32>) -> Result<File> {
         let m = file.metadata().map_err(|_| Failure::Ledger)?;
         if !m.is_file()
             || m.nlink() != 1
-            || m.mode() & 0o077 != 0
+            || m.mode() & 0o7777 != 0o600
             || expected_uid.is_some_and(|uid| m.uid() != uid)
         {
             return Err(Failure::Ledger);
@@ -219,19 +232,25 @@ pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
 /// Read-only validation. Never repair a torn tail in place. The offline
 /// program receives the original records and the separate PG supplement.
 pub fn read(dirs: &ProtectionDirs, s: &State) -> Result<Vec<Record>> {
-    let (records, broken) = assess(dirs, s)?;
+    let Assessment {
+        records, broken, ..
+    } = assess(dirs, s)?;
     if !broken.is_empty() {
         return Err(Failure::Ledger);
     }
     Ok(records)
 }
 
+pub(crate) struct Assessment {
+    pub records: Vec<Record>,
+    pub broken: BTreeSet<&'static str>,
+    pub sums: [Option<String>; 2],
+}
+
 /// Account for each log separately. One bad log must not skip the checks for
 /// the other scope. An invalid prefix never supplies an authorization.
-pub(crate) fn assess(
-    dirs: &ProtectionDirs,
-    s: &State,
-) -> Result<(Vec<Record>, BTreeSet<&'static str>)> {
+pub(crate) fn assess(dirs: &ProtectionDirs, s: &State) -> Result<Assessment> {
+    let mut sums = [None, None];
     let mut records = Vec::new();
     let mut broken = BTreeSet::new();
     let present = dirs.distinct_dirs(
@@ -251,8 +270,9 @@ pub(crate) fn assess(
         #[cfg(not(unix))]
         let expected_uid = None;
         #[cfg(unix)]
-        if let Some(uid) = expected_uid {
-            verify_dir_owner(&entry.dir, uid)?;
+        if expected_uid.is_some_and(|uid| verify_dir_owner(&entry.dir, uid).is_err()) {
+            broken.insert(scope);
+            continue;
         }
         let path = ProtectionLog::path(&entry.dir, s.cut_id, workspace);
         let wid = workspace.unwrap_or(s.edge);
@@ -260,6 +280,13 @@ pub(crate) fn assess(
             broken.insert(scope);
             continue;
         };
+        // Keep the validated descriptor locked for both reads. A readable
+        // torn log retains its digest; an unreadable one has no digest.
+        let Ok(sum) = files::hash_stream(&mut file) else {
+            broken.insert(scope);
+            continue;
+        };
+        sums[i] = Some(sum);
         let count = records.len();
         let tail = scan(&mut file, s.cut_id, |record| {
             if record.action.edge() != workspace.is_none()
@@ -272,11 +299,18 @@ pub(crate) fn assess(
             Ok(())
         });
         if !matches!(tail, Ok(Tail::Complete)) {
+            if matches!(tail, Err(core_domain::CoreError::Busy)) {
+                sums[i] = None;
+            }
             broken.insert(scope);
             records.truncate(count);
         }
     }
-    Ok((records, broken))
+    Ok(Assessment {
+        records,
+        broken,
+        sums,
+    })
 }
 
 #[cfg(test)]
@@ -363,6 +397,75 @@ mod tests {
         assert_eq!(files::hash(&work_log).unwrap(), before_work);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_log_degrades_only_its_own_scope() {
+        let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let edge = root.path().join("edge");
+        let workspace = root.path().join("workspace");
+        files::directory(&edge).unwrap();
+        files::directory(&workspace).unwrap();
+        let dirs = test_dirs(edge.clone(), workspace);
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"test"), 1).unwrap();
+        s.switched = true;
+        s.begin_return();
+        s.attempt = Some(Uuid::new_v4());
+        s.pg_system_id = Some(1);
+        s.frozen_ms = Some(now());
+        s.supplement = Some(Supplement {
+            cut_id: s.cut_id,
+            cut_epoch: s.cut_epoch,
+            sha256: digest(b"seal"),
+            captured_ms: now(),
+            frozen: true,
+        });
+        prepare(&dirs, &s).unwrap();
+        let valid = files::hash(&dirs.path(s.cut_id, Some(s.wid))).unwrap();
+        let check = |s: &State| {
+            let online = assess(&dirs, s).unwrap();
+            assert_eq!(online.broken, BTreeSet::from(["edge"]));
+            assert_eq!(online.sums, [None, Some(valid.clone())]);
+            let mut seals = postgres::ScopedSeals::default();
+            seals.edge.insert("unavailable".into(), "op".into());
+            let input = return_check::inputs(s, &dirs, Some(&seals)).unwrap();
+            assert_eq!(
+                serde_json::to_value(&input).unwrap()["protection"],
+                serde_json::json!([null, valid])
+            );
+            seals.workspace.insert("missing".into(), "op".into());
+            assert_eq!(
+                return_check::inputs(s, &dirs, Some(&seals)),
+                Err(Failure::Ledger)
+            );
+            let mut offline = s.clone();
+            offline.pg_offline = true;
+            offline.frozen_ms = None;
+            assert!(return_check::inputs(&offline, &dirs, None).is_err());
+            offline.emergency = true;
+            offline.supplement = None;
+            assert!(return_check::inputs(&offline, &dirs, None).is_ok());
+        };
+        let log = dirs.path(s.cut_id, None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+            check(&s);
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&edge, fs::Permissions::from_mode(0o755)).unwrap();
+            check(&s);
+            fs::set_permissions(&edge, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::rename(&log, root.path().join("prior")).unwrap();
+        files::directory(&log).unwrap();
+        check(&s);
+        fs::rename(&edge, root.path().join("prior-dir")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path().join("prior-dir"), &edge).unwrap();
+        #[cfg(not(unix))]
+        files::create(&edge).unwrap();
+        check(&s);
     }
 
     #[cfg(unix)]

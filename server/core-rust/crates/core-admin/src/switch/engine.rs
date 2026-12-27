@@ -302,7 +302,7 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 };
                 let inputs = return_check::inputs(s, self.protection, seals.as_ref())?;
                 let proof = self.confirm(s)?;
-                let (_, broken) = protections::assess(self.protection, s)?;
+                let broken = protections::assess(self.protection, s)?.broken;
                 let (files, hash, issues) =
                     return_check::verified(&candidate, &inputs, seals.as_ref(), &broken)?;
                 if proof.report_hash.as_ref() != Some(&hash)

@@ -325,7 +325,7 @@ fn worker_impl() -> Result<()> {
 
 // Never infer an empty workspace from a missing table or a single flag.
 // Any unrecognized populated business table keeps the directory blocked.
-fn empty_store(db: &Connection) -> Result<bool> {
+pub(crate) fn empty_store(db: &Connection) -> Result<bool> {
     let mut names = db
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")
         .map_err(|_| Failure::Isolation)?;
@@ -366,8 +366,13 @@ fn empty_store(db: &Connection) -> Result<bool> {
             }
             "sync_state" => "id=1 AND privacy_epoch=0",
             "sync_events" => "kind='state'",
+            "agent_bootstrap" => "id=1 AND completed_at>0",
+            "library_settings" => "id=1 AND initialized=0 AND compose_enabled=0 AND version=0",
+            "group_defaults" => "id=1 AND rules='{}' AND version=1",
+            "matter_sorting" => "id=1 AND since>0 AND failures=0 AND next_at=0 AND done_at IS NULL",
             "memory_privacy_maintenance" => "id=1 AND active=0",
             "workspace_memory_settings" => "id=1 AND enabled=0 AND version=0",
+            _ if empty_fts_shadow(db, &name)? => continue,
             _ => return Ok(false),
         };
         let clean: bool = db
@@ -382,4 +387,30 @@ fn empty_store(db: &Connection) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+// Empty FTS5 indexes still have bookkeeping rows. Do not trust a suffix:
+// the shadow must belong to a known, empty virtual table.
+fn empty_fts_shadow(db: &Connection, name: &str) -> Result<bool> {
+    let Some(table) = name
+        .strip_suffix("_data")
+        .or_else(|| name.strip_suffix("_config"))
+    else {
+        return Ok(false);
+    };
+    if !matches!(
+        table,
+        "memory_search"
+            | "assistant_memory_search"
+            | "conversation_episode_search"
+            | "workspace_memory_search"
+            | "document_chunk_search"
+    ) {
+        return Ok(false);
+    }
+    db.query_row(&format!(r#"SELECT
+        EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main' AND name=?1 AND type='shadow')
+        AND EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main' AND name=?2 AND type='virtual')
+        AND NOT EXISTS(SELECT 1 FROM main."{table}")"#),[name,table],|r| r.get(0))
+        .map_err(|_|Failure::Isolation)
 }

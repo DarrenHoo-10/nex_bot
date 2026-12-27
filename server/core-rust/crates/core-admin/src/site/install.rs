@@ -131,6 +131,9 @@ fn intent(p: &Path, id: &str, issuer: &str, live: bool) -> Result<bool> {
     } else {
         files::json(p)?
     };
+    validate_intent(&value, id, issuer)
+}
+fn validate_intent(value: &Value, id: &str, issuer: &str) -> Result<bool> {
     if value["key"].as_str() != Some(id) {
         return Err(Failure::Isolation);
     }
@@ -273,7 +276,9 @@ pub(super) fn clear_closed(data: &Path) -> Result<()> {
     files::sync_dir(data)
 }
 
-pub(super) fn original(data: &Path) -> Result<()> {
+/// Checkpoint the stopped original before any immutable readiness read.
+/// Both the first rollback and subsequent restarts use this order.
+pub(super) fn original(data: &Path, ready: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     for name in ["core.db", "runtime.db"] {
         let db = data.join(name);
         backup::checkpoint(&db)?;
@@ -282,56 +287,34 @@ pub(super) fn original(data: &Path) -> Result<()> {
     for name in ["core.db", "runtime.db"] {
         integrity(&data.join(name))?;
     }
+    clear_closed(data)?;
+    ready(data)?;
     clear_closed(data)
 }
-/// A failed C may already have moved some workspaces. Carry only these
-/// confirmed tombstones into the fresh private copy *before* sanitization.
-/// The cleaner then produces and verifies its usual markers and final reset.
-pub(super) fn retain_retirements(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
+/// An interrupted publication can leave confirmed retirements on disk.
+/// The cleaner authenticates the pristine copy before its first write.
+/// Collect once from the live markers and pass the same set to both calls.
+pub(super) fn retain_retirements(data: &Path, issuer: &str) -> Result<BTreeSet<String>> {
     let trash = data.join("deleted-workspaces");
+    let mut subjects = BTreeSet::new();
     if !real_dir(&trash)? {
-        return Ok(());
+        return Ok(subjects);
     }
     files::live_directory(&trash)?;
-    let mut subjects = Vec::new();
     for file in entries(&trash)? {
         let Some(key) = file.strip_suffix(".json") else {
             continue;
         };
-        let marker = trash.join(&file);
         if !valid_hash(key) {
             return Err(Failure::Isolation);
         }
-        if intent(&marker, key, issuer, true)? {
-            let value: Value = files::live_json(&marker)?;
+        let value: Value = files::live_json(&trash.join(&file))?;
+        if validate_intent(&value, key, issuer)? {
             let subject = value["subject"].as_str().ok_or(Failure::Isolation)?;
-            if workspace_key(issuer, subject)? != key {
-                return Err(Failure::Isolation);
-            }
-            subjects.push(subject.to_owned());
+            subjects.insert(subject.to_owned());
         }
     }
-    if subjects.is_empty() {
-        return Ok(());
-    }
-    let file = candidate.join("core.db");
-    files::private(&file, false)?;
-    let mut db = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| Failure::Restore)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")
-        .map_err(|_| Failure::Restore)?;
-    let tx = db.transaction().map_err(|_| Failure::Restore)?;
-    for subject in subjects {
-        tx.execute(
-            "INSERT OR IGNORE INTO deleted_subjects(issuer,subject,deleted_at) VALUES(?1,?2,?3)",
-            rusqlite::params![issuer, subject, now()],
-        )
-        .map_err(|_| Failure::Isolation)?;
-    }
-    tx.commit().map_err(|_| Failure::Restore)
+    Ok(subjects)
 }
 
 // Check the entire plan before renaming either database. Recheck on
@@ -520,6 +503,47 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollback_recovers_committed_wal_before_readiness() {
+        let tmp = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let data = tmp.path().join("data");
+        files::directory(&data).unwrap();
+        files::directory(&data.join("account-workspaces")).unwrap();
+        // Copy the main file and a committed WAL while a writer still holds
+        // the synthetic source open. The target models an unclean stop.
+        for db in ["core.db", "runtime.db"] {
+            let seed = tmp.path().join(db);
+            let c = Connection::open(&seed).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                CREATE TABLE deleted_subjects(issuer TEXT, subject TEXT);
+                INSERT INTO deleted_subjects VALUES('issuer','gone');",
+            )
+            .unwrap();
+            for ext in ["", "-wal"] {
+                let name = format!("{db}{ext}");
+                let mut src = fs::File::open(tmp.path().join(&name)).unwrap();
+                let mut dst = files::create(&data.join(name)).unwrap();
+                std::io::copy(&mut src, &mut dst).unwrap();
+            }
+        }
+        assert!(check_accounts(&data, "issuer").is_err());
+        let mut ready = false;
+        original(&data, |dir| {
+            check_accounts(dir, "issuer")?;
+            assert!(tombstones(dir, "issuer")?.contains(&workspace_key("issuer", "gone")?));
+            ready = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ready);
+        for db in ["core.db", "runtime.db"] {
+            for suffix in ["-wal", "-shm"] {
+                assert!(!data.join(format!("{db}{suffix}")).exists());
+            }
+        }
+    }
+
     #[test]
     fn non_workspace_entries_and_reversed_deletion_markers_block_boot() {
         let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
@@ -818,35 +842,41 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn retired_workspace_is_carried_to_a_new_candidate_before_the_final_reset() {
+fn confirmed_retirements_are_validated_and_sorted_without_touching_the_candidate() {
     let tmp = files::Temporary::dir(&std::env::temp_dir()).unwrap();
     let data = tmp.path().join("data");
-    let copy = tmp.path().join("copy");
     let trash = data.join("deleted-workspaces");
-    let key = workspace_key("issuer", "gone").unwrap();
-    for dir in [
-        &data,
-        &copy,
-        &trash,
-        &trash.join(&key),
-        &data.join("account-workspaces"),
+    files::directory(&data).unwrap();
+    assert!(retain_retirements(&data, "issuer").unwrap().is_empty());
+    files::directory(&trash).unwrap();
+    for (subject, state) in [
+        ("乙", "confirmed"),
+        ("Z", "confirmed"),
+        ("a", "confirmed"),
+        ("hold", "unknown"),
+        ("pending", "prepared"),
     ] {
-        files::directory(dir).unwrap();
+        let key = workspace_key("issuer", subject).unwrap();
+        if state == "confirmed" {
+            files::directory(&trash.join(&key)).unwrap();
+        }
+        files::save(
+            &trash.join(format!("{key}.json")),
+            &json!({"key":key,"subject":subject,"state":state}),
+        )
+        .unwrap();
     }
+    let actual = retain_retirements(&data, "issuer").unwrap();
+    assert_eq!(json!(actual), json!(["Z", "a", "乙"]));
+    assert!(retain_retirements(&data, "another-issuer").is_err());
+    let key = workspace_key("issuer", "a").unwrap();
     files::save(
         &trash.join(format!("{key}.json")),
-        &json!({"key":key,"state":"confirmed","subject":"gone"}),
+        &json!({"key":key,"subject":"other","state":"confirmed"}),
     )
     .unwrap();
-    files::create(&copy.join("core.db")).unwrap();
-    Connection::open(copy.join("core.db")).unwrap().execute_batch(
-       "CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMARY KEY(issuer,subject))").unwrap();
-    for _ in 0..2 {
-        retain_retirements(&copy, &data, "issuer").unwrap();
-        assert!(tombstones(&copy, "issuer").unwrap().contains(&key));
-        process_intents(&copy, &data, "issuer", false).unwrap();
-        process_intents(&copy, &data, "issuer", true).unwrap();
-    }
-    assert!(trash.join(&key).exists());
-    assert!(!data.join("account-workspaces").join(key).exists());
+    assert_eq!(retain_retirements(&data, "issuer"), Err(Failure::Isolation));
 }
+
+#[cfg(all(test, windows))]
+mod handback;

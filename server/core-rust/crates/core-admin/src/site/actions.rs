@@ -232,11 +232,12 @@ impl Session<'_> {
         if accounts != s.accounts {
             return Err(Failure::Isolation);
         }
-        install::retain_retirements(&dir, &self.ops.data, &self.ops.issuer)?;
+        let retired_subjects = install::retain_retirements(&self.ops.data, &self.ops.issuer)?;
         for (kind, name) in [("sanitize", "report.json"), ("verify", "verify.json")] {
             self.current(false)?;
             let mut ctx = self.cleaner_context(&dir, &dir.join(name));
             self.attach_selection(&mut ctx)?;
+            ctx["retired_subjects"] = json!(retired_subjects);
             ctx["input"] = json!(inputs);
             ctx["required_checks"] = json!(return_check::CHECKS);
             if !self.ops.cleaner.call::<bool>(kind, &ctx)? {
@@ -270,15 +271,16 @@ impl Session<'_> {
                 self.current(false)?;
                 install::publish_candidate(&dir, &self.ops.data, &self.ops.issuer)?;
             } else {
-                self.readiness(&self.ops.data)?;
-                install::original(&self.ops.data)?;
+                install::original(&self.ops.data, |data| self.readiness(data))?;
             }
             let installed = if let Some(expected) = &s.candidate {
                 Some(expected.installed(&self.ops.data)?)
             } else {
                 None
             };
-            self.readiness(&self.ops.data)?;
+            if s.switched {
+                self.readiness(&self.ops.data)?;
+            }
             self.current(false)?;
             // After this durable point, a boot may have accepted writes.
             // Never replace the live files on a lost response or a retry.
@@ -302,9 +304,7 @@ impl Session<'_> {
             self.wait_stopped(true)?;
             // There may be new Node writes since the first launch. Checkpoint
             // those databases in place, never copy the original candidate again.
-            install::original(&self.ops.data)?;
-            self.readiness(&self.ops.data)?;
-            install::clear_closed(&self.ops.data)?;
+            install::original(&self.ops.data, |data| self.readiness(data))?;
             receipt.restart = Some(return_check::Restart::measure(&self.ops.data)?);
             self.current(false)?;
             files::save(&armed, &receipt)?;
