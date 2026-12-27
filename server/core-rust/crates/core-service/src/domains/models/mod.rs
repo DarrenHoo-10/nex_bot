@@ -239,6 +239,10 @@ impl Request<'_> {
     async fn recheck(&self) -> Result<()> {
         self.active(self.models.links.recheck(self.ctx)).await?
     }
+    async fn recheck_image(&self, session: Option<(&str, i64)>) -> Result<()> {
+        self.active(self.models.links.recheck_image(self.ctx, session))
+            .await?
+    }
     async fn before_publish(&self, attempt: &Attempt, withheld: &'static str) -> Result<()> {
         if let Err(error) = self.recheck().await {
             if !matches!(error, CoreError::StaleFence) {

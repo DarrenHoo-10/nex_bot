@@ -287,19 +287,23 @@ impl PgWrite {
     }
 
     /// Inspect the original task before asking D08 to resolve the operation
-    /// again. A cancelled tool may already have lost that mapping.
+    /// again. A cancelled tool or deleted bot may already have lost that mapping.
     pub(super) async fn image_discard_reason(
         &mut self,
         target: &ImageTarget,
     ) -> Result<Option<&'static str>> {
-        let Some((status, ended, generation)) = sqlx::query_as::<_, (String, bool, i64)>(
-            "SELECT status,ended_at IS NOT NULL,run_generation FROM app.tasks
-             WHERE wid=app.current_wid() AND id=$1 FOR SHARE",
-        )
-        .bind(&target.task)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?
+        let Some((status, ended, generation, bot_inactive, conv_deleted)) =
+            sqlx::query_as::<_, (String, bool, i64, bool, bool)>(
+                "SELECT t.status,t.ended_at IS NOT NULL,t.run_generation,b.status<>'active',c.status='deleted'
+                 FROM app.tasks t
+                 JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+                 JOIN app.conversations c ON (c.wid,c.bot_id,c.id)=(t.wid,t.bot_id,t.conversation_id)
+                 WHERE t.wid=app.current_wid() AND t.id=$1 FOR SHARE OF t,b,c",
+            )
+            .bind(&target.task)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
         else {
             // Absence alone does not prove cancellation. The full target
             // check still rejects the save, and mark_unsaved can immediately
@@ -310,6 +314,8 @@ impl PgWrite {
             "cancelling" | "cancelled" => Some("cancelled"),
             _ if ended => Some("ended"),
             _ if generation != target.run_generation => Some("superseded"),
+            _ if bot_inactive => Some("bot_deleted"),
+            _ if conv_deleted => Some("conversation_deleted"),
             "running" | "awaiting_approval" | "queued" => None,
             _ => Some("inactive"),
         })

@@ -32,6 +32,7 @@ pub struct Services {
     pub(super) shutdown: CancellationToken,
     pub(super) job: WorkspaceContext,
     pub(super) files: Arc<domains::attachments::Files>,
+    pub(super) models: std::sync::Weak<domains::models::Models>,
     pub(super) connectors: std::sync::Weak<domains::connectors::Connectors>,
     pub(super) feishu: Option<std::sync::Weak<domains::feishu::Feishu>>,
     pub(super) finance: Option<std::sync::Weak<domains::finance::Finance>>,
@@ -143,12 +144,14 @@ impl Registry {
     }
     pub(super) fn bind(&self, state: &http::AppState) -> Result<()> {
         let auth = state.service::<http::jobs::Authorization>()?;
+        let models = state.service::<domains::models::Models>()?;
         let connectors = state.service::<domains::connectors::Connectors>()?;
         let services = Services {
             store: state.store()?.clone(),
             shutdown: state.shutdown.clone(),
             job: auth.0.clone(),
             files: state.service()?,
+            models: Arc::downgrade(&models),
             connectors: Arc::downgrade(&connectors),
             feishu: state
                 .optional_service::<domains::feishu::Feishu>()

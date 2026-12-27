@@ -71,13 +71,51 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 /// Only this operation may contact G. The caller must first release the database snapshot.
 pub trait SessionCheck: Send + Sync {
     fn recheck<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext) -> Pending<'a, ()>;
+    /// Confirms a workspace job caller's task-bound session (`Some((id, version))`)
+    /// or workspace/epoch binding for verified non-session tasks (`None`).
+    /// Non-job callers always fall back to standard user `recheck`.
+    fn recheck_job<'a>(
+        &'a self,
+        ctx: &'a crate::access::WorkspaceContext,
+        _session: Option<(&'a str, i64)>,
+    ) -> Pending<'a, ()> {
+        self.recheck(ctx)
+    }
 }
 /// D02 checks the local session projection, owner and bot inside the supplied transaction.
 pub trait Links<W, R>: Send + Sync {
     fn recheck<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext) -> Pending<'a, ()>;
+    /// Rechecks session validity for an `image.generate` operation.
+    fn recheck_image<'a>(
+        &'a self,
+        ctx: &'a crate::access::WorkspaceContext,
+        _session: Option<(&'a str, i64)>,
+    ) -> Pending<'a, ()> {
+        self.recheck(ctx)
+    }
     /// Repeat the same session and scope checks in a read-only snapshot, without row locks.
     fn authorize_read<'a>(&'a self, tx: &'a mut R, bot: Option<&'a str>) -> Pending<'a, Account>;
     fn authorize<'a>(&'a self, tx: &'a mut W, bot: Option<&'a str>) -> Pending<'a, Account>;
+    /// Authorizes an `image.generate` read for `operation`, optionally returning a
+    /// task-bound `(session_id, version)` for G recheck when called by a workspace job.
+    fn authorize_image_read<'a>(
+        &'a self,
+        tx: &'a mut R,
+        _operation: &'a str,
+    ) -> Pending<'a, (Account, Option<(String, i64)>)> {
+        let fut = self.authorize_read(tx, None);
+        Box::pin(async move { Ok((fut.await?, None)) })
+    }
+    /// Authorizes an `image.generate` write/save for `operation` and `bot`.
+    fn authorize_image<'a>(
+        &'a self,
+        tx: &'a mut W,
+        _operation: &'a str,
+        bot: &'a str,
+    ) -> Pending<'a, (Account, Option<(String, i64)>)> {
+        let fut = self.authorize(tx, Some(bot));
+        Box::pin(async move { Ok((fut.await?, None)) })
+    }
     fn running<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, bool>;
     /// D06: None as old assigns active, unbound, non-external bots.
     fn reassign<'a>(

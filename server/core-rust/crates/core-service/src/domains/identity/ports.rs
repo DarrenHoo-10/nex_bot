@@ -66,6 +66,30 @@ impl core_domain::domains::models::SessionCheck for WorkspaceAuth {
             WorkspaceAuth::recheck(self, ctx, &call).await
         })
     }
+    fn recheck_job<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        session: Option<(&'a str, i64)>,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if !matches!(ctx.principal(), Principal::Job(name) if name == "workspace") {
+                return core_domain::domains::models::SessionCheck::recheck(self, ctx).await;
+            }
+            if ctx.wid() != self.wid || ctx.cut_epoch() != self.epoch {
+                return Err(CoreError::Forbidden);
+            }
+            if let Some((id, version)) = session {
+                let call = Call {
+                    deadline: Instant::now() + Duration::from_millis(TTL as u64),
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                };
+                if !self.active_session(ctx, id, version, &call).await? {
+                    return Err(CoreError::Unauthorized);
+                }
+            }
+            Ok(())
+        })
+    }
 }
 impl core_store::domains::identity::ConnectorSessionCheck for WorkspaceAuth {
     fn active<'a>(

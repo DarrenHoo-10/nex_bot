@@ -239,6 +239,7 @@ mod tests {
                 shutdown: CancellationToken::new(),
                 job: job.clone(),
                 files: files.clone(),
+                models: std::sync::Weak::new(),
                 connectors: std::sync::Weak::new(),
                 feishu: None,
                 finance: None,

@@ -54,6 +54,127 @@ impl<M: Send> PgTx<M> {
             },
         })
     }
+    /// Authorizes an `image.generate` operation. Direct user callers use their
+    /// request session; the D08 workspace job principal is bound strictly to the
+    /// executing tool call's own authorized owner account and session (never
+    /// loosening authorization to arbitrary principals).
+    pub(super) async fn image_account(
+        &mut self,
+        operation: &str,
+        bot: Option<&str>,
+        network: &Network,
+        lock: bool,
+    ) -> Result<(Account, Option<(String, i64)>)> {
+        let ctx = self.context();
+        if matches!(ctx.principal(), Principal::User(id) if id == "local-owner") {
+            return Ok((self.account(bot, network, lock).await?, None));
+        }
+        if !matches!(ctx.principal(), Principal::Job(name) if name == "workspace") {
+            return Err(CoreError::Forbidden);
+        }
+        let internal = ctx.capabilities().contains("internal-account");
+        let mut sql = "SELECT c.task_id, t.authorized_session_id,
+                EXISTS(SELECT FROM app.stock_finance_sessions z WHERE (z.wid, z.session_id) = (t.wid, t.authorized_session_id))
+            FROM app.tool_calls c
+            JOIN app.tasks t ON (t.wid, t.id) = (c.wid, c.task_id)
+            JOIN app.bots b ON (b.wid, b.id) = (t.wid, t.bot_id)
+            JOIN app.conversations v ON (v.wid, v.bot_id, v.id) = (t.wid, t.bot_id, t.conversation_id)
+            JOIN app.memberships m ON (m.wid, m.workspace_id, m.user_id) = (t.wid, t.workspace_id, t.owner_user_id)
+            JOIN app.users u ON (u.wid, u.id) = (m.wid, m.user_id)
+            WHERE c.wid = app.current_wid()
+              AND c.id = $1
+              AND c.tool_name = 'image.generate'
+              AND c.status = 'executing'
+              AND t.status IN ('running', 'awaiting_approval', 'queued')
+              AND t.ended_at IS NULL
+              AND t.workspace_id = 'personal'
+              AND t.owner_user_id = 'local-owner'
+              AND b.status = 'active'
+              AND b.workspace_id = 'personal'
+              AND b.owner_user_id = 'local-owner'
+              AND v.status <> 'deleted'
+              AND ($2::text IS NULL OR b.id = $2)
+              AND m.status = 'active'
+              AND u.status = 'active'
+              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid, f.task_id) = (t.wid, t.id))".to_owned();
+        if lock {
+            sql.push_str(" FOR SHARE OF t, b, m, u");
+        }
+        let Some((task_id, session_id, is_finance)): Option<(String, String, bool)> =
+            sqlx::query_as(&sql)
+                .bind(operation)
+                .bind(bot)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?
+        else {
+            return Err(CoreError::Forbidden);
+        };
+        if is_finance || session_id.is_empty() {
+            return Err(CoreError::Forbidden);
+        }
+        let mut session_sql = "SELECT protocol, version, revoked_at IS NULL AND expires_at > $2
+            FROM app.user_sessions
+            WHERE wid = app.current_wid() AND id = $1
+              AND workspace_id = 'personal' AND user_id = 'local-owner'"
+            .to_owned();
+        if lock {
+            session_sql.push_str(" FOR SHARE");
+        }
+        let projected: Option<(String, i64, bool)> = sqlx::query_as(&session_sql)
+            .bind(&session_id)
+            .bind(now())
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+        let remote_session = match projected {
+            Some((protocol, version, active)) => {
+                if !active {
+                    return Err(CoreError::Forbidden);
+                }
+                match protocol.as_str() {
+                    "native-v1" => Some((session_id, version)),
+                    "local" => None,
+                    _ => return Err(CoreError::Forbidden),
+                }
+            }
+            None => {
+                let verified_non_session = match session_id.as_str() {
+                    "routine" => sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM app.agent_task_links WHERE wid = app.current_wid() AND task_id = $1 AND origin = 'routine')",
+                    )
+                    .bind(&task_id)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?,
+                    "external-bot" => sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM app.conversation_inputs WHERE wid = app.current_wid() AND task_id = $1 AND client_message_id LIKE 'ext-bot:%')
+                         OR EXISTS(SELECT FROM app.message WHERE wid = app.current_wid() AND task_id = $1 AND role = 'user' AND sender_bot_id IS NOT NULL)",
+                    )
+                    .bind(&task_id)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?,
+                    _ => false,
+                };
+                if !verified_non_session {
+                    return Err(CoreError::Forbidden);
+                }
+                None
+            }
+        };
+        Ok((
+            Account {
+                owner: true,
+                network: if internal {
+                    Network::Local
+                } else {
+                    network.clone()
+                },
+            },
+            remote_session,
+        ))
+    }
     pub async fn check_projection(&mut self, id: &str, version: i64, lock: bool) -> Result<bool> {
         let mut sql="SELECT s.version FROM app.user_sessions s JOIN app.memberships m USING(wid,workspace_id,user_id)
             JOIN app.users u ON u.wid=m.wid AND u.id=m.user_id

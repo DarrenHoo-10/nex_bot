@@ -107,6 +107,9 @@ pub(super) async fn save_image_in_tx(
     else {
         return Err(CoreError::Forbidden);
     };
+    if let Some(existing) = tx.image_call_attachment(&bot_id, operation).await? {
+        return Ok(existing);
+    }
     let ext = match mime {
         "image/png" => "png",
         "image/jpeg" => "jpg",

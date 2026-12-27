@@ -185,7 +185,9 @@ impl Registration for ImageResult<'_> {
         // A provider display-name change cannot invalidate a paid result.
         // Recheck the session, task, conversation and memory epoch on every save.
         let op = &self.attempt.payload_ref;
-        self.links.authorize(tx, Some(&self.target.bot)).await?;
+        self.links
+            .authorize_image(tx, op, &self.target.bot)
+            .await?;
         let task = self.links.image_task(tx, op).await?;
         if tx.image_target(task).await? != *self.target {
             return Err(CoreError::Forbidden);

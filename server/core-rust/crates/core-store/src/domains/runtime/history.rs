@@ -186,34 +186,32 @@ impl PgRead {
     }
 }
 
-impl PgWrite {
-    /// Resolves a live, executing `image.generate` tool call bound to the current lease.
+impl<M: Send> crate::postgres::PgTx<M> {
+    /// Resolves an executing `image.generate` tool call while its task is still
+    /// live (`running`, `awaiting_approval`, or `queued`, not ended or forgotten)
+    /// and its bot and conversation are active. Does not bind to a live
+    /// `run_lease` so already-paid images survive lease expiry or same-turn waits.
     pub async fn active_image_call(
         &mut self,
         operation: &str,
     ) -> Result<Option<(String, String, String, String)>> {
-        let epoch = number(self.fence().epoch())?;
         Ok(get!(
             self,
             "SELECT c.task_id, c.bot_id, c.conversation_id, t.authorized_session_id
              FROM app.tool_calls c
              JOIN app.tasks t ON (t.wid, t.id) = (c.wid, c.task_id)
-             JOIN app.run_lease l ON (l.wid, l.task_id) = (t.wid, t.id)
              JOIN app.bots b ON (b.wid, b.id) = (t.wid, t.bot_id)
+             JOIN app.conversations v ON (v.wid, v.bot_id, v.id) = (t.wid, t.bot_id, t.conversation_id)
              WHERE c.wid = app.current_wid()
                AND c.id = $1
                AND c.tool_name = 'image.generate'
                AND c.status = 'executing'
-               AND c.delivery_run = l.run_id
-               AND l.generation = t.run_generation
-               AND l.owner_epoch = $2
-               AND l.deadline_ms > $3
                AND t.status IN ('running', 'awaiting_approval', 'queued')
                AND t.ended_at IS NULL
-               AND b.status = 'active'",
-            operation,
-            epoch,
-            now()
+               AND b.status = 'active'
+               AND v.status <> 'deleted'
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid, f.task_id) = (t.wid, t.id))",
+            operation
         ))
     }
 }
