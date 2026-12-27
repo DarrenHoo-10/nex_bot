@@ -24,17 +24,30 @@ pub async fn supervise(
     }
     let revoked = store.revoked();
     tokio::pin!(server);
-    tokio::select! {
-        biased;
-        ()=revoked.cancelled()=>{},
-        result=&mut server=>return result,
-        ()=state.shutdown.cancelled()=>return server.await,
-        ()=monitor(start,now,||store.renew_current())=>{},
+    let lease = monitor(start, now, || store.renew_current());
+    if let Some(result) = while_held(server.as_mut(), revoked.cancelled(), lease).await {
+        return result;
     }
     store.revoke();
     state.shutdown.cancel();
     server.await?;
     Err(io::Error::other("workspace lease lost"))
+}
+
+/// Keeps the lease until the server has finished, draining included: the last
+/// receipts still need it, and calls to the outside must stop once another
+/// process may own the workspace. `None` if the lease is lost before that.
+async fn while_held<T>(
+    server: impl Future<Output = T>,
+    revoked: impl Future<Output = ()>,
+    lease: impl Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        ()=revoked=>None,
+        result=server=>Some(result),
+        ()=lease=>None,
+    }
 }
 
 async fn monitor<F: Future<Output = core_domain::Result<()>>>(
@@ -100,6 +113,30 @@ mod tests {
             )
             .await;
             assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn lease_is_renewed_and_watched_until_the_drain_ends() {
+        let renewals = Cell::new(0);
+        // Runs for a second, then drains for as long as a job may.
+        let server = || sleep(Duration::from_secs(1) + super::super::DRAIN_TIMEOUT);
+        for (valid, finished) in [(usize::MAX, Some(())), (1, None)] {
+            renewals.set(0);
+            let start = Instant::now();
+            let lease = monitor(
+                SystemTime::UNIX_EPOCH,
+                || SystemTime::UNIX_EPOCH + start.elapsed(),
+                || async {
+                    renewals.set(renewals.get() + 1);
+                    if renewals.get() > valid {
+                        return Err(CoreError::StaleFence);
+                    }
+                    Ok(())
+                },
+            );
+            let result = while_held(server(), std::future::pending(), lease).await;
+            assert_eq!(result, finished);
+            assert!(renewals.get() >= 2);
         }
     }
     #[tokio::test(start_paused = true)]
