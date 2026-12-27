@@ -367,13 +367,13 @@ impl PgWrite {
             self.todo_view(id, today).await
         }
     }
-    /// D08 passes the link origin read under lock in the terminating task transaction.
+    /// D08 calls lock_workflow() first, then locks the task and reads its origin.
     /// D12 settles jobs through their own acceptance workflow.
     pub async fn todo_task_ended(&mut self, task: &str, origin: Option<&str>) -> Result<usize> {
+        self.require_workflow().await?;
         if origin == Some("job") {
             return Ok(0);
         }
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let Some((status, ended)) = sqlx::query_as::<_, (String, i64)>(
             "SELECT status,ended_at FROM app.tasks

@@ -232,7 +232,9 @@ impl PgWrite {
             ancestor = Some(origin.ancestor);
             root = origin.root;
             if origin.execution {
-                content = self.public_reply(svc, r, &content).await?;
+                content = self
+                    .public_reply(svc, r, origin.group.as_deref(), &content)
+                    .await?;
                 if quote.is_none() {
                     quote=sqlx::query_scalar("SELECT message_id FROM app.group_deliveries WHERE wid=$1 AND task_id=$2 AND group_id=$3")
                         .bind(wid).bind(task).bind(group).fetch_optional(self.connection()).await.map_err(db_error)?

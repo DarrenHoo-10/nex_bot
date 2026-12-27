@@ -185,6 +185,7 @@ fn unavailable() -> http::UnavailableRoutes {
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
         (external_bots::ROUTES, "D22 external_bots"),
         (teams::ROUTES, "D23 teams / D25 cli_sessions"),
+        (cli_sessions::ROUTES, "D25 cli_sessions / D04 delivery"),
         (
             cli_environment::ROUTES,
             "D24 cli_environment / D25 sessions",
@@ -388,7 +389,7 @@ async fn compose(
         .with_unavailable(unavailable);
     let state = bridge::install(state, job.clone())?;
     let state = cli::install(state);
-    // D23/D24 replace legacy placeholders. Preserve the same-site gate
+    // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY
         .iter()
@@ -398,6 +399,7 @@ async fn compose(
             if domains::teams::ROUTES
                 .iter()
                 .chain(domains::cli_environment::ROUTES)
+                .chain(domains::cli_sessions::ROUTES)
                 .any(|r| r.path() == route.path())
             {
                 route.csrf(http::Csrf::SameSite("Invalid request"))

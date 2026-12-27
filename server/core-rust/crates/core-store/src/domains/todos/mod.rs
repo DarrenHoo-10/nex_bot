@@ -29,6 +29,9 @@ impl<M: Send> PgTx<M> {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
+        Self::todo_projection(rows)
+    }
+    fn todo_projection(rows: Vec<String>) -> Result<Vec<Value>> {
         rows.into_iter()
             .map(|row| {
                 let mut item: Value =
@@ -44,5 +47,109 @@ impl<M: Send> PgTx<M> {
                 Ok(item)
             })
             .collect()
+    }
+}
+
+impl crate::postgres::PgRead {
+    pub async fn nex_todo_list(
+        &mut self,
+        f: &nex::Filter<'_>,
+        today: &str,
+    ) -> Result<core_domain::domains::cli_environment::calls::Reply> {
+        let stats: Value = sqlx::query_scalar(include_str!("nex.sql"))
+            .bind(self.context().wid())
+            .bind(today)
+            .bind(&f.status)
+            .bind(f.owner)
+            .bind(&f.date)
+            .bind(f.query)
+            .bind(f.limit)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+        let page = stats["page"].as_array().ok_or(CoreError::Internal)?;
+        let ids = page
+            .iter()
+            .map(|row| row["id"].as_str().ok_or(CoreError::Internal))
+            .collect::<Result<Vec<_>>>()?;
+        let query = include_str!("list.sql").replace(
+            "ORDER BY t.created_at DESC,t.id",
+            "AND t.id=ANY($5) ORDER BY array_position($5,t.id)",
+        );
+        let rows = sqlx::query_scalar(&query)
+            .bind(self.context().wid())
+            .bind(OWNER)
+            .bind(today)
+            .bind(Option::<&str>::None)
+            .bind(ids)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        let mut items = Self::todo_projection(rows)?;
+        for (row, item) in page.iter().zip(&mut items) {
+            if item["id"] != row["id"] {
+                return Err(CoreError::Busy);
+            }
+            item["ownerName"] = row["owner_name"].clone();
+            item["overdue"] = row["overdue"].clone();
+        }
+        if page.len() != items.len() {
+            return Err(CoreError::Busy);
+        }
+        Ok(nex::list(f, today, stats, items))
+    }
+    pub async fn nex_todo_item(&mut self, id: &str, today: &str) -> Result<Value> {
+        let mut item = self.todo_view(id, today).await?;
+        let owner = item["owner"].as_str().ok_or(CoreError::Internal)?;
+        let name = if owner == "me" {
+            "我".to_owned()
+        } else {
+            sqlx::query_scalar::<_, String>(
+                "SELECT coalesce(nullif(trim(name),''),id) FROM app.bots WHERE wid=$1 AND id=$2",
+            )
+            .bind(self.context().wid())
+            .bind(owner)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .unwrap_or_else(|| owner.to_owned())
+        };
+        item["ownerName"] = json!(name);
+        item["overdue"] = json!(
+            item["status"] != "done"
+                && item["date"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s < today)
+        );
+        Ok(item)
+    }
+}
+
+impl PgWrite {
+    /// Record the lease, never the pairing code or installation command.
+    pub async fn remember_linux_pairing(
+        &mut self,
+        receipt: &str,
+        session: &str,
+        generation: Uuid,
+        expires: i64,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        sqlx::query("INSERT INTO app.todo_linux_receipts(wid,receipt,session_key,generation,expires_at) VALUES($1,$2,$3,$4,$5)")
+            .bind(self.context().wid()).bind(receipt).bind(session).bind(generation).bind(expires)
+            .execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+}
+impl crate::postgres::PgRead {
+    pub async fn previous_linux_pairing(
+        &mut self,
+        receipt: &str,
+        session: &str,
+        generation: Uuid,
+    ) -> Result<i64> {
+        sqlx::query_scalar("SELECT expires_at FROM app.todo_linux_receipts WHERE wid=$1 AND receipt=$2 AND session_key=$3 AND generation=$4")
+            .bind(self.context().wid()).bind(receipt).bind(session).bind(generation)
+            .fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)
     }
 }

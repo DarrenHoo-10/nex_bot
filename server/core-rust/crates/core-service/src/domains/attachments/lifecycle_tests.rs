@@ -1,5 +1,6 @@
 use super::*;
-use core_domain::domains::bots::{Cleanup, Phase};
+use core_domain::domains::bots::{self, Cleaner, Cleanup, CleanupOwner, Phase};
+use core_store::domains::bots::{Cleaners, fixture::FixtureCleaner};
 use core_store::postgres::{Outcome, fixture::Database};
 
 fn page<'a>(cursor: &'a str) -> Cleanup<'a> {
@@ -116,6 +117,7 @@ async fn waiters(db: Database) {
             VALUES(app.current_wid(),'pending','content','text/plain',4,'other','s',1);
         INSERT INTO app.pending_attachment_uploads VALUES(app.current_wid(),'pending','upload-key',1);").await;
     let mut tx = store.write(&ctx, &f).await.unwrap();
+    tx.lock_workflow().await.unwrap();
     assert!(adapter.reserve_object(&mut tx, "key", "bad").await.is_err());
     assert!(
         adapter
@@ -135,13 +137,40 @@ async fn waiters(db: Database) {
             .await
             .unwrap()
     );
-    assert_ne!(
+    assert_eq!(
         adapter
             .attachment_status(&mut tx, "upload", "b")
             .await
             .unwrap(),
-        AttachmentProgress::Complete
+        AttachmentProgress::Pending
     );
+    tx.stage_object("pending", "upload-key", now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    let upload = tx.claim_due(PUT, 1).await.unwrap().pop().unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    tx.sending(&upload).await.unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    tx.finish(&upload, Outcome::Sent("verified")).await.unwrap();
     tx.confirm_object("pending", "upload-key", &"a".repeat(64))
         .await
         .unwrap();
@@ -175,6 +204,10 @@ async fn waiters(db: Database) {
             adapter.attachment_status(&mut read, op, "b").await.unwrap(),
             AttachmentProgress::Pending
         );
+        assert_eq!(
+            read.bot_operation(op, &adapter).await.unwrap().status,
+            "cleaning"
+        );
     }
     drop(read);
     let mut tx = store.write(&ctx, &f).await.unwrap();
@@ -187,6 +220,10 @@ async fn waiters(db: Database) {
         assert_eq!(
             adapter.attachment_status(&mut tx, op, "b").await.unwrap(),
             AttachmentProgress::NeedsRetry
+        );
+        assert_eq!(
+            tx.bot_operation(op, &adapter).await.unwrap().status,
+            "needs_retry"
         );
     }
     tx.commit().await.unwrap();
@@ -223,6 +260,29 @@ async fn retiring_bot_and_concurrent_avatar_reference_serialize_on_one_object() 
     isolated(|db| race(db, false)).await;
 }
 
+// Use the real D06 phase dispatcher. Only Attachments runs in this test.
+fn cleaners(adapter: AttachmentLifecycle) -> Cleaners {
+    let mut owners = std::collections::BTreeSet::new();
+    let mut phase = Phase::References;
+    loop {
+        owners.extend(phase.owners().iter().copied());
+        if phase == Phase::Finish {
+            break;
+        }
+        phase = Phase::parse(phase.next()).unwrap();
+    }
+    let adapter = Arc::new(adapter);
+    Cleaners::new(owners.into_iter().map(|owner| {
+        let handler: Arc<dyn Cleaner<PgWrite>> = if owner == CleanupOwner::D14 {
+            adapter.clone()
+        } else {
+            Arc::new(FixtureCleaner(owner))
+        };
+        (owner, handler)
+    }))
+    .unwrap()
+}
+
 async fn race(db: Database, reference_first: bool) {
     let store = db.store().await;
     let (ctx, _) = workspace(db.wid, 1);
@@ -251,8 +311,9 @@ async fn race(db: Database, reference_first: bool) {
     let mut publish = store.write(&ctx, &f).await.unwrap();
     let work = retire.next_cleanup().await.unwrap().unwrap();
     assert_eq!(work.id, "op");
+    let cleaners = cleaners(adapter);
     let cleanup = async move |mut tx: PgWrite| {
-        assert_eq!(adapter.clean(&mut tx, page("")).await.unwrap(), None);
+        tx.clean_bot(&cleaners, &work).await.unwrap();
         tx.queue_deletions(now_ms()).await.unwrap();
         let a = tx.claim_due(DELETE, 1).await.unwrap().pop().unwrap();
         tx.sending(&a).await.unwrap();
@@ -306,4 +367,223 @@ async fn race(db: Database, reference_first: bool) {
         AttachmentProgress::Complete
     );
     service.abort();
+}
+
+#[tokio::test]
+async fn archive_cleanup_uses_indexes_at_ten_thousand_rows() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        for page in 0..20 {
+            let lo = page * 500 + 1;
+            let hi = lo + 499;
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+                SELECT app.current_wid(),'file'||n,'test','text/plain',1,'b','s',1 FROM generate_series({lo},{hi}) n;
+                INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated,complete)
+                SELECT app.current_wid(),'a'||n,'s','b','test','text/plain',1,1,n%2=0 FROM generate_series({lo},{hi}) n;")).await;
+            store.renew_current().await.unwrap();
+        }
+        for table in ["archive_upload", "chat_attachments"] {
+            sqlx::query(&format!("ANALYZE app.{table}"))
+                .execute(&db.admin)
+                .await
+                .unwrap();
+        }
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let plan = tx.explain_archive_cleanup("b").await.unwrap();
+        eprintln!("{plan}");
+        assert!(plan.contains("archive_cleanup_bot") && plan.contains("chat_attachments_pkey"));
+        assert!(
+            !plan.contains("Seq Scan on chat_attachments")
+                && !plan.contains("Seq Scan on archive_upload")
+        );
+        drop(tx);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn imported_references_can_be_withdrawn_during_or_after_a_delete() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let adapter = AttachmentLifecycle::new(Arc::new(Proof(ctx.clone(), AtomicBool::new(true))));
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+            SELECT app.current_wid(),k,'file','text/plain',1,'b','s',1 FROM unnest(ARRAY['gone','lost']) k;
+            INSERT INTO app.attachment_objects SELECT wid,id,id,repeat('a',64) FROM app.chat_attachments WHERE bot_id='b';
+            INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at)
+              SELECT wid,id,1 FROM app.chat_attachments WHERE bot_id='b';
+            INSERT INTO app.bot_object_reservations VALUES(app.current_wid(),'lost','d14:previous');").await;
+        db.seed(&store, &ctx, &f, RETIRE).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.queue_deletions(now_ms()).await.unwrap();
+        let attempts = tx.claim_due(DELETE, 2).await.unwrap();
+        assert_eq!(attempts.len(), 2);
+        for a in attempts {
+            tx.sending(&a).await.unwrap();
+            tx.finish(
+                &a,
+                if a.payload_ref == "gone" {
+                    Outcome::Sent("deleted")
+                } else {
+                    Outcome::Unknown
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(adapter.clean(&mut tx, page("")).await.unwrap(), None);
+        assert_eq!(
+            tx.attachment_progress("op", "b").await.unwrap(),
+            AttachmentProgress::NeedsRetry
+        );
+        assert!(tx.guard_attachment_object_reference("lost").await.is_err());
+        tx.queue_deletions(now_ms()).await.unwrap();
+        assert!(tx.commit().await.unwrap().effects.is_empty());
+        let tracked: Vec<(String,bool,bool)> = sqlx::query_as(
+            "SELECT object_key,settled_at IS NOT NULL,EXISTS(
+             SELECT FROM app.pending_attachment_deletions d WHERE d.wid=a.wid AND d.object_key=a.object_key)
+             FROM app.attachment_withdrawals a ORDER BY object_key")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(
+            tracked,
+            [("gone".into(), true, false), ("lost".into(), false, true)]
+        );
+    }
+    isolated(run).await;
+}
+
+// Mirror the two D06 callbacks the composition root delegates to D14.
+struct Handoff(AttachmentLifecycle);
+impl bots::AttachmentStatus<PgWrite> for Handoff {
+    fn attachment_status<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a str,
+        bot: &'a str,
+    ) -> bots::Pending<'a, bots::AttachmentState> {
+        bots::AttachmentStatus::attachment_status(&self.0, tx, op, bot)
+    }
+}
+impl bots::Links<PgWrite> for Handoff {
+    fn reserve_object<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        key: &'a str,
+        token: &'a str,
+    ) -> bots::Pending<'a, bool> {
+        Box::pin(self.0.reserve_object(tx, key, token))
+    }
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: bots::Action,
+        _: Option<&'a str>,
+    ) -> bots::Pending<'a, bots::Access> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn update<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: bots::Update<'a>,
+    ) -> bots::Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn approval_version<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> bots::Pending<'a, i64> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> bots::Pending<'a, bots::Impact> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+}
+
+#[tokio::test]
+async fn bot_worker_hands_off_attachment_and_keeps_owner_closed_keys_retired() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let links = Handoff(AttachmentLifecycle::new(Arc::new(Proof(
+            ctx.clone(),
+            AtomicBool::new(true),
+        ))));
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "
+            INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at)
+               VALUES(app.current_wid(),'op','preview','b',1);
+            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+               SELECT app.current_wid(),'op',k FROM unnest(ARRAY['file','avatar']) k;
+            INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at)
+               VALUES(app.current_wid(),'file',1);",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.recover_bot_objects().await.unwrap();
+        tx.commit().await.unwrap();
+        let mut avatar = None;
+        for _ in 0..2 {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+            let claim = tx
+                .start_bot_object(&links, attempt, &Default::default())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            if let Some(claim) = claim {
+                assert_eq!(claim.key, "avatar");
+                assert!(avatar.replace(claim).is_none());
+            }
+        }
+        let claim = avatar.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.finish_bot_object(&claim, bots::Deleted::Unknown)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.close_bot_object(claim.attempt.attempt_id).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        // The active reservation is gone, but the D06 owner closure is permanent.
+        assert_eq!(
+            tx.stage_object("new", "avatar", now_ms()).await,
+            Err(CoreError::Conflict)
+        );
+        assert_eq!(
+            tx.confirm_object("new", "avatar", &"a".repeat(64)).await,
+            Err(CoreError::Conflict)
+        );
+        assert_eq!(
+            tx.bot_operation("op", &links).await.unwrap().status,
+            "cleaning"
+        );
+        tx.queue_deletions(now_ms()).await.unwrap();
+        let mut deletes = tx.claim_due(DELETE, 2).await.unwrap();
+        assert_eq!(deletes.len(), 1);
+        let file = deletes.pop().unwrap();
+        assert_eq!(file.payload_ref, "file");
+        tx.sending(&file).await.unwrap();
+        tx.finish(&file, Outcome::Sent("deleted")).await.unwrap();
+        tx.deleted_object("file").await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.bot_operation("op", &links.0).await.unwrap().status,
+            "completed"
+        );
+    }
+    isolated(run).await;
 }

@@ -1,0 +1,159 @@
+{
+  "at": 1767243600000,
+  "errors": [
+    {
+      "text": "usage limit | 1767247200",
+      "kind": "usage_limit",
+      "reset": 1767247200000,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "quota resets in 1 hour and 15 minutes",
+      "kind": "usage_limit",
+      "reset": 1767248100000,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "额度 30 分钟后恢复",
+      "kind": "usage_limit",
+      "reset": 1767245400000,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "usage limit 2026-01-01 14:00:00+08:00",
+      "kind": "usage_limit",
+      "reset": 1767247200000,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "usage limit resets 8:00 pm (Asia/Shanghai)",
+      "kind": "usage_limit",
+      "reset": 1767268800000,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "usage limit resets 14:20",
+      "kind": "usage_limit",
+      "reset": 1767248400000,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "invalid api key",
+      "kind": "other",
+      "reset": null,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "rate limited 429",
+      "kind": "rate_limit",
+      "reset": null,
+      "retry": [
+        60000,
+        120000,
+        240000
+      ]
+    },
+    {
+      "text": "ETIMEDOUT",
+      "kind": "transient",
+      "reset": null,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "503 temporarily unavailable",
+      "kind": "transient",
+      "reset": null,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "prompt is too long",
+      "kind": "other",
+      "reset": null,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    },
+    {
+      "text": "quota",
+      "kind": "usage_limit",
+      "reset": null,
+      "retry": [
+        15000,
+        30000,
+        60000
+      ]
+    }
+  ],
+  "waits": [
+    {
+      "text": "Wait for 29 seconds",
+      "wait": null
+    },
+    {
+      "text": "wait 30 seconds",
+      "wait": 30000
+    },
+    {
+      "text": "等 1.5 分钟",
+      "wait": 90000
+    },
+    {
+      "text": "稍后 2 小时",
+      "wait": 7200000
+    },
+    {
+      "text": "check back in 6 hours",
+      "wait": 21600000
+    },
+    {
+      "text": "sleep 9 hours",
+      "wait": null
+    },
+    {
+      "text": "resume in 2 minutes?",
+      "wait": null
+    },
+    {
+      "text": "完成",
+      "wait": null
+    }
+  ]
+}

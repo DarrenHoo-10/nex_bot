@@ -1,0 +1,27 @@
+{
+  "deletedKeys": [
+    "d:pi:worker",
+    "d:pi:lead",
+    "d:pi:next"
+  ],
+  "frames": [
+    {
+      "op": "delete",
+      "args": {
+        "ref": "pi:worker"
+      }
+    },
+    {
+      "op": "delete",
+      "args": {
+        "ref": "pi:lead"
+      }
+    },
+    {
+      "op": "delete",
+      "args": {
+        "ref": "pi:next"
+      }
+    }
+  ]
+}

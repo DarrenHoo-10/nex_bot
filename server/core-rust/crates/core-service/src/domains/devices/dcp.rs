@@ -490,7 +490,7 @@ impl Socket {
             }
             _ => return Ok(()),
         };
-        let (v, receipt) = if text.len() > 16 * 1024 {
+        let (mut v, receipt) = if text.len() > 16 * 1024 {
             tokio::task::spawn_blocking(move || decode_frame(&text))
                 .await
                 .map_err(|_| CoreError::Internal)??
@@ -518,17 +518,16 @@ impl Socket {
                     wire_hash: &wire,
                     failed,
                 };
-                let receipt = DeviceReceipt {
+                let disposition = register_device_result(
+                    &self.app,
+                    &self.ctx,
+                    &self.fence,
                     link,
-                    proof: &proof,
-                    result: &v["result"],
-                    runtime: self.g.ports.runtime.as_ref(),
-                };
-                let disposition = self
-                    .app
-                    .store()?
-                    .register_result(&self.ctx, &self.fence, &receipt)
-                    .await?;
+                    &proof,
+                    v["result"].take(),
+                    self.g.ports.runtime.as_ref(),
+                )
+                .await?;
                 control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
                 if disposition == ReceiptStatus::Duplicate {
                     return self.advance(control, round, &v);
@@ -680,6 +679,52 @@ impl Socket {
         self.advance(control, round, &v)
     }
 }
+pub(super) async fn register_device_result(
+    app: &AppState,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    link: &Link,
+    proof: &ReceiptProof<'_>,
+    raw: Value,
+    runtime: &dyn Runtime<PgWrite>,
+) -> Result<ReceiptStatus> {
+    let store = app.store()?;
+    let key = app.service::<core_domain::domains::vault::VaultKey>()?;
+    let raw = Arc::new(raw);
+    for pass in 0..2 {
+        let masks = {
+            let mut read = store.read(ctx).await?;
+            read.check_device_connection(link).await?;
+            read.device_masks(&key).await?
+        };
+        let input = raw.clone();
+        let result = tokio::task::spawn_blocking(move || masks.prepare(&input))
+            .await
+            .map_err(|_| CoreError::Internal)??;
+        let receipt = DeviceReceipt {
+            link,
+            proof,
+            result: &result,
+            runtime,
+        };
+        let outcome = store.register_result(ctx, fence, &receipt).await;
+        // A vault edit invalidates only the CPU work, never the original call.
+        if pass == 0
+            && matches!(
+                outcome,
+                Err(CoreError::Vault {
+                    code: Some("device_masks_changed"),
+                    ..
+                })
+            )
+        {
+            continue;
+        }
+        return outcome;
+    }
+    Err(CoreError::Conflict)
+}
+
 type DecodedReceipt = (String, String, String, bool);
 fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)> {
     let value: Value = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
