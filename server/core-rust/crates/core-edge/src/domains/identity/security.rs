@@ -13,6 +13,45 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashSet, net::SocketAddr};
 use url::Url;
 
+/// Parses `NEX_CORE_TRUST_PROXY` and `NEX_CORE_TRUST_PROXY_HEADER` matching
+/// legacy `service.ts` / `index.ts`: enabled only when `NEX_CORE_TRUST_PROXY == "1"`,
+/// defaulting to `x-forwarded-for`, allowing only `x-forwarded-for`, `x-real-ip`,
+/// or `cf-connecting-ip`. Rejects unknown header names when trust-proxy is enabled.
+pub fn parse_trust_proxy(
+    trust: Option<&str>,
+    header: Option<&str>,
+) -> Result<Option<&'static str>> {
+    if trust != Some("1") {
+        return Ok(None);
+    }
+    let configured = header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match configured.as_deref() {
+        None | Some("x-forwarded-for") => Ok(Some("x-forwarded-for")),
+        Some("x-real-ip") => Ok(Some("x-real-ip")),
+        Some("cf-connecting-ip") => Ok(Some("cf-connecting-ip")),
+        Some(_) => Err(CoreError::Invalid),
+    }
+}
+
+pub fn trust_proxy_from_env() -> Result<Option<&'static str>> {
+    let trust = std::env::var("NEX_CORE_TRUST_PROXY").ok();
+    let header = std::env::var("NEX_CORE_TRUST_PROXY_HEADER").ok();
+    parse_trust_proxy(trust.as_deref(), header.as_deref())
+}
+
+/// Returns the local Host header values accepted for a bound listener address.
+pub fn local_hosts(addr: SocketAddr) -> Vec<String> {
+    let mut hosts = vec![addr.to_string()];
+    let localhost = format!("localhost:{}", addr.port());
+    if !hosts.contains(&localhost) {
+        hosts.push(localhost);
+    }
+    hosts
+}
+
 #[derive(Clone)]
 pub struct Security {
     hosts: HashSet<String>,
@@ -457,5 +496,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn trust_proxy_env_parser_and_local_hosts_match_legacy() {
+        assert_eq!(parse_trust_proxy(None, None).unwrap(), None);
+        assert_eq!(parse_trust_proxy(Some("0"), Some("x-real-ip")).unwrap(), None);
+        assert_eq!(parse_trust_proxy(Some("true"), None).unwrap(), None);
+        // When trust proxy is disabled, an unused header env var does not break startup.
+        assert_eq!(
+            parse_trust_proxy(None, Some("x-unknown-header")).unwrap(),
+            None
+        );
+
+        assert_eq!(
+            parse_trust_proxy(Some("1"), None).unwrap(),
+            Some("x-forwarded-for")
+        );
+        assert_eq!(
+            parse_trust_proxy(Some("1"), Some("  ")).unwrap(),
+            Some("x-forwarded-for")
+        );
+        assert_eq!(
+            parse_trust_proxy(Some("1"), Some(" X-Real-IP ")).unwrap(),
+            Some("x-real-ip")
+        );
+        assert_eq!(
+            parse_trust_proxy(Some("1"), Some("CF-Connecting-IP")).unwrap(),
+            Some("cf-connecting-ip")
+        );
+        assert!(parse_trust_proxy(Some("1"), Some("x-evil-ip")).is_err());
+
+        assert_eq!(
+            local_hosts("127.0.0.1:8800".parse().unwrap()),
+            vec!["127.0.0.1:8800".to_owned(), "localhost:8800".to_owned()]
+        );
+        assert_eq!(
+            local_hosts("[::1]:8800".parse().unwrap()),
+            vec!["[::1]:8800".to_owned(), "localhost:8800".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn ingress_trust_proxy_separates_proxied_clients_and_blocks_spoofing() {
+        let header = parse_trust_proxy(Some("1"), Some("x-forwarded-for")).unwrap();
+        let trusted = Security::new(
+            "https://example.org",
+            &local_hosts("127.0.0.1:8800".parse().unwrap()),
+            header,
+            None,
+        )
+        .unwrap();
+        let untrusted = Security::new(
+            "https://example.org",
+            &local_hosts("127.0.0.1:8800".parse().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        async fn peer_from(sec: Security, socket: SocketAddr, xff: Option<&str>) -> Value {
+            let state = http::AppState::locked(CancellationToken::new()).with_service(sec);
+            let app = layer(
+                Router::new().fallback(|req: Request| async move {
+                    let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
+                    reply(
+                        200,
+                        json!({
+                            "ip": peer.ip.map(|ip| ip.to_string()),
+                            "loopback": peer.loopback,
+                            "private": peer.private,
+                        }),
+                    )
+                }),
+                &state,
+            );
+            let mut builder = Request::get("/api/test").header("host", "example.org");
+            if let Some(xff) = xff {
+                builder = builder.header("x-forwarded-for", xff);
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(socket));
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let raw = to_bytes(resp.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<Value>(&raw).unwrap()
+        }
+
+        let loopback: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.9:50002".parse().unwrap();
+
+        // Two distinct users behind local reverse proxy get distinct IPs (no shared loopback bucket).
+        let u1 = peer_from(trusted.clone(), loopback, Some("198.51.100.1")).await;
+        let u2 = peer_from(trusted.clone(), loopback, Some("198.51.100.2")).await;
+        assert_eq!(u1["ip"], "198.51.100.1");
+        assert_eq!(u2["ip"], "198.51.100.2");
+        assert_eq!(u1["loopback"], false);
+
+        // Non-loopback client cannot spoof X-Forwarded-For even when trust-proxy is enabled.
+        let spoofed = peer_from(trusted, remote, Some("198.51.100.99")).await;
+        assert_eq!(spoofed["ip"], "203.0.113.9");
+        assert_eq!(spoofed["loopback"], false);
+
+        // With trust-proxy disabled, forwarded header from loopback is never trusted.
+        let disabled = peer_from(untrusted, loopback, Some("198.51.100.1")).await;
+        assert!(disabled["ip"].is_null());
+        assert_eq!(disabled["loopback"], false);
     }
 }

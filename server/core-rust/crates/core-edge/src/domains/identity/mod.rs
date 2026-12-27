@@ -40,7 +40,9 @@ pub use directory::DeviceDirectory;
 mod security;
 pub(crate) mod speech;
 pub(crate) use security::LocalJson;
-pub use security::{Security, serve_public};
+pub use security::{
+    Security, local_hosts, parse_trust_proxy, serve_public, trust_proxy_from_env,
+};
 mod protection;
 mod provider;
 pub use protection::ProtectionLog;
