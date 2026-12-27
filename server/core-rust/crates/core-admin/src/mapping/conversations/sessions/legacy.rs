@@ -137,7 +137,7 @@ pub(crate) struct NoteScope(HashSet<String>);
 impl NoteScope {
     pub(crate) fn read(db: &Connection, mappings: &[Mapping]) -> Result<Self> {
         let tables: HashSet<String> = mappings.iter().map(|m| m.source.to_owned()).collect();
-        if !tables.contains("group_messages") || !mappings.iter().any(|m| Self::notes(m)) {
+        if !tables.contains("group_messages") || !mappings.iter().any(Self::notes) {
             return Ok(Self::default());
         }
         let groups = Groups::read(db, &tables)?;
