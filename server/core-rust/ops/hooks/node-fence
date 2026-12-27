@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec /Users/Shared/nexbot-local/ops/core-admin site node-fence "$@"

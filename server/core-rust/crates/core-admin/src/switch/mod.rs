@@ -12,7 +12,6 @@ pub mod postgres;
 pub mod protections;
 pub use protections::{ProtectionDir, ProtectionDirs};
 mod restore_check;
-pub mod returning;
 pub use engine::*;
 pub use evidence::*;
 mod plan;
@@ -22,7 +21,7 @@ pub mod host;
 mod mac;
 pub use cli::COMMANDS;
 
-type Result<T> = std::result::Result<T, Failure>;
+pub(crate) type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
@@ -44,12 +43,13 @@ pub enum Failure {
     Process,
     Postgres,
     Ledger,
+    ProtectionUnavailable,
     Health,
 }
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
-fn digest(data: &[u8]) -> String {
+pub(crate) fn digest(data: &[u8]) -> String {
     use ring::digest::{SHA256, digest};
     digest(&SHA256, data)
         .as_ref()
@@ -57,7 +57,7 @@ fn digest(data: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn valid_hash(s: &str) -> bool {
+pub(crate) fn valid_hash(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())

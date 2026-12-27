@@ -1,6 +1,5 @@
 use super::*;
 use host::{Health, Local, Process, Site, Traffic};
-use returning::ReturnProvider;
 use serde_json::json;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
@@ -14,11 +13,7 @@ enum Action {
     Backup,
     RestoreCheck,
     Preserve,
-    Pending,
-    Reconcile,
-    ResumeDomain,
     ExportDrill,
-    RecoverHold,
 }
 use Action::*;
 
@@ -37,18 +32,6 @@ fn invoke(action: Action, args: &[OsString]) -> ExitCode {
     }
 }
 pub const COMMANDS: &[crate::Command] = &[
-    crate::Command {
-        name: "switch-pending",
-        run: |args| invoke(Pending, args),
-    },
-    crate::Command {
-        name: "switch-reconcile",
-        run: |args| invoke(Reconcile, args),
-    },
-    crate::Command {
-        name: "switch-resume-domain",
-        run: |args| invoke(ResumeDomain, args),
-    },
     crate::Command {
         name: "switch-init",
         run: |args| invoke(Init, args),
@@ -85,10 +68,6 @@ pub const COMMANDS: &[crate::Command] = &[
         name: "switch-export-drill",
         run: |args| invoke(ExportDrill, args),
     },
-    crate::Command {
-        name: "switch-recover-hold",
-        run: |args| invoke(RecoverHold, args),
-    },
 ];
 
 fn status(host: &Local<'_>, s: &State) {
@@ -113,9 +92,10 @@ fn status(host: &Local<'_>, s: &State) {
         "{}",
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
         "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,"pg_error":pg_error,
-        "disk":capacity,"daily":latest,"paused":s.paused,"backup_ms":s.backup_ms,"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
-        "primary_window_ms":s.drain_ms.map(|t|s.work_live_ms.unwrap_or_else(now).saturating_sub(t)),
-        "public_window_ms":s.public_ms.map(|t|s.public_live_ms.unwrap_or_else(now).saturating_sub(t))})
+        "disk":capacity,"daily":latest,"backup_ms":s.backup_ms,"emergency":s.emergency,
+        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
+        "primary_window_ms":s.stopped_ms.map(|t|s.work_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t)),
+        "public_window_ms":s.stopped_ms.map(|t|s.public_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t))})
     );
 }
 fn accepted(h: &Health, returning: bool, accounts: usize) -> bool {
@@ -150,8 +130,8 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         || flag != "--root"
         || extra.len()
             != match action {
-                Reconcile => 2,
-                ResumeDomain | ExportDrill | RecoverHold => 1,
+                ExportDrill => 1,
+                Rollback if extra.first().is_some_and(|v| v == "--confirm-emergency") => 1,
                 _ => 0,
             }
     {
@@ -179,7 +159,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         );
         return Ok(0);
     }
-    if matches!(action, Status | Pending | ExportDrill) {
+    if matches!(action, Status | ExportDrill) {
         let s = Journal::read(&root)?;
         site.bind(&s)?;
         if action == ExportDrill {
@@ -211,75 +191,13 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             );
             return Ok(0);
         }
-        if action == Pending {
-            println!(
-                "{}",
-                returning::pending(&root.join(s.cut_id.to_string()), &s)?
-            );
-            return Ok(0);
-        }
         status(&host, &s);
         return Ok(0);
     }
     let (mut journal, mut s) = Journal::resume(&root)?;
     site.bind(&s)?;
     match action {
-        Init | Status | Pending | ExportDrill => return Err(Failure::Usage),
-        RecoverHold => {
-            let mode = match extra[0].to_str() {
-                Some("pg") => HoldRecovery::PgVerified,
-                Some("offline") => HoldRecovery::OfflineRestricted,
-                _ => return Err(Failure::Usage),
-            };
-            if mode == HoldRecovery::PgVerified {
-                host.switch_pg(&s, false)?;
-                let mut probe_state = s.clone();
-                probe_state.pg_offline = false;
-                if host.seals(&probe_state)?.is_none() {
-                    return Err(Failure::Postgres);
-                }
-            }
-            returning::begin_hold_recovery(&mut s, mode)?;
-            journal.append(&s)?;
-        }
-        Reconcile | ResumeDomain => {
-            if s.exit() == 20
-                || !s.switched
-                || s.rollback_id.is_none()
-                || !accepted(&host.health(&s)?, true)
-            {
-                return Err(Failure::Stale);
-            }
-            let dir = files::generation(&root, &s)?;
-            let name = extra[0].to_str().ok_or(Failure::Usage)?;
-            let domain =
-                || serde_json::from_value::<Domain>(json!(name)).map_err(|_| Failure::Usage);
-            if action == Reconcile {
-                let key = extra[1].to_str().ok_or(Failure::Usage)?;
-                let changed = if name == "protection" {
-                    let seals = host.seals(&s)?.ok_or(Failure::Postgres)?;
-                    returning::resolve_protection(&dir, &s, key, &seals)?
-                } else {
-                    let d = domain()?;
-                    let proof = host.fresh_return(&s, d)?;
-                    returning::reconcile(&dir, &s, d, key, proof)?
-                };
-                println!(
-                    "{}",
-                    json!({"phase":s.phase,"settled":changed,"exit":s.exit()})
-                );
-                return Ok(s.exit());
-            }
-            let d = domain()?;
-            let seals = if s.incomplete_protections.contains(&d) {
-                host.seals(&s)?
-            } else {
-                None
-            };
-            let proof = host.fresh_return(&s, d)?;
-            returning::resume_domain(&dir, &mut s, d, &proof, seals.as_ref())?;
-            journal.append(&s)?;
-        }
+        Init | Status | ExportDrill => return Err(Failure::Usage),
         Next => {
             if s.rollback_id.is_none()
                 || s.phase != Phase::NodeActive
@@ -289,7 +207,6 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             {
                 return Err(Failure::Stale);
             }
-            returning::check_ready_for_next(&files::generation(&root, &s)?, &s)?;
             s = new(s.epoch().checked_add(1).ok_or(Failure::Stale)?)?;
             journal.append(&s)?;
             println!(
@@ -350,7 +267,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             if !s.preserved {
                 let (total, free) = host.capacity()?;
                 site.inventory.budget.check(total, free)?;
-                host.switch_pg(&s, false)?;
+                host.switch_pg(&s, postgres::Change::Freeze)?;
                 host.pg_backup(&files::generation(&root, &s)?, "returned", false)?;
                 s.preserved = true;
                 journal.append(&s)?;
@@ -361,7 +278,32 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             );
             return Ok(s.exit());
         }
-        Rollback => rollback(&mut journal, &mut s)?,
+        Rollback => {
+            if !extra.is_empty() {
+                if s.next != Step::Sanitize
+                    || !s.pending
+                    || !s.pg_offline
+                    || s.rollback_id.is_none()
+                    || !(matches!(
+                        protections::read(&site.protection, &s),
+                        Err(Failure::Ledger)
+                    ) || matches!(
+                        host.supplement(&s).and_then(|item| item.check(&s)),
+                        Err(Failure::ProtectionUnavailable)
+                    ))
+                {
+                    return Err(Failure::Usage);
+                }
+                s.emergency = true;
+                journal.append(&s)?;
+            } else if s.next == Step::Sanitize && s.pg_offline && s.pending && !s.emergency {
+                // A manual retry after PG recovery must actually freeze before reading it.
+                s.next = Step::Freeze;
+                s.pending = false;
+                journal.append(&s)?;
+            }
+            rollback(&mut journal, &mut s)?;
+        }
         Cut if s.rollback_id.is_some() => return Err(Failure::Stale),
         Cut => (),
     }
@@ -380,13 +322,25 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         result = drive(&mut journal, &mut s, &mut driver).and(Err(Failure::Health));
         health = driver.platform.health(&s).ok();
     }
+    if result == Err(Failure::ProtectionUnavailable) {
+        eprintln!(
+            "保护日志或最近 15 分钟的导出不可用，未启动。等待 PG 恢复后重试，或在离线时明确选择 --confirm-emergency 使主账号全部登录和设备凭据失效，关闭主账号及共享飞书外部通道。"
+        );
+    }
+    if s.pg_offline
+        && let Some(export) = &s.supplement
+    {
+        eprintln!(
+            "PG 离线，请人工核对这段时间内的解绑（Unix 毫秒） {} 至 {}",
+            export.captured_ms,
+            s.returned_ms.unwrap_or_else(now)
+        );
+    }
     let verified = health
         .as_ref()
         .is_some_and(|h| accepted(h, s.rollback_id.is_some()));
     let code = if !verified || s.next != Step::Complete {
         20
-    } else if !s.paused.is_empty() {
-        10
     } else if result.is_err() {
         30
     } else {
@@ -395,7 +349,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     println!(
         "{}",
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
-        "recorded_route":s.traffic(),"error":result.err(),"next_step":s.next,"paused":s.paused,
+        "recorded_route":s.traffic(),"error":result.err(),"next_step":s.next,
         "pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
         "retry":if s.next==Step::Complete{None}else if s.rollback_id.is_some(){Some("rollback")}else{Some("cut")},"exit":code})
     );

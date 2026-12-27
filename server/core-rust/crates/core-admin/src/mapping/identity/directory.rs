@@ -103,7 +103,7 @@ CREATE TABLE routes(kind TEXT,digest BLOB,target_wid TEXT,target TEXT,route_vers
 CREATE TABLE legacy(digest BLOB PRIMARY KEY,kind TEXT,session_id TEXT,issuer TEXT,subject TEXT);
 CREATE TABLE resources(kind TEXT,digest BLOB,principal TEXT,PRIMARY KEY(kind,digest));";
 
-fn source(path: &Path) -> Result<Connection> {
+fn source(path: &Path, full_check: bool) -> Result<Connection> {
     if !path.symlink_metadata()?.is_file() {
         return Err(Error::Source);
     }
@@ -119,7 +119,8 @@ fn source(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")?;
-    if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok" {
+    if full_check && db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
+    {
         return Err(Error::Integrity);
     }
     Ok(db)
@@ -147,6 +148,33 @@ pub fn prepare_directory(
     at: i64,
     key: &Key,
 ) -> Result<Prepared> {
+    build_directory(out, primary, (legacy, approved), issuer, at, key, true)
+}
+
+/// The controller has verified the full backups before the outage and has
+/// independently observed all Node processes and database handles closed.
+/// Read only the directory projection from each live legacy database here.
+pub(crate) fn prepare_stopped_directory(
+    out: &Path,
+    primary: &Frozen<'_>,
+    legacy: &[Frozen<'_>],
+    approved: &[(Uuid, &str)],
+    issuer: &str,
+    at: i64,
+    key: &Key,
+) -> Result<Prepared> {
+    build_directory(out, primary, (legacy, approved), issuer, at, key, false)
+}
+
+fn build_directory(
+    out: &Path,
+    primary: &Frozen<'_>,
+    (legacy, approved): (&[Frozen<'_>], &[(Uuid, &str)]),
+    issuer: &str,
+    at: i64,
+    key: &Key,
+    full_legacy_check: bool,
+) -> Result<Prepared> {
     let mut ids = BTreeSet::new();
     let inventory: BTreeSet<_> = approved.iter().copied().collect();
     let mut accounts = BTreeSet::new();
@@ -169,7 +197,7 @@ pub fn prepare_directory(
         directory: out.join("edge-routes.sqlite"),
         counts: Counts::default(),
     };
-    let db = source(primary.path)?;
+    let db = source(primary.path, true)?;
     let mut copy = new_file(&prepared.primary)?;
     rusqlite::backup::Backup::new(&db, &mut copy)?.run_to_completion(
         256,
@@ -199,7 +227,7 @@ pub fn prepare_directory(
     };
     index.collect(&db, primary, "W")?;
     for account in legacy {
-        index.collect(&source(account.path)?, account, "N")?;
+        index.collect(&source(account.path, full_legacy_check)?, account, "N")?;
     }
     let mut sessions = stage.prepare("SELECT 1 FROM legacy WHERE digest=?")?;
     for digest in db

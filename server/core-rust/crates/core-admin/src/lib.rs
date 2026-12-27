@@ -1,6 +1,7 @@
 //! Administrative commands are deliberately unreachable from HTTP handlers.
 pub mod import;
 pub mod mapping;
+mod site;
 pub mod switch;
 
 use std::{ffi::OsString, process::ExitCode};
@@ -15,6 +16,7 @@ pub fn commands() -> impl Iterator<Item = &'static Command> {
         .iter()
         .chain(import::return_export::cleaner::COMMANDS)
         .chain(switch::COMMANDS)
+        .chain(std::iter::once(&site::COMMAND))
         .chain(mapping::identity::COMMANDS)
         .chain(mapping::devices::COMMANDS)
 }

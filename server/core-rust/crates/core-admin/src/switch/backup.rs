@@ -13,6 +13,7 @@ use std::{
 pub struct Inventory {
     pub main: PathBuf,
     pub runtime: PathBuf,
+    pub forget_journal: PathBuf,
     pub accounts: BTreeMap<Uuid, PathBuf>,
     /// Runtime companions of legacy workspaces, plus other explicitly
     /// inventoried SQLite stores (node ledgers, the N directory, etc.).
@@ -78,6 +79,44 @@ pub fn space(root: &Path) -> Result<(u64, u64)> {
             .ok_or(Failure::Disk)
     };
     Ok((bytes(1)?, bytes(3)?))
+}
+/// Called exclusively after the entire Node process group and all open
+/// handles are gone. Do not silently take a stale main-file-only snapshot.
+fn checkpoint(path: &Path) -> Result<()> {
+    private(path, false)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = Path::new(&wal);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        let side = Path::new(&side);
+        if side.try_exists().map_err(|_| Failure::Backup)? {
+            private(side, false)?;
+        }
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| Failure::Backup)?;
+    db.busy_timeout(Duration::ZERO)
+        .map_err(|_| Failure::Backup)?;
+    let (busy, pages, flushed): (i64, i64, i64) = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|_| Failure::Backup)?;
+    db.close().map_err(|_| Failure::Backup)?;
+    if busy != 0
+        || pages != flushed
+        || pages > 0
+        || wal.try_exists().map_err(|_| Failure::Backup)?
+            && wal.metadata().map_err(|_| Failure::Backup)?.len() != 0
+    {
+        return Err(Failure::SingleWriter);
+    }
+    Ok(())
 }
 fn integrity(file: &Path) -> Result<()> {
     private(file, false)?;
@@ -145,83 +184,6 @@ pub fn sqlite(src: &Path, dst: &Path) -> Result<()> {
         .map_err(|_| Failure::Backup)?;
     integrity(dst)
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct RuntimeStamp {
-    size: u64,
-    header: String,
-    wal_size: u64,
-    wal_hash: String,
-}
-fn hash_regular(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let m = fs::symlink_metadata(path).map_err(|_| Failure::Backup)?;
-    if !m.is_file() {
-        return Err(Failure::Permission);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if m.nlink() != 1 {
-            return Err(Failure::Permission);
-        }
-    }
-    let mut o = OpenOptions::new();
-    o.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = o.open(path).map_err(|_| Failure::Backup)?;
-    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = [0; 65536];
-    loop {
-        let n = f.read(&mut buf).map_err(|_| Failure::Backup)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
-}
-fn runtime_stamp(path: &Path) -> Result<RuntimeStamp> {
-    use std::io::Read;
-    private(path, false)?;
-    let mut f = fs::File::open(path).map_err(|_| Failure::Backup)?;
-    let size = f.metadata().map_err(|_| Failure::Backup)?.len();
-    let mut buf = [0u8; 100];
-    let n = f.read(&mut buf).map_err(|_| Failure::Backup)?;
-    let header: String = buf[..n].iter().map(|b| format!("{b:02x}")).collect();
-    let mut wal_os = path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    let (wal_size, wal_hash) = match fs::symlink_metadata(&wal_path) {
-        Ok(m) => {
-            if !m.is_file() {
-                return Err(Failure::Permission);
-            }
-            let wsize = m.len();
-            let whash = if wsize > 0 {
-                hash_regular(&wal_path)?
-            } else {
-                String::new()
-            };
-            (wsize, whash)
-        }
-        Err(_) => (0, String::new()),
-    };
-    Ok(RuntimeStamp {
-        size,
-        header,
-        wal_size,
-        wal_hash,
-    })
-}
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -231,8 +193,6 @@ struct Manifest {
     kind: String,
     entries: BTreeMap<String, String>,
     sizes: BTreeMap<String, u64>,
-    #[serde(default)]
-    runtime_stamp: Option<RuntimeStamp>,
 }
 impl Inventory {
     pub fn count(&self, s: &State) -> Result<u64> {
@@ -250,6 +210,13 @@ impl Inventory {
             ("core.db".into(), &self.main),
             ("runtime.db".into(), &self.runtime),
         ]);
+        if self
+            .forget_journal
+            .try_exists()
+            .map_err(|_| Failure::Backup)?
+        {
+            src.insert("forget-journal.json".into(), &self.forget_journal);
+        }
         if full {
             for (id, path) in &self.accounts {
                 src.insert(format!("{id}.db"), path);
@@ -291,19 +258,15 @@ impl Inventory {
     pub fn snapshot(&self, dir: &Path, s: &State, kind: &str) -> Result<String> {
         let full = kind == "backup";
         let dest = dir.join(kind);
-        let mut sources = self.sources(s, full)?;
-        if kind == "public" {
-            // Confirm live runtime.db remained untouched since FencePrimary/SnapshotPrimary
-            // before reusing primary/runtime.db across the public write-pause window.
-            let primary_dir = dir.join("primary");
-            let primary_manifest = verify(&primary_dir, s, "primary")?;
-            let live_stamp = runtime_stamp(&self.runtime)?;
-            if primary_manifest.runtime_stamp.as_ref() != Some(&live_stamp) {
-                return Err(Failure::SingleWriter);
-            }
-            sources.remove("runtime.db");
+        if !matches!(kind, "backup" | "primary") {
+            return Err(Failure::Backup);
         }
+        let sources = self.sources(s, full)?;
         if !dest.exists() {
+            if !full {
+                checkpoint(&self.main)?;
+                checkpoint(&self.runtime)?;
+            }
             let stage = Temporary::dir(dir)?;
             let tmp = stage.path();
             let mut entries = BTreeMap::new();
@@ -321,9 +284,6 @@ impl Inventory {
                     target.metadata().map_err(|_| Failure::Backup)?.len(),
                 );
             }
-            let stamp = (kind == "primary")
-                .then(|| runtime_stamp(&self.runtime))
-                .transpose()?;
             let manifest = Manifest {
                 cut: s.cut_id,
                 epoch: s.cut_epoch,
@@ -331,7 +291,6 @@ impl Inventory {
                 kind: kind.to_owned(),
                 entries,
                 sizes,
-                runtime_stamp: stamp,
             };
             save(&tmp.join("manifest.json"), &manifest)?;
             fs::rename(tmp, &dest).map_err(|_| Failure::Disk)?;
@@ -365,32 +324,25 @@ pub(super) fn metadata(base: &Path, s: &State, kind: &str, expected: Option<&str
     Ok(())
 }
 pub fn source_hash(base: &Path, s: &State, public: bool) -> Result<String> {
-    let (kind, expected) = if public {
-        ("public", &s.public)
-    } else {
-        ("primary", &s.primary)
-    };
-    let dir = base.join(kind);
-    let path = dir.join("manifest.json");
-    if Some(hash(&path)?) != *expected {
-        return Err(Failure::Import);
-    }
-    let m: Manifest = json(&path)?;
-    if m.kind != kind
-        || m.cut != s.cut_id
-        || m.epoch != s.cut_epoch
-        || m.release != s.release
-        || m.entries.len() != if public { 1 } else { 2 }
-    {
-        return Err(Failure::Import);
-    }
+    let dir = base.join("primary");
+    metadata(base, s, "primary", s.primary.as_deref())?;
+    let m: Manifest = json(&dir.join("manifest.json"))?;
     let mut combined = Vec::new();
-    for name in ["core.db", "runtime.db"].into_iter().take(m.entries.len()) {
-        let hex = m
-            .entries
-            .get(name)
-            .filter(|v| valid_hash(v))
-            .ok_or(Failure::Import)?;
+    let names = if public {
+        ["edge-primary.sqlite", "edge-routes.sqlite"]
+    } else {
+        ["core.db", "runtime.db"]
+    };
+    for name in names {
+        let hex = if public {
+            hash(&base.join("public").join(name))?
+        } else {
+            m.entries
+                .get(name)
+                .filter(|v| valid_hash(v))
+                .ok_or(Failure::Import)?
+                .clone()
+        };
         for i in (0..64).step_by(2) {
             combined.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| Failure::Import)?);
         }
@@ -423,25 +375,18 @@ fn verify(dir: &Path, s: &State, kind: &str) -> Result<Manifest> {
 /// Restore to a new private candidate. The only account databases selected
 /// for actual return are the two frozen primary files. Never copy back N.
 pub fn restore(dir: &Path, s: &State, drill: bool) -> Result<PathBuf> {
-    let kind = if drill { "backup" } else { "public" };
+    let kind = if drill { "backup" } else { "primary" };
     let source = dir.join(kind);
-    let mut manifest = verify(&source, s, kind)?;
-    let expected = if drill { &s.backup_hash } else { &s.public };
+    let manifest = verify(&source, s, kind)?;
+    let expected = if drill { &s.backup_hash } else { &s.primary };
     if Some(hash(&source.join("manifest.json"))?) != *expected {
         return Err(Failure::Restore);
     }
-    // The runtime was fenced with the primary before the public pause.
-    let runtime = dir.join("primary/runtime.db");
-    if !drill {
-        let primary = dir.join("primary");
-        if Some(hash(&primary.join("manifest.json"))?) != s.primary {
-            return Err(Failure::Restore);
-        }
-        let p = verify(&primary, s, "primary")?;
-        manifest.entries.insert(
-            "runtime.db".into(),
-            p.entries.get("runtime.db").ok_or(Failure::Restore)?.clone(),
-        );
+    if !drill
+        && (!manifest.entries.contains_key("core.db")
+            || !manifest.entries.contains_key("runtime.db"))
+    {
+        return Err(Failure::Restore);
     }
     let dst = dir.join(if drill {
         "restored".into()
@@ -464,15 +409,16 @@ pub fn restore(dir: &Path, s: &State, drill: bool) -> Result<PathBuf> {
     let stage = Temporary::dir(dir)?;
     let tmp = stage.path();
     for id in manifest.entries.keys() {
-        if !drill && !matches!(id.as_str(), "core.db" | "runtime.db") {
+        if !drill
+            && !matches!(
+                id.as_str(),
+                "core.db" | "runtime.db" | "forget-journal.json"
+            )
+        {
             return Err(Failure::Restore);
         }
         let file = tmp.join(id);
-        let input = if !drill && id == "runtime.db" {
-            runtime.clone()
-        } else {
-            source.join(id)
-        };
+        let input = source.join(id);
         copy(&input, &file)?;
         if id.ends_with(".db") {
             integrity(&file)?;
