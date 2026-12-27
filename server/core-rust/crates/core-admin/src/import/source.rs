@@ -78,7 +78,9 @@ pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
     Ok(hash.finish().as_ref().to_vec())
 }
 
-pub(super) struct Source(pub(super) Connection);
+use crate::mapping::conversations::sessions::NoteScope;
+
+pub(super) struct Source(pub(super) Connection, NoteScope);
 pub(super) struct Page {
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,
@@ -248,7 +250,8 @@ impl Source {
                 return Err(Error::Mapping);
             }
         }
-        Ok(Self(db))
+        let notes = NoteScope::read(&db, tables)?;
+        Ok(Self(db, notes))
     }
 
     pub fn pages(&mut self, m: &Mapping, plan: &Plan<'_>) -> impl Iterator<Item = Result<Page>> {
@@ -357,7 +360,7 @@ impl Source {
                 }
             }
             absent_ciphertext_rows += u64::from(absent);
-            if !(m.filter)(view)? {
+            if !(m.filter)(view)? || !self.1.keep(m, view)? {
                 continue;
             }
             let converted = m

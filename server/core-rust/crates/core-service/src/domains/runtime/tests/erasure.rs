@@ -269,3 +269,34 @@ async fn mixed_delete_scrubs_legacy_handover_before_first_direct_hit() {
 async fn mixed_bot_forget_scrubs_legacy_handover_before_first_direct_hit() {
     isolated(|db| mixed_legacy_removal(db, false)).await;
 }
+
+#[tokio::test]
+async fn job_transcript_and_visual_are_hidden_across_delegation_from_a_dissolved_group() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+          INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
+            (app.current_wid(),'group','b','fixture','open'),(app.current_wid(),'delegate','b','fixture','open');
+          INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
+            (app.current_wid(),'origin','b','fixture','group','succeeded',1,3,2),
+            (app.current_wid(),'child','b','fixture','delegate','succeeded',1,3,2);
+          INSERT INTO app.a2a_messages VALUES(app.current_wid(),'a','call','origin','b','b','delegate','child','origin',1,'succeeded','{}',NULL,1,2);
+          INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+            VALUES(app.current_wid(),'job','b','c','child','job','{}','job',1);
+          INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at)
+            VALUES(app.current_wid(),'visual','c','assistant','{"text":"PRIVATE"}','visual:1',1);
+          INSERT INTO app.group_roots VALUES(app.current_wid(),'gr',0,0,'s',0);
+          INSERT INTO app.group_task_origins VALUES(app.current_wid(),'origin','gr','gone',0);"#).await;
+        let port=bridge();
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        assert!(port.visual(&mut read,"visual").await.unwrap().is_some());
+        assert!(!port.transcript(&mut read,"c").await.unwrap().messages.is_empty());
+        drop(read);
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.group_task_origins SET execution=1").await;
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        for id in ["group","delegate","c"] {
+            assert!(matches!(port.transcript(&mut read,id).await,Err(CoreError::NotFound)));
+        }
+        assert!(port.visual(&mut read,"visual").await.unwrap().is_none());
+    }).await;
+}

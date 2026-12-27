@@ -248,11 +248,20 @@ async fn withdrawn_group_projection_is_discarded_for_direct_delegate_and_job_ses
                  INSERT INTO tasks VALUES('parent','personal','fixture','source','b','sess','sess',
                     'parent','succeeded',3,4,500,300,1,'done',100,200,1);
                  INSERT INTO group_task_origins VALUES('parent','g',1);
+                 INSERT INTO conversation_note_items VALUES('c','x',1,'b','rule','ERASED-MARKER',NULL,'task',1,1,NULL,NULL,NULL,NULL);
+                 INSERT INTO conversation_note_item_history VALUES('h','c','x','b','rule','ERASED-MARKER',NULL,'task','task',1,1);
+                 INSERT INTO conversations VALUES('safe','personal','fixture','b','safe','open',NULL,1,100,1);
+                 INSERT INTO conversation_note_items VALUES('safe','y',1,'b','rule','KEEP',NULL,'safe-task',1,1,NULL,NULL,NULL,NULL);
                  {route};");
             let report = import(&db, &setup, true).await;
             clean(&db).await;
             assert_eq!((report.events, report.group_placeholders), (1, 1));
             assert_eq!((report.dropped_checkpoints,report.dropped_preparations), (1,1));
+            let kept:bool=sqlx::query_scalar("SELECT (SELECT count(*) FROM app.conversation_note_items)=1
+               AND EXISTS(SELECT FROM app.conversation_note_items WHERE conversation_id='safe' AND text='KEEP')
+               AND NOT EXISTS(SELECT FROM app.conversation_note_item_history)")
+               .fetch_one(&db.admin).await.unwrap();
+            assert!(kept);
         }).await;
     }
 }

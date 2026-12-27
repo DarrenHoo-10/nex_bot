@@ -129,6 +129,54 @@ impl Groups {
     }
 }
 
+/// Apply the same frozen group lineage during both page copy and replay.
+/// Filtering here preserves the original row hash and the scanned count,
+/// without ever writing a withdrawn notebook through the append-only role.
+#[derive(Default)]
+pub(crate) struct NoteScope(HashSet<String>);
+impl NoteScope {
+    pub(crate) fn read(db: &Connection, mappings: &[Mapping]) -> Result<Self> {
+        let tables: HashSet<String> = mappings.iter().map(|m| m.source.to_owned()).collect();
+        if !tables.contains("group_messages") || !mappings.iter().any(|m| Self::notes(m)) {
+            return Ok(Self::default());
+        }
+        let groups = Groups::read(db, &tables)?;
+        let blocked = groups
+            .sessions
+            .into_iter()
+            .filter_map(|(conv, ids)| {
+                ids.iter()
+                    .any(|id| {
+                        groups.deleted.contains(id)
+                            || groups
+                                .remaining
+                                .as_ref()
+                                .is_some_and(|live| !live.contains(id))
+                    })
+                    .then_some(conv)
+            })
+            .collect();
+        Ok(Self(blocked))
+    }
+
+    fn notes(mapping: &Mapping) -> bool {
+        matches!(
+            mapping.source,
+            "conversation_note_items" | "conversation_note_item_history"
+        )
+    }
+
+    pub(crate) fn keep(&self, mapping: &Mapping, row: crate::import::RowView<'_>) -> Result<bool> {
+        if self.0.is_empty() || !Self::notes(mapping) {
+            return Ok(true);
+        }
+        let rusqlite::types::Value::Text(id) = row.get("conversation_id")? else {
+            return Err(Error::Invalid);
+        };
+        Ok(!self.0.contains(id))
+    }
+}
+
 pub(super) struct Sources<'a> {
     core: &'a mut Connection,
     pub groups: Groups,
