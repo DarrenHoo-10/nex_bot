@@ -105,7 +105,10 @@ impl Runtime<PgWrite, PgRead> for Mock {
         id: &'a str,
         v: i64,
     ) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(id == "owner" && v == 1) })
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            Ok(id == "owner" && v == 1)
+        })
     }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -604,17 +607,21 @@ async fn hook_poll_delivery_once_after_takeover() {
         let identify = tx.claim_due(WORK, 1).await.expect("due").remove(0);
         tx.commit().await.expect("claim");
         let checked = verify_work(&store, &worker, &svc, &identify).await;
-        // Nobody asks GitHub for a monitor that was switched off meanwhile.
+        // An enabled connector is insufficient if the original monitor
+        // disappeared or stopped accepting webhooks after the claim.
         let off = "UPDATE app.personal_connector_monitors SET enabled=0";
-        let mut tx = store.write(&worker, &f).await.expect("start");
-        tx.lock_workflow().await.expect("workflow");
-        sqlx::query(off)
-            .execute(tx.connection())
-            .await
-            .expect("off");
-        let started = tx.start_connector(&svc, &checked, &identify).await;
-        assert!(started.expect("start").is_none());
-        drop(tx);
+        let removed = "DELETE FROM app.personal_connector_monitors";
+        for change in [off, removed] {
+            let mut tx = store.write(&worker, &f).await.expect("start");
+            tx.lock_workflow().await.expect("workflow");
+            sqlx::query(change)
+                .execute(tx.connection())
+                .await
+                .expect("monitor");
+            let started = tx.start_connector(&svc, &checked, &identify).await;
+            assert!(started.expect("start").is_none());
+            // Roll back the change and the attempt together.
+        }
         let mut tx = store.write(&worker, &f).await.expect("start");
         let task = tx
             .start_connector(&svc, &checked, &identify)
@@ -622,24 +629,53 @@ async fn hook_poll_delivery_once_after_takeover() {
             .expect("start")
             .expect("task");
         tx.commit().await.expect("sending");
-        let result = provider::execute(&mock, svc.config, &task).await;
-        let mut tx = store.write(&worker, &f).await.expect("finish");
-        tx.lock_workflow().await.expect("workflow");
-        sqlx::query(off)
-            .execute(tx.connection())
-            .await
-            .expect("off");
-        tx.settle_connector(&svc, &checked, &identify, result.clone())
-            .await
-            .expect("settle");
-        let saved: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE state_json::jsonb ? 'accountLogin')",
+        // The read immediately before sending must see a committed change.
+        db.seed(&store, &ctx, &f, off).await;
+        let live = async || {
+            store
+                .read(&worker)
+                .await
+                .expect("snapshot")
+                .connector_live(&svc, &checked, &identify)
+                .await
+                .expect("preflight")
+        };
+        assert!(!live().await);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.personal_connector_monitors SET enabled=1",
         )
-        .fetch_one(tx.connection())
-        .await
-        .expect("state");
-        assert!(!saved);
-        drop(tx);
+        .await;
+        assert!(live().await);
+        let result = provider::execute(&mock, svc.config, &task).await;
+        for change in [off, removed] {
+            let mut tx = store.write(&worker, &f).await.expect("finish");
+            tx.lock_workflow().await.expect("workflow");
+            sqlx::query(change)
+                .execute(tx.connection())
+                .await
+                .expect("monitor");
+            tx.settle_connector(&svc, &checked, &identify, result.clone())
+                .await
+                .expect("settle");
+            let saved: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE state_json::jsonb ? 'accountLogin')",
+            )
+            .fetch_one(tx.connection())
+            .await
+            .expect("state");
+            assert!(!saved);
+            let answer: Value =
+                sqlx::query_scalar("SELECT result FROM app.connector_work WHERE wid=$1 AND id=$2")
+                    .bind(db.wid)
+                    .bind(&ticket)
+                    .fetch_one(tx.connection())
+                    .await
+                    .expect("result");
+            assert_eq!(answer, json!({"error":CHANGED}));
+        }
         let mut tx = store.write(&worker, &f).await.expect("finish");
         tx.settle_connector(&svc, &checked, &identify, result)
             .await
@@ -1099,7 +1135,7 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
         let id = get(&item, "id").expect("id");
         let stamp_before = stamp(&tx.connector(id).await.expect("before"));
         tx.commit().await.expect("commit");
-        for restart in [false, true] {
+        for mode in ["session_changed", "expired", "direct", "restart"] {
             let mut tx = store.write(&ctx, &f).await.expect("queue");
             let Answer::Refresh(ticket) = tx
                 .connector_command(&svc, "test", &item)
@@ -1120,8 +1156,12 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
             );
             tx.commit().await.expect("sent");
             let mut tx = store.write(&worker, &f).await.expect("settle");
-            if restart {
-                tx.lock_workflow().await.expect("lock");
+            // A sending attempt can never go through the preflight deferral.
+            assert!(matches!(
+                tx.defer_unsent_connector(&a).await,
+                Err(CoreError::StaleFence)
+            ));
+            if mode == "restart" {
                 tx.finish(&a, Outcome::Unknown).await.expect("lost");
                 tx.commit().await.expect("lost");
                 store
@@ -1131,10 +1171,41 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
                 tx = store.write(&worker, &f).await.expect("inspect");
                 tx.lock_workflow().await.expect("workflow");
             } else {
+                if matches!(mode, "session_changed" | "expired") {
+                    let changed = sqlx::query(
+                        "UPDATE app.connector_work SET
+                            session_version=CASE WHEN $3 THEN 2 ELSE session_version END,
+                            created_at=CASE WHEN $3 THEN created_at ELSE created_at-121000 END
+                         WHERE wid=$1 AND id=$2 AND session_id='owner' AND session_version=1",
+                    )
+                    .bind(db.wid)
+                    .bind(&ticket)
+                    .bind(mode == "session_changed")
+                    .execute(tx.connection())
+                    .await
+                    .expect("invalidate");
+                    assert_eq!(changed.rows_affected(), 1);
+                }
                 tx.settle_connector(&svc, &checked, &a, Completion::Unknown)
                     .await
                     .expect("unknown");
             }
+            let receipt: (String, Value, bool) = sqlx::query_as(
+                "SELECT o.state::text, w.result, w.material IS NULL FROM app.outbox o
+                 JOIN app.connector_work w ON w.wid=o.wid AND w.id=o.payload_ref
+                 WHERE o.wid=$1 AND w.id=$2 AND o.kind=$3",
+            )
+            .bind(db.wid)
+            .bind(&ticket)
+            .bind(WORK)
+            .fetch_one(tx.connection())
+            .await
+            .expect("receipt");
+            assert_eq!(
+                receipt,
+                ("unknown".into(), json!({"unknown":true}), true),
+                "{mode}"
+            );
             let current = tx.connector(id).await.expect("retained");
             assert_eq!(current["error"], GH_REFRESH_UNKNOWN);
             assert_eq!(stamp(&current), stamp_before);

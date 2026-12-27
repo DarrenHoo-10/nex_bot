@@ -211,9 +211,8 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         "test" if task.provider == "mcp" => Duration::from_secs(15),
         _ => REQUEST,
     };
-    // The supervisor drops this future at DRAIN_TIMEOUT. Lease renewal also
-    // stops at shutdown. Allow an in-flight reply one third of the window,
-    // leaving the registration budget (5s) and one renewal interval (5s).
+    // Keep one third of the drain window for the pending reply. Session
+    // verification and registration still need up to 2s and 5s respectively.
     let draining = async {
         run.stop.cancelled().await;
         if guarded.sent.load(Ordering::SeqCst) {
