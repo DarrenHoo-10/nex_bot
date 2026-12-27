@@ -200,7 +200,7 @@ impl PgWrite {
             } else {
                 s(&m, "body")
             };
-            self.team_stage(cipher,json!({"op":"send","runId":run,"createdAt":now,"boundRequest":true,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"taskId":m["taskId"],"follow":m["follow"],"previous":m["previous"],"idle":m["idle"],"payload":payload,"card":card,"body":m["body"],"type":m["type"]}),now).await?
+            self.team_stage(cipher,json!({"op":"send","runId":run,"createdAt":now,"boundRequest":true,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"reviveAt":m["reviveAt"],"taskId":m["taskId"],"follow":m["follow"],"previous":m["previous"],"idle":m["idle"],"payload":payload,"card":card,"body":m["body"],"type":m["type"]}),now).await?
         }
         Ok(mid)
     }
@@ -426,6 +426,7 @@ impl PgWrite {
                     "SELECT to_jsonb(true) FROM app.cli_team_workers WHERE wid=app.current_wid() AND id=$1 AND status IN ('failed','stopped')",
                     s(&op, "workerId")
                 );
+                let stopped = stopped == true && !self.team_live_steer(&op).await?;
                 let closed = one!(
                     self,
                     "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND (status<>'pending' OR hold_reason='pull')",
@@ -434,7 +435,7 @@ impl PgWrite {
                 if op["op"] == "approve"
                     && (paused
                         || state != "active"
-                        || stopped == true
+                        || stopped
                         || !self
                             .team_approval_held(s(&op, "sessionKey"), s(&op, "requestId"))
                             .await?)
@@ -478,16 +479,10 @@ impl PgWrite {
                         "SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_mail p ON (m.wid,m.run_id,m.recipient)=(p.wid,p.run_id,p.recipient) AND p.seq<m.seq WHERE m.wid=app.current_wid() AND m.id=$1 AND p.status='pending' AND p.read_at IS NULL AND p.hold_reason IS NULL AND coalesce(p.delivery_request_id,'') NOT LIKE 'team-steer:%' LIMIT 1",
                         s(&op, "mailId")
                     ) == true;
-                if paused
-                    || baseline
-                    || earlier
-                    || state != "active"
-                    || stopped == true
-                    || closed == true
-                {
+                if paused || baseline || earlier || state != "active" || stopped || closed == true {
                     let next = if (state == "paused"
                         || (paused || baseline || earlier) && state == "active")
-                        && stopped != true
+                        && !stopped
                         && closed != true
                     {
                         "ready"
@@ -832,6 +827,17 @@ impl PgWrite {
             "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
             "send" => {
                 self.team_batch(cipher, op, reply, uncertain, now).await?;
+                if op["mode"] == "steer"
+                    && op["reviveAt"].is_i64()
+                    && (ok || uncertain)
+                    && reply["notExecuted"] != true
+                    && !matches!(
+                        s(reply, "status"),
+                        "queued" | "failed" | "cancelled" | "withdrawn" | "undelivered"
+                    )
+                {
+                    self.team_settle_revival(cipher, op, now).await?;
+                }
                 if op["mode"] == "steer" && ok && !uncertain {
                     let name = s(&op["payload"], "workerName");
                     let follow = op["follow"] == true;

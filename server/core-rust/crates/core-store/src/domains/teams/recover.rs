@@ -114,7 +114,7 @@ impl PgWrite {
         automate: bool,
     ) -> Result<()> {
         let run = s(r, "id");
-        let mut changed = false;
+        let mut changed = self.team_revive_page(facts, r, now).await?;
         // Imported starts have no Rust outbox row. Only ask for the old operation;
         // never issue a second start, including for an empty or missing receipt.
         let starts = rows!(

@@ -2,7 +2,7 @@ use super::*;
 
 const KEY: &str = "dev:pi:w";
 const LEAD: &str = "dev:pi:lead";
-const SEED:&str="
+pub(super) const SEED:&str="
 INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at,account_id)
  VALUES(app.current_wid(),'dev:pi:w','dev','pi','w','','/src','idle',1,1,1,'account');

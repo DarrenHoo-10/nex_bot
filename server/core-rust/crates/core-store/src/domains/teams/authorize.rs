@@ -148,6 +148,7 @@ impl PgWrite {
                     require(op["assignmentId"].is_string() && op["assignmentId"]==active["assignment_id"] && active["run_id"]==run
                         && (op["taskId"].is_null() || active["id"]==op["taskId"]))?;
                 }
+                let revive=self.team_live_steer(op).await?;
                 let recipient=if worker.is_empty(){"lead".into()}else{format!("worker:{worker}")};
                 require(one!(self,"SELECT to_jsonb(true) FROM app.cli_team_mail m
                     JOIN app.cli_team_runs r ON (r.wid,r.id)=(m.wid,m.run_id)
@@ -156,8 +157,8 @@ impl PgWrite {
                       AND coalesce(m.delivery_request_id,'team-mail:'||m.id)=$4 AND r.status='active'
                       AND (($5='' AND r.lead_key=$6) OR EXISTS(
                         SELECT FROM app.cli_team_workers w WHERE (w.wid,w.run_id,w.id,w.session_key)=(r.wid,r.id,$5,$6)
-                         AND w.status='active' AND w.device_id=$7 AND w.engine=$8))",
-                         s(op,"mailId"),run,&recipient,id,worker,key,s(session,"deviceId"),s(session,"engine"))==true)
+                         AND (w.status='active' OR ($9 AND w.status='failed')) AND w.device_id=$7 AND w.engine=$8))",
+                         s(op,"mailId"),run,&recipient,id,worker,key,s(session,"deviceId"),s(session,"engine"),revive)==true)
             }
             "approve"|"publish-requests"=>{
                 let req=s(op,"requestId");

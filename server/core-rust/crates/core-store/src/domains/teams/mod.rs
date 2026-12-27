@@ -268,6 +268,7 @@ impl PgWrite {
                 return Ok(stored(&cache, &req));
             }
         }
+        self.team_revive_self(call, facts).await?;
         let (worker, run) = match self.team_actor(call, facts).await? {
             Ok(v) => v,
             Err(v) => return Ok(v),
@@ -556,6 +557,7 @@ mod receipts;
 mod recover;
 mod report;
 mod review;
+mod revive;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
