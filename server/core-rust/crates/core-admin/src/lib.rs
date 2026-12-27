@@ -15,5 +15,6 @@ pub fn commands() -> impl Iterator<Item = &'static Command> {
         .iter()
         .chain(switch::COMMANDS)
         .chain(mapping::identity::COMMANDS)
+        .chain(mapping::devices::COMMANDS)
         .chain([&mapping::conversations::sessions::ESTIMATE])
 }

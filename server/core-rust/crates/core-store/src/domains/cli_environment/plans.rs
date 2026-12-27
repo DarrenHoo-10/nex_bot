@@ -50,9 +50,9 @@ async fn scenario(db: Database) {
  INSERT INTO app.cli_environment_flows(wid,device_id,flow_id,actor,account_id,method,socket,expires_at,closed)
  SELECT app.current_wid(),'d'||(i%100),i::text,'owner','id'||(i/100),'apikey','00000000-0000-0000-0000-000000000001'::uuid,10001,i>500
  FROM generate_series({start},{end}) AS i;
- INSERT INTO app.cli_environment_ops(wid,op_id,device_id,socket,actor,op,engine,state,created_at,due_at,finished_at)
+ INSERT INTO app.cli_environment_ops(wid,op_id,device_id,socket,actor,op,engine,state,created_at,due_at,finished_at,checks)
  SELECT app.current_wid(),gen_random_uuid(),'d'||(i%100),gen_random_uuid(),'owner','account_probe','pi',
-        CASE WHEN i%50=0 THEN 'unknown' ELSE 'succeeded' END,i,i,i
+        CASE WHEN i%50=0 THEN 'unknown' ELSE 'succeeded' END,i,i,i,CASE WHEN i%50=0 THEN 8 ELSE 0 END
  FROM generate_series({start},{end}) AS i;
  "#)).await;
     }
@@ -103,7 +103,7 @@ async fn scenario(db: Database) {
         "d1",
         "101",
         "owner",
-        Uuid::from_u128(1)
+        10000_i64
     );
     sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
         .execute(tx.connection())
@@ -115,12 +115,30 @@ async fn scenario(db: Database) {
         "d1",
         "201",
         "owner",
-        None::<Uuid>
+        10000_i64
     );
+    plan!("aliases_device_generic", ALIASES_DEVICE, "d1");
+    plan!("aliases_repo_generic", ALIASES_REPO, "d1", "/r0");
     sqlx::query("SET LOCAL plan_cache_mode=auto")
         .execute(tx.connection())
         .await
         .unwrap();
+    plan!(
+        "disconnect",
+        journal::DISCONNECT,
+        "d2",
+        Uuid::from_u128(1),
+        10000_i64
+    );
+    plan!(
+        "pending_harnesses",
+        super::recovery::PENDING_HARNESSES,
+        "d0"
+    );
+    plan!("rearm", super::recovery::REARM, "d0", 10000_i64);
+    let rearmed: i64 = sqlx::query_scalar("SELECT count(*) FROM app.cli_environment_ops WHERE wid=$1 AND device_id='d0' AND state='unknown' AND checks=0")
+        .bind(db.wid).fetch_one(tx.connection()).await.unwrap();
+    assert_eq!(rearmed, 64);
     plan!("supersede", journal::SUPERSEDE, "d1", "id0", "new");
     plan!("due", journal::DUE, 10000_i64);
     plan!("prune", journal::PRUNE, 9000_i64);
