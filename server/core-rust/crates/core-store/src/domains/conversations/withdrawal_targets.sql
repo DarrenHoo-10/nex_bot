@@ -14,9 +14,15 @@ WITH RECURSIVE direct AS MATERIALIZED (
    WHERE p.task_id=ANY($3) AND p.conversation_id=ANY($1)
      AND e.kind NOT IN ('session_start','branch','redaction')
   UNION
-  SELECT e.conversation_id,e.event_id,e.seq FROM app.chat_unowned u
-   JOIN app.session_event e USING(wid,conversation_id,event_id)
-   WHERE u.conversation_id=ANY($1)
+  -- Before ANALYZE a join on conversation alone can look cheap, then
+  -- rescan the whole parent index for each unowned event. Probe the
+  -- event key first and keep the conversation check outside the probe.
+  SELECT u.conversation_id,u.event_id,e.seq FROM app.chat_unowned u
+   CROSS JOIN LATERAL (
+     SELECT conversation_id,seq FROM app.session_event
+      WHERE wid=u.wid AND event_id=u.event_id OFFSET 0
+   ) e
+   WHERE u.conversation_id=ANY($1) AND e.conversation_id=u.conversation_id
 ), seed AS MATERIALIZED (
   SELECT * FROM direct
   UNION ALL

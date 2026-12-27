@@ -298,9 +298,26 @@ async fn many_unowned_events_are_hidden_while_another_turn_is_accepted() {
         db.seed(&store,&c,&f,"UPDATE app.session_branch SET head_id='a4200';
              UPDATE app.session_checkpoint SET through=4200,branch_head='a4200';
              UPDATE app.tasks SET status='succeeded',ended_at=created_at+1").await;
+        let mut read=store.read(&c).await.unwrap();
+        let plan:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ",include_str!("../withdrawal_targets.sql")))
+            .bind(std::slice::from_ref(conv))
+            .bind(vec![first.message_id.clone(),format!("message:{}",first.message_id)])
+            .bind(vec![first.task_id.clone().unwrap()])
+            .fetch_one(read.connection()).await.unwrap();
+        let root=&plan[0]["Plan"];
+        let blocks=root["Shared Hit Blocks"].as_u64().unwrap()+root["Shared Read Blocks"].as_u64().unwrap();
+        eprintln!("D07 4200 unowned blocks={blocks} ms={}",plan[0]["Execution Time"]);
+        assert_eq!(root["Actual Rows"],1);
+        // A B-tree lookup per event fits comfortably. A repeated scan of
+        // this conversation's parent index used over two million blocks.
+        assert!(blocks<4200*12,"repeated scans for unowned events: {blocks}");
+        drop(read);
+        let start=Instant::now();
         let mut tx=store.write(&c,&f).await.unwrap();
         tx.revoke_chat("b",&[first.message_id],true,&Local).await.unwrap();
         tx.commit().await.unwrap();
+        eprintln!("D07 unowned commit {:?}",start.elapsed());
+        assert!(start.elapsed()<std::time::Duration::from_secs(2));
         let mut read=store.read(&c).await.unwrap();
         assert_eq!(read.search_history("b","entry:a4200",&Local).await.unwrap(),json!([]));
         drop(read);
