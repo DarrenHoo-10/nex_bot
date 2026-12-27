@@ -196,6 +196,19 @@ async fn load_call_info(services: &Services, op: &Operation, call: &Call) -> Res
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
+    let result = locked_call(services, &mut tx, op, None).await;
+    if matches!(result, Ok(_) | Err(CoreError::Cli { .. })) {
+        tx.commit().await?;
+    }
+    result
+}
+
+async fn locked_call(
+    services: &Services,
+    tx: &mut core_store::postgres::PgWrite,
+    op: &Operation,
+    prior: Option<&BotCallInfo>,
+) -> Result<BotCallInfo> {
     let stored = tx.operation(&op.call_id).await?;
     if stored.task != op.task
         || stored.action != op.action
@@ -208,23 +221,37 @@ async fn load_call_info(services: &Services, op: &Operation, call: &Call) -> Res
     }
     let port = services.workspace.bridge();
     let info = tx.team_bot_call_info(&port, &op.call_id).await?;
-    if matches!(op.action.as_str(), "cli.send" | "cli.review") {
-        let input = Value::Object(op.args.clone());
-        let key = input["key"].as_str().ok_or(CoreError::Invalid)?;
-        if session_key(key).map(|(device, _)| device) != Some(op.target.as_str()) {
-            return Err(CoreError::Forbidden);
-        }
-        // Never stage a private file for a group session, even on an
-        // operation which would subsequently fail D23 authorization.
-        if let core_store::domains::groups::ToolPermission::ConsentRequired(reason) = tx
-            .check_group_tool(&port, &op.task, &op.action, &input)
-            .await?
-        {
-            tx.commit().await?;
-            return Err(invalid(reason));
-        }
+    if prior.is_some_and(|old| {
+        old.group_id != info.group_id
+            || old.bot_id != info.bot_id
+            || old.conversation_id != info.conversation_id
+            || old.session_id != info.session_id
+            || old.public_topic != info.public_topic
+            || old.defaults != info.defaults
+    }) {
+        return Err(CoreError::Forbidden);
     }
-    tx.commit().await?;
+    let input = Value::Object(op.args.clone());
+    let target = if op.action == "cli.start" {
+        input["deviceId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("cli.start")
+    } else {
+        session_key(input["key"].as_str().ok_or(CoreError::Invalid)?)
+            .ok_or(CoreError::Invalid)?
+            .0
+    };
+    if target != op.target {
+        return Err(CoreError::Forbidden);
+    }
+    if let core_store::domains::groups::ToolPermission::ConsentRequired(reason) = tx
+        .check_group_tool(&port, &op.task, &op.action, &input)
+        .await?
+    {
+        return Err(invalid(reason));
+    }
     Ok(info)
 }
 
@@ -442,19 +469,14 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
                 Some("paused"),
             ));
         }
-        if info.group_id.is_some() {
-            let port = services.workspace.bridge();
-            match tx
-                .check_group_tool(&port, &info.task_id, "cli.start", &args)
-                .await
-            {
-                Ok(core_store::domains::groups::ToolPermission::Allowed) => {}
-                Ok(core_store::domains::groups::ToolPermission::ConsentRequired(reason)) => {
-                    tx.commit().await?;
-                    return Ok(err_dispatch(&op.call_id, reason, None));
-                }
-                Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+        if let Err(e) = locked_call(services, &mut tx, op, Some(&info)).await {
+            if matches!(e, CoreError::Cli { .. }) {
+                tx.commit().await?;
             }
+            return Ok(error_to_dispatch(&op.call_id, e));
+        }
+        if let Err(e) = tx.team_cli_device(device, link.socket).await {
+            return Ok(error_to_dispatch(&op.call_id, e));
         }
         if args["team"] == true
             && let Err(e) = tx.team_bot_assert_team_allowed(None).await
@@ -503,7 +525,9 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
             }
         };
         if let (Some(group), Reservation::New(id)) = (&info.group_id, &reservation) {
-            tx.team_bind_group_start(id, &info.task_id, group).await?;
+            if let Err(e) = tx.team_bind_group_start(id, &info.task_id, group).await {
+                return Ok(error_to_dispatch(&op.call_id, e));
+            }
         }
         let mut audit_detail = json!({
             "botId": info.bot_id,
@@ -658,6 +682,7 @@ async fn prepare_delivery(
         })?;
     let via = live["sessions"][key]["sendVia"].as_str();
     let c = &services.cipher;
+    tx.team_cli_device(device, link.socket).await?;
     let intent = tx.cli_team_intent(action, c).await?;
     tx.team_authorize(&intent, action, &live).await?;
     if tx.cli_paused().await? {
@@ -771,7 +796,7 @@ async fn deliver_bot_effect(
     mut tx: core_store::postgres::PgWrite,
     scope: &BotScope<'_>,
     work: Option<core_store::domains::teams::Work>,
-    prompt: Option<(&super::media::Prompt, &BotCallInfo)>,
+    prompt: Option<(&super::media::Prompt, &BotCallInfo, &Operation)>,
     call: &Call,
 ) -> Result<Dispatch> {
     let id = scope.request;
@@ -827,11 +852,15 @@ async fn deliver_bot_effect(
         _=call.cancel.cancelled()=>Err(CoreError::Busy),
         _=tokio::time::sleep_until(call.deadline)=>Err(CoreError::Timeout),
         result=async {
-            if let Some((media,info))=prompt {
+            if let Some((media,info,op))=prompt {
                 services.hub.register_images(&prepared.frame["args"]).await?;
                 if !media.ids.is_empty() || !media.existing.is_empty(){
-                    let mut read=services.store.read(&services.job).await?;
-                    media.check(&mut read,info,scope.session).await?;
+                    let mut tx=services.store.write(&services.job,&fence).await?;
+                    tx.lock_workflow().await?;
+                    locked_call(services,&mut tx,op,Some(info)).await?;
+                    tx.team_cli_device(&prepared.device,prepared.socket).await?;
+                    media.check(&mut tx,info,scope.session).await?;
+                    tx.commit().await?;
                 }
             }
             Ok(())
@@ -953,6 +982,13 @@ pub(super) async fn send_or_review(
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
+    let current = match locked_call(services, &mut tx, op, Some(&info)).await {
+        Ok(i) => i,
+        Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+    };
+    if let Some(reply) = &current.replay {
+        return Ok(bot_outcome(&op.call_id, reply));
+    }
     let paused = tx.cli_paused().await?;
     if needs_delivery {
         if paused {
@@ -964,15 +1000,6 @@ pub(super) async fn send_or_review(
         }
         if let Err(e) = tx.team_bot_assert_not_waiting(key, live_waiting).await {
             return Ok(error_to_dispatch(&op.call_id, e));
-        }
-        let current = tx
-            .team_bot_call_info(&services.workspace.bridge(), &op.call_id)
-            .await?;
-        if current.group_id != info.group_id
-            || current.bot_id != info.bot_id
-            || current.task_id != op.task
-        {
-            return Ok(error_to_dispatch(&op.call_id, CoreError::Forbidden));
         }
         if let Some(workers) = team.as_ref() {
             if current.public_topic || current.group_id.is_some() {
@@ -1071,7 +1098,7 @@ pub(super) async fn send_or_review(
         tx,
         &scope,
         claimed,
-        prepared.as_ref().map(|p| (p, &info)),
+        prepared.as_ref().map(|p| (p, &info, op)),
         call,
     )
     .await
@@ -1091,6 +1118,9 @@ pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) ->
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
+    if let Err(e) = locked_call(services, &mut tx, op, Some(&info)).await {
+        return Ok(error_to_dispatch(&op.call_id, e));
+    }
     let paused = tx.cli_paused().await?;
     if verdict != "escalate" && paused {
         return Ok(err_dispatch(
@@ -1161,8 +1191,14 @@ pub(super) async fn interrupt(
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
+    if let Err(e) = locked_call(services, &mut tx, op, Some(&info)).await {
+        return Ok(error_to_dispatch(&op.call_id, e));
+    }
     let port = services.workspace.bridge();
     if let Err(e) = tx.team_bot_can_interrupt(&port, &info.task_id, key).await {
+        return Ok(error_to_dispatch(&op.call_id, e));
+    }
+    if let Err(e) = tx.team_cli_device(device, link.socket).await {
         return Ok(error_to_dispatch(&op.call_id, e));
     }
     let source = format!("bot:interrupt:{}", op.call_id);

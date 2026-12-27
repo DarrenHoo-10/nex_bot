@@ -87,6 +87,14 @@ impl PgWrite {
         {
             return Err(CoreError::Forbidden);
         }
+        if matches!(
+            caller.source,
+            Source::OwnerChat | Source::PrivateTopic | Source::PublicTopic
+        ) && caller.role == Origin::Owner
+            && self.projected_version(session).await?.is_none()
+        {
+            return Err(CoreError::Forbidden);
+        }
         if caller.source == Source::Finance
             && (caller.channel.is_some()
                 || self.projected_version(session).await?.is_none()
@@ -112,6 +120,16 @@ impl PgWrite {
         Ok(caller.public)
     }
 
+    pub async fn team_cli_device(&mut self, device: &str, socket: Uuid) -> Result<()> {
+        self.lock_workflow().await?;
+        self.cli_connected(device, socket).await?;
+        if one!(self,"SELECT to_jsonb(true) FROM app.devices WHERE wid=app.current_wid()
+            AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner' AND status='bound' AND connection=$2",device,socket)!=true {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Load authoritative call, bot, conversation, group, topic and finance context.
     pub async fn team_bot_call_info(
         &mut self,
@@ -120,6 +138,7 @@ impl PgWrite {
     ) -> Result<BotCallInfo> {
         trusted(self.context())?;
         self.lock_workflow().await?;
+        let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::StaleFence)?;
         let row = one!(
             self,
             "SELECT jsonb_build_object(
@@ -130,19 +149,32 @@ impl PgWrite {
              )
              FROM app.tool_calls c
              JOIN app.tasks t ON (t.wid,t.id,t.bot_id,t.conversation_id)=(c.wid,c.task_id,c.bot_id,c.conversation_id)
-             JOIN app.conversations v ON (v.wid,v.id,v.bot_id)=(t.wid,t.conversation_id,t.bot_id)
+             JOIN app.run_lease l ON (l.wid,l.task_id,l.run_id,l.generation,l.conversation_id)
+                =(c.wid,c.task_id,c.delivery_run,t.run_generation,c.conversation_id)
+             JOIN app.task_runs r ON (r.wid,r.id,r.run_no,r.task_id,r.bot_id,r.conversation_id,r.runtime_session_id,r.owner_user_id,r.workspace_id)
+                =(c.wid,l.run_id,l.generation,t.id,t.bot_id,t.conversation_id,l.runtime_id,t.owner_user_id,t.workspace_id)
+             JOIN app.runtime_sessions x ON (x.wid,x.id,x.conversation_id,x.bot_id,x.owner_user_id,x.workspace_id)
+                =(r.wid,r.runtime_session_id,r.conversation_id,r.bot_id,r.owner_user_id,r.workspace_id)
+             JOIN app.conversations v ON (v.wid,v.id,v.bot_id,v.owner_user_id,v.workspace_id)
+                =(t.wid,t.conversation_id,t.bot_id,t.owner_user_id,t.workspace_id)
+             JOIN app.users u ON (u.wid,u.id)=(t.wid,t.owner_user_id) AND u.status='active'
+             JOIN app.memberships m ON (m.wid,m.user_id,m.workspace_id)=(t.wid,t.owner_user_id,t.workspace_id) AND m.status='active'
              JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
              LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id,j.bot_id)=(t.wid,t.conversation_id,t.bot_id)
-             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.retention_stage=0
+             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.retention_stage=0 AND NOT c.interrupted
+               AND t.workspace_id='personal' AND (c.workspace_id,c.owner_user_id)=(t.workspace_id,t.owner_user_id)
+               AND l.owner_epoch=$2 AND l.deadline_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+               AND r.status='active' AND r.ended_at IS NULL AND x.status='active'
+               AND NOT EXISTS(SELECT FROM app.chat_erase_batch e WHERE e.wid=t.wid AND e.kind='task' AND t.id=ANY(e.ids))
                AND b.status='active' AND b.owner_user_id='local-owner' AND b.workspace_id='personal'
                AND v.status='open' AND t.owner_user_id='local-owner'
                AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(b.wid,b.id))
                AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))",
-            call_id
+            call_id,epoch
         );
         if row.is_null()
             || !row["endedAt"].is_null()
-            || !matches!(s(&row, "taskStatus"), "running" | "awaiting_approval")
+            || s(&row, "taskStatus") != "running"
             || s(&row, "callStatus") != "executing"
         {
             return Err(CoreError::Forbidden);

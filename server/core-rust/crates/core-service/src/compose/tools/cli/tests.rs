@@ -83,7 +83,25 @@ impl BotInputs<PgWrite> for TestBotInputs {
     }
 }
 
+#[derive(Default)]
+struct Barrier {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+impl Barrier {
+    async fn stop(&self) {
+        self.entered.notify_one();
+        self.resume.notified().await;
+    }
+    async fn wait(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("send barrier");
+    }
+}
+
 enum SendBehavior {
+    BeforeRejection(Arc<Barrier>),
     ConfirmReply(Value),
     Unknown,
     PreSendError(CoreError),
@@ -156,6 +174,10 @@ impl ConfirmedCliSender for MockCliSender {
                     self.hub.notify_receipts();
                     Ok(())
                 }
+                SendBehavior::BeforeRejection(barrier) => {
+                    barrier.stop().await;
+                    Err(CoreError::Busy)
+                }
                 SendBehavior::Unknown => Err(CoreError::UnknownEffect),
                 SendBehavior::PreSendError(e) => Err(e),
             }
@@ -193,7 +215,9 @@ impl Harness {
             &job,
             &fence,
             "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
-             INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active')",
+             INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+             INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+             INSERT INTO app.user_sessions VALUES(app.current_wid(),'owner-sess','personal','local-owner','native-v1',9999999999999,NULL,1)",
         )
         .await;
         let cipher = Arc::new(WorkspaceCipher::from_root(&[9; 32], None).unwrap());
@@ -344,9 +368,11 @@ impl Harness {
              INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
              VALUES(app.current_wid(),'{run_id}','{task}','personal','local-owner','{conv}','{bot}','{rt_id}',1,'worker','conn',1,'model','active',1)
              ON CONFLICT(wid,id) DO NOTHING;
+             INSERT INTO app.run_lease(wid,conversation_id,run_id,generation,task_id,runtime_id,owner_epoch,checkpoint_id,through,deadline_ms,created_ms)
+             VALUES(app.current_wid(),'{conv}','{run_id}',1,'{task}','{rt_id}',1,'{run_id}',0,9999999999999,1) ON CONFLICT DO NOTHING;
              {link_sql}
-             INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
-             VALUES(app.current_wid(),'{call_id}','{task}','{run_id}','personal','local-owner','{conv}','{bot}','{rt_id}','entry-{call_id}','prov-{call_id}','{action}','1','device','{}','{}','{}','{digest}','executing','{{\"policyVersion\":1}}',1);",
+             INSERT INTO app.tool_calls(wid,id,task_id,run_id,delivery_run,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
+             VALUES(app.current_wid(),'{call_id}','{task}','{run_id}','{run_id}','personal','local-owner','{conv}','{bot}','{rt_id}','entry-{call_id}','prov-{call_id}','{action}','1','device','{}','{}','{}','{digest}','executing','{{\"policyVersion\":1}}',1);",
             esc(target),
             esc(&args_str),
             esc(&env),
@@ -619,8 +645,7 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             h.run_local("bot-fin", "conv-fin", "fin-sess", &fin_op).await.unwrap_err(),
             CoreError::Forbidden
         );
-        h.seed("INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
-            INSERT INTO app.user_sessions VALUES(app.current_wid(),'fin-sess','personal','local-owner','native-v1',9999999999999,NULL,1);
+        h.seed("INSERT INTO app.user_sessions VALUES(app.current_wid(),'fin-sess','personal','local-owner','native-v1',9999999999999,NULL,1);
             INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
               VALUES(app.current_wid(),'d-fin','bot-fin','dev-1:pi:priv','conv-fin','private','running',1,1,1);").await;
         let allowed=h.run_local("bot-fin","conv-fin","fin-sess",&fin_op).await.unwrap();
@@ -716,6 +741,29 @@ async fn cli_status_enforces_ownership_cross_check_and_redaction() {
         assert_eq!(out["dispatches"][0]["dispatchId"], "d-grp");
     })
     .await;
+}
+
+#[tokio::test]
+async fn cli_start_stale_delivery_run_does_not_reserve_a_fallback() {
+    isolated(|db| async move {
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","conv-a").await;
+        h.seed_sessions(json!([]),HashMap::new()).await;
+        h.seed("INSERT INTO app.cli_dispatch_defaults(wid,id,settings_json,updated_at)
+            VALUES(app.current_wid(),1,'{\"global\":{\"primary\":{\"deviceId\":\"dev-1\",\"engine\":\"claude\"},\"fallback\":{\"deviceId\":\"dev-1\",\"engine\":\"pi\"}},\"bots\":{}}',1)").await;
+        let op=h.seed_task_and_call("bot-a","conv-a","task","owner-sess","fallback","cli.start",&json!({"action":"cli.start","cwd":"/demo"}),Some("owner")).await;
+        let gate=Arc::new(Barrier::default());
+        h.sender.push(SendBehavior::BeforeRejection(gate.clone()));
+        let ctx=call();
+        let (result,())=tokio::join!(h.registry.dispatch(&op,&ctx),async{
+            gate.wait().await;
+            h.seed("UPDATE app.tasks SET run_generation=run_generation+1 WHERE id='task'").await;
+            gate.resume.notify_one();
+        });
+        assert!(matches!(result.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        assert_eq!(h.sender.frames().len(),1);
+        h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.cli_op_receipts WHERE source_key='bot:start:fallback:fb') THEN RAISE EXCEPTION 'stale fallback'; END IF; END $$").await;
+    }).await
 }
 
 #[tokio::test]
