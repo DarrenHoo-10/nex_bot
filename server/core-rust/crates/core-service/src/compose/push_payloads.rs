@@ -1302,8 +1302,17 @@ fn request_preview(
     summary: &Value,
     extra: &Value,
 ) -> String {
-    if extra["secret"] == true || kind.starts_with("secret-") || tool.starts_with("secret.") {
-        return if kind == "secret-fill" {
+    let has_secret_extra = match &extra["secret"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    };
+    if tool.starts_with("nexbot:secret:")
+        || kind.starts_with("secret-")
+        || tool.starts_with("secret.")
+        || has_secret_extra
+    {
+        return if kind == "secret-fill" || tool == "nexbot:secret:fill" {
             "请填写密钥".to_owned()
         } else {
             "允许使用密钥吗？".to_owned()
@@ -2138,6 +2147,158 @@ mod tests {
             assert_eq!(act_json["aps"]["content-state"]["waiting"], 0);
             assert_eq!(act_json["aps"]["content-state"]["working"], 0);
             assert_eq!(act_json["aps"]["content-state"]["unread"], 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn nexbot_secret_cards_and_extra_secret_hide_summary_on_lock_screen() {
+        let masks = Masks::default();
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "nexbot:secret:confirm",
+                &json!({"summary": "允许读取生产数据库密钥"}),
+                &json!({"binding": "b-1"}),
+            ),
+            "允许使用密钥吗？"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "nexbot:secret:fill",
+                &json!({"summary": "填写第三方登录凭证"}),
+                &Value::Null,
+            ),
+            "请填写密钥"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "nexbot:secret:reveal",
+                &json!({"summary": "查看明文令牌"}),
+                &Value::Null,
+            ),
+            "允许使用密钥吗？"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "read",
+                &json!({"summary": "查看机密配置"}),
+                &json!({"secret": {"id": "sec-1", "name": "prod-key"}}),
+            ),
+            "允许使用密钥吗？"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "read",
+                &json!({"summary": "读取普通说明"}),
+                &json!({"secret": false}),
+            ),
+            "允许读取文件：读取普通说明"
+        );
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[10; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[10; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let confirm_summary = cipher
+                .encrypt_json(&json!({"summary": "读取机密凭据列表"}))
+                .unwrap();
+            let confirm_opts = cipher.encrypt_json(&json!({"binding": "bind-1"})).unwrap();
+            let fill_summary = cipher
+                .encrypt_json(&json!({"summary": "录入新 API 密钥"}))
+                .unwrap();
+            let extra_summary = cipher
+                .encrypt_json(&json!({"summary": "访问隐藏凭据内容"}))
+                .unwrap();
+            let extra_opts = cipher
+                .encrypt_json(&json!({"secret": {"id": "sec-2"}}))
+                .unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','mac','1','bound','[]',1,1);
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','排查脚本','waiting',{now},1,{now});
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at) VALUES
+                       (app.current_wid(),'card-confirm','dev1:pi:s1','permission','nexbot:secret:confirm','{confirm_summary}','{confirm_opts}','pending',{now},{exp}),
+                       (app.current_wid(),'card-fill','dev1:pi:s1','permission','nexbot:secret:fill','{fill_summary}',NULL,'pending',{now},{exp}),
+                       (app.current_wid(),'card-extra','dev1:pi:s1','permission','read','{extra_summary}','{extra_opts}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "aa".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            for (event, expected, leaked) in [
+                ("card:card-confirm", "允许使用密钥吗？", "读取机密凭据列表"),
+                ("card:card-fill", "请填写密钥", "录入新 API 密钥"),
+                ("card:card-extra", "允许使用密钥吗？", "访问隐藏凭据内容"),
+            ] {
+                let payload = reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: event.into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("secret card renders fixed copy");
+                let body_json: Value = serde_json::from_str(&payload.body).unwrap();
+                let body = body_json["aps"]["alert"]["body"].as_str().unwrap();
+                assert_eq!(body, expected, "{event}");
+                assert!(!body.contains(leaked), "{event} leaked summary");
+            }
         })
         .await;
     }
