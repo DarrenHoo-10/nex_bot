@@ -5,6 +5,10 @@ use std::{
 };
 use tokio::time::{Instant, sleep, timeout};
 
+/// Sole startup hook for local files owned by the activated writer.
+/// Run before polling any job or listener.
+pub struct OnActivated(pub Box<dyn Fn() -> core_domain::Result<()> + Send + Sync>);
+
 /// The controller supplies a new Permit on the next process start. Never
 /// replace the boot or revive a cancelled generation inside this process.
 pub async fn supervise(
@@ -34,6 +38,16 @@ pub async fn supervise_with(
         store.revoke();
         state.shutdown.cancel();
         return Err(io::Error::other("workspace lease unavailable"));
+    }
+    if let Some(hook) = state.optional_service::<OnActivated>()
+        && !matches!(
+            tokio::task::spawn_blocking(move || (hook.0)()).await,
+            Ok(Ok(()))
+        )
+    {
+        store.revoke();
+        state.shutdown.cancel();
+        return Err(io::Error::other("writer files unavailable"));
     }
     let revoked = store.revoked();
     tokio::pin!(server);

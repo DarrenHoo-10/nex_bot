@@ -221,6 +221,7 @@ struct State {
 }
 #[derive(Default)]
 struct Journal {
+    pending: Option<PathBuf>,
     file: Option<File>,
     repair: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
@@ -257,6 +258,69 @@ impl ProtectionLog {
             Some(w) => format!("workspace-{cut}-{w}.log"),
         })
     }
+    /// Validate an existing log without creating or repairing it. The
+    /// application must activate the shared writer only after PG admission.
+    pub fn prepare_edge(dir: &Path, cut: Uuid, edge_wid: Uuid) -> Result<Self> {
+        Self::prepare(dir, cut, edge_wid, None)
+    }
+    pub fn prepare_workspace(dir: &Path, cut: Uuid, wid: Uuid) -> Result<Self> {
+        Self::prepare(dir, cut, wid, Some(wid))
+    }
+    fn prepare(dir: &Path, cut: Uuid, wid: Uuid, workspace: Option<Uuid>) -> Result<Self> {
+        if !dir.is_absolute() || cut.is_nil() || wid.is_nil() {
+            return Err(CoreError::Invalid);
+        }
+        let meta = dir.symlink_metadata().map_err(|_| CoreError::Busy)?;
+        if !meta.is_dir() {
+            return Err(CoreError::Forbidden);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(CoreError::Forbidden);
+            }
+        }
+        let (tail, state) = match Self::path(dir, cut, workspace).symlink_metadata() {
+            Ok(_) => {
+                let log = Self::open_scoped(dir, cut, wid, workspace, false)?;
+                (log.tail, log.state)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (Tail::Complete, Default::default())
+            }
+            Err(_) => return Err(CoreError::Busy),
+        };
+        Ok(Self {
+            cut,
+            workspace,
+            wid,
+            read_only: false,
+            tail,
+            state,
+            journal: Arc::new(Lock::new(Journal {
+                pending: Some(dir.to_owned()),
+                ..Default::default()
+            })),
+        })
+    }
+    /// Re-scan under the exclusive file lock. A previous writer might have
+    /// appended records between the read-only validation and lease acquisition.
+    pub fn activate(&self) -> Result<()> {
+        if self.read_only {
+            return Err(CoreError::Forbidden);
+        }
+        let mut journal = self.journal.lock().map_err(|_| CoreError::Busy)?;
+        let Some(dir) = &journal.pending else {
+            return Ok(());
+        };
+        let writer = Self::open_scoped(dir, self.cut, self.wid, self.workspace, true)?;
+        let mut state = self.state.lock().map_err(|_| CoreError::Busy)?;
+        *state = std::mem::take(&mut *writer.state.lock().map_err(|_| CoreError::Busy)?);
+        *journal = std::mem::take(&mut *writer.journal.lock().map_err(|_| CoreError::Busy)?);
+        Ok(())
+    }
+
     pub fn open(dir: &Path, cut: Uuid, edge_wid: Uuid) -> Result<Self> {
         Self::open_scoped(dir, cut, edge_wid, None, true)
     }
@@ -480,6 +544,9 @@ impl ProtectionLog {
             // Serialize file appends, but keep lookups and unrelated session
             // checks independent of disk latency. Publish only after sync.
             let mut state = journal.lock().map_err(|_| CoreError::Busy)?;
+            if state.pending.is_some() {
+                return Err(CoreError::Busy);
+            }
             if let Some(offset) = state.repair {
                 let file = state.file.as_ref().ok_or(CoreError::Busy)?;
                 file.set_len(offset)

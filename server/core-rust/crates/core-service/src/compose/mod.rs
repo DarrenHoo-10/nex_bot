@@ -464,7 +464,8 @@ async fn compose(
         .with_service(domains::approvals::SettingsModel(Box::new(
             (*links).clone(),
         )))
-        .with_service(links.bots(protection)?)
+        .with_service(links.bots(protection.clone())?)
+        .with_service(http::OnActivated(Box::new(move || protection.activate())))
         .with_service(links.files(files_key))
         .with_service(domains::identity::Avatars(links))
         .with_unavailable(unavailable);
@@ -566,12 +567,13 @@ pub async fn start() -> io::Result<()> {
     let app = compose(
         store.clone(),
         Settings {
-            protection: core_store::domains::identity::protection::ProtectionLog::open_workspace(
-                &c.protection,
-                c.cut_id,
-                c.wid,
-            )
-            .map_err(|_| invalid())?,
+            protection:
+                core_store::domains::identity::protection::ProtectionLog::prepare_workspace(
+                    &c.protection,
+                    c.cut_id,
+                    c.wid,
+                )
+                .map_err(|_| invalid())?,
             auth: WorkspaceAuth {
                 store,
                 wid: c.wid,
