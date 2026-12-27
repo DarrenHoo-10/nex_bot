@@ -9,6 +9,56 @@ use std::{
 const RESULT_WINDOW: Duration = Duration::from_secs(60);
 const MASK_RETRIES: usize = 3;
 
+#[derive(serde::Deserialize)]
+struct FrameHeader<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
+}
+
+fn decode_deadline(text: &str, start: Instant, normal: Instant) -> Result<Instant> {
+    // Inspect the top-level discriminator only. No prefix assumptions, and
+    // duplicate type fields cannot grant extra time to another message.
+    let header: FrameHeader<'_> = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
+    Ok(if header.kind == "result" {
+        start + Duration::from_secs(15)
+    } else {
+        normal
+    })
+}
+
+struct Heartbeat {
+    alive: AtomicBool,
+    processing: AtomicBool,
+}
+
+impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            alive: AtomicBool::new(true),
+            processing: AtomicBool::new(false),
+        }
+    }
+    fn received(&self) {
+        self.alive.store(true, Ordering::Relaxed);
+    }
+    fn tick(&self) -> bool {
+        self.alive.swap(false, Ordering::Relaxed) || self.processing.load(Ordering::Relaxed)
+    }
+    fn begin(&self) -> Processing<'_> {
+        self.processing.store(true, Ordering::Relaxed);
+        Processing(self)
+    }
+}
+
+struct Processing<'a>(&'a Heartbeat);
+impl Drop for Processing<'_> {
+    fn drop(&mut self) {
+        // The single writer could not send a queued ping during this frame.
+        self.0.received();
+        self.0.processing.store(false, Ordering::Relaxed);
+    }
+}
+
 pub(super) enum Incoming {
     Text(Value, Option<DecodedReceipt>),
     Binary(Bytes),
@@ -23,10 +73,21 @@ impl Incoming {
             _ => return Err(CoreError::Invalid),
         };
         let (body, receipt) = if text.len() > 16 * 1024 {
-            // Count decoding against the total budget. Only a verified result
-            // gets more time for masking and durable registration.
-            timeout(
-                Duration::from_secs(15),
+            // Classification itself is bounded by the original frame budget.
+            let normal = call.deadline;
+            let (text, deadline) = timeout_at(
+                normal,
+                tokio::task::spawn_blocking(move || {
+                    let deadline = decode_deadline(&text, start, normal)?;
+                    Ok::<_, CoreError>((text, deadline))
+                }),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)?
+            .map_err(|_| CoreError::Internal)??;
+            call.check()?;
+            timeout_at(
+                deadline,
                 tokio::task::spawn_blocking(move || decode_frame(&text)),
             )
             .await
@@ -265,11 +326,10 @@ impl Socket {
         // Keep reading heartbeats and complete DCP pages while a previous
         // receipt commits. The worker owns protocol ordering; inbound bytes
         // and frame count are independently bounded.
-        let alive = AtomicBool::new(true);
-        let processing_result = AtomicBool::new(false);
+        let liveness = Heartbeat::new();
         let pump = async {
             while let Some(Ok(frame)) = source.next().await {
-                alive.store(true, Ordering::Relaxed);
+                liveness.received();
                 let bytes = match &frame {
                     Message::Close(_) => break,
                     Message::Text(v) => v.len(),
@@ -329,17 +389,10 @@ impl Socket {
                             let Some((frame,_permit))=next else{break};
                             let mut call=self.stream.operation();
                             let outcome = async {
+                                let _processing = liveness.begin();
                                 let input=Incoming::decode(frame,&mut call).await?;
-                                let result=matches!(input, Incoming::Text(_,Some(_)));
-                                processing_result.store(result, Ordering::Relaxed);
-                                let outcome=timeout_at(call.deadline,self.receive(input,&mut control,&mut round,&mut bound,&call)).await;
-                                if result {
-                                    // The writer was occupied with this receipt, so a
-                                    // queued ping may not have reached the peer yet.
-                                    alive.store(true, Ordering::Relaxed);
-                                    processing_result.store(false, Ordering::Relaxed);
-                                }
-                                outcome.map_err(|_| CoreError::Timeout)?
+                                timeout_at(call.deadline,self.receive(input,&mut control,&mut round,&mut bound,&call))
+                                    .await.map_err(|_| CoreError::Timeout)?
                             }.await;
                             match outcome {
                                 Ok(())=>None,
@@ -370,9 +423,7 @@ impl Socket {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                if !alive.swap(false, Ordering::Relaxed)
-                    && !processing_result.load(Ordering::Relaxed)
-                {
+                if !liveness.tick() {
                     break;
                 }
                 self.check_phone().await?;
@@ -1181,6 +1232,30 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn large_frames_keep_their_decode_budget_and_heartbeat_during_work() {
+        let start = Instant::now();
+        let normal = start + Duration::from_secs(5);
+        let pad = "z".repeat(20 * 1024);
+        let info = json!({"inner":{"type":"result"}, "data":pad, "type":"nexbot.info"}).to_string();
+        let receipt = json!({"data":pad,"type":"result"}).to_string();
+        assert_eq!(decode_deadline(&info, start, normal).unwrap(), normal);
+        assert_eq!(
+            decode_deadline(&receipt, start, normal).unwrap(),
+            start + Duration::from_secs(15)
+        );
+        assert!(decode_deadline(r#"{"type":"result","type":"other"}"#, start, normal).is_err());
+
+        let heartbeat = Heartbeat::new();
+        assert!(heartbeat.tick());
+        let work = heartbeat.begin();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(heartbeat.tick());
+        drop(work);
+        assert!(heartbeat.tick());
+        assert!(!heartbeat.tick());
+    }
 
     #[tokio::test]
     async fn only_validated_receipts_get_the_longer_window() {
