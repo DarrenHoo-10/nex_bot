@@ -1,5 +1,10 @@
 //! Project every requested section on the caller's snapshot. No second store read.
 use super::*;
+#[path = "sync_state/preview.rs"]
+mod preview;
+#[path = "sync_state/roster.rs"]
+mod roster;
+use preview::{clean, report_text, report_title};
 
 use crate::domains::devices::Gateway;
 use std::sync::Weak;
@@ -45,7 +50,7 @@ async fn read(
     client: &sync::Client,
     section: sync::Section,
     _cipher: &WorkspaceCipher,
-    _live: &Live,
+    live: &Live,
 ) -> Result<Value> {
     use sync::Section::*;
     if !client.owner
@@ -63,8 +68,8 @@ async fn read(
             json!({"historySeq":tx.state_history_seq(&selection.bot,&selection.conversation).await?})
         }
         Journal => json!({"journal":tx.state_journal().await?}),
-        Roster => return Err(missing("D03 state / D06 D07 D22 roster")),
-        Models => return Err(missing("D03 state / D15 model status")),
+        Roster => roster::roster(tx, selection.view == sync::View::Workspace, live).await?,
+        Models => tx.state_models().await?.0,
         Overview => return Err(missing("D03 state / D19 D20 D25 overview")),
         Owner => return Err(missing("D03 state / D02 owner")),
         Tasks => json!({"tasks":tx.state_tasks().await?}),

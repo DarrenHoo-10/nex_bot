@@ -35,4 +35,22 @@ impl PgRead {
              WHERE b.owner_user_id=$1 AND b.status<>'deleted' ORDER BY j.created_at DESC,j.task_id LIMIT 100")
             .bind(owner).fetch_all(self.connection()).await.map_err(db_error)
     }
+
+    pub async fn state_inboxes(
+        &mut self,
+        compact: bool,
+    ) -> Result<std::collections::HashMap<String, (Value, Option<Value>)>> {
+        let owner = user(self.context())?.to_owned();
+        let rows =
+            sqlx::query_as::<_, (String, Value, Option<Value>)>(include_str!("state_inbox.sql"))
+                .bind(owner)
+                .bind(compact)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, fields, alert)| (id, (fields, alert)))
+            .collect())
+    }
 }

@@ -144,3 +144,25 @@ async fn cards_and_plans_match_workspace_selection() {
         assert_eq!(plans[0]["steps"],json!([{"title":"one","state":"done","note":"ok"},{"title":"two","state":"running"}]));
     }).await;
 }
+
+#[tokio::test]
+async fn roster_and_models_use_the_same_active_bots() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=context(db.wid,Principal::User("local-owner".into())).await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&SEED.replace("'fixture'","'local-owner'")).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id)
+          VALUES(app.current_wid(),'b','local-owner','personal');
+          INSERT INTO app.message(wid,id,bot_id,workspace_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+          VALUES(app.current_wid(),'m','b','personal','local-owner',1,'assistant','result','answer:t','password:synthetic',1,'c')").await;
+        let mut tx=store.read(&ctx).await.unwrap();
+        let cards=project(&mut tx,Roster,Query::default()).await;
+        assert_eq!(cards["bots"].as_array().unwrap().len(),1);
+        assert_eq!(cards["bots"][0]["unread_count"],1);
+        assert_eq!(cards["bots"][0]["notification_preview"],"发来新消息");
+        let models=project(&mut tx,Models,Query::default()).await;
+        assert_eq!(models["modelStatus"],json!({"b":{"ready":false,"reason":"no_provider"}}));
+        assert!(models.get("config").is_none());
+    }).await;
+}
