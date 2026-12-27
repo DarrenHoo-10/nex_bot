@@ -69,6 +69,22 @@ impl LibraryBridge {
         ids: &[String],
     ) -> Result<LibrarySnapshot> {
         let owner = self.authorize(tx.context())?;
+        self.load_authorized(tx, owner, lock, headers, ids).await
+    }
+
+    // Only the ordinary gate above and the task-specific D22 binding
+    // (after verifying the exact attempt) may enter the shared projection.
+    pub(in crate::domains::memory) async fn load_authorized<M: Send>(
+        &self,
+        tx: &mut PgTx<M>,
+        owner: String,
+        lock: bool,
+        headers: bool,
+        ids: &[String],
+    ) -> Result<LibrarySnapshot> {
+        if self.wid != tx.context().wid() {
+            return Err(CoreError::Forbidden);
+        }
         tx.check_owner(&owner)?;
         let device = matches!(tx.context().principal(), Principal::Device(_));
         let mut result = Snapshot {
@@ -212,7 +228,7 @@ impl LibraryBridge {
         .map_err(db_error)?
         .into_iter()
         .collect();
-        result.materials = tx.library_materials(&owner).await?.1;
+        result.materials = tx.library_visible_materials(&owner).await?.1;
         tx.add_profile_materials(&owner, &mut result.materials)
             .await?;
         tx.add_quotes(&owner, &mut result.materials).await?;

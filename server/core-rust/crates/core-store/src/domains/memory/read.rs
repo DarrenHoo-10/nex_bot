@@ -488,6 +488,14 @@ impl<M: Send> PgTx<M> {
         ) {
             return Err(CoreError::Forbidden);
         }
+        self.library_visible_materials(owner).await
+    }
+
+    // Called only after the public library check or the scoped D22 check.
+    pub(super) async fn library_visible_materials(
+        &mut self,
+        owner: &str,
+    ) -> Result<(bool, Vec<Value>)> {
         let enabled = self.memory_settings(owner).await?["enabled"] == 1;
         let sql=format!("WITH {SOURCES}, valid AS (
       SELECT m.*,t.owner AS topic_owner,t.sensitivity AS topic_sensitivity,

@@ -1,10 +1,12 @@
 //! D22 binding. Register MemorySource for Domain::Memory in Runtime and
 //! pass the same permission policy to Queue and MemorySource.
 use super::*;
+mod library;
 use core_domain::domains::external_bots::{
     Runtime,
     organizer::{Check, Domain, Material, Receipt, Source, Sources},
 };
+pub use library::LibraryOrganizer;
 
 pub struct Queue {
     pub runtime: Arc<dyn Runtime<PgWrite>>,
