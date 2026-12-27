@@ -19,6 +19,7 @@ pub(super) struct Links {
     host: String,
     cipher: Arc<WorkspaceCipher>,
     store: PgStore,
+    live: Arc<std::sync::OnceLock<sync_state::Live>>,
 }
 pub(super) fn owner(ctx: &WorkspaceContext) -> Result<&str> {
     if !matches!(ctx.principal(),Principal::User(id) if id=="local-owner") {
@@ -49,6 +50,7 @@ impl Links {
             host,
             cipher,
             store,
+            live: Default::default(),
         })
     }
     pub fn sync(self: &Arc<Self>, workspace_core_id: String) -> domains::sync_push::Sync {
@@ -160,7 +162,7 @@ impl sync::Access for Links {
     }
 }
 #[path = "sync_state.rs"]
-mod sync_state;
+pub(super) mod sync_state;
 
 impl sync::Projection<PgRead> for Links {
     fn origin_for(&self, host: &str) -> Option<String> {
@@ -189,13 +191,7 @@ impl sync::Projection<PgRead> for Links {
         client: &'a sync::Client,
         section: sync::Section,
     ) -> Pending<'a, Value> {
-        Box::pin(sync_state::read(
-            tx,
-            selection,
-            client,
-            section,
-            &self.cipher,
-        ))
+        sync_state::project(self, tx, selection, client, section)
     }
 }
 impl domains::identity::CustomAvatars for Links {

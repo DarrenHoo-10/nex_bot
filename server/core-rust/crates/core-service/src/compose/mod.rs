@@ -481,10 +481,10 @@ async fn compose(
             job.clone(),
         )
     });
+    let state = adapters::sync_state::install(state, gateway, &sync.workspace_core_id, &links)?;
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
         .with_service(domains::identity::Publisher(links.auth.clone()))
-        .with_service(gateway)
         .with_service(sync)
         .with_service(domains::dictation::Dictation {
             permits: Default::default(),

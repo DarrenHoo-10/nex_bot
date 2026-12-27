@@ -26,6 +26,11 @@ async fn project(tx: &mut PgRead, section: sync::Section, query: Query) -> Value
         &client,
         section,
         &cipher,
+        &Live {
+            gateway: Weak::new(),
+            workspace: "personal".into(),
+            vault: Arc::new(VaultKey::from_root(&[17; 32], None).unwrap()),
+        },
     )
     .await
     .unwrap();

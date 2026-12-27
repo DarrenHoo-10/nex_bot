@@ -1,12 +1,51 @@
 //! Project every requested section on the caller's snapshot. No second store read.
 use super::*;
 
-pub(super) async fn read(
+use crate::domains::devices::Gateway;
+use std::sync::Weak;
+
+pub(super) struct Live {
+    gateway: Weak<Gateway>,
+    workspace: String,
+    vault: Arc<VaultKey>,
+}
+
+pub(in crate::compose) fn install(
+    state: http::AppState,
+    gateway: Gateway,
+    workspace: &str,
+    links: &Links,
+) -> Result<http::AppState> {
+    let state = state.with_service(gateway);
+    let live = Live {
+        workspace: workspace.to_owned(),
+        gateway: Arc::downgrade(&state.service::<Gateway>()?),
+        vault: state.service()?,
+    };
+    links.live.set(live).map_err(|_| CoreError::Internal)?;
+    Ok(state)
+}
+
+pub(super) fn project<'a>(
+    links: &'a Links,
+    tx: &'a mut PgRead,
+    selection: &'a sync::Selection,
+    client: &'a sync::Client,
+    section: sync::Section,
+) -> Pending<'a, Value> {
+    Box::pin(async move {
+        let live = links.live.get().ok_or(CoreError::MissingService)?;
+        read(tx, selection, client, section, &links.cipher, live).await
+    })
+}
+
+async fn read(
     tx: &mut PgRead,
     selection: &sync::Selection,
     client: &sync::Client,
     section: sync::Section,
     _cipher: &WorkspaceCipher,
+    _live: &Live,
 ) -> Result<Value> {
     use sync::Section::*;
     if !client.owner
