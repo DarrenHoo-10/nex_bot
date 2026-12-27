@@ -414,3 +414,6 @@ async fn queued_feishu_group_survives_deep_jobs_but_not_broken_lineage() {
         }
     }).await;
 }
+
+#[path = "tests/source_matrix.rs"]
+mod source_matrix;
