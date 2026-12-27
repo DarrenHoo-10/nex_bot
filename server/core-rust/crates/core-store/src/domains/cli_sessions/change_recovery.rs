@@ -29,16 +29,15 @@ impl PgWrite {
         &mut self,
         device: &str,
         socket: Uuid,
+        directory: &std::collections::HashMap<String, (String, bool)>,
         c: &WorkspaceCipher,
     ) -> Result<()> {
         self.lock_workflow().await?;
         self.cli_connected(device, socket).await?;
-        let rows: Vec<(String, String, Option<String>, Option<bool>)> = sqlx::query_as(
-            "SELECT o.id,o.op,s.state,(o.args_json::jsonb->>'archived')::boolean
+        let rows: Vec<(String, String, String, Option<bool>)> = sqlx::query_as(
+            "SELECT o.id,o.op,o.session_key,(o.args_json::jsonb->>'archived')::boolean
              FROM app.cli_agent_ops o JOIN app.cli_op_receipts r
                ON r.wid=o.wid AND r.op_id=o.id
-             LEFT JOIN app.cli_agent_sessions s
-               ON s.wid=o.wid AND s.key=o.session_key AND s.device_id=o.device_id
              WHERE o.wid=app.current_wid() AND o.device_id=$1 AND o.status='unknown'
                AND o.session_key IS NOT NULL AND o.missing_socket=$2 AND r.socket<>$2
                AND o.error_code='missing_local_record' AND r.reply IS NULL
@@ -51,16 +50,23 @@ impl PgWrite {
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        for (id, op, state, archived) in rows {
-            let reply = match (op.as_str(), state.as_deref()) {
+        for (id, op, key, requested_archive) in rows {
+            let session = directory.get(&key);
+            let state = session.map(|(state, _)| state.as_str());
+            let reply = match (op.as_str(), state) {
                 ("stop_session", None | Some("stopped")) => {
                     json!({"opId":id,"ok":true,"result":{"stopped":true}})
                 }
                 ("delete", None) => json!({"opId":id,"ok":true,"result":{}}),
-                ("archive", None | Some("stopped")) if archived == Some(true) => {
-                    json!({"opId":id,"ok":true,"result":{"archived":true}})
+                ("archive", _) if requested_archive == Some(true) => {
+                    // A stopped process may still be in the unarchived directory.
+                    if session.is_none_or(|(_, archived)| *archived) {
+                        json!({"opId":id,"ok":true,"result":{"archived":true}})
+                    } else {
+                        json!({"opId":id,"ok":false,"error":{"code":"busy"}})
+                    }
                 }
-                (_, Some("running" | "waiting")) if archived != Some(false) => {
+                (_, Some("running" | "waiting")) if requested_archive != Some(false) => {
                     json!({"opId":id,"ok":false,"error":{"code":"busy"}})
                 }
                 _ => continue,

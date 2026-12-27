@@ -913,8 +913,13 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
         let now = now_ms();
         let mut events = h.0.events.subscribe();
         let request = json!({"type":"cli.request","ref":"pi:test","id":"card","tool":"Write","kind":"permission","summary":"test","expiresAt":1});
-        history(&h, socket, request.clone()).await;
-        history(&h, socket, request).await;
+        let mut approvals = IncomingFrames::new(Round::default());
+        for _ in 0..2 {
+            h.receive_frame("d", socket, &mut approvals, &mut request.clone())
+                .await
+                .unwrap();
+        }
+        approvals.approvals.take().unwrap().finish().await.unwrap();
         assert!(events.try_recv().is_err());
         let held = hooks.0.lock().unwrap().clone();
         assert_eq!(held.len(), 1);
@@ -1194,3 +1199,84 @@ async fn full_outbound_channel_unwinds_supervision_before_admission() {
 
 #[path = "link_review.rs"]
 mod review;
+
+#[tokio::test]
+async fn delete_invalidates_the_managed_generation_on_the_same_socket() {
+    isolated(|db| async move {
+        let (h, socket) = linked(&db).await;
+        let key = "d:pi:test";
+        let managed = json!({"engine":"pi","state":"idle","liveIn":"background","sendVia":"rpc"});
+        let before = {
+            let mut links = h.links().unwrap();
+            let l = links.get_mut("d").unwrap();
+            l.cap.features = Some(vec!["sessionManage".into()]);
+            l.observe(key, &managed);
+            l.sessions.insert(key.into(), managed.clone());
+            l.generations[key]
+        };
+        let (frames, mut rx) = mpsc::channel(1);
+        h.0.test_frames.set(frames).unwrap();
+        let request = async {
+            h.lifecycle(
+                &h.0.job,
+                "delete",
+                "sessions/delete",
+                &json!({"key":key}),
+                &call(),
+            )
+            .await
+        };
+        let device = async {
+            let (_, _, frame) = rx.recv().await.unwrap();
+            assert_eq!(frame["op"], "delete");
+            let mut reply = json!({"type":"cli.reply","opId":frame["opId"],"ok":true,"result":{}});
+            h.receive_frame(
+                "d",
+                socket,
+                &mut IncomingFrames::new(Round::default()),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(request, device)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let mut links = h.links().unwrap();
+        let l = links.get_mut("d").unwrap();
+        assert!(!l.sessions.contains_key(key));
+        assert!(!l.generations.contains_key(key));
+        l.observe(key, &managed);
+        assert_ne!(l.generations[key], before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fresh_queue_notice_resets_retries_and_success_cancels_the_pending_notice() {
+    isolated(|db| async move {
+        let (h, _) = linked(&db).await;
+        let key = "d:pi:test";
+        let now = Instant::now();
+        h.defer_queue_notice(key, now, 3);
+        h.defer_queue_notice(key, now, 0);
+        assert_eq!(
+            h.0.queue_notices.lock().unwrap()[key],
+            (now + Duration::from_secs(1), 0)
+        );
+        let mut events = h.0.events.subscribe();
+        h.publish_queue(key).await.unwrap();
+        assert!(h.0.queue_notices.lock().unwrap().is_empty());
+        h.retry_queue_notices(
+            now + Duration::from_secs(10),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(events.try_recv().unwrap()["type"], "queue");
+        assert!(events.try_recv().is_err());
+    })
+    .await;
+}

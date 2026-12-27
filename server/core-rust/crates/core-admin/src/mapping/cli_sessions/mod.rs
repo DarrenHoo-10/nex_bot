@@ -379,6 +379,10 @@ pub const TABLES: &[Mapping] = &[
         "app.cli_agent_conversation",
         &["session_key", "item_id"],
         &[
+            // Legacy rows belong to the session's initial visible generation.
+            Column::derived("generation", Kind::Uuid, |_| {
+                Ok(crate::import::Value::Text(uuid::Uuid::nil().to_string()))
+            }),
             Column::new("session_key", Kind::Text),
             Column::new("item_id", Kind::Text),
             Column::new("turn_id", Kind::Text),

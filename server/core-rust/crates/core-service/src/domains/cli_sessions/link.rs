@@ -5,22 +5,62 @@ use core_domain::domains::{
 };
 use tokio::sync::Semaphore;
 
+// Keep approvals off both the history semaphore and the device reader. A
+// resolution must not overtake a creation still waiting on the workflow lock.
+struct Approvals {
+    tx: mpsc::Sender<(String, Value)>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Approvals {
+    fn start(hub: Hub, device: String, socket: Uuid) -> Self {
+        let (tx, mut rx) = mpsc::channel::<(String, Value)>(256);
+        let worker = tokio::spawn(async move {
+            while let Some((key, frame)) = rx.recv().await {
+                if !hub.current(&device, socket) {
+                    break;
+                }
+                let result = hub
+                    .retry_connected(&device, socket, None, || {
+                        hub.ingest(&device, socket, &key, &frame)
+                    })
+                    .await;
+                if hub.frame_result(result).is_err() {
+                    hub.disconnect(&device, socket);
+                    break;
+                }
+            }
+        });
+        Self { tx, worker }
+    }
+
+    async fn finish(self) -> Result<()> {
+        drop(self.tx);
+        self.worker.await.map_err(|_| CoreError::Internal)
+    }
+}
+
 struct IncomingFrames {
     round: Round,
+    // Keep the full frame's evidence even when the missing page arrives later.
+    directory: HashMap<String, (String, bool)>,
     synced: bool,
     deferred: Vec<(String, Option<Value>, Value)>,
     lanes: HashMap<String, mpsc::Sender<Value>>,
     slots: Arc<Semaphore>,
+    approvals: Option<Approvals>,
 }
 
 impl IncomingFrames {
     fn new(round: Round) -> Self {
         Self {
+            directory: HashMap::new(),
             synced: round.id.is_none(),
             round,
             deferred: Vec::new(),
             lanes: HashMap::new(),
             slots: Arc::new(Semaphore::new(4)),
+            approvals: None,
         }
     }
 }
@@ -247,10 +287,12 @@ impl Hub {
     ) -> Result<()> {
         let IncomingFrames {
             round,
+            directory,
             synced,
             deferred,
             lanes,
             slots,
+            approvals,
         } = frames;
         let job = &self.0.job;
         if !self.current(d, socket) {
@@ -272,8 +314,26 @@ impl Hub {
                 tx.cli_connected(d, socket).await?;
                 let removes = tx.cli_directory(d, v).await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
+                let mut full = None;
                 let orphans = if v["full"] == true {
-                    tx.cli_reconcile_changes(d, socket, &self.0.cipher).await?;
+                    let mut evidence = HashMap::new();
+                    for session in v["upserts"].as_array().ok_or(CoreError::Invalid)? {
+                        let key = format!(
+                            "{d}:{}:{}",
+                            string(session, "engine")?,
+                            string(session, "nativeId")?
+                        );
+                        evidence.insert(
+                            key,
+                            (
+                                string(session, "state")?.to_owned(),
+                                session["archived"] == true,
+                            ),
+                        );
+                    }
+                    tx.cli_reconcile_changes(d, socket, &evidence, &self.0.cipher)
+                        .await?;
+                    full = Some(evidence);
                     tx.cli_close_orphans(d).await?
                 } else {
                     vec![]
@@ -299,7 +359,10 @@ impl Hub {
                 }
                 let initial = round.seq.is_none() && round.id.is_none();
                 round.seq = Some(seq);
-                round.directory |= v["full"] == true;
+                if let Some(evidence) = full {
+                    *directory = evidence;
+                    round.directory = true;
+                }
                 let mut upserts = vec![];
                 if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
                     if v["full"] == true {
@@ -351,7 +414,8 @@ impl Hub {
                     tx.cli_connected(d, socket).await?;
                     tx.cli_missing(d, &p.missing).await?;
                     if next.directory && !p.missing.is_empty() {
-                        tx.cli_reconcile_changes(d, socket, &self.0.cipher).await?;
+                        tx.cli_reconcile_changes(d, socket, directory, &self.0.cipher)
+                            .await?;
                     }
                     if !self.current(d, socket) {
                         return Ok(());
@@ -451,6 +515,13 @@ impl Hub {
                 {
                     return Ok(());
                 }
+                if kind == "cli.request" {
+                    let lane = approvals
+                        .get_or_insert_with(|| Approvals::start(self.clone(), d.into(), socket));
+                    let permit = lane.tx.reserve().await.map_err(|_| CoreError::Internal)?;
+                    permit.send((key, v.take()));
+                    return Ok(());
+                }
                 if kind == "cli.turn" {
                     if *synced {
                         self.ingest(d, socket, &key, v).await?
@@ -491,6 +562,12 @@ impl Hub {
                     .send(v.take());
             }
             "cli.request.resolved" => {
+                if let Some(lane) = approvals.take() {
+                    lane.finish().await?;
+                    if !self.current(d, socket) {
+                        return Ok(());
+                    }
+                }
                 if !matches!(
                     v["by"].as_str(),
                     Some("terminal" | "gone" | "timeout" | "nexbot")
@@ -535,6 +612,34 @@ impl Hub {
         Ok(())
     }
 
+    async fn retry_connected<T, F: Future<Output = Result<T>>>(
+        &self,
+        d: &str,
+        socket: Uuid,
+        until: Option<Instant>,
+        mut work: impl FnMut() -> F,
+    ) -> Result<T> {
+        let stop = self.0.store.revoked();
+        let mut delay = Duration::from_millis(25);
+        loop {
+            if !self.current(d, socket) || stop.is_cancelled() {
+                return Err(CoreError::Conflict);
+            }
+            match work().await {
+                Err(CoreError::Busy | CoreError::Timeout)
+                    if until.is_none_or(|at| Instant::now() < at) =>
+                {
+                    tokio::select! {
+                        _=stop.cancelled()=>return Err(CoreError::Conflict),
+                        _=tokio::time::sleep(delay)=>{}
+                    }
+                    delay = (delay * 2).min(Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        }
+    }
+
     async fn history(
         &self,
         key: &str,
@@ -544,6 +649,7 @@ impl Hub {
     ) -> Result<()> {
         let (d, _) = split(key)?;
         let mut parts = Fragments::default();
+        let mut awaiting_reset = [false; 2];
         while let Some(mut v) = rx.recv().await {
             let _permit = slots.acquire().await.map_err(|_| CoreError::Busy)?;
             if !self.current(d, socket) {
@@ -570,16 +676,28 @@ impl Hub {
                 continue;
             }
             let result = if v["type"] == "cli.items" {
-                self.persist_history(d, socket, key, v).await
+                let view = usize::from(v["view"] == "conversation");
+                if awaiting_reset[view] && v["reset"] != true {
+                    continue;
+                }
+                let result = self.persist_history(d, socket, key, v).await;
+                if matches!(result, Err(CoreError::Busy | CoreError::Timeout)) {
+                    // Never let a delta stand in for a lost snapshot. Request a
+                    // fresh reset on the same socket without an epoch floor.
+                    awaiting_reset[view] = true;
+                    if self.current(d, socket) {
+                        self.watch_socket(key, socket, None)?;
+                    }
+                    continue;
+                }
+                if result.is_ok() {
+                    awaiting_reset[view] = false;
+                }
+                result
             } else {
-                retry_busy!(self.ingest(d, socket, key, &v))
+                self.retry_connected(d, socket, None, || self.ingest(d, socket, key, &v))
+                    .await
             };
-            if matches!(result, Err(CoreError::Busy | CoreError::Timeout)) {
-                // A congested store is not a socket failure. The next
-                // snapshot can repair this lane without a device-wide resync.
-                eprintln!("CLI history update deferred under database pressure");
-                continue;
-            }
             self.frame_result(result)?;
         }
         Ok(())
@@ -619,16 +737,19 @@ impl Hub {
             if !self.current(d, socket) {
                 return Ok(());
             }
-            let accepted = retry_busy!(async {
-                let mut tx = self.write(job, &self.call()).await?;
-                tx.cli_connected(d, socket).await?;
-                let accepted = tx.cli_history_batch(key, &prepared, index, epoch).await?;
-                if accepted.is_none() || !self.current(d, socket) {
-                    return Ok(None);
-                }
-                tx.commit().await?;
-                Ok(accepted)
-            })?;
+            let until = Instant::now() + Duration::from_secs(8);
+            let accepted = self
+                .retry_connected(d, socket, Some(until), || async {
+                    let mut tx = self.write(job, &self.call()).await?;
+                    tx.cli_connected(d, socket).await?;
+                    let accepted = tx.cli_history_batch(key, &prepared, index, epoch).await?;
+                    if accepted.is_none() || !self.current(d, socket) {
+                        return Ok(None);
+                    }
+                    tx.commit().await?;
+                    Ok(accepted)
+                })
+                .await?;
             if accepted.is_none() {
                 return Ok(());
             }
@@ -644,7 +765,7 @@ impl Hub {
                         .as_str()
                         .is_some_and(|s| !s.is_empty())
             }) {
-                retry_busy!(async {
+                self.retry_connected(d, socket, None, || async {
                     let mut tx = self.write_workflow(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_confirm_items(key, items, &self.0.cipher).await?;
@@ -652,7 +773,8 @@ impl Hub {
                         tx.commit().await?;
                     }
                     Ok(())
-                })?;
+                })
+                .await?;
                 let _ = self.publish_queue(key).await;
             }
         }
@@ -705,18 +827,20 @@ impl Hub {
                     tx.cli_hold_request(key, string(v, "id")?, true).await?;
                 }
             }
+            // A failed post-commit read must not turn a retry into a silent
+            // duplicate. Build the card list before committing the creation.
+            let requests = if created.is_some() && !held {
+                Some(tx.cli_requests(Some(key), &self.0.cipher).await?)
+            } else {
+                None
+            };
             if !self.current(d, socket) {
                 return Ok(());
             }
             tx.commit().await?;
-            if created.is_some() && !held && self.current(d, socket) {
-                let requests = self
-                    .0
-                    .store
-                    .read(job)
-                    .await?
-                    .cli_requests(Some(key), &self.0.cipher)
-                    .await?;
+            if let Some(requests) = requests
+                && self.current(d, socket)
+            {
                 self.emit(json!({"type":"requests","key":key,"requests":requests}));
             }
             return Ok(());
