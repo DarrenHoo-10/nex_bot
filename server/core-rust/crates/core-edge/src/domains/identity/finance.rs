@@ -11,7 +11,34 @@ struct Delegation {
     edge: Arc<FinanceEdge>,
     session: Session,
     scope: String,
-    result: Mutex<Option<Result<()>>>,
+    checks: Mutex<Checks>,
+}
+#[derive(Default)]
+struct Checks {
+    pending: usize,
+    result: Option<Result<()>>,
+}
+impl Checks {
+    fn start(&mut self) -> Result<()> {
+        if let Some(Err(prior)) = &self.result {
+            return Err(prior.clone());
+        }
+        self.result = None;
+        self.pending += 1;
+        Ok(())
+    }
+    fn finish(&mut self, checked: Result<()>) -> Result<()> {
+        self.pending -= 1;
+        if let Some(Err(prior)) = &self.result {
+            return Err(prior.clone());
+        }
+        // A cancelled check stays outstanding until the request is dropped.
+        // A concurrent successful check cannot release its response.
+        if checked.is_err() || self.pending == 0 {
+            self.result = Some(checked.clone());
+        }
+        checked
+    }
 }
 struct PendingCheck<'a>(&'a InFlight, Uuid);
 impl Drop for PendingCheck<'_> {
@@ -49,16 +76,16 @@ impl InFlight {
         }
         // The caller committed consumption of W's nonce. Do not hold a
         // registry guard, a connection or a write transaction across I/O.
+        entry.checks.lock().map_err(|_| CoreError::Busy)?.start()?;
         let checked = entry
             .edge
             .recheck_proxy(g, session, scope, |d| g.bindings.protection.check(d))
             .await;
-        let mut result = entry.result.lock().map_err(|_| CoreError::Busy)?;
-        if let Some(Err(prior)) = result.as_ref() {
-            return Err(prior.clone());
-        }
-        *result = Some(checked.clone());
-        checked
+        entry
+            .checks
+            .lock()
+            .map_err(|_| CoreError::Busy)?
+            .finish(checked)
     }
 }
 
@@ -70,6 +97,12 @@ impl Gateway {
         request: Request,
         id: Uuid,
     ) -> ResultResponse {
+        let edge = state
+            .service::<FinanceEdge>()
+            .map_err(|_| error(503, "此 Core 尚未连接 Stock"))?;
+        if edge.primary != self.network.primary {
+            return Err(CoreError::Busy.into());
+        }
         // A legacy locator is never authority to forward a delegation to N.
         if self
             .read()
@@ -79,10 +112,6 @@ impl Gateway {
             .is_some()
         {
             return Err(error(403, core_domain::domains::finance::FORBIDDEN).into());
-        }
-        let edge = state.service::<FinanceEdge>()?;
-        if edge.primary != self.network.primary {
-            return Err(CoreError::Busy.into());
         }
         let FinanceRequest {
             request,
@@ -99,7 +128,7 @@ impl Gateway {
             edge,
             session: session.clone(),
             scope: scope.clone(),
-            result: Mutex::new(None),
+            checks: Mutex::default(),
         });
         let _pending = self.finance.begin(id, entry.clone())?;
         let response = self
@@ -114,9 +143,10 @@ impl Gateway {
         // Neither an unchecked success nor a backend error body can override
         // the result of the authenticated, request-specific return check.
         entry
-            .result
+            .checks
             .lock()
             .map_err(|_| CoreError::Busy)?
+            .result
             .take()
             .ok_or(CoreError::Busy)??;
         self.bindings.protection.check(&digest)?;

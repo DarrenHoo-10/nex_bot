@@ -54,12 +54,12 @@ async fn observe(
     Json(json!({"reached":true,"body":std::str::from_utf8(&body).unwrap()}))
 }
 
-#[derive(Clone, Copy)]
 enum Change {
     None,
     Revoked,
     Rebound,
     Protected,
+    StallSecond(Arc<tokio::sync::Notify>),
 }
 struct Delegation {
     gateway: Arc<Gateway>,
@@ -109,13 +109,15 @@ impl Transfer for Delegation {
             .await
             .unwrap();
             self.nonces.lock().unwrap().push(n);
-            if self.calls.fetch_add(1, SeqCst) == 1 {
-                match self.change {
-                    Change::Revoked => return Err(CoreError::Unauthorized),
-                    Change::Rebound => return Ok("other-assistant".into()),
-                    Change::Protected => deny(&self.gateway).await,
-                    Change::None => {}
+            match (self.calls.fetch_add(1, SeqCst), &self.change) {
+                (1, Change::Revoked) => return Err(CoreError::Unauthorized),
+                (1, Change::Rebound) => return Ok("other-assistant".into()),
+                (1, Change::Protected) => deny(&self.gateway).await,
+                (2, Change::StallSecond(started)) => {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
                 }
+                _ => {}
             }
             Ok("assistant".into())
         })
@@ -331,4 +333,139 @@ async fn unchecked_workspace_success_cannot_release_finance_data() {
         assert_eq!(d.calls.load(SeqCst), 1);
     })
     .await;
+}
+
+#[tokio::test]
+async fn cancelled_second_signed_check_cannot_reuse_the_first_success() {
+    isolated(|db| async move {
+        let (sent, mut received) = tokio::sync::mpsc::channel(1);
+        let workspace = Router::new().fallback(move |h: HeaderMap| {
+            let sent = sent.clone();
+            async move {
+                let proof = Proof::decode(
+                    h[ENVELOPE].to_str().unwrap(),
+                    h[SIGNATURE].to_str().unwrap(),
+                )
+                .unwrap();
+                let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+                key(1)
+                    .verify(
+                        proof.signed(),
+                        &env,
+                        core_wire::internal::RouteTarget {
+                            wid: env.wid,
+                            target: core_wire::internal::Target::Workspace,
+                        },
+                        1,
+                        READ,
+                    )
+                    .unwrap();
+                let (release, wait) = tokio::sync::oneshot::channel();
+                sent.send((env, release)).await.unwrap();
+                wait.await.unwrap();
+                // A W handler that ignored the interrupted check still cannot
+                // disclose its successful response through G.
+                Json(json!({"reached":true}))
+            }
+        });
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (f, d) = setup(&db, Change::StallSecond(started.clone()), Some(workspace)).await;
+        let checks = async {
+            let (env, release) = received.recv().await.unwrap();
+            let scope = finance_scope(env.nonce.split_once('.').unwrap().0)
+                .unwrap()
+                .unwrap();
+            let session = Session {
+                id: env.session_id.unwrap(),
+                version: env.session_version.unwrap(),
+            };
+            let signed = || {
+                let mut back = envelope(
+                    f.g.network.main(),
+                    1,
+                    env.request_id,
+                    Some(&session),
+                    format!("POST {CHECK}"),
+                    CHECK,
+                )
+                .unwrap();
+                bind_finance_scope(&mut back.nonce, scope).unwrap();
+                let (raw, signature) = key(3).sign(&back).unwrap().encode();
+                HttpRequest::post(CHECK)
+                    .header(ENVELOPE, raw)
+                    .header(SIGNATURE, signature)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            run(&f.private, signed(), 200).await;
+            // Drop the second HTTP future only after the nonce commit and
+            // the start of verification. No wall-clock timeout is needed.
+            tokio::select! {
+                _=started.notified()=>{},
+                _=f.private.clone().oneshot(signed())=>panic!("unexpected check response"),
+            }
+            release.send(()).unwrap();
+        };
+        let ((_, out), ()) = tokio::join!(run(&f.public, req(READ, TOKEN, None), 503), checks);
+        assert!(out["reached"].is_null());
+        assert_eq!(*d.nonces.lock().unwrap(), [0, 1, 2]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stock_logout_never_waits_for_the_owner_or_revokes_a_legacy_session() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let old = "stock_legacy";
+        seed_old(&f, old).await;
+        let mut locked = f.g.write(&call()).await.unwrap();
+        locked.lock_owner().await.unwrap();
+        for path in ["/api/auth/logout", "/api/client/logout"] {
+            for token in [old, TOKEN] {
+                let (headers, _) = run(&f.public, req(path, token, Some(json!({}))), 403).await;
+                assert!(!headers.contains_key(header::SET_COOKIE));
+            }
+            let mut bearer = req(path, "synthetic", Some(json!({})));
+            bearer.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {old}").parse().unwrap(),
+            );
+            run(&f.public, bearer, 403).await;
+        }
+        locked.commit().await.unwrap();
+        run(
+            &f.public,
+            req("/api/auth/logout", old, Some(json!({}))),
+            403,
+        )
+        .await;
+        assert!(
+            f.g.read()
+                .await
+                .unwrap()
+                .legacy(&sha(old.as_bytes()))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(alive(&f, "synthetic").await);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stock_length_and_missing_service_precede_legacy_lookup() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        // An earlier legacy lookup would respond with 403 in both cases.
+        let token = format!("stock_{}", "x".repeat(194));
+        let long = format!("{token}x");
+        seed_old(&f, &token).await;
+        seed_old(&f, &long).await;
+        run(&f.public, req(READ, &long, None), 401).await;
+        let (_, out) = run(&f.public, req(READ, &token, None), 503).await;
+        assert_eq!(out["error"], "此 Core 尚未连接 Stock");
+    })
+    .await
 }
