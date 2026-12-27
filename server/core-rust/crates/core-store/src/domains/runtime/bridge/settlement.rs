@@ -24,39 +24,49 @@ pub(super) async fn settle(
         Principal::Device(device) if device == proof.device => None,
         _ => return Err(CoreError::NotFound),
     };
-    // Never interpret an unauthorized, forgotten or pruned tool as a
-    // device-only operation. The latter must have its own verified dispatch.
-    let row: Option<(String,)> = get!(tx,
-        "SELECT c.status
+    // A late device result may close its own dispatch, but it cannot
+    // overwrite a terminal tool or bring a forgotten task back to life.
+    let row: Option<(String, bool, bool)> = get!(
+        tx,
+        "SELECT c.status,c.retention_stage<>0 OR EXISTS(
+              SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id),
+            d.id IS NOT NULL AND p.id IS NOT NULL AND d.received_at IS NULL
+              AND d.status IN ('delivered','running','unknown') AND p.tool=c.tool_name
          FROM app.tool_calls c
+         LEFT JOIN app.device_calls d ON (d.wid,d.id)=(c.wid,c.id)
+         LEFT JOIN app.device_dispatch p ON (p.wid,p.id)=(c.wid,c.id)
          WHERE c.wid=app.current_wid() AND c.id=$1 AND c.target_kind='device'
-           AND c.target_id=$2 AND c.argument_hash=$3 AND c.retention_stage=0
+           AND c.target_id=$2 AND c.argument_hash=$3
            AND ($4::text IS NULL OR c.owner_user_id=$4)
            AND control.allowed(app.current_wid(),ARRAY['runtime'])
-           AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id)
-           AND NOT EXISTS(SELECT FROM app.device_calls d WHERE d.wid=c.wid AND d.id=c.id
-             AND (d.workspace_id,d.owner_user_id,d.bot_id,d.device_id) IS DISTINCT FROM
-                 (c.workspace_id,c.owner_user_id,c.bot_id,c.target_id))
-           AND NOT EXISTS(SELECT FROM app.device_dispatch p WHERE p.wid=c.wid AND p.id=c.id
-             AND (p.task_id,p.conversation_id,p.device_id,p.argument_hash) IS DISTINCT FROM
-                 (c.task_id,c.conversation_id,c.target_id,c.argument_hash))
-         FOR UPDATE OF c",proof.id,proof.device,proof.digest,owner.as_deref());
-    let Some((status,)) = row else {
-        let native:bool=val!(tx,"SELECT EXISTS(
-             SELECT FROM app.device_calls d JOIN app.device_dispatch p USING(wid,id,device_id)
-             WHERE d.wid=app.current_wid() AND d.id=$1 AND d.device_id=$2 AND p.argument_hash=$3
-               AND d.status IN ('delivered','running','unknown') AND d.received_at IS NULL
-               AND ($4::text IS NULL OR d.owner_user_id=$4)
-               AND control.allowed(app.current_wid(),ARRAY['runtime'])
-               AND NOT EXISTS(SELECT FROM app.tool_calls c WHERE c.wid=d.wid AND c.id=d.id)
-               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=p.wid AND f.task_id=p.task_id))",
-               proof.id,proof.device,proof.digest,owner.as_deref());
-        return if native {
-            Ok(Settled::Kept)
+           AND (d.id IS NULL OR (d.workspace_id,d.owner_user_id,d.bot_id,d.device_id)
+               IS NOT DISTINCT FROM (c.workspace_id,c.owner_user_id,c.bot_id,c.target_id))
+           AND (p.id IS NULL OR (p.task_id,p.conversation_id,p.device_id,p.argument_hash)
+               IS NOT DISTINCT FROM (c.task_id,c.conversation_id,c.target_id,c.argument_hash))
+         FOR UPDATE OF c",
+        proof.id,
+        proof.device,
+        proof.digest,
+        owner.as_deref()
+    );
+    // Every device call has a tool parent (cross_device_calls_id).
+    // A missing or inaccessible parent cannot authorize settlement.
+    let (status, erased, dispatched) = row.ok_or(CoreError::NotFound)?;
+    if erased
+        || matches!(
+            status.as_str(),
+            "cancelled" | "rejected" | "succeeded" | "failed"
+        )
+    {
+        // Only an authenticated device may supply late evidence. D08
+        // keeps ownership of the result (including an absent/scrubbed
+        // body). D04 records its wire proof and closes its own outbox.
+        return if dispatched && owner.is_none() {
+            Ok(Settled::InTool)
         } else {
             Err(CoreError::NotFound)
         };
-    };
+    }
     let outcome = if proof.failed {
         ToolOutcome::Failed
     } else {

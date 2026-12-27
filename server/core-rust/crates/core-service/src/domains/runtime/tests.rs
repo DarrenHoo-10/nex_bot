@@ -1328,6 +1328,97 @@ async fn check_device_review(
     }).await;
 }
 
+/// Stopping a task cancels its read-only calls immediately. The device call is
+/// still open until the device answers, is removed, or the owner closes it.
+#[tokio::test]
+async fn closing_the_review_of_a_stopped_read_unlocks_the_device() {
+    check_stopped_read(false).await;
+}
+
+#[tokio::test]
+async fn removing_the_device_of_a_stopped_read_succeeds() {
+    check_stopped_read(true).await;
+}
+
+async fn check_stopped_read(remove: bool) {
+    type Tool = (String, i64, Option<String>);
+    const TOOL: &str =
+        "SELECT status,version,result_json::text FROM app.tool_calls WHERE id='call'";
+    isolated(move |db| async move {
+        let d = driver(&db).await;
+        let op = late_device::send_read_only(&d).await;
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            include_str!("../../../../../fixtures/D08/device-review.sql"),
+        )
+        .await;
+        let mut tx = d.tx().await;
+        tx.stop_tasks(std::slice::from_ref(&op.task), "stop", &Local)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let before: Tool = sqlx::query_as(TOOL).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(before.0, "cancelled");
+        let owner = devices::Owner {
+            workspace: "personal".into(),
+            user: "fixture".into(),
+            core: "personal".into(),
+            public_core: "public".into(),
+            nex_user: None,
+            host: None,
+        };
+        let peer = bridge();
+        if remove {
+            let mut tx = d.tx().await;
+            assert_eq!(
+                tx.revoke_device(&owner, "d", &json!({})).await.unwrap(),
+                None
+            );
+            tx.close_removed_device(&owner, "d", &peer).await.unwrap();
+            tx.commit().await.unwrap();
+        } else {
+            let review = d
+                .store
+                .read(&d.ctx)
+                .await
+                .unwrap()
+                .pending_device_reviews(&owner)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut tx = d.tx().await;
+            tx.resolve_device_review(
+                &owner,
+                &review,
+                devices::Resolution::ClosedUnknown,
+                "owner review",
+                &peer,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        // The device accepts writes again, the closing is on record, and a
+        // stopped read can be asked for once more.
+        let facts: (bool, i64, i64) = sqlx::query_as(
+            "SELECT EXISTS(SELECT FROM app.device_calls WHERE device_id='d' AND status='unknown'),
+             (SELECT count(*) FROM app.call_reconciliations
+              WHERE tool_call_id='call' AND outcome='inconclusive'),
+             (SELECT count(*) FROM app.retired_call_keys)",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(facts, (false, 1, 0));
+        let after: Tool = sqlx::query_as(TOOL).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(after, before);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn real_pi_does_not_receive_forwarded_topic_while_erasure_is_pending() {
     use axum::{Router, http::header, routing::post};
@@ -1494,6 +1585,7 @@ mod registration;
 
 mod wake;
 
+mod late_device;
 mod masking;
 
 mod batch;

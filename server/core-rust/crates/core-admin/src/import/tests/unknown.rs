@@ -345,6 +345,11 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         let old: (String, bool, i64, String) = sqlx::query_as("SELECT status,legacy_unknown,delivery_count,wire_hash FROM app.device_calls WHERE wid=$1 AND id='op'")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert_eq!(old, ("succeeded".into(), true, 1, wire));
+        let single:bool=sqlx::query_scalar("SELECT d.result_in_tool AND d.result_json='null'
+              AND d.result_hash=t.result_hash AND t.result_json=$2
+              FROM app.device_calls d JOIN app.tool_calls t USING(wid,id) WHERE d.wid=$1 AND d.id='op'")
+             .bind(db.wid).bind(result.to_string()).fetch_one(&db.admin).await.unwrap();
+        assert!(single);
         empty_outbox(&db).await;
     }
     isolated(scenario).await;
@@ -359,9 +364,9 @@ async fn legacy_finished_and_cancelled_device_calls_never_replay_or_wake() {
             .unwrap()
             .execute_batch(&format!(
                 "INSERT INTO device_calls VALUES
-                    ('done','w','u','bot','device','dev','g','shared',1,1,'succeeded',1,1,NULL,NULL,111,'{digest}','{{}}',20,11,1,0,'{digest}'),
-                    ('fail','w','u','bot','device','dev','g','shared',1,1,'failed',1,1,NULL,NULL,111,'{digest}','{{}}',21,12,1,0,'{digest}'),
-                    ('stop','w','u','bot','device','dev','g','shared',1,1,'cancelled',1,1,NULL,NULL,111,NULL,NULL,NULL,13,1,0,NULL);"
+                    ('done','w','u','bot','device','dev','g','shared',1,1,'succeeded',1,1,NULL,NULL,111,'{digest}','null',20,11,1,0,'{digest}'),
+                    ('fail','w','u','bot','device','dev','g','shared',1,1,'failed',1,1,NULL,NULL,111,'{digest}','null',21,12,1,0,'{digest}'),
+                    ('stop','w','u','bot','device','dev','g','shared',1,1,'cancelled',1,1,NULL,NULL,111,NULL,'null',NULL,13,1,0,NULL);"
             ))
             .unwrap();
         db.phase("IMPORTING").await;
@@ -500,7 +505,7 @@ async fn cross_device_unknown_check_uses_native_unknown_partial_index() {
                         CASE WHEN g<=2000 THEN 'unknown' ELSE 'succeeded' END,
                         (g<=2000),1,1,g+1000,
                         CASE WHEN g<=2000 THEN NULL ELSE repeat('b',64) END,
-                        CASE WHEN g<=2000 THEN NULL ELSE '{{}}' END,
+                        'null',
                         CASE WHEN g<=2000 THEN NULL ELSE g+10 END,
                         g,1,false
                      FROM generate_series(1,10000) g;
@@ -674,15 +679,15 @@ impl device::Runtime<PgWrite> for DeviceRuntime {
     }
     fn settle<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a device::ReceiptProof<'a>,
-        _: device::MaskedResult<'a>,
+        tx: &'a mut PgWrite,
+        proof: &'a device::ReceiptProof<'a>,
+        masked: device::MaskedResult<'a>,
     ) -> Pending<'a, device::Settled> {
         let Self::Receipt(count) = self else {
             unreachable!()
         };
         assert_eq!(count.fetch_add(1, Ordering::Relaxed), 0);
-        Box::pin(async { Ok(device::Settled::Kept) })
+        Box::pin(tx.fixture_store_tool_result(proof, masked))
     }
     fn reviewed<'a>(
         &'a self,

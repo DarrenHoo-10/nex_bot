@@ -251,11 +251,20 @@ async fn withdrawn_group_projection_is_discarded_for_direct_delegate_and_job_ses
                  INSERT INTO tasks VALUES('parent','personal','fixture','source','b','sess','sess',
                     'parent','succeeded',3,4,500,300,1,'done',100,200,1);
                  INSERT INTO group_task_origins VALUES('parent','g',1);
+                 INSERT INTO conversation_note_items VALUES('c','x',1,'b','rule','ERASED-MARKER',NULL,'task',1,1,NULL,NULL,NULL,NULL);
+                 INSERT INTO conversation_note_item_history VALUES('h','c','x','b','rule','ERASED-MARKER',NULL,'task','task',1,1);
+                 INSERT INTO conversations VALUES('safe','personal','fixture','b','safe','open',NULL,1,100,1);
+                 INSERT INTO conversation_note_items VALUES('safe','y',1,'b','rule','KEEP',NULL,'safe-task',1,1,NULL,NULL,NULL,NULL);
                  {route};");
             let report = import(&db, &setup, true).await;
             clean(&db).await;
             assert_eq!((report.events, report.group_placeholders), (1, 1));
             assert_eq!((report.dropped_checkpoints,report.dropped_preparations), (1,1));
+            let kept:bool=sqlx::query_scalar("SELECT (SELECT count(*) FROM app.conversation_note_items)=1
+               AND EXISTS(SELECT FROM app.conversation_note_items WHERE conversation_id='safe' AND text='KEEP')
+               AND NOT EXISTS(SELECT FROM app.conversation_note_item_history)")
+               .fetch_one(&db.admin).await.unwrap();
+            assert!(kept);
         }).await;
     }
 }
@@ -296,7 +305,7 @@ async fn large_group_restart_is_bounded_and_replay_preserves_verified_cursor() {
             CREATE TABLE group_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,snapshot,rule_version,defaults_version,source_task,created_at,return_pending,deleted_at);
             CREATE TABLE group_conversations(group_id,bot_id,conversation_id,through_seq,PRIMARY KEY(group_id,bot_id));
             INSERT INTO native_groups VALUES('g','name','{"history":8}',1,0,0,1,'b',NULL);
-            INSERT INTO group_members VALUES('g','b',1,1);
+            -- The member is absent at the cut and will rejoin later.
             INSERT INTO group_roots VALUES('root',0,0,'s',0);
             INSERT INTO group_conversations VALUES('g','b','c',5000);
             WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<5000)
@@ -317,11 +326,11 @@ async fn large_group_restart_is_bounded_and_replay_preserves_verified_cursor() {
             let report=plan.run(&db.import,&files,|_|true).await.unwrap();
             assert_eq!(report.sessions.unwrap().events,1);
             clean(&db).await;
-            let cursor:(i64,i64,i64)=sqlx::query_as("SELECT c.through_seq,r.through_seq,
-               (SELECT count(*) FROM app.group_messages WHERE seq>r.through_seq AND deleted_at IS NULL)
+            let cursor:(i64,i64)=sqlx::query_as("SELECT c.through_seq,
+               (SELECT count(*) FROM app.group_members)
                FROM app.group_conversations c JOIN app.chat_group_restart r USING(wid,group_id,conversation_id)")
               .fetch_one(&db.admin).await.unwrap();
-            assert_eq!(cursor,(5000,4991,8));
+            assert_eq!(cursor,(5000,0));
         }
     }).await;
 }
@@ -409,4 +418,187 @@ async fn imported_taskless_copies_are_linked_even_after_the_legacy_delete_job_fi
            AND NOT EXISTS(SELECT FROM app.chat_transcript_erase) FROM app.transcript").fetch_one(&db.admin).await.unwrap();
         assert!(clean);
     }).await;
+}
+
+#[tokio::test]
+async fn imported_deleted_publication_also_fences_a_transcript_with_the_same_task() {
+    isolated(|db|async move {
+        import(&db,"UPDATE agent_messages SET deleted_at=1,task_id='task',source_key='agent-input:q' WHERE id='x';
+              UPDATE transcript SET task_id='task',source_key=CASE role WHEN 'user' THEN 'input:q' ELSE 'answer:q' END,
+                  content='DELETED-BODY',stream_progress='DELETED-BODY';
+              INSERT INTO transcript(id,conversation_id,task_id,role,content,source_key,created_at) VALUES
+                  ('direct','c','task','user','DELETED-BODY','agent-input:q',43),
+                  ('other','c',NULL,'assistant','UNRELATED-LIVE','answer:other',44);",false).await;
+        db.phase("RUST_ACTIVE").await;
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING").await;
+        for pending in [true,false] {
+            let result=store.read(&ctx).await.unwrap().transcript("c").await.unwrap();
+            assert!(!result.to_string().contains("DELETED-BODY"));
+            assert!(result.to_string().contains("UNRELATED-LIVE"));
+            let queued:i64=sqlx::query_scalar("SELECT count(*) FROM app.chat_transcript_erase
+                WHERE transcript_id IN ('z','a','direct')").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(queued,if pending {3} else {0});
+            if pending {
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                assert!(tx.drain_erasure().await.unwrap());
+                tx.commit().await.unwrap();
+            }
+        }
+        let erased:bool=sqlx::query_scalar("SELECT count(*)=3 AND bool_and(content='[已遗忘]' AND stream_progress IS NULL)
+            AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id='task')
+            FROM app.transcript WHERE id IN ('z','a','direct')")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(erased);
+    }).await;
+}
+
+// No active task, no queued projection cleanup. The inputs and their
+// delivery rows are the only evidence that the old turn could be replayed.
+#[tokio::test]
+async fn withdrawn_group_inputs_never_resume_after_import_or_seal_replay() {
+    check_group_inputs(false).await;
+}
+
+#[tokio::test]
+async fn dissolved_group_discards_unfinished_delegate_and_job_inputs() {
+    check_group_inputs(true).await;
+}
+
+async fn check_group_inputs(dissolved: bool) {
+    use core_domain::domains::runtime::Run;
+    isolated(move |db| async move {
+        let main = Copy::create(include_str!("../../../../../../fixtures/D07/chat.sql"));
+        let src = Connection::open(&main.0).unwrap();
+        src.execute_batch(include_str!("../../../../../../fixtures/D08/legacy.sql"))
+            .unwrap();
+        src.execute_batch(r#"
+            CREATE TABLE agent_jobs(origin_task_id TEXT,conversation_id TEXT);
+            CREATE TABLE group_projection_cleanup(runtime_id TEXT PRIMARY KEY);
+            CREATE TABLE group_conversations(group_id TEXT,bot_id TEXT,conversation_id TEXT);
+            CREATE TABLE group_task_origins(task_id TEXT,group_id TEXT,execution INTEGER);
+            CREATE TABLE group_messages(group_id TEXT,deleted_at INTEGER);
+            CREATE TABLE native_groups(id TEXT PRIMARY KEY);
+            INSERT INTO native_groups VALUES('g'),('clean');
+            INSERT INTO group_messages VALUES('g',1),('g',NULL),('clean',NULL);
+            INSERT INTO group_conversations VALUES('g','b','c'),('clean','b','other');
+            INSERT INTO group_task_origins VALUES('task','g',1),('private','g',0);
+            INSERT INTO conversations SELECT id,'personal','fixture','b',id,'open',NULL,7,100,1 FROM
+              (SELECT 'child' id UNION ALL SELECT 'job' UNION ALL SELECT 'other' UNION ALL SELECT 'private');
+            INSERT INTO runtime_sessions SELECT 'r'||id,'personal','fixture',id,'b','r'||id,'1','pi-public-v1','active',100,1
+              FROM conversations WHERE id<>'c';
+            INSERT INTO tasks SELECT id,'personal','fixture',id,'b','sess','sess','test','succeeded',3,4,500,300,1,'done',100,200,1
+              FROM conversations WHERE id<>'c';
+            INSERT INTO agent_topics(conversation_id,bot_id,audience,source_context,read_seq,created_at)
+              VALUES('private','b','private','{}',0,42);
+            INSERT INTO task_runs VALUES('run','task','personal','fixture','c','b','r',1,'worker','model',1,'test','ended',NULL,NULL,100,200,1);
+            INSERT INTO tool_calls VALUES('call','task','run','personal','fixture','c','b','r','entry','provider',
+                'delegate','1','connector','bot','{}','{}',lower(hex(zeroblob(32))),1,'succeeded',NULL,'{}',lower(hex(zeroblob(32))),NULL,130,1,0);
+            INSERT INTO a2a_messages VALUES('a2a','call','task','b','b','child','child','task',1,'succeeded','{}','{}',1,2);
+            INSERT INTO agent_jobs VALUES('child','job');
+            WITH states(n) AS (VALUES(1),(2),(3),(4),(5),(6))
+            INSERT INTO conversation_inputs
+              SELECT t.id||n,'personal','fixture','b',t.conversation_id,t.id,'s','client'||t.id||n,n,
+                CASE WHEN n=1 THEN 'start' ELSE 'steer' END,
+                CASE WHEN n IN (4,5) THEN '{"text":"finished"}'
+                     WHEN t.id IN ('private','other') THEN '{"text":"preserve"}'
+                     ELSE '{"text":"WITHDRAWN-QUOTE"}' END,
+                lower(hex(zeroblob(32))),CASE WHEN n=5 THEN 'discarded' ELSE 'accepted' END,
+                CASE WHEN n=5 THEN 'old' END,100+n FROM tasks t CROSS JOIN states;
+            INSERT INTO runtime_input_deliveries SELECT i.id,'personal','fixture','b',i.conversation_id,r.id,
+                CASE WHEN input_seq=1 THEN 'prompt' ELSE 'steer' END,
+                CASE input_seq WHEN 1 THEN 'pending' WHEN 2 THEN 'applied' WHEN 3 THEN 'blocked'
+                   WHEN 4 THEN 'consumed' ELSE 'discarded' END,
+                CASE WHEN input_seq IN(2,4) THEN 'entry'||i.id END,
+                CASE WHEN input_seq IN(2,4) THEN 102 END,CASE WHEN input_seq=4 THEN 105 END,101
+              FROM conversation_inputs i JOIN runtime_sessions r ON r.conversation_id=i.conversation_id WHERE input_seq<>6;
+            UPDATE conversations SET next_input_seq=7;
+        "#).unwrap();
+        if dissolved {
+            // The cascade removes even the tombstones. Only the task
+            // origin still links the delegation and its job to this group.
+            src.execute_batch(
+                "DELETE FROM group_messages WHERE group_id='g';
+                 DELETE FROM group_conversations WHERE group_id='g';
+                 DELETE FROM native_groups WHERE id='g';",
+            )
+            .unwrap();
+        }
+        drop(src);
+        let runtime=Copy::create("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);
+            CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));");
+        let tables = [ROOTS, crate::mapping::conversations::TABLES, TABLES, GROUPS].concat();
+        let files = [
+            Snapshot {
+                path: &main.0,
+                tables: &tables,
+            },
+            Snapshot {
+                path: &runtime.0,
+                tables: PROJECTIONS,
+            },
+        ];
+        db.phase("IMPORTING").await;
+        for seal in [false, true] {
+            let report = Plan {
+                wid: db.wid,
+                version: "group-inputs",
+                chunk_size: 3,
+                secrets: None,
+                seal,
+            }
+            .run(&db.import, &files, |_| true)
+            .await
+            .unwrap();
+            let sessions = report.sessions.unwrap();
+            assert_eq!(
+                (sessions.group_withdrawal_rebuilds, sessions.removed_sessions),
+                if dissolved { (0, 3) } else { (3, 0) }
+            );
+            let valid:bool=sqlx::query_scalar("SELECT
+                NOT EXISTS(SELECT FROM app.tasks WHERE ended_at IS NULL)
+                AND NOT EXISTS(SELECT FROM app.conversation_inputs WHERE content_json LIKE '%WITHDRAWN-QUOTE%')
+                AND (SELECT count(*) FROM app.conversation_inputs WHERE status='discarded' AND discarded_reason='privacy'
+                      AND content_json='{}' AND request_hash=repeat('0',64))=12
+                AND (SELECT count(*) FROM app.runtime_input_deliveries WHERE conversation_id IN ('c','child','job')
+                      AND status='discarded' AND runtime_entry_id IS NULL AND applied_at IS NULL AND consumed_at IS NULL)=12
+                AND (SELECT count(*) FROM app.runtime_input_deliveries WHERE status='consumed' AND consumed_at=105)=5
+                AND (SELECT count(*) FROM app.conversation_inputs WHERE discarded_reason='old')=5
+                AND (SELECT count(*) FROM app.session_checkpoint WHERE conversation_id IN ('c','child','job')
+                      AND cardinality(pending_input_ids)=0)=3
+                AND (SELECT count(*) FROM app.session_checkpoint WHERE conversation_id IN ('private','other')
+                      AND cardinality(pending_input_ids)=2)=2")
+                .fetch_one(&db.admin).await.unwrap();
+            assert!(valid);
+        }
+        db.phase("RUST_ACTIVE").await;
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let _fence = ctx.claim(&store, &call()).await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        for (conv, task, expected) in [
+            ("c", "task", 0),
+            ("child", "child", 0),
+            ("job", "job", 0),
+            ("private", "private", 1),
+            ("other", "other", 1),
+        ] {
+            let run = Run {
+                id: "probe".into(),
+                generation: 1,
+                task: Some(task.into()),
+                bot: "b".into(),
+                conversation: conv.into(),
+                runtime: "r".into(),
+                deadline: 99999999,
+                through: 0,
+            };
+            let pending = read.live_inputs(&run, 0).await.unwrap();
+            assert_eq!(pending.len(), expected, "{conv}");
+            assert!(!json!(pending).to_string().contains("WITHDRAWN-QUOTE"));
+        }
+    })
+    .await;
 }

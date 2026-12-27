@@ -55,6 +55,19 @@ impl Masks {
         }
     }
     pub fn include(&mut self, values: &Values) {
+        for value in values.0.values() {
+            if value.encode_utf16().count() >= 4 {
+                self.include_injected(value);
+            }
+        }
+    }
+
+    /// The device actually received this field, including short values.
+    /// Never retain a reference to the caller's plaintext buffer.
+    pub fn include_injected(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
         use base64::{
             Engine,
             engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -62,31 +75,26 @@ impl Masks {
         use std::fmt::Write;
         self.matcher.take();
         self.borders.take();
-        for s in values.0.values() {
-            if s.encode_utf16().count() < 4 {
-                continue;
+        self.patterns.push(Zeroizing::new(s.to_owned()));
+        let mut uri = Zeroizing::new(String::with_capacity(s.len() * 3));
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                uri.push(char::from(b))
+            } else {
+                let _ = write!(&mut *uri, "%{b:02X}");
             }
-            self.patterns.push(Zeroizing::new(s.clone()));
-            let mut uri = Zeroizing::new(String::with_capacity(s.len() * 3));
-            for b in s.bytes() {
-                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
-                    uri.push(char::from(b))
-                } else {
-                    let _ = write!(&mut *uri, "%{b:02X}");
-                }
-            }
-            if *uri != *s {
-                self.patterns.push(uri)
-            }
-            self.patterns.push(Zeroizing::new(STANDARD.encode(s)));
-            self.patterns
-                .push(Zeroizing::new(URL_SAFE_NO_PAD.encode(s)));
-            if let Ok(escaped) = serde_json::to_string(s) {
-                let escaped = Zeroizing::new(escaped);
-                if &escaped[1..escaped.len() - 1] != s {
-                    self.patterns
-                        .push(Zeroizing::new(escaped[1..escaped.len() - 1].to_owned()))
-                }
+        }
+        if *uri != s {
+            self.patterns.push(uri)
+        }
+        self.patterns.push(Zeroizing::new(STANDARD.encode(s)));
+        self.patterns
+            .push(Zeroizing::new(URL_SAFE_NO_PAD.encode(s)));
+        if let Ok(escaped) = serde_json::to_string(s) {
+            let escaped = Zeroizing::new(escaped);
+            if &escaped[1..escaped.len() - 1] != s {
+                self.patterns
+                    .push(Zeroizing::new(escaped[1..escaped.len() - 1].to_owned()))
             }
         }
     }

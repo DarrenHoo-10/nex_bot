@@ -429,7 +429,9 @@ async fn active_workspace_completes_matters_and_chapters_but_discards_changed_in
             let mut interval=tokio::time::interval(Duration::from_millis(100));
             for i in 0..600 {
                 interval.tick().await;
-                if i%20==0 {store.renew(&ctx,&fence).await.unwrap()}
+                // Renew by step, not by count: on a loaded machine twenty
+                // writes can outlast the 15 s lease.
+                store.renew(&ctx,&fence).await.unwrap();
                 db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET revision=revision+1 WHERE wid=app.current_wid()").await;
                 ticks.send_replace(i+1);
             }

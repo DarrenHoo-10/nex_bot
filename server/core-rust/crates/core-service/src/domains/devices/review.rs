@@ -77,6 +77,7 @@ async fn dispatch(run: &jobs::Run, request: Request) -> Result<Reply> {
             )
             .await?;
             tx.commit().await?;
+            gateway.forget_injection(run.context.wid(), &review.device, Some(&review.call));
             Ok(Reply::Closed)
         }
     }

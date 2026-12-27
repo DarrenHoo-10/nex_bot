@@ -1,3 +1,4 @@
+pub mod receipts;
 mod review;
 use crate::import::{Column, Kind::*, Mapping, Value};
 pub use review::COMMANDS;
@@ -119,6 +120,9 @@ pub const TABLES: &[Mapping] = &[
         ],
     ),
     Mapping {
+        // The receipt proof survives without a second body. After the
+        // cross-domain FK is checked, each imported call has a tool parent.
+        ignored: &["result_json", "result_in_tool"],
         defaults: &["recovery_after"],
         ..Mapping::copy(
             "device_calls",
@@ -156,17 +160,19 @@ pub const TABLES: &[Mapping] = &[
                     nullable: true,
                     ..Column::new("result_hash", Text)
                 },
-                Column {
-                    nullable: true,
-                    ..Column::new("result_json", Text)
-                },
+                Column::derived("result_json", Text, |_| Ok(Value::Text("null".into()))),
                 Column {
                     nullable: true,
                     ..Column::new("received_at", Integer)
                 },
                 Column::new("created_at", Integer),
                 Column::new("version", Integer),
-                Column::new("result_in_tool", Boolean),
+                Column::derived("result_in_tool", Boolean, |row| {
+                    let received = !matches!(row.get("received_at")?, Value::Null);
+                    let terminal = matches!(row.get("status")?, Value::Text(s)
+                        if matches!(s.as_str(), "succeeded" | "failed"));
+                    Ok(Value::Integer(i64::from(received && terminal)))
+                }),
                 Column {
                     nullable: true,
                     ..Column::new("wire_hash", Text)
@@ -197,7 +203,10 @@ mod tests {
             let path = std::env::temp_dir().join(format!("core_test_{}.db", uuid::Uuid::new_v4()));
             rusqlite::Connection::open(&path)
                 .unwrap()
-                .execute_batch(include_str!("../../../../../fixtures/D04/legacy.sql"))
+                .execute_batch(concat!(
+                    include_str!("../../../../../fixtures/D04/legacy.sql"),
+                    "UPDATE device_calls SET result_in_tool=1 WHERE id='op';"
+                ))
                 .unwrap();
             db.phase("IMPORTING").await;
             let plan = Plan {
@@ -216,6 +225,16 @@ mod tests {
             let report = plan.run(&db.import, &snapshots, |_| true).await;
             std::fs::remove_file(path).unwrap();
             assert_eq!(report.unwrap().inserted, 7);
+            let pending: bool = sqlx::query_scalar(
+                "SELECT legacy_unknown AND status='unknown' AND received_at IS NULL
+                 AND NOT result_in_tool AND result_json='null'
+                 FROM app.device_calls WHERE wid=$1 AND id='op'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(pending);
         })
         .await
     }

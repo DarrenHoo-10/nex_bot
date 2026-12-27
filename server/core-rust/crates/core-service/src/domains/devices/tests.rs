@@ -84,18 +84,32 @@ impl Runtime<PgWrite> for Fixture {
     fn task_label<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, String> {
         Box::pin(async move { Ok(id.into()) })
     }
-    fn prepare<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
-        self.operation(id)
+    fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
+        Box::pin(async move {
+            let mut op = self.operation(id).await?;
+            if id == "literal" {
+                op.envelope = result_tests::LITERAL.into();
+                op.args = serde_json::from_str(&op.envelope).unwrap();
+                op.digest = hash(&op.envelope);
+            }
+            if matches!(id, "injected" | "injected-read") {
+                result_tests::inject(tx, &mut op).await?;
+                if id == "injected-read" {
+                    op.tool = "device.info".into();
+                }
+            }
+            Ok(op)
+        })
     }
     fn settle<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a ReceiptProof<'a>,
-        _: MaskedResult<'a>,
+        tx: &'a mut PgWrite,
+        proof: &'a ReceiptProof<'a>,
+        masked: MaskedResult<'a>,
     ) -> Pending<'a, Settled> {
         Box::pin(async move {
             self.count.fetch_add(1, Ordering::SeqCst);
-            Ok(Settled::Kept)
+            tx.fixture_store_tool_result(proof, masked).await
         })
     }
     fn reviewed<'a>(
@@ -315,6 +329,13 @@ const CALL_PARENTS: &str = "INSERT INTO app.users(wid,id,status) VALUES(app.curr
     VALUES(app.current_wid(),'run','task','w','u','c','b','session',1,'worker','conn',1,'model','active',1) ON CONFLICT DO NOTHING";
 
 fn tool_parent(device: &str, id: &str) -> String {
+    tool_parent_with_args(device, id, "device.info", "{}")
+}
+
+fn tool_parent_with_args(device: &str, id: &str, tool: &str, args: &str) -> String {
+    assert!(matches!(tool, "device.info" | "device.exec"));
+    let digest = hash(args);
+    let args = args.replace('\'', "''");
     let device = Uuid::parse_str(device).unwrap();
     assert!(
         id.bytes()
@@ -324,8 +345,8 @@ fn tool_parent(device: &str, id: &str) -> String {
         runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
         target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
         VALUES(app.current_wid(),'{id}','task','run','w','u','c','b','session','entry','{id}',
-           'device.info','1','device','{device}','{{}}','{{}}','{}','ready',1)
-        ON CONFLICT DO NOTHING",hash("{}"))
+           '{tool}','1','device','{device}','{args}','{args}','{digest}','executing',1)
+        ON CONFLICT DO NOTHING")
 }
 
 #[tokio::test]
@@ -637,7 +658,7 @@ async fn receive(client: &mut Client) -> Wire {
         .unwrap()
         .unwrap()
 }
-async fn json_frame(client: &mut Client) -> Value {
+pub(crate) async fn json_frame(client: &mut Client) -> Value {
     serde_json::from_str(receive(client).await.to_text().unwrap()).unwrap()
 }
 #[tokio::test]
@@ -1153,13 +1174,37 @@ fn device_app(
     ctx: &WorkspaceContext,
     device: &str,
 ) -> AppState {
-    device_app_with_auxiliary(store, ctx, device, None)
+    device_app_with(store, ctx, device, owner(), None, None, None)
 }
-fn device_app_with_auxiliary(
+
+pub(crate) fn device_app_with_runtime(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+    owner: Owner,
+    runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+) -> AppState {
+    device_app_with(store, ctx, device, owner, runtime, None, None)
+}
+
+fn device_app_with_ports(
     store: &core_store::postgres::PgStore,
     ctx: &WorkspaceContext,
     device: &str,
     auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
+) -> AppState {
+    device_app_with(store, ctx, device, owner(), None, auxiliary, cli)
+}
+
+fn device_app_with(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+    owner: Owner,
+    runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
 ) -> AppState {
     let s = Arc::new(Fixture {
         ctx: ctx.clone(),
@@ -1177,19 +1222,37 @@ fn device_app_with_auxiliary(
     )
     .with_service(vault_key())
     .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
-    .with_service(Gateway::new(
-        owner(),
+    .with_service(gateway_with(s, owner, runtime, auxiliary, cli))
+}
+
+fn fixture_gateway(
+    s: Arc<Fixture>,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
+) -> Gateway {
+    gateway_with(s, owner(), None, auxiliary, cli)
+}
+
+fn gateway_with(
+    s: Arc<Fixture>,
+    owner: Owner,
+    runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
+) -> Gateway {
+    Gateway::new(
+        owner,
         Ports {
             identity: s.clone(),
             finance: s.clone(),
-            runtime: s.clone(),
+            runtime: runtime.unwrap_or_else(|| s.clone()),
             views: s.clone(),
             wake: s.clone(),
             auxiliary: auxiliary.unwrap_or_else(|| s.clone()),
             updates: s,
-            cli: None,
+            cli,
         },
-    ))
+    )
 }
 
 #[tokio::test]
@@ -1228,7 +1291,8 @@ async fn missing_node_with_available_directory_returns_503_without_outbox() {
                 name: "local".into(),
             })
             .unwrap();
-        let app = device_app_with_auxiliary(&store, &ctx, "local-owner", Some(Arc::new(directory)));
+        let app =
+            device_app_with_ports(&store, &ctx, "local-owner", Some(Arc::new(directory)), None);
         let req = axum::http::Request::post("/api/node")
             .header("host", "fixture.test")
             .header("content-type", "application/json")
@@ -1365,7 +1429,13 @@ async fn pending_call(
         .unwrap();
     tx.commit().await.unwrap();
     db.seed(store, ctx, f, CALL_PARENTS).await;
-    db.seed(store, ctx, f, &tool_parent(&link.device, id)).await;
+    db.seed(
+        store,
+        ctx,
+        f,
+        &tool_parent_with_args(&link.device, id, &op.tool, &op.envelope),
+    )
+    .await;
     let mut tx = store.write(ctx, f).await.unwrap();
     tx.lock_workflow().await.unwrap();
     let attempt = tx.device_claim(&key).await.unwrap();
@@ -1444,7 +1514,7 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         );
         tx.commit().await.unwrap();
         add_mask(&store, &ctx, &f, "redact").await;
-        let masked = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]"}"#);
+        let masked = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]","masked":1}"#);
         db.seed(&store,&ctx,&f,&format!("DELETE FROM app.device_dispatch WHERE id='op'; UPDATE app.device_calls SET wire_hash=NULL,result_hash='{masked}' WHERE id='op'")).await;
         let result = prepared(
             &store,
@@ -1471,6 +1541,33 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         );
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
         tx.commit().await.unwrap();
+
+        // A pre-counter import may have hashed the masked object without
+        // the counter. It still gets the same ACK, never a second settle.
+        let old = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]"}"#);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!("UPDATE app.device_calls SET result_hash='{old}' WHERE id='op'"),
+        )
+        .await;
+        let app = device_app(&store, &ctx, &fresh.device);
+        assert_eq!(
+            dcp::register_device_result(
+                &app,
+                &ctx,
+                &f,
+                &fresh,
+                (&proof, json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"})),
+                &fixture,
+                &call()
+            )
+            .await
+            .unwrap(),
+            ReceiptStatus::Duplicate
+        );
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
     }
     isolated(run).await
 }
@@ -1534,7 +1631,7 @@ async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
             );
             tx.commit().await.unwrap();
             let row: (String, bool, i64) = sqlx::query_as(
-                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json IS NULL,
+                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json='null',
                 (SELECT count(*) FROM app.device_late_receipts WHERE call_id=$1 AND wire_hash=$2)
                 FROM app.device_calls WHERE id=$1",
             )
@@ -1855,6 +1952,8 @@ fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Outbound>) {
             cancel: mpsc::channel(1).0,
             reconcile_stop: Default::default(),
             cli_data: mpsc::channel(256).0,
+            cli_eof: Default::default(),
+            shutdown: Default::default(),
             cli_done: watch::channel(None).0,
             ping: Default::default(),
             stop: Default::default(),
@@ -2041,6 +2140,38 @@ async fn upgrade_failed_queue_and_newer_reconnect() {
                 .unwrap()["phase"],
             "succeeded"
         );
+
+        // Replace the operation after hello has taken its snapshot. Only
+        // this conflict is benign. A stale socket must still fail the check.
+        let mut replacement = active;
+        replacement["requestId"] = json!("new-upgrade");
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.device_upgrade(id, Some(&replacement)).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &f, &receipt).await,
+            Err(CoreError::Conflict)
+        );
+        upgrade::register_reconnect(&app, &ctx, &f, &receipt)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.guard_connection(&c.link).await.unwrap();
+        assert_eq!(
+            tx.devices(&g.owner, Some(id))
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .upgrade,
+            Some(replacement)
+        );
+        assert!(tx.device_disconnect(&c.link).await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            upgrade::register_reconnect(&app, &ctx, &f, &receipt).await,
+            Err(CoreError::Forbidden)
+        );
     }
     isolated(run).await
 }
@@ -2136,13 +2267,15 @@ async fn open_device(addr: std::net::SocketAddr, token: &str) -> Client {
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
-async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
+pub(crate) async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
     let mut node = open_device(addr, token).await;
     node.send(Wire::text(hello().to_string())).await.unwrap();
     assert_eq!(json_frame(&mut node).await["type"], "bound");
     node
 }
 
+#[path = "cli_write_tests.rs"]
+mod cli_write_tests;
 #[path = "result_tests.rs"]
 mod result_tests;
 use result_tests::{add_mask, prepared, vault_key};
@@ -2603,9 +2736,12 @@ async fn active_grants_and_unknown_calls_use_partial_indexes() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        for page in 0..20 {
-            let lo = page * 500 + 1;
-            let hi = lo + 499;
+        // Each synthetic call checks its matching grant. Keep both inserts
+        // within the normal transaction budget on a shared test server.
+        const ROWS: usize = 10_000;
+        const BATCH: usize = 100;
+        for lo in (1..=ROWS).step_by(BATCH) {
+            let hi = (lo + BATCH - 1).min(ROWS);
             db.seed(&store,&ctx,&f,&format!("INSERT INTO app.device_grants
                 SELECT wid,'grant'||n,workspace_id,owner_user_id,bot_id,device_id,local_grant_id,2,scope_json,
                     CASE WHEN n%2=0 THEN 'stale' ELSE 'revoked' END,created_at,expires_at,version
