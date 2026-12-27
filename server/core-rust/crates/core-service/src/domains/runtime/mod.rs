@@ -492,6 +492,11 @@ async fn dispatch(job: jobs::Run, maintenance: bool) -> Result<Option<Instant>> 
     while active.join_next().await.is_some() {}
     Ok(None)
 }
+enum Preparation {
+    Ready(Option<Outbound>),
+    Settled,
+}
+
 /// Preparation happens before any I/O. A permanent input failure must
 /// finish this attempt, including its receipt, rather than expire its claim.
 async fn prepare_outbound(
@@ -499,14 +504,19 @@ async fn prepare_outbound(
     attempt: &core_store::postgres::Attempt,
     op: &Operation,
     ports: &Ports,
-) -> Result<Option<Option<Outbound>>> {
+) -> Result<Preparation> {
     tx.begin_item().await?;
     let prepared = ports.outbound(tx, op).await;
     match tx.end_item(prepared).await? {
-        Ok(send) => Ok(Some(send)),
+        Ok(send) => Ok(Preparation::Ready(send)),
+        Err(CoreError::UnknownEffect) => {
+            tx.settle_tool_effect(attempt, op, Dispatch::Unknown, ports)
+                .await?;
+            Ok(Preparation::Settled)
+        }
         Err(e)
             if matches!(e.public().status, 400 | 401 | 403 | 404 | 409 | 413 | 422)
-                && !matches!(e, CoreError::UnknownEffect | CoreError::Internal) =>
+                && e != CoreError::Internal =>
         {
             let failure = ToolResult {
                 call_id: op.call_id.clone(),
@@ -516,7 +526,7 @@ async fn prepare_outbound(
             };
             tx.settle_tool_effect(attempt, op, Dispatch::Delivered(failure), ports)
                 .await?;
-            Ok(None)
+            Ok(Preparation::Settled)
         }
         Err(e) => Err(e),
     }
@@ -538,7 +548,7 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
             let Some(op) = ready else {
                 return tx.commit().await.map(|_| ());
             };
-            let Some(outbound) =
+            let Preparation::Ready(outbound) =
                 prepare_outbound(&mut tx, &attempt, &op, &*lane.engine.ports).await?
             else {
                 return tx.commit().await.map(|_| ());

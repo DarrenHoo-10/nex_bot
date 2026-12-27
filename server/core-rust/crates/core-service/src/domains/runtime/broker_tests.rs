@@ -282,16 +282,40 @@ async fn imported_policy_preserves_actions_and_rechecks_phone_client() {
 }
 
 #[tokio::test]
-async fn invalid_prepared_header_fails_once_before_network_io() {
-    isolated(|db|async move{
-        let (d,ports)=fixture(&db).await;
-        let header = secret_ref(&d, &ports, "line\r\nbreak").await;
-        approve(&d,&ports,json!({"action":"web.fetch","url":"https://example.org/","headers":{"X-Test":header}})).await;
-        let (mut tx,a)=claim(&d).await;
-        let op=tx.begin_effect(&a,&ports).await.unwrap().unwrap();
-        assert!(prepare_outbound(&mut tx,&a,&op,&ports).await.unwrap().is_none());
-        tx.commit().await.unwrap();
-        let terminal:bool=sqlx::query_scalar("SELECT c.status='failed' AND o.attempts=1 AND o.state NOT IN ('claimed','ready','sending') FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key").fetch_one(&db.admin).await.unwrap();
-        assert!(terminal);
-    }).await;
+async fn invalid_prepared_material_fails_once_before_network_io() {
+    for oversized in [false, true] {
+        isolated(move |db| async move {
+            let (d, ports) = fixture(&db).await;
+            let mut args = json!({"action":"web.fetch","url":"https://example.org/"});
+            if oversized {
+                let reference = secret_ref(&d, &ports, &"a".repeat(8192)).await;
+                args["method"] = json!("POST");
+                args["body"] = json!(reference.repeat(257));
+            } else {
+                let reference = secret_ref(&d, &ports, "line\r\nbreak").await;
+                args["headers"] = json!({"X-Test":reference});
+            }
+            approve(&d, &ports, args).await;
+            let (mut tx, attempt) = claim(&d).await;
+            let op = tx.begin_effect(&attempt, &ports).await.unwrap().unwrap();
+            assert!(matches!(
+                prepare_outbound(&mut tx, &attempt, &op, &ports).await.unwrap(),
+                Preparation::Settled
+            ));
+            tx.commit().await.unwrap();
+            let terminal: bool = sqlx::query_scalar(
+                "SELECT c.status='failed' AND o.attempts=1 AND o.state='sent'
+                   AND a.status='consumed' AND a.effect_key=o.effect_key
+                   AND EXISTS(SELECT FROM app.runtime_receipt WHERE kind='tool' AND request_id=o.attempt_id::text)
+                   AND NOT EXISTS(SELECT FROM app.vault_events WHERE tool_call_id=c.id)
+                 FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
+                 JOIN app.approvals a ON a.tool_call_id=c.id WHERE c.id='call'"
+            ).fetch_one(&db.admin).await.unwrap();
+            assert!(terminal);
+            let mut tx = d.tx().await;
+            tx.lock_workflow().await.unwrap();
+            tx.recover_effects().await.unwrap();
+            assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
+        }).await;
+    }
 }
