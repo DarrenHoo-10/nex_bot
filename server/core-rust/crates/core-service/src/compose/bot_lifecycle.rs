@@ -681,6 +681,7 @@ mod tests {
                        (app.current_wid(),'tr-vis','c-live','t-live','assistant','{{\"image\":\"/api/attachments/a-live-job\"}}','visual:1',{recent}),
                        (app.current_wid(),'tr-for','c-live','t-for','assistant','![img](/api/attachments/a-live-for)','image:2',{recent}),
                        (app.current_wid(),'tr-cross','c-live','t-live','assistant','![img](/api/attachments/a-dead-cross)','image:3',{recent}),
+                       (app.current_wid(),'tr-nosess','c-live','t-live','assistant','![img](/api/attachments/a-nosess-tr)','image:5',{recent}),
                        (app.current_wid(),'tr-dead','c-dead','t-dead','assistant','![img](/api/attachments/a-dead-tr)','image:4',{recent});
                      INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at) VALUES
                        (app.current_wid(),'j-live','live','c-live','作业','{{}}','job:live',1),
@@ -703,6 +704,10 @@ mod tests {
                        (app.current_wid(),'a-live-mem','live','memory:doc1','g.png','image/png',1,1,NULL),
                        (app.current_wid(),'a-live-expired','live','s1','h.png','image/png',1,1,NULL),
                        (app.current_wid(),'a-live-for','live','s1','i.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-nosess-exp','live','','ns1.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-nosess-new','live','','ns2.png','image/png',1,{recent},NULL),
+                       (app.current_wid(),'a-nosess-tr','live','','ns3.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-cli-obj','live','s1','obj.png','image/png',1,1,NULL),
                        (app.current_wid(),'a-dead-msg','dead','s1','j.png','image/png',1,{recent},'m-dead'),
                        (app.current_wid(),'a-dead-recent','dead','s1','k.png','image/png',1,{recent},NULL),
                        (app.current_wid(),'a-dead-tr','dead','s1','l.png','image/png',1,1,NULL),
@@ -711,6 +716,10 @@ mod tests {
                        (app.current_wid(),'a-dead-todo','dead','s1','o.png','image/png',1,1,NULL),
                        (app.current_wid(),'a-dead-mem','dead','memory:doc2','p.png','image/png',1,1,NULL),
                        (app.current_wid(),'a-dead-cross','dead','s1','q.png','image/png',1,1,NULL);
+                     INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash) VALUES
+                       (app.current_wid(),'a-cli-obj','shared/cli-obj',repeat('a',64));
+                     INSERT INTO app.cli_agent_images(wid,id,device_id,origin,mime,size,ciphertext,object_key,created_at) VALUES
+                       (app.current_wid(),'ci-1','dev1','http://127.0.0.1:1','image/png',1,'enc','shared/cli-obj',1);
                      INSERT INTO app.todo_attachments(wid,todo_id,attachment_id,sort_order,created_at) VALUES
                        (app.current_wid(),'td1','a-dead-todo',0,1);
                      INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase,page_cursor) VALUES
@@ -731,6 +740,12 @@ mod tests {
                 ("a-live-mem", true),
                 ("a-live-expired", false),
                 ("a-live-for", false),
+                // Sessionless unbound drafts follow expiry + reference checks rather than unconditional retention.
+                ("a-nosess-exp", false),
+                ("a-nosess-new", true),
+                ("a-nosess-tr", true),
+                // Shared cli_agent_images object key is protected by cli_object, not by retaining the whole row.
+                ("a-cli-obj", false),
                 // Deleted bot's own private files (message, recent upload, own transcript/job/CLI) are released.
                 ("a-dead-msg", false),
                 ("a-dead-recent", false),
@@ -745,6 +760,7 @@ mod tests {
                 let row = tx.attachment(id).await.unwrap().unwrap();
                 assert_eq!(retained(&mut tx, &row).await.unwrap(), expected, "{id}");
             }
+            assert!(tx.cli_object("shared/cli-obj").await.unwrap());
 
             // End-to-end D14 AttachmentLifecycle::clean removes dead bot's 5 private files
             // and detaches/retains only the 3 surviving anchored files.

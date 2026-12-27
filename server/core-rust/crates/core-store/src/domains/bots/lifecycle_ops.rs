@@ -79,9 +79,11 @@ impl PgWrite {
     ///
     /// - Surviving owner-level references (live todos, conservative `memory:` rows)
     ///   and live non-deleted bot references (messages, transcripts, jobs/reports,
-    ///   live groups, CLI dispatches/images) always retain.
-    /// - For a live (non-deleted) bot, unexpired draft uploads, unknown-session
-    ///   unbound rows, and bound visible messages also retain.
+    ///   live groups, CLI dispatches) always retain.
+    /// - For a live (non-deleted) bot, unexpired draft uploads (including sessionless
+    ///   drafts) and bound visible messages retain; expired drafts without references
+    ///   are released. Shared `cli_agent_images` objects are protected by `cli_object`
+    ///   rather than retaining the whole `chat_attachments` row.
     /// - For a deleted bot (D06 cleanup), its own messages, transcripts, jobs and
     ///   recent drafts do not retain so normal attachments can be removed.
     pub async fn attachment_retained(
@@ -115,9 +117,6 @@ impl PgWrite {
 
         let live_bot = self.attachment_bot(&record.file.bot_id, false).await?;
         if live_bot {
-            if record.session.is_empty() && record.message.is_none() {
-                return Ok(true);
-            }
             if let Some(msg) = &record.message {
                 let bound: bool = sqlx::query_scalar(
                     "SELECT EXISTS(
@@ -187,16 +186,10 @@ impl PgWrite {
                     JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id)
                     WHERE d.wid=$1 AND b.status<>'deleted'
                       AND (strpos(coalesce(d.result_text,''),$2)>0 OR strpos(coalesce(d.question,''),$2)>0)
-                )
-                OR EXISTS(
-                    SELECT FROM app.cli_agent_images ci
-                    JOIN app.attachment_objects ao ON (ao.wid,ao.object_key)=(ci.wid,ci.object_key)
-                    WHERE ao.wid=$1 AND ao.attachment_id=$3
                 )",
         )
         .bind(wid)
         .bind(&needle)
-        .bind(id)
         .fetch_one(self.connection())
         .await
         .map_err(db_error)
