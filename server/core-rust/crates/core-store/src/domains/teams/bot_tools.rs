@@ -1,0 +1,525 @@
+//! Trusted D23/D13 read and scope helpers for D08 `cli.*` broker tools.
+//! Every query enforces workspace RLS and matches legacy ownership rules.
+use super::settings::{conflict, invalid};
+use super::*;
+use crate::domains::groups::ToolPermission;
+use core_domain::domains::{groups, routines::trusted};
+use std::collections::{HashMap, HashSet};
+
+pub const WAITING_SESSION_ERROR: &str =
+    "该会话正在等待用户处理授权或提问，请先让用户在 Agent 区处理后再继续";
+
+pub struct BotCallInfo {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub conversation_id: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub group_id: Option<String>,
+    pub public_topic: bool,
+    pub finance_session: bool,
+    pub external_task: bool,
+    pub job_title: Option<String>,
+    pub task_objective: String,
+    pub defaults: V,
+    pub team_settings: V,
+}
+
+pub struct BotListDevice {
+    pub id: String,
+    pub name: String,
+    pub wakeable: bool,
+}
+
+pub struct BotListScope {
+    pub group_id: Option<String>,
+    pub scoped_keys: HashSet<String>,
+    pub open_dispatches: HashMap<String, V>,
+    pub defaults: V,
+    pub devices: Vec<BotListDevice>,
+}
+
+pub struct BotStatusItem {
+    pub card: V,
+    pub source: String,
+}
+
+impl PgWrite {
+    async fn bot_group_origin(
+        &mut self,
+        port: &(dyn groups::Runtime<PgWrite> + 'static),
+        task: &str,
+    ) -> Result<Option<String>> {
+        let mut lineage = vec![task.to_owned()];
+        lineage.extend(port.ancestors(self, task).await?);
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT group_id,execution FROM app.group_task_origins WHERE wid=app.current_wid()
+             AND task_id=ANY($1) ORDER BY execution DESC,array_position($1,task_id) LIMIT 1",
+        )
+        .bind(&lineage)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(row.and_then(|(group, exec)| (exec == 1).then_some(group)))
+    }
+
+    async fn bot_public_topic(&mut self, task: &str) -> Result<bool> {
+        let mut current = task.to_owned();
+        for _ in 0..4 {
+            let row: Option<(bool, Option<String>)> = sqlx::query_as(
+                "SELECT EXISTS(
+                    SELECT FROM app.agent_topics p
+                    WHERE p.wid=t.wid AND p.audience='public'
+                      AND p.conversation_id=coalesce(
+                        (SELECT ch.root_conversation_id FROM app.agent_topic_children ch
+                         WHERE ch.wid=t.wid AND ch.conversation_id=t.conversation_id),
+                        t.conversation_id)
+                 ),
+                 (SELECT a.parent_task_id FROM app.a2a_messages a
+                  WHERE a.wid=t.wid AND a.child_task_id=t.id LIMIT 1)
+                 FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1",
+            )
+            .bind(&current)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            let Some((public, parent)) = row else {
+                break;
+            };
+            if public {
+                return Ok(true);
+            }
+            let Some(next) = parent else { break };
+            current = next;
+        }
+        Ok(false)
+    }
+
+    async fn bot_is_external_task(&mut self, task: &str, conversation: &str) -> Result<bool> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.chat_external WHERE wid=app.current_wid() AND conversation_id=$2)
+             OR EXISTS(SELECT FROM app.personal_feishu_messages WHERE wid=app.current_wid() AND task_id=$1)
+             OR EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE wid=app.current_wid() AND task_id=$1)
+             OR EXISTS(SELECT FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1 AND t.authorized_session_id='external-bot')
+             OR EXISTS(SELECT FROM app.conversation_inputs i WHERE i.wid=app.current_wid() AND i.task_id=$1 AND i.client_message_id LIKE 'ext-bot:%')",
+        )
+        .bind(task)
+        .bind(conversation)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
+    /// Load authoritative call, bot, conversation, group, topic and finance context.
+    pub async fn team_bot_call_info(
+        &mut self,
+        port: &(dyn groups::Runtime<PgWrite> + 'static),
+        call_id: &str,
+    ) -> Result<BotCallInfo> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        let row = one!(
+            self,
+            "SELECT jsonb_build_object(
+                'botId',c.bot_id,'botName',b.name,'conversationId',c.conversation_id,
+                'taskId',c.task_id,'sessionId',t.authorized_session_id,
+                'objective',t.objective,'jobTitle',j.title,
+                'callStatus',c.status,'taskStatus',t.status,'endedAt',t.ended_at
+             )
+             FROM app.tool_calls c
+             JOIN app.tasks t ON (t.wid,t.id,t.bot_id,t.conversation_id)=(c.wid,c.task_id,c.bot_id,c.conversation_id)
+             JOIN app.conversations v ON (v.wid,v.id,v.bot_id)=(t.wid,t.conversation_id,t.bot_id)
+             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+             LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id,j.bot_id)=(t.wid,t.conversation_id,t.bot_id)
+             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.retention_stage=0
+               AND b.status='active' AND b.owner_user_id='local-owner' AND b.workspace_id='personal'
+               AND v.status='open' AND t.owner_user_id='local-owner'
+               AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(b.wid,b.id))
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))",
+            call_id
+        );
+        if row.is_null()
+            || !row["endedAt"].is_null()
+            || !matches!(s(&row, "taskStatus"), "running" | "awaiting_approval")
+            || s(&row, "callStatus") != "executing"
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let task_id = s(&row, "taskId").to_owned();
+        let conversation_id = s(&row, "conversationId").to_owned();
+        let session_id = s(&row, "sessionId").to_owned();
+        let group_id = self.bot_group_origin(port, &task_id).await?;
+        let public_topic = self.bot_public_topic(&task_id).await?;
+        let finance_session = self.is_finance_session(&session_id).await?;
+        let external_task = self
+            .bot_is_external_task(&task_id, &conversation_id)
+            .await?;
+        let defaults = self.team_defaults().await?;
+        let team_settings = self.team_settings().await?;
+        Ok(BotCallInfo {
+            bot_id: s(&row, "botId").to_owned(),
+            bot_name: s(&row, "botName").to_owned(),
+            conversation_id,
+            task_id,
+            session_id,
+            group_id,
+            public_topic,
+            finance_session,
+            external_task,
+            job_title: row["jobTitle"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            task_objective: s(&row, "objective").to_owned(),
+            defaults,
+            team_settings,
+        })
+    }
+
+    /// Enforce `cli.list` scope (group vs private) and load open dispatches + devices.
+    pub async fn team_bot_list_scope(
+        &mut self,
+        port: &(dyn groups::Runtime<PgWrite> + 'static),
+        task: &str,
+        session_id: &str,
+        device_filter: Option<&str>,
+    ) -> Result<BotListScope> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        if self.is_finance_session(session_id).await? {
+            return Err(CoreError::Forbidden);
+        }
+        let input = match device_filter {
+            Some(d) => json!({"deviceId": d}),
+            None => json!({}),
+        };
+        if let ToolPermission::ConsentRequired(reason) = self
+            .check_group_tool(port, task, "cli.list", &input)
+            .await?
+        {
+            return Err(invalid(reason));
+        }
+        let group_id = self.bot_group_origin(port, task).await?;
+        let keys: Vec<String> = if let Some(group) = group_id.as_deref() {
+            sqlx::query_scalar(
+                "SELECT session_key FROM app.group_cli_sessions WHERE wid=app.current_wid() AND group_id=$1",
+            )
+            .bind(group)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+        } else {
+            sqlx::query_scalar(
+                "SELECT session_key FROM app.group_cli_sessions WHERE wid=app.current_wid()
+                 UNION
+                 SELECT w.session_key FROM app.cli_team_workers w
+                   JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+                   JOIN app.group_cli_sessions g ON (g.wid,g.session_key)=(r.wid,r.lead_key)
+                   WHERE w.wid=app.current_wid() AND w.session_key IS NOT NULL
+                 UNION
+                 SELECT op.session_key FROM app.cli_agent_ops op
+                   JOIN app.cli_team_dispatches d ON (d.wid,d.start_op_id)=(op.wid,op.id)
+                   JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id)
+                   JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+                   JOIN app.group_cli_sessions g ON (g.wid,g.session_key)=(r.wid,r.lead_key)
+                   WHERE op.wid=app.current_wid() AND op.status='succeeded' AND op.session_key IS NOT NULL",
+            )
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+        };
+        let mut open_dispatches = HashMap::new();
+        for row in rows!(
+            self,
+            "SELECT jsonb_build_object(
+                'sessionKey',d.session_key,'dispatchId',d.id,'botId',d.bot_id,
+                'botName',CASE WHEN e.bot_id IS NULL AND b.status='active' THEN b.name ELSE '' END,
+                'title',d.title,'status',d.status,'reworks',d.rework_count
+             )
+             FROM app.bot_cli_dispatches d
+             LEFT JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id)
+             LEFT JOIN app.external_bots e ON (e.wid,e.bot_id)=(d.wid,d.bot_id)
+             WHERE d.wid=app.current_wid() AND d.status IN ('running','reviewing','needs_user')
+             ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT 500"
+        ) {
+            let key = s(&row, "sessionKey").to_owned();
+            open_dispatches.entry(key).or_insert_with(|| {
+                json!({
+                    "dispatchId": row["dispatchId"],
+                    "by": {"botId": row["botId"], "name": row["botName"]},
+                    "title": row["title"],
+                    "status": row["status"],
+                    "reworks": row["reworks"],
+                })
+            });
+        }
+        let defaults = self.team_defaults().await?;
+        let device_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id,name FROM app.devices
+             WHERE wid=app.current_wid() AND workspace_id='personal' AND owner_user_id='local-owner'
+               AND status='bound' AND ($1::text IS NULL OR id=$1)
+             ORDER BY created_at,id",
+        )
+        .bind(device_filter)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut devices = Vec::with_capacity(device_rows.len());
+        for (id, name) in device_rows {
+            let wakeable = self
+                .external_device_wake_info(&id)
+                .await?
+                .is_some_and(|w| w.wakeable);
+            devices.push(BotListDevice { id, name, wakeable });
+        }
+        Ok(BotListScope {
+            group_id,
+            scoped_keys: keys.into_iter().collect(),
+            open_dispatches,
+            defaults,
+            devices,
+        })
+    }
+
+    /// Enforce legacy `DispatchStatusReader::snapshots` ownership and project cards via D23.
+    pub async fn team_bot_status(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        port: &(dyn groups::Runtime<PgWrite> + 'static),
+        facts: &Snapshot,
+        task: &str,
+        args: &V,
+    ) -> Result<Vec<BotStatusItem>> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        let meta = one!(
+            self,
+            "SELECT jsonb_build_object(
+                'botId',t.bot_id,'conversationId',t.conversation_id,'sessionId',t.authorized_session_id,
+                'origin',l.origin,'main',a.conversation_id,'topic',p.conversation_id,
+                'job',j.id,'child',c.child_task_id,
+                'externalBot',EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(t.wid,t.bot_id))
+             )
+             FROM app.tasks t
+             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id) AND b.status='active'
+             LEFT JOIN app.agent_task_links l ON (l.wid,l.task_id,l.bot_id)=(t.wid,t.id,t.bot_id)
+             LEFT JOIN app.assistant_conversations a ON (a.wid,a.bot_id)=(t.wid,t.bot_id)
+             LEFT JOIN app.agent_topics p ON (p.wid,p.conversation_id,p.bot_id)=(t.wid,t.conversation_id,t.bot_id)
+             LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id,j.bot_id)=(t.wid,t.conversation_id,t.bot_id)
+             LEFT JOIN app.a2a_messages c ON (c.wid,c.child_task_id,c.receiver_bot_id,c.child_conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id)
+             WHERE t.wid=app.current_wid() AND t.id=$1 AND t.ended_at IS NULL
+               AND t.workspace_id='personal' AND t.owner_user_id='local-owner'",
+            task
+        );
+        if meta.is_null() || meta["externalBot"] == true {
+            return Ok(vec![]);
+        }
+        let bot_id = s(&meta, "botId");
+        let conv = s(&meta, "conversationId");
+        let session = s(&meta, "sessionId");
+        if self.is_finance_session(session).await? || self.bot_is_external_task(task, conv).await? {
+            return Ok(vec![]);
+        }
+        if let ToolPermission::ConsentRequired(reason) = self
+            .check_group_tool(port, task, "cli.status", args)
+            .await?
+        {
+            return Err(invalid(reason));
+        }
+        let group = self.bot_group_origin(port, task).await?;
+        let origin = s(&meta, "origin");
+        let main = group.is_none() && origin == "owner" && meta["main"].as_str() == Some(conv);
+        let topic = meta["topic"].is_string() && origin == "owner";
+        let job = meta["job"].is_string() && origin == "job";
+        let child = meta["child"].is_string();
+        if !main && group.is_none() && !topic && !job && !child {
+            return Ok(vec![]);
+        }
+        let dispatch_id = args["dispatchId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let key = args["key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let detail = dispatch_id.is_some() || key.is_some();
+        let ended_limit: i64 = if detail { 1 } else { 6 };
+        let rows: Vec<V> = if let Some(group_id) = group.as_deref() {
+            rows!(
+                self,
+                "WITH visible AS (
+                    SELECT d.id,d.updated_at,d.legacy_seq,d.status IN ('accepted','cancelled') AS ended
+                    FROM app.bot_cli_dispatches d
+                    WHERE d.wid=app.current_wid() AND d.bot_id=$1 AND d.group_id=$2
+                      AND EXISTS(SELECT FROM app.group_messages m WHERE (m.wid,m.group_id,m.id)=(d.wid,d.group_id,d.group_message_id) AND m.deleted_at IS NULL)
+                      AND EXISTS(SELECT FROM app.group_cli_sessions s WHERE (s.wid,s.group_id,s.session_key)=(d.wid,d.group_id,d.session_key))
+                      AND ($3::text IS NULL OR d.id=$3)
+                      AND ($4::text IS NULL OR d.session_key=$4)
+                ), selected AS (
+                    SELECT * FROM visible WHERE NOT ended
+                    UNION ALL
+                    SELECT * FROM (SELECT * FROM visible WHERE ended ORDER BY updated_at DESC,legacy_seq DESC LIMIT $5) e
+                )
+                SELECT to_jsonb(d)||jsonb_build_object('source',
+                    CASE WHEN j.id IS NOT NULL THEN '后台任务'
+                         WHEN p.conversation_id IS NOT NULL THEN '话题'
+                         WHEN c.child_task_id IS NOT NULL THEN '委派'
+                         ELSE '' END)
+                FROM selected v
+                JOIN app.bot_cli_dispatches d ON d.wid=app.current_wid() AND d.id=v.id
+                LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id)=(d.wid,d.conversation_id)
+                LEFT JOIN app.agent_topics p ON (p.wid,p.conversation_id)=(d.wid,d.conversation_id)
+                LEFT JOIN app.a2a_messages c ON (c.wid,c.child_conversation_id)=(d.wid,d.conversation_id)
+                ORDER BY v.ended,v.updated_at DESC,v.legacy_seq DESC
+                LIMIT $6",
+                bot_id,
+                group_id,
+                dispatch_id,
+                if dispatch_id.is_some() { None } else { key },
+                ended_limit,
+                if detail { 1_i64 } else { 100_i64 }
+            )
+        } else {
+            let conv_filter = (!main).then_some(conv);
+            rows!(
+                self,
+                "WITH visible AS (
+                    SELECT d.id,d.updated_at,d.legacy_seq,d.status IN ('accepted','cancelled') AS ended
+                    FROM app.bot_cli_dispatches d
+                    WHERE d.wid=app.current_wid() AND d.bot_id=$1 AND d.group_id IS NULL
+                      AND NOT EXISTS(SELECT FROM app.group_task_origins o JOIN app.tasks g ON (g.wid,g.id)=(o.wid,o.task_id)
+                          WHERE o.wid=d.wid AND g.conversation_id=d.conversation_id AND o.execution=1)
+                      AND ($2::text IS NULL OR d.conversation_id=$2)
+                      AND ($3::text IS NULL OR d.id=$3)
+                      AND ($4::text IS NULL OR d.session_key=$4)
+                ), selected AS (
+                    SELECT * FROM visible WHERE NOT ended
+                    UNION ALL
+                    SELECT * FROM (SELECT * FROM visible WHERE ended ORDER BY updated_at DESC,legacy_seq DESC LIMIT $5) e
+                )
+                SELECT to_jsonb(d)||jsonb_build_object('source',
+                    CASE WHEN j.id IS NOT NULL THEN '后台任务'
+                         WHEN p.conversation_id IS NOT NULL THEN '话题'
+                         WHEN c.child_task_id IS NOT NULL THEN '委派'
+                         ELSE '' END)
+                FROM selected v
+                JOIN app.bot_cli_dispatches d ON d.wid=app.current_wid() AND d.id=v.id
+                LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id)=(d.wid,d.conversation_id)
+                LEFT JOIN app.agent_topics p ON (p.wid,p.conversation_id)=(d.wid,d.conversation_id)
+                LEFT JOIN app.a2a_messages c ON (c.wid,c.child_conversation_id)=(d.wid,d.conversation_id)
+                ORDER BY v.ended,v.updated_at DESC,v.legacy_seq DESC
+                LIMIT $6",
+                bot_id,
+                conv_filter,
+                dispatch_id,
+                if dispatch_id.is_some() { None } else { key },
+                ended_limit,
+                if detail { 1_i64 } else { 100_i64 }
+            )
+        };
+        if let (Some(_), Some(expected_key)) = (dispatch_id, key)
+            && rows.first().and_then(|r| r["session_key"].as_str()) != Some(expected_key)
+        {
+            return Err(invalid("单号与会话不匹配或不可见"));
+        }
+        let sources: Vec<String> = rows.iter().map(|r| s(r, "source").to_owned()).collect();
+        let mut items: Vec<V> = rows.iter().map(bots::dispatch_view_item).collect();
+        self.team_project_dispatches(cipher, facts, &mut items)
+            .await?;
+        Ok(items
+            .into_iter()
+            .zip(sources)
+            .map(|(card, source)| BotStatusItem { card, source })
+            .collect())
+    }
+
+    /// Reject sending into a session that has a bot-held approval or user-waiting request.
+    pub async fn team_bot_assert_not_waiting(
+        &mut self,
+        key: &str,
+        live_waiting: bool,
+    ) -> Result<()> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let held = one!(
+            self,
+            "SELECT to_jsonb(true) FROM app.bot_cli_approvals
+             WHERE wid=app.current_wid() AND session_key=$1 AND state IN ('held','deciding') AND due_at>$2 LIMIT 1",
+            key,
+            now
+        );
+        if held == true {
+            return Err(conflict(
+                "该会话有待你审核的权限审批请求，请先调用 cli.approve 处理后再继续",
+            ));
+        }
+        let pending = one!(
+            self,
+            "SELECT to_jsonb(true) FROM app.cli_agent_requests
+             WHERE wid=app.current_wid() AND session_key=$1 AND status='pending' AND expires_at>$2 AND tool NOT LIKE 'nexbot:%' LIMIT 1",
+            key,
+            now
+        );
+        if live_waiting || pending == true {
+            return Err(conflict(WAITING_SESSION_ERROR));
+        }
+        Ok(())
+    }
+
+    /// Verify workspace team dispatch is enabled and `key` is not already a worker.
+    pub async fn team_bot_assert_team_allowed(&mut self, key: Option<&str>) -> Result<V> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        if let Some(session) = key {
+            let worker = one!(
+                self,
+                "SELECT to_jsonb(true) WHERE EXISTS(SELECT FROM app.cli_team_workers WHERE wid=app.current_wid() AND session_key=$1)
+                 OR EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND session_key=$1 AND deleted_at IS NULL AND kind='worker')",
+                session
+            );
+            if worker == true {
+                return Err(conflict("该会话已是协作工人，不能带队"));
+            }
+        }
+        let cfg = self.team_settings().await?;
+        if cfg["dispatchMode"] == "off" {
+            return Err(conflict("协作派活已关闭，无法安排把关和工人"));
+        }
+        Ok(cfg)
+    }
+
+    /// Check group ownership and team/board exclusivity before interrupting a CLI session.
+    pub async fn team_bot_can_interrupt(
+        &mut self,
+        port: &(dyn groups::Runtime<PgWrite> + 'static),
+        task: &str,
+        key: &str,
+    ) -> Result<()> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        self.team_can_use_key(key).await?;
+        if let ToolPermission::ConsentRequired(reason) = self
+            .check_group_tool(port, task, "cli.interrupt", &json!({"key": key}))
+            .await?
+        {
+            return Err(invalid(reason));
+        }
+        Ok(())
+    }
+
+    /// Read latest device turn end timestamp for `BotScope.base_ended_at`.
+    pub async fn team_bot_turn_ended_at(&mut self, key: &str) -> Result<Option<i64>> {
+        trusted(self.context())?;
+        sqlx::query_scalar(
+            "SELECT turn_device_ended_at FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1",
+        )
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)
+        .map(Option::flatten)
+    }
+}

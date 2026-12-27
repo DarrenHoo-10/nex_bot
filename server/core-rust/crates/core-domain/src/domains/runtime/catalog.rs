@@ -87,9 +87,10 @@ impl Grants {
         }
         if self.origin == Origin::Group {
             set.retain(|name| {
-                !["cli.", "job.", "memory."]
+                !["job.", "memory."]
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
+                    && (query || !name.starts_with("cli."))
                     && !matches!(*name, "agent.delegate" | "attachment.read" | "device.exec")
             });
         }

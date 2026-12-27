@@ -68,7 +68,18 @@ fn target(action: &str, args: &Value, bot: &str) -> (&'static str, String) {
         "user.avatar" => "local-owner",
         "agent.delegate" | "agent.update" => field("botId").unwrap_or(action),
         "device.inventory" | "device.linux_command" => action,
-        a if a.starts_with("device.") || a.starts_with("cli.") => {
+        a if a.starts_with("cli.") => {
+            kind = "device";
+            field("deviceId")
+                .map(str::trim)
+                .or_else(|| {
+                    field("key")
+                        .and_then(|k| k.split_once(':').map(|(d, _)| d))
+                        .filter(|d| !d.is_empty())
+                })
+                .unwrap_or(action)
+        }
+        a if a.starts_with("device.") => {
             kind = "device";
             field("deviceId").or_else(|| field("key")).unwrap_or(action)
         }

@@ -243,6 +243,21 @@ impl PgRead {
         now: i64,
     ) -> Result<V> {
         let mut list = self.team_dispatch_views(params, now, false).await?;
+        self.team_project_dispatches(cipher, facts, &mut list)
+            .await?;
+        Ok(json!({"collaborations":list}))
+    }
+}
+impl<M: Send> PgTx<M> {
+    pub(super) async fn team_project_dispatches(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        facts: &Snapshot,
+        list: &mut [V],
+    ) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
         let ids: Vec<&str> = list.iter().map(|d| s(d, "id")).collect();
         let mut history = History::default();
         let mut runs = HashSet::new();
@@ -299,10 +314,10 @@ impl PgRead {
                 }
             }
         }
-        for item in &mut list {
+        for item in list.iter_mut() {
             history.project(cipher, facts, item)?
         }
-        Ok(json!({"collaborations":list}))
+        Ok(())
     }
 }
 impl History {

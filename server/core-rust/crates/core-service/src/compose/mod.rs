@@ -512,6 +512,23 @@ async fn compose(
     // to unfiltered reads from the legacy tables.
     let state = domains::library::Services::install(state, None);
     let state = cli::install(state, hub, auth)?;
+    state
+        .service::<Arc<tools::Registry>>()?
+        .bind(tools::Services {
+            store: state.store()?.clone(),
+            job: job.clone(),
+            workspace: state
+                .service::<Arc<core_store::domains::runtime::bridge::Workspace>>()?
+                .as_ref()
+                .clone(),
+            cipher: state.service()?,
+            hub: state
+                .service::<domains::cli_sessions::Hub>()?
+                .as_ref()
+                .clone(),
+            bots: state.service()?,
+            cli_sender: Arc::new(tools::PendingCliSender),
+        })?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY

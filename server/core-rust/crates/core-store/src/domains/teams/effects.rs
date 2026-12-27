@@ -335,6 +335,69 @@ impl PgWrite {
         Ok(work)
     }
 
+    /// Claim only the exact bot-tool effect staged for `request`, so the
+    /// synchronous D08 tool runner delivers it without racing background jobs.
+    pub async fn team_claim_bot_tool(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        bot: &str,
+        conversation: &str,
+        request: &str,
+        op: &str,
+        paused: bool,
+    ) -> Result<Option<Work>> {
+        core_domain::domains::routines::trusted(self.context())?;
+        let effect_id = match op {
+            "bot-send" => format!(
+                "bot:{}",
+                core_domain::legacy_digest::hash(&json!([bot, conversation, request]).to_string())
+            ),
+            "approve" => format!("bot-approve:{request}"),
+            _ => return Err(CoreError::Invalid),
+        };
+        let key = EffectKey::new(TOPIC, &effect_id, op, 0)?;
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
+        let selected: Option<(String, Uuid, String)> = sqlx::query_as(
+            "WITH picked AS (
+             SELECT o.wid,o.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+             WHERE e.wid=app.current_wid() AND e.effect_key=$1 AND e.operation=$2
+               AND NOT e.lookup_only AND o.kind=$3 AND o.state='ready'
+             FOR UPDATE OF o SKIP LOCKED)
+             UPDATE app.outbox o SET state='claimed',claim_epoch=$4,attempt_id=gen_random_uuid(),
+              claim_until=clock_timestamp()+interval '15 seconds' FROM picked p
+              WHERE (o.wid,o.effect_key)=(p.wid,p.effect_key)
+              RETURNING o.effect_key,o.attempt_id,o.payload_ref",
+        )
+        .bind(key.as_str())
+        .bind(op)
+        .bind(TOPIC)
+        .bind(epoch)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((raw, attempt_id, payload_ref)) = selected else {
+            return Ok(None);
+        };
+        let key = EffectKey::from_stored(&raw)?;
+        let attempt = Attempt {
+            key: key.clone(),
+            attempt_id,
+            kind: TOPIC.into(),
+            payload_ref,
+        };
+        let work = self
+            .team_open_claim(cipher, paused, now, key, Some(attempt), None)
+            .await?;
+        if let Some(w) = &work
+            && w.operation["toolCallId"] != request
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(work)
+    }
+
     async fn team_open_claim(
         &mut self,
         cipher: &WorkspaceCipher,
