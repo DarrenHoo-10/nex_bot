@@ -201,37 +201,37 @@ pub const TABLES: &[Mapping] = &[
             Column::legacy_seq(),
         ],
     ),
-    Mapping {
-        // Used while a start is in flight; the result lives in group_cli_sessions.
-        ignored: &["group_id"],
-        ..Mapping::copy(
-            "cli_agent_ops",
-            "app.cli_agent_ops",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("device_id", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("session_key", Kind::Text)
-                },
-                Column::new("op", Kind::Text),
-                Column::new("args_json", Kind::Text),
-                Column::new("status", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("error_code", Kind::Text)
-                },
-                Column::new("created_by", Kind::Text),
-                Column::new("created_at", Kind::Integer),
-                Column {
-                    nullable: true,
-                    ..Column::new("finished_at", Kind::Integer)
-                },
-                Column::legacy_seq(),
-            ],
-        )
-    },
+    Mapping::copy(
+        "cli_agent_ops",
+        "app.cli_agent_ops",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("device_id", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("session_key", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("group_id", Kind::Text)
+            },
+            Column::new("op", Kind::Text),
+            Column::new("args_json", Kind::Text),
+            Column::new("status", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("error_code", Kind::Text)
+            },
+            Column::new("created_by", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("finished_at", Kind::Integer)
+            },
+            Column::legacy_seq(),
+        ],
+    ),
     Mapping::copy(
         "cli_agent_requests",
         "app.cli_agent_requests",

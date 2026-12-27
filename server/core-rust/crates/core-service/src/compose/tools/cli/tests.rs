@@ -362,7 +362,9 @@ impl Harness {
         .await
         .unwrap();
         for (key, turn) in &turns {
-            tx.cli_accept_end(key, &json!({"turn":turn,"endedAt":500,"reason":"end"})).await.unwrap();
+            tx.cli_accept_end(key, &json!({"turn":turn,"endedAt":500,"reason":"end"}))
+                .await
+                .unwrap();
         }
         tx.commit().await.unwrap();
         let cap = CliAgentsCapability::parse(&json!({
@@ -737,12 +739,40 @@ async fn cli_start_confirmed_fallback_unknown_and_group_binding() {
         };
         assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["key"], "dev-1:pi:grpnew");
-        // Verify private cli.list cannot see the group-bound session.
+        // The directory can lead the receipt across reconnect. Neither a
+        // pending candidate nor the eventual group session is private.
+        h.sender.push(SendBehavior::Unknown);
+        let late = h.seed_task_and_call("bot-a","conv-gs","task-gs","owner-sess","call-late","cli.start",
+            &json!({"action":"cli.start","deviceId":"dev-1","engine":"pi","cwd":"/demo"}),None).await;
+        assert!(matches!(h.registry.dispatch(&late,&call()).await.unwrap(),Dispatch::Unknown));
+        let frames=h.sender.frames();
+        let id=frames.last().unwrap().2["opId"].clone();
+        let socket=Uuid::new_v4();
+        h.seed(&format!("UPDATE app.devices SET connection='{socket}' WHERE id='dev-1'")).await;
+        let fence=h.job.claim(&h.store,&call()).await.unwrap();
+        let mut tx=h.store.write(&h.job,&fence).await.unwrap();
+        tx.cli_link("dev-1",socket).await.unwrap();
+        tx.cli_directory("dev-1",&json!({"full":true,"seq":1,"upserts":[
+            {"engine":"pi","nativeId":"late","cwd":"/demo","configDir":"","title":"group only","state":"idle","lastActivityAt":1},
+            {"engine":"pi","nativeId":"grpnew","cwd":"/demo","configDir":"","title":"private must not see","state":"idle","lastActivityAt":1}
+        ],"removes":[]})).await.unwrap();
+        tx.commit().await.unwrap();
+        // Verify private cli.list cannot see either group session.
         let list_op = h
             .seed_task_and_call("bot-a", "conv-a", "task-s1", "owner-sess", "call-list-after-grp", "cli.list", &json!({"action":"cli.list"}), Some("owner"))
             .await;
         let list_out = h.run_local("bot-a", "conv-a", "owner-sess", &list_op).await.unwrap();
         assert_eq!(list_out["total"], 0);
+        let private_interrupt=h.seed_task_and_call("bot-a","conv-a","task-s1","owner-sess","no-interrupt","cli.interrupt",&json!({"action":"cli.interrupt","key":"dev-1:pi:late"}),Some("owner")).await;
+        assert!(matches!(h.registry.dispatch(&private_interrupt,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        let mut tx=h.store.write(&h.job,&fence).await.unwrap();
+        let receipt=json!({"opId":id,"ok":true,"result":{"ref":"pi:late"}});
+        for _ in 0..2 { assert!(tx.cli_reply("dev-1",&receipt,&h.cipher).await.unwrap()); }
+        tx.commit().await.unwrap();
+        assert_eq!(h.run_local("bot-a","conv-a","owner-sess",&list_op).await.unwrap()["total"],0);
+        let gl=h.seed_task_and_call("bot-a","conv-gs","task-gs","owner-sess","list-late","cli.list",&json!({"action":"cli.list"}),None).await;
+        assert_eq!(h.run_local("bot-a","conv-gs","owner-sess",&gl).await.unwrap()["total"],2);
+        assert_eq!(h.sender.frames().len(),frames.len());
     })
     .await;
 }

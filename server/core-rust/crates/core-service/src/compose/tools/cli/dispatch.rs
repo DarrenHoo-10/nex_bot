@@ -476,6 +476,9 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
                 return Ok(error_to_dispatch(&op.call_id, e));
             }
         };
+        if let (Some(group), Reservation::New(id)) = (&info.group_id, &reservation) {
+            tx.team_bind_group_start(id, &info.task_id, group).await?;
+        }
         let mut audit_detail = json!({
             "botId": info.bot_id,
             "toolCallId": op.call_id,

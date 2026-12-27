@@ -120,6 +120,7 @@ CREATE TABLE app.cli_agent_ops (
   id text NOT NULL,
   device_id text NOT NULL,
   session_key text,
+  group_id text,
   op text NOT NULL,
   args_json text NOT NULL,
   status text NOT NULL CHECK (status IN ('sent','succeeded','failed','unknown')),
@@ -131,6 +132,11 @@ CREATE TABLE app.cli_agent_ops (
   PRIMARY KEY(wid,id),
   UNIQUE(wid,legacy_seq)
 );
+
+-- D13 precedes this table. The first successful (including late) reply
+-- and its group label must become visible in the same commit.
+CREATE TRIGGER group_cli_started AFTER UPDATE OF session_key ON app.cli_agent_ops
+  FOR EACH ROW EXECUTE FUNCTION app.group_cli_started();
 
 CREATE TABLE app.cli_agent_requests (
   wid uuid NOT NULL REFERENCES control.workspace,

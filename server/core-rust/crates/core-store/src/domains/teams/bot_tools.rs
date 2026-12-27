@@ -177,6 +177,64 @@ impl PgWrite {
         })
     }
 
+    /// D25 may publish the directory before the start receipt. Exclude
+    /// candidates first seen since a pending launch on that device/engine,
+    /// without blocking previously known sessions or trusting device time.
+    pub(super) async fn team_private_exclusions(
+        &mut self,
+        key: Option<&str>,
+    ) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+                "WITH candidates AS (
+                    SELECT key,first_seen_at FROM app.cli_agent_sessions
+                    WHERE wid=app.current_wid() AND ($1::text IS NULL OR key=$1)
+                    UNION ALL SELECT $1::text,NULL::bigint WHERE $1 IS NOT NULL
+                      AND NOT EXISTS(SELECT FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1)
+                 ), scoped AS (
+                 SELECT session_key FROM app.group_cli_sessions WHERE wid=app.current_wid()
+                 UNION
+                 SELECT session_key FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND group_id IS NOT NULL
+                 UNION
+                 SELECT x.key FROM candidates x JOIN app.cli_agent_ops o
+                   ON o.device_id=split_part(x.key,':',1) AND (x.first_seen_at IS NULL OR x.first_seen_at>=o.created_at)
+                   WHERE o.wid=app.current_wid() AND o.op='start' AND o.group_id IS NOT NULL
+                     AND (o.status IN ('sent','unknown') OR o.error_code='unknown')
+                     AND (o.args_json::jsonb->>'engine' IS NULL OR o.args_json::jsonb->>'engine'=split_part(x.key,':',2))
+                 UNION
+                 SELECT w.session_key FROM app.cli_team_workers w
+                   JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+                   JOIN app.group_cli_sessions g ON (g.wid,g.session_key)=(r.wid,r.lead_key)
+                   WHERE w.wid=app.current_wid() AND w.session_key IS NOT NULL
+                 UNION
+                 SELECT op.session_key FROM app.cli_agent_ops op
+                   JOIN app.cli_team_dispatches d ON (d.wid,d.start_op_id)=(op.wid,op.id)
+                   JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id)
+                   JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+                   JOIN app.group_cli_sessions g ON (g.wid,g.session_key)=(r.wid,r.lead_key)
+                   WHERE op.wid=app.current_wid() AND op.status='succeeded' AND op.session_key IS NOT NULL)
+                 SELECT session_key FROM scoped WHERE $1::text IS NULL OR session_key=$1",
+            )
+            .bind(key).fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+
+    pub async fn team_bind_group_start(&mut self, id: &str, task: &str, group: &str) -> Result<()> {
+        trusted(self.context())?;
+        self.lock_workflow().await?;
+        if exec!(self, "UPDATE app.cli_agent_ops o SET group_id=d.group_id
+            FROM app.group_deliveries d JOIN app.tool_calls c
+              ON (c.wid,c.task_id,c.bot_id)=(d.wid,d.task_id,d.bot_id)
+            JOIN app.cli_op_receipts r ON r.wid=c.wid AND r.source_key IN ('bot:start:'||c.id,'bot:start:'||c.id||':fb')
+            WHERE o.wid=app.current_wid() AND o.wid=r.wid AND o.id=$1 AND r.op_id=o.id
+              AND o.status='sent' AND o.op='start' AND o.group_id IS NULL
+              AND c.status='executing' AND c.tool_name='cli.start' AND d.status='running'
+              AND d.task_id=$2 AND d.group_id=$3",id,task,group) != 1 {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Enforce `cli.list` scope (group vs private) and load open dispatches + devices.
     pub async fn team_bot_list_scope(
         &mut self,
@@ -210,24 +268,7 @@ impl PgWrite {
             .await
             .map_err(db_error)?
         } else {
-            sqlx::query_scalar(
-                "SELECT session_key FROM app.group_cli_sessions WHERE wid=app.current_wid()
-                 UNION
-                 SELECT w.session_key FROM app.cli_team_workers w
-                   JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
-                   JOIN app.group_cli_sessions g ON (g.wid,g.session_key)=(r.wid,r.lead_key)
-                   WHERE w.wid=app.current_wid() AND w.session_key IS NOT NULL
-                 UNION
-                 SELECT op.session_key FROM app.cli_agent_ops op
-                   JOIN app.cli_team_dispatches d ON (d.wid,d.start_op_id)=(op.wid,op.id)
-                   JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id)
-                   JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
-                   JOIN app.group_cli_sessions g ON (g.wid,g.session_key)=(r.wid,r.lead_key)
-                   WHERE op.wid=app.current_wid() AND op.status='succeeded' AND op.session_key IS NOT NULL",
-            )
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?
+            self.team_private_exclusions(None).await?
         };
         let mut open_dispatches = HashMap::new();
         for row in rows!(
