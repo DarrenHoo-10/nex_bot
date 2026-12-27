@@ -212,10 +212,10 @@ impl PgWrite {
              JOIN app.conversations v ON (v.wid,v.id,v.bot_id,v.owner_user_id,v.workspace_id)
                 =(t.wid,t.conversation_id,t.bot_id,t.owner_user_id,t.workspace_id)
              JOIN app.users u ON (u.wid,u.id)=(t.wid,t.owner_user_id) AND u.status='active'
+             JOIN app.memberships m ON (m.wid,m.user_id,m.workspace_id)=(t.wid,t.owner_user_id,t.workspace_id) AND m.status='active'
              JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
              LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id,j.bot_id)=(t.wid,t.conversation_id,t.bot_id)
              WHERE c.wid=app.current_wid() AND c.id=$1 AND c.retention_stage=0 AND NOT c.interrupted
-               AND NOT EXISTS(SELECT FROM app.memberships m WHERE (m.wid,m.user_id,m.workspace_id)=(t.wid,t.owner_user_id,t.workspace_id) AND m.status<>'active')
                AND t.workspace_id='personal' AND (c.workspace_id,c.owner_user_id)=(t.workspace_id,t.owner_user_id)
                AND l.owner_epoch=$2 AND l.deadline_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint
                AND r.status='active' AND r.ended_at IS NULL AND x.status='active'
@@ -453,6 +453,7 @@ impl PgWrite {
                 'externalBot',EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(t.wid,t.bot_id))
              )
              FROM app.tasks t
+             JOIN app.memberships m ON (m.wid,m.user_id,m.workspace_id)=(t.wid,t.owner_user_id,t.workspace_id) AND m.status='active'
              JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id) AND b.status='active'
              LEFT JOIN app.agent_task_links l ON (l.wid,l.task_id,l.bot_id)=(t.wid,t.id,t.bot_id)
              LEFT JOIN app.assistant_conversations a ON (a.wid,a.bot_id)=(t.wid,t.bot_id)

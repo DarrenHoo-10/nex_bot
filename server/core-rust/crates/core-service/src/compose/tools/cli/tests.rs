@@ -1646,3 +1646,30 @@ async fn withdrawing_during_ticket_registration_blocks_the_original_frame() {
            THEN RAISE EXCEPTION 'withdrawal did not release both claims'; END IF; END $$").await;
     }).await;
 }
+
+#[tokio::test]
+async fn cli_group_requires_active_membership_even_without_owner_projection() {
+    isolated(|db|async move {
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","main").await;
+        h.seed_bot("bot-b","Beta","other").await;
+        h.seed_group("grp","bot-a","bot-b","root","msg","del","gt","bot-a","group-conv").await;
+        h.seed_sessions(json!([{"engine":"pi","nativeId":"team","cwd":"/repo","configDir":"","state":"idle","title":"Team","lastActivityAt":500}]),HashMap::new()).await;
+        h.seed("INSERT INTO app.group_cli_sessions(wid,session_key,group_id) VALUES(app.current_wid(),'dev-1:pi:team','grp');
+            DELETE FROM app.user_sessions WHERE id='owner-sess'").await;
+        let list=h.seed_task_and_call("bot-a","group-conv","gt","owner-sess","list","cli.list",&json!({"action":"cli.list"}),None).await;
+        let send=h.seed_task_and_call("bot-a","group-conv","gt","owner-sess","send","cli.send",
+            &json!({"action":"cli.send","key":"dev-1:pi:team","title":"test","text":"go"}),None).await;
+        assert_eq!(super::list(h.registry.cli_services().unwrap(),&list,&call()).await.unwrap()["total"],1);
+        for change in ["UPDATE app.memberships SET status='revoked'","DELETE FROM app.memberships"] {
+            h.seed(change).await;
+            for op in [&list,&send] {
+                assert!(matches!(h.registry.dispatch(op,&call()).await.unwrap(),Dispatch::Delivered(r)
+                    if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none()));
+            }
+            assert!(h.sender.frames().is_empty());
+            h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.cli_agent_ops) OR EXISTS(SELECT FROM app.bot_cli_dispatches)
+                OR EXISTS(SELECT FROM app.cli_agent_outbox) THEN RAISE EXCEPTION 'membership bypass'; END IF; END $$").await;
+        }
+    }).await
+}
