@@ -36,6 +36,8 @@ pub(super) async fn connect(
     }
     let mut tx = app.store()?.write(&ctx, &fence).await?;
     tx.attach_device(&link).await?;
+    tx.require_device_settlement(&link.device, g.ports.runtime.as_ref())
+        .await?;
     let previous = g.connection(&link.device);
     tx.mark_interrupted(Some(&link.device), None, true, g.ports.runtime.as_ref())
         .await?;
@@ -174,16 +176,28 @@ impl Socket {
         }
         // device_disconnect compares the socket ID. This also releases
         // an attached socket whose HTTP upgrade failed during install.
-        if let Ok(mut tx) = self.tx().await
-            && tx.device_disconnect(l).await == Ok(true)
-            && tx
-                .mark_interrupted(Some(&l.device), None, true, self.g.ports.runtime.as_ref())
-                .await
-                .is_ok()
-        {
-            let _ = upgrade::disconnected(&mut tx, &self.g.owner, &l.device).await;
-            let _ = tx.commit().await;
+        if self.detach(l).await.is_err() {
+            // An aborted task transaction must not retain a dead socket.
+            // A fresh transaction repeats only the socket CAS. A concurrent
+            // replacement is untouched, and recovery owns pending receipts.
+            if let Ok(mut tx) = self.tx().await
+                && tx.device_disconnect(l).await == Ok(true)
+                && tx.commit().await.is_ok()
+            {
+                self.changed();
+            }
         }
+    }
+    async fn detach(&self, l: &Link) -> Result<()> {
+        let mut tx = self.tx().await?;
+        if !tx.device_disconnect(l).await? {
+            return Ok(());
+        }
+        tx.mark_interrupted(Some(&l.device), None, true, self.g.ports.runtime.as_ref())
+            .await?;
+        upgrade::disconnected(&mut tx, &self.g.owner, &l.device).await?;
+        tx.commit().await?;
+        Ok(())
     }
     async fn check_phone(&self) -> Result<()> {
         let l = &self.c.link;

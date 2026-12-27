@@ -892,7 +892,9 @@ async fn scenario(db: Database, end: End) {
         "authorization",
         format!("Bearer {}", device.token).parse().unwrap(),
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(request.clone())
+        .await
+        .unwrap();
     let hello = json!({
         "type":"hello", "policyVersion":1, "platform":"linux",
         "identity":{"supported":["device.info"]}
@@ -912,6 +914,64 @@ async fn scenario(db: Database, end: End) {
         let result = collector::request(&mut socket).await;
         assert_eq!(result["error"], "not_configured");
         assert_eq!(collector::counts(&db, primary).await, (0, 0, 0, 0));
+    }
+    if matches!(end, End::Logout) {
+        let id = &device.device_id;
+        db.seed(&db.other,&wctx,&wf,&format!(
+            "INSERT INTO app.device_local_grants VALUES(app.current_wid(),'{id}','local','personal','local-owner',1,'{{}}','active',1);
+             INSERT INTO app.device_grants VALUES(app.current_wid(),'test-grant','personal','local-owner','b','{id}','local',1,'{{}}','active',1,1000,1);
+             INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,lease_issued_at,lease_expires_at,deadline_at,created_at,version,result_in_tool)
+             VALUES(app.current_wid(),'pending','personal','local-owner','b','device','{id}','test-grant','local',1,1,'running',1,1,1,100,1000,1,1,false)"
+        )).await;
+        socket.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let detached: bool = sqlx::query_scalar(
+                    "SELECT connection IS NULL FROM app.devices WHERE wid=$1 AND id=$2",
+                )
+                .bind(primary)
+                .bind(id)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+                if detached {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("task adapter failure retained a disconnected socket");
+        for (path, input) in [
+            ("/api/devices/clean-offline", json!({})),
+            ("/api/devices/revoke", json!({"id":id})),
+            ("/api/devices/delete", json!({"deviceId":id})),
+        ] {
+            let response = post(path)
+                .bearer_auth(token)
+                .json(&input)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 503, "{path}");
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["code"],
+                "domain_unavailable",
+                "{path}"
+            );
+        }
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+            tokio_tungstenite::connect_async(request).await
+        else {
+            panic!("unsettled device should fail before upgrade")
+        };
+        assert_eq!(response.status(), 503);
+        let body: Value = serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
+        assert_eq!(body["code"], "domain_unavailable");
+        let intact:bool = sqlx::query_scalar("SELECT d.status='bound' AND d.connection IS NULL AND c.status='running'
+            FROM app.devices d JOIN app.device_calls c ON d.wid=c.wid AND d.id=c.device_id WHERE d.wid=$1 AND d.id=$2 AND c.id='pending'")
+            .bind(primary).bind(id).fetch_one(&db.admin).await.unwrap();
+        assert!(intact);
     }
     match end {
         End::Collector => {}

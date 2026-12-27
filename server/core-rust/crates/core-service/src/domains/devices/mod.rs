@@ -439,6 +439,7 @@ impl Request<'_> {
         let reason = tx.revoke_device(&self.g.owner, id, input).await?;
         if reason.is_none() {
             let runtime = self.g.ports.runtime.as_ref();
+            tx.require_device_settlement(id, runtime).await?;
             if is_self_revoke(input) {
                 tx.mark_interrupted(Some(id), None, true, runtime).await?;
             } else {
@@ -601,6 +602,8 @@ async fn manage(
                     &previous,
                 )
                 .await?;
+            tx.require_device_settlement(&pair.device_id, g.ports.runtime.as_ref())
+                .await?;
             if !phone {
                 tx.mark_interrupted(Some(&pair.device_id), None, true, g.ports.runtime.as_ref())
                     .await?;
@@ -719,7 +722,15 @@ async fn manage(
                 }
                 let result = match r.revoke(&d.id, &Value::Null).await {
                     Ok(v) => v,
-                    Err(e @ (CoreError::StaleFence | CoreError::Unauthorized)) => {
+                    Err(
+                        e @ (CoreError::StaleFence
+                        | CoreError::Unauthorized
+                        | CoreError::MissingService
+                        | CoreError::Legacy {
+                            code: Some("domain_unavailable"),
+                            ..
+                        }),
+                    ) => {
                         return Err(e.into());
                     }
                     Err(_) => {

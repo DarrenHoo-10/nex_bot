@@ -129,6 +129,10 @@ pub struct ReceiptProof<'a> {
 /// D08 supplies verified tool facts and performs tool/task transitions in
 /// the same write. Results from devices always pass D16 before storage.
 pub trait Runtime<W>: Send + Sync {
+    /// A directory-only deployment cannot accept responsibility for receipts.
+    fn settlement_available(&self) -> crate::Result<()> {
+        Ok(())
+    }
     fn task_label<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, String>;
     fn prepare<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, Operation>;
     fn masked<'a>(&'a self, tx: &'a mut W, id: &'a str, result: Value) -> Pending<'a, Value>;

@@ -1,5 +1,5 @@
 use super::{
-    adapters::{Links, not_connected},
+    adapters::Links,
     domains::{
         cli_environment::stats,
         devices::{Gateway, Ports},
@@ -57,15 +57,21 @@ pub(super) fn gateway(
 // Device directory publication has its own D02 transport. Other
 // operations must fail before a remote action is reserved.
 struct Unavailable;
+fn unavailable<'a, T: Send + 'a>(domain: &'static str) -> Pending<'a, T> {
+    Box::pin(async move { Err(missing(domain)) })
+}
 impl Runtime<PgWrite> for Unavailable {
+    fn settlement_available(&self) -> Result<()> {
+        Err(missing("D04 devices / D08 runtime"))
+    }
     fn task_label<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, String> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
     fn prepare<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Operation> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
     fn masked<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: Value) -> Pending<'a, Value> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
     fn settle<'a>(
         &'a self,
@@ -73,7 +79,7 @@ impl Runtime<PgWrite> for Unavailable {
         _: &'a ReceiptProof<'a>,
         _: &'a Value,
     ) -> Pending<'a, bool> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
     fn reviewed<'a>(
         &'a self,
@@ -81,18 +87,18 @@ impl Runtime<PgWrite> for Unavailable {
         _: &'a ReceiptReview,
         _: Resolution,
     ) -> Pending<'a, ()> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
     fn unknown<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Pending<'a, ()> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
     fn retired<'a>(&'a self, _: &'a mut PgWrite, _: &'a ReceiptProof<'a>) -> Pending<'a, bool> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
 }
 impl Views<PgRead> for Unavailable {
     fn preview<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Preview> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
     fn hold<'a>(
         &'a self,
@@ -102,7 +108,7 @@ impl Views<PgRead> for Unavailable {
         _: f64,
         _: f64,
     ) -> Pending<'a, Value> {
-        not_connected()
+        unavailable("D04 devices / D08 runtime")
     }
 }
 impl Updates for Unavailable {
@@ -113,7 +119,7 @@ impl Updates for Unavailable {
         _: bool,
         _: &'a Call,
     ) -> Pending<'a, Option<Release>> {
-        not_connected()
+        unavailable("D04 devices / release directory")
     }
 }
 impl WakePort<PgRead> for Unavailable {
@@ -122,7 +128,7 @@ impl WakePort<PgRead> for Unavailable {
         _: &'a mut PgRead,
         _: &'a [String],
     ) -> Pending<'a, HashMap<String, WakeInfo>> {
-        not_connected()
+        unavailable("D04 devices / D22 wake")
     }
     fn request<'a>(
         &'a self,
@@ -131,7 +137,7 @@ impl WakePort<PgRead> for Unavailable {
         _: &'a str,
         _: &'a Call,
     ) -> Pending<'a, WakeAck> {
-        not_connected()
+        unavailable("D04 devices / D22 wake")
     }
 }
 struct LocalServices {

@@ -326,6 +326,10 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.insert((Method::POST, path), "D04 device claim / release directory");
     }
+    map.insert(
+        (Method::POST, "/api/devices/clean-offline"),
+        "D04 devices / D08 runtime / D22 wake",
+    );
     for path in ["/api/devices/hold-status", "/api/computer/stream"] {
         map.insert((Method::GET, path), "D04 devices / D08 runtime");
     }
