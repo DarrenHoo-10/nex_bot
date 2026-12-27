@@ -10,25 +10,33 @@ use std::{
     convert::Infallible,
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::{net::TcpListener, sync::mpsc};
 
-/// If a second lookup reaches the resolver, the same name now points at
-/// another address. Both addresses stay on loopback during these tests.
+/// The answer switches to an RFC 1918 address immediately after the
+/// initial lookup. Fail any unexpected in-probe lookup before a test can
+/// accidentally connect to an actual LAN.
 #[derive(Default)]
-struct ChangedDns(AtomicUsize);
+struct ChangedDns {
+    lookups: AtomicUsize,
+    finished: AtomicBool,
+}
 impl Resolve for ChangedDns {
     fn resolve(&self, name: Name) -> Resolving {
         assert_eq!(name.as_str(), "localhost");
-        let last = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            1
+        let ip = if self.lookups.fetch_add(1, Ordering::SeqCst) == 0 {
+            [127, 0, 0, 1]
         } else {
-            2
+            assert!(
+                self.finished.load(Ordering::SeqCst),
+                "unexpected DNS lookup during probe"
+            );
+            [10, 23, 45, 67]
         };
         Box::pin(async move {
-            let addr = SocketAddr::from(([127, 0, 0, last], 0));
+            let addr = SocketAddr::from((ip, 0));
             Ok(Box::new(std::iter::once(addr)) as Addrs)
         })
     }
@@ -196,11 +204,11 @@ async fn checked_dns_is_pinned_when_the_next_answer_changes() {
         };
         assert_eq!(value["tools"][1]["name"], "second");
         assert_eq!(server.count(), count);
-        assert_eq!(dns.0.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            http.resolve("localhost").await.expect("changed DNS"),
-            [IpAddr::from([127, 0, 0, 2])]
-        );
+        assert_eq!(dns.lookups.load(Ordering::SeqCst), 1);
+        dns.finished.store(true, Ordering::SeqCst);
+        let changed = http.resolve("localhost").await.expect("changed DNS");
+        assert_eq!(changed, [IpAddr::from([10, 23, 45, 67])]);
+        assert!(core_domain::domains::external_bots::net::checked_dns(changed).is_err());
     }
 }
 #[tokio::test]
