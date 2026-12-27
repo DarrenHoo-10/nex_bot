@@ -1,14 +1,18 @@
 use super::*;
 
 const ANSWERS:&str="SELECT m.id,m.task_id,m.created_ms,m.legacy_seq,
-           m.source_key LIKE 'job-report:%' AS follow
+           m.source_key LIKE 'job-report:%' AS follow,
+           m.content<>'[已遗忘]'
+             AND (m.conversation_id IS NULL OR NOT EXISTS(SELECT FROM app.conversations c WHERE c.wid=m.wid AND c.id=m.conversation_id AND c.status='deleted'))
+             AND (m.task_id IS NULL OR NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id))
+             AND NOT EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=m.id) AS visible
     FROM app.message m WHERE m.wid=$1 AND m.legacy_seq>$2 AND m.deleted_ms IS NULL
       AND m.role IN ('assistant','system')
       AND (m.source_key LIKE 'answer:%' OR m.source_key LIKE 'job-report:%' OR (m.role='system' AND m.kind='error'))
     ORDER BY m.legacy_seq LIMIT 128";
 const APPROVALS: &str =
     "SELECT a.id,(SELECT task_id FROM app.tool_calls t WHERE t.wid=$1 AND t.id=a.tool_call_id),
-          a.created_at,a.legacy_seq,true
+          a.created_at,a.legacy_seq,true,true
     FROM app.approvals a WHERE a.wid=$1 AND a.legacy_seq>$2 AND a.status='pending'
     ORDER BY a.legacy_seq LIMIT 128";
 fn input(approvals: bool) -> (&'static str, &'static str) {
@@ -61,7 +65,7 @@ impl PgWrite {
         )
         .and_then(|v| v.as_i64())
         .ok_or(CoreError::Internal)?;
-        let sql=format!("WITH RECURSIVE page(id,task,created,seq,follow) AS MATERIALIZED ({page}),
+        let sql=format!("WITH RECURSIVE page(id,task,created,seq,follow,visible) AS MATERIALIZED ({page}),
             links(id,task) AS (
                 SELECT id,task FROM page
                 UNION
@@ -82,7 +86,10 @@ impl PgWrite {
                       AND w.receiver_generation=o.receiver_generation AND w.bot_id=o.bot_id
                     WHERE o.wid=$1 AND o.task_id=l.task LIMIT 1
                   ) o
-                  WHERE coalesce((SELECT x.state NOT IN ('sent','closed') FROM app.personal_wecom_outbound x
+                  WHERE p.visible
+                    AND (p.task IS NULL OR NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=p.task))
+                    AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=l.task)
+                    AND coalesce((SELECT x.state NOT IN ('sent','closed') FROM app.personal_wecom_outbound x
                        WHERE x.wid=$1 AND x.source_key=$3||':'||p.id),true)
                 ON CONFLICT DO NOTHING
             ) SELECT max(seq),count(*) FROM page");

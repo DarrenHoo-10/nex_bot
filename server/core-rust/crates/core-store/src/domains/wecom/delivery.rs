@@ -98,7 +98,11 @@ impl<M: Send> PgTx<M> {
         LEFT JOIN app.agent_topics t ON t.wid=m.wid AND t.conversation_id=m.conversation_id
         JOIN app.personal_wecom_apps w ON w.wid=m.wid AND w.connector_id=$2
         LEFT JOIN app.personal_wecom_task_origins o ON o.wid=m.wid AND o.task_id=m.task_id
-        WHERE q.wid=$1 AND q.connector_id=$2 AND q.kind='answer' AND q.generation=w.receiver_generation AND (q.created_at,q.position)>($3,$4) AND m.deleted_ms IS NULL AND m.role IN ('assistant','system')
+        WHERE q.wid=$1 AND q.connector_id=$2 AND q.kind='answer' AND q.generation=w.receiver_generation AND (q.created_at,q.position)>($3,$4)
+        AND m.deleted_ms IS NULL AND m.content<>'[已遗忘]' AND m.role IN ('assistant','system')
+        AND (m.conversation_id IS NULL OR NOT EXISTS(SELECT FROM app.conversations c WHERE c.wid=m.wid AND c.id=m.conversation_id AND c.status='deleted'))
+        AND (m.task_id IS NULL OR NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id))
+        AND NOT EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=m.id)
         AND ((o.connector_id=w.connector_id AND o.receiver_generation=w.receiver_generation AND ((m.role='assistant' AND m.kind='message' AND m.source_key LIKE 'answer:%') OR (m.role='system' AND m.kind='error'))) OR j.id IS NOT NULL)
         AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=m.wid AND x.answer_id=m.id AND (x.state IN ('unknown','sending','closed') OR (x.state='retry' AND x.retry_at>$5) OR (x.state='sent' AND x.source_key='answer:'||m.id)))
         ORDER BY q.created_at,q.position LIMIT 32",id,after.0,after.1,now()))
@@ -309,7 +313,7 @@ impl PgWrite {
         {
             return Err(CoreError::Forbidden);
         }
-        if let Some(v)=row && (v["report"].is_string() && o["chat_type"]=="group" && v["audience"]!="public" || one!(self,"SELECT to_jsonb(m.id) FROM app.message m LEFT JOIN app.conversations c ON c.wid=m.wid AND c.id=m.conversation_id WHERE m.wid=$1 AND m.id=$2 AND m.content=$3 AND m.deleted_ms IS NULL AND (m.conversation_id IS NULL OR c.status<>'deleted')",s(&v["id"]),s(&v["content"])).is_none()){return Err(CoreError::Forbidden)}
+        if let Some(v)=row && (v["report"].is_string() && o["chat_type"]=="group" && v["audience"]!="public" || one!(self,"SELECT to_jsonb(m.id) FROM app.message m LEFT JOIN app.conversations c ON c.wid=m.wid AND c.id=m.conversation_id WHERE m.wid=$1 AND m.id=$2 AND m.content=$3 AND m.content<>'[已遗忘]' AND m.deleted_ms IS NULL AND (m.conversation_id IS NULL OR c.status<>'deleted') AND NOT EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=m.id)",s(&v["id"]),s(&v["content"])).is_none()){return Err(CoreError::Forbidden)}
         Ok(o)
     }
     pub async fn wecom_card(&mut self, r: &Receiver, user: &str, id: &str) -> Result<()> {

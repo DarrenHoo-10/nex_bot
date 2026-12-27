@@ -377,9 +377,19 @@ async fn pending_forget_denies_body_and_stale_publication_but_keeps_receipts() {
         assert!(!json!(todos).to_string().contains("PRIVATE"));
         assert_eq!(todos[0]["result"], "");
 
-        // 6. 企业微信（wecom_visible / wecom_allowed 拦住外发；wecom_answers 在清完前仍读原始表，已单独上报）
+        // 6. 企业微信（遗忘后、清理前 wecom_answers 读不到原文，wecom_queue 已出队，wecom_visible/wecom_allowed 拦住外发）
         assert!(!rd.wecom_visible(&task).await.unwrap());
+        assert!(rd.wecom_answers("wc-c", (0, 0)).await.unwrap().is_empty());
         drop(rd);
+        let wecom_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.wecom_queue WHERE wid=$1 AND kind='answer' AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(&id)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(wecom_left, 0);
 
         let mut tx = store.write(&c, &f).await.unwrap();
         assert!(matches!(

@@ -814,3 +814,208 @@ async fn incremental_queue_isolates_receivers_and_excludes_active_reviews() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn forgotten_answer_is_hidden_and_dequeued_while_other_messages_deliver() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = chat::context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let seed = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+        INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+        INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name)
+          VALUES(app.current_wid(),'b','personal','local-owner','active','bot');
+        INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+          VALUES(app.current_wid(),'b','local-owner',200);
+        INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+          VALUES(app.current_wid(),'conv','b','local-owner','open');
+        INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+          VALUES(app.current_wid(),'t_forget','b','local-owner','conv','succeeded',1,50,2),
+                (app.current_wid(),'t_keep','b','local-owner','conv','succeeded',3,50,4);
+        INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at)
+          VALUES(app.current_wid(),'c','personal','local-owner','wecom','test',1,1,'wss://example.test','http',1);
+        INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,owner_userid)
+          VALUES(app.current_wid(),'c','w','fixture','b','connected',1,'u');
+        INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid)
+          VALUES(app.current_wid(),'t_forget','c','b',1,'u','single','u'),
+                (app.current_wid(),'t_keep','c','b',1,'u','single','u');
+        INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
+          VALUES(app.current_wid(),'ans_forget','personal','b','local-owner',1,'assistant','message','answer:f1','PRIVATE',10,'conv','t_forget'),
+                (app.current_wid(),'ans_keep','personal','b','local-owner',2,'assistant','message','answer:k1','PUBLIC',11,'conv','t_keep'),
+                (app.current_wid(),'ans_retry','personal','b','local-owner',3,'assistant','message','answer:k2','RETRY_OK',12,'conv','t_keep');
+        INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
+          SELECT app.current_wid(),'pad'||i,'personal','b','local-owner',10+i,'assistant','message','pad:'||i,'PRIVATE',20+i,'conv','t_forget'
+          FROM generate_series(1,66) i;
+        INSERT INTO app.personal_wecom_outbound(wid,source_key,wecom_bot_id,chat_id,answer_id,created_at,state,retry_at,receiver_generation)
+          VALUES(app.current_wid(),'answer:ans_retry','w','u','ans_retry',12,'retry',0,1);";
+        db.seed(&store, &ctx, &fence, seed).await;
+
+        let row = store.read(&ctx).await.unwrap().wecom_app("c").await.unwrap();
+        let r = Receiver::from_row(&row).unwrap();
+
+        // Collect before forget: forgotten candidate, normal answer, and retryable answer are all queued.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.wecom_collect(false).await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(
+            !store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_new_candidates(false)
+                .await
+                .unwrap()
+        );
+        let before = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .wecom_answers("c", (0, 0))
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 3);
+        assert!(json!(before).to_string().contains("PRIVATE"));
+
+        // Forget t_forget (>64 messages keeps erasure pending and PRIVATE in app.message).
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let job = tx
+            .forget_chat(
+                "b",
+                &["t_forget".into()],
+                &[],
+                &["ans_forget".into()],
+                &crate::domains::conversations::fixture::Local,
+            )
+            .await
+            .unwrap()
+            .expect("queued erasure job");
+        tx.commit().await.unwrap();
+
+        let pending: (bool, i64, i64) = sqlx::query_as(
+            "SELECT completed_at IS NULL,
+                    (SELECT count(*) FROM app.chat_erase_batch WHERE job_id=$1),
+                    (SELECT count(*) FROM app.message WHERE content='PRIVATE')
+             FROM app.message_deletion_jobs WHERE id=$1",
+        )
+        .bind(&job)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(pending.0 && pending.1 > 0 && pending.2 >= 67);
+
+        // Forgotten row is already dequeued from wecom_queue and unreadable via wecom_answers.
+        let queued_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.wecom_queue WHERE wid=$1 AND kind='answer' ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(queued_ids, ["ans_keep", "ans_retry"]);
+
+        // An uncollected answer on the forgotten task is also skipped by wecom_collect.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
+             VALUES(app.current_wid(),'ans_forget_late','personal','b','local-owner',90,'assistant','message','answer:f2','PRIVATE',90,'conv','t_forget')",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.wecom_collect(false).await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(
+            !store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_new_candidates(false)
+                .await
+                .unwrap()
+        );
+        let queued_after_collect: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.wecom_queue WHERE wid=$1 AND kind='answer' ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(queued_after_collect, ["ans_keep", "ans_retry"]);
+
+        // Even if a stale queue entry existed for ans_forget, wecom_answers still hides it.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.wecom_queue(wid,kind,id,connector_id,generation,created_at,position)
+             VALUES(app.current_wid(),'answer','ans_forget','c',1,10,1) ON CONFLICT DO NOTHING",
+        )
+        .await;
+        let visible = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .wecom_answers("c", (0, 0))
+            .await
+            .unwrap();
+        assert_eq!(visible.len(), 2);
+        assert!(!json!(visible).to_string().contains("PRIVATE"));
+        assert_eq!(visible[0]["id"], "ans_keep");
+        assert_eq!(visible[1]["id"], "ans_retry");
+
+        // Remove the injected stale entry, then verify both normal and retryable answers still deliver and drain the queue.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "DELETE FROM app.wecom_queue WHERE kind='answer' AND id='ans_forget'",
+        )
+        .await;
+        for row in &visible {
+            let id = row["id"].as_str().unwrap();
+            let key = format!("answer:{id}");
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.wecom_allowed(&r, "t_keep", Some(row)).await.unwrap();
+            let Reservation::New(attempt) = tx
+                .wecom_reserve(
+                    &r,
+                    Outgoing {
+                        key: &key,
+                        chat: "u",
+                        card: false,
+                        answer: Some(id),
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected fresh reservation for {id}");
+            };
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.wecom_receipt(&key, attempt, Outcome::Sent(Some(format!("ack:{id}"))))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.wecom_queue WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_answers("c", (0, 0))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    isolated(scenario).await;
+}
