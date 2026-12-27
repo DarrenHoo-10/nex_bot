@@ -15,8 +15,8 @@ pub(super) fn install(
     state: http::AppState,
     auth: Arc<WorkspaceAuth>,
     key: WorkspaceCipher,
+    vault: VaultKey,
 ) -> Result<http::AppState> {
-    let vault = (*state.service::<VaultKey>()?).clone();
     let chat = state.service::<domains::conversations::Links>()?.0.clone();
     let workspace = state.service::<Arc<Workspace>>()?;
     state.with_wecom(WorkspaceWecom {
@@ -199,7 +199,7 @@ mod tests {
             public_core: "core".into(),
             workspace_core: "personal".into(),
             cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
-            vault: vault.clone(),
+            vault: Arc::new(VaultKey::from_root(&root, None).unwrap()),
             zone: "Asia/Shanghai".into(),
         });
         let files_auth = Arc::new(DummyFiles);
@@ -213,7 +213,7 @@ mod tests {
             Arc::new(OwnerAuth(db.wid)),
         )
         .with_service(cipher)
-        .with_service(vault.clone())
+        .with_service(VaultKey::from_root(&root, None).unwrap())
         .with_service(domains::attachments::Files {
             key: WorkspaceCipher::from_root(&root, None).unwrap(),
             objects: None,

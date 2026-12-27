@@ -26,7 +26,7 @@ pub(super) fn deliver(channel: Channel) -> Result<ProviderResult> {
     }
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::compose::push::{Content, Payloads};

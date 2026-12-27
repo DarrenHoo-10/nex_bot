@@ -61,7 +61,7 @@ pub(super) struct Content {
 }
 
 impl Content {
-    #[cfg(all(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(super) fn new(
         job: WorkspaceContext,
         identity: Arc<dyn Identity>,

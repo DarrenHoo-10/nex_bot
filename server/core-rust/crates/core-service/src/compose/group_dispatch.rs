@@ -59,7 +59,7 @@ pub(super) async fn group_answer(
     .await
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
     use super::super::teams::Inputs;
     use core_domain::{
@@ -219,7 +219,7 @@ mod tests {
                 public_core: "core".into(),
                 workspace_core: "personal".into(),
                 cipher: Arc::new(WorkspaceCipher::from_root(&[7; 32], None).unwrap()),
-                vault: VaultKey::from_root(&[7; 32], None).unwrap(),
+                vault: Arc::new(VaultKey::from_root(&[7; 32], None).unwrap()),
                 zone: "Asia/Shanghai".into(),
             };
             let inputs = Inputs(ws.bridge());

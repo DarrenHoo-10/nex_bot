@@ -113,7 +113,7 @@ impl bots::Objects for BotObjects {
     }
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::domains::identity::{EdgeEndpoint, WorkspaceAuth};
@@ -520,25 +520,23 @@ mod tests {
         let objects = BotObjects::new(Some(Arc::new(oss)));
 
         // First DELETE hits HTTP 500 -> Unknown with exactly 1 request (no auto-retry).
-        assert_eq!(
-            objects.delete(&key, "op", Uuid::new_v4()).await.unwrap(),
-            bots::Deleted::Unknown
+        assert!(
+            objects.delete(&key, "op", Uuid::new_v4()).await.unwrap() == bots::Deleted::Unknown
         );
         assert_eq!(deletes.load(Ordering::SeqCst), 1);
 
         // Read-only HEAD 200 -> Present.
-        assert_eq!(
+        assert!(
             objects
                 .check_delete(&key, "op", Uuid::new_v4())
                 .await
-                .unwrap(),
-            bots::Deleted::Present
+                .unwrap()
+                == bots::Deleted::Present
         );
 
         // Explicit second DELETE hits HTTP 204 -> Confirmed.
-        assert_eq!(
-            objects.delete(&key, "op", Uuid::new_v4()).await.unwrap(),
-            bots::Deleted::Confirmed
+        assert!(
+            objects.delete(&key, "op", Uuid::new_v4()).await.unwrap() == bots::Deleted::Confirmed
         );
         server.abort();
     }

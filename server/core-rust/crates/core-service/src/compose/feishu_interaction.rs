@@ -2,7 +2,7 @@
 //! legacy `decisions.ts` + `server/decider/{service,jev}.ts`.
 //! Never retries automatically; trips a 30s breaker after 3 consecutive failures.
 use super::missing;
-use core_domain::{CoreError, Result, domains::finance::Reply};
+use core_domain::domains::finance::Reply;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::{Map, Value, json};
 use std::{
@@ -401,6 +401,7 @@ mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::post};
     use core_domain::{
+        CoreError,
         domains::{
             feishu::jev,
             shared_feishu::{digest, source},
@@ -415,8 +416,7 @@ mod tests {
         test_support::workspace,
     };
     use core_wire::{
-        domains::feishu::{Delivery, Outcome},
-        domains::shared_feishu::Scope,
+        domains::shared_feishu::{Delivery, Outcome, Scope},
         internal::{RouteTarget, Target},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -564,7 +564,7 @@ mod tests {
             )
             .await;
 
-            let vault = VaultKey::from_root(&[5; 32], None).unwrap();
+            let vault = Arc::new(VaultKey::from_root(&[5; 32], None).unwrap());
             let ws = Workspace {
                 origin: "http://127.0.0.1:1".into(),
                 devices: Default::default(),

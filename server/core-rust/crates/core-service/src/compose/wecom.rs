@@ -14,7 +14,7 @@ use axum::{
 use core_domain::{
     Result as CoreResult,
     access::{WorkspaceContext, WriteFence},
-    domains::wecom::text,
+    domains::{vault::VaultKey, wecom::text},
     legacy_crypto::WorkspaceCipher,
 };
 use core_store::{Store, WriteTx};
@@ -26,8 +26,9 @@ pub(super) fn install(
     state: AppState,
     auth: Arc<WorkspaceAuth>,
     key: WorkspaceCipher,
+    vault: VaultKey,
 ) -> CoreResult<AppState> {
-    wecom_live::install(state, auth, key)
+    wecom_live::install(state, auth, key, vault)
 }
 
 pub(super) fn local(route: Route) -> Route {
