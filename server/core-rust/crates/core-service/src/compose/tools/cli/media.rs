@@ -78,6 +78,40 @@ pub(super) struct Prompt {
     pub text: String,
     pub ids: Vec<String>,
     pub existing: HashSet<String>,
+    automatic: bool,
+}
+impl Prompt {
+    pub(super) async fn check<M: Send>(
+        &self,
+        tx: &mut core_store::postgres::PgTx<M>,
+        info: &BotCallInfo,
+        key: &str,
+    ) -> Result<()> {
+        for id in &self.existing {
+            if !tx
+                .bot_cli_image(id, key, &info.bot_id, &info.task_id)
+                .await?
+            {
+                return Err(invalid("会话图片不存在或不可访问"));
+            }
+        }
+        if self.automatic && !self.ids.is_empty() {
+            let live = tx.bot_cli_context_ids(&info.task_id, &info.bot_id).await?;
+            if self.ids.iter().any(|id| !live.contains(id)) {
+                return Err(invalid("附件不存在或不可访问"));
+            }
+        }
+        for id in &self.ids {
+            if tx
+                .bot_cli_file(id, &info.bot_id, &info.task_id)
+                .await?
+                .is_none()
+            {
+                return Err(invalid("附件不存在或不可访问"));
+            }
+        }
+        Ok(())
+    }
 }
 async fn bridge(
     s: &Services,
@@ -99,6 +133,19 @@ async fn bridge(
         (row, tx.attachment_blob(id).await?)
     };
     let bytes = s.files.bytes(blob, &row).await?;
+    // Download can outlive a withdrawal. Do not even stage the D25
+    // image after the D14 binding or its source disappeared.
+    let current = s
+        .store
+        .read(&s.job)
+        .await?
+        .bot_cli_file(id, &info.bot_id, &info.task_id)
+        .await?
+        .ok_or_else(|| invalid("附件不存在或不可访问"))?;
+    if current.file != row.file || current.message != row.message || current.session != row.session
+    {
+        return Err(invalid("附件不存在或不可访问"));
+    }
     let v=s.hub.upload_image(&s.job,key,&bytes,call).await.map_err(|e|match e{
         CoreError::Invalid=>invalid("附件不是 NexAgent 支持的图片或视频格式（仅支持 PNG、JPEG、WebP 图片或 MP4、WebM、MOV 视频）"),
         _=>e
@@ -139,6 +186,7 @@ pub(super) async fn prepare(
             text: text.into(),
             ids: vec![],
             existing,
+            automatic: false,
         });
     }
     let mut files = HashMap::new();
@@ -196,6 +244,7 @@ pub(super) async fn prepare(
         })
         .into_owned();
     let mut append = vec![];
+    let mut automatic = false;
     if let Some(ids) = ids {
         for id in ids {
             if !replaced.contains(&id) {
@@ -204,6 +253,7 @@ pub(super) async fn prepare(
             }
         }
     } else if args["title"].as_str().is_some_and(|v| !v.trim().is_empty()) && files.is_empty() {
+        automatic = true;
         let context = s
             .store
             .read(&s.job)
@@ -242,5 +292,6 @@ pub(super) async fn prepare(
         text: body,
         ids: files.into_keys().collect(),
         existing,
+        automatic,
     })
 }

@@ -89,6 +89,21 @@ impl<M: Send> PgTx<M> {
             ORDER BY a.legacy_seq")
             .bind(w).bind(bot).bind(messages).bind(linked_only).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(record).collect()
     }
+    async fn bot_cli_media_task(&mut self, task: &str, bot: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tasks t
+            JOIN app.bots b ON (b.wid,b.id,b.owner_user_id,b.workspace_id)=(t.wid,t.bot_id,t.owner_user_id,t.workspace_id)
+            JOIN app.users u ON (u.wid,u.id)=(t.wid,t.owner_user_id)
+            JOIN app.conversations v ON (v.wid,v.id,v.bot_id,v.owner_user_id,v.workspace_id)
+                =(t.wid,t.conversation_id,b.id,t.owner_user_id,t.workspace_id)
+            WHERE t.wid=app.current_wid() AND t.id=$1 AND t.bot_id=$2 AND t.status='running' AND t.ended_at IS NULL
+              AND b.status='active' AND v.status='open' AND u.status='active' AND t.owner_user_id='local-owner'
+              AND t.workspace_id='personal' AND coalesce(t.authorized_session_id,'')<>''
+              AND NOT EXISTS(SELECT FROM app.chat_erase_batch e WHERE e.wid=t.wid AND
+                 ((e.kind='task' AND t.id=ANY(e.ids)) OR (e.kind='closed' AND t.conversation_id=ANY(e.ids))))
+              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id)))")
+          .bind(task).bind(bot).fetch_one(self.connection()).await.map_err(db_error)
+    }
+
     /// A tool-supplied URL is not authority. Only an existing visible chat
     /// link, generated transcript or assigned live todo authorizes the bytes.
     pub async fn bot_cli_file(
@@ -97,18 +112,30 @@ impl<M: Send> PgTx<M> {
         bot: &str,
         task: &str,
     ) -> Result<Option<Record>> {
+        if id.is_empty()
+            || id.len() > 100
+            || !id
+                .bytes()
+                .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-'))
+            || !self.bot_cli_media_task(task, bot).await?
+        {
+            return Ok(None);
+        }
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.chat_attachments a
             JOIN app.tasks t ON t.wid=a.wid AND t.bot_id=$2 AND t.id=$3
             WHERE a.wid=app.current_wid() AND a.id=$1 AND t.ended_at IS NULL
               AND t.workspace_id='personal' AND t.owner_user_id='local-owner'
               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
               AND (
-              (a.bot_id=t.bot_id AND (
+              (a.bot_id=t.bot_id AND a.session_id=t.authorized_session_id AND (
                 EXISTS(SELECT FROM app.chat_visible m WHERE m.id=a.message_id AND m.bot_id=a.bot_id
-                  AND m.conversation_id=t.conversation_id AND (m.task_id=t.id OR a.session_id=t.authorized_session_id)
+                  AND (m.conversation_id,m.task_id,m.owner_user_id,m.workspace_id)=(t.conversation_id,t.id,t.owner_user_id,t.workspace_id)
+                  AND ((m.role='user' AND m.kind='message' AND m.source_key LIKE 'agent-input:%')
+                       OR (m.role='assistant' AND (m.source_key LIKE 'image:%' OR m.source_key LIKE 'attachment:%')))
+                  AND NOT EXISTS(SELECT FROM app.chat_transcript_erase x WHERE x.wid=a.wid AND x.message_id=m.id)
                   AND m.content ~ ('/api/attachments/'||a.id||'([^A-Za-z0-9_-]|$)') AND NOT EXISTS(
                     SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=a.wid AND f.task_id=m.task_id))
-                OR (a.message_id IS NULL AND EXISTS(SELECT FROM app.transcript r
+                OR (a.message_id IS NULL AND EXISTS(SELECT FROM app.chat_visible_transcript r
                   WHERE (r.wid,r.task_id,r.conversation_id)=(t.wid,t.id,t.conversation_id) AND r.role='assistant'
                     AND (r.source_key LIKE 'image:%' OR r.source_key LIKE 'attachment:%')
                     AND r.content ~ ('/api/attachments/'||a.id||'([^A-Za-z0-9_-]|$)')))))
@@ -135,6 +162,9 @@ impl<M: Send> PgTx<M> {
         bot: &str,
         task: &str,
     ) -> Result<bool> {
+        if !self.bot_cli_media_task(task, bot).await? {
+            return Ok(false);
+        }
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_images i
             JOIN app.cli_agent_sessions s ON (s.wid,s.device_id)=(i.wid,i.device_id)
             JOIN app.tasks t ON t.wid=i.wid AND t.id=$4 AND t.bot_id=$3
@@ -151,6 +181,9 @@ impl<M: Send> PgTx<M> {
     }
 
     pub async fn bot_cli_context_ids(&mut self, task: &str, bot: &str) -> Result<Vec<String>> {
+        if !self.bot_cli_media_task(task, bot).await? {
+            return Ok(Vec::new());
+        }
         sqlx::query_scalar("WITH current_task AS (
             SELECT t.* FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1 AND t.bot_id=$2
               AND t.ended_at IS NULL AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
@@ -162,11 +195,12 @@ impl<M: Send> PgTx<M> {
               UNION ALL SELECT 2,r[1],m.seq,ord FROM current_task t JOIN app.chat_visible m
                 ON (m.task_id,m.bot_id,m.conversation_id)=(t.id,t.bot_id,t.conversation_id),
                 LATERAL regexp_matches(m.content,'/api/attachments/([A-Za-z0-9_-]{1,100})','g') WITH ORDINALITY AS hits(r,ord)
-                WHERE m.role='user'
-              UNION ALL SELECT 3,r[1],m.legacy_seq,ord FROM current_task t JOIN app.transcript m
+                WHERE m.role='user' AND m.kind='message' AND m.source_key LIKE 'agent-input:%'
+                   AND NOT EXISTS(SELECT FROM app.chat_transcript_erase x WHERE x.wid=t.wid AND x.message_id=m.id)
+              UNION ALL SELECT 3,r[1],m.legacy_seq,ord FROM current_task t JOIN app.chat_visible_transcript m
                 ON (m.wid,m.task_id,m.conversation_id)=(t.wid,t.id,t.conversation_id),
                 LATERAL regexp_matches(m.content,'/api/attachments/([A-Za-z0-9_-]{1,100})','g') WITH ORDINALITY AS hits(r,ord)
-                WHERE m.role='user')
+                WHERE m.role='user' AND (m.source_key LIKE 'input:%' OR m.source_key LIKE 'message:%' OR m.source_key LIKE 'agent-input:%'))
             SELECT id FROM refs WHERE p=(SELECT min(p) FROM refs) ORDER BY n,seq")
             .bind(task).bind(bot).fetch_all(self.connection()).await.map_err(db_error)
     }

@@ -1304,7 +1304,16 @@ async fn private_media_binding_failure_and_replay_do_not_resend() {
             assert_eq!(r.outcome,ToolOutcome::Failed);
             assert!(r.result["error"].as_str().unwrap().contains("会话图片"),"{}",r.result);
         }
-        h.seed("DELETE FROM app.transcript WHERE id='pic-msg'").await;
+        // Both rows still physically exist in the D07 erasure window.
+        h.seed("INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,source_key,created_at)
+          VALUES(app.current_wid(),'auto-msg','conv-a','task-a','user','[picture](/api/attachments/pic)','input:auto',2)").await;
+        assert_eq!(h.store.read(&h.job).await.unwrap().bot_cli_context_ids("task-a","bot-a").await.unwrap(),["pic"]);
+        h.seed("INSERT INTO app.chat_transcript_erase(wid,transcript_id,message_id) VALUES
+          (app.current_wid(),'pic-msg','revoked'),(app.current_wid(),'auto-msg','withdrawn')").await;
+        let mut read=h.store.read(&h.job).await.unwrap();
+        assert!(read.bot_cli_context_ids("task-a","bot-a").await.unwrap().is_empty());
+        assert!(read.bot_cli_file("pic","bot-a","task-a").await.unwrap().is_none());
+        drop(read);
         let removed=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","removed","cli.send",&args,Some("owner")).await;
         let Dispatch::Delivered(r)=h.registry.dispatch(&removed,&call()).await.unwrap() else{panic!()};
         assert_eq!(r.result["error"],"附件不存在或不可访问");

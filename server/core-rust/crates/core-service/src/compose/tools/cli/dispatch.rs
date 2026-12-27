@@ -150,25 +150,13 @@ async fn send_confirmed_and_wait(
     notify: tokio::sync::watch::Receiver<u64>,
 ) -> ConfirmedOutcome {
     let team_effect = matches!(frame["op"].as_str(), Some("send" | "steer" | "answer"));
-    let publish = if matches!(frame["op"].as_str(), Some("send" | "steer")) {
-        tokio::select! {
-            biased;
-            _=call.cancel.cancelled()=>Err(CoreError::Busy),
-            _=tokio::time::sleep_until(call.deadline)=>Err(CoreError::Timeout),
-            r=services.hub.register_images(&frame["args"])=>r,
-        }
-    } else {
-        Ok(())
-    };
-    let send_res = match publish.and_then(|_| call.check()) {
+    let send_res = match call.check() {
         Ok(()) => {
             services
                 .cli_sender
                 .cli_send_confirmed(device, socket, Message::Text(frame.to_string().into()))
                 .await
         }
-        // The device has not seen a frame, even if the ticket registration timed out.
-        Err(CoreError::UnknownEffect) => Err(CoreError::Busy),
         Err(e) => Err(e),
     };
     match send_res {
@@ -783,6 +771,7 @@ async fn deliver_bot_effect(
     mut tx: core_store::postgres::PgWrite,
     scope: &BotScope<'_>,
     work: Option<core_store::domains::teams::Work>,
+    prompt: Option<(&super::media::Prompt, &BotCallInfo)>,
     call: &Call,
 ) -> Result<Dispatch> {
     let id = scope.request;
@@ -831,16 +820,38 @@ async fn deliver_bot_effect(
     let notify = services.hub.subscribe_receipts();
     let fence = tx.fence().clone();
     tx.commit().await?;
-    let outcome = send_confirmed_and_wait(
-        services,
-        (&prepared.device, prepared.socket),
-        &prepared.id,
-        prepared.frame,
-        prepared.timeout,
-        call,
-        notify,
-    )
-    .await;
+    // Neither ticket registration nor a visibility check dispatches a frame.
+    // Treat any failure here as definitive producer evidence of non-delivery.
+    let publish = tokio::select! {
+        biased;
+        _=call.cancel.cancelled()=>Err(CoreError::Busy),
+        _=tokio::time::sleep_until(call.deadline)=>Err(CoreError::Timeout),
+        result=async {
+            if let Some((media,info))=prompt {
+                services.hub.register_images(&prepared.frame["args"]).await?;
+                if !media.ids.is_empty() || !media.existing.is_empty(){
+                    let mut read=services.store.read(&services.job).await?;
+                    media.check(&mut read,info,scope.session).await?;
+                }
+            }
+            Ok(())
+        }=>result,
+    };
+    let outcome = match publish {
+        Err(e) => ConfirmedOutcome::PreSendFailed(e),
+        Ok(()) => {
+            send_confirmed_and_wait(
+                services,
+                (&prepared.device, prepared.socket),
+                &prepared.id,
+                prepared.frame,
+                prepared.timeout,
+                call,
+                notify,
+            )
+            .await
+        }
+    };
     let unsent = matches!(outcome, ConfirmedOutcome::PreSendFailed(_))
         .then_some((prepared.id.as_str(), prepared.socket));
     let reply = match outcome {
@@ -975,30 +986,10 @@ pub(super) async fn send_or_review(
                 return Ok(error_to_dispatch(&op.call_id, e));
             }
         }
-        if let Some(prompt) = prepared.as_ref() {
-            for id in &prompt.existing {
-                if !tx
-                    .bot_cli_image(id, key, &info.bot_id, &info.task_id)
-                    .await?
-                {
-                    return Ok(error_to_dispatch(
-                        &op.call_id,
-                        invalid("会话图片不存在或不可访问"),
-                    ));
-                }
-            }
-            for id in &prompt.ids {
-                if tx
-                    .bot_cli_file(id, &info.bot_id, &info.task_id)
-                    .await?
-                    .is_none()
-                {
-                    return Ok(error_to_dispatch(
-                        &op.call_id,
-                        invalid("附件不存在或不可访问"),
-                    ));
-                }
-            }
+        if let Some(prompt) = prepared.as_ref()
+            && let Err(e) = prompt.check(&mut tx, &info, key).await
+        {
+            return Ok(error_to_dispatch(&op.call_id, e));
         }
     }
     let base_ended_at = tx.team_bot_turn_ended_at(key).await?;
@@ -1075,7 +1066,15 @@ pub(super) async fn send_or_review(
         )
         .await?
     };
-    deliver_bot_effect(services, tx, &scope, claimed, call).await
+    deliver_bot_effect(
+        services,
+        tx,
+        &scope,
+        claimed,
+        prepared.as_ref().map(|p| (p, &info)),
+        call,
+    )
+    .await
 }
 
 pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) -> Result<Dispatch> {
@@ -1131,7 +1130,7 @@ pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) ->
             paused,
         )
         .await?;
-    deliver_bot_effect(services, tx, &scope, claimed, call).await
+    deliver_bot_effect(services, tx, &scope, claimed, None, call).await
 }
 
 pub(super) async fn interrupt(
