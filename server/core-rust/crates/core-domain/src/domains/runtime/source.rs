@@ -104,7 +104,7 @@ pub fn sources(action: &str) -> Option<&'static [Source]> {
         | "secret.delete" => PERSONAL,
         "secret.request" | "secret.reveal" => LOCAL,
         "device.exec" | "device.computer" | "device.wake" | "device.info" | "device.list"
-        | "device.read" | "device.inventory" | "attachment.read" | "agent.delegate"
+        | "device.read" | "device.inventory" | "agent.delegate"
         | "cli.approve" | "secret.list" => PERSONAL,
         "cli.status" | "cli.list" | "cli.read" | "cli.start" | "cli.send" | "cli.review"
         | "cli.interrupt" => &[
@@ -117,8 +117,8 @@ pub fn sources(action: &str) -> Option<&'static [Source]> {
             Delegated,
         ],
         "agent.directory" | "skill.list" | "skill.read" | "image.models" | "image.generate" => CHAT,
-        "memory.find" | "memory.open" | "memory.source" | "memory.save" | "memory.write"
-        | "memory.reflect" | "memory.delete" => &[
+        "attachment.read" | "memory.find" | "memory.open" | "memory.source" | "memory.save"
+        | "memory.write" | "memory.reflect" | "memory.delete" => &[
             OwnerChat,
             PrivateTopic,
             PublicTopic,
