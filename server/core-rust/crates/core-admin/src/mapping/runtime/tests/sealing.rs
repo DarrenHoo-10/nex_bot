@@ -113,7 +113,7 @@ async fn rebuild_then_privacy_then_fingerprints_must_all_pass_before_sealing() {
             .run(&db.import, &files, |r| {
                 if let Some(sessions) = &r.sessions {
                     assert_eq!(r.verified_tables, verified);
-                    assert_eq!(sessions.events, 3);
+                    assert_eq!(sessions.events, 4);
                     assert_eq!(r.inserted, 0);
                     assert!(r.domains["D08"].written_rows > 0);
                     return false;
@@ -122,7 +122,9 @@ async fn rebuild_then_privacy_then_fingerprints_must_all_pass_before_sealing() {
             })
             .await;
         assert!(matches!(paused, Err(Error::Interrupted)));
-        let loading = (batch, "loading".to_owned(), 3);
+        // The empty runtime projection is rebuilt from a root and all three
+        // visible D07 messages. Their order must survive every resume.
+        let loading = (batch, "loading".to_owned(), 4);
         assert_eq!(batch_state(&db).await, loading);
 
         let invalid = cipher.encrypt(r#"[{"id":"missing","plan":{}}]"#).unwrap();
@@ -158,9 +160,17 @@ async fn rebuild_then_privacy_then_fingerprints_must_all_pass_before_sealing() {
         assert!(done.sealed);
         assert_eq!(
             (done.batch, done.inserted, done.sessions.unwrap().events),
-            (batch, 0, 3)
+            (batch, 0, 4)
         );
-        assert_eq!(batch_state(&db).await, (batch, "sealed".into(), 3));
+        assert_eq!(batch_state(&db).await, (batch, "sealed".into(), 4));
+        let ids = sqlx::query_scalar::<_, String>(
+            "SELECT event_id FROM app.session_event WHERE wid=$1 ORDER BY seq",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(ids, ["root:r", "x", "z", "a"]);
     })
     .await;
 }
