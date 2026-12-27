@@ -311,6 +311,48 @@ pub fn client_builder_for_proxy(proxy_url: &Url) -> Result<ClientBuilder> {
     Ok(direct_client_builder().proxy(proxy))
 }
 
+/// Resolves the HTTP proxy URL for a gRPC target `(host, port)` following
+/// gRPC + Node env rules: loopback and `no_grpc_proxy`/`NO_PROXY` hosts stay
+/// direct; otherwise checks `grpc_proxy` -> `HTTPS_PROXY` -> `HTTP_PROXY`.
+pub fn resolve_grpc_proxy(
+    grpc_proxy: Option<&str>,
+    https_proxy: Option<&str>,
+    http_proxy: Option<&str>,
+    no_grpc_proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    host: &str,
+    port: u16,
+) -> Option<Url> {
+    if is_loopback_host(host) {
+        return None;
+    }
+    if NoProxy::parse(no_grpc_proxy).matches(host, Some(port))
+        || NoProxy::parse(no_proxy).matches(host, Some(port))
+    {
+        return None;
+    }
+    parse_proxy_url(grpc_proxy)
+        .or_else(|| parse_proxy_url(https_proxy))
+        .or_else(|| parse_proxy_url(http_proxy))
+}
+
+pub fn grpc_proxy_from_env(host: &str, port: u16) -> Option<Url> {
+    let grpc = env_pair("grpc_proxy", "GRPC_PROXY");
+    let https = env_pair("HTTPS_PROXY", "https_proxy");
+    let http = env_pair("HTTP_PROXY", "http_proxy");
+    let no_grpc = env_pair("no_grpc_proxy", "NO_GRPC_PROXY");
+    let no_proxy = env_pair("NO_PROXY", "no_proxy");
+    resolve_grpc_proxy(
+        grpc.as_deref(),
+        https.as_deref(),
+        http.as_deref(),
+        no_grpc.as_deref(),
+        no_proxy.as_deref(),
+        host,
+        port,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +528,74 @@ mod tests {
 
         proxy_task.await.unwrap();
         direct_task.await.unwrap();
+    }
+
+    #[test]
+    fn grpc_proxy_resolution_respects_priority_no_proxy_and_loopback() {
+        assert_eq!(
+            resolve_grpc_proxy(
+                Some("http://127.0.0.1:12002"),
+                Some("http://127.0.0.1:12001"),
+                Some("http://127.0.0.1:12000"),
+                None,
+                Some(".aliyuncs.com"),
+                "us-speech.googleapis.com",
+                443,
+            )
+            .map(|u| u.to_string()),
+            Some("http://127.0.0.1:12002/".to_owned())
+        );
+        // Falls back to HTTPS_PROXY when grpc_proxy is unset.
+        assert_eq!(
+            resolve_grpc_proxy(
+                None,
+                Some("http://127.0.0.1:12001"),
+                None,
+                None,
+                None,
+                "us-speech.googleapis.com",
+                443,
+            )
+            .map(|u| u.to_string()),
+            Some("http://127.0.0.1:12001/".to_owned())
+        );
+        // Bypassed by either no_grpc_proxy or NO_PROXY.
+        assert!(
+            resolve_grpc_proxy(
+                Some("http://127.0.0.1:12002"),
+                None,
+                None,
+                Some(".googleapis.com"),
+                None,
+                "us-speech.googleapis.com",
+                443,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_grpc_proxy(
+                Some("http://127.0.0.1:12002"),
+                None,
+                None,
+                None,
+                Some("us-speech.googleapis.com:443"),
+                "us-speech.googleapis.com",
+                443,
+            )
+            .is_none()
+        );
+        // Loopback is always direct.
+        assert!(
+            resolve_grpc_proxy(
+                Some("http://127.0.0.1:12002"),
+                None,
+                None,
+                None,
+                None,
+                "127.0.0.1",
+                443,
+            )
+            .is_none()
+        );
     }
 }
