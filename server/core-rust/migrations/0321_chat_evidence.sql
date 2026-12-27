@@ -1,4 +1,4 @@
-CREATE INDEX chat_legacy_task ON app.message(wid,task_id) WHERE conversation_id IS NULL;
+CREATE INDEX chat_legacy_message_task ON app.message(wid,task_id) WHERE conversation_id IS NULL;
 CREATE INDEX chat_legacy_bot ON app.message(wid,bot_id) WHERE conversation_id IS NULL AND task_id IS NULL;
 -- Probe the fixed-size key, then compare the full text. Notices can be
 -- considerably larger than the maximum btree entry.
