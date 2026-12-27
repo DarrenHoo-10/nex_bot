@@ -132,21 +132,23 @@ impl WorkspaceProbe {
             .unwrap();
             if external {
                 let (salt, uri) = env.nonce.split_once('.').unwrap();
-                let digest = core_domain::legacy_digest::hash("fixture-ext");
+                let digest = core_domain::legacy_digest::hash("nbext_fixture");
                 env.nonce = format!("{salt}~ext~{digest}~1.{uri}");
             }
             let (raw, signature) = self.key.sign(&env).unwrap().encode();
-            let response = client
+            let request = client
                 .request(
                     method.parse().unwrap(),
                     format!("http://{}{path}", self.endpoint),
                 )
                 .header(ENVELOPE, raw)
-                .header(SIGNATURE, signature)
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
+                .header(SIGNATURE, signature);
+            let request = if external {
+                request.bearer_auth("nbext_fixture")
+            } else {
+                request
+            };
+            let response = request.json(&json!({})).send().await.unwrap();
             let status = response.status().as_u16();
             let value: Value = response.json().await.unwrap();
             if route == path {
@@ -157,9 +159,10 @@ impl WorkspaceProbe {
             } else {
                 eprintln!("WORKSPACE {method} {path} {status}");
                 if external {
-                    assert_eq!(status, 503);
-                    assert_eq!(value["code"], "domain_unavailable");
-                    assert!(value["error"].as_str().unwrap().contains("D22"));
+                    assert_eq!(status, expected_external(path));
+                    if status == 503 {
+                        assert_eq!(value["code"], "domain_unavailable");
+                    }
                 } else {
                     assert_eq!(status, 400);
                     assert_eq!(value["error"], "附件不存在或不可访问");
@@ -224,8 +227,6 @@ impl Programs {
             pair.compare("GET", path, owner, 200).await;
         }
         for (method, path) in [
-            ("GET", "/api/cli-agents"),
-            ("POST", "/api/cli-agents/hide"),
             ("POST", "/api/cli-agents/teams/run1/pause"),
             ("POST", "/api/cli-agents/teams/run1/resume"),
             ("POST", "/api/cli-agents/teams/run1/cancel"),
@@ -233,11 +234,21 @@ impl Programs {
             ("POST", "/api/cli-agents/teams/run1/workers/worker1/retry"),
             ("GET", "/api/memory/items"),
             ("GET", "/api/memory/library/book"),
-            ("GET", "/api/jobs/detail"),
-            ("GET", "/api/routines/occurrence"),
         ] {
-            pair.compare(method, path, owner, 503).await;
+            let expected = if path.starts_with("/api/cli-agents/teams/") {
+                // Node checks the retry request id first. D23 checks that the run exists first.
+                404
+            } else {
+                503
+            };
+            pair.compare(method, path, owner, expected).await;
         }
+        pair.compare("GET", "/api/cli-agents", owner, 200).await;
+        pair.compare("POST", "/api/cli-agents/hide", owner, 400)
+            .await;
+        pair.compare("GET", "/api/jobs/detail", owner, 400).await;
+        pair.compare("GET", "/api/routines/occurrence", owner, 400)
+            .await;
         pair.compare("GET", "/api/cli-agents/supervision", owner, 200)
             .await;
         pair.compare("PUT", "/api/cli-agents/supervision", owner, 400)
@@ -249,8 +260,8 @@ impl Programs {
         pair.compare("GET", "/api/finance/models", owner, 404).await;
         pair.compare("GET", "/api/wecom", owner, 200).await;
         // Use a paired, local-only Bot on the old server. The G fixture has
-        // a matching resource grant. D22 itself is not installed on W yet.
-        let ext = (peer.external.as_str(), "fixture-ext");
+        // a matching resource grant and W checks the live external bot digest.
+        let ext = (peer.external.as_str(), "nbext_fixture");
         let mut count = 0;
         for (method, path) in workspace::workspace_routes() {
             if method != "GET" || !path.starts_with("/api/ext/v1/") || path == "/api/ext/v1/signal"
@@ -261,7 +272,8 @@ impl Programs {
             for field in ["{id}", "{book}", "{page}", "{file}"] {
                 concrete = concrete.replace(field, "fixture");
             }
-            pair.compare("GET", &concrete, ext, 503).await;
+            pair.compare("GET", &concrete, ext, expected_external(&concrete))
+                .await;
             count += 1;
         }
         assert!(count >= 20);
@@ -269,7 +281,7 @@ impl Programs {
             "/api/ext/v1/cli/sessions/start",
             "/api/ext/v1/secrets/request",
         ] {
-            pair.compare("POST", path, ext, 503).await;
+            pair.compare("POST", path, ext, 400).await;
         }
         // Require G and W to agree on the parameter template. Also exercise
         // the W listener independently with the expected and wrong templates.
@@ -318,7 +330,8 @@ impl Programs {
             assert_eq!(new_public.0, 401);
             assert_eq!(old_public.0, 401);
             if path.starts_with("/api/ext/") {
-                assert_eq!(new, (503, true), "{method} {path}");
+                let code = expected_external(path);
+                assert_eq!(new, (code, code == 503), "{method} {path}");
             } else {
                 assert_eq!((old.0, new.0), (400, 400), "{method} {path}");
             }
@@ -332,5 +345,24 @@ impl Programs {
             "status discrepancies: {:?}",
             pair.failures
         );
+    }
+}
+
+fn expected_external(path: &str) -> u16 {
+    let path = path.strip_prefix("/api/ext/v1/").unwrap();
+    match path {
+        // D13 gives non-members the same denial for missing and inaccessible rooms.
+        p if p.starts_with("groups/") => 403,
+        p if p.starts_with("memory") || p.starts_with("kb/") => 503,
+        "devices" | "bots" | "groups" | "inbox" | "me" | "todos" | "cli/sessions" | "secrets" => {
+            200
+        }
+        p if p.starts_with("attachments/")
+            || p.starts_with("todos/")
+            || p.starts_with("secrets/") =>
+        {
+            400
+        }
+        _ => 404,
     }
 }

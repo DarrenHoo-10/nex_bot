@@ -294,8 +294,7 @@ impl Pair<'_> {
         )
         .await;
 
-        // A valid create reaches D06. D07/D08 are required in the same
-        // transaction. A late refusal must roll the new bot back.
+        // The bot, inbox and audit record must commit together.
         let input = json!({"name":"Compose bot","instructions":"Offline"});
         let ((old, a), (new, b)) = tokio::join!(
             request(
@@ -309,17 +308,15 @@ impl Pair<'_> {
             request(&self.client, self.rust, user.1, "POST", "/api/bots", &input)
         );
         eprintln!("DOMAIN POST /api/bots {old} {new}");
-        assert_eq!((old, new), (200, 503));
-        assert!(a["id"].is_string());
-        assert_eq!(b["code"], "domain_unavailable");
-        assert!(b["error"].as_str().unwrap().contains("D07"));
+        assert_eq!((old, new), (200, 200));
+        assert!(a["id"].is_string() && b["id"].is_string());
         let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM app.bots WHERE wid=$1 AND name='Compose bot'")
+            sqlx::query_scalar("SELECT count(*) FROM app.bots b JOIN app.inbox i ON (i.wid,i.bot_id)=(b.wid,b.id) WHERE b.wid=$1 AND b.name='Compose bot'")
                 .bind(wid)
                 .fetch_one(&db.admin)
                 .await
                 .unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(count, 1);
     }
 }
 
@@ -471,10 +468,9 @@ impl Pair<'_> {
             )
         );
         eprintln!("DOMAIN POST /api/cli-agents/worktrees {old} {new}");
-        assert_eq!((old, new), (200, 503));
+        assert_eq!((old, new), (200, 200));
         assert_eq!(a["worktree"]["name"], "offline");
-        assert_eq!(b["code"], "domain_unavailable");
-        assert!(b["error"].as_str().unwrap().contains("D08"));
+        assert_eq!(b["worktree"]["name"], a["worktree"]["name"]);
     }
 }
 
