@@ -3,7 +3,7 @@
 //! any database transaction via `domains::finance::test_connector`.
 use super::*;
 use core_domain::domains::{
-    connectors::{Delivery, owner as connector_owner},
+    connectors::{Client, Config, Delivery, owner as connector_owner},
     finance,
     identity::Pending,
     routines,
@@ -12,7 +12,7 @@ use core_store::{
     ReadTx,
     domains::{
         conversations::Publication,
-        identity::ConnectorEvents,
+        identity::{ConnectorEvents, ConnectorLinks},
         runtime::bridge::{Admission, Workspace},
     },
     postgres::PgWrite,
@@ -31,6 +31,72 @@ pub(super) fn dependencies(state: &http::AppState) -> Result<Dependencies> {
         state: state.clone(),
         workspace,
     })
+}
+
+fn config_from(origin: String, mut env: impl FnMut(&str) -> Option<String>) -> Result<Config> {
+    let mut read = |name: &str| {
+        env(name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let google = match (
+        read("NEX_GOOGLE_CLIENT_ID"),
+        read("NEX_GOOGLE_CLIENT_SECRET"),
+        read("NEX_GOOGLE_REDIRECT_URI"),
+    ) {
+        (None, None, None) => None,
+        (Some(id), Some(secret), Some(redirect)) => Some(Client {
+            id,
+            secret,
+            redirect: Some(redirect),
+        }),
+        _ => {
+            eprintln!(
+                "D17 Google OAuth requires NEX_GOOGLE_CLIENT_ID, NEX_GOOGLE_CLIENT_SECRET and NEX_GOOGLE_REDIRECT_URI"
+            );
+            return Err(CoreError::MissingService);
+        }
+    };
+    let github = match (
+        read("NEX_GITHUB_CLIENT_ID"),
+        read("NEX_GITHUB_CLIENT_SECRET"),
+    ) {
+        (None, None) => None,
+        (Some(id), Some(secret)) => Some(Client {
+            id,
+            secret,
+            redirect: None,
+        }),
+        _ => {
+            eprintln!(
+                "D17 GitHub OAuth requires both NEX_GITHUB_CLIENT_ID and NEX_GITHUB_CLIENT_SECRET"
+            );
+            return Err(CoreError::MissingService);
+        }
+    };
+    Ok(Config {
+        origin,
+        google,
+        github,
+        allow_private: false,
+    })
+}
+
+pub(super) fn config(origin: String) -> Result<Config> {
+    config_from(origin, |name| std::env::var(name).ok())
+}
+
+pub(super) fn install(
+    state: http::AppState,
+    origin: String,
+    auth: Arc<WorkspaceAuth>,
+) -> Result<http::AppState> {
+    let cfg = config(origin)?;
+    let links = ConnectorLinks {
+        events: dependencies(&state)?,
+        auth,
+    };
+    Ok(state.with_service(domains::connectors::Connectors::new(cfg, Box::new(links))))
 }
 
 impl ConnectorEvents for Dependencies {
@@ -377,5 +443,40 @@ mod tests {
             ));
         })
         .await
+    }
+
+    #[test]
+    fn oauth_config_accepts_empty_or_complete_and_fails_closed_on_partial() {
+        let empty = config_from("https://example.invalid".into(), |_| None).unwrap();
+        assert!(empty.google.is_none());
+        assert!(empty.github.is_none());
+        assert!(!empty.allow_private);
+
+        let full = config_from("https://example.invalid".into(), |k| {
+            Some(
+                match k {
+                    "NEX_GOOGLE_CLIENT_ID" => "gid",
+                    "NEX_GOOGLE_CLIENT_SECRET" => "gsec",
+                    "NEX_GOOGLE_REDIRECT_URI" => "https://example.invalid/cb",
+                    "NEX_GITHUB_CLIENT_ID" => "ghid",
+                    "NEX_GITHUB_CLIENT_SECRET" => "ghsec",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(full.google.as_ref().unwrap().id, "gid");
+        assert_eq!(full.github.as_ref().unwrap().id, "ghid");
+
+        let partial_google = config_from("https://example.invalid".into(), |k| {
+            (k == "NEX_GOOGLE_CLIENT_ID").then(|| "only-id".into())
+        });
+        assert!(matches!(partial_google, Err(CoreError::MissingService)));
+
+        let partial_github = config_from("https://example.invalid".into(), |k| {
+            (k == "NEX_GITHUB_CLIENT_SECRET").then(|| "only-sec".into())
+        });
+        assert!(matches!(partial_github, Err(CoreError::MissingService)));
     }
 }

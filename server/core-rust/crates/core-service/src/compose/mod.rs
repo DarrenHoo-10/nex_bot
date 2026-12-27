@@ -18,6 +18,7 @@ mod external;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
+mod vault;
 mod wecom;
 use crate::{
     domains::{
@@ -65,7 +66,7 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 17] {
+const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 19] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -81,6 +82,8 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 17] {
         domains::runtime::JOBS,
         domains::jobs::JOBS,
         domains::routines::JOBS,
+        domains::vault::JOBS,
+        domains::connectors::JOBS,
         domains::external_bots::JOBS,
         domains::teams::JOBS,
         domains::feishu::JOBS,
@@ -224,8 +227,6 @@ fn unavailable() -> http::UnavailableRoutes {
     let mut map = HashMap::new();
     for (routes, why) in [
         (approvals::ROUTES, "D09 approvals / D08 runtime"),
-        (vault::ROUTES, "D16 vault"),
-        (connectors::ROUTES, "D17 connectors"),
         (finance::ROUTES, "D21 finance / Stock"),
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
         (cli_sessions::ROUTES, "D25 cli_sessions / D04 delivery"),
@@ -502,6 +503,8 @@ async fn compose(
         .with_unavailable(unavailable);
     let state = channels::install(state, auth.clone(), channel_keys, shared_feishu, stock)
         .inspect_err(|_| eprintln!("W missing or invalid D19/D21 dependencies"))?;
+    let state = vault::install(state, auth.clone())?;
+    let state = connectors::install(state, origin.clone(), auth.clone())?;
     let state = bridge::install(state, job.clone(), auth.clone())?;
     let state = external::install(state, origin)?;
     // D27 is deliberately not in candidate M. D26 must never fall back

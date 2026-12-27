@@ -62,6 +62,16 @@ impl<M: Send> PgTx<M> {
             AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>$2 AND u.status='active' AND m.status='active'")
             .bind(id).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)
     }
+    pub async fn client_session_name(&mut self, id: &str) -> Result<Option<String>> {
+        let name: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT nullif(btrim(name), '') FROM app.client_sessions WHERE wid=app.current_wid() AND session_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(name.flatten())
+    }
     pub async fn verified_login(
         &mut self,
         local_node: bool,

@@ -52,6 +52,7 @@ pub(super) fn install(
         });
     let mut router = dcp::Router::new(Arc::new(hub), Default::default());
     domains::library::register_commands(&state, &mut router)?;
+    super::vault::register_commands(&state, &mut router)?;
     Ok(state.with_service(router))
 }
 
