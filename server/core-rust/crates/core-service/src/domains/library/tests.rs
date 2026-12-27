@@ -129,6 +129,7 @@ struct IndexFixture {
     locked_members: Option<Vec<(String, i64)>>,
     require_read_search: bool,
     compose_bot: Option<String>,
+    catalog_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default, Clone)]
@@ -159,6 +160,13 @@ impl Policy for Memory {
 impl<T: Send> Sources<T> for Memory {
     fn catalog<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot> {
         Box::pin(async move {
+            if std::any::type_name::<T>() == std::any::type_name::<PgWrite>() {
+                self.6
+                    .lock()
+                    .unwrap()
+                    .catalog_writes
+                    .fetch_add(1, Ordering::SeqCst);
+            }
             let mut s = self.snapshot(tx).await?;
             for d in &mut s.documents {
                 d.page.content = String::new();
@@ -814,6 +822,7 @@ async fn library_owner_http_and_conflicting_edits() {
 
 #[derive(Default, Clone)]
 struct Model {
+    ten_folders: bool,
     saved: Arc<std::sync::Mutex<String>>,
     loose: bool,
     offline: Arc<std::sync::atomic::AtomicBool>,
@@ -927,6 +936,9 @@ impl work::Organizer<PgWrite> for Model {
         _: i64,
     ) -> Reply<'a, Vec<(String, String)>> {
         let mut folders = vec![("repo".into(), "b".into())];
+        if self.ten_folders {
+            folders = (0..10).map(|i| (format!("new-{i}"), "b".into())).collect();
+        }
         if self.second.load(Ordering::SeqCst) {
             folders.push(("z-other".into(), "b".into()));
         }
@@ -937,6 +949,18 @@ impl work::Organizer<PgWrite> for Model {
         _: &'a mut PgWrite,
         c: &'a work::Cursor,
     ) -> Reply<'a, Option<work::Batch>> {
+        self.batch(c)
+    }
+    fn read_turns<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        c: &'a work::Cursor,
+    ) -> Reply<'a, Option<work::Batch>> {
+        self.batch(c)
+    }
+}
+impl Model {
+    fn batch<'a>(&'a self, c: &'a work::Cursor) -> Reply<'a, Option<work::Batch>> {
         Box::pin(async move {
             let mut turns = vec![
                 json!({"turnId":"t","ref":"cli:d:e:s:t","at":123,"speaker":"user","prompt":"采用试验数据"}),
@@ -1536,6 +1560,9 @@ async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
 
 pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
     let m = Memory::default();
+    if mode == "busy" {
+        m.3.store(true, Ordering::SeqCst);
+    }
     if mode == "chapter" {
         m.6.lock().unwrap().materials =
             reconciliation_tests::topics().into_iter().take(1).collect();
@@ -1565,5 +1592,27 @@ pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
             publisher: Box::new(m),
         },
         Workers(Box::new(Model::default())),
+    )
+}
+
+pub(crate) async fn large_organizer_fixture(
+    db: &core_store::postgres::fixture::Database,
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+) -> (Services, Workers, Arc<std::sync::atomic::AtomicUsize>) {
+    let m = Memory::default();
+    batch_tests::seed_projects(db, store, ctx, fence, &m).await;
+    let counter = m.6.lock().unwrap().catalog_writes.clone();
+    let (mut svc, _) = organizer_fixture("matter");
+    svc.memory = Box::new(m.clone());
+    svc.reader = Box::new(m);
+    (
+        svc,
+        Workers(Box::new(Model {
+            ten_folders: true,
+            ..Default::default()
+        })),
+        counter,
     )
 }

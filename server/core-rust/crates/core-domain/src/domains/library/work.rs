@@ -158,7 +158,7 @@ pub fn organizer_source(
         version,
     }
 }
-pub trait Organizer<T>: Send + Sync {
+pub trait Organizer<T: crate::domains::external_bots::organizer::Writer>: Send + Sync {
     /// The adapter only queues work. Independent external lanes may have
     /// outstanding requests at the same time. The model lane stays serial.
     fn organized(&self, lane: &str) -> bool;
@@ -177,6 +177,13 @@ pub trait Organizer<T>: Send + Sync {
     /// D25 supplies visible, sanitized turns ordered by (at, turnId). The
     /// retry upper bound is inclusive. A batch must address a single project.
     fn turns<'a>(&'a self, tx: &'a mut T, cursor: &'a Cursor) -> Reply<'a, Option<Batch>>;
+    /// The same bounded, authorized D25 lookup when resolving a task before
+    /// entering the D22 write transaction. Do not fetch via another writer.
+    fn read_turns<'a>(
+        &'a self,
+        tx: &'a mut T::Reader,
+        cursor: &'a Cursor,
+    ) -> Reply<'a, Option<Batch>>;
     /// Scan D25's active folders in key order. Each tuple is (folder, bot).
     fn folders<'a>(
         &'a self,

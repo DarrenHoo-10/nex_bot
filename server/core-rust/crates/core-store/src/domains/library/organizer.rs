@@ -40,6 +40,11 @@ impl PgWrite {
         });
         Ok(())
     }
+}
+
+impl<M: Send> PgTx<M> {
+    /// On the write side lock_workflow must already be held. The read phase
+    /// is advisory and may never be used on its own to release source text.
     pub async fn library_attempt(
         &mut self,
         bot: &str,
@@ -47,7 +52,6 @@ impl PgWrite {
         version: i64,
         digest: Option<&str>,
     ) -> Result<Option<(LibraryAttempt, Flight)>> {
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let row:Option<(String,Value,Value,String)>=sqlx::query_as(
             "WITH attempts AS (
@@ -110,6 +114,12 @@ impl PgWrite {
         };
         Ok(Some((kind, f)))
     }
+    pub async fn library_review_input(&mut self, id: &str, ticket: Uuid) -> Result<String> {
+        sqlx::query_scalar("SELECT review_cipher FROM app.library_drafts WHERE wid=$1 AND chapter_id=$2 AND ticket=$3")
+            .bind(self.context().wid()).bind(id).bind(ticket).fetch_one(self.connection()).await.map_err(db_error)
+    }
+}
+impl PgWrite {
     pub async fn library_review_candidate(
         &mut self,
         chapter: &str,

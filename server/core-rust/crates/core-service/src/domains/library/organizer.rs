@@ -110,6 +110,13 @@ impl<F: Fn(&str) -> Option<String> + Send + Sync> Organizer<PgWrite> for Bound<F
     fn turns<'a>(&'a self, tx: &'a mut PgWrite, c: &'a Cursor) -> Reply<'a, Option<Batch>> {
         self.owner.0.turns(tx, c)
     }
+    fn read_turns<'a>(
+        &'a self,
+        tx: &'a mut super::PgRead,
+        c: &'a Cursor,
+    ) -> Reply<'a, Option<Batch>> {
+        self.owner.0.read_turns(tx, c)
+    }
     fn folders<'a>(
         &'a self,
         tx: &'a mut PgWrite,

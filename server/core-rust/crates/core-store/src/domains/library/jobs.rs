@@ -316,6 +316,39 @@ impl PgWrite {
             .await
             .map(|(_, book)| book)
     }
+    /// A rejected D22 item rolls back to its savepoint. Restore only the
+    /// affected in-memory books before validating the next item in the task.
+    pub async fn library_accept_edits(
+        &mut self,
+        mem: &dyn MemoryWrite<Self>,
+        inv: &mut Inventory,
+        edits: &[MatterEdit],
+        at: i64,
+    ) -> Result<Vec<PageOutcome>> {
+        let keys = edits
+            .iter()
+            .take(WRITE_BATCH)
+            .map(|e| e.key.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let before = inv
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.project_key.as_deref().is_some_and(|k| keys.contains(k)))
+            .map(|(i, b)| (i, b.clone()))
+            .collect::<Vec<_>>();
+        let length = inv.books.len();
+        let unloaded = inv.unloaded_projects.clone();
+        let outcomes = self.library_apply_edits(mem, inv, edits, at).await?;
+        if outcomes.contains(&PageOutcome::Rejected) {
+            inv.books.truncate(length);
+            for (i, b) in before {
+                inv.books[i] = b;
+            }
+            inv.unloaded_projects = unloaded;
+        }
+        Ok(outcomes)
+    }
     pub async fn library_apply_edits(
         &mut self,
         mem: &dyn MemoryWrite<Self>,

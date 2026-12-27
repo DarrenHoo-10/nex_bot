@@ -78,6 +78,13 @@ impl work::Organizer<PgWrite> for Fake {
     ) -> Pending<'a, Option<work::Batch>> {
         unreachable!()
     }
+    fn read_turns<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a work::Cursor,
+    ) -> Pending<'a, Option<work::Batch>> {
+        unreachable!()
+    }
     fn folders<'a>(
         &'a self,
         _: &'a mut PgWrite,
@@ -228,6 +235,9 @@ async fn actual_library_material_apply_review_and_replay() {
         "forgotten",
         "before-read",
         "mid-write",
+        "busy",
+        "large",
+        "between",
         "fallback",
     ] {
         isolated(move |db|async move{
@@ -249,7 +259,12 @@ async fn actual_library_material_apply_review_and_replay() {
                     SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['a','b']) k;
                     INSERT INTO app.matter_pages SELECT wid,id,id,'[]','',false,1,'[]','[]',1,'{}',1 FROM app.kb_books").await;
             }
-            let (services,workers)=library::tests::organizer_fixture(mode);
+            let (services,workers,counter)=if mode=="large" {
+                library::tests::large_organizer_fixture(&db,&store,&ctx,&fence).await
+            } else {
+                let (s,w)=library::tests::organizer_fixture(mode);
+                (s,w,Default::default())
+            };
             let state=AppState::new(CancellationToken::new(), Config {core_id:"fixture".into(),now:SystemTime::now},
                 store.clone(),Arc::new(Owner(db.wid,Principal::ExternalBot("b".into()))))
                 .with_service(VaultKey::from_root(&[9;32],None).unwrap()).with_service(services);
@@ -279,6 +294,38 @@ async fn actual_library_material_apply_review_and_replay() {
                 let inbox=http("GET","/api/ext/v1/inbox",Value::Null).await;
                 let chat=get_chat(&inbox);
                 let path=format!("/api/ext/v1/chats/task%3A{}/messages",&chat[5..]);
+                if mode=="large" || mode=="between" {
+                    let bot=context(db.wid,Principal::ExternalBot("b".into())).await;
+                    let ext=state.service::<External>().unwrap();
+                    let key=state.service::<VaultKey>().unwrap();
+                    let svc=ext.services(&key);
+                    let results=(1..=if mode=="large"{10}else{1}).map(|i| (i.to_string(),json!({"pages":[]}))).collect::<serde_json::Map<_,_>>();
+                    let r=Request{op:Op::SendChat,object:chat.into(),sub:String::new(),data:json!({"opKey":"one-submit","text":{"results":results}})};
+                    counter.store(0,Ordering::SeqCst);
+                    let view=store.read(&bot).await.unwrap().external_task_view(&svc,&token,&r).await.unwrap();
+                    if mode=="between" {
+                        db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await;
+                    }
+                    let began=std::time::Instant::now();
+                    let mut tx=store.write(&bot,&fence).await.unwrap();
+                    let Output::Json(value)=tx.external_task_chat(&svc,&token,&r,view).await.unwrap() else {panic!()};
+                    tx.commit().await.unwrap();
+                    let elapsed=began.elapsed();
+                    assert_eq!(value["done"],true,"{mode} {value}");
+                    assert_eq!(value,http("POST",&path,r.data).await);
+                    if mode=="large" {
+                        assert_eq!(counter.load(Ordering::SeqCst),1);
+                        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.organizer_requests WHERE status='accepted'").fetch_one(&db.admin).await.unwrap();
+                        assert_eq!(n,10);
+                        let completed:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_state WHERE project_key LIKE 'new-%' AND covered_turn='t' AND covered_until=123 AND inflight='{}'").fetch_one(&db.admin).await.unwrap();
+                        assert_eq!(completed,10);
+                        let unchanged:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages").fetch_one(&db.admin).await.unwrap();
+                        assert_eq!(unchanged,20_000);
+                        eprintln!("D22/D26 100x200 2048B ten accepted, writer={elapsed:?}, writer catalogs=1");
+                        assert!(elapsed<Duration::from_secs(2));
+                    }
+                    break;
+                }
                 if mode=="before-read" {
                     db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await;
                     let response=http("GET",&path,Value::Null).await;
@@ -297,6 +344,7 @@ async fn actual_library_material_apply_review_and_replay() {
                     assert!(bad["errors"][0].as_str().unwrap().contains("第 1 页"));
                 }
                 let answer=match mode {
+                    "busy"=>json!({"pages":[synthetic_page(1)]}),
                     "chapter" if round==0=>json!({"sections":[{"paragraphs":[{"text":"合成草稿","refs":[1,2]}]}]}),
                     "chapter"=>json!({"supported":true}),
                     "group"=>json!({"items":[{"id":"1","project":"target"},{"id":"2","project":"target"}]}),
@@ -319,7 +367,7 @@ async fn actual_library_material_apply_review_and_replay() {
                 }
             }
             let status:String=sqlx::query_scalar("SELECT status FROM app.organizer_requests ORDER BY serial DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
-            assert_eq!(status,match mode{"changed"|"forgotten"|"before-read"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
+            assert_eq!(status,match mode{"changed"|"forgotten"|"before-read"|"between"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
             if mode=="chapter"{
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_drafts WHERE ciphertext IS NOT NULL AND review_cipher=''").fetch_one(&db.admin).await.unwrap();
                 assert_eq!(n,1);
@@ -332,6 +380,10 @@ async fn actual_library_material_apply_review_and_replay() {
                     let placed:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key='target'").fetch_one(&db.admin).await.unwrap();
                     assert_eq!(placed,2,"the first slice must be part of the D22 submission");
                 }
+                if mode=="busy" {
+                    let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.matter_state WHERE (inflight->>'prepared')::boolean AND (inflight->>'confirmed_at')::bigint>0)").fetch_one(&db.admin).await.unwrap();
+                    assert!(pending,"the deferred edit and receipt must commit together");
+                }
                 if mode=="mid-write"{
                     let staged:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                     assert_eq!(staged,1);
@@ -341,7 +393,7 @@ async fn actual_library_material_apply_review_and_replay() {
                 }
                 run(job()).await.unwrap();
                 let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key IN ('repo','target')").fetch_one(&db.admin).await.unwrap();
-                assert_eq!(count,match mode{"matter"=>10,"mid-write"=>8,"group"=>2,"fallback"=>1,_=>0},"{mode}");
+                assert_eq!(count,match mode{"matter"=>10,"mid-write"=>8,"group"=>2,"fallback"|"busy"=>1,"large"=>200,_=>0},"{mode}");
                 let pending:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                 assert_eq!(pending,0,"{mode}");
             }

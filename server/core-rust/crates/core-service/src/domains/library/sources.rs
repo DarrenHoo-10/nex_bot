@@ -16,6 +16,88 @@ pub struct LibrarySources {
     svc: Arc<Services>,
     owner: Arc<Workers>,
     selected: Arc<Selection>,
+    // Constructed only for a single authenticated D22 call, never attached
+    // to the shared service or kept after the transaction.
+    plan: Option<tokio::sync::Mutex<Plan>>,
+}
+struct Plan {
+    wid: uuid::Uuid,
+    bot: String,
+    revision: (uuid::Uuid, i64),
+    projects: Option<Inventory>,
+    chapters: Option<(Snapshot, i64, HashMap<String, shelf::Chapter>)>,
+    items: HashMap<(String, i64), Resolved>,
+    checked: bool,
+}
+impl Plan {
+    async fn inventory(&mut self, tx: &mut PgRead, svc: &Services) -> Result<&mut Inventory> {
+        if self.projects.is_none() {
+            self.projects = Some(tx.library_projects(&*svc.reader).await?);
+        }
+        self.projects.as_mut().ok_or(CoreError::Internal)
+    }
+
+    // Run once after acquiring the workflow lock, before providing any
+    // material or saving any reply. Check the actual source rows separately
+    // for every attempt, including changes made by earlier siblings.
+    async fn check(&mut self, tx: &mut PgWrite, svc: &Services) -> Result<()> {
+        if self.checked {
+            return Ok(());
+        }
+        if self.wid != tx.context().wid() || self.revision != tx.library_job_revision().await? {
+            self.items.clear();
+        }
+        if self.items.is_empty() {
+            self.checked = true;
+            return Ok(());
+        }
+        let Some(live) = revoked(svc.memory.catalog(tx).await.map(Some))? else {
+            self.items.clear();
+            self.checked = true;
+            return Ok(());
+        };
+        let mut chapters = false;
+        if let Some((source, version, _)) = &self.chapters {
+            chapters =
+                worker::same_owner(source, &live) && tx.library_compose_current(*version).await?;
+        }
+        if let Some(inv) = self.projects.as_mut() {
+            let changed = tx.library_changed_projects(inv, &live).await?;
+            let same = worker::same_owner(&inv.source, &live);
+            let group = same
+                && changed.is_empty()
+                && inv.source.compose_bot == live.compose_bot
+                && inv.source.folder_targets == live.folder_targets
+                && inv.source.repositories == live.repositories;
+            let affected = inv
+                .books
+                .iter()
+                .filter(|b| b.project_key.as_ref().is_some_and(|k| changed.contains(k)))
+                .flat_map(|b| b.pages.iter().map(|p| p.id.as_str()))
+                .collect::<HashSet<_>>();
+            self.items.retain(|_, r| match &r.work {
+                Work::Chapter { .. } => chapters,
+                Work::Group { .. } => group,
+                Work::Matters { batch, .. } => {
+                    same && !changed.contains(&batch.project)
+                        && !r
+                            .flight
+                            .pages
+                            .iter()
+                            .any(|p| affected.contains(p.id.as_str()))
+                        && (!batch.project.is_empty()
+                            || (changed.is_empty() && inv.source.repositories == live.repositories))
+                }
+            });
+            inv.source.retired_pages = live.retired_pages;
+            inv.retired_loose.clear();
+            tx.library_retired_names(inv).await?;
+        } else if !chapters {
+            self.items.clear();
+        }
+        self.checked = true;
+        Ok(())
+    }
 }
 
 pub(super) async fn bind(
@@ -41,13 +123,11 @@ enum Work {
         review: String,
     },
     Matters {
-        inv: Box<Inventory>,
         cursor: Box<Cursor>,
         batch: Batch,
     },
     Group {
         allowed: HashSet<String>,
-        inv: Box<Inventory>,
         group: Box<regroup::Grouping>,
     },
 }
@@ -67,15 +147,16 @@ impl LibrarySources {
             svc,
             owner,
             selected: Arc::new(selected),
+            plan: None,
         }
     }
     pub fn workers(&self, external: Arc<crate::domains::external_bots::External>) -> Workers {
         let selection = self.selected.clone();
         Workers::bind_external(self.owner.clone(), external, move |lane| selection(lane))
     }
-    async fn attempt(
+    async fn attempt<M: Send>(
         &self,
-        tx: &mut PgWrite,
+        tx: &mut core_store::postgres::PgTx<M>,
         bot: &str,
         s: &Source,
         digest: Option<&str>,
@@ -103,7 +184,69 @@ impl LibrarySources {
         }
         Ok(Some((kind, f)))
     }
-    async fn resolve(&self, tx: &mut PgWrite, bot: &str, s: &Source) -> Result<Option<Resolved>> {
+    async fn validate(
+        &self,
+        tx: &mut PgWrite,
+        plan: &mut Plan,
+        bot: &str,
+        s: &Source,
+        digest: Option<&str>,
+    ) -> Result<bool> {
+        tx.lock_workflow().await?;
+        if plan.wid != tx.context().wid() || plan.bot != bot {
+            return Err(CoreError::Forbidden);
+        }
+        plan.check(tx, &self.svc).await?;
+        let Some(r) = plan.items.get(&(s.id.clone(), s.version)) else {
+            return Ok(false);
+        };
+        let Some((kind, f)) = self.attempt(tx, bot, s, digest).await? else {
+            return Ok(false);
+        };
+        if f.binding.as_ref().map(|b| &b.digest) != r.flight.binding.as_ref().map(|b| &b.digest) {
+            return Ok(false);
+        }
+        Ok(match (&r.work, kind) {
+            (Work::Matters { cursor, .. }, Attempt::Matters(c)) => {
+                cursor.key == c.key
+                    && cursor.covered == c.covered
+                    && cursor.failures == c.failures
+                    && f.end == r.flight.end
+                    && f.source_hash == r.flight.source_hash
+            }
+            (Work::Group { .. }, Attempt::Group) => {
+                f.range_key == r.flight.range_key && f.merge_books == r.flight.merge_books
+            }
+            (
+                Work::Chapter {
+                    chapter,
+                    ticket,
+                    failures,
+                    review,
+                },
+                Attempt::Chapter {
+                    chapter: id,
+                    ticket: t,
+                    failures: n,
+                    review: reviewing,
+                },
+            ) => {
+                id == chapter.id
+                    && t == *ticket
+                    && n == *failures
+                    && reviewing != review.is_empty()
+                    && (!reviewing || tx.library_review_input(&id, t).await? == *review)
+            }
+            _ => false,
+        })
+    }
+    async fn resolve(
+        &self,
+        tx: &mut PgRead,
+        plan: &mut Plan,
+        bot: &str,
+        s: &Source,
+    ) -> Result<Option<Resolved>> {
         let Some((kind, f)) = self.attempt(tx, bot, s, None).await? else {
             return Ok(None);
         };
@@ -116,25 +259,37 @@ impl LibrarySources {
                 failures,
                 review,
             } => {
-                let mut source = svc.memory.snapshot(tx).await?;
-                if !source.enabled || source.finance_session {
-                    return Ok(None);
+                if plan.chapters.is_none() {
+                    let mut source = svc.reader.snapshot(tx).await?;
+                    if !source.enabled || source.finance_session {
+                        return Ok(None);
+                    }
+                    source.documents.retain(|doc| {
+                        doc.book_id.is_none()
+                            && doc.page.source["generatedBy"] == "nexagent-decisions"
+                    });
+                    let inv = tx.library_inventory(source, &svc.cipher).await?;
+                    if !inv.compose {
+                        return Ok(None);
+                    }
+                    let chapters = inv
+                        .render(&*svc.memory)
+                        .chapters
+                        .into_iter()
+                        .filter(|c| eligible(c, &*svc.memory))
+                        .map(|c| (c.id.clone(), c))
+                        .collect();
+                    plan.chapters = Some((inv.source, inv.settings_version, chapters));
                 }
-                source.documents.retain(|doc| {
-                    doc.book_id.is_none() && doc.page.source["generatedBy"] == "nexagent-decisions"
-                });
-                let inv = tx.library_inventory(source, &svc.cipher).await?;
-                if !inv.compose {
-                    return Ok(None);
-                }
-                let Some(c) = inv.render(&*svc.memory).chapters.into_iter().find(|c| {
-                    c.id == chapter
-                        && eligible(c, &*svc.memory)
-                        && c.material["composeBot"] == bind.author
-                }) else {
+                let (_, settings_version, chapters) =
+                    plan.chapters.as_mut().ok_or(CoreError::Internal)?;
+                let Some(c) = chapters
+                    .remove(&chapter)
+                    .filter(|c| c.material["composeBot"] == bind.author)
+                else {
                     return Ok(None);
                 };
-                let (_, candidate) = tx.library_draft_flight(&chapter, ticket).await?;
+                let candidate = tx.library_review_input(&chapter, ticket).await?;
                 let mut data = worker::chapter_data(&c);
                 let purpose = if review {
                     data["draft"] = svc.cipher.decrypt_json(&candidate)?;
@@ -147,7 +302,7 @@ impl LibrarySources {
                 };
                 let stamp = json!([
                     ticket,
-                    inv.settings_version,
+                    *settings_version,
                     c.fingerprint,
                     c.material["version"],
                     c.material["settingsVersion"],
@@ -171,10 +326,15 @@ impl LibrarySources {
                 )
             }
             Attempt::Matters(cursor) => {
-                let Some(batch) = live_batch(tx, &self.owner, &cursor, &f).await? else {
+                let bounded = Cursor {
+                    retry: f.end.clone(),
+                    ..(*cursor).clone()
+                };
+                let input = self.owner.0.read_turns(tx, &bounded).await?;
+                let Some(batch) = checked_batch(input, &bounded, &f)? else {
                     return Ok(None);
                 };
-                let mut inv = tx.library_projects(&*svc.memory).await?;
+                let inv = plan.inventory(tx, svc).await?;
                 if !inv.source.enabled {
                     return Ok(None);
                 }
@@ -189,11 +349,11 @@ impl LibrarySources {
                     }
                     for i in 0..b.pages.len() {
                         if shown.contains(b.pages[i].id.as_str()) {
-                            tx.library_load_pages(&*svc.memory, b, i..i + 1).await?;
+                            tx.library_load_pages(&*svc.reader, b, i..i + 1).await?;
                         }
                     }
                 }
-                let Some(pages) = resolve_pages(&inv, &f) else {
+                let Some(pages) = resolve_pages(inv, &f) else {
                     return Ok(None);
                 };
                 let Some(related) = f
@@ -207,7 +367,7 @@ impl LibrarySources {
                 let names = batch
                     .project
                     .is_empty()
-                    .then(|| worker::project_names(&inv, svc));
+                    .then(|| worker::project_names(inv, svc));
                 let Some(data) = prompts::model_input(
                     &batch.turns,
                     &pages,
@@ -218,22 +378,14 @@ impl LibrarySources {
                 ) else {
                     return Ok(None);
                 };
-                (
-                    Work::Matters {
-                        inv: Box::new(inv),
-                        cursor,
-                        batch,
-                    },
-                    "nexagent-matters",
-                    data,
-                )
+                (Work::Matters { cursor, batch }, "nexagent-matters", data)
             }
             Attempt::Group => {
-                let inv = tx.library_projects(&*svc.memory).await?;
+                let inv = plan.inventory(tx, svc).await?;
                 if !inv.source.enabled || inv.source.compose_bot.as_ref() != Some(&bind.author) {
                     return Ok(None);
                 }
-                let Some(pages) = resolve_pages(&inv, &f) else {
+                let Some(pages) = resolve_pages(inv, &f) else {
                     return Ok(None);
                 };
                 let mut rows = vec![];
@@ -244,7 +396,7 @@ impl LibrarySources {
                     };
                     rows.push((p, project, r.loose));
                 }
-                let (data, counts_by_key, books) = regroup::group_prompt(&inv, svc, &rows);
+                let (data, counts_by_key, books) = regroup::group_prompt(inv, svc, &rows);
                 if books != f.merge_books {
                     return Ok(None);
                 }
@@ -255,17 +407,9 @@ impl LibrarySources {
                 let group = Box::new(regroup::Grouping {
                     counts_by_key,
                     merge_books: books,
-                    reserved: tx.library_reserved_pages().await?,
+                    reserved: HashSet::new(),
                 });
-                (
-                    Work::Group {
-                        allowed,
-                        inv: Box::new(inv),
-                        group,
-                    },
-                    "nexagent-matters",
-                    data,
-                )
+                (Work::Group { allowed, group }, "nexagent-matters", data)
             }
         };
         let material = Material {
@@ -284,11 +428,24 @@ impl LibrarySources {
 }
 
 fn resolve_pages<'a>(inv: &'a Inventory, f: &Flight) -> Option<Vec<&'a Page>> {
+    if f.pages.is_empty() {
+        return Some(Vec::new());
+    }
+    let wanted = f
+        .pages
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect::<HashSet<_>>();
     let index = inv
         .books
         .iter()
         .filter(|b| projects::visible(inv, b))
-        .flat_map(|b| b.pages.iter().map(move |p| (p.id.as_str(), (b, p))))
+        .flat_map(|b| {
+            b.pages
+                .iter()
+                .filter(|p| wanted.contains(p.id.as_str()))
+                .map(move |p| (p.id.as_str(), (b, p)))
+        })
         .collect::<HashMap<_, _>>();
     f.pages
         .iter()
@@ -309,15 +466,19 @@ async fn live_batch(
         retry: f.end.clone(),
         ..c.clone()
     };
-    let Some(mut batch) = w.0.turns(tx, &bounded).await? else {
+    checked_batch(w.0.turns(tx, &bounded).await?, &bounded, f)
+}
+
+fn checked_batch(input: Option<Batch>, bounded: &Cursor, f: &Flight) -> Result<Option<Batch>> {
+    let Some(mut batch) = input else {
         return Ok(None);
     };
     batch
         .turns
         .retain(|t| (shelf::number(&t["at"]), string(&t["turnId"])) <= (f.end.0, f.end.1.as_str()));
     if batch.turns.is_empty()
-        || batch.end(&bounded)? != f.end
-        || worker::source_hash(&c.bot, &batch) != f.source_hash
+        || batch.end(bounded)? != f.end
+        || worker::source_hash(&bounded.bot, &batch) != f.source_hash
     {
         return Ok(None);
     }
@@ -340,6 +501,36 @@ fn revoked<T>(v: Result<Option<T>>) -> Result<Option<T>> {
 }
 
 impl organizer::Sources<PgWrite> for LibrarySources {
+    fn prepare<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        bot: &'a str,
+        sources: &'a [Source],
+    ) -> Reply<'a, Option<Box<dyn organizer::Sources<PgWrite>>>> {
+        Box::pin(async move {
+            let mut plan = Plan {
+                wid: tx.context().wid(),
+                bot: bot.into(),
+                revision: tx.library_job_revision().await?,
+                projects: None,
+                chapters: None,
+                items: HashMap::new(),
+                checked: false,
+            };
+            for source in sources {
+                if let Some(item) = revoked(self.resolve(tx, &mut plan, bot, source).await)? {
+                    plan.items.insert((source.id.clone(), source.version), item);
+                }
+            }
+            let owner: Box<dyn organizer::Sources<PgWrite>> = Box::new(Self {
+                svc: self.svc.clone(),
+                owner: self.owner.clone(),
+                selected: self.selected.clone(),
+                plan: Some(tokio::sync::Mutex::new(plan)),
+            });
+            Ok(Some(owner))
+        })
+    }
     fn current<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -348,6 +539,11 @@ impl organizer::Sources<PgWrite> for LibrarySources {
         digest: &'a str,
     ) -> Reply<'a, bool> {
         Box::pin(async move {
+            if let Some(plan) = &self.plan {
+                let mut plan = plan.lock().await;
+                return self.validate(tx, &mut plan, bot, s, Some(digest)).await;
+            }
+            tx.lock_workflow().await?;
             let Some((kind, f)) = self.attempt(tx, bot, s, Some(digest)).await? else {
                 return Ok(false);
             };
@@ -384,7 +580,21 @@ impl organizer::Sources<PgWrite> for LibrarySources {
         bot: &'a str,
         s: &'a Source,
     ) -> Reply<'a, Option<Material>> {
-        Box::pin(async move { Ok(revoked(self.resolve(tx, bot, s).await)?.map(|r| r.material)) })
+        Box::pin(async move {
+            let mut plan = self
+                .plan
+                .as_ref()
+                .ok_or(CoreError::MissingService)?
+                .lock()
+                .await;
+            if !self.validate(tx, &mut plan, bot, s, None).await? {
+                return Ok(None);
+            }
+            Ok(plan
+                .items
+                .remove(&(s.id.clone(), s.version))
+                .map(|r| r.material))
+        })
     }
     fn apply<'a>(
         &'a self,
@@ -395,14 +605,23 @@ impl organizer::Sources<PgWrite> for LibrarySources {
     ) -> Reply<'a, Check> {
         Box::pin(async move {
             tx.library_lock().await?;
-            let Some(Resolved {
+            let mut view = self
+                .plan
+                .as_ref()
+                .ok_or(CoreError::MissingService)?
+                .lock()
+                .await;
+            if !self.validate(tx, &mut view, bot, s, None).await? {
+                return Ok(Check::Dropped);
+            }
+            let Resolved {
                 flight: mut f,
                 work,
                 ..
-            }) = revoked(self.resolve(tx, bot, s).await)?
-            else {
-                return Ok(Check::Dropped);
-            };
+            } = view
+                .items
+                .remove(&(s.id.clone(), s.version))
+                .ok_or(CoreError::Internal)?;
             let at = tx.library_action_time().await?;
             let svc = &self.svc;
             match work {
@@ -435,11 +654,9 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                             .await?;
                     }
                 }
-                Work::Group {
-                    allowed,
-                    mut inv,
-                    group,
-                } => {
+                Work::Group { allowed, mut group } => {
+                    let inv = view.projects.as_mut().ok_or(CoreError::Internal)?;
+                    group.reserved = tx.library_reserved_pages().await?;
                     let Some(plan) = Placement::compile(svc, &f, answer, &allowed) else {
                         return Ok(Check::Invalid(
                             "请核对 items 中的编号和项目名，项目组只能引用本次列出的项目",
@@ -451,15 +668,11 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                     f.confirm(at);
                     tx.library_save_flight(None, &f).await?;
                     if !tx.batch_full() {
-                        regroup::apply_plan(tx, svc, &mut inv, f, at, *group, plan.as_changes())
-                            .await?;
+                        regroup::apply_plan(tx, svc, inv, f, at, *group, plan.as_changes()).await?;
                     }
                 }
-                Work::Matters {
-                    mut inv,
-                    cursor,
-                    batch,
-                } => {
+                Work::Matters { cursor, batch } => {
+                    let inv = view.projects.as_mut().ok_or(CoreError::Internal)?;
                     let Some(pages) = answer["pages"].as_array() else {
                         return Ok(Check::Invalid("请将全部事项放在 pages 数组中"));
                     };
@@ -484,7 +697,7 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                             }
                         }
                     }
-                    let Some(current) = resolve_pages(&inv, &f) else {
+                    let Some(current) = resolve_pages(inv, &f) else {
                         return Ok(Check::Dropped);
                     };
                     let mut available = HashMap::new();
@@ -510,27 +723,33 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                             return Ok(bad_page(i));
                         }
                         if let Some(edit) =
-                            PgWrite::matter_edit(&inv, &*svc.memory, &batch, v, old, data)?
+                            PgWrite::matter_edit(inv, &*svc.memory, &batch, v, old, data)?
                         {
                             edits.push(edit)
                         }
                     }
                     let outcomes = tx
-                        .library_apply_edits(&*svc.memory, &mut inv, &edits, at)
+                        .library_accept_edits(&*svc.memory, inv, &edits, at)
                         .await?;
                     if let Some(i) = outcomes.iter().position(|o| *o == PageOutcome::Rejected) {
                         return Ok(bad_page(i));
                     }
-                    if outcomes.contains(&PageOutcome::Deferred) {
-                        return Err(CoreError::Busy);
-                    }
-                    if edits.len() == outcomes.len() {
+                    // A busy page is a local retry. Preserve the validated edit
+                    // alongside the ACK, even if the first attempt was blocked.
+                    let remaining = edits
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, edit)| {
+                            (outcomes.get(i) != Some(&PageOutcome::Applied)).then_some(edit)
+                        })
+                        .collect::<Vec<_>>();
+                    if remaining.is_empty() {
                         tx.library_progress(&cursor, f.end, at, false, None).await?;
                     } else {
                         let documents = f.pages.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
                         tx.library_stage_actions(
                             &f,
-                            &svc.cipher.encrypt_json(&edits[outcomes.len()..])?,
+                            &svc.cipher.encrypt_json(&remaining)?,
                             &documents,
                         )
                         .await?;

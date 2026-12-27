@@ -604,7 +604,7 @@ fn matters_next(again: bool) -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(if again { 5 } else { 30 }))
 }
 
-fn same_owner(plan: &Snapshot, live: &Snapshot) -> bool {
+pub(super) fn same_owner(plan: &Snapshot, live: &Snapshot) -> bool {
     live.workspace == plan.workspace
         && live.owner_user_id == plan.owner_user_id
         && live.enabled == plan.enabled
