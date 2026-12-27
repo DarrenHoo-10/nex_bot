@@ -324,6 +324,37 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
             panic!("pending")
         };
         tx.commit().await.expect("queue");
+        // A CLI wake may join a live D22 lease only after D04 has
+        // committed its own send intent for exactly that device.
+        let mut tx = store.write(&job, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let effect = tx
+            .device_intent("device.wake", "cli-start", "device")
+            .await
+            .unwrap();
+        assert!(matches!(
+            tx.bound_device_hold(&svc, effect.as_str(), "device").await,
+            Err(CoreError::StaleFence)
+        ));
+        let attempt = tx.device_claim(&effect).await.unwrap();
+        tx.sending(&attempt).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&job, &f).await.unwrap();
+        assert!(matches!(
+            tx.bound_device_hold(&svc, effect.as_str(), "busy-device")
+                .await,
+            Err(CoreError::StaleFence)
+        ));
+        let Response::Pending(joined) = tx
+            .bound_device_hold(&svc, effect.as_str(), "device")
+            .await
+            .unwrap()
+        else {
+            panic!("expected the existing hold")
+        };
+        assert_eq!(joined, ticket);
+        assert!(tx.bound_hold_result(&joined).await.unwrap().is_none());
+        tx.commit().await.unwrap();
         let mut tx = store.write(&job, &f).await.expect("dispatch");
         tx.lock_workflow().await.expect("lock");
         let a = tx.claim_due(WAKE, 1).await.expect("claim").remove(0);
@@ -338,6 +369,11 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
             tx.effect_state(&a.key).await.expect("outbox"),
             Some(crate::events::EffectState::Unknown)
         );
+        assert_eq!(
+            tx.bound_hold_result(&joined).await.unwrap().unwrap()["unknown"],
+            true
+        );
+        tx.finish(&attempt, Outcome::Unknown).await.unwrap();
         tx.commit().await.expect("timeout");
         let mut tx = store.write(&owner, &f).await.expect("owner");
         assert!(matches!(

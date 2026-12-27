@@ -61,7 +61,7 @@ pub struct Settings {
     pub vault: VaultKey,
 }
 pub struct Application {
-    pub state: http::AppState,
+    pub state: Arc<http::AppState>,
     pub router: axum::Router,
 }
 const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 18] {
@@ -86,7 +86,7 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 18] {
         domains::feishu::JOBS,
         domains::groups::JOBS,
         domains::cli_environment::JOBS,
-        domains::cli_sessions::JOBS.split_at(6).1.split_at(2).0,
+        domains::cli_sessions::JOBS.split_at(6).1,
         if finance { domains::finance::JOBS } else { &[] },
     ]
 }
@@ -156,7 +156,7 @@ impl GrantVerifier for JobGrant {
         Ok(v.grant(
             self.target,
             Principal::Job("workspace".into()),
-            Default::default(),
+            ["device.wake".to_owned()].into(),
             self.epoch,
             None,
         ))
@@ -267,7 +267,15 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.remove(&(Method::GET, path));
     }
-    map.remove(&(Method::POST, "/api/cli-agents/hide"));
+    for path in [
+        "/api/cli-agents/hide",
+        "/api/cli-agents/start",
+        "/api/cli-agents/send",
+        "/api/cli-agents/interrupt",
+        "/api/cli-agents/answer",
+    ] {
+        map.remove(&(Method::POST, path));
+    }
     map.remove(&(Method::POST, "/api/wecom/toggle"));
     // Only directory reads, limits, image selection and the operator
     // confirmation path are independent of D08 audit / D25 summaries.
@@ -477,8 +485,9 @@ async fn compose(
     let state = state.with_service(domains::teams::BotTeams(Box::new(teams::Inputs(
         ports.bridge(),
     ))));
-    let hub = cli::hub(&state, job.clone())?;
-    let mut gateway = devices::gateway(owner, links.clone(), collector);
+    let delivery = Arc::new(cli::Delivery::default());
+    let hub = cli::hub(&state, job.clone(), delivery.clone())?;
+    let mut gateway = devices::gateway(owner, links.clone(), collector, delivery.clone());
     gateway.ports.cli = Some(Arc::new(hub.clone()));
     sync.push = apple.map(|apple| {
         apple.install(
@@ -534,6 +543,8 @@ async fn compose(
     let router = http::router(&[&routes, &placeholders], state.clone()).merge(
         http::with_request_ids(bridge::router(state.clone(), job, bridge)),
     );
+    let state = Arc::new(state);
+    delivery.bind(&state)?;
     Ok(Application { state, router })
 }
 

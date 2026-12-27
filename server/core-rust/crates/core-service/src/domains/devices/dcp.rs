@@ -536,6 +536,10 @@ impl Socket {
         {
             let mut state = self.c.live.lock().map_err(|_| CoreError::Internal)?;
             state.cli = cli.is_some();
+            #[cfg(feature = "local-compose")]
+            {
+                state.cli_identity = cli.map(|_| (self.ctx.clone(), self.fence.clone()));
+            }
             state.phone_supported =
                 link.phone && hello.capabilities.iter().any(|c| c == "device.phone");
             state.preview = hello.preview;

@@ -357,3 +357,26 @@ impl PgWrite {
         Ok(json!({"id":id}))
     }
 }
+
+impl PgRead {
+    /// A retained CLI label must not become personal when the group disappears.
+    pub async fn cli_group_scope(
+        &mut self,
+        key: &str,
+    ) -> Result<core_domain::domains::cli_environment::calls::GroupScope> {
+        use core_domain::domains::cli_environment::calls::GroupScope;
+        let row: Option<(bool,bool)> = sqlx::query_as(
+            "SELECT g.id IS NULL OR g.archived<>0, EXISTS(
+             SELECT FROM app.group_members m JOIN app.external_bots b ON (b.wid,b.bot_id)=(m.wid,m.bot_id)
+             WHERE (m.wid,m.group_id)=(c.wid,c.group_id))
+             FROM app.group_cli_sessions c LEFT JOIN app.native_groups g ON (g.wid,g.id)=(c.wid,c.group_id)
+             WHERE c.wid=app.current_wid() AND c.session_key=$1"
+        ).bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
+        Ok(match row {
+            None => GroupScope::Personal,
+            Some((true, _)) => GroupScope::Deleted,
+            Some((false, true)) => GroupScope::External,
+            Some((false, false)) => GroupScope::Internal,
+        })
+    }
+}
