@@ -262,6 +262,12 @@ async fn workspace_push_client_verifies_global_binding_and_replacement() {
         b.version = Uuid::new_v4();
         f.auth.bind(&b, &call()).await.unwrap();
         assert!(!f.auth.current(&old, &call()).await.unwrap());
+        // A stale delivery check must not transfer ownership back. Verify
+        // directly through G rather than trusting the client's next reply.
+        let mut read = f.g.read().await.unwrap();
+        assert!(read.current_push_binding(&b).await.unwrap());
+        assert!(!read.current_push_binding(&old).await.unwrap());
+        drop(read);
         b.target = db.wid;
         assert_eq!(f.auth.bind(&b, &call()).await, Err(CoreError::Forbidden));
         assert_eq!(f.auth.current(&b, &call()).await, Err(CoreError::Forbidden));
@@ -269,6 +275,7 @@ async fn workspace_push_client_verifies_global_binding_and_replacement() {
         assert!(f.auth.current(&b, &call()).await.unwrap());
         let cancelled = call();
         cancelled.cancel.cancel();
+        assert_eq!(f.auth.current(&b, &cancelled).await, Err(CoreError::Busy));
         assert_eq!(f.auth.bind(&old, &cancelled).await, Err(CoreError::Busy));
         assert!(f.auth.current(&b, &call()).await.unwrap());
     })

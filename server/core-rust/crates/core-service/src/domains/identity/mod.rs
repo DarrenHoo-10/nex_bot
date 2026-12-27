@@ -24,7 +24,6 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 mod directory;
-mod services;
 pub use directory::{ChangeReceiver, RemoteDirectory};
 mod avatar;
 mod ports;
