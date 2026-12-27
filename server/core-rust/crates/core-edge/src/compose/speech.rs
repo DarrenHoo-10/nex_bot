@@ -130,12 +130,24 @@ impl Proxy for BackendSpeech {
                 .max_message_size(Some(FRAME_LIMIT));
             let (ws, _) = client_async_with_config(req, stream, Some(config))
                 .await
-                .map_err(|_| CoreError::Busy)?;
+                .map_err(handshake_error)?;
             call.check()?;
             Ok(Box::new(SpeechRelay(ws)) as Box<dyn Relay>)
         })
     }
 }
+fn handshake_error(error: tokio_tungstenite::tungstenite::Error) -> CoreError {
+    if let tokio_tungstenite::tungstenite::Error::Http(response) = error {
+        match response.status().as_u16() {
+            401 => return CoreError::Unauthorized,
+            403 => return CoreError::Forbidden,
+            429 => return CoreError::RateLimited,
+            _ => {}
+        }
+    }
+    CoreError::Busy
+}
+
 async fn send<S: futures_util::Sink<M> + Unpin, M>(to: &mut S, msg: M) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), to.send(msg))
         .await
@@ -184,6 +196,27 @@ impl Relay for SpeechRelay {
 mod tests {
     use super::*;
     use core_domain::domains::dictation::Permits;
+
+    #[test]
+    fn rejected_upgrade_preserves_access_and_quota_errors() {
+        for (status, expected) in [
+            (401, CoreError::Unauthorized),
+            (403, CoreError::Forbidden),
+            (429, CoreError::RateLimited),
+            (500, CoreError::Busy),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(None)
+                .unwrap();
+            assert_eq!(
+                handshake_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                    response
+                ))),
+                expected
+            );
+        }
+    }
 
     #[tokio::test]
     async fn nonreading_peer_returns_the_last_slot() {
