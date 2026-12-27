@@ -84,6 +84,71 @@ enum Plan {
     },
 }
 
+/// Determines whether a Feishu connector call originates from another group,
+/// public topic, WeCom, finance, external bot, or unresolvable lineage.
+/// Fails closed (`true`) whenever a trusted local or Feishu-owner source
+/// cannot be established so D19 blocks personal `as: "user"` authorization.
+async fn feishu_other_group(tx: &mut PgWrite, task: &str) -> Result<bool> {
+    use core_domain::domains::runtime::source::Source;
+    let caller = match tx.tool_caller(task).await {
+        Ok(c) => c,
+        Err(
+            e @ (CoreError::Busy
+            | CoreError::Timeout
+            | CoreError::StaleFence
+            | CoreError::Internal),
+        ) => return Err(e),
+        Err(_) => return Ok(true),
+    };
+    Ok(match caller.source {
+        Source::OwnerChat
+        | Source::PrivateTopic
+        | Source::Job
+        | Source::Routine
+        | Source::Delegated => false,
+        // Feishu P2P owner is checked inside D19 via feishu_origin(task);
+        // WeCom (even single chat) has no Feishu origin and must never borrow
+        // the owner's personal Feishu OAuth grant.
+        Source::ChannelOwner => {
+            tx.wecom_origin(task).await?.is_some() || tx.feishu_origin(task).await?.is_none()
+        }
+        Source::PublicTopic
+        | Source::ChannelOther
+        | Source::Group
+        | Source::ExternalBot
+        | Source::Finance
+        | Source::Unknown => true,
+    })
+}
+
+async fn finance_audience(tx: &mut PgWrite, task: &str) -> Result<&'static str> {
+    use core_domain::domains::runtime::source::Source;
+    let caller = match tx.tool_caller(task).await {
+        Ok(c) => c,
+        Err(
+            e @ (CoreError::Busy
+            | CoreError::Timeout
+            | CoreError::StaleFence
+            | CoreError::Internal),
+        ) => return Err(e),
+        Err(_) => return Ok("public"),
+    };
+    Ok(match caller.source {
+        Source::OwnerChat
+        | Source::PrivateTopic
+        | Source::ChannelOwner
+        | Source::Job
+        | Source::Routine
+        | Source::Delegated
+        | Source::Finance => "private",
+        Source::PublicTopic
+        | Source::ChannelOther
+        | Source::Group
+        | Source::ExternalBot
+        | Source::Unknown => "public",
+    })
+}
+
 /// Validates connector version, risk shape, and tool membership inside the locked
 /// transaction; executes local DB monitor operations immediately; and runs
 /// Gmail/Feishu/GitHub/MCP/Stock Finance network I/O outside any DB transaction
@@ -123,10 +188,7 @@ fn prepare_call<'a>(
                 return Ok(Plan::Gmail { args });
             }
             if kind == "feishu" {
-                let other_group = tx
-                    .wecom_origin(&task)
-                    .await?
-                    .is_some_and(|o| o["chat_type"] == "group");
+                let other_group = feishu_other_group(tx, &task).await?;
                 return Ok(Plan::Feishu {
                     id,
                     version,
@@ -136,12 +198,8 @@ fn prepare_call<'a>(
                 });
             }
             if kind == "stock-finance" {
-                let (_, conv) = tx.task_scope(&task).await?;
-                let audience = if tx.is_public_audience_task(&task, &conv).await? {
-                    "public"
-                } else {
-                    "private"
-                };
+                tx.task_scope(&task).await?;
+                let audience = finance_audience(tx, &task).await?;
                 return Ok(Plan::Finance {
                     id,
                     version,
@@ -825,6 +883,8 @@ mod tests {
                          VALUES(app.current_wid(),'c1','b1','local-owner','personal','Main','open',1);
                      INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
                          VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',1,1,9999999999999,'sess-1');
+                     INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                         VALUES(app.current_wid(),'t1','b1','owner','src-t1');
                      INSERT INTO app.personal_connectors(wid,id,name,url,transport,provider,account,kind,enabled,version,credential,tools_json,created_at)
                          VALUES(app.current_wid(),'gh1','GitHub','https://api.github.com','http','github','octo','mcp',1,2,'{gh_cred}','{gh_tools}',1),
                                (app.current_wid(),'mcp1','Public MCP','https://mcp.example.com/mcp','http','mcp',NULL,'mcp',1,1,'{mcp_tok}','[{{\"name\":\"echo\",\"annotations\":{{\"readOnlyHint\":true}}}}]',1),
@@ -906,6 +966,107 @@ mod tests {
             assert!(matches!(gh_unk(call()).await.unwrap(), Dispatch::Unknown));
 
             server.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn feishu_other_group_fails_closed_for_groups_public_topics_wecom_and_unknown_sources() {
+        use core_domain::domains::runtime::source::{Source, sources};
+        // Verify all 11 ports-a actions are explicitly mapped in the unified source table.
+        for action in [
+            "connector.list",
+            "connector.tools",
+            "connector.call",
+            "secret.list",
+            "secret.request",
+            "secret.reveal",
+            "secret.rename",
+            "secret.delete",
+            "image.models",
+            "image.generate",
+            "attachment.read",
+        ] {
+            assert!(sources(action).is_some(), "missing source matrix entry: {action}");
+            assert!(!Source::Unknown.allows(action), "{action} must deny Unknown");
+        }
+
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                     VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
+                     (app.current_wid(),'c-owner','b1','local-owner','personal','Owner','open',1),
+                     (app.current_wid(),'c-priv-topic','b1','local-owner','personal','PrivateTopic','open',1),
+                     (app.current_wid(),'c-pub-topic','b1','local-owner','personal','PublicTopic','open',1),
+                     (app.current_wid(),'c-group','b1','local-owner','personal','Group','open',1),
+                     (app.current_wid(),'c-wecom-g','b1','local-owner','personal','WeComGroup','open',1),
+                     (app.current_wid(),'c-wecom-s','b1','local-owner','personal','WeComSingle','open',1),
+                     (app.current_wid(),'c-fin','b1','local-owner','personal','Finance','open',1),
+                     (app.current_wid(),'c-unk','b1','local-owner','personal','Unknown','open',1);
+                 INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at) VALUES
+                     (app.current_wid(),'c-priv-topic','b1','private','{}',1),
+                     (app.current_wid(),'c-pub-topic','b1','public','{}',1);
+                 INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent)
+                     VALUES(app.current_wid(),'g1','grp','{}',1,0,0,1,'b1',0);
+                 INSERT INTO app.group_roots(wid,id,used,stopped,session_id,fallback_used)
+                     VALUES(app.current_wid(),'gr1',0,0,'sess-1',0);
+                 INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+                     VALUES(app.current_wid(),'inst-1','https://issuer.example.com','sub-1','grant-1','lease',9999999999999,'fin1');
+                 INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
+                     VALUES(app.current_wid(),'sess-fin','inst-1','grant-1','lease');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id) VALUES
+                     (app.current_wid(),'t-owner','b1','local-owner','c-owner','running',1,1,9999999999999,'sess-1'),
+                     (app.current_wid(),'t-priv-topic','b1','local-owner','c-priv-topic','running',1,1,9999999999999,'sess-1'),
+                     (app.current_wid(),'t-pub-topic','b1','local-owner','c-pub-topic','running',1,1,9999999999999,'sess-1'),
+                     (app.current_wid(),'t-group','b1','local-owner','c-group','running',1,1,9999999999999,'sess-1'),
+                     (app.current_wid(),'t-wecom-g','b1','local-owner','c-wecom-g','running',1,1,9999999999999,'desktop-owner'),
+                     (app.current_wid(),'t-wecom-s','b1','local-owner','c-wecom-s','running',1,1,9999999999999,'desktop-owner'),
+                     (app.current_wid(),'t-fin','b1','local-owner','c-fin','running',1,1,9999999999999,'sess-fin'),
+                     (app.current_wid(),'t-unk','b1','local-owner','c-unk','running',1,1,9999999999999,'sess-1');
+                 INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES
+                     (app.current_wid(),'t-owner','b1','owner','s-owner'),
+                     (app.current_wid(),'t-priv-topic','b1','owner','s-priv-topic'),
+                     (app.current_wid(),'t-pub-topic','b1','owner','s-pub-topic'),
+                     (app.current_wid(),'t-group','b1','owner','s-group'),
+                     (app.current_wid(),'t-wecom-g','b1','owner','s-wecom-g'),
+                     (app.current_wid(),'t-wecom-s','b1','owner','s-wecom-s'),
+                     (app.current_wid(),'t-fin','b1','owner','s-fin');
+                 INSERT INTO app.group_task_origins(wid,task_id,root_id,group_id,execution)
+                     VALUES(app.current_wid(),'t-group','gr1','g1',1);
+                 INSERT INTO app.personal_wecom_task_origins(wid,task_id,bot_id,receiver_generation,chat_type) VALUES
+                     (app.current_wid(),'t-wecom-g','b1',1,'group'),
+                     (app.current_wid(),'t-wecom-s','b1',1,'single');",
+            )
+            .await;
+
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            for (task, expected) in [
+                ("t-owner", false),
+                ("t-priv-topic", false),
+                ("t-pub-topic", true),
+                ("t-group", true),
+                ("t-wecom-g", true),
+                ("t-wecom-s", true),
+                ("t-fin", true),
+                ("t-unk", true),
+                ("t-missing", true),
+            ] {
+                let other_group = feishu_other_group(&mut tx, task).await.unwrap();
+                assert_eq!(other_group, expected, "task={task}");
+                // Confirm D19 blocks personal as: "user" authorization whenever other_group is true.
+                let auth = tx.feishu_authorize_tool(task, true, other_group, None).await;
+                assert_eq!(auth.is_ok(), !expected, "feishu as:user for task={task}");
+            }
+            tx.commit().await.unwrap();
         })
         .await;
     }
