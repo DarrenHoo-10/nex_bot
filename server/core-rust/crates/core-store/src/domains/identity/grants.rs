@@ -12,6 +12,20 @@ impl PgWrite {
         upstream: &Upstream,
         vault: &Vault,
     ) -> Result<()> {
+        self.reserve_grant(grant, target, upstream, vault, false)
+            .await
+    }
+
+    // A browser retry may still collect this exact receipt. Keep its
+    // cancellation out of the delivery queue until the challenge ends.
+    pub(super) async fn reserve_grant(
+        &mut self,
+        grant: &str,
+        target: Uuid,
+        upstream: &Upstream,
+        vault: &Vault,
+        interactive: bool,
+    ) -> Result<()> {
         let wid = self.context().wid();
         let reference = serde_json::to_string(&(target, grant)).map_err(|_| CoreError::Invalid)?;
         let at = now();
@@ -22,14 +36,25 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        // Use the normal per-target N queue. The delay is a crash fallback,
-        // not a timeout for any network request.
-        sqlx::query("INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at,due_ms,valid_until)
-              VALUES($1,$2,'legacy_logout',$3,'ready',$4,$5,$6)")
-            .bind(wid).bind(format!("grant_logout:{grant}")).bind(reference)
-            .bind(at).bind(at+120_000).bind(upstream.expires_at)
+        // The two-minute crash fallback applies only to automatic login.
+        sqlx::query("INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at,due_ms,valid_until,paused)
+              VALUES($1,$2,$3,$4,'ready',$5,$6,$7,$8)")
+            .bind(wid).bind(format!("grant_logout:{grant}"))
+            .bind(if interactive { "grant_pending" } else { "legacy_logout" }).bind(reference)
+            .bind(at).bind(at+120_000).bind(upstream.expires_at).bind(interactive)
             .execute(self.connection()).await.map_err(db_error)?;
         Ok(())
+    }
+
+    pub(super) async fn retire_interactive_grant(&mut self, grant: &str) -> Result<bool> {
+        let changed = sqlx::query("UPDATE control.identity_effect SET kind='legacy_logout',paused=false,
+            due_ms=0,updated_at=$3 WHERE wid=$1 AND id=$2 AND kind='grant_pending' AND state='ready'")
+            .bind(self.context().wid()).bind(format!("grant_logout:{grant}")).bind(now())
+            .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if changed == 1 {
+            self.release_auto_grant(grant).await?;
+        }
+        Ok(changed == 1)
     }
 
     pub async fn disarm_auto_grant(&mut self, grant: &str) -> Result<()> {

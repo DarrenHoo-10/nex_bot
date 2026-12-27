@@ -223,13 +223,16 @@ impl PgWrite {
     pub async fn freeze_legacy_grant(
         &mut self,
         p: &PendingLogin,
+        target: Uuid,
         upstream: &core_wire::domains::identity::Upstream,
         vault: &Vault,
     ) -> Result<()> {
         let mut secret = p.secret.clone();
         secret.upstream = Some(upstream.clone());
         secret.legacy_grant = true;
-        self.store_login_secret(p, &secret, vault).await
+        self.store_login_secret(p, &secret, vault).await?;
+        self.reserve_grant(&p.id, target, upstream, vault, true)
+            .await
     }
     async fn store_login_secret(
         &mut self,
@@ -310,6 +313,7 @@ impl PgWrite {
         message: &str,
     ) -> Result<(u16, String)> {
         let (status, message) = terminal_reason(Some(status.into()), message);
+        self.retire_interactive_grant(id).await?;
         sqlx::query("UPDATE control.login_transactions SET challenge_json=(coalesce(challenge_json,'{}')::jsonb || $3::jsonb)::text WHERE wid=$1 AND id=$2 AND status='denied'")
             .bind(self.context().wid()).bind(id).bind(serde_json::json!({"errorStatus":status,"errorMessage":message}))
             .execute(self.connection()).await.map_err(db_error)?;
@@ -404,7 +408,10 @@ impl PgWrite {
         // its attempt without pretending to know the provider outcome.
         sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='login_closed',updated_at=$2
             FROM control.login_transactions t WHERE f.wid=$1 AND t.wid=f.wid AND t.id=f.ref AND f.state='unknown'
-            AND f.kind<>'delete' AND (t.status<>'pending' OR t.expires_at<=$2)")
+            AND f.kind<>'delete' AND (t.status<>'pending' OR t.expires_at<=$2)
+            AND (f.kind<>'accept' OR NOT EXISTS(
+                SELECT FROM control.identity_effect g WHERE g.wid=f.wid
+                  AND g.id='grant_logout:'||f.ref AND g.state IN ('ready','sending','unknown')))")
             .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at)
                 SELECT wid,'legacy_hold:'||id,'legacy_hold',json_build_array(ref,id)::text,'ready',$2
@@ -446,7 +453,17 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         for id in expired {
-            self.queue_identity("expire_login", &id).await?;
+            if self.retire_interactive_grant(&id).await? {
+                // The reservation already owns the encrypted upstream session.
+                sqlx::query("DELETE FROM control.identity_secrets WHERE wid=$1 AND id=$2")
+                    .bind(w)
+                    .bind(format!("identity-login:{id}"))
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+            } else {
+                self.queue_identity("expire_login", &id).await?;
+            }
         }
         let sql = "INSERT INTO control.identity_effect SELECT wid,'logout:'||session_id,'logout',session_id,'ready',$2 FROM control.identity_revocations
                    WHERE wid=$1 AND next_attempt_at<=$2

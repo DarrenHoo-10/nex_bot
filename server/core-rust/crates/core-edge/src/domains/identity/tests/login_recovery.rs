@@ -394,6 +394,87 @@ async fn choice_and_password_retry_only_the_local_issue_after_busy() {
 }
 
 #[tokio::test]
+async fn interactive_legacy_grant_is_retired_only_after_denial_or_expiry() {
+    async fn scenario(db: Database) {
+        use axum::http::StatusCode;
+        let held = Arc::new(Mutex::new(None::<Value>));
+        let pending = held.clone();
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let received = cancels.clone();
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(move |Json(body): Json<Value>| {
+                let pending = pending.clone();
+                let received = received.clone();
+                async move {
+                    let mut saved = pending.lock().await;
+                    if body["cancel"] == true {
+                        assert_eq!(saved.take().unwrap()["grantId"], body["grantId"]);
+                        received.fetch_add(1, SeqCst);
+                        return Ok(Json(json!({"grantId":body["grantId"],"status":"revoked"})));
+                    }
+                    if let Some(previous) = saved.as_ref() {
+                        assert_eq!(previous, &body);
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    *saved = Some(body);
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        for (index, ending) in ["forbidden", "expired", "unauthorized"]
+            .into_iter()
+            .enumerate()
+        {
+            let (p, url) = browser(&f, "old-account-12345").await;
+            run(&f.public, req(&url, "", None), 200).await;
+            run(&f.public, poll(&p), 503).await;
+            delivery::edge_tick(&f, true).await;
+            assert_eq!(cancels.load(SeqCst), index);
+            assert_eq!(
+                held.lock().await.as_ref().unwrap()["grantId"],
+                p["transactionId"]
+            );
+            match ending {
+                "expired" => {
+                    db.seed(&f.g.store,&f.g.ctx,&fence,
+                        "UPDATE control.login_transactions SET created_at=1,expires_at=2 WHERE status='pending'").await;
+                    run(&f.public, poll(&p), 410).await;
+                }
+                "unauthorized" => {
+                    f.counts.session_response.store(401, SeqCst);
+                    run(&f.public, poll(&p), 401).await;
+                }
+                _ => {
+                    for _ in 0..2 {
+                        run(&f.public, poll(&p), 403).await;
+                    }
+                }
+            }
+            assert_eq!(f.counts.logout.load(SeqCst), index);
+            delivery::edge_tick(&f, false).await;
+            assert_eq!(cancels.load(SeqCst), index + 1);
+            assert_eq!(f.counts.logout.load(SeqCst), index);
+            delivery::edge_tick(&f, true).await;
+            assert_eq!(f.counts.logout.load(SeqCst), index + 1);
+            assert!(held.lock().await.is_none());
+            let unresolved: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM control.identity_effect WHERE kind='accept'
+                 AND (state IN ('unknown','sending') OR resolution='login_closed')",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(unresolved, 0);
+        }
+        assert_eq!(f.counts.exchange.load(SeqCst), 3);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn ambiguous_legacy_accept_reuses_the_identical_grant_and_never_revokes() {
     async fn scenario(db: Database) {
         let grants = Arc::new(Mutex::new(HashMap::<String, (Value, Value)>::new()));
@@ -475,6 +556,17 @@ async fn ambiguous_legacy_accept_reuses_the_identical_grant_and_never_revokes() 
         assert_eq!(f.counts.logout.load(SeqCst), 0);
         assert!(alive(&f, "legacy-result").await);
         assert_eq!(attempts().await, (0, 2, 1));
+        delivery::edge_tick(&f, true).await;
+        assert!(alive(&f, "legacy-result").await);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        let receipt: String = sqlx::query_scalar(
+            "SELECT resolution FROM control.identity_effect WHERE id='grant_logout:'||$1",
+        )
+        .bind(p["transactionId"].as_str().unwrap())
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(receipt, "grant_delivered");
     }
     isolated(scenario).await
 }

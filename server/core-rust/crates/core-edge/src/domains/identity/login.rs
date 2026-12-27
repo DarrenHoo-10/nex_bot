@@ -59,7 +59,7 @@ fn instance_hash(data: &Value) -> Option<String> {
 }
 
 enum Authorization<'a> {
-    Challenge(&'a PendingLogin),
+    Challenge(&'a PendingLogin, &'a mut bool),
     Registration(&'a str),
 }
 struct Issuance<'a> {
@@ -73,7 +73,7 @@ impl Authorization<'_> {
     async fn consume(&self, tx: &mut PgWrite, index: &Key) -> Result<()> {
         match self {
             Self::Registration(id) => tx.finish_identity_effect(id, "done").await,
-            Self::Challenge(p) => {
+            Self::Challenge(p, _) => {
                 tx.close_login(&p.id).await?;
                 if p.kind == "password" && email(&p.secret.account) {
                     // A successful explicit sign-in closes the previous
@@ -460,8 +460,9 @@ impl Gateway {
         new_account: bool,
         call: &Call,
     ) -> Result<Response> {
+        let mut grant_reserved = p.secret.legacy_grant;
         let request = Issuance {
-            auth: Authorization::Challenge(&p),
+            auth: Authorization::Challenge(&p, &mut grant_reserved),
             version: p.secret.version,
             name: &p.secret.name,
             instance: p.secret.instance_hash.as_deref(),
@@ -471,7 +472,7 @@ impl Gateway {
             .issue(request, &u, bootstrap, call)
             .await
             .and_then(|login| self.logged_in(login, origin));
-        if !p.secret.legacy_grant && result.as_ref().is_err_and(|e| !retry_issuance(e)) {
+        if !grant_reserved && result.as_ref().is_err_and(|e| !retry_issuance(e)) {
             let _ = self.provider.revoke(&u).await;
         }
         result
@@ -588,14 +589,16 @@ impl Gateway {
 
     async fn issue(
         &self,
-        request: Issuance<'_>,
+        mut request: Issuance<'_>,
         u: &Upstream,
         bootstrap: Option<&str>,
         call: &Call,
     ) -> Result<Login> {
         let cfg = self.configuration().await?;
         let (grant_id, linking, expires) = match request.auth {
-            Authorization::Challenge(p) => (p.id.as_str(), p.secret.purpose == "link", p.expires),
+            Authorization::Challenge(p, _) => {
+                (p.id.as_str(), p.secret.purpose == "link", p.expires)
+            }
             Authorization::Registration(id) => (id, false, u.expires_at),
         };
         if cfg.connected == linking
@@ -690,14 +693,15 @@ impl Gateway {
                     )
                     .await?;
             }
-            if let Authorization::Challenge(p) = &request.auth
+            if let Authorization::Challenge(p, reserved) = &mut request.auth
                 && !p.secret.legacy_grant
             {
                 // N checks the full body digest when replaying a grant.
                 let mut tx = self.write(call).await?;
                 tx.lock_owner().await?;
-                tx.freeze_legacy_grant(p, u, &self.vault).await?;
+                tx.freeze_legacy_grant(p, target, u, &self.vault).await?;
                 tx.commit().await?;
+                **reserved = true;
             }
             let grant = LegacyGrant {
                 id: grant_id,
@@ -766,9 +770,7 @@ impl Gateway {
                 tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                     .await?;
                 tx.finish_legacy_grant(&effect, grant_id).await?;
-                if automatic {
-                    tx.disarm_auto_grant(grant_id).await?;
-                }
+                tx.disarm_auto_grant(grant_id).await?;
                 tx.commit().await?;
                 self.fault(19)
             }
@@ -929,11 +931,15 @@ impl Gateway {
                 let user = match self.provider.status(&s).await {
                     Ok(user) if user.subject == s.subject => user,
                     Ok(_) => {
-                        let _ = self.provider.revoke(&s).await;
+                        if !p.secret.legacy_grant {
+                            let _ = self.provider.revoke(&s).await;
+                        }
                         return Err(error(409, "用户中心身份不一致，请重新登录"));
                     }
                     Err(e @ CoreError::Identity { status: 401, .. }) => {
-                        let _ = self.provider.revoke(&s).await;
+                        if !p.secret.legacy_grant {
+                            let _ = self.provider.revoke(&s).await;
+                        }
                         return Err(e);
                     }
                     // An unavailable verifier is not a denial. Retain both
