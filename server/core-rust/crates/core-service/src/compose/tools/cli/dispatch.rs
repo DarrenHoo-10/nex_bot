@@ -179,12 +179,22 @@ async fn send_confirmed_and_wait(
         Err(err) => {
             // Definite pre-send rejection: release the D25 reservation cleanly.
             // D23 operations release both claims in bot_registration.
-            if !team_effect
-                && let Ok(fence) = services.job.claim(&services.store, call).await
-                && let Ok(mut tx) = services.store.write(&services.job, &fence).await
-                && tx.cli_unsent(op_id, socket, &services.cipher).await.is_ok()
-            {
-                let _ = tx.commit().await;
+            if !team_effect {
+                let release = async {
+                    let fence = services.job.claim(&services.store, call).await?;
+                    let mut tx = services.store.write(&services.job, &fence).await?;
+                    if !tx
+                        .cli_rejected_before_write(op_id, socket, &services.cipher)
+                        .await?
+                    {
+                        return Err(CoreError::UnknownEffect);
+                    }
+                    tx.commit().await
+                }
+                .await;
+                if release.is_err() {
+                    return ConfirmedOutcome::Unknown;
+                }
                 services.hub.notify_receipts();
             }
             ConfirmedOutcome::PreSendFailed(err)

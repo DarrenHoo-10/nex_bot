@@ -58,10 +58,8 @@ impl Registration for TeamResult<'_> {
     type Output = ();
 
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        if let Some((id, socket)) = self.unsent {
-            tx.cli_unsent(id, socket, self.cipher).await?;
-        }
-        tx.team_settle(self.cipher, self.job, self.result).await
+        tx.team_settle_delivery(self.cipher, self.job, self.result, self.unsent)
+            .await
     }
 }
 // Read-only reconciliation must identify the original operation. Missing
@@ -610,6 +608,17 @@ impl PgWrite {
         job: impl std::borrow::Borrow<Work>,
         reply: &V,
     ) -> Result<()> {
+        self.team_settle_delivery(cipher, job.borrow(), reply, None)
+            .await
+    }
+
+    async fn team_settle_delivery(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        job: &Work,
+        reply: &V,
+        unsent: Option<(&str, Uuid)>,
+    ) -> Result<()> {
         // Normalize object order before entering the workspace lock. Keep
         // array order and integer precision in the receipt comparison.
         let hash = {
@@ -618,7 +627,6 @@ impl PgWrite {
             RequestHash::of(ordered.to_string().as_bytes())
         };
         self.lock_workflow().await?;
-        let job = job.borrow();
         let token = job
             .attempt
             .as_ref()
@@ -661,6 +669,23 @@ impl PgWrite {
         };
         if current != Some(token) || state != expected {
             return Err(CoreError::StaleFence);
+        }
+        if let Some((id, socket)) = unsent {
+            // An identical retry has already returned above. On the first
+            // attempt require an actual release of this exact D25 delivery.
+            if reply["notExecuted"] != true
+                || job.lookup()
+                || !matches!(s(&job.operation, "op"), "bot-send" | "approve")
+                || self
+                    .cli_late_team_effect(id)
+                    .await?
+                    .is_none_or(|(kind, source)| {
+                        job.operation["op"] != kind || job.operation["id"] != source
+                    })
+                || !self.cli_rejected_before_write(id, socket, cipher).await?
+            {
+                return Err(CoreError::UnknownEffect);
+            }
         }
         self.team_apply_result(cipher, job, reply).await?;
         exec!(self,"INSERT INTO app.cli_team_result_receipts(wid,effect_key,attempt_id,observation_id,result_hash)

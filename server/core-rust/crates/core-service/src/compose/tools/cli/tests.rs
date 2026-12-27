@@ -870,6 +870,63 @@ async fn cli_start_confirmed_fallback_unknown_and_group_binding() {
 }
 
 #[tokio::test]
+async fn reconnect_missing_is_not_proof_but_prewrite_rejection_releases_both_domains() {
+    for answer in [false, true] {
+        isolated(move |db| async move {
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","conv-a").await;
+        let key="dev-1:pi:s1";
+        h.seed_sessions(json!([{"engine":"pi","nativeId":"s1","cwd":"/demo","configDir":"","title":"Lead","state":"idle","lastActivityAt":500}]),HashMap::new()).await;
+        let op=if answer{
+            let sum=h.cipher.encrypt_json(&json!({"summary":"demo"})).unwrap();
+            h.seed(&format!("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
+              VALUES(app.current_wid(),'dispatch','bot-a','{key}','conv-a','private','running',1,1,1);
+              INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,team_held,created_at,expires_at)
+              VALUES(app.current_wid(),'req','{key}','permission','Bash','{sum}','pending',true,1,9999999999999);
+              INSERT INTO app.bot_cli_approvals VALUES(app.current_wid(),'{key}','req','bot-a','conv-a','dispatch','Bash',false,9999999999999,1,'held')")).await;
+            h.seed_task_and_call("bot-a","conv-a","task","owner-sess","approve","cli.approve",&json!({"action":"cli.approve","key":key,"requestId":"req","verdict":"allow"}),Some("owner")).await
+        }else{
+            h.seed_task_and_call("bot-a","conv-a","task","owner-sess","send","cli.send",&json!({"action":"cli.send","key":key,"title":"test","text":"demo"}),Some("owner")).await
+        };
+        let barrier=Arc::new(Barrier::default());
+        h.sender.push(SendBehavior::BeforeRejection(barrier.clone()));
+        let ctx=call();
+        let (result,())=tokio::join!(h.registry.dispatch(&op,&ctx),async{
+            barrier.wait().await;
+            let op_id=h.sender.frames()[0].2["opId"].as_str().unwrap().to_owned();
+            let next=Uuid::new_v4();
+            h.seed(&format!("UPDATE app.devices SET connection='{next}' WHERE id='dev-1'")).await;
+            let fence=h.job.claim(&h.store,&call()).await.unwrap();
+            let mut tx=h.store.write(&h.job,&fence).await.unwrap();
+            if !answer{
+                tx.cli_submit(key,&json!({"requestId":"after","clientMessageId":"after","delivery":"queue","text":"later"}),&h.cipher).await.unwrap();
+            }
+            tx.cli_link("dev-1",next).await.unwrap();
+            tx.cli_missing("dev-1",&[(op_id.clone(),"missing_local_record".into())]).await.unwrap();
+            assert!(!tx.cli_rejected_before_write(&op_id,next,&h.cipher).await.unwrap());
+            assert_eq!(tx.cli_op_status(&op_id).await.unwrap().as_deref(),Some("unknown"));
+            if !answer {assert_eq!(tx.cli_queue(key,&h.cipher).await.unwrap()["paused"],true);}
+            tx.commit().await.unwrap();
+            barrier.resume.notify_one();
+        });
+        assert!(matches!(result.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        if answer{
+            h.seed("DO $$ BEGIN IF NOT EXISTS(SELECT FROM app.bot_cli_approvals WHERE state='visible' AND request_id='req')
+                OR NOT EXISTS(SELECT FROM app.cli_agent_requests WHERE id='req' AND status='pending' AND decision_json IS NULL)
+                THEN RAISE EXCEPTION 'decision still held'; END IF; END $$").await;
+        }else{
+            h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.bot_cli_dispatches WHERE status='running')
+                OR NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE status='withdrawn' AND error_code='not_sent')
+                OR NOT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE paused=0 AND pause_reason IS NULL)
+                OR NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE status='pending' AND request_id='after')
+                THEN RAISE EXCEPTION 'send not released'; END IF; END $$").await;
+        }
+        assert_eq!(h.sender.frames().len(),1);
+    }).await;
+    }
+}
+
+#[tokio::test]
 async fn cli_send_review_approve_and_interrupt_end_to_end() {
     isolated(|db| async move {
         let h = Harness::new(db).await;
@@ -1352,6 +1409,20 @@ async fn private_media_binding_failure_and_replay_do_not_resend() {
             assert_eq!(r.outcome,ToolOutcome::Failed);
             assert!(r.result["error"].as_str().unwrap().contains("会话图片"),"{}",r.result);
         }
+        // An admitted write and a missing report cannot be converted into a rejection.
+        let op_id=frames[0].2["opId"].as_str().unwrap();
+        let next_socket=Uuid::new_v4();
+        h.seed(&format!("UPDATE app.devices SET connection='{next_socket}' WHERE id='dev-1'")).await;
+        let fence=h.job.claim(&h.store,&call()).await.unwrap();
+        let mut tx=h.store.write(&h.job,&fence).await.unwrap();
+        tx.cli_link("dev-1",next_socket).await.unwrap();
+        tx.cli_missing("dev-1",&[(op_id.to_owned(),"missing_local_record".into())]).await.unwrap();
+        tx.cli_unsent(op_id,h.socket,&h.cipher).await.unwrap();
+        assert_eq!(tx.cli_op_status(op_id).await.unwrap().as_deref(),Some("unknown"));
+        assert!(tx.cli_reply("dev-1",&json!({"opId":op_id,"ok":true,"result":{"started":true,"turn":1,"delivery":"confirmed"}}),&h.cipher).await.unwrap());
+        assert!(!tx.cli_rejected_before_write(op_id,h.socket,&h.cipher).await.unwrap());
+        assert_eq!(tx.cli_op_status(op_id).await.unwrap().as_deref(),Some("succeeded"));
+        tx.commit().await.unwrap();
         // Both rows still physically exist in the D07 erasure window.
         h.seed("INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,source_key,created_at)
           VALUES(app.current_wid(),'auto-msg','conv-a','task-a','user','[picture](/api/attachments/pic)','input:auto',2)").await;
