@@ -59,13 +59,16 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
         .expect("authorized")
 }
 
-struct Adapter;
+mod desk;
+struct Adapter {
+    strict: bool,
+}
+const BASIC: Adapter = Adapter { strict: true };
+const EXTENDED: Adapter = Adapter { strict: false };
 impl<T: Send> MailReader<T> for Adapter {
-    fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, _: i64) -> Pending<'a, Unread> {
+    fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, after: i64) -> Pending<'a, Unread> {
+        assert_eq!(after, 0);
         Box::pin(async { Ok(Unread { count: 0, seq: 0 }) })
-    }
-    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
     }
 }
 impl Mail<PgWrite> for Adapter {
@@ -173,6 +176,9 @@ impl Mail<PgWrite> for Adapter {
 impl<T: Send> ExternalReader<T> for Adapter {
     fn device<'a>(&'a self, _: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>> {
         Box::pin(async move {
+            if self.strict {
+                assert_eq!(id, "device");
+            }
             assert!(matches!(id, "device" | "busy-device"));
             Ok(Some(Device {
                 online: true,
@@ -193,6 +199,9 @@ impl<T: Send> ExternalReader<T> for Adapter {
     }
     fn resource<'a>(&'a self, _: &'a mut T, r: Resource<'a>) -> Pending<'a, Response> {
         Box::pin(async move {
+            if self.strict {
+                assert_eq!(r.operation, Op::Todos);
+            }
             assert_eq!(r.actor.id, "b");
             assert!(r.input.get("botId").is_none());
             Ok(Response::Json(match r.operation {
@@ -232,6 +241,9 @@ impl<T: Send> ExternalReader<T> for Adapter {
     }
 }
 impl Runtime<PgWrite> for Adapter {
+    fn organizer(&self, _domain: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+        Some(self)
+    }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, v: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match v {
@@ -277,16 +289,6 @@ impl Runtime<PgWrite> for Adapter {
             Ok(Some(("device".into(), "fixture".into())))
         })
     }
-    fn organize<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a str,
-        _: i64,
-        _: Option<&'a Value>,
-    ) -> Pending<'a, Value> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
 }
 fn json_response(r: Response) -> Value {
     if let Response::Json(v) = r {
@@ -315,7 +317,7 @@ async fn seed<'a>(
     db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version) VALUES(app.current_wid(),'device','personal','local-owner','test','linux','1','bound','{}',1,1);").await;
     let svc = Services {
         key,
-        port: &Adapter,
+        port: &EXTENDED,
         origin: "https://test.example",
         groups: None,
     };
@@ -343,6 +345,10 @@ async fn pairing_signal_group_rejoin_and_revoke() {
     async fn scenario(db: Database) {
         let key = VaultKey::from_root(&[9; 32], None).expect("key");
         let (grant, svc, store) = seed(&db, "muse", &key).await;
+        let svc = Services {
+            port: &BASIC,
+            ..svc
+        };
         let token = sha(get(&grant, "token").expect("token"));
         let signal = sha(get(&grant, "signalKey").expect("signal"));
         let bot = context(db.wid, Principal::ExternalBot("b".into())).await;
@@ -447,6 +453,10 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
     async fn scenario(db: Database) {
         let key = VaultKey::from_root(&[9; 32], None).expect("key");
         let (grant, svc, store) = seed(&db, "grok", &key).await;
+        let svc = Services {
+            port: &BASIC,
+            ..svc
+        };
         let token = sha(get(&grant, "token").expect("token"));
         assert!(grant.get("signalKey").is_none());
         let bot = context(db.wid, Principal::ExternalBot("b".into())).await;
@@ -581,21 +591,21 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
             .expect("pending window expired");
         let wrong = json!({"lease":id(),"seq":hold["leaseSeq"],"startedAt":1});
         let unrecognized = tx
-            .external_hold_status(&Adapter, "device", &wrong)
+            .external_hold_status(&BASIC, "device", &wrong)
             .await
             .expect("wrong lease");
         assert!(unrecognized["latestLeaseId"].is_null());
         let mut lease = lease;
         lease["startedAt"] = json!(1);
         let info = tx
-            .external_hold_status(&Adapter, "device", &lease)
+            .external_hold_status(&BASIC, "device", &lease)
             .await
             .expect("adopt");
         assert_eq!(info["latestLeaseId"], lease["lease"]);
         assert_eq!(info["release"], false);
         let old = json!({"lease":id(),"seq":1,"startedAt":1});
         assert_eq!(
-            tx.external_hold_status(&Adapter, "device", &old)
+            tx.external_hold_status(&BASIC, "device", &old)
                 .await
                 .expect("old")["superseded"],
             true
@@ -626,33 +636,33 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
  SELECT app.current_wid(),'call'||n,'b','sender','conv','session','m'||n,n,floor(extract(epoch from clock_timestamp())*1000) FROM generate_series(1,2) n")
  .execute(tx.connection()).await.expect("pending");
         for reference in ["invalid", "m2", "m2"] {
-            tx.match_external_reply(&Adapter, "b", "reply", &json!({"replyTo":reference}))
+            tx.match_external_reply(&BASIC, "b", "reply", &json!({"replyTo":reference}))
                 .await
                 .expect("assign")
         }
         assert!(
-            tx.take_external_reply(&Adapter, "call1", "b")
+            tx.take_external_reply(&BASIC, "call1", "b")
                 .await
                 .expect("no fifo")
                 .is_none()
         );
         assert!(
-            tx.take_external_reply(&Adapter, "call2", "b")
+            tx.take_external_reply(&BASIC, "call2", "b")
                 .await
                 .expect("take")
                 .is_some()
         );
         assert!(
-            tx.take_external_reply(&Adapter, "call2", "b")
+            tx.take_external_reply(&BASIC, "call2", "b")
                 .await
                 .expect("replay")
                 .is_none()
         );
-        tx.match_external_reply(&Adapter, "b", "fifo", &json!({"replyToSeq":null}))
+        tx.match_external_reply(&BASIC, "b", "fifo", &json!({"replyToSeq":null}))
             .await
             .expect("null reference");
         assert!(
-            tx.take_external_reply(&Adapter, "call1", "b")
+            tx.take_external_reply(&BASIC, "call1", "b")
                 .await
                 .expect("fifo")
                 .is_some()

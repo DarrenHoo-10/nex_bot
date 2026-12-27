@@ -432,6 +432,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "unicode-normalization",
  "url",
  "uuid",
  "zeroize",

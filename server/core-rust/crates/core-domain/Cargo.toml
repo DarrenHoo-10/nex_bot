@@ -22,6 +22,7 @@ markdown = "=1.0.0"
 ring.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+unicode-normalization = "=0.1.26"
 ryu-js = { version = "=1.0.4", features = ["small"] }
 indexmap = { version = "=2.15.0", features = ["serde"] }
 uuid = { workspace = true, features = ["v4"] }

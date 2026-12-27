@@ -6,6 +6,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 pub mod mcp;
 pub mod net;
+pub mod organizer;
 pub const SIGNAL: &str = "external.signal";
 pub const SWEEP: &str = "external.sweep";
 pub const WAKE: &str = "external.wake";
@@ -320,7 +321,12 @@ pub trait ExternalReader<T>: MailReader<T> {
         receipt: &'a str,
     ) -> Pending<'a, Response>;
 }
-pub trait Runtime<T>: Mail<T> + ExternalReader<T> {
+pub trait Runtime<T: organizer::Writer>: Mail<T> + ExternalReader<T> {
+    /// Domain-specific resolvers are injected by the workspace composition.
+    /// An absent provider cannot expose material or accept an answer.
+    fn organizer(&self, _domain: organizer::Domain) -> Option<&dyn organizer::Sources<T>> {
+        None
+    }
     fn directory<'a>(&'a self, tx: &'a mut T, change: Directory<'a>) -> Pending<'a, ()>;
     fn lifecycle<'a>(
         &'a self,
@@ -332,15 +338,6 @@ pub trait Runtime<T>: Mail<T> + ExternalReader<T> {
         tx: &'a mut T,
         hashed: &'a str,
     ) -> Pending<'a, Option<(String, String)>>;
-    /// D15 owns organization task visibility and completion receipts.
-    fn organize<'a>(
-        &'a self,
-        tx: &'a mut T,
-        bot: &'a str,
-        chat: &'a str,
-        limit: i64,
-        answer: Option<&'a Value>,
-    ) -> Pending<'a, Value>;
 }
 pub fn file_from_group(v: &Value) -> Result<File> {
     use base64::engine::general_purpose::STANDARD;

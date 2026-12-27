@@ -64,7 +64,18 @@ use axum::{
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-struct Fake;
+struct Fake {
+    connected: bool,
+    library: Option<Arc<crate::domains::library::LibrarySources>>,
+}
+impl Fake {
+    fn new(connected: bool) -> Self {
+        Self {
+            connected,
+            library: None,
+        }
+    }
+}
 impl RequestAuth for Owner {
     fn authorize<'a>(
         &'a self,
@@ -75,12 +86,11 @@ impl RequestAuth for Owner {
         Box::pin(async move { Ok(context(self.0, self.1.clone()).await) })
     }
 }
+mod organizer_flow;
 impl<T: Send> MailReader<T> for Fake {
-    fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, _: i64) -> Pending<'a, Unread> {
+    fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, after: i64) -> Pending<'a, Unread> {
+        assert_eq!(after, 0);
         Box::pin(async { Ok(Unread { count: 0, seq: 0 }) })
-    }
-    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
     }
 }
 impl Mail<PgWrite> for Fake {
@@ -223,6 +233,12 @@ impl<T: Send> ExternalReader<T> for Fake {
     }
 }
 impl Runtime<PgWrite> for Fake {
+    fn organizer(&self, domain: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+        if let Some(library) = &self.library {
+            return (domain == organizer::Domain::Library).then_some(library.as_ref());
+        }
+        self.connected.then_some(self)
+    }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, _: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
@@ -240,21 +256,14 @@ impl Runtime<PgWrite> for Fake {
     ) -> Pending<'a, Option<(String, String)>> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
-    fn organize<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a str,
-        _: i64,
-        _: Option<&'a Value>,
-    ) -> Pending<'a, Value> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
 }
 impl net::Transport for Fake {
     fn fetch<'a>(&'a self, r: net::Fetch<'a>) -> Pending<'a, net::Received> {
         Box::pin(async move {
             assert!(matches!(r.method, "GET" | "HEAD"));
+            if r.url.path() == "/text" {
+                assert_eq!(r.method, "GET");
+            }
             assert!(r.body.is_none());
             if r.url.path() == "/connect-timeout" {
                 return Err(CoreError::Timeout);
@@ -329,9 +338,9 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
         )
         .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
         .with_service(External {
-            port: Box::new(Fake),
-            reader: Box::new(Fake),
-            transport: Box::new(Fake),
+            port: Box::new(Fake::new(true)),
+            reader: Box::new(Fake::new(true)),
+            transport: Box::new(Fake::new(true)),
             origin: "https://test.example".into(),
             groups: None,
             signals: Signals::default(),
@@ -395,7 +404,13 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
             stop: CancellationToken::new(),
             phase: jobs::Phase::Tick,
         };
-        (JOBS[2].run)(run).await.expect("mock webhook");
+        (JOBS
+            .iter()
+            .find(|job| job.name == WAKE)
+            .expect("wake worker")
+            .run)(run)
+        .await
+        .expect("mock webhook");
         let mut tx = store.write(&ctx, &f).await.expect("read");
         let response = tx
             .external_fetch_result(&ext.services(&key), &fetch_ticket, &sha("nbext_fixture"))
@@ -543,6 +558,162 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
 }
 
 #[tokio::test]
+async fn stop_releases_unsent_work_and_drains_only_started_transports() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Stopping {
+        stop: CancellationToken,
+        calls: Arc<AtomicUsize>,
+        cancel_in_dns: bool,
+        fail_dns: bool,
+        redirect: bool,
+        missing_location: bool,
+        revoke: Option<Box<dyn Fn() -> Pending<'static, ()> + Send + Sync>>,
+    }
+    impl net::Transport for Stopping {
+        fn resolve<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<std::net::IpAddr>> {
+            Box::pin(async move {
+                assert!(!self.stop.is_cancelled());
+                if let Some(revoke) = &self.revoke {
+                    if self.calls.load(Ordering::SeqCst) == usize::from(self.redirect) {
+                        revoke().await?;
+                    }
+                } else if self.redirect && self.calls.load(Ordering::SeqCst) > 0 {
+                    // The intermediate 302 must never complete the fetch
+                    // when shutdown prevents the next DNS lookup.
+                    self.stop.cancel();
+                    return std::future::pending().await;
+                }
+                if self.cancel_in_dns {
+                    self.stop.cancel();
+                    if self.fail_dns {
+                        return Err(CoreError::Timeout);
+                    }
+                }
+                Ok(vec!["1.1.1.1".parse().unwrap()])
+            })
+        }
+        fn post<'a>(&'a self, r: net::Post<'a>) -> Pending<'a, u16> {
+            Box::pin(async move {
+                assert!(!self.stop.is_cancelled());
+                r.transmission.mark_sent();
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.stop.cancel();
+                tokio::task::yield_now().await;
+                Ok(204)
+            })
+        }
+        fn fetch<'a>(&'a self, r: net::Fetch<'a>) -> Pending<'a, net::Received> {
+            Box::pin(async move {
+                assert!(!self.stop.is_cancelled());
+                r.transmission.mark_sent();
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.missing_location
+                    && let Some(revoke) = &self.revoke
+                {
+                    // No next DNS lookup can discover the lost grant.
+                    // Revoke while the first response is arriving.
+                    revoke().await?;
+                } else if !self.redirect || self.missing_location {
+                    self.stop.cancel();
+                }
+                tokio::task::yield_now().await;
+                Ok(net::Received {
+                    status: if self.redirect { 302 } else { 200 },
+                    location: (self.redirect && !self.missing_location).then(|| "/next".into()),
+                    content_type: "text/plain".into(),
+                    text: "done".into(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+    for (fetch, redirect, revoke, missing_location) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, true, false, true),
+        (true, false, true, false),
+        (true, true, true, false),
+        (true, true, true, true),
+    ] {
+        isolated(move |db| async move {
+            let db = Arc::new(db);
+            let store = db.store().await;
+            let actor = Principal::ExternalBot("b".into());
+            let ctx = context(db.wid, actor.clone()).await;
+            let fence = ctx.claim(&store,&call()).await.unwrap();
+            let key = VaultKey::from_root(&[9;32],None).unwrap();
+            let encrypted = key.encrypt("fixture").unwrap();
+            let token=sha("nbext_fixture");
+            db.seed(&store,&ctx,&fence,&format!(
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
+                 INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at,wake_status,wake_url,wake_secret_enc)
+                 VALUES(app.current_wid(),'b','muse','{token}',1,1,'active','https://fixture.example/notify','{encrypted}')"
+            )).await;
+            let calls=Arc::new(AtomicUsize::new(0));
+            let worker=JOBS.iter().find(|j|j.name==WAKE).unwrap().run;
+            // A DNS failure can arrive in the same poll as cancellation.
+            for (stage, fail_dns) in [(0, false), (1, false), (1, true), (2, false)] {
+                let stop = CancellationToken::new();
+                let state=AppState::new(CancellationToken::new(),Config{core_id:"fixture".into(),now:SystemTime::now},store.clone(),Arc::new(Owner(db.wid,actor.clone())))
+                    .with_service(VaultKey::from_root(&[9;32],None).unwrap())
+                    .with_service(External{reader:Box::new(Fake::new(true)),port:Box::new(Fake::new(true)),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,fail_dns,redirect,missing_location,revoke: if revoke && stage==2 {
+                        let args=(db.clone(),store.clone(),ctx.clone(),fence.clone());
+                        Some(Box::new(move || {
+                            let (db,store,ctx,fence)=args.clone();
+                            Box::pin(async move {
+                                db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET wake_url=NULL").await;
+                                Ok(())
+                            })
+                        }))
+                    }else{None}}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+                if stage==0 {
+                    let ext=state.service::<External>().unwrap();
+                    let owner=context(db.wid,Principal::User("local-owner".into())).await;
+                    let mut tx=store.write(if fetch {&ctx} else {&owner},&fence).await.unwrap();
+                    let output=if fetch {
+                        tx.external_api(&ext.services(&key),&token,&Request {op:Op::Fetch,object:String::new(),sub:String::new(),data:json!({"url":"https://fixture.example/text"})}).await.unwrap()
+                    } else {
+                        tx.external_owner(&ext.services(&key),Op::Wake,&json!({"botId":"b"})).await.unwrap()
+                    };
+                    assert!(matches!(output,Output::Pending(_)));
+                    tx.commit().await.unwrap();
+                    stop.cancel();
+                }
+                worker(jobs::Run{state,context:context(db.wid,Principal::Job(WAKE.into())).await,fence:fence.clone(),stop:stop.clone(),phase:jobs::Phase::Tick}).await.unwrap();
+                assert_eq!(stop.is_cancelled(),!revoke || stage<2);
+                let row:(String,i32,bool)=sqlx::query_as(
+                    "SELECT o.state,o.attempts,x.result IS NOT NULL FROM app.outbox o JOIN app.external_wakes x ON x.wid=o.wid AND x.id=o.payload_ref WHERE o.kind=$1"
+                ).bind(WAKE).fetch_one(&db.admin).await.unwrap();
+                assert_eq!(calls.load(Ordering::SeqCst),usize::from(stage==2 && (!revoke || redirect)));
+                assert_eq!(row,if stage==2{(if redirect || revoke {"failed"}else{"sent"}.into(),1,true)}else{("ready".into(),0,false)});
+                if fetch && stage==2 {
+                    let result:Value=sqlx::query_scalar("SELECT result FROM app.external_wakes WHERE kind='fetch'")
+                        .fetch_one(&db.admin).await.unwrap();
+                    if revoke && !redirect {
+                        assert_eq!(result["error"]["status"],403);
+                        assert!(result.get("unknown").is_none());
+                        continue;
+                    }
+                    if redirect {
+                        assert_eq!(result["error"]["status"],502);
+                        assert!(result["error"]["message"].as_str().unwrap().contains("未完成"));
+                        assert!(result.get("response").is_none() && result.get("unknown").is_none());
+                        continue;
+                    }
+                    let body:Value=serde_json::from_str(&key.decrypt(result["response"].as_str().unwrap()).unwrap()).unwrap();
+                    assert_eq!(body["status"],200);
+                    assert_eq!(body["url"],"https://fixture.example/text");
+                    assert_eq!(body["text"],"done");
+                }
+            }
+        }).await;
+    }
+}
+
+#[tokio::test]
 async fn policy_failure_is_terminal_bad_envelopes_are_isolated_and_literals_bypass_dns() {
     async fn scenario(db: Database) {
         let store = db.store().await;
@@ -560,9 +731,9 @@ async fn policy_failure_is_terminal_bad_envelopes_are_isolated_and_literals_bypa
         )
         .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
         .with_service(External {
-            port: Box::new(Fake),
-            reader: Box::new(Fake),
-            transport: Box::new(Fake),
+            port: Box::new(Fake::new(true)),
+            reader: Box::new(Fake::new(true)),
+            transport: Box::new(Fake::new(true)),
             origin: "https://test.example".into(),
             groups: None,
             signals: Signals::default(),
