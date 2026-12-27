@@ -85,22 +85,15 @@ pub(super) async fn retained(tx: &mut PgWrite, row: &files::Record) -> Result<bo
     if tx.todo_has_attachment(&row.file.id, None).await? {
         return Ok(true);
     }
-    if memory_file(row) || (row.session.is_empty() && row.message.is_none()) {
+    if memory_file(row) {
         return Ok(true);
     }
     let live_bot = tx.attachment_bot(&row.file.bot_id, false).await?;
     if !live_bot {
-        // Conservatively keep bound or recent rows of a retired bot until D27
-        // memory references can prove nothing workspace-scoped still points here.
-        if row.message.is_none()
-            && tx.attachment_expired(&row.file.id, now_ms()).await?
-            && !tx
-                .transcript_has_attachment(&row.file.bot_id, &row.file.id, false)
-                .await?
-        {
-            return Ok(false);
-        }
-        return Ok(true);
+        // Deleted bot: only independent references (todos above, or memory-scoped
+        // files until D27 lands) remain retained; ordinary bot message and unbound
+        // attachments must return false so D06 deletes them and frees quota.
+        return Ok(false);
     }
     if let Some(message) = &row.message {
         let rows = tx
@@ -464,6 +457,121 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(exact.content, "one");
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn deleted_bot_cleanup_withdraws_normal_attachments_and_retains_todo_and_memory_refs() {
+        struct LocalRefs;
+        impl files::References<PgRead, PgWrite> for LocalRefs {
+            fn visible<'a>(
+                &'a self,
+                tx: &'a mut PgRead,
+                r: &'a files::Record,
+                b: Option<&'a str>,
+            ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+                Box::pin(visible(tx, r, b))
+            }
+            fn retained<'a>(
+                &'a self,
+                tx: &'a mut PgWrite,
+                r: &'a files::Record,
+            ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+                Box::pin(retained(tx, r))
+            }
+            fn cli_bytes<'a>(
+                &'a self,
+                tx: &'a mut PgWrite,
+            ) -> core_domain::domains::sync_push::Pending<'a, i64> {
+                Box::pin(tx.cli_bytes())
+            }
+            fn cli_object<'a>(
+                &'a self,
+                tx: &'a mut PgWrite,
+                k: &'a str,
+            ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+                Box::pin(tx.cli_object(k))
+            }
+            fn tool<'a>(
+                &'a self,
+                tx: &'a mut PgRead,
+                id: &'a str,
+            ) -> core_domain::domains::sync_push::Pending<'a, Option<files::Tool>> {
+                Box::pin(tool(tx, id))
+            }
+            fn snapshot<'a>(
+                &'a self,
+                tx: &'a mut PgRead,
+                b: Option<&'a str>,
+                p: &'a str,
+            ) -> core_domain::domains::sync_push::Pending<'a, Option<files::Snapshot>> {
+                Box::pin(snapshot(tx, b, p))
+            }
+        }
+
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid, "sess-1").await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            db.seed(&store, &ctx, &fence, SEED).await;
+            let recent = now_ms();
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms) VALUES
+                        (app.current_wid(),'m-dead','dead','local-owner',1,'user','message','k-dead','see [f](/api/attachments/a-dead-msg)',{recent});
+                     INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,bot_id,priority,status,created_at,updated_at) VALUES
+                        (app.current_wid(),'td-keep','personal','local-owner','keep','b2','普通','todo',1,1);
+                     INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id) VALUES
+                        (app.current_wid(),'a-dead-msg','dead','sess-1','msg.txt','text/plain',1024,{recent},'m-dead'),
+                        (app.current_wid(),'a-dead-unbound','dead','sess-1','draft.txt','text/plain',1024,{recent},NULL),
+                        (app.current_wid(),'a-dead-todo','dead','sess-1','todo.png','image/png',1024,{recent},'m-dead'),
+                        (app.current_wid(),'a-dead-mem','dead','memory:doc1','mem.txt','text/plain',1024,{recent},NULL);
+                     INSERT INTO app.todo_attachments(wid,todo_id,attachment_id,sort_order,created_at) VALUES
+                        (app.current_wid(),'td-keep','a-dead-todo',0,1);
+                     INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase) VALUES
+                        (app.current_wid(),'op-del','prev-del','dead',1,'attachments');"
+                ),
+            )
+            .await;
+
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            for (id, expected) in [
+                ("a-dead-msg", false),
+                ("a-dead-unbound", false),
+                ("a-dead-todo", true),
+                ("a-dead-mem", true),
+            ] {
+                let row = tx.attachment(id).await.unwrap().unwrap();
+                assert_eq!(retained(&mut tx, &row).await.unwrap(), expected, "{id}");
+            }
+            let next = tx
+                .clean_attachment_page("op-del", "dead", "", 16, &LocalRefs)
+                .await
+                .unwrap();
+            assert!(next.is_none());
+            tx.commit().await.unwrap();
+
+            let remaining: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM app.chat_attachments WHERE wid=$1 ORDER BY id",
+            )
+            .bind(db.wid)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(remaining, vec!["a-dead-mem", "a-dead-todo"]);
+
+            let retained_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT attachment_id FROM app.attachment_retained WHERE wid=$1 AND operation_id='op-del' ORDER BY attachment_id",
+            )
+            .bind(db.wid)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(retained_ids, vec!["a-dead-mem", "a-dead-todo"]);
         })
         .await
     }
