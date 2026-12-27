@@ -1259,10 +1259,23 @@ mod tests {
             let release=Arc::new(tokio::sync::Notify::new());
             let during=entered.clone();
 
+            let renewals=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let refreshes=renewals.clone();
+            let renewing=entered.clone();
             let after_tool=gate.clone();
             let notice=entered.clone();
             let resume=release.clone();
             let stock_app = Router::new()
+                        .route("/api/v1/finance/delegations/renew", post(move || {
+                            let count=refreshes.clone();
+                            let renewing=renewing.clone();
+                            async move {
+                                count.fetch_add(1,Ordering::SeqCst);
+                                renewing.notify_one();
+                                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE
+                            }
+                        }))
                         .route(core_domain::domains::finance::internal::ACTIVE,post(move |headers:HeaderMap, Json(v):Json<Value>|{
                             let seen=seen.clone();
                             let allow=allow.clone();
@@ -1498,6 +1511,30 @@ mod tests {
                 let mut tx=store.write(&job,&fence).await.unwrap();
                 proof.recheck(&mut tx).await.unwrap();
                 tx.commit().await.unwrap();
+                // A consumer's own locked write still belongs to the original
+                // call, including time queued and cancellation before COMMIT.
+                for queued in [true,false] {
+                    let budget=call();
+                    let checked=prove("sess-fin",&budget).await.unwrap();
+                    let mut writing=store.write(&job,&fence).await.unwrap();
+                    if queued{
+                        let mut blocker=store.write(&job,&fence).await.unwrap();
+                        blocker.lock_workflow().await.unwrap();
+                        let (result,())=tokio::time::timeout(std::time::Duration::from_secs(1),async {
+                            tokio::join!(checked.recheck(&mut writing),async {
+                                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                                budget.cancel.cancel();
+                            })
+                        }).await.unwrap();
+                        assert!(matches!(result,Err(CoreError::Busy)));
+                        drop(writing);
+                        blocker.commit().await.unwrap();
+                    }else{
+                        checked.recheck(&mut writing).await.unwrap();
+                        budget.cancel.cancel();
+                        assert!(matches!(writing.commit().await,Err(CoreError::Busy)));
+                    }
+                }
                 gate.store(1,Ordering::SeqCst);
                 assert!(matches!(prove("sess-fin",&call()).await,Err(CoreError::Unauthorized)));
                 gate.store(2,Ordering::SeqCst);
@@ -1741,7 +1778,7 @@ mod tests {
                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
                     VALUES(app.current_wid(),'run','t-fin','personal','local-owner','c1','b1','rt',1,'worker','conn',1,'model','active',1);
                 INSERT INTO app.run_lease VALUES(app.current_wid(),'c1','run',1,'t-fin','rt',{},'cp',0,9999999999999,1);",fence.epoch())).await;
-            for (name,expected) in [("blocked-before",0),("blocked-send",1),("blocked-after",1),("slow-before",0),("slow-after",1)]{
+            for (name,expected) in [("blocked-before",0),("blocked-send",1),("blocked-after",1),("slow-before",0),("slow-after",1),("renew-wait",0),("renew-sent",0)]{
                 use core_domain::{access::EffectKey,domains::runtime::TOOLS,ports::Effect};
                 use core_store::domains::runtime::ToolReceipt;
                 let key=EffectKey::new(TOOLS,name,"fin1",0).unwrap();
@@ -1758,11 +1795,26 @@ mod tests {
                 let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
                 tx.sending(&attempt).await.unwrap();
                 tx.commit().await.unwrap();
+                if name=="renew-wait"{
+                    // A separate native login, never a projection of the Stock session.
+                    let refresh=cipher.encrypt("synthetic-refresh").unwrap();
+                    db.seed(&store,&job,&fence,&format!("
+                        INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,revoked_at,version)
+                          VALUES(app.current_wid(),'ordinary-owner','personal','local-owner','native-v1',9999999999999,NULL,1);
+                        UPDATE app.tasks SET authorized_session_id='ordinary-owner' WHERE id='t-fin';
+                        UPDATE app.stock_finance_bindings SET expires_at=1,renewal='{refresh}'")).await;
+                }
                 let before=tools_calls.load(Ordering::SeqCst);
                 let mut budget=call();
                 if name=="blocked-before"{gate.store(5,Ordering::SeqCst);}
                 if name=="slow-before"{gate.store(4,Ordering::SeqCst);}
-                let result=if name.starts_with("slow"){
+                let result=if name=="renew-wait"{
+                    let _held=finance.renewal.lock().await;
+                    budget.deadline=tokio::time::Instant::now()+std::time::Duration::from_millis(500);
+                    let outcome=tokio::time::timeout(std::time::Duration::from_secs(2),run_fin_with(name,"t-fin",budget)).await.unwrap();
+                    assert_eq!(renewals.load(Ordering::SeqCst),0);
+                    outcome
+                }else if name.starts_with("slow"){
                     budget.deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(2);
                     tokio::time::timeout(std::time::Duration::from_secs(3),run_fin_with(name,"t-fin",budget)).await.unwrap()
                 }else{
@@ -1786,6 +1838,15 @@ mod tests {
                 assert_eq!(state,if expected==0{("cancelled".into(),"failed".into())}else{("unknown".into(),"unknown".into())});
                 assert_eq!(tools_calls.load(Ordering::SeqCst),before+expected);
             }
+            assert_eq!(renewals.load(Ordering::SeqCst),1);
+            // The interrupted refresh has its own backoff. Neither that HTTP
+            // attempt nor its next waiter may be recorded as a tool send.
+            let deferred=tokio::time::timeout(std::time::Duration::from_secs(2),run_fin("renew-deferred")).await.unwrap();
+            assert!(matches!(deferred,Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+            assert_eq!(renewals.load(Ordering::SeqCst),1);
+            db.seed(&store,&job,&fence,"
+                UPDATE app.tasks SET authorized_session_id='sess-fin' WHERE id='t-fin';
+                UPDATE app.stock_finance_bindings SET expires_at=9999999999999,renewal=NULL").await;
             let baseline_calls=baseline_calls+3;
             assert_eq!(tools_calls.load(Ordering::SeqCst),baseline_calls);
             // 5. Revoked membership rejects BEFORE tools/call.
