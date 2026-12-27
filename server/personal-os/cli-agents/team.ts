@@ -4346,7 +4346,9 @@ export class CliAgentTeamScheduler {
     };
 
     if (mode === "steer") {
-      const result = await this.sendSteerToWorker({
+      // The steer path revives inside its own settle transactions (sent / confirmed /
+      // uncertain), never before the submission result is known.
+      return await this.sendSteerToWorker({
         run,
         runId,
         leadKey,
@@ -4359,16 +4361,11 @@ export class CliAgentTeamScheduler {
         payload: basePayload,
         latestTask,
         needsFollowUp,
+        allowRevive: workerFailed,
         spec,
         link,
         isNative,
       });
-      // Follow-up steers reopen the assignment inside sendSteerToWorker; only a still-open
-      // dispatch needs the explicit revival, and only once delivery has actually succeeded.
-      if (result.ok && workerFailed && !needsFollowUp && this.reviveFailedWorker(workerId, this.clock())) {
-        this.notifyRun(runId);
-      }
-      return result;
     }
 
     this.enforceRecipientQueueLimit(runId, recipient, workerName, true);
@@ -4463,11 +4460,14 @@ export class CliAgentTeamScheduler {
     payload: Record<string, unknown>;
     latestTask: Row | undefined;
     needsFollowUp: boolean;
+    /** The worker row was `failed` (with a live session) when the lead sent: the
+     * follow-up guard and the settle transactions may revive it alongside the reopen. */
+    allowRevive?: boolean;
     spec: FollowUpSpec;
     link: Record<string, unknown>;
     isNative: boolean;
   }): Promise<TeamCallResult> {
-    const { run, runId, leadKey, worker, workerId, workerName, recipient, taskTitle, body, payload, latestTask, needsFollowUp, spec, link, isNative } = input;
+    const { run, runId, leadKey, worker, workerId, workerName, recipient, taskTitle, body, payload, latestTask, needsFollowUp, allowRevive, spec, link, isNative } = input;
     const fail = (reason: string): TeamCallResult => ({
       ok: false,
       error: `无法直接引导 ${workerName}：${reason}。消息未入队，请改用排队投递（\`--queue\`）或用 \`nex stop ${workerName}\` 停止后重派。`,
@@ -4588,9 +4588,13 @@ export class CliAgentTeamScheduler {
 
       // stop can release this seat while submit is awaiting the device. A late
       // receipt must never reopen the assignment or consume a replacement's seat.
+      // A `failed` row the lead explicitly probed (`allowRevive`) counts as seated:
+      // the reopen below revives it, while a mid-flight `nex stop` (`stopped`) and
+      // replaced reviewers still bail out here.
       if (needsFollowUp && !this.store.get(
         `SELECT 1 FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
-         WHERE w.id=? AND w.status='active' AND r.status IN ('active','paused')`, workerId,
+         WHERE w.id=? AND w.review_replaced_by IS NULL AND r.status IN ('active','paused')
+           AND (w.status='active' OR (? AND w.status='failed'))`, workerId, allowRevive ? 1 : 0,
       )) {
         withdrawSteerOutbox(submitted.messageId);
         return { ok: false, error: `${workerName} 已停止，未开启跟进任务。` };
@@ -4600,6 +4604,8 @@ export class CliAgentTeamScheduler {
         this.store.transaction(() => {
           if (needsFollowUp) {
             this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
+          } else if (allowRevive) {
+            this.reviveFailedWorker(workerId, deliveredAt);
           }
           this.store.run(
             `UPDATE cli_team_mail
@@ -4641,6 +4647,10 @@ export class CliAgentTeamScheduler {
         this.store.transaction(() => {
           if (needsFollowUp) {
             this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
+          } else if (allowRevive) {
+            // The result is unknown but the probe was explicit; an active row keeps
+            // `uncertainCodexSteers` able to reconcile this submission later.
+            this.reviveFailedWorker(workerId, deliveredAt);
           }
           this.store.run(
             `UPDATE cli_team_mail
@@ -4718,11 +4728,13 @@ export class CliAgentTeamScheduler {
         return { ok: false, error: "该问题的指派已结束" };
       }
     }
+    if (worker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
     if (worker.status === "stopped") {
       return { ok: false, error: `工人 ${String(worker.name)} 已停止，请用 \`nex start\` 重新派活` };
     }
     // Same probe as `nex send`: a failed worker whose session is still alive receives the
-    // answer, and its row follows once the reply has passed every check below.
+    // answer, but the row only follows if the revival actually lands — an answer is never
+    // queued for a worker that stayed failed.
     if (worker.status === "failed" && !this.sessionLooksAlive(worker.session_key)) {
       return { ok: false, error: `工人 ${String(worker.name)} 失败且其会话已不在设备上，请用 \`nex start\` 重新派活` };
     }
@@ -4730,27 +4742,35 @@ export class CliAgentTeamScheduler {
     this.enforceRecipientQueueLimit(runId, sender, String(worker.name), false);
 
     const ts = this.clock();
-    if (worker.status === "failed") this.reviveFailedWorker(workerId, ts);
-    this.leadDispatchedAt.set(leadKey, ts);
-    this.store.run("UPDATE cli_team_mail SET status='read', read_at=COALESCE(read_at, ?) WHERE id=?", ts, mailId);
-    const leadEngine = this.hub.session(leadKey)?.engine;
-    const answerId = this.enqueueMail({
-      runId,
-      sender: "lead",
-      recipient: sender,
-      type: "answer",
-      subject: `答复 · ${String(worker.title || worker.name)}`,
-      body,
-      replyTo: mailId,
-      payload: {
-        cardKind: "answer",
-        actorEngine: leadEngine,
-        targetEngine: String(worker.engine),
-        targetSessionKey: worker.session_key ? String(worker.session_key) : undefined,
-        workerName: String(worker.name),
-        ...(callRequestId ? { callRequestId } : {}),
-      },
+    const outcome = this.store.transaction(() => {
+      if (worker.status === "failed" && !this.reviveFailedWorker(workerId, ts)) return null;
+      this.leadDispatchedAt.set(leadKey, ts);
+      this.store.run("UPDATE cli_team_mail SET status='read', read_at=COALESCE(read_at, ?) WHERE id=?", ts, mailId);
+      const leadEngine = this.hub.session(leadKey)?.engine;
+      return {
+        answerId: this.enqueueMail({
+          runId,
+          sender: "lead",
+          recipient: sender,
+          type: "answer",
+          subject: `答复 · ${String(worker.title || worker.name)}`,
+          body,
+          replyTo: mailId,
+          payload: {
+            cardKind: "answer",
+            actorEngine: leadEngine,
+            targetEngine: String(worker.engine),
+            targetSessionKey: worker.session_key ? String(worker.session_key) : undefined,
+            workerName: String(worker.name),
+            ...(callRequestId ? { callRequestId } : {}),
+          },
+        }),
+      };
     });
+    if (!outcome) {
+      return { ok: false, error: `工人 ${String(worker.name)} 失败且无法恢复，请用 \`nex start\` 重新派活` };
+    }
+    const answerId = outcome.answerId;
     this.store.audit("team.reply", "cli_team_worker", workerId, {
       actor: `team:${runId}:lead`,
       runId,
@@ -8531,7 +8551,18 @@ export class CliAgentTeamScheduler {
   private reviveFailedWorker(workerId: string, ts: number): boolean {
     return this.store.transaction(() => {
       const gate = reviewFor(this.store, workerId);
-      if (gate && terminal(gate)) return false;
+      if (gate) {
+        // Only the member whose turn it currently is may follow liveness evidence back:
+        // the implementer while implementing/fixing, the reviewer while reviewing.
+        // Waiting, needs_decision (a failed reviewer awaiting the lead's call) and
+        // terminal phases belong to the review state machine — decide/accept/replace
+        // must settle those rows, or `nex done` deadlocks on a running orphan task.
+        const phase = String(gate.pending_phase ?? gate.phase);
+        const mine = String(gate.implementer) === workerId
+          ? phase === "implementing" || phase === "fixing"
+          : String(gate.reviewer) === workerId && phase === "reviewing";
+        if (!mine) return false;
+      }
       const changed = Number(this.store.run(
         "UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=? AND status='failed' AND review_replaced_by IS NULL",
         ts, workerId,
@@ -8588,26 +8619,30 @@ export class CliAgentTeamScheduler {
       this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
     } catch { /* ignore in mock store */ }
     // Reconcile stale `failed` rows against the hub session view. Passive reconciliation
-    // demands evidence newer than the failure itself: an active/waiting turn, or activity
-    // recorded after the failure was written. A quiet idle row (quota exhausted,
-    // unrecoverable model error, aborted launch) proves nothing new and stays `failed`
-    // for the lead to retry. Replaced reviewers and retired review gates never revive.
+    // demands a turn still in flight at least five seconds after the failure was written:
+    // a resumed worker, not the ending of the turn that failed. `lastActivityAt` stays out
+    // of the comparison on purpose — it is a device-clock mtime, and comparing it with
+    // Core's `failed_at` both false-positives on fast device clocks (a quiet idle row
+    // after quota exhaustion) and misses on slow ones. Quiet idle sessions, replaced
+    // reviewers and rows outside their review turn stay `failed` for the lead to retry.
     try {
       const stale = this.store.all(
         `SELECT w.id, w.run_id, w.updated_at AS failed_at, w.session_key FROM cli_team_workers w
          WHERE w.status='failed' AND w.review_replaced_by IS NULL
            AND w.run_id IN (SELECT id FROM cli_team_runs WHERE status IN ('active','paused'))
            AND w.session_key IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM cli_team_reviews g WHERE (g.implementer=w.id OR g.reviewer=w.id)
-                           AND g.phase IN ('accepted','failed','cancelled'))`);
+           AND (NOT EXISTS (SELECT 1 FROM cli_team_reviews g WHERE g.implementer=w.id OR g.reviewer=w.id)
+                OR EXISTS (SELECT 1 FROM cli_team_reviews g
+                           WHERE (g.implementer=w.id AND COALESCE(g.pending_phase, g.phase) IN ('implementing','fixing'))
+                              OR (g.reviewer=w.id AND g.phase='reviewing')))`);
       const revivedRuns = new Set<string>();
       for (const row of stale) {
         const key = String(row.session_key);
         const session = this.hub.session(key);
         if (!session || !session.online || session.hidden || session.archived || session.state === "stopped") continue;
         if (!this.hub.isSessionSyncedOnCurrentLink(key)) continue;
-        const fresh = session.state === "running" || session.state === "waiting"
-          || session.lastActivityAt > Number(row.failed_at);
+        const fresh = (session.state === "running" || session.state === "waiting")
+          && ts - Number(row.failed_at) >= 5_000;
         if (!fresh) continue;
         if (this.reviveFailedWorker(String(row.id), ts)) revivedRuns.add(String(row.run_id));
       }
