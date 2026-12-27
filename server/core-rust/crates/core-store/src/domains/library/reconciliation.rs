@@ -1,0 +1,340 @@
+use super::*;
+use core_domain::domains::{external_bots::organizer::Receipt, library::work::organizer_source};
+use core_domain::{
+    domains::library::work::{Answer, Flight, Organizer},
+    legacy_digest::hash,
+};
+use uuid::Uuid;
+
+impl PgWrite {
+    /// Polling never passes a prompt to the adapter. Isolate lookup errors
+    /// so an unreachable adapter cannot roll back unrelated folders' work.
+    pub async fn library_receipt(&mut self, w: &dyn Organizer<Self>, f: &Flight) -> Result<Answer> {
+        self.begin_item().await?;
+        let result = w.receipt_for(self, f).await;
+        match self.end_item(result).await? {
+            Ok(Answer::Unavailable) => Ok(Answer::Pending),
+            Ok(answer) => Ok(answer),
+            Err(e @ (CoreError::Unauthorized | CoreError::Forbidden)) => Err(e),
+            Err(_) => Ok(Answer::Pending),
+        }
+    }
+
+    pub async fn library_rejected(&mut self, f: &Flight, kind: &str, at: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app.library_rejections(wid,request_key,started_at,kind,reason,rejected_at)
+            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.context().wid())
+        .bind(&f.key)
+        .bind(f.started)
+        .bind(kind)
+        .bind(if kind == "merge" {
+            "merge_rejected"
+        } else {
+            "invalid_result"
+        })
+        .bind(at)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub async fn library_reject_draft(&mut self, chapter: &str, ticket: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.library_drafts SET failures=3,inflight='{}',review_cipher='',next_at=0
+             WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
+        )
+        .bind(self.context().wid())
+        .bind(chapter)
+        .bind(ticket)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub async fn library_drop_draft(&mut self, chapter: &str, ticket: Uuid, at: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.library_drafts SET inflight='{}',review_cipher='',next_at=$4
+            WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
+        )
+        .bind(self.context().wid())
+        .bind(chapter)
+        .bind(ticket)
+        .bind(at + 15000)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Leave the covered cursor intact. Rebuild from currently authorized
+    /// inputs in a later pass, with a fresh attempt version.
+    pub async fn library_drop_flight(&mut self, folder: &str, f: &Flight, at: i64) -> Result<()> {
+        sqlx::query("UPDATE app.matter_state SET inflight='{}',next_at=$5,last_error=NULL
+            WHERE wid=$1 AND project_key=$2 AND inflight->>'key'=$3 AND (inflight->>'started')::bigint=$4")
+            .bind(self.context().wid()).bind(folder).bind(&f.key).bind(f.started).bind(at+15000)
+            .execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+
+    /// The workflow and cursor rows are already locked. Save the request
+    /// together with outbox acceptance or the last successfully applied slice.
+    pub async fn library_save_flight(&mut self, folder: Option<&str>, f: &Flight) -> Result<()> {
+        let wid = self.context().wid();
+        let due = if f.unknown { i64::MAX } else { f.next_at };
+        let result=if let Some(folder)=folder {
+            sqlx::query("UPDATE app.matter_state SET inflight=$3,next_at=$4,last_error=$5 WHERE wid=$1 AND project_key=$2")
+                .bind(wid).bind(folder).bind(json!(f)).bind(due).bind(f.unknown.then_some("整理结果待核实")).execute(self.connection()).await
+        } else if !f.range_key.is_empty(){
+            sqlx::query("INSERT INTO app.library_sort_wait(wid,range_key,inflight,next_at) VALUES($1,$2,$3,$4)
+                ON CONFLICT(wid,range_key) DO UPDATE SET inflight=$3,next_at=$4")
+                .bind(wid).bind(&f.range_key).bind(json!(f)).bind(due).execute(self.connection()).await
+        }else{
+            sqlx::query("UPDATE app.matter_sorting SET inflight=$2,next_at=$3 WHERE wid=$1 AND id=1")
+                .bind(wid).bind(json!(f)).bind(due).execute(self.connection()).await
+        }.map_err(db_error)?;
+        if result.rows_affected() != 1 {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    /// Reserve the original IDs before advancing the main scan. A late
+    /// receipt only finishes its own range and never rewinds that scan.
+    pub async fn library_defer_sort(&mut self, f: &mut Flight, at: i64) -> Result<()> {
+        if f.range_key.is_empty() && !f.pages.is_empty() {
+            f.range_key = f.key.clone();
+            // Install the new reference before retiring the main cursor.
+            self.library_save_flight(None, f).await?;
+            return self.library_sorted(&f.end.1, 0, false, at).await;
+        }
+        self.library_save_flight(None, f).await
+    }
+    pub async fn library_finish_sort(&mut self, f: &Flight, at: i64) -> Result<()> {
+        if f.range_key.is_empty() {
+            return self
+                .library_sorted(&f.end.1, 0, f.end.1.is_empty(), at)
+                .await;
+        }
+        let n = sqlx::query("DELETE FROM app.library_sort_wait WHERE wid=$1 AND range_key=$2")
+            .bind(self.context().wid())
+            .bind(&f.range_key)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        if n.rows_affected() != 1 {
+            return Err(stale());
+        }
+        Ok(())
+    }
+    pub async fn library_reserved_pages(&mut self) -> Result<std::collections::HashSet<String>> {
+        let ids = sqlx::query_scalar::<_, String>(
+            "SELECT p->>'id' FROM app.library_sort_wait w
+            CROSS JOIN LATERAL jsonb_array_elements(w.inflight->'pages') p WHERE wid=$1",
+        )
+        .bind(self.context().wid())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(ids.into_iter().collect())
+    }
+
+    pub async fn library_draft_flight(
+        &mut self,
+        id: &str,
+        ticket: Uuid,
+    ) -> Result<(Option<Flight>, String)> {
+        let (raw,review)=sqlx::query_as::<_,(Value,String)>("SELECT inflight,review_cipher FROM app.library_drafts WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 FOR UPDATE")
+            .bind(self.context().wid()).bind(id).bind(ticket).fetch_one(self.connection()).await.map_err(db_error)?;
+        Ok((jobs::flight(raw)?, review))
+    }
+    pub async fn library_wait_draft(
+        &mut self,
+        id: &str,
+        ticket: Uuid,
+        f: &Flight,
+        review: &str,
+    ) -> Result<()> {
+        let n = sqlx::query(
+            "UPDATE app.library_drafts SET inflight=$4,review_cipher=$5,next_at=$6
+            WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .bind(ticket)
+        .bind(json!(f))
+        .bind(review)
+        .bind(f.next_at)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        if n.rows_affected() != 1 {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    /// Called by D15/D22 in the transaction that records a terminal result.
+    /// This is a wake-up only, never authorization to resend or trust a reply.
+    pub async fn library_reconciled(&mut self, key: &str) -> Result<bool> {
+        self.library_reconciled_many(&[key]).await
+    }
+    /// An assistant change must reach accepted work even if it is parked.
+    /// Keep the original confirmation clock and the immutable receipt.
+    pub(crate) async fn library_wake_prepared(&mut self, bot: Option<&str>) -> Result<()> {
+        for table in ["matter_state", "matter_sorting", "library_sort_wait"] {
+            let sql = format!(
+                "UPDATE app.{table} SET next_at=0 WHERE wid=$1 AND inflight->>'prepared'='true'
+                 AND ($2::text IS NULL OR inflight->>'organizer'=$2)"
+            );
+            sqlx::query(&sql)
+                .bind(self.context().wid())
+                .bind(bot)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        self.notify_on_commit("library.matters");
+        Ok(())
+    }
+
+    /// The owner disabled the library. Removing the last reference also
+    /// destroys the encrypted continuation via library_drop_actions.
+    pub async fn library_discard_prepared(&mut self) -> Result<()> {
+        self.lock_workflow().await?;
+        for sql in [
+            "UPDATE app.matter_state SET inflight='{}',next_at=0,last_error=NULL WHERE wid=$1 AND inflight->>'prepared'='true'",
+            "UPDATE app.matter_sorting SET inflight='{}',next_at=0 WHERE wid=$1 AND inflight->>'prepared'='true'",
+            "DELETE FROM app.library_sort_wait WHERE wid=$1 AND inflight->>'prepared'='true'",
+        ] {
+            sqlx::query(sql)
+                .bind(self.context().wid())
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn library_reconciled_many(&mut self, keys: &[&str]) -> Result<bool> {
+        let wid = self.context().wid();
+        let mut resumed = false;
+        for q in [
+            "UPDATE app.matter_state SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=ANY($2)",
+            "UPDATE app.matter_sorting SET next_at=0 WHERE wid=$1 AND inflight->>'key'=ANY($2)",
+            "UPDATE app.library_sort_wait SET next_at=0 WHERE wid=$1 AND inflight->>'key'=ANY($2)",
+        ] {
+            resumed |= sqlx::query(q)
+                .bind(wid)
+                .bind(keys)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?
+                .rows_affected()
+                > 0;
+        }
+        if resumed {
+            self.notify_on_commit("library.matters");
+        }
+        let draft=sqlx::query("UPDATE app.library_drafts SET next_at=0 WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=ANY($2)")
+            .bind(wid).bind(keys).execute(self.connection()).await.map_err(db_error)?.rows_affected()>0;
+        if draft {
+            self.notify_on_commit("library.drafts");
+        }
+        Ok(resumed || draft)
+    }
+    /// The caller holds the workflow lock. Do not advance another cursor,
+    /// undo committed slices, or let a late receipt revive a closed request.
+    pub async fn library_close_unknown(
+        &mut self,
+        source: &Snapshot,
+        key: &str,
+        at: i64,
+    ) -> Result<()> {
+        owner(self.context(), source)?;
+        let wid = self.context().wid();
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.library_closed WHERE wid=$1 AND request_key=$2 AND kind<>'index')",
+        )
+        .bind(wid)
+        .bind(key)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?
+        {
+            return Ok(());
+        }
+        let row = self
+            .library_unknown(source, at, Some(key))
+            .await?
+            .pop()
+            .ok_or(CoreError::NotFound)?;
+        let kind = string(&row["kind"]);
+        let source_key =
+            organizer_source(key, row["startedAt"].as_i64().ok_or(CoreError::Internal)?);
+        if self.organizer_receipt(&source_key).await? == Some(Receipt::Pending) {
+            self.organizer_cancel(Some(&source_key)).await?;
+        }
+        let sql=match kind {
+            "matters"=>"UPDATE app.matter_state SET covered_until=(inflight#>>'{end,0}')::bigint,covered_turn=inflight#>>'{end,1}',
+                failures=0,retry_until=0,retry_turn='',inflight='{}',next_at=0,last_error='结果不明，已关闭'
+                WHERE wid=$1 AND inflight->>'key'=$2",
+            "regroup" if row["detached"]==true=>"DELETE FROM app.library_sort_wait WHERE wid=$1 AND inflight->>'key'=$2",
+            "regroup"=>"UPDATE app.matter_sorting SET page_cursor=inflight#>>'{end,1}',failures=0,inflight='{}',next_at=0,
+                done_at=CASE WHEN inflight#>>'{end,1}'='' THEN (inflight->>'started')::bigint END WHERE wid=$1 AND inflight->>'key'=$2",
+            "compose"|"review"=>"UPDATE app.library_drafts SET inflight='{}',review_cipher='',failures=3,next_at=0
+                WHERE wid=$1 AND inflight->>'key'=$2",
+            _=>return Err(CoreError::Internal)
+        };
+        let changed = sqlx::query(sql)
+            .bind(wid)
+            .bind(key)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        if changed.rows_affected() != 1 {
+            return Err(stale());
+        }
+        sqlx::query("INSERT INTO app.library_closed(wid,request_key,kind,actor_digest,closed_at) VALUES($1,$2,$3,$4,$5)")
+            .bind(wid).bind(key).bind(kind).bind(hash(&source.owner_user_id)).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        self.notify_on_commit(match kind {
+            "compose" | "review" => "library.drafts",
+            _ => "library.matters",
+        });
+        Ok(())
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    /// Also expose expired requests whose source folder or bot vanished.
+    /// No dependency on the scheduler, a model connection or decrypted text.
+    pub async fn library_unknown(
+        &mut self,
+        source: &Snapshot,
+        at: i64,
+        key: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        owner(self.context(), source)?;
+        sqlx::query_scalar("SELECT jsonb_build_object('key',f->>'key','kind',kind,'startedAt',(f->>'started')::bigint,
+             'detached',detached,'appliedOffset',(f->>'offset')::bigint-coalesce(jsonb_array_length(f->'retry_pages'),0),
+             'pageCount',jsonb_array_length(f->'pages'))
+             FROM (
+              SELECT inflight AS f,'matters' AS kind,false AS detached FROM app.matter_state WHERE wid=$1 AND inflight<>'{}'
+              UNION ALL SELECT inflight,'regroup',false FROM app.matter_sorting WHERE wid=$1 AND inflight<>'{}'
+              UNION ALL SELECT inflight,'regroup',true FROM app.library_sort_wait WHERE wid=$1
+              UNION ALL SELECT inflight,CASE WHEN review_cipher='' THEN 'compose' ELSE 'review' END,false
+                FROM app.library_drafts WHERE wid=$1 AND inflight<>'{}'
+             ) r WHERE (f->>'unknown'='true' OR
+                (coalesce(f->>'confirmed_at',f->>'started')::bigint<=$2 AND
+                 (f->>'external' IS DISTINCT FROM 'true' OR f->>'confirmed_at' IS NOT NULL
+                   OR NOT EXISTS (SELECT FROM app.organizer_requests q
+                     WHERE q.wid=$1 AND q.domain='library' AND q.source_id=f->>'key'
+                     AND q.version=(f->>'started')::bigint AND q.status IN ('waiting','open')))))
+             AND ($3::text IS NULL OR f->>'key'=$3) ORDER BY f->>'key'")
+            .bind(self.context().wid()).bind(at.saturating_sub(1_800_000)).bind(key)
+            .fetch_all(self.connection()).await.map_err(db_error)
+    }
+}

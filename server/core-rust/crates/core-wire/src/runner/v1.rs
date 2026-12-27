@@ -319,9 +319,13 @@ pub struct Usage {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedHandover {
+    /// A preparation is a virtual child of the snapshot's selected tip.
+    #[serde(default)]
+    pub branch_head: String,
+    #[serde(default)]
     pub history_through: u64,
+    #[serde(default)]
     pub privacy_epoch: u64,
-    pub merged_summary_ids: Vec<String>,
     pub first_entry: String,
     pub last_entry: String,
     pub started_at: i64,
@@ -365,9 +369,14 @@ pub enum CompactMode {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compact {
+    // Only the supervisor can construct a proof. No field in an incoming
+    // Compact frame participates in this decision.
+    #[serde(skip)]
+    pub branch_head: String,
+    #[serde(skip)]
     pub history_through: u64,
+    #[serde(skip)]
     pub privacy_epoch: u64,
-    pub merged_summary_ids: Vec<String>,
     pub compact_mode: CompactMode,
     pub failure: Option<FailureCode>,
     pub first_entry: String,

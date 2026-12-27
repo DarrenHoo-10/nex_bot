@@ -53,6 +53,24 @@ impl PreparedHistory {
     }
 }
 
+impl<M> PgTx<M> {
+    /// A device restarts with epoch one. Both visible views constrain what
+    /// we can accept, but an interrupted staging generation must not do so.
+    pub async fn cli_history_epoch(&mut self, key: &str) -> Result<Option<i64>> {
+        sqlx::query_scalar(
+            "SELECT nullif(greatest(
+            coalesce((SELECT max(epoch) FROM app.cli_agent_items
+                      WHERE wid=app.current_wid() AND session_key=$1),0),
+            coalesce((SELECT max(epoch) FROM app.cli_current_conversation
+                      WHERE wid=app.current_wid() AND session_key=$1),0)),0)",
+        )
+        .bind(key)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+}
+
 impl PgWrite {
     /// Every transaction checks the socket (caller), session and visible epoch.
     /// A large snapshot is private until its last batch and the generation

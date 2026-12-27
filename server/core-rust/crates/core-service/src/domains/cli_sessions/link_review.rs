@@ -365,7 +365,7 @@ async fn full_conversation_history_persists_twenty_thousand_items_without_losing
         for part in 0..100 {
             let rows=(0..200).map(|i| {
                 let index=part*200+i;
-                json!({"id":index.to_string(),"turnId":part.to_string(),"seq":index+1,"ts":index,"kind":"assistant","text":"synthetic"})
+                json!({"id":index.to_string(),"turnId":part.to_string(),"seq":index+1,"ts":index,"kind":if index==0 {"user"} else {"assistant"},"text":"synthetic"})
             }).collect::<Vec<_>>();
             send.try_send(json!({"type":"cli.items","view":"conversation","epoch":2,"reset":part==0,"continues":part!=99,"items":rows})).unwrap();
         }
@@ -515,17 +515,19 @@ async fn exhausted_batch_retries_request_a_pinned_reset_and_reject_intervening_d
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
         h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["conversation".into()]);
+        h.0.streams.lock().unwrap().watchers.insert(KEY.into(), 1);
+        history(&h,socket,json!({"type":"cli.items","epoch":2,"reset":true,"items":[{"id":"raw","kind":"assistant","ts":1,"seq":1}]})).await;
         let (send, rx) = mpsc::channel(4);
         let (frames, mut ops) = mpsc::channel(2);
         h.0.test_frames.set(frames).unwrap();
         let mut events = h.0.events.subscribe();
-        let snapshot = |id: &str, reset: bool| json!({"type":"cli.items","view":"conversation","epoch":1,"reset":reset,"items":[{"id":id,"turnId":"turn","seq":1,"ts":1,"kind":"assistant"}]});
+        let snapshot = |id: &str, reset: bool, epoch: i64| json!({"type":"cli.items","view":"conversation","epoch":epoch,"reset":reset,"items":[{"id":id,"turnId":"turn","seq":1,"ts":1,"kind":"assistant"}]});
         let mut hold = db.admin.begin().await.unwrap();
-        sqlx::query("LOCK TABLE app.cli_agent_conversation IN ACCESS EXCLUSIVE MODE")
+        sqlx::query("LOCK TABLE app.cli_agent_conversation IN SHARE MODE")
             .execute(&mut *hold)
             .await
             .unwrap();
-        send.try_send(snapshot("failed", true)).unwrap();
+        send.try_send(snapshot("failed", true, 2)).unwrap();
         let run = h.history(KEY, socket, rx, Arc::new(Semaphore::new(1)));
         let device = async {
             let (d, target, op) = timeout(Duration::from_secs(15), ops.recv())
@@ -534,10 +536,14 @@ async fn exhausted_batch_retries_request_a_pinned_reset_and_reject_intervening_d
                 .unwrap();
             assert_eq!((d.as_str(), target), ("d", socket));
             assert_eq!(op["op"], "watch");
-            assert_eq!(op["args"], json!({"ref":"pi:test","view":"both"}));
+            assert_eq!(
+                op["args"],
+                json!({"ref":"pi:test","view":"both","epochFloor":2})
+            );
             hold.commit().await.unwrap();
-            send.try_send(snapshot("delta", false)).unwrap();
-            send.try_send(snapshot("recovered", true)).unwrap();
+            send.try_send(snapshot("stale", true, 1)).unwrap();
+            send.try_send(snapshot("delta", false, 2)).unwrap();
+            send.try_send(snapshot("recovered", true, 2)).unwrap();
             drop(send);
         };
         let (result, ()) = tokio::join!(run, device);
@@ -601,3 +607,6 @@ async fn paged_reset_replaces_only_covered_turns_and_reclaims_an_abandoned_gener
     }
     isolated(run).await;
 }
+
+#[path = "link_restart.rs"]
+mod restart;

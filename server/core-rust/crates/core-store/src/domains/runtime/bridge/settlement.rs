@@ -1,0 +1,108 @@
+//! D04 verifies the connection, wire proof and mask revision under the
+//! same workflow lock. D08 receives the final JSON and its digest by reference.
+use super::*;
+use devices::{MaskedResult, ReceiptProof, Settled};
+use registration::ReceiptSource;
+
+pub(super) async fn settle(
+    tx: &mut PgWrite,
+    proof: &ReceiptProof<'_>,
+    masked: MaskedResult<'_>,
+) -> Result<Settled> {
+    tx.lock_workflow().await?;
+    if proof.id.is_empty()
+        || proof.device.is_empty()
+        || proof.digest.is_empty()
+        || proof.wire_hash.trim().is_empty()
+        || masked.json.is_empty()
+        || masked.digest.is_empty()
+    {
+        return Err(CoreError::Invalid);
+    }
+    let owner = match tx.context().principal() {
+        Principal::User(user) if tx.context().session().is_some() => Some(user.clone()),
+        Principal::Device(device) if device == proof.device => None,
+        _ => return Err(CoreError::NotFound),
+    };
+    // Never interpret an unauthorized, forgotten or pruned tool as a
+    // device-only operation. The latter must have its own verified dispatch.
+    let row: Option<(String,)> = get!(tx,
+        "SELECT c.status
+         FROM app.tool_calls c
+         WHERE c.wid=app.current_wid() AND c.id=$1 AND c.target_kind='device'
+           AND c.target_id=$2 AND c.argument_hash=$3 AND c.retention_stage=0
+           AND ($4::text IS NULL OR c.owner_user_id=$4)
+           AND control.allowed(app.current_wid(),ARRAY['runtime'])
+           AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id)
+           AND NOT EXISTS(SELECT FROM app.device_calls d WHERE d.wid=c.wid AND d.id=c.id
+             AND (d.workspace_id,d.owner_user_id,d.bot_id,d.device_id) IS DISTINCT FROM
+                 (c.workspace_id,c.owner_user_id,c.bot_id,c.target_id))
+           AND NOT EXISTS(SELECT FROM app.device_dispatch p WHERE p.wid=c.wid AND p.id=c.id
+             AND (p.task_id,p.conversation_id,p.device_id,p.argument_hash) IS DISTINCT FROM
+                 (c.task_id,c.conversation_id,c.target_id,c.argument_hash))
+         FOR UPDATE OF c",proof.id,proof.device,proof.digest,owner.as_deref());
+    let Some((status,)) = row else {
+        let native:bool=val!(tx,"SELECT EXISTS(
+             SELECT FROM app.device_calls d JOIN app.device_dispatch p USING(wid,id,device_id)
+             WHERE d.wid=app.current_wid() AND d.id=$1 AND d.device_id=$2 AND p.argument_hash=$3
+               AND d.status IN ('delivered','running','unknown') AND d.received_at IS NULL
+               AND ($4::text IS NULL OR d.owner_user_id=$4)
+               AND control.allowed(app.current_wid(),ARRAY['runtime'])
+               AND NOT EXISTS(SELECT FROM app.tool_calls c WHERE c.wid=d.wid AND c.id=d.id)
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=p.wid AND f.task_id=p.task_id))",
+               proof.id,proof.device,proof.digest,owner.as_deref());
+        return if native {
+            Ok(Settled::Kept)
+        } else {
+            Err(CoreError::NotFound)
+        };
+    };
+    let outcome = if proof.failed {
+        ToolOutcome::Failed
+    } else {
+        ToolOutcome::Succeeded
+    };
+    match status.as_str() {
+        "unknown" => {
+            let op = tx.operation(proof.id).await?;
+            let decision = tx.start_reconciliation(&op, proof.wire_hash).await?;
+            tx.store_result(proof.id, outcome, masked.json, masked.digest, json!([]))
+                .await?;
+            tx.complete_reconciliation(&op, proof.wire_hash, &decision, !proof.failed)
+                .await?;
+        }
+        "executing" => {
+            // The proof identifies the locked call. Read its original attempt
+            // and live generation together, without loading the arguments or
+            // reconstructing a worker observation from the device result.
+            let (key,attempt_id,run,through):(String,Uuid,String,i64)=get!(tx,
+                "SELECT o.effect_key,o.attempt_id,l.run_id,l.through FROM app.tool_calls c
+                 JOIN app.outbox o ON o.wid=c.wid AND o.effect_key=c.effect_key AND o.payload_ref=c.id
+                 JOIN app.tasks t ON t.wid=c.wid AND t.id=c.task_id AND t.status='running' AND t.ended_at IS NULL
+                 JOIN app.run_lease l ON l.wid=c.wid AND l.task_id=t.id AND l.generation=t.run_generation
+                   AND l.conversation_id=c.conversation_id AND l.runtime_id=c.runtime_session_id AND l.run_id=c.delivery_run
+                 WHERE c.wid=app.current_wid() AND c.id=$1 AND o.kind=$2 AND o.state='sending'
+                   AND o.claim_epoch=$3 AND l.owner_epoch=o.claim_epoch
+                 FOR UPDATE OF t,l,o",proof.id,TOOLS,number(tx.fence().epoch())?).ok_or(CoreError::StaleFence)?;
+            let attempt = Attempt {
+                key: EffectKey::from_stored(&key)?,
+                attempt_id,
+                kind: TOOLS.into(),
+                payload_ref: proof.id.into(),
+            };
+            tx.store_result(proof.id, outcome, masked.json, masked.digest, json!([]))
+                .await?;
+            tx.finish(&attempt, Outcome::Sent(proof.id)).await?;
+            tx.save_tool_receipt(
+                &attempt,
+                &run,
+                through,
+                masked.digest,
+                ReceiptSource::Device,
+            )
+            .await?;
+        }
+        _ => return Err(CoreError::StaleFence),
+    }
+    Ok(Settled::InTool)
+}

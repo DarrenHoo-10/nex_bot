@@ -271,7 +271,7 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
         }
         db.phase("IMPORTING").await;
         let secrets = Secrets::from_root(&[7; 32], None).unwrap();
-        let plan = Plan {
+        let mut plan = Plan {
             wid: db.wid,
             version: "D02",
             chunk_size: 8,
@@ -291,6 +291,7 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
         }
         let files = stage.snapshots(&tables);
         assert!(plan.run(&db.import, &files, |_| false).await.is_err());
+        plan.seal = true;
         let result = plan.run(&db.import, &files, |_| true).await;
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir_all(out).unwrap();

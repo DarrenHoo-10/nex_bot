@@ -65,14 +65,23 @@ struct Exchange {
     calls: AtomicUsize,
     sent: tokio::sync::Notify,
     reply: tokio::sync::Notify,
+    checking: tokio::sync::Notify,
+    confirmed: tokio::sync::Notify,
+}
+#[derive(Default, Clone)]
+struct Mock {
+    count: Arc<AtomicUsize>,
+    exchange: Option<Arc<Exchange>>,
+    checks: Arc<Checks>,
 }
 #[derive(Default)]
-struct Mock {
-    count: AtomicUsize,
-    exchange: Option<Arc<Exchange>>,
+struct Checks {
+    outage: AtomicUsize,
+    probes: AtomicUsize,
+    requests: AtomicUsize,
 }
 impl<M: Send> SessionCheck<core_store::postgres::PgTx<M>> for Mock {
-    fn check_session<'a>(
+    fn session<'a>(
         &'a self,
         _: &'a mut core_store::postgres::PgTx<M>,
         id: &'a str,
@@ -81,9 +90,25 @@ impl<M: Send> SessionCheck<core_store::postgres::PgTx<M>> for Mock {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
 }
-impl Runtime<PgWrite> for Mock {
-    fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
-        self.check_session(tx, id, version)
+impl Runtime<PgWrite, PgRead> for Mock {
+    fn active<'a>(&'a self, _: &'a WorkspaceContext, id: &'a str, v: i64) -> Pending<'a, bool> {
+        Box::pin(async move {
+            // The real check crosses a socket and is never ready at once.
+            tokio::task::yield_now().await;
+            if let Some(exchange) = &self.exchange
+                && exchange.calls.load(Ordering::SeqCst) != 0
+            {
+                exchange.checking.notify_one();
+                exchange.confirmed.notified().await;
+            }
+            self.checks.probes.fetch_add(1, Ordering::SeqCst);
+            match self.checks.outage.swap(0, Ordering::SeqCst) {
+                1 => Err(CoreError::Busy),
+                2 => Err(CoreError::Timeout),
+                3 => Ok(false),
+                _ => Ok(id == "owner" && v == 1),
+            }
+        })
     }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -130,6 +155,7 @@ impl Runtime<PgWrite> for Mock {
 impl provider::Transport for Mock {
     fn request<'a>(&'a self, r: provider::Request) -> Pending<'a, provider::Reply> {
         Box::pin(async move {
+            self.checks.requests.fetch_add(1, Ordering::SeqCst);
             if let Some(exchange) = &self.exchange {
                 assert_eq!(r.url, "https://github.com/login/device/code");
                 exchange.calls.fetch_add(1, Ordering::SeqCst);
@@ -469,6 +495,8 @@ fn transient_callback_errors_are_retryable() {
 enum StopDuringRequest {
     NoReply,
     LateReply,
+    DuringCheck,
+    StalledCheck,
     Crash,
 }
 
@@ -478,6 +506,10 @@ async fn stop_during_request(db: Database, mode: StopDuringRequest) {
     let ctx = context(db.wid, owner.clone()).await;
     let worker = context(db.wid, Principal::Job(WORK.into())).await;
     let exchange = Arc::new(Exchange::default());
+    let during_check = matches!(
+        mode,
+        StopDuringRequest::DuringCheck | StopDuringRequest::StalledCheck
+    );
     let app = |store| {
         AppState::new(
             CancellationToken::new(),
@@ -490,7 +522,10 @@ async fn stop_during_request(db: Database, mode: StopDuringRequest) {
         )
         .with_service(VaultKey::from_root(&[5; 32], None).expect("key"))
         .with_service(Connectors {
-            port: Box::new(Mock::default()),
+            port: Box::new(Mock {
+                exchange: during_check.then(|| exchange.clone()),
+                ..Default::default()
+            }),
             transport: Box::new(Mock {
                 exchange: Some(exchange.clone()),
                 ..Default::default()
@@ -565,11 +600,20 @@ async fn stop_during_request(db: Database, mode: StopDuringRequest) {
         workers.shutdown().await;
         assert_eq!(receipt().await, ("sending".into(), 1, None, false));
     } else {
+        if during_check {
+            exchange.reply.notify_one();
+            timeout(Duration::from_secs(5), exchange.checking.notified())
+                .await
+                .expect("post-send verification started");
+        }
         let started = Instant::now();
         state.shutdown.cancel();
         if matches!(mode, StopDuringRequest::LateReply) {
             sleep(Duration::from_millis(100)).await;
             exchange.reply.notify_one();
+        } else if matches!(mode, StopDuringRequest::DuringCheck) {
+            sleep(Duration::from_millis(100)).await;
+            exchange.confirmed.notify_one();
         }
         timeout(DRAIN_TIMEOUT, workers.join_next())
             .await
@@ -577,7 +621,10 @@ async fn stop_during_request(db: Database, mode: StopDuringRequest) {
             .expect("job")
             .expect("join")
             .expect("drained");
-        if matches!(mode, StopDuringRequest::LateReply) {
+        if matches!(
+            mode,
+            StopDuringRequest::LateReply | StopDuringRequest::DuringCheck
+        ) {
             let (status, attempts, result, cleared) = receipt().await;
             assert_eq!((status.as_str(), attempts, cleared), ("sent", 1, true));
             assert_eq!(result.expect("saved")["userCode"], "XXXX-TEST");
@@ -585,6 +632,12 @@ async fn stop_during_request(db: Database, mode: StopDuringRequest) {
             return;
         }
         assert_eq!(receipt().await, unknown);
+        if matches!(mode, StopDuringRequest::StalledCheck) {
+            // The pending check must get the grace period but must not
+            // consume the normal 13s timeout before registration.
+            assert!(started.elapsed() >= Duration::from_secs(2));
+            assert!(started.elapsed() < RECHECK);
+        }
         eprintln!(
             "G5_DRAIN unknown committed after {} ms",
             started.elapsed().as_millis()
@@ -627,6 +680,14 @@ async fn drain_records_unknown_before_exit_and_restart_does_not_resend() {
 #[tokio::test]
 async fn drain_keeps_a_reply_received_during_shutdown() {
     isolated(|db| stop_during_request(db, StopDuringRequest::LateReply)).await;
+}
+#[tokio::test]
+async fn drain_keeps_a_reply_when_shutdown_starts_during_verification() {
+    isolated(|db| stop_during_request(db, StopDuringRequest::DuringCheck)).await;
+}
+#[tokio::test]
+async fn drain_limits_a_stalled_verification_and_does_not_replay() {
+    isolated(|db| stop_during_request(db, StopDuringRequest::StalledCheck)).await;
 }
 #[tokio::test]
 async fn restart_fences_a_sent_request_even_if_the_original_worker_was_aborted() {
@@ -712,4 +773,229 @@ async fn shutdown_between_partial_commit_and_scheduler_return_succeeds() {
         assert!(tx.commit_workflow_batch(TICK).await.is_err());
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn auth_outage_defers_each_unsent_operation_without_consuming_its_code() {
+    use Ordering::SeqCst;
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let operator = Principal::User("local-owner".into());
+        let ctx = context(db.wid, operator.clone()).await;
+        let worker = context(db.wid, Principal::Job(WORK.into())).await;
+        let callback = context(db.wid, Principal::Callback("oauth.gmail".into())).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let mock = Mock::default();
+        let key = VaultKey::from_root(&[5; 32], None).unwrap();
+        let svc = Services {
+            port: &mock,
+            key: &key,
+            config: &config(),
+        };
+        let state = AppState::new(
+            CancellationToken::new(),
+            HttpConfig {
+                core_id: "test".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Owner(db.wid, operator)),
+        )
+        .with_service(VaultKey::from_root(&[5; 32], None).unwrap())
+        .with_service(Connectors {
+            port: Box::new(mock.clone()),
+            transport: Box::new(mock.clone()),
+            config: config(),
+        });
+        let tick = async |n: usize| {
+            (JOBS[n].run)(jobs::Run {
+                state: state.clone(),
+                context: worker.clone(),
+                fence: fence.clone(),
+                stop: CancellationToken::new(),
+                phase: jobs::Phase::Tick,
+            })
+            .await
+            .unwrap();
+        };
+        let begin = async |provider: &str| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let res = tx
+                .connector_command(&svc, "oauth/start", &json!({"provider":provider}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            res
+        };
+        let retry = async |op: &str, external: usize| {
+            let before = mock.checks.requests.load(SeqCst);
+            for outage in [1, 2] {
+                mock.checks.outage.store(outage, SeqCst);
+                tick(1).await;
+                assert_eq!(mock.checks.requests.load(SeqCst), before);
+                let row:(String,i32,bool,String)=sqlx::query_as(
+                    "SELECT o.state,o.attempts,w.material IS NOT NULL AND w.result IS NULL,a.status
+                     FROM app.connector_work w JOIN app.outbox o ON o.wid=w.wid AND o.payload_ref=w.id
+                     JOIN app.connector_oauth a ON a.wid=w.wid AND a.id=w.target WHERE w.operation=$1")
+                    .bind(op).fetch_one(&db.admin).await.unwrap();
+                assert_eq!(
+                    row,
+                    (
+                        "ready".into(),
+                        0,
+                        true,
+                        if op == "device_begin" {
+                            "pending"
+                        } else {
+                            "exchanging"
+                        }
+                        .into()
+                    )
+                );
+                sleep(Duration::from_millis(1050)).await;
+            }
+            let probes = mock.checks.probes.load(SeqCst);
+            tick(1).await;
+            assert_eq!(mock.checks.requests.load(SeqCst) - before, external);
+            // One initial check, one before each additional request, one before publication.
+            assert_eq!(mock.checks.probes.load(SeqCst) - probes, external + 1);
+        };
+        assert!(matches!(begin("github").await, Answer::Pending(_)));
+        assert_eq!(mock.checks.probes.load(SeqCst), 0);
+        retry("device_begin", 1).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.connector_oauth SET poll_after=0 WHERE device IS NOT NULL",
+        )
+        .await;
+        tick(0).await;
+        retry("device_poll", 2).await;
+        let Answer::Done(start) = begin("gmail").await else {
+            panic!("missing browser flow")
+        };
+        let url = start["authorizationUrl"].as_str().unwrap();
+        let params = callback_query(url.split_once('?').unwrap().1);
+        let state = params.into_iter().find(|(k, _)| k == "state").unwrap().1;
+        let query = [("state".into(), state), ("code".into(), "test".into())];
+        let mut verified = store
+            .read(&callback)
+            .await
+            .unwrap()
+            .connector_callback_session("gmail", &query)
+            .await
+            .unwrap();
+        mock.checks.outage.store(2, SeqCst);
+        recheck(&mut verified, &callback, &mock).await.unwrap();
+        let mut tx = store.write(&callback, &fence).await.unwrap();
+        assert!(
+            tx.connector_callback(&svc, &verified, "gmail", &query)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tx.commit().await.unwrap();
+        retry("exchange", 2).await;
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.connector_oauth WHERE status='connected'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(n, 2);
+    }
+    isolated(scenario).await
+}
+
+mod interrupted;
+
+#[tokio::test]
+async fn workspace_sender_uses_pinned_http_and_stores_the_tool_directory() {
+    isolated(|db| workspace_probe(db, false)).await;
+}
+
+#[tokio::test]
+async fn workspace_sender_rejects_mcp_success_without_a_send_check() {
+    isolated(|db| workspace_probe(db, true)).await;
+}
+
+async fn workspace_probe(db: Database, unchecked: bool) {
+    let remote = transport::tests::Fixture::start("", "").await;
+    let owner = Principal::User("local-owner".into());
+    let ctx = context(db.wid, owner.clone()).await;
+    let worker = context(db.wid, Principal::Job(WORK.into())).await;
+    let store = db.store().await;
+    let fence = ctx.claim(&store, &call()).await.expect("claim");
+    db.seed(
+        &store,
+        &ctx,
+        &fence,
+        "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+    )
+    .await;
+    let cfg = Config {
+        allow_private: true,
+        ..config()
+    };
+    let mut connectors = Connectors::new(cfg, Box::new(Mock::default()));
+    if unchecked {
+        connectors.transport = Box::new(transport::tests::Loopback(remote.url.parse().unwrap()));
+    }
+    let key = VaultKey::from_root(&[5; 32], None).expect("key");
+    let svc = connectors.services(&key);
+    let mut tx = store.write(&ctx, &fence).await.expect("save");
+    let Answer::Done(item)=tx.connector_command(&svc,"save",&json!({"name":"Fixture","provider":"mcp","transport":"sse","url":format!("{}/sse",remote.url)})).await.expect("connector") else {panic!("save")};
+    tx.commit().await.expect("saved");
+    let mut tx = store.write(&ctx, &fence).await.expect("probe");
+    let Answer::Pending(ticket) = tx
+        .connector_command(&svc, "test", &item)
+        .await
+        .expect("queue")
+    else {
+        panic!("test")
+    };
+    tx.commit().await.expect("queued");
+    let state = AppState::new(
+        CancellationToken::new(),
+        HttpConfig {
+            core_id: "test".into(),
+            now: std::time::SystemTime::now,
+        },
+        store.clone(),
+        Arc::new(Owner(db.wid, owner)),
+    )
+    .with_service(key)
+    .with_service(connectors);
+    (JOBS[1].run)(jobs::Run {
+        state,
+        context: worker,
+        fence,
+        stop: CancellationToken::new(),
+        phase: jobs::Phase::Tick,
+    })
+    .await
+    .expect("sender");
+    let answer = store
+        .read(&ctx)
+        .await
+        .expect("read")
+        .connector_result(&ticket)
+        .await;
+    if unchecked {
+        assert!(matches!(answer, Err(CoreError::Legacy { status: 400, .. })));
+        assert_eq!(remote.count(), 0);
+    } else {
+        assert_eq!(
+            answer.expect("ticket").expect("settled"),
+            json!({"ok":true,"count":2})
+        );
+        assert_eq!(remote.count(), 5);
+    }
 }

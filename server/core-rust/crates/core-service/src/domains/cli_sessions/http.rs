@@ -339,8 +339,9 @@ impl Hub {
             } else if view.is_some() && conversation {
                 args["view"] = q["view"].clone();
             }
-            if page["epoch"].is_number() {
-                args["epochFloor"] = page["epoch"].clone();
+            let floor = read().await?.cli_history_epoch(key).await?;
+            if let Some(epoch) = floor {
+                args["epochFloor"] = json!(epoch);
             }
             loop {
                 if view != Some("activity") {
@@ -358,7 +359,7 @@ impl Hub {
                     .await;
                 match result {
                     Ok(mut result) => {
-                        if let Some(floor) = page["epoch"].as_i64()
+                        if let Some(floor) = floor
                             && result["epoch"].as_i64().is_some_and(|n| n < floor)
                         {
                             break;

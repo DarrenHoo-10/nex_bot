@@ -21,7 +21,18 @@ pub struct Publication<'a> {
 
 impl PgWrite {
     pub async fn publish_chat(&mut self, m: Publication<'_>) -> Result<String> {
-        let owner = self.lock_inbox(m.bot).await?;
+        let lock = self.lock_for_delivery(m.bot, false).await?;
+        self.publish_locked(&lock, m).await
+    }
+    pub(in crate::domains) async fn publish_locked(
+        &mut self,
+        lock: &LockedInbox,
+        m: Publication<'_>,
+    ) -> Result<String> {
+        if lock.bot != m.bot {
+            return Err(CoreError::Forbidden);
+        }
+        let owner = &lock.owner;
         let prior: Option<(String,)> = get!(
             self,
             "SELECT id FROM app.message WHERE source_key=$1 AND bot_id=$2",
@@ -52,10 +63,14 @@ impl PgWrite {
            VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
              COALESCE((SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$12),$12))",
              &message,m.bot,owner,seq,m.role,m.kind,m.content,m.source,m.task,m.sender,now(),m.conversation);
+        if m.role == "assistant" {
+            self.feishu_published();
+        }
         Ok(message)
     }
 
     pub async fn send_chat(&mut self, s: Submission<'_>, hooks: &Services) -> Result<Sent> {
+        self.lock_workflow().await?;
         let bot = text(s.bot, 100)?;
         let client = text(s.client, 200)?;
         let content = text(s.content, 32_000)?;
@@ -226,15 +241,32 @@ impl PgWrite {
         model: Option<&Value>,
         hooks: &Services,
     ) -> Result<String> {
-        let content = text(content, 32_000)?;
-        let client = text(client, 200)?;
+        self.lock_workflow().await?;
         let found: Option<(String,)> = get!(
             self,
             "SELECT bot_id FROM app.conversations WHERE id=$1 AND status='open'",
             conv
         );
         let (bot,) = found.ok_or_else(|| invalid("对话不存在"))?;
-        let owner = self.lock_inbox(&bot).await?;
+        let lock = self.lock_for_delivery(&bot, false).await?;
+        self.accept_locked(&lock, conv, content, client, (session, model), hooks)
+            .await
+    }
+
+    pub(in crate::domains) async fn accept_locked(
+        &mut self,
+        lock: &LockedInbox,
+        conv: &str,
+        content: &str,
+        client: &str,
+        identity: (&str, Option<&Value>),
+        hooks: &Services,
+    ) -> Result<String> {
+        let content = text(content, 32_000)?;
+        let client = text(client, 200)?;
+        let (session, model) = identity;
+        let bot = lock.bot.clone();
+        let owner = lock.owner.clone();
         if hooks.external(self, &bot).await? {
             return Err(invalid("外部 Bot 不支持此操作"));
         }
@@ -413,6 +445,7 @@ impl PgWrite {
     /// Claim one eligible topic. Re-scan after taking the inbox lock, never
     /// use a cached message body across cancellation or ownership changes.
     pub async fn drain_chat(&mut self, hooks: &Services) -> Result<bool> {
+        self.lock_workflow().await?;
         let candidate:Option<(String,String)>=get!(self,"SELECT p.bot_id,p.conversation_id FROM app.agent_topic_inputs p
          JOIN app.conversations c ON c.id=p.conversation_id AND c.status='open'
          JOIN app.bots b ON b.id=p.bot_id AND b.status<>'deleted'

@@ -1,7 +1,7 @@
 use super::*;
 use crate::domains::cli_environment::CommandReceipt;
 use crate::postgres::PgRead;
-use core_domain::domains::cli_environment::calls::{Command, Live, Request, Secret};
+use core_domain::domains::cli_environment::calls::{Command, Live, Request, SESSION_ENDED, Secret};
 
 pub enum Outcome {
     Saved(Value),
@@ -55,6 +55,11 @@ impl PgWrite {
         let Command::Secret(op) = req.command else {
             return Err(CoreError::Forbidden);
         };
+        // Only the authenticated D24 router can bind the live session guard.
+        // cli_accept_command checks it under the lock and again on commit.
+        if req.write_check().is_none() {
+            return Err(SESSION_ENDED);
+        }
         self.lock_workflow().await?;
         if let Some(previous) = self.cli_accept_command(req, receipt).await? {
             return Ok(Outcome::Replay(previous));

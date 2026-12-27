@@ -29,6 +29,22 @@ enum Step {
     Monitors,
 }
 
+// Rotate independent lanes. Keep the outbox recovery chain in causal
+// order so an unknown exchange can still close its OAuth state this tick.
+// Each step, including those in that chain, keeps its own transaction.
+const LANES: &[&[Step]] = &[
+    &[Step::Expiry],
+    &[
+        Step::Recover,
+        Step::Unknown,
+        Step::Authorization,
+        Step::Abandoned,
+    ],
+    &[Step::Devices],
+    &[Step::Admit],
+    &[Step::Monitors],
+];
+
 impl PgStore {
     /// Each step gets its own transaction, workflow lock and batch budget.
     /// A contended first page cannot consume the next step's allowance.
@@ -39,32 +55,60 @@ impl PgStore {
         svc: &Services<'_>,
         stop: &CancellationToken,
     ) -> Result<(WorkflowBatch, u64)> {
-        let mut deferred = false;
-        let mut more = false;
-        for step in [
-            Step::Recover,
-            Step::Expiry,
-            Step::Unknown,
-            Step::Authorization,
-            Step::Abandoned,
-            Step::Devices,
-            Step::Admit,
-        ]
-        .into_iter()
-        .chain(CLEANUP.map(Step::Cleanup))
-        {
-            if stop.is_cancelled() {
-                return Ok((WorkflowBatch::Complete, 1));
-            }
-            let mut tx = self.write(ctx, fence).await?;
-            more |= tx.connector_step(svc, step).await?;
-            deferred |= tx.commit_workflow_step().await?;
-        }
         if stop.is_cancelled() {
             return Ok((WorkflowBatch::Complete, 1));
         }
         let mut tx = self.write(ctx, fence).await?;
-        more |= tx.connector_step(svc, Step::Monitors).await?;
+        job(&tx)?;
+        tx.lock_workflow().await?;
+        // Persist the cursor before executing any maintenance. A failing
+        // first step must not choose itself again on the next tick.
+        let start: i64 = sqlx::query_scalar(
+            "INSERT INTO app.workflow_page AS p(wid,lane,position)
+             VALUES($1,'connectors.rotation','0'::jsonb)
+             ON CONFLICT(wid,lane) DO UPDATE SET position=to_jsonb((p.position::bigint+1)%$2)
+             RETURNING position::bigint",
+        )
+        .bind(ctx.wid())
+        .bind((LANES.len() + CLEANUP.len()) as i64)
+        .fetch_one(tx.connection())
+        .await
+        .map_err(db_error)?;
+        tx.commit().await?;
+        let start = start as usize;
+        let (before, after) = LANES.split_at(start % LANES.len());
+        // Each cleanup gets one turn at the front. Otherwise keep cleanup
+        // after the producers so newly finalized history can be pruned.
+        let mut cleanup = CLEANUP.map(Step::Cleanup);
+        let first_cleanup = start.checked_sub(LANES.len());
+        cleanup.rotate_left(first_cleanup.unwrap_or(start % CLEANUP.len()));
+        let (early, late) = cleanup.split_at(usize::from(first_cleanup.is_some()));
+        let mut order = Vec::from(early);
+        for lane in after.iter().chain(before) {
+            order.extend_from_slice(lane);
+        }
+        order.extend_from_slice(late);
+        let mut steps = order.into_iter().peekable();
+        if stop.is_cancelled() {
+            return Ok((WorkflowBatch::Complete, 1));
+        }
+        tx = self.write(ctx, fence).await?;
+        let mut deferred = false;
+        let mut more = false;
+        while let Some(step) = steps.next() {
+            if stop.is_cancelled() {
+                return Ok((WorkflowBatch::Complete, 1));
+            }
+            more |= tx.connector_step(svc, step).await?;
+            if steps.peek().is_none() {
+                break;
+            }
+            deferred |= tx.commit_workflow_step().await?;
+            if stop.is_cancelled() {
+                return Ok((WorkflowBatch::Complete, 1));
+            }
+            tx = self.write(ctx, fence).await?;
+        }
         let delay = if more {
             1
         } else {
@@ -85,7 +129,7 @@ pub enum HookAnswer {
 impl PgRead {
     pub async fn connector_monitors(&mut self, svc: &Services<'_>) -> Result<Value> {
         let session = subject(self)?;
-        if !svc.port.check_session(self, &session.0, session.1).await? {
+        if !svc.port.session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM
@@ -547,7 +591,7 @@ impl PgWrite {
                     .fetch_one(self.connection())
                     .await
                     .map_err(db_error)?;
-                if !self.valid_work(svc, &r, now).await? {
+                if !self.valid_work(svc, None, &r, now, true).await? {
                     return Ok(json!({"error":CHANGED}));
                 }
                 let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)

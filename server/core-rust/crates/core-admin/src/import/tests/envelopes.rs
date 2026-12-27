@@ -84,6 +84,8 @@ fn undeclared_or_damaged_envelopes_and_missing_references_fail_before_filter() {
         (&value, "obj\nkey", TAG),
         (&value, "obj", ""),
         (&value, "obj", "  "),
+        (&value, "obj", " \"etag\""),
+        (&value, "obj", "\"etag\"\u{a0}"),
         (&value, "obj", "x\u{7f}y"),
         ("", "obj", TAG),
     ] {
