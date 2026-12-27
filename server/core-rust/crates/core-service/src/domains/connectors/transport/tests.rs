@@ -198,7 +198,7 @@ async fn checked_dns_is_pinned_when_the_next_answer_changes() {
     for (mode, path, count) in [("http", "/mcp", 5), ("sse", "/sse", 5)] {
         let server = Fixture::start("fixture-key", "").await;
         let dns = Arc::new(ChangedDns::default());
-        let http = Http(dns.clone());
+        let http = Http::with_resolver(dns.clone());
         let Completion::Value(value) = server.probe(&http, path, mode).await else {
             panic!("probe failed: {mode}")
         };
@@ -269,7 +269,7 @@ async fn an_unpinned_name_cannot_fall_back_to_dns() {
     let remote = Fixture::start("", "").await;
     let mut checked = Url::parse(&remote.url).unwrap();
     checked.set_host(Some("approved.invalid")).unwrap();
-    let http = Http(Arc::new(ChangedDns::default()));
+    let http = Http::with_resolver(Arc::new(ChangedDns::default()));
     let client = http
         .pinned(&checked, &[IpAddr::from([127, 0, 0, 1])])
         .unwrap();
@@ -279,7 +279,7 @@ async fn an_unpinned_name_cannot_fall_back_to_dns() {
         .await
         .expect_err("unlisted host");
     assert!(matches!(network(error), CoreError::Invalid));
-    assert_eq!(http.0.lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(http.resolver.lookups.load(Ordering::SeqCst), 0);
     assert_eq!(remote.count(), 0);
 }
 
@@ -314,4 +314,86 @@ async fn pinned_client_does_not_reuse_idle_connections() {
     tokio::task::yield_now().await;
     assert_ne!(first, peer().await);
     server.abort();
+}
+
+#[tokio::test]
+async fn mcp_stays_direct_pinned_while_fixed_oauth_hosts_use_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy = core_domain::outbound::ProxyConfig::from_parts(
+        Some(&format!("http://{proxy_addr}")),
+        Some(&format!("http://{proxy_addr}")),
+        Some("direct.example.test"),
+    );
+
+    // 1. Custom MCP probe ignores HTTP_PROXY/HTTPS_PROXY and connects strictly direct + pinned.
+    let server = Fixture::start("fixture-key", "").await;
+    let dns = Arc::new(ChangedDns::default());
+    let http = Http::with_proxy(dns.clone(), proxy.clone());
+    let Completion::Value(value) = server.probe(&http, "/mcp", "http").await else {
+        panic!("direct MCP probe should succeed without consulting proxy")
+    };
+    assert_eq!(value["tools"][1]["name"], "second");
+    assert_eq!(dns.lookups.load(Ordering::SeqCst), 1);
+
+    // 2. Dynamic vetted/pinned clients always enforce RejectDns and never fall back to proxy.
+    let target = Url::parse("http://mcp.example.test/rpc").unwrap();
+    assert!(http.pinned(&target, &[]).is_err());
+    assert!(
+        http.pinned(
+            &Url::parse("http://93.184.216.34/rpc").unwrap(),
+            &[IpAddr::from([1, 1, 1, 1])]
+        )
+        .is_err()
+    );
+    let direct_client = http
+        .pinned(&target, &[IpAddr::from([127, 0, 0, 1])])
+        .unwrap();
+    let err = direct_client
+        .get("http://other.example.test/rpc")
+        .send()
+        .await
+        .expect_err("pinned client must reject unpinned hostname");
+    assert!(matches!(network(err), CoreError::Invalid));
+
+    // 3. Fixed first-party OAuth/API hosts (github.com/api.github.com/google) honor ProxyConfig.
+    let api_url = Url::parse("https://api.github.com/user").unwrap();
+    let proxy_cfg = http.proxy_config();
+    let selected_proxy = proxy_cfg
+        .proxy_for(&api_url)
+        .expect("api.github.com should route via HTTPS_PROXY");
+    assert_eq!(selected_proxy.port(), Some(proxy_addr.port()));
+
+    let proxy_task = tokio::spawn(async move {
+        let (mut stream, _) = proxy_listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            req.starts_with("CONNECT api.github.com:443 HTTP/1.1"),
+            "expected CONNECT tunnel for fixed GitHub API host, got: {req}"
+        );
+        stream
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let err = match http
+        .exchange(provider::Request {
+            method: "GET",
+            url: api_url.to_string(),
+            headers: json!({}),
+            body: Value::Null,
+            limit: 1024,
+        })
+        .await
+    {
+        Ok(_) => panic!("stub 502 proxy response should fail cleanly"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, CoreError::Invalid | CoreError::UnknownEffect));
+    proxy_task.await.unwrap();
 }

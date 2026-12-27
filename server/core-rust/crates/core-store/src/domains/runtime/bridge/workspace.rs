@@ -22,6 +22,7 @@ pub struct Workspace {
     pub cipher: Arc<WorkspaceCipher>,
     pub vault: Arc<VaultKey>,
     pub zone: String,
+    pub allowed_private_model_hosts: Vec<String>,
 }
 
 pub(super) fn dependency(name: &'static str) -> CoreError {

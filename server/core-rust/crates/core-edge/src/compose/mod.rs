@@ -129,7 +129,19 @@ async fn assemble(store: PgStore, c: Settings, shutdown: CancellationToken) -> R
     compose(store, c, shutdown).await
 }
 
+#[cfg(test)]
 async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Result<Application> {
+    let trust_proxy = identity::trust_proxy_from_env()?;
+    compose_with_ingress(store, c, shutdown, &[], trust_proxy).await
+}
+
+async fn compose_with_ingress(
+    store: PgStore,
+    c: Settings,
+    shutdown: CancellationToken,
+    local: &[String],
+    trust_proxy: Option<&str>,
+) -> Result<Application> {
     if c.wid.is_nil()
         || c.cut_id.is_nil()
         || !admission::origin(&c.origin)
@@ -201,21 +213,28 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     let verifier = deletion::open(&c.protection, c.cut_id)
         .inspect_err(|_| eprintln!("D02 cannot open protected deletion receipts"))?;
     let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
-    let gateway = Arc::new(Gateway::new(
-        store,
-        job,
-        network,
-        ProviderClient::loopback(c.issuer)?,
-        vault,
-        (&c.core_id, &c.origin),
-        Bindings {
-            legacy,
-            protection: protection.clone(),
-            index_key: keys[4].clone(),
-            devices: link,
-            events,
-        },
-    )?);
+    let user_service_secret = identity::user_service_secret_from_env()?;
+    let gateway = Arc::new(
+        Gateway::new(
+            store,
+            job,
+            network,
+            ProviderClient::loopback(
+                c.issuer,
+                user_service_secret.as_deref().map(Vec::as_slice),
+            )?,
+            vault,
+            (&c.core_id, &c.origin),
+            Bindings {
+                legacy,
+                protection: protection.clone(),
+                index_key: keys[4].clone(),
+                devices: link,
+                events,
+            },
+        )?
+        .ingress(local, trust_proxy, None)?,
+    );
     let speech = speech::gate(
         &c.origin,
         workspace,
@@ -296,7 +315,9 @@ pub async fn start() -> io::Result<()> {
     )
     .await
     .map_err(|_| invalid())?;
-    let app = compose(store, c, CancellationToken::new())
+    let trust_proxy = identity::trust_proxy_from_env().map_err(|_| invalid())?;
+    let local = identity::local_hosts(public);
+    let app = compose_with_ingress(store, c, CancellationToken::new(), &local, trust_proxy)
         .await
         .map_err(|_| invalid())?;
     app.bind(public, internal).await

@@ -40,7 +40,9 @@ pub use directory::DeviceDirectory;
 mod security;
 pub(crate) mod speech;
 pub(crate) use security::LocalJson;
-pub use security::{Security, serve_public};
+pub use security::{
+    Security, local_hosts, parse_trust_proxy, serve_public, trust_proxy_from_env,
+};
 mod protection;
 mod provider;
 pub use protection::ProtectionLog;
@@ -59,7 +61,7 @@ pub use legacy::NodeAccounts;
 mod tests;
 use auth::Resolved;
 pub use auth::{InternalAuth, PublicAuth, job_context};
-pub use provider::ProviderClient;
+pub use provider::{ProviderClient, parse_user_service_secret, user_service_secret_from_env};
 pub use proxy::{Backend, Endpoint, Network};
 
 type ResultResponse = std::result::Result<Response, ApiError>;

@@ -335,6 +335,7 @@ mod tests {
             cipher: Arc::new(cipher),
             vault: Arc::new(VaultKey::from_root(root, None).unwrap()),
             zone: "Asia/Shanghai".into(),
+            allowed_private_model_hosts: vec![],
         }
     }
 

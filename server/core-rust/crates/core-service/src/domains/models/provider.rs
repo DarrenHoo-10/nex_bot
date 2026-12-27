@@ -37,28 +37,50 @@ fn vetted(policy: &Network, purpose: Purpose, host: &str, addresses: &[SocketAdd
     }
     Ok(())
 }
-/// Validate every DNS answer, then bind the original hostname to the
-/// vetted addresses for the lifetime of this request (including pagination).
+/// Validate every DNS answer and bind the original hostname to the vetted
+/// addresses for the lifetime of this request (including pagination).
+/// Mirrors legacy `net-guard.ts` `publicFetch`/`createPublicLookup`: never
+/// routes through `HTTP_PROXY`/`HTTPS_PROXY`.
 pub(crate) async fn client(policy: &Network, url: &Url, purpose: Purpose) -> Result<Client> {
-    let mut builder = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never());
+    client_with_lookup(policy, url, purpose, |name, port| async move {
+        timeout(
+            Duration::from_secs(10),
+            tokio::net::lookup_host((name.as_str(), port)),
+        )
+        .await
+        .map_err(|_| fail("域名解析超时"))?
+        .map_err(|_| fail(LOOKUP))
+        .map(Iterator::collect)
+    })
+    .await
+}
+
+async fn client_with_lookup<F, Fut>(
+    policy: &Network,
+    url: &Url,
+    purpose: Purpose,
+    lookup: F,
+) -> Result<Client>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SocketAddr>>>,
+{
     let public = matches!(policy, Network::Public { .. });
+    let mut builder = core_domain::outbound::direct_client_builder();
     if public || purpose == Purpose::Image {
         let host = url.host_str().ok_or_else(|| fail(LOOKUP))?;
         if public && (url.scheme() != "https" || network::private_name(host)) {
             return Err(fail(PRIVATE));
         }
         let name = host.trim_matches(['[', ']']);
-        let addrs: Vec<_> = timeout(
-            Duration::from_secs(10),
-            tokio::net::lookup_host((name, url.port_or_known_default().unwrap_or(443))),
-        )
-        .await
-        .map_err(|_| fail("域名解析超时"))?
-        .map_err(|_| fail(LOOKUP))?
-        .collect();
+        if purpose == Purpose::Image
+            && name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(network::image_forbidden)
+        {
+            return Err(fail(PRIVATE));
+        }
+        let addrs = lookup(name.to_owned(), url.port_or_known_default().unwrap_or(443)).await?;
         vetted(policy, purpose, host, &addrs)?;
         builder = builder.resolve_to_addrs(host, &addrs);
     }
@@ -179,7 +201,11 @@ async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
 }
 
 pub(super) async fn download(url: &Url, old: Option<&Catalog>) -> Result<(Catalog, &'static str)> {
-    let http = client(&Network::Local, url, Purpose::Limits).await?;
+    // Fixed first-party catalog host (`models.dev`) uses plain `fetch` in legacy
+    // and therefore follows `HTTPS_PROXY`/`NO_PROXY`.
+    let http = core_domain::outbound::client_builder()
+        .build()
+        .map_err(|_| CoreError::Internal)?;
     let mut get = http
         .get(url.clone())
         .header("accept", "application/json")
@@ -283,4 +309,75 @@ fn image_dns_veto_precedes_every_network_exemption() {
         );
         assert!(vetted(&policy, Purpose::Image, "relay.example", &[]).is_err());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn model_client_stays_direct_pinned_and_blocks_private_targets() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    // Public policy rejects private hostnames and private DNS answers before connecting.
+    let public = Network::Public { exceptions: vec![] };
+    assert!(
+        client_with_lookup(
+            &public,
+            &Url::parse("https://localhost/v1").unwrap(),
+            Purpose::List,
+            |_, _| async { unreachable!("private hostname must fail before lookup") },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        client_with_lookup(
+            &public,
+            &Url::parse("https://rebind.example.test/v1").unwrap(),
+            Purpose::List,
+            |_, _| async { Ok(vec!["127.0.0.1:443".parse().unwrap()]) },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        client_with_lookup(
+            &Network::Public {
+                exceptions: vec!["relay.example.test".into()],
+            },
+            &Url::parse("https://relay.example.test/v1").unwrap(),
+            Purpose::Image,
+            |_, _| async { Ok(vec!["169.254.169.254:443".parse().unwrap()]) },
+        )
+        .await
+        .is_err()
+    );
+
+    // Direct pinned client connects straight to the resolved origin address (never a proxy).
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = target.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            req.starts_with("GET /v1/models HTTP/1.1"),
+            "expected direct origin request (not proxy), got: {req}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let url = Url::parse(&format!(
+        "http://127.0.0.1:{}/v1/models",
+        target_addr.port()
+    ))
+    .unwrap();
+    let http = client(&Network::Local, &url, Purpose::List).await.unwrap();
+    let body = http.get(url).send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "ok");
+    server.await.unwrap();
 }

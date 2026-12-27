@@ -24,6 +24,7 @@ pub(super) struct Links {
     pub runtime:
         Arc<std::sync::OnceLock<std::sync::Weak<core_store::domains::runtime::bridge::Workspace>>>,
     pub model_channels: super::models::ChannelChecks,
+    allowed_private_model_hosts: Vec<String>,
 }
 pub(super) fn owner(ctx: &WorkspaceContext) -> Result<&str> {
     if !matches!(ctx.principal(),Principal::User(id) if id=="local-owner") {
@@ -58,7 +59,12 @@ impl Links {
             live: Default::default(),
             runtime: Default::default(),
             model_channels: Default::default(),
+            allowed_private_model_hosts: Vec::new(),
         })
+    }
+    pub fn with_allowed_private_model_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_private_model_hosts = hosts;
+        self
     }
     pub fn sync(self: &Arc<Self>, workspace_core_id: String) -> domains::sync_push::Sync {
         let _ = self.workspace_core.set(workspace_core_id.clone());
@@ -81,7 +87,9 @@ impl Links {
                 self.model_channels.clone(),
             )),
             events: super::models::events(files),
-            network: models::network::Network::Public { exceptions: vec![] },
+            network: models::network::Network::Public {
+                exceptions: self.allowed_private_model_hosts.clone(),
+            },
         };
         domains::models::Models::new(self.cipher.clone(), Arc::new(links), true)
     }

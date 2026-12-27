@@ -305,6 +305,7 @@ mod tests {
                 cipher: Arc::new(cipher),
                 vault: vault_key.clone(),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
             let bridge = ws.bridge();
 

@@ -51,11 +51,9 @@ impl Apns {
             kid: get("NEXBOT_APNS_KEY_ID")?,
             team: get("NEXBOT_APNS_TEAM_ID")?,
             cache: Mutex::default(),
-            client: reqwest::Client::builder()
+            client: core_domain::outbound::client_builder()
                 .https_only(true)
                 .http2_prior_knowledge()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(10))
                 .build()
                 .ok()?,

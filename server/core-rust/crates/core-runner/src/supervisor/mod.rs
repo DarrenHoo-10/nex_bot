@@ -13,8 +13,8 @@ use core_wire::runner::v1::*;
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use protocol::Protocol;
 use std::{
-    ffi::OsString,
-    path::PathBuf,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -132,19 +132,11 @@ impl Runner for Supervisor {
             #[cfg(unix)]
             cmd.process_group(0);
             cmd.args(&self.arguments)
-                .env_clear()
                 .current_dir(home.path())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            for key in ["HOME", "TMP", "TEMP", "TMPDIR", "USERPROFILE"] {
-                cmd.env(key, home.path());
-            }
-            cmd.env("PI_CODING_AGENT_DIR", home.path().join("pi"));
-            #[cfg(windows)]
-            if let Some(root) = std::env::var_os("SystemRoot") {
-                cmd.env("SystemRoot", root);
-            }
+            apply_child_env(cmd, home.path(), |key| std::env::var_os(key));
         });
         launch.wrap(KillOnDrop);
         #[cfg(windows)]
@@ -532,5 +524,201 @@ impl Pipe {
             // Time spent waiting for Core's consumer isn't peer silence.
             last = Instant::now();
         }
+    }
+}
+
+const LOOPBACK_NO_PROXY: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+fn ensure_loopback_no_proxy(existing: Option<&str>) -> String {
+    let base = existing.map(str::trim).unwrap_or("");
+    let tokens: Vec<&str> = base
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let missing: Vec<&str> = LOOPBACK_NO_PROXY
+        .iter()
+        .copied()
+        .filter(|need| !tokens.iter().any(|t| t.eq_ignore_ascii_case(need)))
+        .collect();
+    if missing.is_empty() {
+        return existing.unwrap_or_default().to_owned();
+    }
+    let prefix = base.trim_end_matches(|c: char| c == ',' || c.is_whitespace());
+    if prefix.is_empty() {
+        missing.join(",")
+    } else {
+        format!("{prefix},{}", missing.join(","))
+    }
+}
+
+fn forwarded_no_proxy(upper: Option<&OsStr>, lower: Option<&OsStr>) -> (String, String) {
+    let u = upper
+        .map(|v| v.to_string_lossy())
+        .filter(|s| !s.trim().is_empty());
+    let l = lower
+        .map(|v| v.to_string_lossy())
+        .filter(|s| !s.trim().is_empty());
+    let out_upper = ensure_loopback_no_proxy(u.as_deref().or(l.as_deref()));
+    let out_lower = ensure_loopback_no_proxy(l.as_deref().or(u.as_deref()));
+    (out_upper, out_lower)
+}
+
+fn apply_child_env(
+    cmd: &mut tokio::process::Command,
+    home: &Path,
+    mut get: impl FnMut(&str) -> Option<OsString>,
+) {
+    cmd.env_clear();
+    for key in ["HOME", "TMP", "TEMP", "TMPDIR", "USERPROFILE"] {
+        cmd.env(key, home);
+    }
+    cmd.env("PI_CODING_AGENT_DIR", home.join("pi"));
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NODE_USE_ENV_PROXY",
+    ] {
+        if let Some(value) = get(key) {
+            cmd.env(key, value);
+        }
+    }
+    let upper = get("NO_PROXY");
+    let lower = get("no_proxy");
+    let (no_proxy_upper, no_proxy_lower) = forwarded_no_proxy(upper.as_deref(), lower.as_deref());
+    cmd.env("NO_PROXY", no_proxy_upper);
+    cmd.env("no_proxy", no_proxy_lower);
+    #[cfg(windows)]
+    if let Some(root) = get("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn no_proxy_appends_missing_loopback_without_altering_existing_entries() {
+        assert_eq!(
+            forwarded_no_proxy(None, None),
+            (
+                "localhost,127.0.0.1,::1".into(),
+                "localhost,127.0.0.1,::1".into()
+            )
+        );
+        assert_eq!(
+            forwarded_no_proxy(Some(OsStr::new("")), Some(OsStr::new("   "))),
+            (
+                "localhost,127.0.0.1,::1".into(),
+                "localhost,127.0.0.1,::1".into()
+            )
+        );
+        // Only NO_PROXY set: mirrored to no_proxy so lowercase-first clients
+        // (e.g. undici EnvHttpProxyAgent) do not drop existing entries.
+        assert_eq!(
+            forwarded_no_proxy(Some(OsStr::new("*.cn,10.0.0.0/8")), None),
+            (
+                "*.cn,10.0.0.0/8,localhost,127.0.0.1,::1".into(),
+                "*.cn,10.0.0.0/8,localhost,127.0.0.1,::1".into()
+            )
+        );
+        // Only no_proxy set with partial loopback: preserves entry and fills missing ones.
+        assert_eq!(
+            forwarded_no_proxy(None, Some(OsStr::new("internal.test,127.0.0.1"))),
+            (
+                "internal.test,127.0.0.1,localhost,::1".into(),
+                "internal.test,127.0.0.1,localhost,::1".into()
+            )
+        );
+        // Both set independently: each preserves its own values verbatim.
+        assert_eq!(
+            forwarded_no_proxy(
+                Some(OsStr::new("a.test,LOCALHOST")),
+                Some(OsStr::new("b.test,::1")),
+            ),
+            (
+                "a.test,LOCALHOST,127.0.0.1,::1".into(),
+                "b.test,::1,localhost,127.0.0.1".into()
+            )
+        );
+        // Already complete: returned verbatim.
+        assert_eq!(
+            forwarded_no_proxy(Some(OsStr::new("a.test,localhost,127.0.0.1,::1")), None),
+            (
+                "a.test,localhost,127.0.0.1,::1".into(),
+                "a.test,localhost,127.0.0.1,::1".into()
+            )
+        );
+        // Port-scoped loopback entries do not satisfy general loopback bypass.
+        assert_eq!(
+            ensure_loopback_no_proxy(Some("a.test,localhost:8080,127.0.0.1:9000")),
+            "a.test,localhost:8080,127.0.0.1:9000,localhost,127.0.0.1,::1"
+        );
+        // Trailing comma does not produce an empty entry.
+        assert_eq!(
+            ensure_loopback_no_proxy(Some("a.test,")),
+            "a.test,localhost,127.0.0.1,::1"
+        );
+    }
+
+    #[test]
+    fn apply_child_env_sets_sandbox_and_loopback_no_proxy() {
+        let home = Path::new("/tmp/pi-sandbox");
+        let parent: HashMap<&str, &str> = HashMap::from([
+            ("PATH", "/usr/bin"),
+            ("NEX_SECRET", "must-not-leak"),
+            ("HTTPS_PROXY", "http://127.0.0.1:12001"),
+            ("NODE_USE_ENV_PROXY", "1"),
+            ("NO_PROXY", ".internal.example"),
+        ]);
+        let mut cmd = tokio::process::Command::new("node");
+        apply_child_env(&mut cmd, home, |k| parent.get(k).map(OsString::from));
+        let envs: HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs.get("HOME").map(String::as_str),
+            Some("/tmp/pi-sandbox")
+        );
+        assert_eq!(
+            envs.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some(home.join("pi").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:12001")
+        );
+        assert_eq!(
+            envs.get("NODE_USE_ENV_PROXY").map(String::as_str),
+            Some("1")
+        );
+        let expected = ".internal.example,localhost,127.0.0.1,::1";
+        // Windows Command folds environment names case-insensitively. Check
+        // the single effective entry there and both distinct keys on Unix.
+        #[cfg(windows)]
+        assert_eq!(
+            envs.iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("NO_PROXY"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+        #[cfg(not(windows))]
+        for name in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(envs.get(name).map(String::as_str), Some(expected));
+        }
+        assert!(!envs.contains_key("PATH"));
+        assert!(!envs.contains_key("NEX_SECRET"));
     }
 }

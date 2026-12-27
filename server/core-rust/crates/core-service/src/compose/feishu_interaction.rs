@@ -158,14 +158,11 @@ fn jev_endpoint(base_url: Option<&str>) -> Option<Url> {
 
 fn build_account(key: String, base_url: Option<&str>, proxy: Option<&str>) -> Option<Arc<Account>> {
     let endpoint = jev_endpoint(base_url)?;
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never());
-    if let Some(proxy_url) = proxy {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url).ok()?);
+    let builder = if let Some(proxy_url) = proxy {
+        core_domain::outbound::direct_client_builder().proxy(reqwest::Proxy::all(proxy_url).ok()?)
     } else {
-        builder = builder.no_proxy();
-    }
+        core_domain::outbound::client_builder()
+    };
     let client = builder.build().ok()?;
     Some(Arc::new(Account {
         key: Zeroizing::new(key),
@@ -621,6 +618,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&[5; 32], None).unwrap()),
                 vault: vault.clone(),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
 
             let mut tx = store.write(&ctx, &fence).await.unwrap();
@@ -927,6 +925,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&[6; 32], None).unwrap()),
                 vault: vault.clone(),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
 
             let mut tx = store.write(&ctx, &fence).await.unwrap();

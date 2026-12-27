@@ -164,7 +164,7 @@ pub(super) fn install(
         auth: auth.clone(),
         cipher: keys.feishu,
         vault: keys.vault,
-        hooks: workspace,
+        hooks: workspace.clone(),
         channels: ports,
         shared,
     })?;
@@ -175,7 +175,9 @@ pub(super) fn install(
             state.store()?.clone(),
             state.service::<http::jobs::Authorization>()?.0.clone(),
             state.service()?,
-            core_domain::domains::models::network::Network::Public { exceptions: vec![] },
+            core_domain::domains::models::network::Network::Public {
+                exceptions: workspace.allowed_private_model_hosts.clone(),
+            },
         ));
         state.with_finance(WorkspaceFinance {
             wid,

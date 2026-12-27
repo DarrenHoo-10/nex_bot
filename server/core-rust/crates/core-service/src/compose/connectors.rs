@@ -326,6 +326,7 @@ mod tests {
             cipher: Arc::new(cipher),
             vault: Arc::new(vault),
             zone: "Asia/Shanghai".into(),
+            allowed_private_model_hosts: vec![],
         });
         let _ = store;
         Dependencies {

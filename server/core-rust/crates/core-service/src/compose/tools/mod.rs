@@ -274,6 +274,7 @@ pub(crate) async fn fixture_workspace(
             cipher,
             vault: Arc::new(VaultKey::from_root(&root, None).unwrap()),
             zone: "UTC".into(),
+            allowed_private_model_hosts: Vec::new(),
         },
     )
 }

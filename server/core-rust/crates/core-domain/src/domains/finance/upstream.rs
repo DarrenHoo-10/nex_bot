@@ -1,5 +1,4 @@
 use super::*;
-use reqwest::{Client, redirect::Policy};
 use ring::hmac;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -35,7 +34,7 @@ pub struct Stock {
     pub origin: String,
     pub managed: Option<String>,
     token: Zeroizing<String>,
-    client: Client,
+    client: reqwest::Client,
 }
 pub enum Auth<'a> {
     Service,
@@ -66,10 +65,8 @@ impl Stock {
         {
             return Err(invalid);
         }
-        let client = Client::builder()
+        let client = crate::outbound::client_builder()
             .timeout(Duration::from_secs(30))
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| CoreError::Internal)?;
         Ok(Self {

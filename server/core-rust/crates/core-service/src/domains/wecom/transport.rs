@@ -285,6 +285,9 @@ pub async fn download(file: &Value) -> Result<File> {
             .host_str()
             .ok_or(CoreError::Invalid)?
             .trim_matches(['[', ']']);
+        if core_domain::domains::models::network::private_name(host) {
+            return Err(CoreError::Forbidden);
+        }
         let addresses: Vec<_> = tokio::net::lookup_host((host, url.port().unwrap_or(443)))
             .await
             .map_err(lost)?
@@ -292,9 +295,7 @@ pub async fn download(file: &Value) -> Result<File> {
         if addresses.is_empty() || !addresses.iter().all(|addr| public(addr.ip())) {
             return Err(CoreError::Forbidden);
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = core_domain::outbound::direct_client_builder()
             .resolve_to_addrs(host, &addresses)
             .build()
             .map_err(lost)?;
@@ -614,5 +615,26 @@ mod tests {
         ));
         stream.abort();
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_stays_direct_pinned_and_rejects_private_or_http_urls() {
+        let key = STANDARD.encode([7u8; 32]);
+        for bad_url in [
+            "http://example.com/file.bin",
+            "https://127.0.0.1/file.bin",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/file.bin",
+            "https://user:pass@example.com/file.bin",
+        ] {
+            let err = match download(&json!({"aeskey": key, "url": bad_url})).await {
+                Ok(_) => panic!("expected Forbidden for {bad_url}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, CoreError::Forbidden),
+                "expected Forbidden for {bad_url}, got {err:?}"
+            );
+        }
     }
 }

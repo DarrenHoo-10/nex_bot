@@ -855,6 +855,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
                 vault: vault.clone(),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
 
             let stock = Stock::new(
@@ -1301,6 +1302,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
                 vault: vault.clone(),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
 
             let seen_sessions = Arc::new(Mutex::new(Vec::new()));
