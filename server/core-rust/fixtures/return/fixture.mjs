@@ -51,6 +51,52 @@ for (const status of ['succeeded','failed']) {
   });
 }
 
+// A missing inventory carries no deletion evidence. An exported empty
+// inventory is authoritative. Exercise both with the same old document.
+for (const available of [false, true]) {
+  const coverage = available ? 'empty memory inventory removes the document' : 'unavailable memory domain preserves the document';
+  scenario(coverage, ({s, snapshot}) => {
+    seedPrivacy(s);
+    if (available) snapshot.inventory.memory_documents = [];
+    else snapshot.unavailable.push('memory');
+    // Other domains in the same snapshot still apply their deletions.
+    snapshot.inventory.todos = [];
+  }, (s, {ctx}) => {
+    const report = JSON.parse(readFileSync(ctx.report, 'utf8'));
+    const doc = s.get(`SELECT d.status,d.title,d.version,c.content FROM memory_documents d
+      JOIN memory_content c ON c.document_id=d.id WHERE d.id='doc'`);
+    assert.ok(s.get("SELECT deleted_at FROM todos WHERE id='todo'").deleted_at);
+    if (available) {
+      assert.equal(report.inputs.inventory.memory_documents, 0);
+      assert.equal(report.removed.memory_documents, 1);
+      assert.equal(doc.status, 'deleted');
+      assert.equal(doc.content, '');
+    } else {
+      assert.ok(report.unavailable.includes('memory'));
+      assert.ok(!Object.hasOwn(report.inputs.inventory, 'memory_documents'));
+      assert.ok(!Object.hasOwn(report.removed, 'memory_documents'));
+      assert.deepEqual({...doc}, {status:'active', title:'old', version:1, content:'sensitive'});
+      assert.equal(s.get("SELECT open FROM matter_pages WHERE document_id='doc'").open, 'sensitive');
+      assert.equal(s.get('SELECT count(*) n FROM memory_forget_rules').n, 0);
+      assert.ok(!existsSync(join(ctx.candidate, 'forget-journal.json')));
+    }
+  });
+}
+
+// Both Feishu mappings contribute to the same SQLite table. Having the
+// private half alone cannot prove the old shared connector was revoked.
+scenario('unavailable shared Feishu mapping preserves a binding despite an empty private projection', ({s, snapshot}) => {
+  seedPrivacy(s);
+  snapshot.unavailable.push('shared_feishu');
+  snapshot.state.personal_feishu_apps = [];
+}, s => {
+  const app = s.get(`SELECT a.app_secret,a.connection,c.enabled FROM personal_feishu_apps a
+    JOIN personal_connectors c ON c.id=a.connector_id WHERE a.app_id='app'`);
+  assert.equal(app.enabled, 1);
+  assert.equal(app.connection, 'idle');
+  assert.equal(s.decrypt(app.app_secret), 'demo');
+});
+
 scenario('deleted content, revoked bindings and archived bot stay inaccessible',({s,snapshot})=>{
   seedPrivacy(s);
   s.db.exec(`INSERT INTO native_groups(id,name,rules,updated_at) VALUES('group','G','',1);
