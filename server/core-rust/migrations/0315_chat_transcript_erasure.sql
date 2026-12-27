@@ -31,7 +31,7 @@ CREATE VIEW app.chat_transcript_stale WITH (security_invoker=true) AS
  -- During import the planner may have no statistics. Do the single
  -- tombstone pass first, then probe links only for those source IDs.
  WITH withdrawn AS MATERIALIZED (
-   SELECT m.wid,m.id FROM app.message m
+   SELECT m.wid,m.id,m.bot_id,m.conversation_id,m.task_id,m.deleted_ms FROM app.message m
     WHERE m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]')
        OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id)
        OR (m.wid,m.id) IN (SELECT wid,unnest(ids) FROM app.chat_erase_batch WHERE kind='message')
@@ -43,7 +43,22 @@ CREATE VIEW app.chat_transcript_stale WITH (security_invoker=true) AS
     WHERE l.wid=m.wid AND l.message_id=m.id
       AND (t.content<>'[已遗忘]' OR t.stream_progress IS NOT NULL)
    OFFSET 0
- ) s;
+ ) s
+ UNION ALL
+ -- A legacy input and its answer can share only the task ID with the
+ -- deleted publication (agent-input: vs input: and answer:). Collapse
+ -- duplicate tombstones before probing transcript_by_task.
+ SELECT m.wid,t.id,m.message_id
+ FROM (
+   SELECT wid,bot_id,conversation_id,task_id,min(id) AS message_id
+     FROM withdrawn
+    WHERE deleted_ms IS NOT NULL AND task_id IS NOT NULL AND task_id<>''
+    GROUP BY wid,bot_id,conversation_id,task_id
+ ) m
+ JOIN app.transcript t ON t.wid=m.wid AND t.task_id=m.task_id
+ JOIN app.conversations c ON c.wid=t.wid AND c.id=t.conversation_id AND c.bot_id=m.bot_id
+ WHERE (m.conversation_id IS NULL OR m.conversation_id=t.conversation_id)
+   AND (t.content<>'[已遗忘]' OR t.stream_progress IS NOT NULL);
 INSERT INTO app.chat_transcript_erase SELECT * FROM app.chat_transcript_stale ON CONFLICT DO NOTHING;
 SELECT control.protect('app.chat_transcript_erase'),control.guard('app.chat_transcript_erase');
 
