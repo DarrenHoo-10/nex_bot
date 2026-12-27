@@ -64,6 +64,8 @@ pub(super) async fn lineage<M: Send>(
             OR EXISTS(SELECT FROM app.message m WHERE (m.wid,m.task_id)=(t.wid,t.id)
                 AND m.role='user' AND m.sender_bot_id IS NOT NULL) THEN true
             WHEN a.child_task_id IS NOT NULL OR j.origin_task_id IS NOT NULL OR j.todo_id IS NOT NULL
+                OR EXISTS(SELECT FROM app.group_task_origins g
+                    WHERE (g.wid,g.task_id)=(t.wid,t.id) AND g.execution=1)
                 OR EXISTS(SELECT FROM app.agent_task_links l WHERE (l.wid,l.task_id,l.bot_id)=(t.wid,t.id,t.bot_id)
                     AND l.origin IN ('owner','routine'))
                 OR EXISTS(SELECT FROM app.conversation_inputs i WHERE (i.wid,i.task_id,i.conversation_id)=(t.wid,t.id,t.conversation_id)

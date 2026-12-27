@@ -44,6 +44,13 @@ async fn source_cli_labels_protect_cross_group_send() {
             .execute(tx.connection())
             .await
             .expect("origin");
+        // A native delivery has no ordinary owner input or agent_task_link.
+        let caller = tx.tool_caller("t").await.expect("group caller");
+        assert_eq!(
+            caller.source,
+            core_domain::domains::runtime::source::Source::Group
+        );
+        assert!(caller.public);
         tx.group_tool(
             &svc,
             &json!({"id":"op","tool_name":"group.send","task_id":"t","bot_id":"b"}),

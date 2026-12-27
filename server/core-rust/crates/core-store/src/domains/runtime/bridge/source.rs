@@ -69,7 +69,8 @@ impl<M: Send> PgTx<M> {
         let (finance,public,group,feishu_marker,wecom_marker):(bool,bool,bool,bool,bool)=get!(self,
            "SELECT bool_or(EXISTS(SELECT FROM app.stock_finance_sessions z WHERE (z.wid,z.session_id)=(t.wid,t.authorized_session_id))),
               bool_or(EXISTS(SELECT FROM app.chat_external h WHERE h.conversation_id IN (t.conversation_id,ch.root_conversation_id))),
-              bool_or(EXISTS(SELECT FROM app.chat_group_executions g WHERE (g.wid,g.conversation_id)=(t.wid,t.conversation_id))
+              bool_or(EXISTS(SELECT FROM app.group_task_origins g WHERE (g.wid,g.task_id)=(t.wid,t.id) AND g.execution=1)
+                OR EXISTS(SELECT FROM app.chat_group_executions g WHERE (g.wid,g.conversation_id)=(t.wid,t.conversation_id))
                 OR EXISTS(SELECT FROM app.group_conversations g WHERE (g.wid,g.conversation_id)=(t.wid,t.conversation_id))),
               bool_or(EXISTS(SELECT FROM app.personal_feishu_messages m WHERE (m.wid,m.task_id)=(t.wid,t.id))
                 OR EXISTS(SELECT FROM app.agent_topic_inputs i JOIN app.personal_feishu_messages m
