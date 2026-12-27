@@ -459,8 +459,17 @@ async fn imported_deleted_publication_also_fences_a_transcript_with_the_same_tas
 // delivery rows are the only evidence that the old turn could be replayed.
 #[tokio::test]
 async fn withdrawn_group_inputs_never_resume_after_import_or_seal_replay() {
+    check_group_inputs(false).await;
+}
+
+#[tokio::test]
+async fn dissolved_group_discards_unfinished_delegate_and_job_inputs() {
+    check_group_inputs(true).await;
+}
+
+async fn check_group_inputs(dissolved: bool) {
     use core_domain::domains::runtime::Run;
-    async fn check(db: Database) {
+    isolated(move |db| async move {
         let main = Copy::create(include_str!("../../../../../../fixtures/D07/chat.sql"));
         let src = Connection::open(&main.0).unwrap();
         src.execute_batch(include_str!("../../../../../../fixtures/D08/legacy.sql"))
@@ -507,6 +516,16 @@ async fn withdrawn_group_inputs_never_resume_after_import_or_seal_replay() {
               FROM conversation_inputs i JOIN runtime_sessions r ON r.conversation_id=i.conversation_id WHERE input_seq<>6;
             UPDATE conversations SET next_input_seq=7;
         "#).unwrap();
+        if dissolved {
+            // The cascade removes even the tombstones. Only the task
+            // origin still links the delegation and its job to this group.
+            src.execute_batch(
+                "DELETE FROM group_messages WHERE group_id='g';
+                 DELETE FROM group_conversations WHERE group_id='g';
+                 DELETE FROM native_groups WHERE id='g';",
+            )
+            .unwrap();
+        }
         drop(src);
         let runtime=Copy::create("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);
             CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));");
@@ -533,7 +552,11 @@ async fn withdrawn_group_inputs_never_resume_after_import_or_seal_replay() {
             .run(&db.import, &files, |_| true)
             .await
             .unwrap();
-            assert_eq!(report.sessions.unwrap().group_withdrawal_rebuilds, 3);
+            let sessions = report.sessions.unwrap();
+            assert_eq!(
+                (sessions.group_withdrawal_rebuilds, sessions.removed_sessions),
+                if dissolved { (0, 3) } else { (3, 0) }
+            );
             let valid:bool=sqlx::query_scalar("SELECT
                 NOT EXISTS(SELECT FROM app.tasks WHERE ended_at IS NULL)
                 AND NOT EXISTS(SELECT FROM app.conversation_inputs WHERE content_json LIKE '%WITHDRAWN-QUOTE%')
@@ -576,6 +599,6 @@ async fn withdrawn_group_inputs_never_resume_after_import_or_seal_replay() {
             assert_eq!(pending.len(), expected, "{conv}");
             assert!(!json!(pending).to_string().contains("WITHDRAWN-QUOTE"));
         }
-    }
-    isolated(check).await;
+    })
+    .await;
 }

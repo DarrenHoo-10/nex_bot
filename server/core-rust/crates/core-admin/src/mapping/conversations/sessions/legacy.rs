@@ -158,10 +158,9 @@ impl GroupPrivacy {
                 .as_ref()
                 .is_some_and(|live| ids.iter().any(|id| !live.contains(id)));
             let dirty = ids.iter().any(|id| groups.deleted.contains(id));
-            if dirty {
-                withdrawn.insert(conv.clone());
-            }
+            // Dissolution cascades away the messages, including deletion markers.
             if dirty || removed {
+                withdrawn.insert(conv.clone());
                 scope.blocked_notes.insert(conv);
             }
         }
