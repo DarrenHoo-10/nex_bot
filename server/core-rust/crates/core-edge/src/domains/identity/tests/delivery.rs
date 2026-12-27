@@ -465,10 +465,52 @@ async fn stale_workspace_projection_never_authorizes_an_undelivered_revocation()
             f.auth.recheck(&ctx, &call()).await,
             Err(CoreError::Unauthorized)
         );
+        assert_eq!(
+            f.auth
+                .recheck_request(&ctx, "GET", "/api/thing/42", &call())
+                .await,
+            Err(CoreError::Unauthorized)
+        );
         assert!(!devices.phone_active(&ctx, "s", &call()).await.unwrap());
         receiver.offline.store(false, SeqCst);
         edge_tick(&f, false).await;
         assert_eq!(*receiver.received.lock().await, ["s"]);
     })
     .await
+}
+
+#[tokio::test]
+async fn handshake_is_bound_to_signed_request_and_live_session_generation() {
+    use core_wire::{domains::dictation::PATH, public::RouteId};
+    use wh::RequestAuth;
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let admit = async |version: u64| {
+            let env = envelope(
+                f.g.network.main(), 1, Uuid::new_v4(),
+                Some(&Session { id: "s".into(), version }),
+                format!("GET {PATH}"), PATH,
+            ).unwrap();
+            let (body, sig) = key(1).sign(&env).unwrap().encode();
+            let (parts, _) = HttpRequest::get(PATH)
+                .header(ENVELOPE, body)
+                .header(SIGNATURE, sig)
+                .body(Body::empty())
+                .unwrap()
+                .into_parts();
+            f.auth.authorize(RouteId(PATH), &parts, &call()).await.unwrap()
+        };
+        let ctx = admit(9).await;
+        assert!(f.auth.recheck_request(&ctx, "GET", PATH, &call()).await.unwrap() > now());
+        for (method, path) in [("POST", PATH), ("GET", "/api/events"), ("GET", "/api/dictation/stream?x=1")] {
+            assert_eq!(f.auth.recheck_request(&ctx, method, path, &call()).await, Err(CoreError::Forbidden));
+        }
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(&f.g.store, &f.g.ctx, &fence, "UPDATE control.user_sessions SET version=10 WHERE wid=app.current_wid() AND id='s'").await;
+        assert_eq!(f.auth.recheck_request(&ctx, "GET", PATH, &call()).await, Err(CoreError::Busy));
+        let rotated = admit(10).await;
+        assert!(f.auth.recheck_request(&rotated, "GET", PATH, &call()).await.is_ok());
+        db.seed(&f.g.store, &f.g.ctx, &fence, "UPDATE control.user_sessions SET expires_at=created_at+1 WHERE wid=app.current_wid() AND id='s'").await;
+        assert_eq!(f.auth.recheck_request(&rotated, "GET", PATH, &call()).await, Err(CoreError::Unauthorized));
+    }).await;
 }

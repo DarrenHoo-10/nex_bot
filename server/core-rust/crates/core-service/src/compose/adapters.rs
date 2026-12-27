@@ -478,7 +478,10 @@ impl core_domain::domains::dictation::Access for Links {
     ) -> Pending<'a, core_domain::domains::dictation::Login> {
         Box::pin(async move {
             owner(ctx)?;
-            let expires_at = self.auth.recheck_expiry(ctx, call).await?;
+            let expires_at = self
+                .auth
+                .recheck_request(ctx, "GET", core_wire::domains::dictation::PATH, call)
+                .await?;
             // D02 revocation also cancels the W stream permit directly.
             Ok(core_domain::domains::dictation::Login {
                 expires_at,

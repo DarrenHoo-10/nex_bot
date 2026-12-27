@@ -103,6 +103,19 @@ impl RequestAuth for WorkspaceAuth {
         })
     }
 }
+fn verified_session(session: &Session, facts: Option<Facts>) -> Result<Facts> {
+    let facts = facts.ok_or(CoreError::Busy)?;
+    if facts.session != session.id
+        || facts.version <= 0
+        || facts.version as u64 != session.version
+        || facts.revoked.is_some()
+        || facts.expires <= now()
+    {
+        return Err(CoreError::Busy);
+    }
+    Ok(facts)
+}
+
 struct Check<'a>(&'a WorkspaceAuth, &'a str, OnceLock<Facts>);
 impl GrantVerifier for Check<'_> {
     async fn verify(&self, v: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -127,7 +140,7 @@ impl GrantVerifier for Check<'_> {
             format!("POST {CHECK}"),
             CHECK,
         )?;
-        let (salt, _) = e.nonce.split_once('.').ok_or(CoreError::Busy)?;
+        let (salt, digest) = e.nonce.split_once('.').ok_or(CoreError::Busy)?;
         back.nonce = format!("{salt}.{}", hash(CHECK));
         back.deadline = e.deadline;
         let (owner, facts) = self.0.confirm(&back).await.map_err(confirmed_failure)?;
@@ -136,15 +149,11 @@ impl GrantVerifier for Check<'_> {
         }
         let mut capabilities = std::collections::BTreeSet::new();
         if let Some(session) = session.as_ref() {
-            let f = facts.ok_or(CoreError::Busy)?;
-            if f.session != session.id
-                || f.version <= 0
-                || f.version as u64 != session.version
-                || f.revoked.is_some()
-                || f.expires <= now()
-            {
-                return Err(CoreError::Busy);
-            }
+            let f = verified_session(session, facts)?;
+            // Authorize checked the method/template and Key::verify matched
+            // this signed digest to the exact URI, including the query.
+            let (method, _) = e.route.split_once(' ').ok_or(CoreError::Busy)?;
+            capabilities.insert(format!("request:{method}:{digest}:{}", e.deadline));
             if salt.ends_with("~native") {
                 capabilities.insert("native-bearer".into());
             }
@@ -161,7 +170,32 @@ impl WorkspaceAuth {
     pub async fn recheck(&self, ctx: &WorkspaceContext, call: &Call) -> Result<()> {
         self.recheck_expiry(ctx, call).await.map(|_| ())
     }
-    pub(crate) async fn recheck_expiry(&self, ctx: &WorkspaceContext, call: &Call) -> Result<i64> {
+    /// A handshake may use only its own unexpired admission. Its lifetime
+    /// still comes from a new live check at G, even with a current projection.
+    pub async fn recheck_request(
+        &self,
+        ctx: &WorkspaceContext,
+        method: &str,
+        path: &str,
+        call: &Call,
+    ) -> Result<i64> {
+        let prefix = format!("request:{method}:{}:", hash(path));
+        let deadline = ctx
+            .capabilities()
+            .iter()
+            .find_map(|c| c.strip_prefix(&prefix)?.parse::<i64>().ok())
+            .ok_or(CoreError::Forbidden)?;
+        if deadline <= now() {
+            return Err(CoreError::Busy);
+        }
+        let expires = self.recheck_expiry(ctx, call).await?;
+        if deadline <= now() {
+            return Err(CoreError::Busy);
+        }
+        Ok(expires)
+    }
+
+    async fn recheck_expiry(&self, ctx: &WorkspaceContext, call: &Call) -> Result<i64> {
         call.check()?;
         if ctx.wid() != self.wid || ctx.cut_epoch() != self.epoch {
             return Err(CoreError::Forbidden);
@@ -183,14 +217,7 @@ impl WorkspaceAuth {
             _=call.cancel.cancelled()=>return Err(CoreError::Busy),
             result=tokio::time::timeout_at(call.deadline,self.confirm(&request))=>result.map_err(|_|CoreError::Timeout)??,
         };
-        let f = facts.ok_or(CoreError::Busy)?;
-        if f.session != session.id
-            || f.version as u64 != session.version
-            || f.revoked.is_some()
-            || f.expires <= now()
-        {
-            return Err(CoreError::Busy);
-        }
+        let f = verified_session(session, facts)?;
         if ctx.principal() != &owner {
             return Err(CoreError::Forbidden);
         }
