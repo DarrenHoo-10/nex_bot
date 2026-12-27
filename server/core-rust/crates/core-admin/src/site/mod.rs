@@ -17,6 +17,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod actions;
+mod admission;
 pub(crate) mod diagnostics;
 mod export;
 pub(crate) mod install;
@@ -45,10 +46,11 @@ struct Program {
     path: PathBuf,
     sha256: String,
 }
-fn program_timeout(action: &str) -> Duration {
+pub(crate) fn program_timeout(action: &str) -> Duration {
     Duration::from_secs(match action {
         "sanitize" | "verify" => 900,
         "primary" => 560,
+        "admission" => host::ADMISSION_SECONDS,
         _ => 30,
     })
 }

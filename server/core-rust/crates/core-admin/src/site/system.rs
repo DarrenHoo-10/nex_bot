@@ -56,14 +56,21 @@ fn checked(m: &dyn Machine, exe: &str, args: &[&str]) -> Result<String> {
     }
     Ok(out)
 }
-fn lsof(m: &dyn Machine, args: &[&str]) -> Result<String> {
-    let (code, out, err) = m.run("/usr/sbin/lsof", args)?;
-    if !err.trim().is_empty() || !(code == 0 && !out.is_empty() || code == 1 && out.is_empty()) {
+pub(super) fn lsof(m: &dyn Machine, args: &[&str]) -> Result<String> {
+    let args = std::iter::once("-w")
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
+    let (code, out, err) = m.run("/usr/sbin/lsof", &args)?;
+    let unexpected = err
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !line.starts_with("lsof: WARNING:"));
+    if unexpected || !(code == 0 && !out.is_empty() || code == 1 && out.is_empty()) {
         return Err(Failure::Uncertain);
     }
     Ok(out)
 }
-fn job(m: &dyn Machine, id: &str) -> Result<Option<u32>> {
+pub(super) fn job(m: &dyn Machine, id: &str) -> Result<Option<u32>> {
     let (code, out, err) = m.run("/bin/launchctl", &["print", id])?;
     if code == 113 && err.contains("Could not find service") {
         return Ok(None);
@@ -78,7 +85,7 @@ fn job(m: &dyn Machine, id: &str) -> Result<Option<u32>> {
         .filter(|p| *p > 1);
     Ok(Some(pid.unwrap_or(0)))
 }
-fn disabled(m: &dyn Machine, id: &str) -> Result<bool> {
+pub(super) fn disabled(m: &dyn Machine, id: &str) -> Result<bool> {
     let (domain, label) = id.rsplit_once('/').ok_or(Failure::InvalidConfig)?;
     let body = checked(m, "/bin/launchctl", &["print-disabled", domain])?;
     Ok(body.lines().any(|line| {
@@ -96,12 +103,13 @@ pub(super) fn export_job(m: &dyn Machine) -> Result<()> {
     Ok(())
 }
 
-fn listeners(m: &dyn Machine) -> Result<Option<u32>> {
+pub(super) fn listeners(m: &dyn Machine) -> Result<Option<u32>> {
     let text = lsof(m, &["-nP", "-a", "-iTCP:8799", "-sTCP:LISTEN", "-Fpn"])?;
     if text.is_empty() {
         return Ok(None);
     }
-    let mut lines = text.lines();
+    // macOS includes an f record (file descriptor) even with -Fpn.
+    let mut lines = text.lines().filter(|line| !line.starts_with('f'));
     let pid = lines
         .next()
         .and_then(|l| l.strip_prefix('p'))
@@ -113,7 +121,7 @@ fn listeners(m: &dyn Machine) -> Result<Option<u32>> {
     }
     Ok(Some(pid))
 }
-fn sockets(m: &dyn Machine, path: &Path) -> Result<BTreeSet<u32>> {
+pub(super) fn sockets(m: &dyn Machine, path: &Path) -> Result<BTreeSet<u32>> {
     let path = path.to_str().ok_or(Failure::InvalidConfig)?;
     let body = lsof(m, &["-nP", "-U", "-Fpn"])?;
     let mut owners = BTreeSet::new();
@@ -132,14 +140,14 @@ pub(super) struct Family {
     pids: BTreeSet<u32>,
     groups: BTreeSet<u32>,
 }
-struct Row {
-    pid: u32,
-    parent: u32,
-    group: u32,
-    uid: u32,
-    program: String,
+pub(super) struct Row {
+    pub(super) pid: u32,
+    pub(super) parent: u32,
+    pub(super) group: u32,
+    pub(super) uid: u32,
+    pub(super) program: String,
 }
-fn processes(m: &dyn Machine) -> Result<Vec<Row>> {
+pub(super) fn processes(m: &dyn Machine) -> Result<Vec<Row>> {
     let out = checked(m, "/bin/ps", &["-axo", "pid=,ppid=,pgid=,uid=,comm="])?;
     let rows: Vec<_> = out
         .lines()
@@ -410,6 +418,31 @@ mod tests {
         }
         assert!(job(&Fixture(1, "", "failed"), EDGE).is_err());
     }
+    #[test]
+    fn mac_listener_accepts_descriptor_records_and_only_known_warnings() {
+        const SAMPLE: &str = "p70144\nf27\nn127.0.0.1:8799\n";
+        const WARNING: &str = "lsof: WARNING: unable to stat a mounted volume\n";
+        assert_eq!(listeners(&Fixture(0, SAMPLE, WARNING)), Ok(Some(70144)));
+        assert_eq!(listeners(&Fixture(1, "", WARNING)), Ok(None));
+        assert!(
+            listeners(&Fixture(
+                0,
+                SAMPLE,
+                "lsof: WARNING: note\npermission denied"
+            ))
+            .is_err()
+        );
+        assert!(listeners(&Fixture(0, "p70144\nf27\n", WARNING)).is_err());
+        assert!(
+            listeners(&Fixture(
+                0,
+                "p70144\nf27\nn127.0.0.1:8799\np70145\nf28\nn127.0.0.1:8799\n",
+                ""
+            ))
+            .is_err()
+        );
+    }
+
     #[test]
     fn reparented_helpers_and_process_group_survivors_block_restore() {
         let mut family = Family::default();

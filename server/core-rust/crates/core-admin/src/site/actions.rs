@@ -74,6 +74,7 @@ impl Session<'_> {
         {
             return Err(Failure::SingleWriter);
         }
+        self.publish_admission(&h)?;
         let mut ctx = self.context();
         ctx["backup_hash"] = json!(s.backup_hash);
         ctx["pg_hash"] = json!(s.before_pg);
