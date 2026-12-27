@@ -717,6 +717,19 @@ async fn internal_finance_job(db: Database) -> (Harness, Operation) {
 }
 
 #[tokio::test]
+async fn cli_finance_internal_job_uses_the_original_signed_session_for_the_actual_child() {
+    isolated(|db|async move{
+        let (h,child)=internal_finance_job(db).await;
+        let counts=h.stock.verified.each_ref().map(|n|n.load(Ordering::SeqCst));
+        assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Succeeded && r.result["total"]==1),
+            "D21 must verify the linked internal child with its original Stock delegation");
+        for (i,n) in h.stock.verified.iter().enumerate(){
+            assert_eq!(n.load(Ordering::SeqCst),counts[i]+2);
+        }
+    }).await;
+}
+
+#[tokio::test]
 async fn cli_finance_job_rejects_other_credentials_and_multiple_roots() {
     isolated(|db|async move{
         let (h,child)=internal_finance_job(db).await;
