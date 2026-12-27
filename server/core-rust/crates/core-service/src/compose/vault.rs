@@ -86,6 +86,176 @@ pub(super) fn register_commands(state: &http::AppState, router: &mut dcp::Router
     Ok(())
 }
 
+/// Assistant tool handlers for `secret.list`, `secret.request`, `secret.reveal`,
+/// `secret.rename`, and `secret.delete`. Plaintext secret values are never
+/// opened, logged, published to chat, or returned in tool results.
+pub(super) async fn execute_tool(req: &super::tools_a::ToolCall<'_>) -> Result<serde_json::Value> {
+    use core_store::{
+        WriteTx,
+        domains::{
+            conversations::Publication,
+            vault::{Audit, Edit},
+        },
+    };
+    use serde_json::json;
+
+    let store = req.state.store()?;
+    let key = req.state.service::<VaultKey>()?;
+    let actor = format!("bot:{}", req.bot);
+    match req.action {
+        "secret.list" => {
+            let query = req.args["query"].as_str().unwrap_or("");
+            let mut list = store.read(req.ctx).await?.vault_list(query).await?;
+            Ok(json!({"items": list["items"].take()}))
+        }
+        "secret.request" => {
+            if store
+                .read(req.ctx)
+                .await?
+                .is_external_channel_task(req.task, req.conversation)
+                .await?
+            {
+                return Ok(json!({"blocked": "external_channel"}));
+            }
+            let mut payload = json!({
+                "conversationId": req.conversation,
+                "toolCallId": req.call_id,
+            });
+            if let Some(id) = req.args.get("secretId").filter(|v| !v.is_null()) {
+                payload["itemId"] = id.clone();
+            }
+            if let Some(scene) = req.args.get("scene") {
+                payload["scene"] = scene.clone();
+            }
+            if let Some(fields) = req.args.get("fields").filter(|v| !v.is_null()) {
+                payload["form"] = json!({"fields": fields});
+            }
+            if let Some(ver) = req.args.get("expectedVersion").filter(|v| !v.is_null()) {
+                payload["expectedVersion"] = ver.clone();
+            }
+            let mut tx = store.write(req.ctx, req.fence).await?;
+            tx.lock_workflow().await?;
+            let created = tx.vault_issue(&actor, false, &payload).await?;
+            let rid = created["requestId"]
+                .as_str()
+                .ok_or(CoreError::Internal)?
+                .to_owned();
+            let scene = created["card"]["scene"]
+                .as_str()
+                .ok_or(CoreError::Internal)?
+                .to_owned();
+            let update = created["card"]["update"].clone();
+            let content = format!("请填写「{scene}」");
+            let source = format!("secret:{rid}");
+            let message_id = tx
+                .publish_chat(Publication {
+                    bot: req.bot,
+                    role: "assistant",
+                    kind: "message",
+                    content: &content,
+                    source: &source,
+                    task: Some(req.task),
+                    conversation: Some(req.conversation),
+                    sender: None,
+                })
+                .await?;
+            tx.vault_attach(&rid, Some(&message_id), None).await?;
+            tx.commit().await?;
+            Ok(json!({
+                "requestId": rid,
+                "status": "pending",
+                "scene": scene,
+                "update": update,
+            }))
+        }
+        "secret.reveal" => {
+            if store
+                .read(req.ctx)
+                .await?
+                .is_external_channel_task(req.task, req.conversation)
+                .await?
+            {
+                return Ok(json!({"blocked": "external_channel"}));
+            }
+            let secret_id = vault::item_id(req.args["secretId"].as_str().unwrap_or(""))?;
+            let mut tx = store.write(req.ctx, req.fence).await?;
+            tx.lock_workflow().await?;
+            let created = tx
+                .vault_issue(
+                    &actor,
+                    true,
+                    &json!({
+                        "itemId": secret_id,
+                        "conversationId": req.conversation,
+                        "toolCallId": req.call_id,
+                    }),
+                )
+                .await?;
+            let rid = created["requestId"]
+                .as_str()
+                .ok_or(CoreError::Internal)?
+                .to_owned();
+            let scene = created["card"]["scene"]
+                .as_str()
+                .ok_or(CoreError::Internal)?
+                .to_owned();
+            let content = format!("查看「{scene}」");
+            let source = format!("secret:{rid}");
+            let message_id = tx
+                .publish_chat(Publication {
+                    bot: req.bot,
+                    role: "assistant",
+                    kind: "message",
+                    content: &content,
+                    source: &source,
+                    task: Some(req.task),
+                    conversation: Some(req.conversation),
+                    sender: None,
+                })
+                .await?;
+            tx.vault_attach(&rid, Some(&message_id), None).await?;
+            tx.commit().await?;
+            Ok(json!({
+                "requestId": rid,
+                "status": "pending",
+                "scene": scene,
+            }))
+        }
+        "secret.rename" => {
+            let id = req.args["secretId"].as_str().unwrap_or("");
+            let mut tx = store.write(req.ctx, req.fence).await?;
+            let item = tx
+                .vault_edit(
+                    &key,
+                    id,
+                    Edit::Rename,
+                    req.args,
+                    &Audit::app(&actor, Some(req.call_id)),
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(json!({"id": item["id"], "scene": item["scene"], "version": item["version"]}))
+        }
+        "secret.delete" => {
+            let id = req.args["secretId"].as_str().unwrap_or("");
+            vault::version(&req.args["expectedVersion"])?;
+            let mut tx = store.write(req.ctx, req.fence).await?;
+            let item = tx
+                .vault_edit(
+                    &key,
+                    id,
+                    Edit::Delete,
+                    req.args,
+                    &Audit::app(&actor, Some(req.call_id)),
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(json!({"deleted": true, "id": item["id"], "version": item["version"]}))
+        }
+        _ => Err(CoreError::Invalid),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

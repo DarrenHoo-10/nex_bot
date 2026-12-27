@@ -156,14 +156,19 @@ fn denied() -> CoreError {
     bad("附件不存在或不可访问")
 }
 impl Files {
-    async fn authorize(&self, tx: &mut PgRead, id: &str, bot: Option<&str>) -> Result<Record> {
+    pub(crate) async fn authorize(
+        &self,
+        tx: &mut PgRead,
+        id: &str,
+        bot: Option<&str>,
+    ) -> Result<Record> {
         let row = tx.attachment(id).await?.ok_or_else(denied)?;
         if !self.references.visible(tx, &row, bot).await? {
             return Err(denied());
         }
         Ok(row)
     }
-    async fn bytes(&self, blob: Blob, row: &Record) -> Result<Vec<u8>> {
+    pub(crate) async fn bytes(&self, blob: Blob, row: &Record) -> Result<Vec<u8>> {
         let chunks = match blob {
             Blob::Local(parts) => parts,
             Blob::Remote { key, digest } => {

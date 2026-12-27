@@ -19,6 +19,7 @@ mod models;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
+pub mod tools_a;
 mod vault;
 mod wecom;
 use crate::{

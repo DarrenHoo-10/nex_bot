@@ -99,6 +99,154 @@ pub(super) fn install(
     Ok(state.with_service(domains::connectors::Connectors::new(cfg, Box::new(links))))
 }
 
+fn github_monitor_capability() -> Value {
+    json!({
+        "name": "GitHub 仓库监视与 Webhook 推送",
+        "description": "主工作区和账号独立工作区都可接收 GitHub 创建 PR 等事件。通过 connector.tools 查询 GitHub 连接器的 monitor.list/create/deliveries 和 github.webhook.list/create/ping，分别管理本地监视、注册仓库回调和核对实际投递。界面也可在添加监视时选择「同时生成 Webhook」。",
+    })
+}
+
+/// Assistant tool handlers for `connector.list`, `connector.tools`, and `connector.call`.
+/// Delegates Gmail calls to D17's outbox state machine, Feishu calls to D19, and GitHub
+/// monitor reads to D17; fails closed with named errors for unimplemented provider runners.
+pub(super) async fn execute_tool(req: &super::tools_a::ToolCall<'_>) -> Result<Value> {
+    use core_domain::domains::{
+        connectors::{Answer, CHANGED},
+        todos::{invalid, text},
+    };
+    use core_store::{Store, WriteTx, domains::connectors::Services};
+
+    let store = req.state.store()?;
+    let vault = req.state.service::<VaultKey>()?;
+    match req.action {
+        "connector.list" => {
+            let connectors = store.read(req.ctx).await?.assistant_connectors().await?;
+            Ok(json!({"connectors": connectors}))
+        }
+        "connector.tools" => {
+            let id = text(&req.args["connectorId"], 100)?;
+            let row = store.read(req.ctx).await?.assistant_connector(id).await?;
+            let mut out = json!({
+                "connectorId": row["id"],
+                "connectorVersion": row["version"],
+                "tools": row["tools"],
+            });
+            if row["provider"] == "github" {
+                out["productCapabilities"] = json!([github_monitor_capability()]);
+            }
+            Ok(out)
+        }
+        "connector.call" => {
+            let id = text(&req.args["connectorId"], 100)?;
+            let tool = text(&req.args["tool"], 200)?;
+            let row = store.read(req.ctx).await?.assistant_connector(id).await?;
+            let version = row["version"].as_i64().ok_or(CoreError::Internal)?;
+            if req.args["connectorVersion"].as_i64() != Some(version) {
+                return Err(invalid(CHANGED));
+            }
+            let has_tool = row["tools"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|item| item["name"] == tool));
+            if !has_tool {
+                return Err(invalid("连接器未提供此工具"));
+            }
+            let params = req
+                .args
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let kind = row["kind"].as_str().unwrap_or("mcp");
+            let provider = row["provider"].as_str().unwrap_or("mcp");
+
+            let raw = if provider == "gmail" {
+                let conn_svc = req.state.service::<domains::connectors::Connectors>()?;
+                let svc = Services {
+                    port: &*conn_svc.port,
+                    key: &vault,
+                    config: &conn_svc.config,
+                };
+                let mut notices = store.subscribe();
+                let until = req
+                    .call
+                    .deadline
+                    .min(tokio::time::Instant::now() + Duration::from_secs(55));
+                loop {
+                    req.call.check()?;
+                    let mut tx = store.write(req.ctx, req.fence).await?;
+                    let answer = tx.gmail_call(&svc, req.task, req.call_id, req.args).await?;
+                    tx.commit().await?;
+                    match answer {
+                        Answer::Done(v) => break v,
+                        Answer::Pending(_) | Answer::Refresh(_) => {
+                            if tokio::time::Instant::now() >= until {
+                                return Err(CoreError::Timeout);
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                                _ = req.call.cancel.cancelled() => return Err(CoreError::Busy),
+                                _ = req.state.shutdown.cancelled() => return Err(CoreError::StaleFence),
+                                _ = notices.recv() => {}
+                            }
+                        }
+                    }
+                }
+            } else if kind == "feishu" {
+                let feishu = req
+                    .state
+                    .optional_service::<domains::feishu::Feishu>()
+                    .ok_or_else(|| missing("D19 feishu"))?;
+                let files = req.state.service::<domains::attachments::Files>()?;
+                feishu
+                    .feishu_call(
+                        domains::feishu::ToolCall {
+                            store,
+                            context: req.ctx,
+                            fence: req.fence,
+                            connector: id,
+                            task: req.task,
+                            version,
+                            other_group: false,
+                            operation: tool,
+                            parameters: &params,
+                        },
+                        req.call_id,
+                        &files,
+                    )
+                    .await?
+            } else if kind == "stock-finance" {
+                return Err(missing("D21 stock-finance connector.call"));
+            } else if provider == "github" {
+                match tool {
+                    "monitor.list" => {
+                        let repo = params["repo"].as_str();
+                        let bot = params["botId"].as_str();
+                        let monitors = store
+                            .read(req.ctx)
+                            .await?
+                            .assistant_connector_monitors(id, repo, bot)
+                            .await?;
+                        let structured = json!({"monitors": monitors});
+                        json!({"structured": structured, "text": structured.to_string(), "isError": false})
+                    }
+                    "monitor.deliveries" => {
+                        let mid = text(&params["monitorId"], 100)?;
+                        let items = store.read(req.ctx).await?.monitor_history(id, mid).await?;
+                        let structured = json!({"deliveries": items});
+                        json!({"structured": structured, "text": structured.to_string(), "isError": false})
+                    }
+                    _ => return Err(missing("D17 GitHub connector.call")),
+                }
+            } else {
+                return Err(missing("D17 MCP tools/call"));
+            };
+
+            let masks = store.read(req.ctx).await?.vault_masks(&vault).await?;
+            Ok(masks.mask_deep(&raw).0)
+        }
+        _ => Err(CoreError::Invalid),
+    }
+}
+
 impl ConnectorEvents for Dependencies {
     fn deliver<'a>(
         &'a self,

@@ -156,6 +156,46 @@ impl ModelEvents for Events {
     }
 }
 
+/// Assistant tool handlers for `image.models` and `image.generate`.
+/// Paid generation runs outside any DB transaction via `Models::generate` with
+/// durable outbox receipting and never auto-retries on `unknown`.
+pub(super) async fn execute_tool(req: &super::tools_a::ToolCall<'_>) -> Result<serde_json::Value> {
+    use core_store::Store;
+    let store = req.state.store()?;
+    match req.action {
+        "image.models" => {
+            let book = store.read(req.ctx).await?.model_book(None).await?;
+            let list: Vec<serde_json::Value> = book
+                .images()
+                .into_iter()
+                .map(|m| json!({"id": m["id"], "name": m["name"], "model": m["model"]}))
+                .collect();
+            Ok(json!({"models": list}))
+        }
+        "image.generate" => {
+            let service = req.state.service::<domains::models::Models>()?;
+            let image = service
+                .generate(store, req.ctx, req.fence, req.call_id, req.args)
+                .await?;
+            let attachment_id = store
+                .read(req.ctx)
+                .await?
+                .image_call_attachment(req.bot, req.call_id)
+                .await?
+                .ok_or(CoreError::Internal)?;
+            let url = format!("/api/attachments/{attachment_id}");
+            Ok(json!({
+                "attachmentId": attachment_id,
+                "url": url,
+                "modelId": image.model_id,
+                "model": image.model,
+                "mime": image.mime,
+            }))
+        }
+        _ => Err(CoreError::Invalid),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -139,6 +139,117 @@ impl<M: Send> crate::postgres::PgTx<M> {
         }
         Ok(rows)
     }
+
+    /// Assistant-facing directory of enabled connectors (including Feishu & Stock Finance).
+    pub async fn assistant_connectors(&mut self) -> Result<Vec<Value>> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        type Row = (String, String, Option<String>, i64, String, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT c.id, c.name, c.account, c.version, c.tools_json,
+                    CASE WHEN c.kind='feishu' THEN (
+                        SELECT coalesce(nullif(b.name,''), nullif(a.bot_name,''), a.app_id)
+                        FROM app.personal_feishu_apps a
+                        LEFT JOIN app.bots b ON (b.wid, b.id) = (a.wid, a.bot_id)
+                        WHERE a.wid=c.wid AND a.connector_id=c.id
+                        LIMIT 1
+                    ) END
+             FROM app.personal_connectors c
+             WHERE c.wid=$1 AND c.enabled=1 AND c.kind<>'wecom'
+               AND (c.provider='mcp' OR c.credential IS NOT NULL OR c.kind IN ('feishu','stock-finance'))
+             ORDER BY c.created_at, c.id",
+        )
+        .bind(self.context().wid())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name, account, version, tools_json, feishu_label) in rows {
+            let suffix = account
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| feishu_label.as_deref().filter(|s| !s.is_empty()));
+            let display = match suffix {
+                Some(s) => format!("{name} ({s})"),
+                None => name,
+            };
+            let tools: Vec<String> = serde_json::from_str::<Vec<Value>>(&tools_json)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            out.push(json!({"id": id, "name": display, "version": version, "tools": tools}));
+        }
+        Ok(out)
+    }
+
+    /// Secret-free connector metadata for `connector.tools` and `connector.call`.
+    pub async fn assistant_connector(&mut self, id: &str) -> Result<Value> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        let id_val = json!(id);
+        let id = text(&id_val, 100)?;
+        let row: Option<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('id',id,'kind',kind,'provider',provider,'name',name,
+                'version',version,'enabled',enabled=1,'hasToken',credential IS NOT NULL,
+                'tools',tools_json::jsonb)
+             FROM app.personal_connectors
+             WHERE wid=$1 AND id=$2 AND enabled=1 AND kind<>'wecom'
+               AND (provider='mcp' OR credential IS NOT NULL OR kind IN ('feishu','stock-finance'))",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        row.ok_or_else(|| invalid("连接器不存在或未启用"))
+    }
+
+    /// Monitor list for a GitHub connector (used by `connector.call` `monitor.list`).
+    pub async fn assistant_connector_monitors(
+        &mut self,
+        connector_id: &str,
+        repo: Option<&str>,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(m) FROM (
+                SELECT id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,
+                       ignore_branches_json,delivery,enabled,interval_seconds,
+                       secret_enc IS NOT NULL AS has_secret,last_run_at,last_error,
+                       version,created_at,legacy_seq
+                FROM app.personal_connector_monitors
+                WHERE wid=$1 AND connector_id=$2
+                  AND ($3::text IS NULL OR bot_id=$3)
+             ) m ORDER BY created_at, legacy_seq",
+        )
+        .bind(self.context().wid())
+        .bind(connector_id)
+        .bind(bot_id)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let repo_filter = repo.map(str::trim).filter(|s| !s.is_empty());
+        let mut views = Vec::new();
+        for row in &rows {
+            let view = monitor::view(row);
+            if let Some(target) = repo_filter
+                && !view["repos"].as_array().is_some_and(|list| {
+                    list.iter()
+                        .any(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case(target)))
+                })
+            {
+                continue;
+            }
+            views.push(view);
+        }
+        Ok(views)
+    }
 }
 impl PgWrite {
     pub async fn connector_command(

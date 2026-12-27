@@ -22,7 +22,10 @@ pub(super) async fn visible(
     row: &files::Record,
     bot: Option<&str>,
 ) -> Result<bool> {
-    let session = super::adapters::owner(tx.context())?.to_owned();
+    let session = match tx.context().principal() {
+        Principal::Job(_) => None,
+        _ => Some(super::adapters::owner(tx.context())?.to_owned()),
+    };
     if let Some(target) = bot {
         if !tx.attachment_bot(target, false).await? {
             return Ok(false);
@@ -52,7 +55,10 @@ pub(super) async fn visible(
             .await?;
         return Ok(rows.iter().any(|v| v.file.id == row.file.id));
     }
-    if !row.session.is_empty() && row.session == session {
+    if session
+        .as_deref()
+        .is_some_and(|s| !row.session.is_empty() && row.session == s)
+    {
         return Ok(true);
     }
     if tx
@@ -213,6 +219,93 @@ pub(super) async fn snapshot(
         return Ok(matches.into_iter().next().map(|(_, s)| s));
     }
     Ok(None)
+}
+
+const MAX_READ_CHARS: usize = 80_000;
+
+/// Assistant tool handler for `attachment.read`.
+/// Authorizes before and after blob I/O, never accesses OSS inside a DB transaction,
+/// and redacts any stored vault secrets before returning text or dropping tainted images.
+pub(super) async fn execute_tool(req: &super::tools_a::ToolCall<'_>) -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use core_store::Store;
+
+    if req.action != "attachment.read" {
+        return Err(CoreError::Invalid);
+    }
+    let file_id = files::text(req.args["attachmentId"].as_str(), 100)?;
+    let store = req.state.store()?;
+    let service = req.state.service::<domains::attachments::Files>()?;
+    let vault = req.state.service::<VaultKey>()?;
+
+    let mut tx = store.read(req.ctx).await?;
+    let row = service.authorize(&mut tx, &file_id, Some(req.bot)).await?;
+    let blob = tx.attachment_blob(&file_id).await?;
+    drop(tx);
+
+    let bytes = service.bytes(blob, &row).await?;
+
+    let mut tx = store.read(req.ctx).await?;
+    service.authorize(&mut tx, &file_id, Some(req.bot)).await?;
+    let masks = tx.vault_masks(&vault).await?;
+    drop(tx);
+
+    let sniffed = files::mime(&bytes);
+    let mime = if sniffed.starts_with("image/") {
+        sniffed
+    } else {
+        row.file.mime.as_str()
+    };
+    if mime == "image/gif" {
+        return Ok(json!({
+            "name": row.file.name,
+            "mime": mime,
+            "size": row.file.size,
+            "note": "这是 GIF 动图，可在对话中播放和下载。",
+        }));
+    }
+    if mime.starts_with("image/") {
+        let encoded = STANDARD.encode(&bytes);
+        let tainted = masks.contains(&encoded) || masks.contains(&String::from_utf8_lossy(&bytes));
+        let images = if tainted {
+            vec![]
+        } else {
+            vec![json!({"type": "image", "mimeType": mime, "data": encoded})]
+        };
+        return Ok(json!({"name": row.file.name, "images": images}));
+    }
+    if row.file.mime.starts_with("video/") {
+        return Ok(json!({
+            "name": row.file.name,
+            "mime": row.file.mime,
+            "size": row.file.size,
+            "note": "这是视频附件，已在对话中渲染展示并支持播放和下载。",
+        }));
+    }
+    if row.file.mime == "application/pdf" || sniffed == "application/pdf" {
+        return Err(missing("D14 PDF 解析"));
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(json!({
+            "name": row.file.name,
+            "error": "此格式暂不支持内容解析，可下载原文件",
+        }));
+    };
+    if text.contains('\0') {
+        return Ok(json!({
+            "name": row.file.name,
+            "error": "此格式暂不支持内容解析，可下载原文件",
+        }));
+    }
+    let redacted = masks.redact(text);
+    let mut chars = redacted.chars();
+    let sliced: String = chars.by_ref().take(MAX_READ_CHARS).collect();
+    let truncated = chars.next().is_some();
+    Ok(json!({
+        "name": row.file.name,
+        "text": sliced,
+        "truncated": truncated,
+    }))
 }
 
 #[cfg(test)]

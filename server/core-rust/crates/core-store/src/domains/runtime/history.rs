@@ -10,6 +10,43 @@ impl<M: Send> crate::postgres::PgTx<M> {
         ))
     }
 
+    /// Checks whether a task or conversation originates from an external channel
+    /// (Feishu, WeCom, or public/group topic) where secret fill/reveal cards are blocked.
+    pub async fn is_external_channel_task(
+        &mut self,
+        task_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool> {
+        Ok(val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.chat_external WHERE conversation_id=$2)
+                OR EXISTS(SELECT FROM app.personal_feishu_messages WHERE wid=app.current_wid() AND state='routed' AND (task_id=$1 OR conversation_id=$2))
+                OR EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE wid=app.current_wid() AND task_id=$1)
+                OR EXISTS(SELECT FROM app.personal_wecom_messages WHERE wid=app.current_wid() AND task_id=$1)",
+            task_id,
+            conversation_id
+        ))
+    }
+
+    /// Finds the attachment ID saved for an `image.generate` tool call message.
+    pub async fn image_call_attachment(
+        &mut self,
+        bot_id: &str,
+        call_id: &str,
+    ) -> Result<Option<String>> {
+        let source = format!("image:{call_id}");
+        let row: Option<(String,)> = get!(
+            self,
+            "SELECT a.id FROM app.chat_attachments a
+             JOIN app.message m ON (m.wid, m.id) = (a.wid, a.message_id)
+             WHERE a.wid=app.current_wid() AND a.bot_id=$1 AND m.bot_id=$1 AND m.source_key=$2
+             ORDER BY a.legacy_seq DESC LIMIT 1",
+            bot_id,
+            &source
+        );
+        Ok(row.map(|(id,)| id))
+    }
+
     pub(in crate::domains) async fn session_structure(
         &mut self,
         conversation: &str,
