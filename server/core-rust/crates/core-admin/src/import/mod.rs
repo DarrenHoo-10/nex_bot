@@ -1,6 +1,7 @@
 //! Offline import of closed SQLite backup copies. No SQL, row values,
 //! credential material or paths are retained in errors or progress reports.
 mod catalog;
+pub mod commands;
 mod history;
 mod order;
 mod parents;
@@ -956,6 +957,7 @@ impl<'a> Import<'a> {
 }
 
 pub const COMMANDS: &[Command] = &[
+    commands::COMMAND,
     Command {
         name: "migrate",
         run: migrate_schema,

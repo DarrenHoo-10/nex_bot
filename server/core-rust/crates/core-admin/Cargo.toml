@@ -1,5 +1,6 @@
 [package]
 name = "core-admin"
+default-run = "core-admin"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
