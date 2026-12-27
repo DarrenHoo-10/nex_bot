@@ -245,68 +245,31 @@ async fn scenario(db: Database, end: End) {
         )
         .route("/v1/nexbot/logout", post(|| async { Json(json!({})) }));
     let legacy_key = Key::load(&cfg.g_to_n).unwrap();
-    let speech_key = legacy_key.clone();
-    let node = Router::new()
-        .route(
-            "/api/todos",
-            get(move |h: HeaderMap| async move {
-                let proof = Proof::decode(
-                    h[ENVELOPE].to_str().unwrap(),
-                    h[SIGNATURE].to_str().unwrap(),
+    let node = Router::new().route(
+        "/api/todos",
+        get(move |h: HeaderMap| async move {
+            let proof = Proof::decode(
+                h[ENVELOPE].to_str().unwrap(),
+                h[SIGNATURE].to_str().unwrap(),
+            )
+            .unwrap();
+            let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+            legacy_key
+                .verify(
+                    proof.signed(),
+                    &env,
+                    RouteTarget {
+                        target: Target::Legacy,
+                        wid: old,
+                    },
+                    1,
+                    "/api/todos",
                 )
                 .unwrap();
-                let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
-                legacy_key
-                    .verify(
-                        proof.signed(),
-                        &env,
-                        RouteTarget {
-                            target: Target::Legacy,
-                            wid: old,
-                        },
-                        1,
-                        "/api/todos",
-                    )
-                    .unwrap();
-                assert_eq!(env.route, "GET /api/todos");
-                Json(json!({"legacy":true}))
-            }),
-        )
-        .route(
-            "/api/dictation/stream",
-            get(
-                move |h: HeaderMap, upgrade: axum::extract::WebSocketUpgrade| async move {
-                    let proof = Proof::decode(
-                        h[ENVELOPE].to_str().unwrap(),
-                        h[SIGNATURE].to_str().unwrap(),
-                    )
-                    .unwrap();
-                    let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
-                    speech_key
-                        .verify(
-                            proof.signed(),
-                            &env,
-                            RouteTarget {
-                                target: Target::Legacy,
-                                wid: old,
-                            },
-                            1,
-                            "/api/dictation/stream",
-                        )
-                        .unwrap();
-                    assert_eq!(env.route, "GET /api/dictation/stream");
-                    assert_eq!(env.session_id.as_deref(), Some("old"));
-                    assert_eq!(env.session_version, Some(1));
-                    assert!(!h.contains_key("cookie"));
-                    assert!(h.get("authorization").is_some());
-                    upgrade.on_upgrade(|mut socket| async move {
-                        if let Some(Ok(frame)) = socket.recv().await {
-                            socket.send(frame).await.unwrap();
-                        }
-                    })
-                },
-            ),
-        );
+            assert_eq!(env.route, "GET /api/todos");
+            Json(json!({"legacy":true}))
+        }),
+    );
     let upstream = tokio::spawn(async move { axum::serve(provider, issuer).await.unwrap() });
     let old_server = tokio::spawn(async move { axum::serve(legacy, node).await.unwrap() });
     let gstore = db.edge_store().await;
@@ -501,38 +464,8 @@ async fn scenario(db: Database, end: End) {
         .send()
         .await
         .unwrap();
-    assert_eq!(old_d05.status(), 400);
-    let legacy_socket = || {
-        let mut request = format!("ws://{addr}/api/dictation/stream")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("authorization", "Bearer old-token".parse().unwrap());
-        request
-            .headers_mut()
-            .insert("cookie", "nex-bootstrap=ignored".parse().unwrap());
-        request
-    };
-    let mut rejected = legacy_socket();
-    rejected
-        .headers_mut()
-        .insert("origin", "https://other.example".parse().unwrap());
-    assert!(matches!(tokio_tungstenite::connect_async(rejected).await,
-        Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 403));
-    let (mut legacy_stream, response) = tokio_tungstenite::connect_async(legacy_socket())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 101);
-    let frame = Message::Binary(vec![1, 2, 3, 4].into());
-    legacy_stream.send(frame.clone()).await.unwrap();
-    let echo = tokio::time::timeout(Duration::from_secs(5), legacy_stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(echo, frame);
-    drop(legacy_stream);
+    assert_eq!(old_d05.status(), 503);
+    assert!(old_d05.text().await.unwrap().contains("D05"));
     assert_eq!(
         get("/api/dictation/stream").send().await.unwrap().status(),
         401

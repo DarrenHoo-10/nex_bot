@@ -24,32 +24,6 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
-/// D02 owns the W/N decision in the composed gateway. Keep all other
-/// public registrations and the normal security layer intact.
-pub(super) fn router(state: &http::AppState) -> axum::Router {
-    let local: Vec<_> = crate::domains::REGISTRY
-        .iter()
-        .flat_map(|routes| routes.iter().copied())
-        .map(|route| {
-            if route.path() == PATH {
-                http::Route::new(PATH, http::Timeout::Stream, || {
-                    axum::routing::get(identity::speech)
-                })
-                .public()
-            } else {
-                route
-            }
-        })
-        .collect();
-    crate::public_routes(
-        state,
-        &[&local],
-        identity::PROXY_ROUTES,
-        crate::domains::public_assets::STATIC_ROUTES,
-        identity::PUBLIC_SECURITY,
-    )
-}
-
 struct BackendSpeech {
     host: String,
     origin: String,

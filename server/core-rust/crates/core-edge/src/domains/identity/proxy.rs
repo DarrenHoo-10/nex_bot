@@ -153,9 +153,6 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
         let upstream = hyper::upgrade::on(&mut response)
             .await
             .map_err(|_| CoreError::Busy)?;
-        if let Some(ticket) = &watch.speech {
-            ticket.activate()?;
-        }
         let (mut parts, _) = response.into_parts();
         strip(&mut parts.headers);
         ws_headers(&mut parts.headers);
@@ -196,7 +193,7 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
         }),
     ))
 }
-pub(super) fn is_ws(h: &HeaderMap) -> bool {
+fn is_ws(h: &HeaderMap) -> bool {
     h.get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
         && h.get_all(header::CONNECTION)

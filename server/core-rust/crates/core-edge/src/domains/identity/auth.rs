@@ -293,6 +293,14 @@ impl http::RequestAuth for PublicAuth {
                 .await?;
             // Legacy routing is not permission to run an edge-local user action.
             if matches!(resolved, Resolved::Old(_)) {
+                #[cfg(feature = "local-compose")]
+                if route.0 == core_wire::domains::dictation::PATH {
+                    return Err(CoreError::Legacy {
+                        status: 503,
+                        message: "D05 dictation 服务不可用".into(),
+                        code: Some("domain_unavailable"),
+                    });
+                }
                 return Err(if route.0 == "/api/{*path}" {
                     CoreError::NotFound
                 } else {
@@ -304,111 +312,17 @@ impl http::RequestAuth for PublicAuth {
                 .get::<http::RequestId>()
                 .ok_or(CoreError::Internal)?
                 .0;
-            main_session(g, id, resolved.session(), call).await
-        })
-    }
-}
-
-async fn main_session(
-    g: &Gateway,
-    id: Uuid,
-    session: &Session,
-    call: &Call,
-) -> Result<WorkspaceContext> {
-    local(
-        g.ctx.wid(),
-        g.ctx.cut_epoch(),
-        id,
-        Principal::User("local-owner".into()),
-        Some(session.clone()),
-        BTreeSet::new(),
-        call,
-    )
-    .await
-}
-
-/// Resolve the login once, before consuming OnUpgrade. Only a primary
-/// account can receive an edge user context. N uses the ordinary D02 proxy.
-#[cfg(feature = "local-compose")]
-pub(crate) async fn speech(
-    State(state): State<http::AppState>,
-    Required(RequestId(id)): Required<RequestId>,
-    Required(stream): Required<http::StreamContext>,
-    mut req: Request,
-) -> ResultResponse {
-    use crate::domains::dictation;
-    use axum::{
-        extract::{FromRequestParts, WebSocketUpgrade},
-        response::IntoResponse,
-    };
-    use core_domain::domains::dictation::HANDSHAKE;
-    use core_wire::domains::dictation::PATH;
-    let g = state.service::<Arc<Gateway>>()?;
-    let mut call = stream.operation();
-    call.deadline = tokio::time::Instant::now() + HANDSHAKE;
-    let token = credential(req.headers())?;
-    let resolved = g.resolve_token(token, false, &call).await?;
-    if req.method() != "GET"
-        || req
-            .uri()
-            .path_and_query()
-            .is_none_or(|x| x.as_str() != PATH)
-    {
-        return Err(CoreError::NotFound.into());
-    }
-    match resolved {
-        Resolved::Main(active, _) => {
-            let ctx = main_session(&g, id, &active.session, &call).await?;
-            let (mut parts, _) = req.into_parts();
-            let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
-                Ok(ws) => ws,
-                Err(e) => return Ok(e.into_response()),
-            };
-            dictation::open(
-                State(state),
-                Required(ctx),
-                Required(stream),
-                parts.uri,
-                parts.headers,
-                upgrade,
+            local(
+                g.ctx.wid(),
+                g.ctx.cut_epoch(),
+                id,
+                Principal::User("local-owner".into()),
+                Some(resolved.session().clone()),
+                BTreeSet::new(),
+                call,
             )
             .await
-        }
-        Resolved::Old(old) => {
-            let gate = state.service::<dictation::Gate>()?;
-            dictation::check_origin(gate.proxy.as_ref(), req.headers())?;
-            if !proxy::is_ws(req.headers())
-                || req.headers().get_all("authorization").iter().count() > 1
-            {
-                return Err(CoreError::Invalid.into());
-            }
-            let permit = gate.permits.acquire(
-                old.wid,
-                &old.session.id,
-                id,
-                if gate.account_workspaces { 2 } else { 4 },
-            )?;
-            let target = RouteTarget {
-                wid: old.wid,
-                target: Target::Legacy,
-            };
-            let check = routing::Check::Session {
-                session: old.session,
-                digest: hash(token),
-            };
-            req.extensions_mut().insert(routing::Lifetime {
-                connection: stream,
-                gateway: g.as_ref().clone(),
-                destination: target,
-                check: check.clone(),
-                speech: Some(Arc::new(permit)),
-            });
-            Ok(
-                tokio::time::timeout_at(call.deadline, g.network.route(target, &check, req, id))
-                    .await
-                    .map_err(|_| CoreError::Busy)??,
-            )
-        }
+        })
     }
 }
 // Only the service endpoints below execute under G's database scope.
