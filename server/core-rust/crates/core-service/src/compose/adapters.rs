@@ -409,7 +409,7 @@ impl bots::ReadLinks<PgRead> for Links {
             Ok(bots::Access {
                 owner: true,
                 platform: None,
-                finance_bot: None,
+                finance_bot: tx.session_finance_bot(&session.id).await?,
             })
         })
     }
@@ -450,7 +450,7 @@ impl bots::Links<PgWrite> for Links {
             Ok(bots::Access {
                 owner: true,
                 platform,
-                finance_bot: None,
+                finance_bot: tx.session_finance_bot(&session.id).await?,
             })
         })
     }
@@ -512,8 +512,8 @@ pub(super) struct TeamOwner;
 impl core_domain::domains::teams::LoginSource for TeamOwner {
     fn classify(&self, ctx: &WorkspaceContext) -> Result<core_domain::domains::teams::Login> {
         use core_domain::domains::teams::Login;
-        // Only D02-confirmed local-owner grants arrive here. Finance is
-        // served by its own signed route and cannot inherit owner access.
+        // D02 identifies the owner. Team routes also verify the D21 session
+        // binding inside the transaction that reads or changes the team.
         Ok(
             if matches!(ctx.principal(),Principal::User(id) if id=="local-owner")
                 && ctx.session().is_some()

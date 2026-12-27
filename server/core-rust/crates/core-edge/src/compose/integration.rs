@@ -680,6 +680,23 @@ async fn scenario(db: Database, end: End) {
             VALUES(app.current_wid(),'{sid}','fixture','g','fixture')"
         )).await;
         assert_eq!(list().await.unwrap().status(), 403);
+        for path in ["/api/agents/skills", "/api/cli-agents/dispatch-defaults"] {
+            assert_eq!(
+                get(path).bearer_auth(token).send().await.unwrap().status(),
+                403,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            post("/api/bots/model")
+                .bearer_auth(token)
+                .json(&json!({"id":"other"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
         db.seed(
             &db.other,
             &wctx,
