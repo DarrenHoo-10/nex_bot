@@ -6,9 +6,21 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { fixture,seedQueues,seedPrivacy } from './seed.mjs';
 import { sanitize } from '../../ops/node-return/sanitize.mjs';
-import { verify } from '../../ops/node-return/verify.mjs';
+import { verify as runVerification } from '../../ops/node-return/verify.mjs';
 
-const fingerprint = path=>readdirSync(path).sort().map(name=>createHash('sha256').update(readFileSync(join(path,name))).digest('hex'));
+function verify(req) {
+  return runVerification({...req,ctx:{...req.ctx,report:join(req.ctx.candidate,'verify.json')}});
+}
+function blocked(req,code) {
+  assert.equal(verify(req),false,code);
+  const group=({routineReports:'routines',activity:'outbox',blockedJobs:'jobs',dispatchResults:'dispatch',
+    readMail:'dispatch',feishuHistory:'forgotten',matterPages:'forgotten',matterLookups:'forgotten',
+    todos:'deletions',markers:'deletions',sync:'sync'})[code]??'revocations';
+  const result=JSON.parse(readFileSync(join(req.ctx.candidate,'verify.json'),'utf8'));
+  assert.equal(result.ok,false);
+  assert.ok(result.violations[group]>0,code);
+}
+const fingerprint = path=>readdirSync(path).filter(name=>name!=='verify.json').sort().map(name=>createHash('sha256').update(readFileSync(join(path,name))).digest('hex'));
 test('clean copy verifies twice without any write and each recovery path blocks independently',()=>fixture(f=>{
   seedQueues(f.s);
   seedPrivacy(f.s);
@@ -52,7 +64,7 @@ test('clean copy verifies twice without any write and each recovery path blocks 
   ]) {
     const db=new DatabaseSync(dbPath);
     try {db.exec(sql);} finally {db.close();}
-    assert.throws(()=>verify(request),error=>error.message.includes(code),code);
+    blocked(request,code);
     writeFileSync(dbPath,original);
   }
   assert.ok(verify(request));
@@ -98,12 +110,12 @@ test('later changes to credentials, access grants and directory quarantine canno
   ]) {
     const db=new DatabaseSync(path);
     try {db.exec('UPDATE '+code+' SET '+clause);} finally {db.close();}
-    assert.throws(()=>verify(request),error=>error.message.includes(code),code);
+    blocked(request,code);
     writeFileSync(path,before);
   }
   const marker=join(ctx.candidate,'deleted-workspaces','a'.repeat(64)+'.json');
   const original=JSON.parse(readFileSync(marker));
   assert.equal(original.state,'unknown');
   writeFileSync(marker,JSON.stringify({...original,state:'confirmed'}));
-  assert.throws(()=>verify(request),/markers/);
+  blocked(request,'markers');
 }));

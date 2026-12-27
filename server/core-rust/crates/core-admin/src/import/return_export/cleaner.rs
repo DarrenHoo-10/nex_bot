@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
@@ -40,7 +40,7 @@ struct Input {
 
 fn snapshot(input: &Input, scope: Scope, now: i64) -> Result<Option<Snapshot>> {
     if input.emergency == Some(true) {
-        if input.offline != Some(true)
+        if input.offline.is_none()
             || input.export.is_some()
             || input.supplement.is_some()
             || input.exported_ms.is_some()
@@ -123,7 +123,16 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
         .iter()
         .enumerate()
     {
-        match log(path, scope, i == 0) {
+        let outcome = log(path, scope, i == 0);
+        let actual = if path.try_exists()? {
+            Value::String(files::hash(path).map_err(|_| Error::Source)?)
+        } else {
+            Value::Null
+        };
+        if actual != req.ctx["input"]["protection"][i] {
+            return Err(Error::Integrity);
+        }
+        match outcome {
             Ok(rows) => req.records.extend(rows),
             Err(_) if input.emergency == Some(true) || input.offline == Some(false) => {
                 req.missing_logs += 1
@@ -154,9 +163,8 @@ fn installed(path: &Path) -> Result<()> {
     Ok(())
 }
 
-// The site controller already pins operations.json. Older site programs
-// pass only the control root. Keep deployment-specific paths outside the
-// binary, and pass just the fields actually needed by the offline process.
+// Read the protected configuration directly. Do not accept a second
+// JS path or digest from stdin, command arguments or a sidecar.
 fn configure(ctx: &mut Value) -> Result<()> {
     let root = PathBuf::from(ctx["root"].as_str().ok_or(Error::Invalid)?);
     let ops: Value = files::json(&root.join("operations.json")).map_err(|_| Error::Invalid)?;
@@ -166,19 +174,149 @@ fn configure(ctx: &mut Value) -> Result<()> {
         }
         ctx[field] = ops[field].clone();
     }
-    if ctx["cleaner_js"].is_null() {
-        let path = root.join("return-cleaner.json");
-        installed(&path)?;
-        let config: Value = files::json(&path).map_err(|_| Error::Invalid)?;
-        ctx["cleaner_js"] = config["cleaner_js"].clone();
-        ctx["cleaner_sha256"] = config["cleaner_sha256"].clone();
+    let program = &ops["cleaner_js"];
+    if !program["path"].is_string() || !program["sha256"].is_string() {
+        return Err(Error::Invalid);
     }
+    ctx["cleaner_js"] = program["path"].clone();
+    ctx["cleaner_sha256"] = program["sha256"].clone();
     Ok(())
 }
 
-fn invoke(action: &'static str) -> Result<()> {
-    let mut ctx: Value =
-        serde_json::from_reader(io::stdin().lock().take(1 << 20)).map_err(|_| Error::Invalid)?;
+// Preserve the exact controller input. JSON.parse in Node cannot safely
+// represent an arbitrary PostgreSQL system identifier as a number.
+fn validate(ctx: &mut Value, input: &Input) -> Result<()> {
+    use crate::switch::return_check::{CHECKS, Inputs};
+    let proof = &ctx["input"];
+    let _: Inputs = serde_json::from_value(proof.clone()).map_err(|_| Error::Invalid)?;
+    let system = ctx["pg_system_id"]
+        .as_i64()
+        .ok_or(Error::Invalid)?
+        .to_string();
+    let attempt: Uuid =
+        serde_json::from_value(proof["attempt"].clone()).map_err(|_| Error::Invalid)?;
+    let root = Path::new(ctx["batch_root"].as_str().ok_or(Error::Invalid)?);
+    let candidate = Path::new(ctx["candidate"].as_str().ok_or(Error::Invalid)?);
+    if ctx["required_checks"] != serde_json::json!(CHECKS)
+        || attempt.is_nil()
+        || candidate != root.join(attempt.to_string())
+        || proof["pg_system_id"].as_str() != Some(&system)
+        || [
+            "cut_id",
+            "cut_epoch",
+            "rollback_id",
+            "epoch",
+            "offline",
+            "emergency",
+        ]
+        .iter()
+        .any(|k| proof[*k] != ctx[*k])
+        || proof["supplement_sha256"] != ctx["export"]["meta"]["sha256"]
+        || proof["frozen_ms"].is_null() != (input.offline == Some(true))
+    {
+        return Err(Error::Integrity);
+    }
+    ctx["pg_system_id"] = Value::String(system);
+    Ok(())
+}
+
+fn stage(line: &[u8]) -> Option<&'static str> {
+    match line {
+        b"open" => Some("open"),
+        b"restore" => Some("restore"),
+        b"privacy" => Some("privacy"),
+        b"reset" => Some("reset"),
+        b"checks" => Some("checks"),
+        b"hash" => Some("hash"),
+        b"blocked" => Some("blocked"),
+        b"error" => Some("error"),
+        _ => None,
+    }
+}
+
+fn node_command(node: &Path) -> Command {
+    let mut command = Command::new(node);
+    command.env_clear();
+    // On Windows the Node 24 runtime cannot initialize the OS random
+    // provider without SystemRoot. Never inherit unrelated environment.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    command
+}
+
+// Never echo an untrusted stderr line. Emit only allowlisted events and a
+// five-second heartbeat, even while synchronous SQLite calls block Node.
+fn process(req: &Request, input: &Input) -> Result<bool> {
+    let action = req.action;
+    let mut child = node_command(&input.node)
+        .arg(&input.cleaner_js)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().ok_or(Error::Source)?;
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::with_capacity(64);
+            let mut overflow = false;
+            loop {
+                buf.clear();
+                let Ok(n) = reader.by_ref().take(64).read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                if buf.last() != Some(&b'\n') {
+                    overflow = true;
+                    continue;
+                }
+                buf.pop();
+                if !overflow && let Some(code) = stage(&buf) {
+                    eprintln!("return {action} {code}");
+                }
+                overflow = false;
+            }
+        });
+        scope.spawn(move || {
+            let result = (|| {
+                let mut writer = BufWriter::new(child.stdin.take().ok_or(Error::Source)?);
+                serde_json::to_writer(&mut writer, req).map_err(|_| Error::Source)?;
+                writer.flush()?;
+                drop(writer);
+                Ok::<_, Error>(())
+            })();
+            if result.is_err() {
+                let _ = child.kill();
+            }
+            let output = child.wait_with_output();
+            let _ = tx.send((result, output));
+        });
+        let mut elapsed = 0;
+        let (write, result) = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(value) => break value,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Source),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    elapsed += 5;
+                    eprintln!("return {action} progress seconds={elapsed}");
+                }
+            }
+        };
+        write?;
+        let output = result?;
+        if !output.status.success() {
+            return Err(Error::Integrity);
+        }
+        serde_json::from_slice::<bool>(&output.stdout).map_err(|_| Error::Integrity)
+    })
+}
+
+fn invoke(action: &'static str, mut ctx: Value) -> Result<bool> {
     configure(&mut ctx)?;
     let input: Input = serde_json::from_value(ctx.clone()).map_err(|_| Error::Invalid)?;
     installed(&input.node)?;
@@ -189,39 +327,31 @@ fn invoke(action: &'static str) -> Result<()> {
     {
         return Err(Error::Invalid);
     }
+    if action != "decrypt-probe" {
+        validate(&mut ctx, &input)?;
+    }
     let req = evidence(action, ctx, &input)?;
-    let mut child = Command::new(&input.node)
-        .env_clear()
-        .arg(&input.cleaner_js)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let write = (|| {
-        let mut pipe = BufWriter::new(child.stdin.take().ok_or(Error::Source)?);
-        serde_json::to_writer(&mut pipe, &req).map_err(|_| Error::Source)?;
-        pipe.flush()?;
-        Ok::<_, Error>(())
-    })();
-    if write.is_err() {
-        let _ = child.kill();
-    }
-    let result = child.wait_with_output()?;
-    write?;
-    if !result.status.success()
-        || !matches!(serde_json::from_slice::<bool>(&result.stdout), Ok(true))
-    {
-        return Err(Error::Integrity);
-    }
-    Ok(())
+    process(&req, &input)
 }
 fn run(action: &'static str, args: &[OsString]) -> ExitCode {
-    let ok = args.is_empty() && invoke(action).is_ok();
-    println!("{ok}");
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    let result = (|| {
+        if !args.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let ctx: Value = serde_json::from_reader(io::stdin().lock().take(1 << 20))
+            .map_err(|_| Error::Invalid)?;
+        invoke(action, ctx)
+    })();
+    match result {
+        Ok(ok) => {
+            println!("{ok}");
+            ExitCode::SUCCESS
+        }
+        Err(_) => {
+            eprintln!("return {action} error");
+            println!("false");
+            ExitCode::FAILURE
+        }
     }
 }
 pub(crate) const COMMANDS: &[crate::Command] = &[
@@ -243,6 +373,34 @@ mod tests {
     use super::*;
     use crate::import::return_export::archive::Store;
     use serde_json::json;
+
+    #[test]
+    fn stderr_whitelist_and_pinned_operation_program() {
+        assert_eq!(stage(b"privacy"), Some("privacy"));
+        for rejected in [
+            b"privacy sensitive".as_slice(),
+            b"secret=private",
+            b"/dir/path",
+            b"checks\nsecret",
+            b"1234",
+            b"error: sqlite query",
+            b"error\r",
+        ] {
+            assert_eq!(stage(rejected), None);
+        }
+        let temp = files::Temporary::dir(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let root = temp.path();
+        let ops = root.join("operations.json");
+        let mut config = json!({"node":"node","vault":"key","issuer":"fixture","accounts":{}});
+        files::save(&ops, &config).unwrap();
+        let mut ctx = json!({"root":root,"cleaner_js":"untrusted","cleaner_sha256":"untrusted"});
+        assert!(configure(&mut ctx).is_err());
+        config["cleaner_js"] = json!({"path":"return-cleaner.mjs","sha256":"pinned"});
+        files::save(&ops, &config).unwrap();
+        configure(&mut ctx).unwrap();
+        assert_eq!(ctx["cleaner_js"], "return-cleaner.mjs");
+        assert_eq!(ctx["cleaner_sha256"], "pinned");
+    }
 
     #[test]
     fn only_read_the_selected_ciphertext_and_scoped_log_pair() {
@@ -270,6 +428,7 @@ mod tests {
         files::create(&work).unwrap();
         let mut ctx = json!({"version":2,"cut_id":scope.cut_id,"cut_epoch":2,"wid":scope.wid,"edge":scope.edge,
             "node":"node","cleaner_js":"return-cleaner.mjs","cleaner_sha256":"test",
+            "input":{"protection":[files::hash(&edge).unwrap(),files::hash(&work).unwrap()]},
             "logs":[edge,work],"supplement":path,"exported_ms":now,"offline":true,"emergency":false,
             "export":{"meta":meta,"scope":scope,"directory":root,"key_file":key}});
         let read = |ctx: &Value| {
@@ -288,13 +447,20 @@ mod tests {
         ctx["logs"] = json!([edge, work]);
         std::fs::write(&work, [1u8]).unwrap();
         assert!(read(&ctx).is_err());
+        ctx["input"]["protection"][1] = json!(files::hash(&work).unwrap());
+        assert!(read(&ctx).is_err());
         ctx["emergency"] = json!(true);
         assert!(read(&ctx).is_err());
         for k in ["export", "supplement", "exported_ms"] {
             ctx[k] = Value::Null;
         }
+        ctx["offline"] = json!(false);
         let emergency = read(&ctx).unwrap();
         assert!(emergency.snapshot.is_none());
         assert_eq!(emergency.missing_logs, 1);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "handback.rs"]
+mod handback;

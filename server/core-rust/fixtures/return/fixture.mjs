@@ -19,7 +19,7 @@ function scenario(name, setup, check) {
     f.close();
     const request={ctx:f.ctx,snapshot:f.ctx.emergency?null:f.snapshot,records};
     assert.equal(sanitize(request),true);
-    assert.equal(verify(request),true);
+    assert.equal(verify({...request,ctx:{...f.ctx,report:join(f.ctx.candidate,'verify.json')}}),true);
     const copy=openCopy(f.ctx,'verify');
     try {
       assert.deepEqual(copy.s.all('PRAGMA foreign_key_check'),[]);
@@ -62,7 +62,7 @@ for (const available of [false, true]) {
     // Other domains in the same snapshot still apply their deletions.
     snapshot.inventory.todos = [];
   }, (s, {ctx}) => {
-    const report = JSON.parse(readFileSync(ctx.report, 'utf8'));
+    const report = JSON.parse(readFileSync(join(ctx.candidate,'details.json'), 'utf8'));
     const doc = s.get(`SELECT d.status,d.title,d.version,c.content FROM memory_documents d
       JOIN memory_content c ON c.document_id=d.id WHERE d.id='doc'`);
     assert.ok(s.get("SELECT deleted_at FROM todos WHERE id='todo'").deleted_at);
@@ -267,7 +267,7 @@ scenario('offline refresh uses the last snapshot cursors and the original remind
   assert.equal(s.get("SELECT cursor FROM stock_public_report_cursors").cursor,456);
   assert.equal(s.get("SELECT cursor FROM stock_history_cursors").cursor,77);
   assert.equal(s.get("SELECT value_json FROM user_preferences WHERE key='memory.reminders'").value_json,'{"lastDay":"2026-01-02"}');
-  assert.equal(JSON.parse(readFileSync(ctx.report)).reviewWindow.from,snapshot.captured_ms);
+  assert.equal(JSON.parse(readFileSync(join(ctx.candidate,'details.json'))).reviewWindow.from,snapshot.captured_ms);
 });
 
 scenario('every current state mapping targets an old primary key and stale flags are dropped',({s,snapshot})=>{

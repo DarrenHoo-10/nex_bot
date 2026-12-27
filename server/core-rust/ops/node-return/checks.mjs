@@ -96,8 +96,8 @@ export function checkReset(s, report) {
   const r=report.reset;
   if (!Number.isSafeInteger(r.seq) || !Number.isSafeInteger(r.privacy) ||
       r.seq!==r.base+1_000_000_000 || r.privacy!==r.privacyBase+1_000_000) return 1;
-  return Number(!s.get(`SELECT 1 FROM sync_state WHERE id=1 AND privacy_epoch=?
+  return Number(!s.get(`SELECT 1 FROM sync_state WHERE id=1
     AND (SELECT count(*) FROM sync_events)=1 AND EXISTS(SELECT 1 FROM sync_events WHERE seq=? AND kind='state')
     AND (SELECT count(*) FROM sqlite_sequence WHERE name='sync_events')=1
-    AND (SELECT seq FROM sqlite_sequence WHERE name='sync_events')=?`,r.privacy,r.seq,r.seq));
+    AND (SELECT seq FROM sqlite_sequence WHERE name='sync_events')=?`,r.seq,r.seq));
 }

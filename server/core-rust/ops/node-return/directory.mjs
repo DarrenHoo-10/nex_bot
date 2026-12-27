@@ -16,7 +16,7 @@ export function protections(ctx, snapshot, records) {
     if (sealed.has(r.eventId) && sealed.get(r.eventId)!==r.operationId) throw Error('operation mismatch');
     const committed=sealed.has(r.eventId);
     const explicit=r.action==='session' || (!r.operationId && r.action==='deleted');
-    return {...r, result: committed || explicit ? 'confirmed' : ctx.offline ? 'unknown' : 'uncommitted'};
+    return {...r, result: committed || explicit ? 'confirmed' : (ctx.offline || ctx.emergency) ? 'unknown' : 'uncommitted'};
   });
 }
 

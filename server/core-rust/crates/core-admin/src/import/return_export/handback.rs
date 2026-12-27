@@ -1,0 +1,217 @@
+//! Explicit Windows integration fixture. The controller restores an actual
+//! SQLite backup and accepts the reports only after reopening both files.
+//! Use real PostgreSQL under the fixture's disposable read-only role. No
+//! launchd, peer socket, external account, deployment or release bundle.
+use super::*;
+use crate::import::return_export::{archive::Store, postgres};
+use crate::switch::{ProtectionDir, ProtectionDirs, State, backup, protections, return_check};
+use core_store::postgres::fixture::{Database, isolated};
+use serde_json::json;
+use sqlx::Executor;
+use std::{collections::BTreeMap, env, fs};
+
+async fn export(db: &Database, root: &Path, state: &mut State) -> Value {
+    let name: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&db.shadow)
+        .await
+        .unwrap();
+    db.admin.execute(format!("ALTER ROLE {name} BYPASSRLS;
+        GRANT USAGE ON SCHEMA app,control TO {name}; GRANT SELECT ON ALL TABLES IN SCHEMA app,control TO {name}").as_str()).await.unwrap();
+    sqlx::query("UPDATE control.principal SET wid=$1 WHERE purpose='edge'")
+        .bind(state.edge)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let mut tx = db.admin.begin().await.unwrap();
+    tx.execute("SET LOCAL session_replication_role='replica'")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE control.authority SET phase='FROZEN',first_write_at=now() WHERE cut_id=$1")
+        .bind(db.cut)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO app.secrets VALUES($1,'model-key','synthetic-only')")
+        .bind(db.wid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO app.bots(wid,id,owner_user_id,status,legacy_seq) VALUES($1,'b','local-owner','active',1)")
+        .bind(db.wid).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO app.sync_head(wid,cursor_value,privacy_epoch) VALUES($1,456789,123)")
+        .bind(db.wid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    state.frozen_ms = Some(state.started);
+    let scope = Scope {
+        cut_id: db.cut,
+        cut_epoch: 1,
+        wid: db.wid,
+        edge: state.edge,
+    };
+    let directory = root.join("exports");
+    files::directory(&directory).unwrap();
+    let key_file = root.join("export-key");
+    files::create(&key_file)
+        .unwrap()
+        .write_all(&[47; 32])
+        .unwrap();
+    let store = Store::open(&directory, &key_file, scope).unwrap();
+    let _lock = store.lock().unwrap();
+    let snapshot = postgres::capture(&db.shadow, scope).await.unwrap();
+    let meta = store.publish(&snapshot).unwrap();
+    let selected = serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();
+    return_check::check_export(&directory, state, &selected).unwrap();
+    state.supplement = Some(selected);
+    json!({"scope":scope,"directory":directory,"key_file":key_file,"meta":meta})
+}
+
+fn run_fixture(node: &Path, script: &Path, action: &str, attempt: Uuid) {
+    let out = node_command(node)
+        .arg(script)
+        .arg(action)
+        .arg(attempt.to_string())
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        // The fixture never prints raw legacy runtime diagnostics.
+        panic!("isolated Node action {action} failed: {}", out.status);
+    }
+}
+
+#[tokio::test]
+#[ignore = "explicit Node 24 + repository dependencies + isolated PG"]
+async fn handback_controller_to_legacy_node() {
+    async fn scenario(db: Database) {
+        let temp = files::Temporary::dir(&env::temp_dir()).unwrap();
+        let root = temp.path();
+        files::create(&root.join(".synthetic"))
+            .unwrap()
+            .write_all(b"isolated")
+            .unwrap();
+        let node = PathBuf::from(env::var_os("CORE_RETURN_TEST_NODE").expect("Node path"));
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap();
+        let packages = env::var_os("CORE_RETURN_TEST_PACKAGES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| source.parent().unwrap().to_owned());
+        let paths = json!({"source":source,"packages":packages});
+        let script = root.join("return-cleaner.mjs");
+        let loader = include_str!("../../../../../fixtures/return/isolated.mjs")
+            .replace("__ISOLATED_PATHS__", &paths.to_string());
+        files::create(&script)
+            .unwrap()
+            .write_all(loader.as_bytes())
+            .unwrap();
+        let vault = root.join("vault-key.bin");
+        files::save(
+            &root.join("operations.json"),
+            &json!({
+                "cleaner_js":{"path":script,"sha256":files::hash(&script).unwrap()},
+                "node":node,"vault":vault,"issuer":"https://fixture.invalid","accounts":{}
+            }),
+        )
+        .unwrap();
+        run_fixture(&node, &script, "seed", Uuid::nil());
+        let edge = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        let mut state = State::new(db.wid, edge, "a".repeat(64), 1).unwrap();
+        state.pg_system_id = Some(i64::MAX - 5);
+        state.cut_id = db.cut;
+        state.switched = true;
+        let inventory = backup::Inventory {
+            main: root.join("core.db"),
+            runtime: root.join("runtime.db"),
+            forget_journal: root.join("forget-journal.json"),
+            accounts: BTreeMap::from([(Uuid::new_v4(), root.join("legacy-directory.db"))]),
+            databases: BTreeMap::new(),
+            files: BTreeMap::new(),
+            budget: backup::Budget {
+                pg: 0,
+                wal: 0,
+                staging: 0,
+                backups: 0,
+                restore: 0,
+                growth: 0,
+            },
+        };
+        state.primary = Some(inventory.snapshot(root, &state, "primary").unwrap());
+        let dirs = ProtectionDirs {
+            edge: ProtectionDir {
+                dir: root.join("edge"),
+                user: "edge".into(),
+            },
+            workspace: ProtectionDir {
+                dir: root.join("workspace"),
+                user: "work".into(),
+            },
+        };
+        files::directory(&dirs.edge.dir).unwrap();
+        files::directory(&dirs.workspace.dir).unwrap();
+        protections::prepare(&dirs, &state).unwrap();
+        state.begin_return();
+        let selection = export(&db, root, &mut state).await;
+        for (emergency, crash) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut s = state.clone();
+            s.emergency = emergency;
+            s.pg_offline = emergency;
+            if emergency {
+                s.supplement = None;
+                s.frozen_ms = None;
+            }
+            let mut interrupted = false;
+            loop {
+                s.attempt = Some(Uuid::new_v4());
+                let candidate = backup::restore(root, &s, false).unwrap();
+                let input = return_check::inputs(&s, &dirs, None).unwrap();
+                let mut ctx = json!({"version":2,"root":root,"batch_root":root,"candidate":candidate,
+                    "report":candidate.join("report.json"),"cut_id":s.cut_id,"cut_epoch":s.cut_epoch,
+                    "edge":s.edge,"wid":s.wid,"epoch":s.epoch(),"rollback_id":s.rollback_id,
+                    "pg_system_id":s.pg_system_id,"offline":s.pg_offline,"emergency":s.emergency,
+                    "legacy_directory":root.join("legacy-directory.db"),
+                    "logs":[dirs.path(s.cut_id,None),dirs.path(s.cut_id,Some(s.wid))],
+                    "required_checks":return_check::CHECKS,"input":input});
+                if let Some(item) = &s.supplement {
+                    ctx["export"] = selection.clone();
+                    ctx["exported_ms"] = json!(item.captured_ms);
+                    ctx["supplement"] = json!(
+                        root.join("exports")
+                            .join(format!("{}-{}", s.cut_id, s.cut_epoch))
+                            .join(format!("{}-{}.enc", item.captured_ms, item.sha256))
+                    );
+                }
+                if crash && !interrupted {
+                    let stop = root.join(".interrupt");
+                    files::create(&stop).unwrap();
+                    assert!(invoke("sanitize", ctx.clone()).is_err());
+                    fs::remove_file(stop).unwrap();
+                    assert!(candidate.join(".sanitizing").is_file());
+                    assert!(!candidate.join("report.json").exists());
+                    assert!(return_check::verify(&candidate, &input).is_err());
+                    assert!(invoke("sanitize", ctx).is_err());
+                    interrupted = true;
+                    continue;
+                }
+                assert!(invoke("sanitize", ctx.clone()).unwrap());
+                ctx["report"] = json!(candidate.join("verify.json"));
+                assert!(invoke("verify", ctx.clone()).unwrap());
+                let (files, hash) = return_check::verify(&candidate, &input).unwrap();
+                assert_eq!(hash, return_check::reports_hash(&candidate).unwrap());
+                assert!(invoke("decrypt-probe", ctx).unwrap());
+                assert_eq!(files, return_check::Candidate::measure(&candidate).unwrap());
+                run_fixture(&node, &script, "start", s.attempt.unwrap());
+                eprintln!("legacy boot ok emergency={emergency} interrupted={interrupted}");
+                assert_eq!(interrupted, crash);
+                break;
+            }
+        }
+    }
+    isolated(scenario).await;
+}

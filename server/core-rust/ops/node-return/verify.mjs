@@ -1,17 +1,18 @@
-import { readFileSync } from 'node:fs';
 import { audit } from './audit.mjs';
-import { privateFile, openCopy } from './files.mjs';
-import { binding } from './sanitize.mjs';
+import { openCopy } from './files.mjs';
+import { validateRequest, original, measured, finish } from './report.mjs';
 
-export function verify({ctx,snapshot,records}) {
-  privateFile(ctx.report);
-  const report=JSON.parse(readFileSync(ctx.report,'utf8'));
-  if (report.version!==1 || report.binding!==binding(ctx) || !Number.isSafeInteger(report.at) ||
-      (ctx.emergency ? !ctx.offline || snapshot : !snapshot?.public_ready)) throw Error('report scope');
+export function verify({ctx,snapshot,records},progress=()=>{}) {
+  validateRequest(ctx,'verify',snapshot);
+  snapshot??={state:{},inventory:{},evidence:{},unavailable:['emergency']};
+  const source=original(ctx,snapshot,records);
   const view=openCopy(ctx,'verify');
+  let checks,actual;
   try {
-    const result=audit(view.s,view.projection,ctx,snapshot??{state:{},inventory:{},evidence:{},unavailable:[]},records,report);
-    if (JSON.stringify(result)!==JSON.stringify(report.checks)) throw Error('incomplete verification');
-    return true;
+    progress('checks');
+    checks=audit(view.s,view.projection,ctx,snapshot,records,source);
+    actual=measured(view.s);
   } finally {view.close();}
+  progress('hash');
+  return finish(ctx,'verify',checks,source.reset,actual);
 }

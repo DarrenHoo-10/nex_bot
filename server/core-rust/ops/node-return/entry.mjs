@@ -5,10 +5,11 @@ import { verify } from './verify.mjs';
 import { sanitize } from './sanitize.mjs';
 import { openCopy, probe } from './files.mjs';
 
+const progress=stage=>process.stderr.write(stage+'\n');
 function run(request) {
   switch (request.action) {
-    case 'sanitize': return sanitize(request);
-    case 'verify': return verify(request);
+    case 'sanitize': return sanitize(request,progress);
+    case 'verify': return verify(request,progress);
     case 'decrypt-probe': {
       const copy=openCopy(request.ctx,'decrypt-probe');
       try { return probe(copy.s); } finally {copy.close();}
@@ -19,10 +20,13 @@ function run(request) {
 
 try {
   const request=JSON.parse(readFileSync(0,'utf8'));
-  if (!run(request)) throw Error('incomplete');
-  process.stdout.write('true\n');
+  process.stderr.write('open\n');
+  const ok=run(request);
+  if (!ok) process.stderr.write('blocked\n');
+  process.stdout.write(ok?'true\n':'false\n');
 } catch {
   // SQLite and cipher exceptions may contain paths or business data.
+  process.stderr.write('error\n');
   process.stdout.write('false\n');
   process.exitCode=1;
 }

@@ -1,4 +1,5 @@
-import { chmodSync, realpathSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, chmodSync, realpathSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,19 +14,22 @@ import { StockFinance } from '../../../personal-os/stock-finance.ts';
 
 export function fixture(run) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'return-site-')));
-  const candidate = join(root, 'clean');
+  const attempt=randomUUID();
+  const candidate = join(root, attempt);
   mkdirSync(candidate, { mode: 0o700 });
   const vault = join(root, 'key');
   const key = Buffer.alloc(32, 17);
   writeFileSync(vault, key, {mode:0o600});
-  const ctx = {candidate, vault, report:join(root,'report.json'), batch_root:root, issuer:'https://fixture.invalid',
-    cut_id:'d064307b-a786-4c7e-89b9-c87cc5244721', cut_epoch:3, epoch:5, rollback_id:'r',
+  const ctx = {candidate, vault, report:join(candidate,'report.json'), batch_root:root, issuer:'https://fixture.invalid',
+    cut_id:'d064307b-a786-4c7e-89b9-c87cc5244721', cut_epoch:3, epoch:4, rollback_id:randomUUID(),pg_system_id:'9223372036854775797',
     edge:'e', wid:'w', primary_started:true, offline:false, emergency:false, legacy_directory:join(root,'legacy-directory.db')};
   const registry = new DatabaseSync(ctx.legacy_directory);
   registry.exec('CREATE TABLE enrollment(wid TEXT PRIMARY KEY,key TEXT UNIQUE,subject TEXT,material BLOB); CREATE TABLE quarantine(id TEXT PRIMARY KEY,wid TEXT,held INTEGER,inventory TEXT)');
   registry.close();
   chmodSync(ctx.legacy_directory,0o600);
-  const s = new CoreStore(candidate,key,null);
+  const primary=join(root,'primary');
+  mkdirSync(primary,{mode:0o700});
+  const s = new CoreStore(primary,key,null);
   new FeishuWorkspaceRouter(s,()=>[]);
   ensureFeishuDeliverySchema(s);
   new ChatFiles(s);
@@ -42,10 +46,24 @@ export function fixture(run) {
     INSERT INTO secrets VALUES('node-config','seed');`);
   s.run("UPDATE secrets SET ciphertext=? WHERE id='node-config'",s.encrypt('{}'));
   s.run("INSERT INTO secrets VALUES('model-key',?)",s.encrypt('synthetic'));
-  const runtime = new ProjectionStore(join(candidate,'runtime.db'));
+  const runtime = new ProjectionStore(join(primary,'runtime.db'));
   const snapshot = {format:1,public_ready:true,primary_ready:true,captured_ms:Date.now(),unavailable:[],state:{},evidence:{},inventory:{}};
-  for (const name of ['core.db','runtime.db']) chmodSync(join(candidate,name),0o600);
-  const close = () => {if(s.db.isOpen)s.db.close();if(runtime.db.isOpen)runtime.close()};
+  for (const name of ['core.db','runtime.db']) chmodSync(join(primary,name),0o600);
+  let closed=false;
+  const close = () => {
+    if (closed) return;
+    closed=true;
+    s.db.close();
+    runtime.close();
+    for (const name of ['core.db','runtime.db']) copyFileSync(join(primary,name),join(candidate,name));
+    ctx.required_checks=['deletions','revocations','forgotten','tasks','tools','outbox','dispatch','delegations','wakeups',
+      'routines','jobs','foreign_keys','integrity','login','decryption','sync','privacy'];
+    const {cut_id,cut_epoch,rollback_id,epoch,offline,emergency,pg_system_id}=ctx;
+    ctx.input={cut_id,cut_epoch,rollback_id,epoch,attempt,offline,emergency,pg_system_id,protection:[null,null],
+      frozen_ms:offline?null:snapshot.captured_ms-1,supplement_sha256:emergency?null:'a'.repeat(64)};
+    ctx.exported_ms=emergency?null:snapshot.captured_ms;
+    if (!emergency) ctx.export={meta:{cut_id,cut_epoch,captured_ms:ctx.exported_ms,sha256:ctx.input.supplement_sha256}};
+  };
   try { return run({ctx,s,runtime,close,snapshot,key}); }
   finally {close();rmSync(root,{force:true,recursive:true});}
 }

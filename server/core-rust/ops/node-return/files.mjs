@@ -6,7 +6,7 @@ import { CoreStore } from '../../../personal-os/store.ts';
 import { ProjectionStore } from '../../../personal-os/projection.ts';
 import { tableExists } from './rows.mjs';
 
-function privatePath(path, directory) {
+export function privatePath(path, directory) {
   const meta=lstatSync(path);
   if (!isAbsolute(path) || resolve(path)!==path || realpathSync(path)!==path ||
       (directory ? !meta.isDirectory() : (!meta.isFile() || meta.nlink!==1)) ||
@@ -30,10 +30,8 @@ export function atomic(path, contents) {
 export function openCopy(ctx, mode) {
   const dir=ctx.candidate;
   privatePath(dir,true);
-  if (mode!=='decrypt-probe') {
-    privatePath(ctx.batch_root,true);
-    if (!dir.startsWith(join(ctx.batch_root,'/')) || join(dirname(dir),'clean')!==dir ||
-        ctx.report!==join(dirname(dir),'report.json') || !ctx.rollback_id) throw Error('not a candidate');
+  if (mode!=='decrypt-probe' && (dir!==join(ctx.batch_root,ctx.input.attempt) || !ctx.rollback_id)) {
+    throw Error('not a candidate');
   }
   privateFile(ctx.vault);
   const key=readFileSync(ctx.vault);

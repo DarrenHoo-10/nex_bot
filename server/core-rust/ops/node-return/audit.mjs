@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { relation, tableExists, digest } from './rows.mjs';
+import { relation, tableExists, digest, increment } from './rows.mjs';
 import { intents, protections } from './directory.mjs';
 import { checkReset, queues } from './checks.mjs';
 import { journal, forgotten } from './privacy.mjs';
@@ -51,7 +51,7 @@ function authorization(s, ctx, snapshot, report, result) {
     for (const old of s.db.prepare('SELECT * FROM '+rel.name+' WHERE '+condition).iterate()) {
       const expected=rel.find(old);
       if (table==='external_bots' && !expected && !old.signal_key_hash && !old.linked_device_id &&
-          old.wake_status==='disabled' && report.disabledTokens.includes(digest([old.bot_id,old.token_hash]))) continue;
+          old.wake_status==='disabled' && report.tokens.has(old.bot_id) && report.tokens.get(old.bot_id)!==old.token_hash) continue;
       if (!expected || fields.some(k=>k in expected && expected[k]!==old[k]) ||
           ('status' in old && expected.status!==old.status) || ('enabled' in old && !expected.enabled) ||
           (table==='user_sessions' && expected.revoked_at!=null) ||
@@ -68,27 +68,29 @@ function authorization(s, ctx, snapshot, report, result) {
       const actual=rel.read(row);
       if (!actual) {
         if (table==='apns_devices' && !s.get('SELECT 1 FROM user_sessions WHERE id=? AND revoked_at IS NULL AND expires_at>?',row.session_id,report.at)) continue;
+        if (table==='personal_connectors' && ['personal_feishu_apps','personal_wecom_apps'].some(t=>
+          state[t]?.some(a=>a.connector_id===row.id && !s.get('SELECT 1 FROM bots WHERE id=?',a.bot_id)))) continue;
         if (!rel.missingParent(row)) absent++;
       } else if (table==='cli_team_call_receipts' && (actual.status!==(row.status==='in_progress'?'unknown':row.status)
           || actual.result_json!==row.result_json)) absent++;
     }
-    result['missing.'+table]=Math.max(0,absent-(report.skipped[table]??0));
+    result['missing.'+table]=absent;
   }
   for (const row of state.device_calls??[]) {
     const old=s.get('SELECT * FROM device_calls WHERE id=?',row.id);
     if (old && row.received_at!=null && (old.device_id!==row.device_id || old.received_at!==row.received_at ||
-      (old.wire_hash??old.result_hash)!==(row.wire_hash??row.result_hash))) result.receipts=1;
+      (old.wire_hash??old.result_hash)!==(row.wire_hash??row.result_hash))) increment(result,'receipts');
   }
   for (const row of state.user_preferences??[]) {
-    if (row.key==='memory.reminders' && s.get('SELECT value_json FROM user_preferences WHERE key=?',row.key)?.value_json!==row.value_json) result.reminders=1;
+    if (row.key==='memory.reminders' && s.get('SELECT value_json FROM user_preferences WHERE key=?',row.key)?.value_json!==row.value_json) increment(result,'reminders');
   }
   for (const row of state.secrets??[]) {
-    if (!s.get("SELECT 1 FROM secrets WHERE id=? AND ciphertext=?",row.id,row.ciphertext)) result.credentials=1;
+    if (!s.get("SELECT 1 FROM secrets WHERE id=? AND ciphertext=?",row.id,row.ciphertext)) increment(result,'credentials');
   }
   if (snapshot.inventory.secrets) {
     const secretIds=new Set(snapshot.inventory.secrets.map(r=>r.id));
     for (const row of s.all('SELECT id FROM secrets')) {
-      if (!/^(identity-(session|login):|node-config$|host-node-pair$)/.test(row.id) && !secretIds.has(row.id)) result.removedSecret=1;
+      if (!/^(identity-(session|login):|node-config$|host-node-pair$)/.test(row.id) && !secretIds.has(row.id)) increment(result,'removedSecret');
     }
   }
   if (ctx.emergency) {
@@ -132,74 +134,77 @@ function deletion(s,projection,snapshot,result) {
   const entries=journal(s);
   const logged=new Map(entries.map(r=>[r.id,r.plan.selectorHash]));
   for (const row of [...s.all('SELECT id,selector_hash FROM memory_forget_rules'),...(snapshot.state.memory_forget_rules??[])]) {
-    if (logged.get(row.id)!==row.selector_hash) result.journal=1;
+    if (logged.get(row.id)!==row.selector_hash) increment(result,'journal');
   }
   for (const {task_id} of snapshot.state.memory_forgotten_tasks??[]) {
-    if (s.get('SELECT id FROM tasks WHERE id=? AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks WHERE task_id=?)',task_id,task_id)) result.forgottenTasks=1;
+    if (s.get('SELECT id FROM tasks WHERE id=? AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks WHERE task_id=?)',task_id,task_id)) increment(result,'forgottenTasks');
   }
   for (const {plan} of entries) {
     for (const id of plan.documents) {
       if (s.get(`SELECT 1 FROM memory_documents d LEFT JOIN memory_content c ON c.document_id=d.id
           WHERE d.id=? AND (d.status!='deleted' OR coalesce(c.content,'')!='' OR d.summary!='' OR d.page_slug IS NOT NULL)
           UNION ALL SELECT 1 FROM memory_document_versions WHERE document_id=? AND content!=''
-          UNION ALL SELECT 1 FROM document_chunks WHERE document_id=? LIMIT 1`,id,id,id)) result.documentText=1;
+          UNION ALL SELECT 1 FROM document_chunks WHERE document_id=? LIMIT 1`,id,id,id)) increment(result,'documentText');
     }
     for (const id of plan.messages) {
-      if (s.get("SELECT 1 FROM agent_messages WHERE id=? AND content<>?",id,forgotten)) result.message=1;
+      if (s.get("SELECT 1 FROM agent_messages WHERE id=? AND content<>?",id,forgotten)) increment(result,'message');
     }
   }
   for (const row of snapshot.evidence.redacted_messages??[]) {
-    if (row.forgotten && s.get('SELECT 1 FROM agent_messages WHERE id=? AND content<>?',row.id,forgotten)) result.message=1;
+    if (row.forgotten && s.get('SELECT 1 FROM agent_messages WHERE id=? AND content<>?',row.id,forgotten)) increment(result,'message');
   }
   for (const row of s.all(`SELECT DISTINCT r.id FROM runtime_sessions r JOIN tasks t ON t.conversation_id=r.conversation_id
     JOIN memory_forgotten_tasks f ON f.task_id=t.id`)) {
-    if (projection.db.prepare('SELECT 1 FROM projections WHERE id=? UNION ALL SELECT 1 FROM projection_entries WHERE runtime_id=? LIMIT 1').get(row.id,row.id)) result.projection=1;
+    if (projection.db.prepare('SELECT 1 FROM projections WHERE id=? UNION ALL SELECT 1 FROM projection_entries WHERE runtime_id=? LIMIT 1').get(row.id,row.id)) increment(result,'projection');
   }
 }
 
 function accounts(s,ctx,snapshot,events,report,result) {
   const dir=join(ctx.candidate,'deleted-workspaces');
   const expected=intents(s,ctx,snapshot,events,report.at);
-  if ((existsSync(dir)?readdirSync(dir).length:0)!==expected.length) result.markers=1;
+  if ((existsSync(dir)?readdirSync(dir).length:0)!==expected.length) increment(result,'markers');
   for (const row of expected) {
     const path=join(dir,row.key+'.json');
     privateFile(path);
     const saved=JSON.parse(readFileSync(path,'utf8'));
-    if (saved.state!==row.state || saved.key!==row.key || saved.subject!==row.subject || saved.at!==row.at) result.markers=1;
+    if (saved.state!==row.state || saved.key!==row.key || saved.subject!==row.subject || !Number.isSafeInteger(saved.at)) increment(result,'markers');
     if (row.subject) {
       const deleted=!!s.get('SELECT 1 FROM deleted_subjects WHERE issuer=? AND subject=?',ctx.issuer,row.subject);
-      if ((row.state==='confirmed')!==deleted || digest([ctx.issuer,row.subject])!==row.key) result.markers=1;
+      if ((row.state==='confirmed')!==deleted || digest([ctx.issuer,row.subject])!==row.key) increment(result,'markers');
     }
   }
   for (const row of snapshot.state.deleted_subjects??[]) {
-    if (!s.get('SELECT 1 FROM deleted_subjects WHERE issuer=? AND subject=?',row.issuer,row.subject)) result.deleted_subjects=1;
+    if (!s.get('SELECT 1 FROM deleted_subjects WHERE issuer=? AND subject=?',row.issuer,row.subject)) increment(result,'deleted_subjects');
   }
   for (const r of events) {
     if (r.result==='uncommitted') continue;
-    if (r.action.startsWith('session') && s.get("SELECT 1 FROM user_sessions WHERE token_hash=? AND revoked_at IS NULL",r.object)) result.session=1;
-    if (r.action.startsWith('bot_') && s.get("SELECT 1 FROM bots WHERE id=? AND status='active'",r.object)) result.retired=1;
-    if (r.action==='topic_forget' && s.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted'",r.object)) result.topic=1;
-    if (r.action==='message_forget' && s.get("SELECT 1 FROM agent_messages WHERE id=? AND content<>? AND deleted_at IS NULL",r.object,forgotten)) result.message=1;
+    if (r.action.startsWith('session') && s.get("SELECT 1 FROM user_sessions WHERE token_hash=? AND revoked_at IS NULL",r.object)) increment(result,'session');
+    if (r.action.startsWith('bot_') && s.get("SELECT 1 FROM bots WHERE id=? AND status='active'",r.object)) increment(result,'retired');
+    if (r.action==='topic_forget' && s.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted'",r.object)) increment(result,'topic');
+    if (r.action==='message_forget' && s.get("SELECT 1 FROM agent_messages WHERE id=? AND content<>? AND deleted_at IS NULL",r.object,forgotten)) increment(result,'message');
   }
 }
 
-export function audit(s,projection,ctx,snapshot,records,report) {
+export function audit(s,projection,ctx,snapshot,records,source) {
+  const report={...source,at:Date.now()};
+  report.matterCacheCleared=source.matters.some(id=>!!s.get("SELECT 1 FROM memory_documents WHERE id=? AND status='deleted'",id))
+    || (snapshot.state.memory_forget_rules??[]).some(r=>JSON.parse(r.plan_json).documents.length);
   const result={};
   queues(s,Math.max(Date.now(),report.at),report,result);
   authorization(s,ctx,snapshot,report,result);
   deletion(s,projection,snapshot,result);
   accounts(s,ctx,snapshot,protections(ctx,snapshot,records),report,result);
   result.sync=checkReset(s,report);
+  result.privacy=Number(!s.get('SELECT 1 FROM sync_state WHERE id=1 AND privacy_epoch=?',source.reset.privacy));
   for (const [name,db] of [['core',s.db],['runtime',projection.db]]) {
     result[name+'.foreignKeys']=db.prepare('PRAGMA foreign_key_check').all().length;
     const integrity=db.prepare('PRAGMA integrity_check').all();
-    result[name+'.integrity']=Number(integrity.length!==1 || integrity[0].integrity_check!=='ok');
+    result[name+'.integrity']=integrity.length===1 && integrity[0].integrity_check==='ok' ? 0 : Math.max(1,integrity.length);
   }
   result.login=Number(!s.get(`SELECT 1 FROM workspaces w JOIN users u ON u.id=w.owner_user_id
     JOIN memberships m ON m.user_id=u.id AND w.id=m.workspace_id
     WHERE w.id='personal' AND u.status='active' AND m.status='active' AND w.status='active'`));
-  probe(s,true);
-  const conflicts=Object.keys(result).filter(k=>result[k]!==0);
-  if (conflicts.length) throw Error('return checks failed '+conflicts.join(','));
+  try {probe(s,true); result.decryption=0;}
+  catch {increment(result,'decryption');}
   return result;
 }
