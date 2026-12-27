@@ -157,9 +157,27 @@ async fn broker_and_search_follow_every_reviewed_source_cell() {
                     expected,
                     "{action} {source:?}"
                 );
-                let query = json!({"query":action});
-                let found = auth.grants.search(query.as_object().unwrap()).unwrap();
-                assert_eq!(found["total"], u64::from(expected), "{action} {source:?}");
+                // The legacy search lowercases the query. A mixed-case name
+                // such as agent.feishuDelivery can also match other tools.
+                let mut offset = 0;
+                let visible = loop {
+                    let query = json!({"query":action,"offset":offset,"limit":10});
+                    let found = auth.grants.search(query.as_object().unwrap()).unwrap();
+                    if found["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["action"] == action)
+                    {
+                        break true;
+                    }
+                    let Some(next) = found["nextOffset"].as_u64() else {
+                        break false;
+                    };
+                    assert!(next > offset);
+                    offset = next;
+                };
+                assert_eq!(visible, expected, "{action} {source:?}");
             }
         })
         .await;

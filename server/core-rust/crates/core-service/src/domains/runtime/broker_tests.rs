@@ -229,8 +229,9 @@ async fn only_proven_unsent_reads_can_reuse_the_approved_effect() {
                 return;
             }
             assert_eq!(status, "ready");
-            db.seed(&d.store, &d.ctx, &d.fence,
-                "UPDATE app.outbox SET due_at=clock_timestamp() WHERE kind='runtime.tool'").await;
+            // The first retry becomes eligible after one second. The outbox
+            // deliberately rejects an in-place ready -> ready update.
+            tokio::time::sleep(Duration::from_millis(1050)).await;
             let (mut tx, again) = claim(&d).await;
             assert_eq!(attempt.key.as_str(), again.key.as_str());
             assert_ne!(attempt.attempt_id, again.attempt_id);
