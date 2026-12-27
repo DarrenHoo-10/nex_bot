@@ -383,6 +383,7 @@ dependencies = [
  "core-store",
  "core-wire",
  "libc",
+ "nix",
  "ring",
  "rusqlite",
  "serde",
