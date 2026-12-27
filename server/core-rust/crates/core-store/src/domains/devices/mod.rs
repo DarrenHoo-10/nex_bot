@@ -31,6 +31,8 @@ fn id() -> String {
     Uuid::new_v4().to_string()
 }
 pub struct Device {
+    pub created: i64,
+    pub seen: Option<i64>,
     pub id: String,
     pub name: String,
     pub platform: String,
@@ -43,6 +45,8 @@ pub struct Device {
 }
 fn device(r: PgRow) -> Result<Device> {
     Ok(Device {
+        created: r.try_get("created_at").map_err(db_error)?,
+        seen: r.try_get("last_seen_at").map_err(db_error)?,
         id: r.try_get("id").map_err(db_error)?,
         name: r.try_get("name").map_err(db_error)?,
         platform: r.try_get("platform").map_err(db_error)?,

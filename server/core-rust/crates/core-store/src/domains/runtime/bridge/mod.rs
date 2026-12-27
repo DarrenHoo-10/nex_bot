@@ -7,6 +7,7 @@ use core_domain::domains::{
     runtime::contracts::{approvals, devices, groups, jobs, routines, vault},
 };
 use std::sync::Arc;
+mod agents;
 mod calls;
 pub use calls::DeviceRecovery;
 mod collaboration;
@@ -213,7 +214,10 @@ pub use messages::{FileServices, MailQueries, MailServices, TodoServices};
 mod workspace;
 pub use workspace::Workspace;
 mod execution;
+mod tools;
+pub use tools::{ToolBindings, ToolContext, ToolGate, ToolRule, ToolScope};
 mod external_ports;
 mod work_ports;
 pub use external_ports::LiveDevices;
 mod channels;
+mod tool_secrets;

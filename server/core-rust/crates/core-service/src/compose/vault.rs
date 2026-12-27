@@ -408,7 +408,52 @@ mod tests {
             )
             .await;
 
+            struct NoBots;
+            impl core_domain::domains::bots::Links<core_store::postgres::PgWrite> for NoBots {
+                fn authorize<'a>(
+                    &'a self,
+                    _: &'a mut core_store::postgres::PgWrite,
+                    _: core_domain::domains::bots::Action,
+                    _: Option<&'a str>,
+                ) -> core_domain::domains::sync_push::Pending<'a, core_domain::domains::bots::Access>
+                {
+                    Box::pin(async { Err(CoreError::Forbidden) })
+                }
+                fn update<'a>(
+                    &'a self,
+                    _: &'a mut core_store::postgres::PgWrite,
+                    _: &'a str,
+                    _: core_domain::domains::bots::Update<'a>,
+                ) -> core_domain::domains::sync_push::Pending<'a, ()> {
+                    Box::pin(async { Err(CoreError::Forbidden) })
+                }
+                fn approval_version<'a>(
+                    &'a self,
+                    _: &'a mut core_store::postgres::PgWrite,
+                    _: &'a str,
+                ) -> core_domain::domains::sync_push::Pending<'a, i64> {
+                    Box::pin(async { Ok(0) })
+                }
+                fn inspect<'a>(
+                    &'a self,
+                    _: &'a mut core_store::postgres::PgWrite,
+                    _: &'a str,
+                ) -> core_domain::domains::sync_push::Pending<'a, core_domain::domains::bots::Impact>
+                {
+                    Box::pin(async { Err(CoreError::MissingService) })
+                }
+                fn reserve_object<'a>(
+                    &'a self,
+                    _: &'a mut core_store::postgres::PgWrite,
+                    _: &'a str,
+                    _: &'a str,
+                ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+                    Box::pin(async { Ok(false) })
+                }
+            }
             let ws = Workspace {
+                bots: Arc::new(NoBots),
+                tools: Arc::new(super::tools::Registry::new().unwrap()),
                 origin: "http://127.0.0.1:8799".into(),
                 devices: Default::default(),
                 public_core: "core".into(),

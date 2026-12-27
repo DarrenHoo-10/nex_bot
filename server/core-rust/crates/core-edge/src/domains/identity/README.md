@@ -71,3 +71,9 @@ G 分开投递 W 会话和资料变更、N 旧区命令、控制事件及本地�
     core-admin identity-resume workspace <wid> <queue_no>
 
 命令只处理暂停的内部投递。注销回执查询仍由受信控制器在原分区写权事务调用 `PgWrite::resume_identity_check(id)` 恢复。
+
+### G 进程核对注销结果
+
+组合根从已有的私有 `protection` 目录读取可信控制器的独立回执。控制器取得上游的明确结论后，在该目录原子发布 `deletion-{cut}-{target}-{operation}.json`。三个值分别是切换 UUID、受影响分区 UUID、原操作 UUID。文件为单个 JSON 对象，含相同的 `cut`、`target`、`operation`，布尔字段 `deleted` 和非空证据编号 `reference`。文件上限 4096 字节。Unix 下目录和文件仅所有者可访问，属主一致，文件不得有链接。回执不含令牌或个人信息。
+
+未取得确定结论时不写回执。启动时目录不可用会阻止 G 启动。缺回执、标识不匹配、读取失败都会保留隔离，原有退避和人工复核流程继续有效。

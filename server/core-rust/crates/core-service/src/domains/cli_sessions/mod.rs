@@ -260,6 +260,32 @@ impl Hub {
             _ => Err(CoreError::Forbidden),
         }
     }
+    #[cfg(feature = "local-compose")]
+    pub(crate) fn managed_workload(
+        &self,
+        ctx: &WorkspaceContext,
+        device: &str,
+        socket: Option<Uuid>,
+    ) -> Result<(usize, Value)> {
+        self.check(ctx)?;
+        let links = self.links()?;
+        let Some(link) = links
+            .get(device)
+            .filter(|l| l.ready && Some(l.socket) == socket)
+        else {
+            return Ok((0, json!([])));
+        };
+        let active = link
+            .sessions
+            .values()
+            .filter(|v| {
+                v["archived"] != true
+                    && v["hidden"] != true
+                    && matches!(v["state"].as_str(), Some("running" | "waiting"))
+            })
+            .count();
+        Ok((active, json!(link.cap.engines)))
+    }
     fn links(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Link>>> {
         self.0.links.lock().map_err(|_| CoreError::Internal)
     }

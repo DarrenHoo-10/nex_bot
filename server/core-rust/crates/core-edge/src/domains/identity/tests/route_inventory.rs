@@ -406,8 +406,15 @@ fn request(verb: &str, uri: &str, old: bool) -> Request {
             1234,
         ))))
         .header("host", "example.org")
-        .header("content-type", "application/json")
-        .header("cookie", format!("nex={session}"));
+        .header("content-type", "application/json");
+    r = if matches!(
+        path,
+        "/api/client/push/register" | "/api/client/push/unregister"
+    ) {
+        r.header(header::AUTHORIZATION, format!("Bearer {session}"))
+    } else {
+        r.header("cookie", format!("nex={session}"))
+    };
     if path.starts_with("/api/ext/v1/")
         || matches!(path, "/api/devices/hold-status" | "/dcp/v1/connect")
     {
@@ -641,6 +648,7 @@ async fn legacy_public_inventory_reaches_both_account_owners() {
             if requires_login(main, path) {
                 let mut anonymous = request(verb, &sample(path, false), false);
                 anonymous.headers_mut().remove(header::COOKIE);
+                anonymous.headers_mut().remove(header::AUTHORIZATION);
                 anonymous
                     .extensions_mut()
                     .insert(axum::extract::ConnectInfo(SocketAddr::from((

@@ -413,7 +413,46 @@ mod tests {
     }
 
     fn test_deps(store: PgStore, cipher: WorkspaceCipher, vault: VaultKey) -> Dependencies {
+        struct NoBots;
+        impl core_domain::domains::bots::Links<PgWrite> for NoBots {
+            fn authorize<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: core_domain::domains::bots::Action,
+                _: Option<&'a str>,
+            ) -> Pending<'a, core_domain::domains::bots::Access> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+            fn update<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: core_domain::domains::bots::Update<'a>,
+            ) -> Pending<'a, ()> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+            fn approval_version<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, i64> {
+                Box::pin(async { Ok(0) })
+            }
+            fn inspect<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+            ) -> Pending<'a, core_domain::domains::bots::Impact> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn reserve_object<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pending<'a, bool> {
+                Box::pin(async { Ok(false) })
+            }
+        }
         let ws = Arc::new(Workspace {
+            bots: Arc::new(NoBots),
+            tools: Arc::new(super::tools::Registry::new().unwrap()),
             origin: "http://127.0.0.1:8799".into(),
             devices: Default::default(),
             public_core: "core".into(),

@@ -355,6 +355,126 @@ async fn four_workspace_flows() {
 }
 
 impl Programs {
+    pub(in crate::compose::integration) async fn tools(
+        mut self,
+        public: SocketAddr,
+        internal: SocketAddr,
+        workspace: SocketAddr,
+        db: &Database,
+    ) {
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../pi-runner/test/broker.ts");
+        let mut worker = self.worker.env("CORE_PI_RUNNER", script).spawn().unwrap();
+        listening(&mut worker, workspace).await;
+        let mut edge = self.edge.spawn().unwrap();
+        listening(&mut edge, internal).await;
+        listening(&mut edge, public).await;
+        let origin = format!("http://{public}");
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap();
+        let token = login(&client, &origin).await;
+        let post = |path: &str| client.post(format!("{origin}{path}")).bearer_auth(&token);
+        let get = |path: &str| client.get(format!("{origin}{path}")).bearer_auth(&token);
+        let bot = post("/api/bots")
+            .json(&json!({"name":"Standalone","instructions":"Reply to messages"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let bot = bot["id"].as_str().unwrap();
+
+        post("/api/bots/approval-mode")
+            .json(&json!({"id":bot,"version":0,"mode":"standard"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let input = post("/api/agents/input")
+            .json(&json!({"botId":bot,"text":"Broker workflow","clientId":"tool-round-1"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let task = input["taskId"].as_str().unwrap();
+        let approval=timeout(Duration::from_secs(45),async {
+            loop {
+                let pending:Option<(String,String)>=sqlx::query_as("SELECT a.id,a.argument_hash FROM app.approvals a JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id) JOIN app.tasks t ON (c.wid,c.task_id)=(t.wid,t.id)
+                    WHERE t.id=$1 AND c.tool_name='skill.delete' AND a.status='pending' AND t.status='awaiting_approval'")
+                    .bind(task).fetch_optional(&db.admin).await.unwrap();
+                if let Some(row)=pending{break row}
+                sleep(Duration::from_millis(200)).await;
+            }
+        }).await;
+        let ledger = || async {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT tool_name,status FROM app.tool_calls WHERE task_id=$1 ORDER BY legacy_seq",
+            )
+            .bind(task)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap()
+        };
+        let (id, hash) = match approval {
+            Ok(row) => row,
+            Err(_) => panic!("missing approval, ledger {:?}", ledger().await),
+        };
+        let count = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM app.bot_skills WHERE bot_id=$1 AND title='Approval target'",
+            )
+            .bind(bot)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap()
+        };
+        assert_eq!(count().await, 1);
+        let todos = get("/api/todos")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            todos["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["title"] == "Broker check")
+                .count(),
+            1
+        );
+        let approve = || post("/api/approvals").json(&json!({"id":id,"hash":hash,"allow":true}));
+        assert_eq!(approve().send().await.unwrap().status(), 200);
+        assert!(approve().send().await.unwrap().status().is_client_error());
+        let done=timeout(Duration::from_secs(45),async{
+            loop{
+                let found:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.message WHERE task_id=$1 AND role='assistant' AND content='broker approval complete')").bind(task).fetch_one(&db.admin).await.unwrap();
+                if found {break}
+                sleep(Duration::from_millis(200)).await;
+            }
+        }).await;
+        assert!(done.is_ok(), "resume failed {:?}", ledger().await);
+        assert_eq!(count().await, 0);
+        let calls = ledger().await;
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|(_, s)| s == "succeeded"), "{calls:?}");
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.approvals a JOIN app.tool_calls c ON (a.wid,a.tool_call_id)=(c.wid,c.id) JOIN app.outbox o ON (o.wid,o.effect_key)=(c.wid,c.effect_key) WHERE c.task_id=$1 AND a.status='consumed' AND o.state='sent' AND o.attempts=1").bind(task).fetch_one(&db.admin).await.unwrap(),1);
+        edge.kill().await.unwrap();
+        worker.kill().await.unwrap();
+    }
     pub(in crate::compose::integration) async fn flows(
         mut self,
         public: SocketAddr,
@@ -388,6 +508,17 @@ impl Programs {
             .await
             .unwrap();
         let bot = bot["id"].as_str().unwrap();
+        let clients = get("/api/clients")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(clients["devices"].is_array());
+        assert!(!clients.to_string().contains("client_instance_hash"));
         eprintln!("FLOW login ok");
         let upload = post("/api/attachments")
             .json(&json!({"name":"ping.txt","botId":bot,"data":"cGluZw=="}))
@@ -496,4 +627,10 @@ fn expected_external(path: &str) -> u16 {
         }
         _ => 404,
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the two local-compose binaries, PostgreSQL and Node 24"]
+async fn broker_todo_and_one_approved_delete() {
+    isolated(|db| scenario(db, End::ToolFlow)).await
 }

@@ -87,8 +87,17 @@ impl BotInputs<PgWrite> for Inputs {
             .await
         })
     }
-    fn group_card<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> InputRef<'a> {
-        Box::pin(async { Err(missing("D13 dispatch card")) })
+    fn group_card<'a>(&'a self, tx: &'a mut PgWrite, v: &'a Value) -> InputRef<'a> {
+        Box::pin(async move {
+            tx.group_dispatch_card(
+                &core_store::domains::groups::Services {
+                    port: &self.0,
+                    key: &self.0.adjacent.vault,
+                },
+                v,
+            )
+            .await
+        })
     }
     fn save_shot<'a>(
         &'a self,
@@ -128,7 +137,18 @@ impl BotInputs<PgWrite> for Inputs {
     fn answer<'a>(&'a self, tx: &'a mut PgWrite, v: &'a Value) -> InputRef<'a> {
         Box::pin(async move {
             if v["groupId"].is_string() {
-                return Err(missing("D13 dispatch answer"));
+                let data = json!({"groupId":text(v,"groupId")?,"mentions":[text(v,"botId")?],"quoteId":text(v,"quoteId")?,"clientId":text(v,"clientId")?,"content":text(v,"answer")?});
+                let sent = tx
+                    .group_command(
+                        &core_store::domains::groups::Services {
+                            port: &self.0,
+                            key: &self.0.adjacent.vault,
+                        },
+                        "send",
+                        &data,
+                    )
+                    .await?;
+                return Ok(text(&sent, "id")?.to_owned());
             }
             let session = sync_push::session(tx.context())?.to_owned();
             self.submit(
