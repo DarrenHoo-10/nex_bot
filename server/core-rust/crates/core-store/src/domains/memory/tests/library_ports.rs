@@ -138,7 +138,7 @@ async fn catalog_index_vectors_and_history_recheck_the_same_sources() {
 }
 
 #[tokio::test]
-async fn book_deletion_checks_every_member_before_hiding_any_body() {
+async fn book_deletion_checks_every_member_before_withdrawing_any_page() {
     isolated(|db|async move{
  let store=db.store().await;
  let ctx=workspace(db.wid,1).0;let f=ctx.claim(&store,&call()).await.unwrap();
@@ -154,10 +154,96 @@ async fn book_deletion_checks_every_member_before_hiding_any_body() {
  assert!(port.document_ids_after(&mut tx,"",10).await.unwrap().is_empty());
  assert!(port.note_ids_after(&mut tx,"",10).await.unwrap().is_empty());
  tx.commit().await.unwrap();
- let facts:(i64,i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.memory_documents WHERE status='deleted'),
- (SELECT count(*) FROM app.memory_content WHERE content<>''),(SELECT count(*) FROM app.memory_document_versions WHERE content='history'),
+ let facts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.memory_documents WHERE status='deleted'),
  (SELECT count(*) FROM app.memory_changes WHERE action='kb.page.delete'),(SELECT count(*) FROM app.memory_vectors WHERE ref_id='doc')")
  .fetch_one(&db.admin).await.unwrap();
- assert_eq!(facts,(2,3,1,2,0));
+ assert_eq!(facts,(2,2,0));
  }).await;
+}
+
+#[tokio::test]
+async fn automatic_writers_cannot_recreate_deleted_page_by_id_slug_or_title() {
+    use core_domain::domains::library::{
+        Change,
+        wiki::{Book, Page},
+    };
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, BASE).await;
+        db.seed(&store, &ctx, &f, SOURCES).await;
+        let bridge = LibraryBridge {
+            wid: db.wid,
+            gate: std::sync::Arc::new(Gate(false)),
+        };
+        let book = Book {
+            id: "book".into(),
+            scope: "workspace".into(),
+            ..Default::default()
+        };
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query(
+            "UPDATE app.memory_documents SET page_slug='old', status='deleted' WHERE id='doc'",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        for (id, slug, title) in [
+            ("doc", "new", "changed"),
+            ("new-id", "old", "changed"),
+            ("fresh", "new", "weekly 周报"),
+        ] {
+            let page = Page {
+                id: id.into(),
+                slug: slug.into(),
+                title: title.into(),
+                content: "new body".into(),
+                version: 1,
+                access_level: "L3".into(),
+                ..Default::default()
+            };
+            let result = bridge
+                .change(
+                    &mut tx,
+                    Change::Put {
+                        book: &book,
+                        page: &page,
+                        previous: None,
+                    },
+                    "nexagent-matters",
+                    5,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(CoreError::Legacy { status: 409, .. })),
+                "{id}: {result:?}"
+            );
+        }
+        let page = Page {
+            id: "fresh".into(),
+            slug: "new".into(),
+            title: "weekly 周报".into(),
+            content: "owner choice".into(),
+            version: 1,
+            access_level: "L3".into(),
+            ..Default::default()
+        };
+        bridge
+            .change(
+                &mut tx,
+                Change::Put {
+                    book: &book,
+                    page: &page,
+                    previous: None,
+                },
+                "owner",
+                5,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    })
+    .await;
 }

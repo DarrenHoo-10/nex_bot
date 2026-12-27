@@ -403,6 +403,11 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                     let digest = hash(&page.content);
                     let book_id = (!book.legacy).then_some(book.id.as_str());
                     let slug = book_id.map(|_| page.slug.as_str());
+                    let by_owner = actor == "owner"
+                        && matches!(tx.context().principal(),Principal::User(user) if user==&owner);
+                    if !by_owner {
+                        tx.reject_retired_page(&owner, book_id, page).await?;
+                    }
                     let changed = if let Some(old) = previous {
                         exec!(tx,"UPDATE app.memory_documents SET title=$2,content_hash=$3,source_json=$4,updated_at=$5,version=version+1,page_slug=$6,page_order=$7,summary=$8,access_level=$9
             WHERE id=$1 AND status='active' AND version=$10 AND owner_user_id=$11 AND book_id IS NOT DISTINCT FROM $12",

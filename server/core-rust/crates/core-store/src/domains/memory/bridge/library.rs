@@ -188,8 +188,32 @@ impl LibraryBridge {
         if ids.len() != keys.len() {
             return Err(stale());
         }
-        // Retain the original bodies and version history for recovery. D27's
-        // forget journal owns irreversible erasure of those rows and notes.
         tx.invalidate_authorized_documents(&owner, &ids, true).await
+    }
+}
+
+impl PgWrite {
+    /// Called after acquiring the workflow lock. A stale inventory cannot
+    /// let a background task recreate an item the owner has since deleted.
+    /// A loose matter (empty project key) reserves its title across books.
+    pub(super) async fn reject_retired_page(
+        &mut self,
+        owner: &str,
+        book: Option<&str>,
+        page: &Page,
+    ) -> Result<()> {
+        let retired:bool=val!(self,
+            "SELECT EXISTS(SELECT FROM app.memory_documents d
+                LEFT JOIN app.matter_pages m ON (m.wid,m.document_id)=(d.wid,d.id)
+                WHERE d.wid=app.current_wid() AND d.owner_user_id=$1 AND d.workspace_id='personal'
+                AND (d.status='deleted' OR NOT EXISTS(
+                     SELECT FROM app.memory_content c WHERE (c.wid,c.document_id)=(d.wid,d.id) AND c.content<>''))
+                AND (d.id=$2 OR (d.book_id IS NOT DISTINCT FROM $3 AND
+                    ((d.page_slug=$4 AND $4<>'') OR d.title=$5)) OR (m.project_key='' AND d.title=$5)))",
+            owner,&page.id,book,&page.slug,&page.title);
+        if retired {
+            return Err(lib::error(409, "事项已存在或被删除"));
+        }
+        Ok(())
     }
 }
