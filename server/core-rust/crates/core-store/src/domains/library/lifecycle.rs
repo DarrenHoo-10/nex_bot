@@ -160,24 +160,6 @@ impl Cleaner<PgWrite> for LibraryCleanup {
                 .map_err(db_error)?;
             }
 
-            // Clear any in-flight author binding belonging exclusively to this bot;
-            // library_drop_actions removes unreferenced staged library_actions.
-            for sql in [
-                "UPDATE app.matter_state SET inflight='{}',next_at=0,last_error=NULL
-                 WHERE wid=$1 AND inflight<>'{}' AND inflight->'binding'->>'author'=$2",
-                "UPDATE app.matter_sorting SET inflight='{}',next_at=0
-                 WHERE wid=$1 AND inflight<>'{}' AND inflight->'binding'->>'author'=$2",
-                "DELETE FROM app.library_sort_wait
-                 WHERE wid=$1 AND inflight<>'{}' AND inflight->'binding'->>'author'=$2",
-            ] {
-                sqlx::query(sql)
-                    .bind(w)
-                    .bind(bot)
-                    .execute(tx.connection())
-                    .await
-                    .map_err(db_error)?;
-            }
-
             // 3. Workspace-shared books keep their content; detach only the retired bot_id.
             let shared: Vec<String> = sqlx::query_scalar(
                 "WITH chosen AS (
