@@ -161,9 +161,20 @@ pub(super) struct Lifetime {
     pub gateway: Arc<Gateway>,
     pub destination: RouteTarget,
     pub check: Check,
+    pub speech: Option<Arc<core_domain::domains::dictation::Permit>>,
 }
 impl Lifetime {
     pub async fn expired(&self) {
+        if let Some(permit) = &self.speech {
+            tokio::select! {
+                _ = permit.cancelled.cancelled() => (),
+                _ = self.watch() => (),
+            }
+        } else {
+            self.watch().await
+        }
+    }
+    async fn watch(&self) {
         let mut busy = false;
         loop {
             tokio::select! {
@@ -377,6 +388,7 @@ impl Gateway {
                 connection,
                 destination: target,
                 check: check.clone(),
+                speech: None,
             });
         }
         Ok(self.network.route(target, &check, req, id).await?)

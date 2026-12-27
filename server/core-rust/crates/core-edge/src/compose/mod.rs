@@ -90,7 +90,7 @@ impl Application {
         let shutdown = self.public.shutdown.clone();
         let server = serve_pair(
             shutdown.clone(),
-            http::serve_tcp(public, crate::router(self.public.clone()), shutdown.clone()),
+            http::serve_tcp(public, speech::router(&self.public), shutdown.clone()),
             http::serve(internal, crate::internal_router(self.internal), shutdown),
         );
         http::supervise_with(&self.public, &[identity::JOBS], server).await
@@ -210,9 +210,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             "D01 release mirror",
         ),
     ]);
-    eprintln!(
-        "G unavailable: D01 downloads / D03 APNs / D04 client list / D05 legacy relay / D18 D20 D21"
-    );
+    eprintln!("G unavailable: D01 downloads / D03 APNs / D04 client list / D18 D20 D21");
     Ok(Application {
         public: public
             .with_service(assets)

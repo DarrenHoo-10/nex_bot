@@ -55,6 +55,8 @@ pub use legacy::NodeAccounts;
 #[cfg(test)]
 mod tests;
 use auth::Resolved;
+#[cfg(feature = "local-compose")]
+pub(crate) use auth::speech;
 pub use auth::{InternalAuth, PublicAuth, job_context};
 pub use provider::ProviderClient;
 pub use proxy::{Backend, Endpoint, Network};

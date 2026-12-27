@@ -43,7 +43,7 @@ pub struct Gate {
     pub proxy: Arc<dyn Proxy>,
     pub account_workspaces: bool,
 }
-fn check_origin(proxy: &dyn Proxy, h: &HeaderMap) -> core_domain::Result<()> {
+pub(crate) fn check_origin(proxy: &dyn Proxy, h: &HeaderMap) -> core_domain::Result<()> {
     let host = h
         .get("host")
         .and_then(|v| v.to_str().ok())
@@ -75,7 +75,7 @@ fn check_origin(proxy: &dyn Proxy, h: &HeaderMap) -> core_domain::Result<()> {
     }
     Ok(())
 }
-async fn open(
+pub(crate) async fn open(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     Required(stream): Required<StreamContext>,
