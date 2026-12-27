@@ -1254,3 +1254,29 @@ async fn delete_invalidates_the_managed_generation_on_the_same_socket() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn fresh_queue_notice_resets_retries_and_success_cancels_the_pending_notice() {
+    isolated(|db| async move {
+        let (h, _) = linked(&db).await;
+        let key = "d:pi:test";
+        let now = Instant::now();
+        h.defer_queue_notice(key, now, 3);
+        h.defer_queue_notice(key, now, 0);
+        assert_eq!(
+            h.0.queue_notices.lock().unwrap()[key],
+            (now + Duration::from_secs(1), 0)
+        );
+        let mut events = h.0.events.subscribe();
+        h.publish_queue(key).await.unwrap();
+        assert!(h.0.queue_notices.lock().unwrap().is_empty());
+        h.retry_queue_notices(
+            now + Duration::from_secs(10),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(events.try_recv().unwrap()["type"], "queue");
+        assert!(events.try_recv().is_err());
+    })
+    .await;
+}

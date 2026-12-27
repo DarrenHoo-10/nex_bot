@@ -728,6 +728,13 @@ impl Hub {
     }
 
     async fn try_publish_queue(&self, key: &str) -> Result<Value> {
+        let notices = || {
+            self.0
+                .queue_notices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let previous = notices().get(key).copied();
         let q = self
             .0
             .store
@@ -736,6 +743,13 @@ impl Hub {
             .cli_queue(key, &self.0.cipher)
             .await?;
         self.emit(json!({"type":"queue","queue":q}));
+        // Do not erase a newer failure registered while this read was in flight.
+        if let Some(previous) = previous {
+            let mut pending = notices();
+            if pending.get(key) == Some(&previous) {
+                pending.remove(key);
+            }
+        }
         Ok(q)
     }
 
@@ -762,10 +776,17 @@ impl Hub {
             .queue_notices
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        pending.entry(key.to_owned()).or_insert_with(|| {
-            eprintln!("CLI queue notification deferred");
-            (now + Duration::from_secs(1 << attempt), attempt)
-        });
+        pending
+            .entry(key.to_owned())
+            .and_modify(|notice| {
+                if attempt == 0 {
+                    *notice = (now + Duration::from_secs(1), 0);
+                }
+            })
+            .or_insert_with(|| {
+                eprintln!("CLI queue notification deferred");
+                (now + Duration::from_secs(1 << attempt), attempt)
+            });
     }
 
     async fn retry_queue_notices(&self, now: Instant, stop: &tokio_util::sync::CancellationToken) {
