@@ -69,22 +69,28 @@ impl PdfReader {
     }
 
     pub(super) async fn extract(&self, bytes: &[u8], call: &Call) -> Result<PdfText> {
-        let out = self.runner.run(bytes, call).await.map_err(|err| match err {
-            OneShotError::InputTooLarge => pdf_err(400, "pdf_too_large", "PDF 文件过大，无法解析"),
-            OneShotError::OutputTooLarge => {
-                pdf_err(422, "pdf_output_too_large", "PDF 文本内容超出读取上限")
-            }
-            OneShotError::Timeout => pdf_err(504, "pdf_timeout", "PDF 解析超时"),
-            OneShotError::OutOfMemory => pdf_err(422, "pdf_oom", "PDF 解析内存超限"),
-            OneShotError::Busy => pdf_err(503, "pdf_busy", "PDF 解析服务忙，请稍后重试"),
-            OneShotError::Cancelled => CoreError::Busy,
-            OneShotError::InvalidConfig | OneShotError::SpawnFailed => {
-                pdf_err(503, "pdf_worker_unavailable", "PDF 解析服务不可用")
-            }
-            OneShotError::Crashed { .. } => {
-                pdf_err(422, "pdf_worker_failed", "PDF 解析进程异常退出")
-            }
-        })?;
+        let out = self
+            .runner
+            .run(bytes, call)
+            .await
+            .map_err(|err| match err {
+                OneShotError::InputTooLarge => {
+                    pdf_err(400, "pdf_too_large", "PDF 文件过大，无法解析")
+                }
+                OneShotError::OutputTooLarge => {
+                    pdf_err(422, "pdf_output_too_large", "PDF 文本内容超出读取上限")
+                }
+                OneShotError::Timeout => pdf_err(504, "pdf_timeout", "PDF 解析超时"),
+                OneShotError::OutOfMemory => pdf_err(422, "pdf_oom", "PDF 解析内存超限"),
+                OneShotError::Busy => pdf_err(503, "pdf_busy", "PDF 解析服务忙，请稍后重试"),
+                OneShotError::Cancelled => CoreError::Busy,
+                OneShotError::InvalidConfig | OneShotError::SpawnFailed => {
+                    pdf_err(503, "pdf_worker_unavailable", "PDF 解析服务不可用")
+                }
+                OneShotError::Crashed { .. } => {
+                    pdf_err(422, "pdf_worker_failed", "PDF 解析进程异常退出")
+                }
+            })?;
         let raw = std::str::from_utf8(&out)
             .map_err(|_| pdf_err(422, "pdf_worker_failed", "PDF 解析返回无效结果"))?
             .trim();

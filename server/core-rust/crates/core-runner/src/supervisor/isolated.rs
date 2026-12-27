@@ -313,7 +313,10 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
 
         let hang = OneShot {
-            arguments: vec![OsString::from("-e"), OsString::from("setTimeout(()=>{},60000)")],
+            arguments: vec![
+                OsString::from("-e"),
+                OsString::from("setTimeout(()=>{},60000)"),
+            ],
             timeout: Duration::from_millis(250),
             ..runner.clone()
         };
