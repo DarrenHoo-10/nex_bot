@@ -381,9 +381,12 @@ async fn archive_cleanup_uses_indexes_at_ten_thousand_rows() {
         } else {
             ("a", "n%2=0")
         };
-        for page in 0..20 {
-            let lo = page * 500 + 1;
-            let hi = lo + 499;
+        // Each attachment fires the revision trigger. Keep fixture writes
+        // short under contention without reducing either table's cardinality.
+        const ROWS: usize = 10_000;
+        const BATCH: usize = 100;
+        for lo in (1..=ROWS).step_by(BATCH) {
+            let hi = (lo + BATCH - 1).min(ROWS);
             db.seed(&store,&ctx,&f,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
                 SELECT app.current_wid(),'file'||n,'test','text/plain',1,'b','s',1 FROM generate_series({lo},{hi}) n;
                 INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated,complete)
