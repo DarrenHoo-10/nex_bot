@@ -81,27 +81,60 @@ async fn recut_and_reattach_never_rewind() {
             "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
         )
         .await;
-        for (water, expected) in [
+        let mut target = db.wid;
+        for (i, (water, expected)) in [
             (100_i64, 100_i64),
             (10, 101),
             (500, 500),
             (1_000_000_000_000, 1_000_000_000_000),
             (1, 1_000_000_000_001),
-        ] {
-            let batch = begin_import(&db.import, db.wid, water).await;
-            seal(&db.import, db.wid, batch).await.expect("seal");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 0 {
+                // Each cutover uses a fresh empty workspace rather than reusing a prior cut's wid.
+                target = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id)
+                     VALUES($1,$2,'legacy','public')",
+                )
+                .bind(target)
+                .bind(format!("cut-{i}"))
+                .execute(&db.admin)
+                .await
+                .expect("fresh workspace");
+                sqlx::query(
+                    "INSERT INTO control.authority(wid,cut_id,cut_epoch,phase)
+                     VALUES($1,gen_random_uuid(),1,'IMPORTING')",
+                )
+                .bind(target)
+                .execute(&db.admin)
+                .await
+                .expect("fresh authority");
+                let login: String = sqlx::query_scalar(
+                    "DELETE FROM control.principal WHERE purpose='import' RETURNING login::text",
+                )
+                .fetch_one(&db.admin)
+                .await
+                .expect("rebind fixture importer");
+                sqlx::query("SELECT control.provision($1,$2::text::name,'import')")
+                    .bind(target)
+                    .bind(login)
+                    .execute(&db.admin)
+                    .await
+                    .expect("provision fresh importer");
+            }
+            let batch = begin_import(&db.import, target, water).await;
+            seal(&db.import, target, batch).await.expect("seal");
             db.admin.execute(ATTACH).await.expect("repeat attachment");
-            seal(&db.import, db.wid, batch).await.expect("repeat seal");
+            seal(&db.import, target, batch).await.expect("repeat seal");
             db.seed(&db.other, &ctx, &f, NEXT).await;
             let current: i64 = sqlx::query_scalar("SELECT max(legacy_seq) FROM app.feed")
                 .fetch_one(&db.admin)
                 .await
                 .expect("next");
             assert_eq!(current, expected);
-            // Simulate the controller preparing a new empty target at a new cut.
-
-            sqlx::query("UPDATE control.authority SET phase='IMPORTING',cut_id=gen_random_uuid(),cut_epoch=cut_epoch+1,
-                first_write_at=NULL,owner_boot=NULL WHERE wid=$1").bind(db.wid).execute(&db.admin).await.expect("new cut");
         }
     }
     isolated(scenario).await;

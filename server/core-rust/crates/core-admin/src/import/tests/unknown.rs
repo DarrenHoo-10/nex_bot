@@ -529,6 +529,68 @@ async fn cross_device_unknown_check_uses_native_unknown_partial_index() {
             "unexpected Seq Scan in plan: {plan}"
         );
         drop(tx);
+
+        // Verify the split same-device checks in begin_device_call avoid scanning
+        // the 2,000 legacy_unknown rows (PK lookup + partial indexes only).
+        let mut rtx = db.runtime.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.wid',$1,true)")
+            .bind(db.wid.to_string())
+            .execute(&mut *rtx)
+            .await
+            .unwrap();
+        let replay_plan: String = sqlx::query_scalar::<_, String>(
+            "EXPLAIN (ANALYZE, COSTS OFF)
+             SELECT EXISTS(SELECT FROM app.device_calls
+             WHERE wid=$1 AND id=$2 AND device_id=$3
+               AND status IN ('delivered','running','unknown'))",
+        )
+        .bind(db.wid)
+        .bind("fresh-id")
+        .bind("dev")
+        .fetch_all(&mut *rtx)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            replay_plan.contains("device_calls_pkey") && !replay_plan.contains("Seq Scan"),
+            "expected device_calls_pkey point lookup, got:\n{replay_plan}"
+        );
+        let inflight_plan: String = sqlx::query_scalar::<_, String>(
+            "EXPLAIN (ANALYZE, COSTS OFF)
+             SELECT EXISTS(SELECT FROM app.device_calls
+             WHERE wid=$1 AND device_id=$2 AND status IN ('delivered','running'))",
+        )
+        .bind(db.wid)
+        .bind("dev")
+        .fetch_all(&mut *rtx)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            (inflight_plan.contains("device_calls_one_inflight")
+                || inflight_plan.contains("device_call_recovery"))
+                && !inflight_plan.contains("Seq Scan")
+                && !inflight_plan.contains("Rows Removed by Filter"),
+            "expected partial index on delivered/running with 0 filtered rows, got:\n{inflight_plan}"
+        );
+        let native_unknown_plan: String = sqlx::query_scalar::<_, String>(
+            "EXPLAIN (ANALYZE, COSTS OFF)
+             SELECT EXISTS(SELECT FROM app.device_calls
+             WHERE wid=$1 AND device_id=$2 AND status='unknown' AND NOT legacy_unknown)",
+        )
+        .bind(db.wid)
+        .bind("dev")
+        .fetch_all(&mut *rtx)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            native_unknown_plan.contains("device_calls_native_unknown")
+                && !native_unknown_plan.contains("Seq Scan")
+                && !native_unknown_plan.contains("Rows Removed by Filter"),
+            "expected device_calls_native_unknown with 0 filtered rows, got:\n{native_unknown_plan}"
+        );
+        rtx.rollback().await.unwrap();
     }
     isolated(scenario).await;
 }

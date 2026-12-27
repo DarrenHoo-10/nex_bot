@@ -36,6 +36,7 @@ pub enum Error {
     },
     AlreadyRunning,
     BatchConflict,
+    NewDatabaseRequired,
     AlreadySealed,
     Integrity,
     Busy,
@@ -48,6 +49,9 @@ impl std::fmt::Display for Error {
         match self {
             Self::WalPresent => f.write_str("旧服务还没正常关闭，请重新取得无 WAL 的离线快照"),
             Self::BatchConflict => f.write_str("本次切换已有其他导入批次，请使用原快照和计划续跑"),
+            Self::NewDatabaseRequired => {
+                f.write_str("该工作区已有其他切换或代次的导入批次，请换新库")
+            }
             Self::AlreadySealed => f.write_str("该导入批次已封存"),
             Self::AlreadyRunning => f.write_str("已有导入在运行"),
             Self::Busy => f.write_str("数据库繁忙，请稍后用原快照和原计划续跑"),

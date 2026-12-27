@@ -183,31 +183,50 @@ impl PgWrite {
             return Err(bad("请更新客户端后再使用密钥"));
         }
         // A fresh read cannot repeat an earlier write, and imported history
-        // never fences new work. Only the original call id, actual in-flight
-        // work and new mutations with a native unknown need a fence.
-        let busy = sqlx::query_as::<_, (String, String)>(
-            "SELECT id,status FROM app.device_calls
-            WHERE wid=$1 AND device_id=$2 AND (status IN ('delivered','running')
-              OR (status='unknown' AND ((NOT $3 AND NOT legacy_unknown) OR id=$4)))
-            ORDER BY created_at,id LIMIT 1",
+        // never fences new work. Split the check into a PK point lookup for
+        // the exact call id plus partial-index scans so legacy_unknown rows
+        // are never visited.
+        let replay: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.device_calls
+            WHERE wid=$1 AND id=$2 AND device_id=$3
+              AND status IN ('delivered','running','unknown'))",
+        )
+        .bind(w)
+        .bind(&op.id)
+        .bind(&op.device)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if replay {
+            return Err(bad(
+                "设备执行结果未知，不会自动重试。请重连原设备，或在设备页移除它。",
+            ));
+        }
+        let in_flight: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.device_calls
+            WHERE wid=$1 AND device_id=$2 AND status IN ('delivered','running'))",
         )
         .bind(w)
         .bind(&op.device)
-        .bind(op.read_only())
-        .bind(&op.id)
-        .fetch_optional(self.connection())
+        .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
-        if let Some((id, status)) = busy {
-            if id == op.id {
-                return Err(bad(
-                    "设备执行结果未知，不会自动重试。请重连原设备，或在设备页移除它。",
-                ));
+        if in_flight {
+            return Err(bad("设备仍在执行上一项调用，请稍后重试"));
+        }
+        if !op.read_only() {
+            let unknown: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.device_calls
+                WHERE wid=$1 AND device_id=$2 AND status='unknown' AND NOT legacy_unknown)",
+            )
+            .bind(w)
+            .bind(&op.device)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if unknown {
+                return Err(bad("有一次操作结果未知。请重连原设备，或在设备页移除它。"));
             }
-            if status != "unknown" {
-                return Err(bad("设备仍在执行上一项调用，请稍后重试"));
-            }
-            return Err(bad("有一次操作结果未知。请重连原设备，或在设备页移除它。"));
         }
         if !op.read_only() {
             // The workspace workflow lock also serializes changes of target.

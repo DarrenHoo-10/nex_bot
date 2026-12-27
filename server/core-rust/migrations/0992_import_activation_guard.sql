@@ -1,67 +1,60 @@
--- Block activation while the current cut still has an unsealed import batch.
--- Fresh empty workspaces have no import_batch row and activate normally.
+-- One cutover uses one fresh empty database. Abandoned cuts are discarded
+-- intact rather than cleaned in place, so any prior cut's batch (loading or
+-- sealed) forbids reusing the workspace for a new cut, and any loading batch
+-- or mismatched cut blocks both SHADOW and RUST_ACTIVE activation.
+DROP INDEX control.one_loading_batch;
+CREATE UNIQUE INDEX one_loading_batch ON control.import_batch(wid) WHERE state='loading';
+
+CREATE OR REPLACE FUNCTION control.start_batch(s bytea,m text) RETURNS uuid LANGUAGE plpgsql
+SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE w uuid:=app.current_wid(); a control.authority; id uuid;
+BEGIN
+  IF NOT control.allowed(w,ARRAY['import']) THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
+  SELECT * INTO STRICT a FROM control.authority WHERE wid=w FOR UPDATE;
+  IF EXISTS(SELECT FROM control.import_batch WHERE wid=w
+     AND (cut_id IS DISTINCT FROM a.cut_id OR cut_epoch IS DISTINCT FROM a.cut_epoch)) THEN
+    RAISE EXCEPTION 'workspace has prior cut import batch; use a fresh database' USING ERRCODE='P7003';
+  END IF;
+  IF a.phase<>'IMPORTING' OR a.first_write_at IS NOT NULL OR a.epoch<>0 THEN
+    RAISE EXCEPTION 'inactive' USING ERRCODE='P7001';
+  END IF;
+  IF EXISTS(SELECT FROM control.import_batch WHERE wid=w AND cut_id=a.cut_id
+     AND cut_epoch=a.cut_epoch AND snapshot=s AND mapping=m AND state='sealed') THEN
+    RAISE EXCEPTION 'batch already sealed' USING ERRCODE='P7002';
+  END IF;
+  IF EXISTS(SELECT FROM control.import_batch WHERE wid=w AND state='sealed') THEN
+    RAISE EXCEPTION 'inactive' USING ERRCODE='P7001';
+  END IF;
+  INSERT INTO control.import_batch VALUES(w,gen_random_uuid(),s,m,a.cut_id,a.cut_epoch,'loading')
+    ON CONFLICT(wid,cut_id,cut_epoch,snapshot,mapping) DO NOTHING;
+  SELECT batch_id INTO STRICT id FROM control.import_batch WHERE wid=w AND snapshot=s AND mapping=m
+    AND cut_id=a.cut_id AND cut_epoch=a.cut_epoch AND state='loading';
+  RETURN id;
+END $$;
+
 CREATE FUNCTION control.guard_authority_activation() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
-  IF NEW.phase='RUST_ACTIVE' AND EXISTS(
-    SELECT FROM control.import_batch i
-    WHERE i.wid=NEW.wid AND i.cut_id=NEW.cut_id AND i.cut_epoch=NEW.cut_epoch AND i.state='loading'
-  ) THEN
-    RAISE EXCEPTION 'unsealed import batch' USING ERRCODE='P7001';
+  IF NEW.phase IN ('SHADOW','RUST_ACTIVE') THEN
+    IF EXISTS(
+      SELECT FROM control.import_batch i
+      WHERE i.wid=NEW.wid AND i.state='loading'
+    ) THEN
+      RAISE EXCEPTION 'unsealed import batch' USING ERRCODE='P7001';
+    END IF;
+    IF EXISTS(
+      SELECT FROM control.import_batch i
+      WHERE i.wid=NEW.wid
+        AND (i.cut_id IS DISTINCT FROM NEW.cut_id OR i.cut_epoch IS DISTINCT FROM NEW.cut_epoch)
+    ) THEN
+      RAISE EXCEPTION 'import batch belongs to a different cut' USING ERRCODE='P7001';
+    END IF;
   END IF;
   RETURN NEW;
 END $$;
 
 CREATE TRIGGER guard_authority_activation
-  BEFORE INSERT OR UPDATE OF phase, cut_id, cut_epoch ON control.authority
+  BEFORE INSERT OR UPDATE ON control.authority
   FOR EACH ROW EXECUTE FUNCTION control.guard_authority_activation();
-
-CREATE OR REPLACE FUNCTION control.claim(c uuid,n bigint,b uuid) RETURNS bigint
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE w uuid:=app.current_wid(); a control.authority;
-BEGIN
-  IF NOT control.allowed(w,ARRAY['runtime','edge']) OR b IS NULL OR b='00000000-0000-0000-0000-000000000000'
-  THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
-  SELECT * INTO a FROM control.authority WHERE wid=w FOR UPDATE;
-  IF NOT FOUND OR a.phase<>'RUST_ACTIVE' OR a.cut_id IS DISTINCT FROM c OR a.cut_epoch IS DISTINCT FROM n
-     OR EXISTS(SELECT FROM control.import_batch i WHERE i.wid=w AND i.cut_id=a.cut_id
-               AND i.cut_epoch=a.cut_epoch AND i.state='loading')
-  THEN RAISE EXCEPTION 'inactive' USING ERRCODE='P7001'; END IF;
-  IF control.valid_lease(w,a.owner_boot,a.epoch) THEN
-    IF a.owner_boot=b THEN RETURN a.epoch; END IF;
-    RAISE EXCEPTION 'occupied' USING ERRCODE='P7001';
-  END IF;
-  IF a.owner_boot=b THEN RAISE EXCEPTION 'expired' USING ERRCODE='P7001'; END IF;
-  UPDATE control.authority SET owner_boot=b,epoch=epoch+1 WHERE wid=w RETURNING epoch INTO a.epoch;
-  INSERT INTO control.lease VALUES(w,b,a.epoch,clock_timestamp()+interval '15 seconds')
-    ON CONFLICT(wid) DO UPDATE SET boot=b,epoch=a.epoch,lease_until=excluded.lease_until;
-  RETURN a.epoch;
-END $$;
-
-CREATE OR REPLACE FUNCTION control.check_writer(w uuid) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE a control.authority;
-BEGIN
-  IF w IS DISTINCT FROM app.current_wid() THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
-  -- Never upgrade two concurrent SHARE locks on the first business write.
-  SELECT * INTO a FROM control.authority WHERE wid=w AND phase='RUST_ACTIVE'
-    AND first_write_at IS NULL FOR NO KEY UPDATE;
-  IF NOT FOUND THEN SELECT * INTO a FROM control.authority WHERE wid=w FOR SHARE; END IF;
-  IF a.phase='IMPORTING' AND control.allowed(w,ARRAY['import']) THEN
-    PERFORM 1 FROM control.import_batch i WHERE i.wid=w AND i.state='loading'
-      AND i.batch_id=nullif(current_setting('app.batch',true),'')::uuid
-      AND i.cut_id=a.cut_id AND i.cut_epoch=a.cut_epoch FOR SHARE;
-    IF FOUND THEN RETURN; END IF;
-  ELSIF a.phase='RUST_ACTIVE' AND control.allowed(w,ARRAY['runtime','edge'])
-    AND a.cut_id=nullif(current_setting('app.cut_id',true),'')::uuid
-    AND a.cut_epoch=nullif(current_setting('app.cut_epoch',true),'')::bigint
-    AND a.owner_boot=nullif(current_setting('app.boot',true),'')::uuid
-    AND a.epoch=nullif(current_setting('app.epoch',true),'')::bigint
-    AND control.valid_lease(w,a.owner_boot,a.epoch)
-    AND NOT EXISTS(SELECT FROM control.import_batch i WHERE i.wid=w AND i.cut_id=a.cut_id
-                   AND i.cut_epoch=a.cut_epoch AND i.state='loading') THEN RETURN;
-  END IF;
-  RAISE EXCEPTION 'stale' USING ERRCODE='P7001';
-END $$;
 
 REVOKE EXECUTE ON FUNCTION control.guard_authority_activation() FROM PUBLIC;

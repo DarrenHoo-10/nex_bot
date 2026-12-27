@@ -1417,13 +1417,37 @@ async fn abandoned_cut_cannot_bind_or_block_the_new_cut() {
         db.phase("IMPORTING").await;
         let copy = CopyDb::new(PREFS);
         let mut plan = plan(db.wid);
-        let files = [Snapshot {
-            path: &copy.0,
-            tables: &[Mapping::omit("user_preferences", Disposition::Skip)],
-        }];
-        plan.version = "empty";
-        let old = plan.run(&db.import, &files, |_| true).await.unwrap();
-        assert_eq!(old.inserted, 0);
+        plan.chunk_size = 1;
+        // Interrupt cut 1 mid-import so cut 1 leaves partial rows and a loading batch.
+        assert!(matches!(
+            plan.run(&db.import, &[copy.snapshot()], |r| r.inserted < 1)
+                .await,
+            Err(Error::Interrupted)
+        ));
+        let old_batch: Uuid = sqlx::query_scalar(
+            "SELECT batch_id FROM control.import_batch WHERE wid=$1 AND state='loading'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        // one_loading_batch is unique per wid (not per cut), so even direct admin
+        // insertion of a second loading row for another cut must fail with 23505.
+        let dup_loading = sqlx::query(
+            "INSERT INTO control.import_batch
+             VALUES($1,gen_random_uuid(),decode(repeat('cd',32),'hex'),'other',gen_random_uuid(),2,'loading')",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .expect_err("one_loading_batch must enforce at most one loading batch per wid");
+        assert_eq!(
+            dup_loading
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("23505")
+        );
         let different = Plan {
             version: "different",
             ..plan
@@ -1434,18 +1458,52 @@ async fn abandoned_cut_cannot_bind_or_block_the_new_cut() {
                 .await,
             Err(Error::BatchConflict)
         ));
-        assert_eq!(
-            plan.run(&db.import, &files, |_| true).await.unwrap().batch,
-            old.batch
-        );
-        sqlx::query("UPDATE control.authority SET cut_id=gen_random_uuid(),cut_epoch=cut_epoch+1 WHERE wid=$1")
-            .bind(db.wid).execute(&db.admin).await.unwrap();
-        let fresh = plan
+
+        // Path A (P0-1): abandoning cut 1 by switching to a new (cut_id, cut_epoch)
+        // must still block both SHADOW and RUST_ACTIVE activation on this database.
+        let orig_cut: Uuid =
+            sqlx::query_scalar("SELECT cut_id FROM control.authority WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        let next_cut = Uuid::new_v4();
+        for phase in ["SHADOW", "RUST_ACTIVE"] {
+            let err = sqlx::query(
+                "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase=$3, owner_boot=NULL WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .bind(next_cut)
+            .bind(phase)
+            .execute(&db.admin)
+            .await
+            .expect_err(&format!("Path A must block switching to {phase}"));
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("P7001")
+            );
+        }
+
+        // Path B (P0-1): advancing to a new (cut_id, cut_epoch) in IMPORTING and
+        // attempting to start a new batch on the same wid must be rejected with "请换新库".
+        sqlx::query(
+            "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase='IMPORTING' WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .bind(next_cut)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        let reused = plan
             .run(&db.import, &[copy.snapshot()], |_| true)
             .await
-            .unwrap();
-        assert_ne!(fresh.batch, old.batch);
-        assert_eq!(fresh.inserted, 3);
+            .expect_err("Path B must reject starting a batch on a reused wid");
+        assert_eq!(reused, Error::NewDatabaseRequired);
+        assert!(
+            reused.to_string().contains("请换新库"),
+            "unexpected message: {reused}"
+        );
+        // Old batch also cannot bind under the new cut.
         let mut tx = db.import.begin().await.unwrap();
         sqlx::query("SELECT set_config('app.wid',$1,true)")
             .bind(db.wid.to_string())
@@ -1454,11 +1512,62 @@ async fn abandoned_cut_cannot_bind_or_block_the_new_cut() {
             .unwrap();
         assert!(
             sqlx::query("SELECT control.bind_batch($1)")
-                .bind(old.batch)
+                .bind(old_batch)
                 .execute(&mut *tx)
                 .await
                 .is_err()
         );
+        tx.rollback().await.unwrap();
+
+        // Resuming on the original cut still works and seals cleanly.
+        sqlx::query(
+            "UPDATE control.authority SET cut_id=$2, cut_epoch=1, phase='IMPORTING' WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .bind(orig_cut)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        plan.seal = true;
+        let sealed = plan
+            .run(&db.import, &[copy.snapshot()], |_| true)
+            .await
+            .unwrap();
+        assert_eq!(sealed.batch, old_batch);
+        assert!(sealed.sealed);
+        assert_eq!(sealed.inserted, 2);
+
+        // Even after sealing cut 1, switching authority to a new cut on the same wid
+        // must fail both activation (SHADOW/RUST_ACTIVE) and new import (P7003 "请换新库").
+        for phase in ["SHADOW", "RUST_ACTIVE"] {
+            let err = sqlx::query(
+                "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase=$3, owner_boot=NULL WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .bind(next_cut)
+            .bind(phase)
+            .execute(&db.admin)
+            .await
+            .expect_err(&format!("mismatched sealed cut must block {phase}"));
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("P7001")
+            );
+        }
+        sqlx::query(
+            "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase='IMPORTING' WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .bind(next_cut)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        let reused_sealed = plan
+            .run(&db.import, &[copy.snapshot()], |_| true)
+            .await
+            .expect_err("sealed prior cut must also require a fresh database");
+        assert_eq!(reused_sealed, Error::NewDatabaseRequired);
+        assert!(reused_sealed.to_string().contains("请换新库"));
     }
     isolated(scenario).await;
 }
@@ -1583,13 +1692,71 @@ async fn verify_page_check_uses_indexed_probes_on_20k_rows() {
 async fn unsealed_import_batch_blocks_activation_for_every_role() {
     use core_store::{Store, WriteTx, postgres::fixture::call, test_support::workspace};
     async fn scenario(db: core_store::postgres::fixture::Database) {
-        // 1. Fresh empty workspace (no import_batch) activates normally.
+        let copy = CopyDb::new(PREFS);
+
+        // 1. Fresh empty workspace (no import_batch) activates in SHADOW and RUST_ACTIVE normally.
+        db.phase("SHADOW").await;
+        db.phase("RUST_ACTIVE").await;
+        // An already-active workspace must never be able to start an import
+        // (neither before its first write nor after).
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "active workspace before first write must reject start_batch"
+        );
+        db.phase("SHADOW").await;
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "SHADOW workspace must reject start_batch"
+        );
+        db.phase("RUST_ACTIVE").await;
         let ctx = workspace(db.wid, 1).0;
+        let fresh_store = db.fresh_store().await;
+        let _fence = ctx
+            .claim(&fresh_store, &call())
+            .await
+            .expect("empty workspace claim");
+        // Claiming write ownership advances authority.epoch to 1 even before
+        // the first business write (first_write_at IS NULL). Flipping back to
+        // IMPORTING without any business write must still reject start_batch.
+        let (epoch_before_write, first_write): (i64, Option<String>) = sqlx::query_as(
+            "SELECT epoch, first_write_at::text FROM control.authority WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!((epoch_before_write, first_write), (1, None));
+        sqlx::query("DELETE FROM control.lease WHERE wid=$1")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE control.authority SET phase='IMPORTING', owner_boot=NULL WHERE wid=$1")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "claimed workspace (epoch>0, first_write_at IS NULL) must reject start_batch even in IMPORTING"
+        );
+        // Re-activate, perform a real business write (setting first_write_at),
+        // and confirm start_batch remains blocked afterwards as well.
+        db.phase("RUST_ACTIVE").await;
         let fresh_store = db.fresh_store().await;
         let fence = ctx
             .claim(&fresh_store, &call())
             .await
-            .expect("empty workspace claim");
+            .expect("reclaim after rejected import");
         db.seed(
             &fresh_store,
             &ctx,
@@ -1604,23 +1771,31 @@ async fn unsealed_import_batch_blocks_activation_for_every_role() {
             .commit()
             .await
             .expect("empty workspace commit");
-
-        // 2. Start a new cut, import partially, and interrupt before sealing.
-        let new_cut = Uuid::new_v4();
+        // Even if phase were moved back to IMPORTING after first_write_at is set,
+        // start_batch still refuses to import into an already-written workspace.
         sqlx::query("DELETE FROM control.lease WHERE wid=$1")
             .bind(db.wid)
             .execute(&db.admin)
             .await
             .unwrap();
-        sqlx::query(
-            "UPDATE control.authority SET phase='IMPORTING', owner_boot=NULL, first_write_at=NULL,
-                 cut_id=$2, cut_epoch=2 WHERE wid=$1",
-        )
-        .bind(db.wid)
-        .bind(new_cut)
-        .execute(&db.admin)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE control.authority SET phase='IMPORTING', owner_boot=NULL WHERE wid=$1")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "workspace with first_write_at must reject start_batch even in IMPORTING"
+        );
+    }
+    isolated(scenario).await;
+
+    async fn import_guard_scenario(db: core_store::postgres::fixture::Database) {
+        // 2. Fresh empty workspace enters IMPORTING, imports partially, and interrupts before sealing.
+        db.phase("IMPORTING").await;
         let copy = CopyDb::new(PREFS);
         let mut plan = plan(db.wid);
         plan.seal = false;
@@ -1630,138 +1805,63 @@ async fn unsealed_import_batch_blocks_activation_for_every_role() {
             Err(Error::Interrupted)
         ));
         let state: String = sqlx::query_scalar(
-            "SELECT state FROM control.import_batch WHERE wid=$1 AND cut_id=$2 AND cut_epoch=2",
+            "SELECT state FROM control.import_batch WHERE wid=$1 AND cut_id=$2 AND cut_epoch=1",
         )
         .bind(db.wid)
-        .bind(new_cut)
+        .bind(db.cut)
         .fetch_one(&db.admin)
         .await
         .unwrap();
         assert_eq!(state, "loading");
 
-        // 3. Phase switch to RUST_ACTIVE must be blocked by database guard (P7001).
-        let err = sqlx::query(
-            "UPDATE control.authority SET phase='RUST_ACTIVE', owner_boot=NULL WHERE wid=$1",
-        )
-        .bind(db.wid)
-        .execute(&db.admin)
-        .await
-        .expect_err("unsealed batch must block phase switch to RUST_ACTIVE");
-        assert_eq!(
-            err.as_database_error().and_then(|e| e.code()).as_deref(),
-            Some("P7001")
-        );
-
-        // 4. Even if authority were forced into RUST_ACTIVE, both control.claim AND control.check_writer must block runtime & edge.
-        let mut admin_tx = db.admin.begin().await.unwrap();
-        admin_tx
-            .execute("ALTER TABLE control.authority DISABLE TRIGGER USER")
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE control.authority SET phase='RUST_ACTIVE', owner_boot=NULL WHERE wid=$1",
-        )
-        .bind(db.wid)
-        .execute(&mut *admin_tx)
-        .await
-        .unwrap();
-        admin_tx.commit().await.unwrap();
-
-        for (label, pool) in [("runtime", &db.runtime), ("edge", &db.edge)] {
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("SELECT set_config('app.wid',$1,true)")
-                .bind(db.wid.to_string())
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            let claim_err = sqlx::query("SELECT control.claim($1, 2, $2)")
-                .bind(new_cut)
-                .bind(Uuid::new_v4())
-                .execute(&mut *tx)
-                .await
-                .expect_err(&format!(
-                    "{label} claim must fail while import batch is loading"
-                ));
+        // 3. Both SHADOW and RUST_ACTIVE must be blocked by guard_authority_activation (P7001),
+        //    both on the same cut AND when attempting to switch to a new cut (Path A).
+        for phase in ["SHADOW", "RUST_ACTIVE"] {
+            let err =
+                sqlx::query("UPDATE control.authority SET phase=$2, owner_boot=NULL WHERE wid=$1")
+                    .bind(db.wid)
+                    .bind(phase)
+                    .execute(&db.admin)
+                    .await
+                    .expect_err(&format!("unsealed batch must block switch to {phase}"));
             assert_eq!(
-                claim_err
-                    .as_database_error()
-                    .and_then(|e| e.code())
-                    .as_deref(),
-                Some("P7001"),
-                "{label} claim error: {claim_err}"
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("P7001")
             );
-            tx.rollback().await.unwrap();
-        }
-        // Also simulate an existing lease & owner_boot to test control.check_writer directly.
-        let boot = Uuid::new_v4();
-        sqlx::query("UPDATE control.authority SET owner_boot=$2, epoch=epoch+1 WHERE wid=$1")
+            let err_new_cut = sqlx::query(
+                "UPDATE control.authority SET phase=$2, cut_id=gen_random_uuid(), cut_epoch=2, owner_boot=NULL WHERE wid=$1",
+            )
             .bind(db.wid)
-            .bind(boot)
+            .bind(phase)
             .execute(&db.admin)
             .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO control.lease(wid,boot,epoch,lease_until)
-             SELECT wid,owner_boot,epoch,clock_timestamp()+interval '15 seconds'
-             FROM control.authority WHERE wid=$1
-             ON CONFLICT(wid) DO UPDATE SET boot=excluded.boot, epoch=excluded.epoch, lease_until=excluded.lease_until",
-        )
-        .bind(db.wid)
-        .execute(&db.admin)
-        .await
-        .unwrap();
-        let epoch: i64 = sqlx::query_scalar("SELECT epoch FROM control.authority WHERE wid=$1")
-            .bind(db.wid)
-            .fetch_one(&db.admin)
-            .await
-            .unwrap();
-        for (label, pool) in [("runtime", &db.runtime), ("edge", &db.edge)] {
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("SELECT set_config('app.wid',$1,true)")
-                .bind(db.wid.to_string())
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            let bind_err = sqlx::query("SELECT control.bind_writer($1, 2, $2, $3)")
-                .bind(new_cut)
-                .bind(boot)
-                .bind(epoch)
-                .execute(&mut *tx)
-                .await
-                .expect_err(&format!(
-                    "{label} check_writer must fail while import batch is loading"
-                ));
+            .expect_err(&format!("unsealed batch must block switch to {phase} even with new cut"));
             assert_eq!(
-                bind_err
+                err_new_cut
                     .as_database_error()
                     .and_then(|e| e.code())
                     .as_deref(),
-                Some("P7001"),
-                "{label} check_writer error: {bind_err}"
+                Some("P7001")
             );
-            tx.rollback().await.unwrap();
         }
 
-        // 5. Re-enable trigger, return to IMPORTING, resume and seal; then activation succeeds.
-        db.admin
-            .execute(
-                format!(
-                    "ALTER TABLE control.authority ENABLE TRIGGER USER;
-                     DELETE FROM control.lease WHERE wid='{wid}';
-                     UPDATE control.authority SET phase='IMPORTING', owner_boot=NULL WHERE wid='{wid}';",
-                    wid = db.wid
-                )
-                .as_str(),
-            )
-            .await
-            .unwrap();
+        // 4. Resume and seal on the same cut; then both SHADOW and RUST_ACTIVE succeed.
         plan.seal = true;
         let sealed = plan
             .run(&db.import, &[copy.snapshot()], |_| true)
             .await
             .expect("resume and seal");
         assert!(sealed.sealed);
+        db.phase("SHADOW").await;
         db.phase("RUST_ACTIVE").await;
+
+        // 5. Once activated, runtime & edge can claim and bind_writer, and no new import can start.
+        assert!(
+            plan.run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "activated workspace must reject start_batch"
+        );
         for (label, pool) in [("runtime", &db.runtime), ("edge", &db.edge)] {
             sqlx::query("DELETE FROM control.lease WHERE wid=$1")
                 .bind(db.wid)
@@ -1780,14 +1880,14 @@ async fn unsealed_import_batch_blocks_activation_for_every_role() {
                 .await
                 .unwrap();
             let boot = Uuid::new_v4();
-            let ep: i64 = sqlx::query_scalar("SELECT control.claim($1, 2, $2)")
-                .bind(new_cut)
+            let ep: i64 = sqlx::query_scalar("SELECT control.claim($1, 1, $2)")
+                .bind(db.cut)
                 .bind(boot)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap_or_else(|e| panic!("{label} claim after seal: {e}"));
-            sqlx::query("SELECT control.bind_writer($1, 2, $2, $3)")
-                .bind(new_cut)
+            sqlx::query("SELECT control.bind_writer($1, 1, $2, $3)")
+                .bind(db.cut)
                 .bind(boot)
                 .bind(ep)
                 .execute(&mut *tx)
@@ -1796,7 +1896,7 @@ async fn unsealed_import_batch_blocks_activation_for_every_role() {
             tx.commit().await.unwrap();
         }
     }
-    isolated(scenario).await;
+    isolated(import_guard_scenario).await;
 }
 
 #[tokio::test]

@@ -24,7 +24,6 @@ impl PgWrite {
             Ok(false) => "in_use",
             Err(CoreError::Conflict) => "conflict",
             Err(CoreError::Busy) => "busy",
-            Err(CoreError::StaleFence) => "stale",
             Err(CoreError::Timeout) => "timeout",
             Err(CoreError::MissingService) => "unavailable",
             Err(CoreError::Invalid) => "invalid",

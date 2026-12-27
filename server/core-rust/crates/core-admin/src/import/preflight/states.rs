@@ -146,7 +146,7 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         }
         "cli_team_mail" if text("hold_reason") == "uncertain" || status == "queued" => unsettled,
         "cli_agent_ops" if status == "sent" => unsettled,
-        "device_calls" if matches!(status, "delivered" | "running") => unsettled,
+        "device_calls" if matches!(status, "queued" | "delivered" | "running") => unsettled,
         "cli_team_call_receipts" if status == "in_progress" => unsettled,
         // runtime.ts closes outstanding invoices on Core startup. Their
         // original token counts cannot be recovered by replaying a request.

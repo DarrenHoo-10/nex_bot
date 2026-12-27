@@ -342,7 +342,15 @@ fn unfiltered_parent_uses_covering_index_and_guardrails_reject_authoritative_tab
         CREATE TABLE tasks(id TEXT PRIMARY KEY, model TEXT);
         CREATE TABLE agent_messages(id TEXT PRIMARY KEY, model TEXT);
         CREATE TABLE memory_content(document_id TEXT PRIMARY KEY, content TEXT, model TEXT);
-        CREATE TABLE seq_idx(id INTEGER PRIMARY KEY, model TEXT);"
+        CREATE TABLE seq_idx(id INTEGER PRIMARY KEY, model TEXT);
+        CREATE TABLE user_preferences(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE agent_approval_rules(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE removal(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE audit_records(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE cli_team_runs(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE arbitrary_table(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE matter_vectors(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE memory_vectors(id TEXT PRIMARY KEY, model TEXT);"
     ));
     let big_models = Mapping {
         domain: Some("D26"),
@@ -379,6 +387,14 @@ fn unfiltered_parent_uses_covering_index_and_guardrails_reject_authoritative_tab
         Mapping::omit("agent_messages", Disposition::Skip),
         Mapping::omit("memory_content", Disposition::Skip),
         Mapping::omit("seq_idx", Disposition::Skip),
+        Mapping::omit("user_preferences", Disposition::Skip),
+        Mapping::omit("agent_approval_rules", Disposition::Skip),
+        Mapping::omit("removal", Disposition::Skip),
+        Mapping::omit("audit_records", Disposition::Skip),
+        Mapping::omit("cli_team_runs", Disposition::Skip),
+        Mapping::omit("arbitrary_table", Disposition::Skip),
+        Mapping::omit("matter_vectors", Disposition::Skip),
+        Mapping::omit("memory_vectors", Disposition::Skip),
     ];
     let db = Source::open(&copy.0, &maps).unwrap();
     let sql =
@@ -407,7 +423,9 @@ fn unfiltered_parent_uses_covering_index_and_guardrails_reject_authoritative_tab
         "expected COVERING INDEX for unfiltered parent, got: {plan:?}"
     );
 
-    // Guardrails: rebuildable must be rejected on encrypted columns, sequences, Archive, and authoritative tables.
+    // Guardrails: rebuildable must use a fail-closed allowlist (only verified
+    // vector and search-chunk tables), always reject control.*, encrypted columns,
+    // sequences, Archive, authoritative leaf tables, and unknown tables.
     let base_omits = [
         Mapping::omit("document_chunks", Disposition::Skip),
         Mapping::omit("document_chunk_vectors", Disposition::Skip),
@@ -417,6 +435,14 @@ fn unfiltered_parent_uses_covering_index_and_guardrails_reject_authoritative_tab
         Mapping::omit("agent_messages", Disposition::Skip),
         Mapping::omit("memory_content", Disposition::Skip),
         Mapping::omit("seq_idx", Disposition::Skip),
+        Mapping::omit("user_preferences", Disposition::Skip),
+        Mapping::omit("agent_approval_rules", Disposition::Skip),
+        Mapping::omit("removal", Disposition::Skip),
+        Mapping::omit("audit_records", Disposition::Skip),
+        Mapping::omit("cli_team_runs", Disposition::Skip),
+        Mapping::omit("arbitrary_table", Disposition::Skip),
+        Mapping::omit("matter_vectors", Disposition::Skip),
+        Mapping::omit("memory_vectors", Disposition::Skip),
     ];
     let with_override = |m: Mapping| {
         let mut list = vec![MODELS, m];
@@ -428,24 +454,38 @@ fn unfiltered_parent_uses_covering_index_and_guardrails_reject_authoritative_tab
         list
     };
     let cases = [
-        // 1. Encrypted column (and authoritative table `secrets`)
+        // 1. Encrypted column (even on an allowlisted table name)
         Mapping {
             rebuildable: Some(Rebuildable::Index(RULE)),
             ..Mapping::copy("secrets", "app.secrets_idx", &["id"], SECRETS_COLS)
         },
-        // 2. Sequence column
+        Mapping {
+            rebuildable: Some(Rebuildable::Vector(RULE)),
+            ..Mapping::copy(
+                "memory_vectors",
+                "app.memory_vectors",
+                &["id"],
+                SECRETS_COLS,
+            )
+        },
+        // 2. Sequence column (even on an allowlisted table name)
         Mapping {
             rebuildable: Some(Rebuildable::Index(RULE)),
             sequence: Some("id"),
             ..Mapping::copy("seq_idx", "app.seq_idx", &["id"], SEQ_COLS)
         },
-        // 3. Disposition::Archive
+        Mapping {
+            rebuildable: Some(Rebuildable::Vector(RULE)),
+            sequence: Some("id"),
+            ..Mapping::copy("matter_vectors", "app.matter_vectors", &["id"], SEQ_COLS)
+        },
+        // 3. Disposition::Archive (even on an allowlisted table name)
         Mapping {
             disposition: Disposition::Archive,
-            rebuildable: Some(Rebuildable::Index(RULE)),
-            ..Mapping::copy("seq_idx", "app.seq_archive", &["id"], SEQ_COLS)
+            rebuildable: Some(Rebuildable::Vector(RULE)),
+            ..Mapping::copy("matter_vectors", "app.matter_vectors", &["id"], AUTH_COLS)
         },
-        // 4. Authoritative tables: tasks, agent_messages, memory_content
+        // 4. Authoritative tables, previously unblocked leaf tables, and unlisted tables
         Mapping {
             rebuildable: Some(Rebuildable::Index(RULE)),
             ..Mapping::copy("tasks", "app.tasks", &["id"], AUTH_COLS)
@@ -463,14 +503,88 @@ fn unfiltered_parent_uses_covering_index_and_guardrails_reject_authoritative_tab
                 CONTENT_COLS,
             )
         },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy(
+                "user_preferences",
+                "app.user_preferences",
+                &["id"],
+                AUTH_COLS,
+            )
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy(
+                "agent_approval_rules",
+                "app.agent_approval_rules",
+                &["id"],
+                AUTH_COLS,
+            )
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("removal", "app.removal", &["id"], AUTH_COLS)
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("audit_records", "app.audit_records", &["id"], AUTH_COLS)
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("cli_team_runs", "app.cli_team_runs", &["id"], AUTH_COLS)
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("arbitrary_table", "app.arbitrary_table", &["id"], AUTH_COLS)
+        },
+        // 5. control.* targets are always forbidden, even with allowlisted source names
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy(
+                "user_preferences",
+                "control.user_preferences",
+                &["id"],
+                AUTH_COLS,
+            )
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Vector(RULE)),
+            ..Mapping::copy(
+                "memory_vectors",
+                "control.memory_vectors",
+                &["id"],
+                AUTH_COLS,
+            )
+        },
     ];
     for bad in cases {
         let list = with_override(bad);
         assert!(
             matches!(Source::open(&copy.0, &list), Err(Error::Mapping)),
-            "expected Mapping error for rebuildable on {}",
-            bad.source
+            "expected Mapping error for rebuildable on {} -> {}",
+            bad.source,
+            bad.target
         );
+    }
+
+    // Production allowlist accepts derived vector and search-chunk tables.
+    for good in [
+        Mapping {
+            rebuildable: Some(Rebuildable::Vector(RULE)),
+            ..Mapping::copy("matter_vectors", "app.matter_vectors", &["id"], AUTH_COLS)
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Vector(RULE)),
+            ..Mapping::copy("memory_vectors", "app.memory_vectors", &["id"], AUTH_COLS)
+        },
+    ] {
+        let list = with_override(good);
+        Source::open(&copy.0, &list).unwrap_or_else(|e| {
+            panic!(
+                "expected allowlisted {} -> {} to open, got {e:?}",
+                good.source, good.target
+            )
+        });
     }
 }
 

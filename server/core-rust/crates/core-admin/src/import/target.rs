@@ -82,6 +82,7 @@ impl Destination {
                 |e| match e.as_database_error().and_then(|e| e.code()).as_deref() {
                     Some("23505") => Error::BatchConflict,
                     Some("P7002") => Error::AlreadySealed,
+                    Some("P7003") => Error::NewDatabaseRequired,
                     _ => e.into(),
                 },
             )?;

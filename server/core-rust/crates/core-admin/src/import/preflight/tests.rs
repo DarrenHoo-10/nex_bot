@@ -398,7 +398,7 @@ fn closed_model_accounting_is_not_an_outstanding_send() {
 fn carry_is_per_table_and_gaps_name_the_domain_instead_of_requesting_retries() {
     let copy = CopyDb::new("
         CREATE TABLE device_calls(status,created_at);
-        INSERT INTO device_calls VALUES('unknown',42),('running',7),('unknown',13),('delivered',1);
+        INSERT INTO device_calls VALUES('unknown',42),('running',7),('unknown',13),('delivered',1),('queued',2);
         CREATE TABLE group_deliveries(status,dispatch_sent_at,message_id);
         CREATE TABLE group_messages(id,created_at);
         INSERT INTO group_messages VALUES('private-key',101);
@@ -430,7 +430,7 @@ fn carry_is_per_table_and_gaps_name_the_domain_instead_of_requesting_retries() {
             {"db":"core","table":"group_deliveries","count":3,"earliest_at":101,"latest_at":212,"untimed":1}
         ])
     );
-    assert_eq!(count(&result, "unsettled_operation"), 12);
+    assert_eq!(count(&result, "unsettled_operation"), 13);
     assert_eq!(count(&result, "unknown_domain_gap"), 12);
     let blockers = report["blockers"].as_array().unwrap();
     for (table, domain, n) in [
