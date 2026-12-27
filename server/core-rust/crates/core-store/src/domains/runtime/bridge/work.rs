@@ -162,23 +162,25 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
         Box::pin(tx.audit_run(action, "routine", id, details))
     }
 }
+impl<M: Send> PgTx<M> {
+    pub(crate) async fn job_tool_context(&mut self, task: &str) -> Result<jobs::ToolContext> {
+        use core_domain::domains::runtime::{catalog, source::Source};
+        let (_, _, session) = collaboration::origin(self, task).await?;
+        let caller = self.tool_caller(task).await?;
+        Ok(jobs::ToolContext {
+            source: caller.source,
+            from_external_bot: matches!(caller.source, Source::ExternalBot | Source::Unknown),
+            private: caller.manage_jobs(),
+            topic: caller.topic,
+            job: caller.role == catalog::Origin::Job,
+            session,
+            external: caller.external || caller.channel.is_some(),
+        })
+    }
+}
 impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
     fn context<'a>(&'a self, tx: &'a mut PgTx<M>, task: &'a str) -> Pending<'a, jobs::ToolContext> {
-        Box::pin(async move {
-            use core_domain::domains::runtime::{catalog, source::Source};
-            let (_, _, session) = collaboration::origin(tx, task).await?;
-            let caller = tx.tool_caller(task).await?;
-            Ok(jobs::ToolContext {
-                source: caller.source,
-                from_external_bot: matches!(caller.source, Source::ExternalBot | Source::Unknown),
-                private: caller.source.owner(),
-                topic: caller.topic,
-                job: caller.role == catalog::Origin::Job,
-                session,
-                external: caller.external
-                    || matches!(caller.source, Source::ChannelOwner | Source::ChannelOther),
-            })
-        })
+        Box::pin(tx.job_tool_context(task))
     }
     fn worker_tasks<'a>(&'a self, tx: &'a mut PgTx<M>) -> Pending<'a, Vec<String>> {
         Box::pin(async move {

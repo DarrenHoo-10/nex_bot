@@ -7,7 +7,11 @@ pub(super) const ENTRIES: &[Entry] = &[
     stateful("image.generate", Task, Direct, prepare_generate),
 ];
 
-fn list_models<'a>(_: &'a Workspace, tx: &'a mut PgWrite, _: ToolContext<'a>) -> Pending<'a, Value> {
+fn list_models<'a>(
+    _: &'a Workspace,
+    tx: &'a mut PgWrite,
+    _: ToolContext<'a>,
+) -> Pending<'a, Value> {
     Box::pin(async move {
         let book = tx.model_book(None).await?;
         let list: Vec<Value> = book
@@ -79,9 +83,7 @@ fn prepare_generate<'a>(
                             EffectKey::new("models.image", &call_id, "provider", 0),
                             svc.store.read(&svc.job).await,
                         ) {
-                            (Ok(key), Ok(mut read)) => {
-                                read.effect_state(&key).await.ok().flatten()
-                            }
+                            (Ok(key), Ok(mut read)) => read.effect_state(&key).await.ok().flatten(),
                             _ => None,
                         };
                         match state {
@@ -378,6 +380,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &op,
                         bot: "b1".into(),
                         conversation: "c1".into(),
@@ -634,7 +639,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_native_tasks_require_live_owner_native_session_and_forgotten_tasks_discard_cleanly() {
+    async fn non_native_tasks_require_live_owner_native_session_and_forgotten_tasks_discard_cleanly()
+     {
         isolated(|db: Database| async move {
             let store = db.store().await;
             let job = ctx_for(db.wid, Principal::Job("workspace".into()), None).await;

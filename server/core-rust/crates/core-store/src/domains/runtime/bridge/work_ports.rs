@@ -47,8 +47,7 @@ impl<M: Send> JobFacts<PgTx<M>> for Workspace {
         Box::pin(async move {
             let (leased,group):(bool,bool)=get!(tx,"SELECT
                 EXISTS(SELECT FROM app.device_resource_leases l JOIN app.tasks t ON (l.wid,l.task_id)=(t.wid,t.id) WHERE t.conversation_id=$1 AND t.id=$2),
-                EXISTS(SELECT FROM app.group_conversations WHERE wid=app.current_wid() AND conversation_id=$1)
-                OR EXISTS(SELECT FROM app.group_task_origins WHERE wid=app.current_wid() AND task_id=$2)",conversation,task).ok_or(CoreError::NotFound)?;
+                app.chat_group_execution($1)",conversation,task).ok_or(CoreError::NotFound)?;
             Ok((
                 leased,
                 group,

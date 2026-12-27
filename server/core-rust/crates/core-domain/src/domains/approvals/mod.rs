@@ -105,6 +105,13 @@ pub struct Scope<'a> {
 }
 pub fn scope(args: &Value) -> Result<Scope<'_>> {
     let action = text(&args["action"], 40)?;
+    // Old approval rules use the normalized name. Keep the submitted
+    // envelope intact, and never reuse an ordinary deletion rule for purge.
+    let action = if action == "memory.delete" && args["purge"] == true {
+        "memory.forget"
+    } else {
+        action
+    };
     let default = |s: &Value| s.as_str().is_none_or(|s| s.trim().is_empty());
     let target = match action {
         s if s.starts_with("device.") => text(&args["deviceId"], 100)?,

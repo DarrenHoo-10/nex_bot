@@ -820,14 +820,18 @@ async fn scenario(db: Database, end: End) {
         .await
         .unwrap();
     assert_eq!(denied.status(), 401);
-    // D01 rejects a missing platform locally, before fetching any manifest.
-    let update = get("/api/client/update")
+    // The edge serves updates directly. Missing platform must fail validation
+    // before any manifest lookup, even when the workspace has no mirror.
+    let invalid_update = get("/api/client/update")
         .bearer_auth(token)
         .send()
         .await
         .unwrap();
-    assert_eq!(update.status(), 400);
-    assert!(update.text().await.unwrap().contains("不支持的平台"));
+    assert_eq!(invalid_update.status(), 400);
+    assert_eq!(
+        invalid_update.json::<Value>().await.unwrap()["error"],
+        "不支持的平台"
+    );
     for (path, domain) in [
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),

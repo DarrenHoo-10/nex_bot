@@ -29,11 +29,7 @@ fn list_connectors<'a>(
     })
 }
 
-fn list_tools<'a>(
-    _: &'a Workspace,
-    tx: &'a mut PgWrite,
-    c: ToolContext<'a>,
-) -> Pending<'a, Value> {
+fn list_tools<'a>(_: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
         let args = json!(c.operation.args);
         let id = text(&args["connectorId"], 100)?;
@@ -84,74 +80,31 @@ enum Plan {
     },
 }
 
-/// Determines whether a Feishu connector call originates from another group,
-/// public topic, WeCom, finance, external bot, or unresolvable lineage.
-/// Fails closed (`true`) whenever a trusted local or Feishu-owner source
-/// cannot be established so D19 blocks personal `as: "user"` authorization.
+// Stateful preparation has the task id, not the local ToolContext. Use the
+// same authoritative caller as the broker, including inherited channel facts.
 async fn feishu_other_group(tx: &mut PgWrite, task: &str) -> Result<bool> {
     use core_domain::domains::runtime::source::Source;
     let caller = match tx.tool_caller(task).await {
-        Ok(c) => c,
-        Err(
-            e @ (CoreError::Busy
-            | CoreError::Timeout
-            | CoreError::StaleFence
-            | CoreError::Internal),
-        ) => return Err(e),
-        Err(_) => return Ok(true),
+        Ok(caller) => caller,
+        Err(CoreError::Forbidden | CoreError::NotFound) => return Ok(true),
+        Err(error) => return Err(error),
     };
+    if caller.public {
+        return Ok(true);
+    }
     Ok(match caller.source {
+        Source::ChannelOwner => caller.channel != Some("feishu"),
         Source::OwnerChat
         | Source::PrivateTopic
         | Source::Job
         | Source::Routine
-        | Source::Delegated => false,
-        // Feishu P2P owner is checked inside D19 via feishu_origin(task);
-        // WeCom (even single chat) has no Feishu origin and must never borrow
-        // the owner's personal Feishu OAuth grant.
-        Source::ChannelOwner => {
-            tx.wecom_origin(task).await?.is_some() || tx.feishu_origin(task).await?.is_none()
-        }
+        | Source::Delegated => caller.channel.is_some(),
         Source::PublicTopic
         | Source::ChannelOther
         | Source::Group
         | Source::ExternalBot
         | Source::Finance
         | Source::Unknown => true,
-    })
-}
-
-async fn finance_audience(tx: &mut PgWrite, task: &str) -> Result<&'static str> {
-    use core_domain::domains::runtime::source::Source;
-    let caller = match tx.tool_caller(task).await {
-        Ok(c) => c,
-        Err(
-            e @ (CoreError::Busy
-            | CoreError::Timeout
-            | CoreError::StaleFence
-            | CoreError::Internal),
-        ) => return Err(e),
-        Err(_) => return Ok("public"),
-    };
-    Ok(match caller.source {
-        Source::Finance => {
-            if tx.finance_lineage_public(task).await? {
-                "public"
-            } else {
-                "private"
-            }
-        }
-        Source::OwnerChat
-        | Source::PrivateTopic
-        | Source::ChannelOwner
-        | Source::Job
-        | Source::Routine
-        | Source::Delegated => "private",
-        Source::PublicTopic
-        | Source::ChannelOther
-        | Source::Group
-        | Source::ExternalBot
-        | Source::Unknown => "public",
     })
 }
 
@@ -205,7 +158,8 @@ fn prepare_call<'a>(
             }
             if kind == "stock-finance" {
                 tx.task_scope(&task).await?;
-                let audience = finance_audience(tx, &task).await?;
+                let caller = tx.tool_caller(&task).await?;
+                let audience = if caller.public { "public" } else { "private" };
                 return Ok(Plan::Finance {
                     id,
                     version,
@@ -308,8 +262,7 @@ fn prepare_call<'a>(
                             }
                             let step = async {
                                 let mut tx = svc.store.write(&svc.job, &fence).await?;
-                                let answer =
-                                    tx.gmail_call(&c_svc, &task, &call_id, &args).await?;
+                                let answer = tx.gmail_call(&c_svc, &task, &call_id, &args).await?;
                                 tx.commit().await?;
                                 Ok::<_, CoreError>(answer)
                             }
@@ -505,8 +458,7 @@ mod tests {
             },
             finance::{
                 Assistant as FinanceAssistant, Identity as FinanceIdentity,
-                Managed as FinanceManaged, Reply as FinanceReply, Reports as FinanceReports,
-                Stock,
+                Managed as FinanceManaged, Reply as FinanceReply, Reports as FinanceReports, Stock,
             },
         },
         ports::Authorize,
@@ -569,12 +521,34 @@ mod tests {
         }
     }
     impl References<PgRead, PgWrite> for StubRefs {
-        fn visible<'a>(&'a self, _: &'a mut PgRead, _: &'a Record, _: Option<&'a str>) -> Pending<'a, bool> { Box::pin(async { Ok(false) }) }
-        fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a Record) -> Pending<'a, bool> { Box::pin(async { Ok(true) }) }
-        fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> { Box::pin(tx.cli_bytes()) }
-        fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, k: &'a str) -> Pending<'a, bool> { Box::pin(tx.cli_object(k)) }
-        fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<Tool>> { Box::pin(async { Ok(None) }) }
-        fn snapshot<'a>(&'a self, _: &'a mut PgRead, _: Option<&'a str>, _: &'a str) -> Pending<'a, Option<Snapshot>> { Box::pin(async { Ok(None) }) }
+        fn visible<'a>(
+            &'a self,
+            _: &'a mut PgRead,
+            _: &'a Record,
+            _: Option<&'a str>,
+        ) -> Pending<'a, bool> {
+            Box::pin(async { Ok(false) })
+        }
+        fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a Record) -> Pending<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
+            Box::pin(tx.cli_bytes())
+        }
+        fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, k: &'a str) -> Pending<'a, bool> {
+            Box::pin(tx.cli_object(k))
+        }
+        fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<Tool>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn snapshot<'a>(
+            &'a self,
+            _: &'a mut PgRead,
+            _: Option<&'a str>,
+            _: &'a str,
+        ) -> Pending<'a, Option<Snapshot>> {
+            Box::pin(async { Ok(None) })
+        }
     }
 
     struct StubConnRuntime;
@@ -589,24 +563,28 @@ mod tests {
         }
     }
     impl ConnectorRuntime<PgWrite, PgRead> for StubConnRuntime {
-        fn active<'a>(
-            &'a self,
-            _: &'a WorkspaceContext,
-            _: &'a str,
-            _: i64,
-        ) -> Pending<'a, bool> {
+        fn active<'a>(&'a self, _: &'a WorkspaceContext, _: &'a str, _: i64) -> Pending<'a, bool> {
             Box::pin(async { Ok(true) })
         }
         fn route<'a>(&'a self, _: &'a mut PgWrite, _: RouteChange<'a>) -> Pending<'a, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn deliver<'a>(&'a self, _: &'a mut PgWrite, _: Delivery<'a>) -> Pending<'a, Option<String>> {
+        fn deliver<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: Delivery<'a>,
+        ) -> Pending<'a, Option<String>> {
             Box::pin(async { Ok(None) })
         }
         fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'static str, _: &'a str) -> Pending<'a, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn finance_test<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, Value> {
+        fn finance_test<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: i64,
+        ) -> Pending<'a, Value> {
             Box::pin(async { Err(CoreError::MissingService) })
         }
     }
@@ -669,7 +647,13 @@ mod tests {
                 }
             })
         }
-        fn mcp<'a>(&'a self, _: &'a str, _: &'a str, _: McpCredentials<'a>, _: Vec<IpAddr>) -> Pending<'a, Value> {
+        fn mcp<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: McpCredentials<'a>,
+            _: Vec<IpAddr>,
+        ) -> Pending<'a, Value> {
             Box::pin(async { Ok(json!([])) })
         }
         fn mcp_call<'a>(&'a self, call: McpCall<'a>) -> Pending<'a, Value> {
@@ -698,7 +682,13 @@ mod tests {
 
     struct OkFinanceIdentity;
     impl FinanceIdentity for OkFinanceIdentity {
-        fn active<'a>(&'a self, _: Uuid, _: Option<&'a str>, _: &'a str, _: &'a str) -> FinanceReply<'a, ()> {
+        fn active<'a>(
+            &'a self,
+            _: Uuid,
+            _: Option<&'a str>,
+            _: &'a str,
+            _: &'a str,
+        ) -> FinanceReply<'a, ()> {
             Box::pin(async { Ok(()) })
         }
         fn revoke<'a>(&'a self, _: Uuid, _: &'a str) -> FinanceReply<'a, ()> {
@@ -710,10 +700,23 @@ mod tests {
         fn projection<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> FinanceReply<'a, Value> {
             Box::pin(async { Err(CoreError::MissingService) })
         }
-        fn summarize<'a>(&'a self, _: &'a str, _: &'a str, _: Value, _: i64) -> FinanceReply<'a, String> {
+        fn summarize<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Value,
+            _: i64,
+        ) -> FinanceReply<'a, String> {
             Box::pin(async { Err(CoreError::MissingService) })
         }
-        fn compact<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str, _: &'a str, _: &'a str) -> FinanceReply<'a, String> {
+        fn compact<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> FinanceReply<'a, String> {
             Box::pin(async { Err(CoreError::MissingService) })
         }
         fn invalidate<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> FinanceReply<'a, ()> {
@@ -722,7 +725,12 @@ mod tests {
     }
     struct NoFinanceReports;
     impl FinanceReports<PgWrite> for NoFinanceReports {
-        fn stage<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> FinanceReply<'a, ()> {
+        fn stage<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: &'a Value,
+        ) -> FinanceReply<'a, ()> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -1093,8 +1101,14 @@ mod tests {
             "image.generate",
             "attachment.read",
         ] {
-            assert!(sources(action).is_some(), "missing source matrix entry: {action}");
-            assert!(!Source::Unknown.allows(action), "{action} must deny Unknown");
+            assert!(
+                sources(action).is_some(),
+                "missing source matrix entry: {action}"
+            );
+            assert!(
+                !Source::Unknown.allows(action),
+                "{action} must deny Unknown"
+            );
         }
 
         isolated(|db: Database| async move {

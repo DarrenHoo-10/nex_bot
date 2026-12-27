@@ -747,6 +747,7 @@ mod tests {
         fn rule(&self, name: &str) -> Option<core_store::domains::runtime::bridge::ToolRule> {
             if name == "device.exec" {
                 Some(core_store::domains::runtime::bridge::ToolRule {
+                    remote: true,
                     scope: core_store::domains::runtime::bridge::ToolScope::Task,
                     gate: core_store::domains::runtime::bridge::ToolGate::Standard,
                 })

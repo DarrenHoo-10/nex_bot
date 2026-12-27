@@ -76,7 +76,8 @@ impl<M: Send> PgTx<M> {
             return Ok(false);
         };
         let (trace, ids) =
-            crate::domains::runtime::bridge::origin::lineage(self, &conv_id, task_id).await?;
+            crate::domains::runtime::bridge::origin::lineage(self, Some(&conv_id), task_id, true)
+                .await?;
         match session_id {
             "routine" => {
                 if trace != crate::domains::runtime::bridge::origin::Origin::Local {
@@ -212,7 +213,10 @@ impl<M: Send> PgTx<M> {
                 private_chat: bool,
             },
         }
-        let feishu = match self.feishu_authorize_tool(task_id, false, false, None).await {
+        let feishu = match self
+            .feishu_authorize_tool(task_id, false, false, None)
+            .await
+        {
             Ok(Some(origin)) if !origin["binding"].is_null() => FeishuFallback::Shared {
                 private_chat: origin["chat_type"] != "group",
                 scope: origin["binding"].clone(),
@@ -304,7 +308,9 @@ impl<M: Send> PgTx<M> {
         if is_finance {
             return Err(CoreError::Forbidden);
         }
-        let auth = self.authorize_task_owner(&task_id, &session_id, lock).await?;
+        let auth = self
+            .authorize_task_owner(&task_id, &session_id, lock)
+            .await?;
         Ok((
             Account {
                 owner: true,

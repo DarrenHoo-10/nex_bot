@@ -18,117 +18,256 @@ pub enum Source {
     Unknown,
 }
 use Source::*;
-const PRIVATE: &[Source] = &[OwnerChat, PrivateTopic];
-const LOCAL: &[Source] = &[OwnerChat, PrivateTopic, Job, Routine, Delegated];
-const PERSONAL: &[Source] = &[
-    OwnerChat,
-    PrivateTopic,
-    ChannelOwner,
-    Job,
-    Routine,
-    Delegated,
-];
-const CHAT: &[Source] = &[
-    OwnerChat,
-    PrivateTopic,
-    PublicTopic,
-    ChannelOwner,
-    ChannelOther,
-    Group,
-    Job,
-    Routine,
-    Delegated,
-    ExternalBot,
-];
-const ALL_KNOWN: &[Source] = &[
-    OwnerChat,
-    PrivateTopic,
-    PublicTopic,
-    ChannelOwner,
-    ChannelOther,
-    Group,
-    Job,
-    Routine,
-    Delegated,
-    ExternalBot,
-    Finance,
-];
-
-pub fn sources(action: &str) -> Option<&'static [Source]> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Permission {
+    Denied,
+    Allowed,
+    Scoped,
+}
+pub struct Rule {
+    allowed: &'static [Source],
+    scoped: &'static [Source],
+}
+// The catalog checks for a rule at startup. Scoped actions must also pass
+// their domain's audience, conversation, target or membership checks.
+pub fn sources(action: &str) -> Option<Rule> {
     Some(match action {
-        "tool.search" | "html.render" | "web.fetch" | "connector.list" | "connector.tools"
-        | "connector.call" => ALL_KNOWN,
-        "plan.propose" | "plan.update" | "ask.choice" | "ask.connect" => &[OwnerChat],
-        "user.avatar" | "device.phone" | "sticker.save" | "agent.create" | "agent.update"
-        | "job.split" | "job.keep" | "job.archive" | "job.restore" => PRIVATE,
-        "group.create" | "group.list" | "group.get" | "group.history" | "group.update"
-        | "group.delete" | "group.send" | "group.file" => {
-            &[OwnerChat, PrivateTopic, Group, Job, Routine, Delegated]
-        }
-        "job.start" => &[
-            OwnerChat,
-            PrivateTopic,
-            Job,
-            Routine,
-            Delegated,
-            ExternalBot,
-            ChannelOwner,
-        ],
-        "job.list" => LOCAL,
-        "job.message" | "job.stop" => &[
-            OwnerChat,
-            PrivateTopic,
-            Job,
-            Routine,
-            Delegated,
-            ExternalBot,
-        ],
-        "job.report" | "job.progress" => &[Job],
-        "todo.list"
-        | "todo.save"
-        | "todo.delete"
-        | "routine.list"
-        | "routine.save"
-        | "routine.toggle"
-        | "routine.run"
-        | "routine.delete"
-        | "skill.create"
-        | "skill.update"
-        | "skill.delete"
-        | "agent.feishuDelivery"
-        | "device.linux_command"
-        | "memory.access"
-        | "memory.core.update"
-        | "memory.topic"
-        | "secret.rename"
-        | "secret.delete" => PERSONAL,
-        "secret.request" | "secret.reveal" => LOCAL,
-        "device.exec" | "device.computer" | "device.wake" | "device.info" | "device.list"
-        | "device.read" | "device.inventory" | "agent.delegate"
-        | "cli.approve" | "secret.list" => PERSONAL,
-        "cli.status" | "cli.list" | "cli.read" | "cli.start" | "cli.send" | "cli.review"
-        | "cli.interrupt" => &[
-            OwnerChat,
-            PrivateTopic,
-            ChannelOwner,
-            Group,
-            Job,
-            Routine,
-            Delegated,
-        ],
-        "agent.directory" | "skill.list" | "skill.read" | "image.models" | "image.generate" => CHAT,
-        "attachment.read" | "memory.find" | "memory.open" | "memory.source" | "memory.save"
-        | "memory.write" | "memory.reflect" | "memory.delete" => &[
-            OwnerChat,
-            PrivateTopic,
-            PublicTopic,
-            ChannelOwner,
-            ChannelOther,
-            Job,
-            Routine,
-            Delegated,
-            ExternalBot,
-        ],
+        "user.avatar" => Rule {
+            allowed: &[OwnerChat, PrivateTopic, ExternalBot],
+            scoped: &[],
+        },
+        "group.create" | "group.list" | "group.get" | "group.update" | "group.delete" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                PublicTopic,
+                Group,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+            ],
+            scoped: &[],
+        },
+        "group.history" | "group.send" | "group.file" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                PublicTopic,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+            ],
+            scoped: &[Group],
+        },
+        "agent.feishuDelivery" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                PublicTopic,
+                ChannelOwner,
+                Group,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[],
+        },
+        "tool.search" | "todo.list" | "todo.save" | "todo.delete" | "secret.list"
+        | "secret.rename" | "secret.delete" | "agent.create" | "agent.update"
+        | "device.inventory" | "device.wake" | "device.info" | "device.list" | "device.read"
+        | "device.exec" | "device.computer" | "routine.list" | "routine.save"
+        | "routine.toggle" | "routine.delete" | "routine.run" | "image.models"
+        | "image.generate" | "html.render" | "web.fetch" | "connector.list" | "skill.list"
+        | "skill.read" | "skill.create" | "skill.update" | "skill.delete" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                PublicTopic,
+                ChannelOwner,
+                ChannelOther,
+                Group,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[],
+        },
+        "memory.find" | "memory.open" | "memory.source" | "memory.reflect"
+        | "memory.core.update" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                ChannelOwner,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[PublicTopic, ChannelOther],
+        },
+        "memory.save" | "memory.delete" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                Job,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[PublicTopic, ChannelOwner, ChannelOther, Routine],
+        },
+        "memory.access" | "memory.topic" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                ChannelOwner,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[],
+        },
+        "memory.write" | "job.message" | "job.stop" => Rule {
+            allowed: &[OwnerChat, PrivateTopic, Finance],
+            scoped: &[
+                PublicTopic,
+                ChannelOwner,
+                ChannelOther,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+            ],
+        },
+        "secret.request" | "secret.reveal" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                PublicTopic,
+                Group,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[],
+        },
+        "agent.directory" | "cli.start" | "cli.send" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                ChannelOwner,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[PublicTopic, ChannelOther, Group],
+        },
+        "agent.delegate" | "attachment.read" | "cli.approve" | "job.start" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                PublicTopic,
+                ChannelOwner,
+                ChannelOther,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[],
+        },
+        "device.linux_command" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                ChannelOwner,
+                Group,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[],
+        },
+        "device.phone" => Rule {
+            allowed: &[OwnerChat, PrivateTopic],
+            scoped: &[],
+        },
+        "sticker.save" => Rule {
+            allowed: &[OwnerChat, PrivateTopic, PublicTopic, ExternalBot, Finance],
+            scoped: &[],
+        },
+        "connector.tools" | "connector.call" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                ChannelOwner,
+                Group,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[PublicTopic, ChannelOther],
+        },
+        "cli.status" => Rule {
+            allowed: &[OwnerChat, ExternalBot],
+            scoped: &[PrivateTopic, PublicTopic, Group, Job, Delegated],
+        },
+        "cli.list" | "cli.read" | "cli.review" | "cli.interrupt" => Rule {
+            allowed: &[
+                OwnerChat,
+                PrivateTopic,
+                PublicTopic,
+                ChannelOwner,
+                ChannelOther,
+                Job,
+                Routine,
+                Delegated,
+                ExternalBot,
+                Finance,
+            ],
+            scoped: &[Group],
+        },
+        "job.split" | "job.keep" | "job.archive" | "job.restore" => Rule {
+            allowed: &[OwnerChat, PrivateTopic, Finance],
+            scoped: &[],
+        },
+        "job.list" => Rule {
+            allowed: &[OwnerChat, PrivateTopic, Finance],
+            scoped: &[
+                PublicTopic,
+                ChannelOwner,
+                ChannelOther,
+                Job,
+                Routine,
+                Delegated,
+            ],
+        },
+        "job.report" | "job.progress" => Rule {
+            allowed: &[Job],
+            scoped: &[],
+        },
+        "plan.propose" | "ask.choice" | "ask.connect" | "plan.update" => Rule {
+            allowed: &[OwnerChat, ExternalBot],
+            scoped: &[],
+        },
         _ => return None,
     })
 }
@@ -143,10 +282,17 @@ impl Source {
         }
     }
     pub fn owner(self) -> bool {
-        PRIVATE.contains(&self)
+        matches!(self, OwnerChat | PrivateTopic)
     }
     pub fn allows(self, action: &str) -> bool {
-        sources(action).is_some_and(|list| list.contains(&self))
+        self.permission(action) != Permission::Denied
+    }
+    pub fn permission(self, action: &str) -> Permission {
+        match sources(action) {
+            Some(rule) if rule.allowed.contains(&self) => Permission::Allowed,
+            Some(rule) if rule.scoped.contains(&self) => Permission::Scoped,
+            _ => Permission::Denied,
+        }
     }
     /// A child job may report its own progress, but cannot shed inherited
     /// channel/finance restrictions by changing its role to "job".
@@ -155,6 +301,26 @@ impl Source {
             return role == Origin::Job
                 && !matches!(self, Unknown | Finance | Group)
                 && Job.allows(action);
+        }
+        // Background work inherits channel restrictions, never the owner's
+        // management rights. The caller may still report its own progress.
+        if role != Origin::Owner
+            && matches!(
+                action,
+                "device.phone"
+                    | "sticker.save"
+                    | "user.avatar"
+                    | "ask.choice"
+                    | "ask.connect"
+                    | "plan.propose"
+                    | "plan.update"
+                    | "job.split"
+                    | "job.keep"
+                    | "job.archive"
+                    | "job.restore"
+            )
+        {
+            return false;
         }
         self.allows(action)
     }
@@ -192,8 +358,21 @@ mod tests {
             assert!(sources(name).is_some(), "{name}");
             for source in columns {
                 let cell = cells.next().unwrap();
-                assert!(matches!(cell, "0" | "1"));
-                assert_eq!(source.allows(name), cell == "1", "{name} {source:?}");
+                let expected = match cell {
+                    "1" => Permission::Allowed,
+                    "s" => Permission::Scoped,
+                    "0" => Permission::Denied,
+                    _ => panic!("bad permission {cell}"),
+                };
+                assert_eq!(source.permission(name), expected, "{name} {source:?}");
+                let role = match source {
+                    Job => Origin::Job,
+                    Group => Origin::Group,
+                    Routine => Origin::Routine,
+                    Delegated | Unknown => Origin::Delegated,
+                    _ => Origin::Owner,
+                };
+                assert_eq!(source.permits(role, name), cell != "0", "{name} {source:?}");
             }
             assert!(cells.next().is_none());
         }

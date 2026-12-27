@@ -1,8 +1,8 @@
 use super::*;
 use core_domain::domains::conversations::invalid;
 pub(super) const ENTRIES: &[Entry] = &[
-    local("ask.choice", Private, Direct, show),
-    local("ask.connect", Private, Direct, show),
+    local("ask.choice", Task, Direct, show),
+    local("ask.connect", Task, Direct, show),
 ];
 fn field(v: &Value, n: usize) -> Result<&str> {
     v.as_str()

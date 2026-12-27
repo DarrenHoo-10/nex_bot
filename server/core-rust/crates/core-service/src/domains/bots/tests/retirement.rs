@@ -276,6 +276,14 @@ impl<T> core_domain::domains::runtime::ToolRecheck<T> for FreshBridge {
 }
 #[allow(unused_variables)]
 impl core_domain::domains::runtime::Dependencies<PgWrite> for FreshBridge {
+    fn start_tool<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Operation,
+        _: &'a core_domain::access::EffectKey,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
     fn run_options<'a>(
         &'a self,
         _: &'a mut PgWrite,

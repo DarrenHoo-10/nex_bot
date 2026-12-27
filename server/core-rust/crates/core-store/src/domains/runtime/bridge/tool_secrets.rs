@@ -108,7 +108,7 @@ impl Workspace {
         let audit = Audit {
             actor: &actor,
             call: Some(&op.call_id),
-            channel: "app",
+            channel: tx.tool_caller(&op.task).await?.channel.unwrap_or("app"),
             sink: Some(sink),
         };
         let mut result = if sink == "exec" {
@@ -153,7 +153,7 @@ impl Workspace {
         let audit = Audit {
             actor: &actor,
             call: Some(&op.call_id),
-            channel: "app",
+            channel: tx.tool_caller(&op.task).await?.channel.unwrap_or("app"),
             sink: Some("fetch"),
         };
         let mut values = BTreeMap::new();

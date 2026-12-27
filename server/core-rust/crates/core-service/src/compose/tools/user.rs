@@ -1,7 +1,7 @@
 use super::*;
 use core_domain::domains::conversations::invalid;
 use core_store::domains::{attachments::Blob, bots::PreparedAvatar};
-pub(super) const ENTRIES: &[Entry] = &[local("user.avatar", Private, ToolGate::Standard, run)];
+pub(super) const ENTRIES: &[Entry] = &[local("user.avatar", Task, ToolGate::Standard, run)];
 fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
         let args = json!(c.operation.args);

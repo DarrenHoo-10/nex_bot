@@ -24,11 +24,15 @@ pub enum ToolGate {
 }
 #[derive(Clone, Copy)]
 pub struct ToolRule {
+    pub remote: bool,
     pub scope: ToolScope,
     pub gate: ToolGate,
 }
 pub struct ToolContext<'a> {
     pub operation: &'a Operation,
+    pub source: Source,
+    pub public: bool,
+    pub channel: Option<&'static str>,
     pub bot: String,
     pub conversation: String,
     pub session: String,
@@ -59,9 +63,19 @@ struct Subject {
     version: i64,
     standard: bool,
     mode_version: i64,
+    channel: Option<&'static str>,
+    public: bool,
     grants: Grants,
 }
 impl Subject {
+    fn secret_channel(&self) -> Option<&'static str> {
+        match self.grants.source {
+            Source::ChannelOwner => self.channel,
+            Source::Job | Source::Routine | Source::Delegated => Some("app"),
+            Source::OwnerChat | Source::PrivateTopic if self.private => Some("app"),
+            _ => None,
+        }
+    }
     fn permits(&self, scope: ToolScope) -> bool {
         match scope {
             ToolScope::Task => true,
@@ -95,39 +109,45 @@ fn target(action: &str, args: &Value, bot: &str) -> (&'static str, String) {
     };
     (kind, target.into())
 }
+fn needs_local_grant(kind: &str, action: &str) -> bool {
+    kind == "device" && !action.starts_with("cli.") && action != "device.wake"
+}
 impl Workspace {
     pub(super) async fn tool_grants<M: Send>(
         &self,
         tx: &mut PgTx<M>,
         bot: &str,
-        task: Option<&str>,
-        origin: Origin,
-        source: Source,
+        task: Option<(&str, &Caller)>,
     ) -> Result<Grants> {
-        let row:Option<(Value,)>=get!(tx,"SELECT p.policy_json::jsonb FROM app.bot_policies p JOIN app.bots b ON (b.wid,b.id)=(p.wid,p.bot_id)
+        // Legacy policyTools grants the catalog to every active local bot.
+        // A stored tools list predates later universal capabilities.
+        let active:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.bot_policies p JOIN app.bots b ON (b.wid,b.id,b.workspace_id,b.owner_user_id)=(p.wid,p.bot_id,p.workspace_id,p.owner_user_id)
           WHERE p.wid=app.current_wid() AND p.bot_id=$1 AND b.status='active' AND p.owner_user_id='local-owner' AND p.workspace_id='personal'
-          AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(p.wid,p.bot_id))",bot);
+          AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(p.wid,p.bot_id)))",bot);
         let mut allowed = vec![];
-        if let Some((policy,)) = row
-            && task.is_some()
+        let mut phone = false;
+        let mut avatar = false;
+        let (source, origin) = task.map_or((Source::Unknown, Origin::Delegated), |(_, c)| {
+            (c.source, c.role)
+        });
+        if let Some((task, caller)) = task
+            && active
         {
-            let names = policy["tools"].as_array();
             for name in catalog::actions()? {
-                if source.permits(origin, name)
-                    && self.tools.rule(name).is_some()
-                    && (policy["inheritDefaults"] == true
-                        || names.is_some_and(|a| a.iter().any(|v| v == name)))
-                {
+                if caller.permits(name) && self.tools.rule(name).is_some() {
                     allowed.push(name.to_string())
                 }
+            }
+            if caller.permits("user.avatar") && !caller.public {
+                (phone, avatar) = client_input(tx, task).await?;
             }
         }
         Ok(Grants {
             source,
             allowed,
             origin,
-            phone: false,
-            avatar: origin == Origin::Owner,
+            phone,
+            avatar,
         })
     }
     async fn subject<M: Send>(&self, tx: &mut PgTx<M>, task: &str) -> Result<Subject> {
@@ -147,10 +167,7 @@ impl Workspace {
         let owner = caller.source.owner();
         let private =
             owner && !session.is_empty() && tx.projected_version(&session).await?.is_some();
-        let mut grants = self
-            .tool_grants(tx, &bot, Some(task), caller.role, caller.source)
-            .await?;
-        grants.avatar = private;
+        let grants = self.tool_grants(tx, &bot, Some((task, &caller))).await?;
         Ok(Subject {
             bot,
             conversation,
@@ -159,7 +176,9 @@ impl Workspace {
             private,
             version,
             mode_version: mode_version.unwrap_or(0),
-            standard: mode.as_deref() != Some("full"),
+            channel: caller.channel,
+            public: caller.public,
+            standard: mode.as_deref() == Some("standard"),
             grants,
         })
     }
@@ -182,18 +201,18 @@ impl Workspace {
         let rule = self.tools.rule(action);
         let mut gate = Gate::Reject;
         let mut local_version = None;
-        let mut connector_version = None;
         let mut pins = json!({});
         let mut mismatch = false;
         let mut approval = false;
         let mut remembered = None;
         let mut plan = None;
         if let Some(rule) = rule
-            && s.grants.source.permits(s.grants.origin, action)
+            && s.grants.permits(action)?
+            && valid_metadata(&args, s.public)
         {
             if let ToolGate::Missing(owner) = rule.gate {
                 gate = Gate::Unavailable(owner)
-            } else if s.permits(rule.scope) && s.grants.permits(action)? {
+            } else if s.permits(rule.scope) {
                 let valid = match self.pins(tx, &args).await {
                     Ok(v) => {
                         pins = v;
@@ -218,19 +237,10 @@ impl Workspace {
                         mismatch |= !origins.is_empty() && !origins.contains(&origin);
                     }
                 }
-                let device =
-                    kind == "device" && !action.starts_with("cli.") && action != "device.wake";
+                let device = needs_local_grant(kind, action);
                 if device {
                     local_version = local_grant(tx, &id).await?;
                 }
-                if action == "connector.call" {
-                    connector_version = tx
-                        .assistant_connector(&id)
-                        .await
-                        .ok()
-                        .and_then(|r| r["version"].as_i64());
-                }
-                let resource_version = local_version.or(connector_version).unwrap_or(0);
                 let group = tx
                     .check_group_tool(&self.bridge(), task, action, &args)
                     .await;
@@ -248,9 +258,7 @@ impl Workspace {
                 if permitted
                     && valid
                     && valid_plan(action, &args)
-                    && (action != "connector.call"
-                        || core_domain::domains::connectors::validate_call_risk(&args).is_ok())
-                    && (!has_refs || s.private)
+                    && (!has_refs || s.secret_channel().is_some())
                     && (!device || local_version.is_some())
                 {
                     approval = mismatch
@@ -265,7 +273,7 @@ impl Workspace {
                         && rule.gate == ToolGate::Standard
                         && catalog::missing(action, &intent.arguments)?.is_none()
                     {
-                        let facts = approval_facts(&s, action, &args, "", resource_version);
+                        let facts = approval_facts(&s, action, &args, "", local_version);
                         remembered = tx.approval_rule(&facts).await?;
                     }
                     gate = if approval && remembered.is_none() {
@@ -281,14 +289,13 @@ impl Workspace {
         } else {
             None
         };
-        let resource_version = local_version.or(connector_version).unwrap_or(0);
         Ok(Authorization {
             target_kind: kind.into(),
             target_id: id,
             policy_version: s.version.to_string(),
-            facts: json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":resource_version,"localVersion":local_version,"requireApproval":approval,
+            facts: json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":local_version.unwrap_or(0),"localVersion":local_version,"requireApproval":approval,
               "coveredByPlan":plan,"vaultVersions":pins,"secretOriginMismatch":mismatch,
-              "rule":remembered,"private":s.private,"rememberDisabled":matches!(action,"plan.propose"|"user.avatar")}),
+              "rule":remembered,"private":s.private,"channel":s.channel,"public":s.public,"rememberDisabled":mismatch || matches!(action,"plan.propose"|"user.avatar"|"memory.access")}),
             grants: s.grants,
             gate,
         })
@@ -297,7 +304,7 @@ impl Workspace {
         &self,
         tx: &mut PgTx<M>,
         op: &Operation,
-    ) -> Result<(Subject, Value)> {
+    ) -> Result<(Subject, Value, Policy)> {
         let row:Option<(String,String,String,Value,Value)>=get!(tx,
           "SELECT bot_id,conversation_id,canonical_envelope,arguments_json::jsonb,authorization_snapshot_json::jsonb FROM app.tool_calls
            WHERE wid=app.current_wid() AND id=$1 AND task_id=$2 AND version=$3 AND retention_stage=0 AND tool_name=$4 AND target_id=$5
@@ -309,25 +316,17 @@ impl Workspace {
         let expected = canonical(
             &json!({"version":1,"callId":op.call_id,"botId":s.bot,"taskId":op.task,"capability":op.action,"targetId":op.target,"arguments":args}),
         );
-        if op.action == "connector.call" {
-            let live_ver = tx
-                .assistant_connector(&op.target)
-                .await
-                .ok()
-                .and_then(|r| r["version"].as_i64());
-            let snap_ver = snapshot["resourceVersion"].as_i64().unwrap_or(0);
-            if snap_ver > 0 && live_ver != Some(snap_ver) {
-                return Err(CoreError::Forbidden);
-            }
-        }
         if expected != env
             || hash(&env) != op.hash
             || bot != s.bot
             || conv != s.conversation
             || args != json!(op.args)
             || args["action"] != op.action
+            || !valid_metadata(&args, s.public)
             || (op.action == "user.avatar"
                 && snapshot["avatarVersion"] != avatar_version(tx).await?)
+            || snapshot["channel"] != json!(s.channel)
+            || snapshot["public"].as_bool().unwrap_or(false) != s.public
             || snapshot["policyVersion"] != s.version
             || snapshot["modeVersion"] != s.mode_version
             || !s.permits(rule.scope)
@@ -345,7 +344,7 @@ impl Workspace {
             return Err(CoreError::Forbidden);
         }
         if snapshot["vaultVersions"] != json!({}) {
-            if !s.private {
+            if s.secret_channel().is_none() {
                 return Err(CoreError::Forbidden);
             }
             match self.pins(tx, &args).await {
@@ -359,14 +358,40 @@ impl Workspace {
                 _ => return Err(CoreError::Forbidden),
             }
         }
-        Ok((s, snapshot))
+        // Proposal, remembered rule and dispatch must refer to the same live grant.
+        // A missing device pin must never fall back to a version-zero rule.
+        let local_snapshot = snapshot["localVersion"].as_i64();
+        let (kind, _) = target(&op.action, &args, &s.bot);
+        let local_active = if needs_local_grant(kind, &op.action) {
+            Some(
+                local_grant(tx, &op.target)
+                    .await?
+                    .ok_or(CoreError::Forbidden)?,
+            )
+        } else {
+            None
+        };
+        let resource_version = local_active.unwrap_or(0);
+        if local_snapshot != local_active || snapshot["resourceVersion"] != resource_version {
+            return Err(CoreError::Forbidden);
+        }
+        let policy = Policy {
+            bot_version: s.version,
+            resource_version,
+            local_active,
+            local_snapshot,
+            remember_disabled: snapshot["rememberDisabled"] == true,
+            mismatch: snapshot["secretOriginMismatch"] == true,
+            phone_allowed: s.private && s.grants.phone,
+        };
+        Ok((s, snapshot, policy))
     }
     pub(super) async fn verify_tool<M: Send>(
         &self,
         tx: &mut PgTx<M>,
         op: &Operation,
     ) -> Result<Policy> {
-        let (s, snapshot) = self.inspect_tool(tx, op).await?;
+        let (s, snapshot, policy) = self.inspect_tool(tx, op).await?;
         let live:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON (t.wid,t.id)=(c.wid,c.task_id)
             JOIN app.run_lease l ON (l.wid,l.task_id,l.generation)=(t.wid,t.id,t.run_generation)
             WHERE c.id=$1 AND (c.status='ready' OR (c.status='executing' AND c.delivery_run=l.run_id))
@@ -374,39 +399,99 @@ impl Workspace {
         if !live {
             return Err(CoreError::Forbidden);
         }
-        let resource_version = snapshot["resourceVersion"].as_i64().unwrap_or(0);
         if snapshot["requireApproval"] == true {
             if let Some(id) = snapshot["rule"].as_str() {
-                if tx
-                    .approval_rule_preview(&approval_facts(
-                        &s,
-                        &op.action,
-                        &json!(op.args),
-                        &op.hash,
-                        resource_version,
-                    ))
-                    .await?
-                    .as_deref()
-                    != Some(id)
+                if policy.mismatch
+                    || policy.remember_disabled
+                    || tx
+                        .approval_rule_preview(&approval_facts(
+                            &s,
+                            &op.action,
+                            &json!(op.args),
+                            &op.hash,
+                            policy.local_active,
+                        ))
+                        .await?
+                        .as_deref()
+                        != Some(id)
                 {
                     return Err(CoreError::Forbidden);
                 }
             } else {
-                let approved:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.approvals WHERE tool_call_id=$1 AND argument_hash=$2 AND bot_policy_version=$3
-                   AND ((status='approved' AND expires_at>$4) OR (status='consumed' AND EXISTS(SELECT FROM app.tool_calls WHERE id=$1 AND status='executing'))))",&op.call_id,&op.hash,s.version,now());
+                // Only the same effect may reuse approval, and only after a
+                // definite NotExecuted returned a read-only call to ready.
+                let retryable = self.tools.rule(&op.action).is_some_and(|rule| rule.remote)
+                    && effects::retryable_read(op);
+                let approved:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.approvals a
+                    JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id)
+                    JOIN app.outbox o ON (o.wid,o.effect_key)=(c.wid,c.effect_key) AND o.payload_ref=c.id AND o.kind=$6
+                    WHERE a.wid=app.current_wid() AND a.tool_call_id=$1 AND a.argument_hash=$2 AND a.bot_policy_version=$3
+                    AND ((a.status='approved' AND a.expires_at>$4 AND c.status='ready' AND o.state='claimed' AND o.attempts=0)
+                      OR (a.status='consumed' AND a.effect_key=c.effect_key AND
+                        ((c.status='executing' AND o.state='sending') OR
+                         ($5 AND c.status='ready' AND o.state='claimed' AND o.attempts>0)))))",
+                    &op.call_id,&op.hash,s.version,now(),retryable,TOOLS);
                 if !approved {
                     return Err(CoreError::Forbidden);
                 }
             }
         }
-        self.bound_policy(tx, op, false).await
+        Ok(policy)
     }
+    pub(super) async fn start_approved_tool(
+        &self,
+        tx: &mut PgWrite,
+        op: &Operation,
+        key: &EffectKey,
+    ) -> Result<()> {
+        let (s, snapshot, policy) = self.inspect_tool(tx, op).await?;
+        if snapshot["requireApproval"] != true || !snapshot["rule"].is_null() {
+            return Ok(());
+        }
+        let rule = self.tools.rule(&op.action).ok_or(CoreError::Forbidden)?;
+        // The same transaction already verified the approval under lock_workflow.
+        // Only a proven read retry may arrive here after the first sending attempt.
+        let (device, retry): (bool, bool) = get!(
+            tx,
+            "SELECT c.target_kind='device',o.attempts>1
+            FROM app.tool_calls c JOIN app.outbox o ON (c.wid,c.effect_key)=(o.wid,o.effect_key)
+            WHERE c.wid=app.current_wid() AND c.id=$1 AND o.effect_key=$2 AND o.kind=$3
+              AND c.status='executing' AND o.state='sending' AND o.payload_ref=c.id",
+            &op.call_id,
+            key.as_str(),
+            TOOLS
+        )
+        .ok_or(CoreError::Forbidden)?;
+        if retry {
+            if !rule.remote || !effects::retryable_read(op) {
+                return Err(CoreError::Forbidden);
+            }
+            return self.verify_tool(tx, op).await.map(|_| ());
+        }
+        let mut facts = approval_facts(
+            &s,
+            &op.action,
+            &json!(op.args),
+            &op.hash,
+            policy.local_active,
+        );
+        facts.device = device;
+        let effect = (rule.remote || device).then(|| Effect {
+            wid: tx.context().wid(),
+            key: key.clone(),
+            kind: TOOLS.into(),
+            payload_ref: op.call_id.clone(),
+            due_ms: now(),
+        });
+        tx.consume_approval(&op.call_id, &facts, effect).await
+    }
+
     pub(super) async fn local_tool(
         &self,
         tx: &mut PgWrite,
         op: &Operation,
     ) -> Result<Option<ToolResult>> {
-        let (s, snapshot) = self.inspect_tool(tx, op).await?;
+        let (s, _, _) = self.inspect_tool(tx, op).await?;
         let args = json!(op.args);
         match tx
             .check_group_tool(&self.bridge(), &op.task, &op.action, &args)
@@ -417,21 +502,15 @@ impl Workspace {
                 return Err(CoreError::Forbidden);
             }
         }
-        if snapshot["requireApproval"] == true && snapshot["rule"].is_null() {
-            let resource_version = snapshot["resourceVersion"].as_i64().unwrap_or(0);
-            tx.consume_approval(
-                &op.call_id,
-                &approval_facts(&s, &op.action, &args, &op.hash, resource_version),
-                None,
-            )
-            .await?;
-        }
         self.tools
             .local(
                 self,
                 tx,
                 ToolContext {
                     operation: op,
+                    source: s.grants.source,
+                    public: s.public,
+                    channel: s.channel,
                     bot: s.bot,
                     conversation: s.conversation,
                     session: s.session,
@@ -446,7 +525,7 @@ fn approval_facts(
     tool: &str,
     args: &Value,
     hash: &str,
-    resource: i64,
+    local: Option<i64>,
 ) -> approvals::Call {
     approvals::Call {
         bot: s.bot.clone(),
@@ -454,14 +533,42 @@ fn approval_facts(
         args: args.clone(),
         argument_hash: hash.into(),
         policy: s.version,
-        resource,
+        resource: local.unwrap_or(0),
         live: true,
-        device: false,
-        local_snapshot: None,
-        local_active: None,
+        device: local.is_some(),
+        local_snapshot: local,
+        local_active: local,
         mismatch: false,
-        remember_disabled: matches!(tool, "plan.propose" | "user.avatar"),
+        remember_disabled: matches!(tool, "plan.propose" | "user.avatar" | "memory.access"),
     }
+}
+
+// The latest accepted input can be a system notification or come from a
+// different client. Both sessions must still be signed-in owner clients.
+async fn client_input<M: Send>(tx: &mut PgTx<M>, task: &str) -> Result<(bool, bool)> {
+    Ok(get!(
+        tx,
+        "WITH input AS (
+           SELECT t.wid,t.authorized_session_id AS auth,i.sender_session_id AS sender,i.content_json::jsonb AS body
+           FROM app.tasks t JOIN app.conversation_inputs i
+             ON (i.wid,i.task_id,i.bot_id,i.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id)
+           WHERE t.wid=app.current_wid() AND t.id=$1 AND i.status='accepted'
+           ORDER BY i.input_seq DESC LIMIT 1)
+         SELECT count(*) FILTER (WHERE client)=2, count(*) FILTER (WHERE client OR local_session)=2
+         FROM input i CROSS JOIN LATERAL unnest(ARRAY[i.auth,i.sender]) AS required(id)
+         CROSS JOIN LATERAL (SELECT required.id='external-bot' AS local_session, EXISTS(
+           SELECT FROM app.user_sessions s
+           JOIN app.client_sessions c ON (c.wid,c.session_id)=(s.wid,s.id)
+           JOIN app.memberships m ON (m.wid,m.workspace_id,m.user_id)=(s.wid,s.workspace_id,s.user_id)
+           JOIN app.users u ON (u.wid,u.id)=(s.wid,s.user_id)
+           WHERE s.wid=i.wid AND s.id=required.id AND s.workspace_id='personal' AND s.user_id='local-owner'
+             AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>$2
+             AND u.status='active' AND m.status='active' AND btrim(c.name)<>''
+             AND NOT EXISTS(SELECT FROM app.stock_finance_sessions f WHERE (f.wid,f.session_id)=(s.wid,s.id))
+         ) AS client) state WHERE i.body->>'role' IS DISTINCT FROM 'system'",
+        task,
+        now()
+    ).unwrap_or_default())
 }
 
 async fn local_grant<M: Send>(tx: &mut PgTx<M>, device: &str) -> Result<Option<i64>> {
@@ -478,31 +585,11 @@ impl Workspace {
         remember: bool,
     ) -> Pending<'a, Policy> {
         Box::pin(async move {
-            let (s, f) = self.inspect_tool(tx, op).await?;
-            let local_snapshot = f["localVersion"]
-                .as_i64()
-                .or_else(|| f["localPolicyVersion"].as_i64());
-            let local_active = if local_snapshot.is_some() {
-                local_grant(tx, &op.target).await?
-            } else {
-                None
-            };
-            if local_snapshot != local_active {
+            let (_, _, policy) = self.inspect_tool(tx, op).await?;
+            if remember && policy.remember_disabled {
                 return Err(CoreError::Forbidden);
             }
-            let remember_disabled = f["rememberDisabled"] == true;
-            if remember && remember_disabled {
-                return Err(CoreError::Forbidden);
-            }
-            Ok(Policy {
-                bot_version: s.version,
-                resource_version: f["resourceVersion"].as_i64().ok_or(CoreError::Forbidden)?,
-                local_active,
-                local_snapshot,
-                remember_disabled,
-                mismatch: f["secretOriginMismatch"] == true,
-                phone_allowed: s.private,
-            })
+            Ok(policy)
         })
     }
 }
@@ -567,6 +654,22 @@ impl PgWrite {
     }
 }
 
+fn valid_metadata(args: &Value, public: bool) -> bool {
+    (args["action"] != "memory.delete" || args.get("purge").is_none_or(Value::is_boolean))
+        && args
+            .get("risk")
+            .is_none_or(|risk| matches!(risk.as_str(), Some("standard" | "dangerous")))
+        && args.get("riskReason").is_none_or(|reason| {
+            reason
+                .as_str()
+                .is_some_and(|s| s.encode_utf16().count() <= 500)
+        })
+        && !(public
+            && matches!(args["action"].as_str(), Some("cli.start" | "cli.send"))
+            && args.get("team").is_some_and(|v| !v.is_null() && v != false))
+        && !(public && args["action"] == "memory.core.update" && args["scope"] == "workspace")
+}
+
 fn valid_plan(action: &str, args: &Value) -> bool {
     let proposal = action == "plan.propose";
     if !proposal && action != "plan.update" {
@@ -625,4 +728,47 @@ async fn avatar_version<M: Send>(tx: &mut PgTx<M>) -> Result<i64> {
         tx,
         "SELECT coalesce((SELECT version FROM app.user_preferences WHERE wid=app.current_wid() AND key='user.avatar'),0)"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_and_ordinary_deletion_do_not_share_approval_rules() {
+        assert!(approvals::rememberable("memory.access", false).is_err());
+        let mut args = json!({"action":"memory.delete","ref":"memory:doc"});
+        assert_eq!(approvals::scope(&args).unwrap().action, "memory.delete");
+        args["purge"] = json!(true);
+        assert_eq!(approvals::scope(&args).unwrap().action, "memory.forget");
+        assert!(!covered("memory.delete"));
+        assert!(!covered("memory.forget"));
+        args["purge"] = json!("true");
+        assert!(!valid_metadata(&args, false));
+    }
+
+    #[test]
+    fn public_team_and_workspace_updates_are_not_authorized_by_the_action_alone() {
+        for action in ["cli.start", "cli.send"] {
+            assert!(!valid_metadata(&json!({"action":action,"team":true}), true));
+            assert!(valid_metadata(&json!({"action":action}), true));
+        }
+        assert!(!valid_metadata(
+            &json!({"action":"memory.core.update","scope":"workspace"}),
+            true
+        ));
+        assert!(valid_metadata(
+            &json!({"action":"memory.core.update","scope":"bot"}),
+            true
+        ));
+        assert!(!valid_metadata(&json!({"risk":"high"}), false));
+        assert!(!valid_metadata(
+            &json!({"riskReason":"a".repeat(501)}),
+            false
+        ));
+        assert!(valid_metadata(
+            &json!({"risk":"dangerous","riskReason":"required"}),
+            false
+        ));
+    }
 }

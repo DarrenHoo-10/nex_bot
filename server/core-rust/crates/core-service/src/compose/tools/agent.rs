@@ -3,8 +3,8 @@ pub(super) const ENTRIES: &[Entry] = &[
     local("agent.feishuDelivery", Task, Direct, run),
     local("agent.directory", Task, Direct, run),
     local("agent.delegate", Task, Direct, run),
-    local("agent.create", ToolScope::Owner, Direct, run),
-    local("agent.update", ToolScope::Owner, Direct, run),
+    local("agent.create", Task, Direct, run),
+    local("agent.update", Task, Direct, run),
 ];
 fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
@@ -14,7 +14,9 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
             "agent.directory" => tx.peer_directory(&c.bot).await,
             "agent.delegate" => w.delegate_peer(tx, &c, &args).await,
             "agent.feishuDelivery" => {
-                tx.feishu_delivery_tool(&op.task, false, &op.call_id, &args)
+                use core_domain::domains::runtime::source::Source;
+                let other_group = c.source == Source::ChannelOther;
+                tx.feishu_delivery_tool(&op.task, other_group, &op.call_id, &args)
                     .await
             }
             _ => w.peer_tool(tx, &c, &args).await,

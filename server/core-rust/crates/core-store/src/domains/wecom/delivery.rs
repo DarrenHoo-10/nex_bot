@@ -23,36 +23,16 @@ pub enum Outcome {
     NotSent,
     Unknown,
 }
-const ORIGIN: &str = "SELECT to_jsonb(o)-'wid' FROM app.personal_wecom_task_origins o WHERE o.wid=$1 AND o.task_id=$2";
+const ORIGIN: &str = "SELECT to_jsonb(o)-'wid' FROM app.personal_wecom_task_origins o WHERE o.wid=$1 AND o.task_id=ANY($2) ORDER BY array_position($2,o.task_id) LIMIT 1";
 const APPROVAL: &str = "SELECT jsonb_build_object('id',a.id,'status',a.status,'expires',a.expires_at,'argument_hash',a.argument_hash,'task_id',t.task_id,'tool_name',t.tool_name,'arguments_json',t.arguments_json,'policy',t.authorization_snapshot_json) FROM app.approvals a JOIN app.tool_calls t ON t.wid=a.wid AND t.id=a.tool_call_id WHERE a.wid=$1 AND a.id=$2 AND NOT EXISTS
     (SELECT FROM app.approval_reviews r WHERE r.wid=a.wid AND r.request_id=a.id AND r.source='NexBot' AND r.deadline>$3)";
 impl<M: Send> PgTx<M> {
     pub async fn wecom_origin(&mut self, task: &str) -> Result<Option<Value>> {
-        let mut pending = std::collections::VecDeque::from([task.to_string()]);
-        let mut seen = std::collections::HashSet::new();
-        while let Some(current) = pending.pop_front() {
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            if let Some(source) = one!(self, ORIGIN, &current) {
-                return Ok(Some(source));
-            }
-            if let Some(list) = one!(
-                self,
-                "SELECT jsonb_build_array(m.parent_task_id,m.root_task_id,(SELECT j.origin_task_id FROM app.agent_jobs j WHERE j.wid=t.wid AND j.conversation_id=t.conversation_id LIMIT 1)) FROM app.tasks t LEFT JOIN app.a2a_messages m ON m.wid=t.wid AND m.child_task_id=t.id WHERE t.wid=$1 AND t.id=$2",
-                &current
-            ) {
-                for v in list
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    pending.push_back(v.into())
-                }
-            }
-        }
-        Ok(None)
+        let ids = crate::domains::runtime::bridge::channel_tasks(self, task, true).await?;
+        self.wecom_lineage_origin(&ids).await
+    }
+    pub(crate) async fn wecom_lineage_origin(&mut self, ids: &[String]) -> Result<Option<Value>> {
+        Ok(one!(self, ORIGIN, ids))
     }
     pub async fn wecom_visible(&mut self, task: &str) -> Result<bool> {
         Ok(one!(self,"SELECT to_jsonb(t.id) FROM app.tasks t JOIN app.conversations c ON c.wid=t.wid AND c.id=t.conversation_id WHERE t.wid=$1 AND t.id=$2 AND c.status<>'deleted' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)",task).is_some())
@@ -61,6 +41,9 @@ impl<M: Send> PgTx<M> {
         let Some(o) = self.wecom_origin(task).await? else {
             return Ok(None);
         };
+        Ok(Some(self.check_wecom_origin(task, &o).await?))
+    }
+    pub(crate) async fn check_wecom_origin(&mut self, task: &str, o: &Value) -> Result<bool> {
         let app = one!(
             self,
             &format!(
@@ -71,11 +54,9 @@ impl<M: Send> PgTx<M> {
             o["bot_id"].as_str(),
             o["sender_userid"].as_str()
         );
-        Ok(Some(
-            app.is_some()
-                && self.wecom_visible(task).await?
-                && self.wecom_visible(s(&o["task_id"])).await?,
-        ))
+        Ok(app.is_some()
+            && self.wecom_visible(task).await?
+            && self.wecom_visible(s(&o["task_id"])).await?)
     }
     pub async fn wecom_reply(&mut self, task: &str, seq: i64) -> Result<String> {
         Ok(one!(self,"SELECT to_jsonb(coalesce(req_id,'')) FROM app.personal_wecom_messages WHERE wid=$1 AND task_id=$2 AND state='completed' AND input_seq<$3 ORDER BY input_seq DESC LIMIT 1",task,seq).and_then(|v|v.as_str().map(String::from)).unwrap_or_default())

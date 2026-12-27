@@ -1988,13 +1988,19 @@ async fn job_reports_follow_origin_and_masked_delegated_approval_is_app_only() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot','fixture');
+        db.seed(&store,&ctx,&f,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'other','fixture','active');
+ INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot','fixture'),(app.current_wid(),'other','fixture');
  INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
     (app.current_wid(),'source-topic','bot','fixture','open'),
+    (app.current_wid(),'child','other','fixture','open'),
     (app.current_wid(),'background','bot','fixture','open');
  INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES
     (app.current_wid(),'origin','bot','fixture','source-topic','running',1,100),
+    (app.current_wid(),'delegated','other','fixture','child','running',1,100),
     (app.current_wid(),'job-task','bot','fixture','background','running',1,100);
+ INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES
+    (app.current_wid(),'origin','bot','owner','owner-task:origin'),
+    (app.current_wid(),'job-task','bot','job','job:job-task');
  INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at) VALUES(app.current_wid(),'job','bot','background','origin','label','{}','job-key',1);
  INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,task_id,state,conversation_id) VALUES(app.current_wid(),'a','c','m','p2p','alice',1,'origin','routed','source-topic');
  INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)

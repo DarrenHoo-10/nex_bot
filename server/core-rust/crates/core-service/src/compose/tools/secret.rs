@@ -232,7 +232,14 @@ mod tests {
     fn test_workspace(root: &[u8; 32]) -> Workspace {
         struct NoBots;
         impl core_domain::domains::bots::AttachmentStatus<PgWrite> for NoBots {
-            fn attachment_status<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, core_domain::domains::bots::AttachmentState> { Box::pin(async { Err(CoreError::MissingService) }) }
+            fn attachment_status<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pending<'a, core_domain::domains::bots::AttachmentState> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
         }
         impl core_domain::domains::bots::Links<PgWrite> for NoBots {
             fn authorize<'a>(
@@ -351,6 +358,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &req_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -378,6 +388,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::ChannelOther,
+public: true,
+channel: Some("feishu"),
                         operation: &ext_op,
                         bot: "b1".into(),
                         conversation: "c-ext".into(),
@@ -414,6 +427,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &reveal_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -433,6 +449,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &list_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -456,6 +475,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &rename_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -479,6 +501,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &del_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -505,7 +530,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secret_request_and_reveal_are_idempotent_by_tool_call_id_and_block_group_and_finance() {
+    async fn secret_request_and_reveal_are_idempotent_by_tool_call_id_and_block_group_and_finance()
+    {
         isolated(|db: Database| async move {
             let store = db.store().await;
             let job = job_ctx(db.wid).await;
@@ -573,6 +599,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &req_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -588,6 +617,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &req_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -628,6 +660,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &diff_scene,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -644,6 +679,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &diff_fields,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -660,6 +698,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &req_op,
                         bot: "b2".into(),
                         conversation: "c-priv".into(),
@@ -676,6 +717,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &req_op,
                         bot: "b1".into(),
                         conversation: "c-priv-2".into(),
@@ -713,6 +757,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &wrong_kind,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -746,6 +793,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &req_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -775,6 +825,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &upd_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -800,6 +853,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &upd_bad_ver,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -826,6 +882,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &upd_bad_item,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -851,6 +910,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &rev_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -866,6 +928,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &rev_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -896,6 +961,9 @@ mod tests {
                     &ws,
                     &mut tx,
                     ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                         operation: &rev_op,
                         bot: "b1".into(),
                         conversation: "c-priv".into(),
@@ -926,6 +994,9 @@ mod tests {
                         &ws,
                         &mut tx,
                         ToolContext {
+source: if tid=="t-group" { core_domain::domains::runtime::source::Source::Group } else { core_domain::domains::runtime::source::Source::Finance },
+public: tid == "t-group",
+channel: None,
                             operation: &grp_req,
                             bot: "b1".into(),
                             conversation: cid.into(),
@@ -949,6 +1020,9 @@ mod tests {
                         &ws,
                         &mut tx,
                         ToolContext {
+source: if tid=="t-group" { core_domain::domains::runtime::source::Source::Group } else { core_domain::domains::runtime::source::Source::Finance },
+public: tid == "t-group",
+channel: None,
                             operation: &grp_rev,
                             bot: "b1".into(),
                             conversation: cid.into(),
@@ -1113,6 +1187,9 @@ mod tests {
 
             fn ctx(operation: &Operation) -> ToolContext<'_> {
                 ToolContext {
+source: core_domain::domains::runtime::source::Source::OwnerChat,
+public: false,
+channel: None,
                     operation,
                     bot: "b1".into(),
                     conversation: "c-priv".into(),

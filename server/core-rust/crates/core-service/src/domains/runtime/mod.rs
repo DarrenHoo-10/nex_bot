@@ -94,6 +94,7 @@ impl Engine {
 #[derive(Clone)]
 struct Driver {
     engine: Arc<Engine>,
+    sync: Option<Arc<crate::domains::sync_push::Sync>>,
     store: PgStore,
     ctx: WorkspaceContext,
     fence: WriteFence,
@@ -121,6 +122,7 @@ impl Driver {
     async fn new(job: jobs::Run) -> Result<Self> {
         let driver = Self {
             engine: job.state.service::<Engine>()?,
+            sync: job.state.service::<crate::domains::sync_push::Sync>().ok(),
             store: job.state.store()?.clone(),
             ctx: job.context,
             fence: job.fence,
@@ -353,8 +355,19 @@ impl Driver {
                         }));
                     }
                     Message::TextDelta { offset, text } => {
-                        tx.stream_run(run, offset, &text, ports).await?;
-                        None
+                        let visible = tx.stream_run(run, offset, &text, ports).await?;
+                        tx.commit().await?;
+                        if let (Some(sync), Some((topic, delta))) = (&self.sync, visible) {
+                            sync.streams.publish(
+                                self.ctx.wid(),
+                                &run.bot,
+                                &run.conversation,
+                                topic,
+                                false,
+                                &delta,
+                            );
+                        }
+                        return Ok(None);
                     }
                     Message::HandoverContext { covered_ids } => {
                         tx.assert_run(run).await?;
@@ -492,6 +505,46 @@ async fn dispatch(job: jobs::Run, maintenance: bool) -> Result<Option<Instant>> 
     while active.join_next().await.is_some() {}
     Ok(None)
 }
+enum Preparation {
+    Ready(Option<Outbound>),
+    Settled,
+}
+
+/// Preparation happens before any I/O. A permanent input failure must
+/// finish this attempt, including its receipt, rather than expire its claim.
+async fn prepare_outbound(
+    tx: &mut core_store::postgres::PgWrite,
+    attempt: &core_store::postgres::Attempt,
+    op: &Operation,
+    ports: &Ports,
+) -> Result<Preparation> {
+    tx.begin_item().await?;
+    let prepared = ports.outbound(tx, op).await;
+    match tx.end_item(prepared).await? {
+        Ok(send) => Ok(Preparation::Ready(send)),
+        Err(CoreError::UnknownEffect) => {
+            tx.settle_tool_effect(attempt, op, Dispatch::Unknown, ports)
+                .await?;
+            Ok(Preparation::Settled)
+        }
+        Err(e)
+            if matches!(e.public().status, 400 | 401 | 403 | 404 | 409 | 413 | 422)
+                && e != CoreError::Internal =>
+        {
+            let failure = ToolResult {
+                call_id: op.call_id.clone(),
+                outcome: ToolOutcome::Failed,
+                result: json!({"error":"工具参数或授权材料无效，未执行操作","code":e.public().code}),
+                media: vec![],
+            };
+            tx.settle_tool_effect(attempt, op, Dispatch::Delivered(failure), ports)
+                .await?;
+            Ok(Preparation::Settled)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
     let driver = Driver::new(job).await?;
     let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
@@ -508,7 +561,11 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
             let Some(op) = ready else {
                 return tx.commit().await.map(|_| ());
             };
-            let outbound = lane.engine.ports.outbound(&mut tx, &op).await?;
+            let Preparation::Ready(outbound) =
+                prepare_outbound(&mut tx, &attempt, &op, &*lane.engine.ports).await?
+            else {
+                return tx.commit().await.map(|_| ());
+            };
             tx.commit().await?;
             let call = Call {
                 cancel: lane.stop.child_token(),

@@ -80,50 +80,6 @@ impl<M: Send> PgTx<M> {
     pub async fn finance_session(&mut self, session: &str) -> Result<Value> {
         one!(self,"SELECT to_jsonb(b)-'wid'||jsonb_build_object('lease',f.lease) FROM app.stock_finance_sessions f JOIN app.stock_finance_bindings b ON b.wid=f.wid AND b.instance_id=f.instance_id AND b.grant_id=f.grant_id WHERE f.wid=$1 AND f.session_id=$2",session).ok_or(error(401,"历史委托已撤销"))
     }
-    /// Returns true if `task` or any ancestor along its `a2a_messages` / `agent_jobs`
-    /// lineage belongs to a public topic (`app.chat_external`), dangling topic child,
-    /// native group, or group channel. Temporary bridge until `Caller` exposes `public`
-    /// directly, preventing `Source::Finance` from masking public-topic audience.
-    pub async fn finance_lineage_public(&mut self, task: &str) -> Result<bool> {
-        let w = self.context().wid();
-        sqlx::query_scalar(
-            "WITH RECURSIVE chain(id) AS (
-                SELECT $2::text
-                UNION
-                SELECT p.id FROM chain q
-                JOIN app.tasks t ON (t.wid, t.id) = ($1, q.id)
-                LEFT JOIN app.a2a_messages a ON (a.wid, a.child_task_id) = (t.wid, t.id)
-                LEFT JOIN app.agent_jobs j ON (j.wid, j.conversation_id) = (t.wid, t.conversation_id)
-                CROSS JOIN LATERAL unnest(ARRAY[a.parent_task_id, a.root_task_id, j.origin_task_id]) p(id)
-                WHERE p.id IS NOT NULL
-             )
-             SELECT EXISTS(
-                SELECT FROM chain q
-                LEFT JOIN app.tasks t ON (t.wid, t.id) = ($1, q.id)
-                LEFT JOIN app.agent_topic_children ch
-                  ON (ch.wid, ch.conversation_id) = (t.wid, t.conversation_id)
-                LEFT JOIN app.agent_topics p
-                  ON (p.wid, p.conversation_id) = (t.wid, coalesce(ch.root_conversation_id, t.conversation_id))
-                WHERE t.id IS NULL
-                   OR (ch.conversation_id IS NOT NULL AND p.conversation_id IS NULL)
-                   OR EXISTS(SELECT FROM app.chat_external h
-                             WHERE h.conversation_id IN (t.conversation_id, ch.root_conversation_id))
-                   OR EXISTS(SELECT FROM app.group_task_origins g
-                             WHERE (g.wid, g.task_id) = (t.wid, t.id) AND g.execution = 1)
-                   OR EXISTS(SELECT FROM app.group_conversations g
-                             WHERE (g.wid, g.conversation_id) = (t.wid, t.conversation_id))
-                   OR EXISTS(SELECT FROM app.personal_wecom_task_origins w
-                             WHERE (w.wid, w.task_id) = (t.wid, t.id) AND w.chat_type = 'group')
-                   OR EXISTS(SELECT FROM app.personal_feishu_messages m
-                             WHERE (m.wid, m.task_id) = (t.wid, t.id) AND m.chat_type <> 'p2p')
-             )",
-        )
-        .bind(w)
-        .bind(task)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
-    }
     /// Verifies that `task` is live under an active owner membership/user and
     /// resolves the session id for `identity.active` / `recheck`. Matches legacy
     /// `stock-finance.ts:261-271`: finance sessions require an unrevoked

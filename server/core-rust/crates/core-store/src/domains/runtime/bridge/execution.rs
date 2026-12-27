@@ -55,26 +55,25 @@ impl Workspace {
             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.status='open' AND b.id=$2 AND b.owner_user_id='local-owner' AND b.status='active'",
             conversation,bot).ok_or(CoreError::Forbidden)?;
         use core_domain::domains::runtime::source::Source;
-        let (role, source) = if let Some(task) = task {
-            let caller = tx.tool_caller(task).await?;
-            (caller.role, caller.source)
-        } else {
-            (catalog::Origin::Delegated, Source::Unknown)
+        let caller = match task {
+            Some(id) => Some((id, tx.tool_caller(id).await?)),
+            None => None,
         };
-        let public = matches!(
-            source,
-            Source::PublicTopic | Source::ChannelOther | Source::Group
-        );
-        let external = matches!(
-            source,
-            Source::ExternalBot
-                | Source::ChannelOwner
-                | Source::ChannelOther
-                | Source::Unknown
-                | Source::Finance
-        );
-        let mut grants = self.tool_grants(tx, bot, task, role, source).await?;
-        grants.avatar &= source.owner();
+        let public = caller.as_ref().is_some_and(|(_, c)| c.public);
+        let external = caller.as_ref().is_none_or(|(_, c)| {
+            c.channel.is_some()
+                || matches!(
+                    c.source,
+                    Source::ExternalBot
+                        | Source::ChannelOwner
+                        | Source::ChannelOther
+                        | Source::Unknown
+                        | Source::Finance
+                )
+        });
+        let grants = self
+            .tool_grants(tx, bot, caller.as_ref().map(|(id, c)| (*id, c)))
+            .await?;
         let note:String=val!(tx,"SELECT coalesce(string_agg(n.text,E'\\n' ORDER BY n.seq),'') FROM app.conversation_note_items n WHERE n.conversation_id=$1 AND n.bot_id=$2 AND n.deleted_at IS NULL
               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=n.task_id)",conversation,bot);
         let masks = tx.vault_masks(&self.vault).await?;
@@ -265,6 +264,14 @@ impl Dependencies<PgWrite> for Workspace {
                 .await?;
             Ok(())
         })
+    }
+    fn start_tool<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+        key: &'a EffectKey,
+    ) -> Pending<'a, ()> {
+        Box::pin(self.start_approved_tool(tx, op, key))
     }
     fn local<'a>(
         &'a self,

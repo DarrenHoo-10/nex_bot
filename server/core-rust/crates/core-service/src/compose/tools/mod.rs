@@ -3,7 +3,7 @@
 //! handler receives only the approved operation after the outbox commit.
 use super::*;
 use ToolGate::{Direct, Missing};
-use ToolScope::{Private, Task};
+use ToolScope::Task;
 use core_domain::domains::{
     conversations::Pending,
     runtime::{Dispatch, Operation, Outbound, catalog},
@@ -174,6 +174,10 @@ impl ToolBindings for Registry {
     fn rule(&self, name: &str) -> Option<ToolRule> {
         self.entries.get(name).map(|e| ToolRule {
             scope: e.scope,
+            remote: matches!(
+                e.handler,
+                Handler::Remote(_) | Handler::Prepared(_) | Handler::Stateful(_)
+            ),
             gate: e.gate,
         })
     }
@@ -231,6 +235,47 @@ impl ToolBindings for Registry {
             }
         })
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_workspace(
+    store: core_store::postgres::PgStore,
+    wid: uuid::Uuid,
+) -> (WorkspaceContext, Workspace) {
+    let mut tools = Registry::new().unwrap();
+    // A real device transport is unnecessary. Stop at the durable send boundary.
+    let device = tools.entries.get_mut("device.exec").unwrap();
+    device.gate = ToolGate::Standard;
+    device.handler = Handler::Remote(|_, _| Box::pin(async { unreachable!() }));
+    let key = || Key::new(&random::<32>().unwrap()).unwrap();
+    let auth = Arc::new(WorkspaceAuth {
+        store: store.clone(),
+        wid,
+        epoch: 1,
+        incoming: key(),
+        outgoing: key(),
+        endpoint: EdgeEndpoint::Loopback(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+    });
+    let origin = String::from("http://127.0.0.1:1");
+    let root = random::<32>().unwrap();
+    let cipher = Arc::new(WorkspaceCipher::from_root(&root, None).unwrap());
+    let ctx = super::job_context(&auth).await.unwrap();
+    (
+        ctx,
+        Workspace {
+            bots: Arc::new(
+                super::adapters::Links::new(auth, origin.clone(), cipher.clone(), store).unwrap(),
+            ),
+            tools: Arc::new(tools),
+            origin,
+            devices: Default::default(),
+            public_core: "core".into(),
+            workspace_core: "personal".into(),
+            cipher,
+            vault: Arc::new(VaultKey::from_root(&root, None).unwrap()),
+            zone: "UTC".into(),
+        },
+    )
 }
 
 #[cfg(test)]

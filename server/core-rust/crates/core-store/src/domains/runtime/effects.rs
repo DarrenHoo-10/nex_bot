@@ -18,7 +18,7 @@ pub enum Reply {
     Pending(PendingState),
 }
 
-fn retryable_read(op: &Operation) -> bool {
+pub(super) fn retryable_read(op: &Operation) -> bool {
     READ_ONLY.contains(&op.action.as_str())
         || matches!(
             op.action.as_str(),
@@ -337,6 +337,9 @@ impl PgWrite {
                 {
                     return Err(CoreError::StaleFence);
                 }
+                // Close any unconsumed approval with its denied call. A consumed
+                // approval for a previous read attempt must stay consumed.
+                self.cancel_approval(id).await?;
                 self.write_result(&ToolResult {
                     call_id: id.clone(),
                     outcome: ToolOutcome::Rejected,
@@ -366,6 +369,7 @@ impl PgWrite {
             json!({"attempt":attempt.attempt_id}),
         )
         .await?;
+        ports.start_tool(self, &op, &attempt.key).await?;
         // A rollback must undo both the domain mutation and its receipt.
         // Only the external lane may leave this transaction in "sending".
         self.begin_item().await?;

@@ -223,6 +223,14 @@ pub trait Dependencies<W>: TaskModels<W> + ToolResultMask<W> + ToolRecheck<W> {
         intent: &'a Intent,
     ) -> Pending<'a, Authorization>;
     fn approval<'a>(&'a self, tx: &'a mut W, op: &'a Operation) -> Pending<'a, ()>;
+    /// Called once the durable effect is sending, before the local operation's
+    /// savepoint. Business failure must not resurrect a consumed approval.
+    fn start_tool<'a>(
+        &'a self,
+        tx: &'a mut W,
+        op: &'a Operation,
+        key: &'a crate::access::EffectKey,
+    ) -> Pending<'a, ()>;
     /// A local tool and its receipt are committed atomically. None means
     /// dispatch after commit. Never perform I/O from this hook.
     fn local<'a>(&'a self, _tx: &'a mut W, _op: &'a Operation) -> Pending<'a, Option<ToolResult>> {

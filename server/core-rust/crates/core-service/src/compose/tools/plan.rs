@@ -1,8 +1,8 @@
 use super::*;
 use core_domain::domains::conversations::invalid;
 pub(super) const ENTRIES: &[Entry] = &[
-    local("plan.propose", Private, ToolGate::Always, run),
-    local("plan.update", Private, Direct, run),
+    local("plan.propose", Task, ToolGate::Always, run),
+    local("plan.update", Task, Direct, run),
 ];
 fn run<'a>(_: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
