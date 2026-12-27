@@ -19,6 +19,7 @@ use tower::ServiceExt;
 mod contention;
 mod csp;
 mod delivery;
+mod feishu;
 mod finance_proxy;
 mod login_recovery;
 mod resolution;

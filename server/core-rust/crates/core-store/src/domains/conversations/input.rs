@@ -63,6 +63,9 @@ impl PgWrite {
            VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
              COALESCE((SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$12),$12))",
              &message,m.bot,owner,seq,m.role,m.kind,m.content,m.source,m.task,m.sender,now(),m.conversation);
+        if m.role == "assistant" {
+            self.feishu_published();
+        }
         Ok(message)
     }
 

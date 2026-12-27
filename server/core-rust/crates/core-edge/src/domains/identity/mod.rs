@@ -162,6 +162,18 @@ impl Gateway {
     }
     /// Configure the single trusted proxy header and local listen addresses
     /// at startup. Without this opt-in forwarded IPs carry no authority.
+    pub(crate) fn accepts_channel(
+        &self,
+        target: core_wire::internal::RouteTarget,
+        epoch: u64,
+    ) -> bool {
+        use core_wire::internal::Target;
+        epoch == self.network.epoch
+            && match target.target {
+                Target::Workspace => target.wid == self.network.primary,
+                Target::Legacy => self.network.is_legacy(target.wid),
+            }
+    }
     pub fn ingress(
         mut self,
         local: &[String],

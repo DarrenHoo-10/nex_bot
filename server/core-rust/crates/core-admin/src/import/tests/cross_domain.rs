@@ -62,6 +62,16 @@ pub(crate) async fn seed_import_parents(
     }
     sqlx::query("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),$1,'personal',$2,'active')")
         .bind(bot).bind(owner).execute(&mut *tx).await.expect("bot");
+    if has("personal_feishu_apps") {
+        tx.execute(
+            "INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at)
+            VALUES(app.current_wid(),'private','test','','http','feishu',1)",
+        )
+        .await
+        .expect("private connector");
+        tx.commit().await.expect("Feishu parents");
+        return;
+    }
     if has("native_groups") {
         tx.execute("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'c','personal','local-owner','active')").await.expect("second member");
     }

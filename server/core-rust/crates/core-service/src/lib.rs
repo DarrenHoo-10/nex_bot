@@ -1,3 +1,4 @@
+pub mod composition;
 pub mod domains;
 // G and W share only the HTTP boundary, never the other process's registry.
 #[path = "../../../http/mod.rs"]

@@ -544,6 +544,7 @@ mod tests {
                 secrets: Some(&secrets),
                 seal: false,
             };
+            crate::import::tests::cross_domain::seed_import_parents(&db, &p, &path, TABLES).await;
             let result = p
                 .run(
                     &db.import,

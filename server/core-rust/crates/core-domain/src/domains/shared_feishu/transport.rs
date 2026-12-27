@@ -9,6 +9,46 @@ use tokio::time::Instant;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "test-support")]
+pub mod fixture {
+    use super::*;
+    use std::net::SocketAddr;
+    tokio::task_local! {pub(super) static LOCAL: (SocketAddr,SocketAddr);}
+
+    /// Task-local, loopback-only provider for the synthetic connection
+    /// tests. No configuration or environment variable can enable this.
+    pub async fn provider<F: Future>(http: SocketAddr, ws: SocketAddr, run: F) -> F::Output {
+        assert!(http.ip().is_loopback() && ws.ip().is_loopback());
+        LOCAL.scope((http, ws), run).await
+    }
+    /// Initial app registration sends no credentials. The provider only
+    /// exists inside the current synthetic test task.
+    pub(crate) fn registration() -> Option<String> {
+        LOCAL
+            .try_with(|p| format!("http://{}/oauth/v1/app/registration", p.0))
+            .ok()
+    }
+    pub fn event(v: Value) -> Message {
+        Frame {
+            method: 1,
+            headers: vec![Header {
+                key: "type".into(),
+                value: "event".into(),
+            }],
+            payload: v.to_string().into_bytes(),
+            ..Default::default()
+        }
+        .wire()
+    }
+    pub fn ack(m: Message) -> Option<i64> {
+        let Message::Binary(b) = m else {
+            return None;
+        };
+        let f = Frame::decode(b).ok()?;
+        serde_json::from_slice::<Value>(&f.payload).ok()?["code"].as_i64()
+    }
+}
+
 pub struct Credentials {
     pub app: String,
     pub brand: String,
@@ -45,7 +85,13 @@ impl Credentials {
         }
     }
     pub async fn authenticate(&self) -> Result<Api> {
-        let origin = self.origin()?;
+        let origin = self.origin()?.to_owned();
+        #[cfg(feature = "test-support")]
+        let origin = match fixture::LOCAL.try_with(|p| p.0) {
+            Ok(addr) if self.secret.as_str() == "synthetic-fixture" => format!("http://{addr}"),
+            Ok(_) => return Err(CoreError::Forbidden),
+            Err(_) => origin,
+        };
         let http = client()?;
         let token = read_response(
             http.post(format!(
@@ -79,7 +125,14 @@ impl Credentials {
         let data = &resp["data"];
         let url = url::Url::parse(data["URL"].as_str().ok_or(CoreError::Invalid)?)
             .map_err(|_| CoreError::Invalid)?;
-        if url.scheme() != "wss" {
+        #[cfg(feature = "test-support")]
+        let permitted = match fixture::LOCAL.try_with(|p| p.1) {
+            Ok(addr) => url.as_str() == format!("ws://{addr}/?service_id=1"),
+            Err(_) => url.scheme() == "wss",
+        };
+        #[cfg(not(feature = "test-support"))]
+        let permitted = url.scheme() == "wss";
+        if !permitted {
             return Err(CoreError::Forbidden);
         }
         let service = url

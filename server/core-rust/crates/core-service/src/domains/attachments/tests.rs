@@ -62,6 +62,17 @@ use std::sync::{
 use tower::ServiceExt;
 use uuid::Uuid;
 struct Proof(WorkspaceContext, AtomicBool);
+
+pub(crate) fn fixture_files(ctx: WorkspaceContext) -> Files {
+    let proof = Arc::new(Proof(ctx, AtomicBool::new(true)));
+    Files {
+        key: WorkspaceCipher::from_root(&[7; 32], None).unwrap(),
+        objects: None,
+        root: None,
+        auth: proof.clone(),
+        references: proof,
+    }
+}
 impl crate::http::RequestAuth for Proof {
     fn authorize<'a>(
         &'a self,

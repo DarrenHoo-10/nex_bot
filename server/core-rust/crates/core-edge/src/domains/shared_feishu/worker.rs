@@ -64,7 +64,7 @@ where
     due
 }
 async fn dispatch(r: Run, kind: Option<Target>) -> Result<Option<Instant>> {
-    let cfg = r.state.service::<Shared>()?;
+    let cfg = r.state.service::<Arc<Shared>>()?;
     let store = r.state.store()?;
     if matches!(r.phase, Phase::Recover) {
         if kind == Some(Target::Workspace) {
@@ -229,7 +229,7 @@ impl Drop for SocketGuard {
     }
 }
 async fn connection(r: Run) -> Result<Option<Instant>> {
-    let cfg = r.state.service::<Shared>()?;
+    let cfg = r.state.service::<Arc<Shared>>()?;
     let Some(app) = cfg.app.as_deref() else {
         return Ok(Some(Instant::now() + Duration::from_secs(300)));
     };

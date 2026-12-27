@@ -140,6 +140,7 @@ impl sealed::Sealed for RefreshResult<'_> {}
 impl Registration for RefreshResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.lock_application_bot(Some(self.app), None).await?;
         let w = tx.context().wid();
         let stored: Option<Option<String>> = opt!(
             tx,
@@ -247,6 +248,7 @@ impl sealed::Sealed for ProfileResult<'_> {}
 impl Registration for ProfileResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.lock_application_bot(None, Some(self.connector)).await?;
         let w = tx.context().wid();
         let (stage,stored):(String,Option<String>)=row!(tx,
             "SELECT profile_status,profile_receipt FROM app.personal_feishu_apps WHERE wid=$1 AND connector_id=$2 AND profile_revision=$3 AND profile_epoch=$4 FOR UPDATE",
@@ -287,6 +289,7 @@ impl sealed::Sealed for PrivateSocketResult<'_> {}
 impl Registration for PrivateSocketResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.lock_application_bot(Some(self.app), None).await?;
         let w = tx.context().wid();
         let (state,stored):(String,Option<String>)=row!(tx,
             "SELECT connection,socket_receipt FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND socket_attempt=$3 AND socket_epoch=$4 FOR UPDATE",

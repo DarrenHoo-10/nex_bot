@@ -95,7 +95,10 @@ impl<M: Send> PgTx<M> {
             return Ok(false);
         }
         Ok(val!(self,"SELECT EXISTS(SELECT FROM app.feishu_destinations d LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
- WHERE d.wid=$1 AND d.app_id=$2 AND d.chat_id=$3 AND d.enabled=1 AND
+ WHERE d.wid=$1 AND d.app_id=$2 AND d.chat_id=$3 AND d.enabled=1
+ AND NOT EXISTS(SELECT FROM app.feishu_cleanup q WHERE q.wid=d.wid AND q.app_id=d.app_id)
+ AND NOT EXISTS(SELECT FROM app.bots b WHERE b.wid=d.wid AND b.id=COALESCE(a.bot_id,
+   (SELECT bot_id FROM app.feishu_shared_apps x WHERE x.wid=d.wid AND x.app_id=d.app_id)) AND b.status<>'active') AND
  ((d.binding IS NULL AND $4::jsonb IS NULL AND a.connection<>'disabled' AND a.owner_open_id=d.actor_open_id)
  OR ($4 IS NOT NULL AND d.binding=$4 AND d.actor_open_id=$4->>'actorOpenId'))
  AND (($5='private' AND d.chat_type='p2p' AND d.actor_open_id=$6) OR ($5='public' AND d.chat_type='group'))
@@ -336,12 +339,24 @@ impl PgWrite {
             if n != 1 {
                 return Err(CoreError::Forbidden);
             }
+            // A manually reconciled upload may have rotated its UUID.
+            // Derive the image send identity independently of that attempt.
+            let send_id = match &p.fallback {
+                Some(kind) => part_key(
+                    &format!("fallback:{kind}:{}", p.id),
+                    &p.app_id,
+                    &p.chat_id,
+                    p.part,
+                ),
+                None => p.id.clone(),
+            };
             exec!(
                 self,
-                "UPDATE app.feishu_delivery_parts SET msg_type='image',uuid=CASE WHEN fallback IS NULL THEN left(id,32) ELSE uuid END,content=$3,first_post_at=NULL,next_at=0,attempts=0,state='pending',error=NULL WHERE wid=$1 AND id=$2",
+                "UPDATE app.feishu_delivery_parts SET msg_type='image',uuid=left($4,32),content=$3,first_post_at=NULL,next_at=0,attempts=0,state='pending',error=NULL WHERE wid=$1 AND id=$2",
                 w,
                 &p.id,
-                json!({"image_key":mid}).to_string()
+                json!({"image_key":mid}).to_string(),
+                send_id
             );
             self.notify_on_commit(SEND);
             return Ok(());

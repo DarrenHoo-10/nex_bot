@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const RECEIVE: &str = "/internal/feishu/receive";
+pub const REGISTER_SCAN: &str = "/internal/feishu/scan";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRoute {
+    pub digest: String,
+    pub expires: i64,
+}
 pub const COMMAND: &str = "/internal/feishu/command";
 
 #[derive(Serialize, Deserialize)]

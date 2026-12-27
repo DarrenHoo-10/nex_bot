@@ -1,8 +1,5 @@
 use super::*;
 
-pub(super) const BOT: &str = "INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
-    INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active')";
-
 async fn short_lock_wait(tx: &mut PgWrite) {
     sqlx::query("SET LOCAL lock_timeout='25ms'")
         .execute(tx.connection())
@@ -17,7 +14,6 @@ async fn slow_image_retries_the_whole_message_without_blocking_the_next() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, BOT).await;
         let cipher = WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap();
         let media = || Media {
             images: ["a", "b"]
@@ -109,7 +105,6 @@ async fn locked_replies_stop_at_the_last_durable_sequence_and_resume() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         let vault = VaultKey::from_root(&[5; 32], None).unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, BOT).await;
         db.seed(&store, &ctx, &f, "
             INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'bot','fixture',15);
             INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'conv','bot','fixture','open');
@@ -296,7 +291,6 @@ async fn retired_inbox_history_never_blocks_a_live_reply() {
         let f=ctx.claim(&store,&call()).await.unwrap();
         let vault=VaultKey::from_root(&[5;32],None).unwrap();
         db.seed(&store,&ctx,&f,SEED).await;
-        db.seed(&store,&ctx,&f,BOT).await;
         db.seed(&store,&ctx,&f,"
             INSERT INTO app.bots(wid,id,owner_user_id,status)
                 SELECT app.current_wid(),id,'fixture','active' FROM unnest(ARRAY['a-deleted','a-archived']) id;
@@ -338,7 +332,6 @@ async fn erased_and_replaced_messages_are_never_published() {
         let f=ctx.claim(&store,&call()).await.unwrap();
         let vault=VaultKey::from_root(&[5;32],None).unwrap();
         db.seed(&store,&ctx,&f,SEED).await;
-        db.seed(&store,&ctx,&f,BOT).await;
         // One task per message: erased text, replaced text, a forgotten task
         // whose text is not erased yet, and an ordinary reply. The first two
         // also wait for a retry, which reads the message again.
@@ -375,10 +368,10 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,SEED).await;
-        db.seed(&store,&ctx,&fence,BOT).await;
         db.seed(&store,&ctx,&fence,"
             INSERT INTO app.personal_connectors(wid,id,name,url,transport,enabled,version,created_at)
-                VALUES(app.current_wid(),'connector','test','','http',1,7,1);
+                VALUES(app.current_wid(),'shared','test','','http',1,7,1);
+            UPDATE app.personal_connectors SET kind='feishu',version=7;
             UPDATE app.bots SET name='Local Bot';
             INSERT INTO app.feishu_reply_cursors VALUES(app.current_wid(),'bot',9);
             INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload)
@@ -386,7 +379,7 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
             INSERT INTO app.feishu_shared_apps(wid,connector_id,app_id,brand,bot_id,created_at)
                 VALUES(app.current_wid(),'shared','shared-app','feishu','bot',2);
             INSERT INTO app.feishu_group_settings(wid,app_id,chat_id,in_group,updated_at)
-                VALUES(app.current_wid(),'a','first',1,1),(app.current_wid(),'a','second',0,1);
+                VALUES(app.current_wid(),'a','first',1,1),(app.current_wid(),'a','second',0,1),(app.current_wid(),'shared-app','history',1,1);
             UPDATE app.personal_feishu_apps SET connection='connected',profile_status='sending',
                 bot_name='Remote Bot',error='sensitive provider message',app_secret='sensitive key',
                 user_token='sensitive token',user_scopes_json='[\"docs\"]',user_token_expires_at=123,refresh_state='sending'").await;
@@ -399,6 +392,7 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
         assert!(!state.to_string().contains("sensitive"));
         db.seed(&store,&ctx,&fence,"UPDATE app.bots SET status='archived'").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert_eq!(store.read(&ctx).await.unwrap().feishu_state(&cipher).await.unwrap()["apps"][0]["status"],"idle");
         assert!(tx.feishu_private_ids().await.unwrap().is_empty());
         assert!(tx.feishu_next_group_refresh().await.unwrap().is_none());
         tx.feishu_maintenance().await.unwrap();
@@ -419,8 +413,10 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
             assert!(cleaner.verify(&mut tx,"retire","bot").await.unwrap());
             tx.commit().await.unwrap();
         }
-        let app:String=sqlx::query_scalar("SELECT app_id FROM app.feishu_cleanup").fetch_one(&db.admin).await.unwrap();
-        assert_eq!(app,"a");
+        let apps:Vec<String>=sqlx::query_scalar("SELECT app_id FROM app.feishu_cleanup ORDER BY app_id").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(apps,["a","shared-app"]);
+        let connectors:i64=sqlx::query_scalar("SELECT count(*) FROM app.personal_connectors WHERE kind='feishu'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(connectors,0);
         for _ in 0..10{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
             let more=tx.feishu_maintenance().await.unwrap();
@@ -476,9 +472,15 @@ async fn only_definitive_refusals_switch_cards_and_stickers_once() {
             assert_ne!(request(&next.part).source_key,request(&a.part).source_key);
             assert_ne!(request(&next.part).uuid,request(&a.part).uuid);
             let last=if expected=="upload_image"{
+                let mut next=next;
+                let expected_id=next.part.uuid.clone();
+                let replacement=Uuid::new_v4().to_string();
+                sqlx::query("UPDATE app.feishu_delivery_parts SET uuid=$1 WHERE id=$2").bind(&replacement).bind(&next.part.id).execute(tx.connection()).await.unwrap();
+                next.part.uuid=replacement;
                 tx.settle_feishu(&next,&Outcome{state:"sent".into(),message_id:Some("uploaded".into()),evidence:None}).await.unwrap();
                 let img=tx.claim_feishu_part().await.unwrap().unwrap();
                 assert_eq!(img.part.msg_type,"image");
+                assert_eq!(img.part.uuid,expected_id);
                 assert_ne!(request(&img.part).uuid,request(&next.part).uuid);
                 assert_ne!(request(&img.part).uuid,request(&a.part).uuid);
                 img

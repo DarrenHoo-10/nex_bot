@@ -325,7 +325,30 @@ impl PgWrite {
         self.notify_on_commit(PRIVATE);
         Ok(json!({"ok":true}))
     }
+    // Take the same parent lock as D06 and the bot_scope trigger before
+    // locking any application row, including in result registration.
+    pub(super) async fn lock_application_bot(
+        &mut self,
+        app: Option<&str>,
+        connector: Option<&str>,
+    ) -> Result<()> {
+        let w = self.context().wid();
+        let status: Option<String> = opt!(
+            self,
+            "SELECT b.status FROM app.bots b JOIN app.personal_feishu_apps a
+            ON (a.wid,a.bot_id)=(b.wid,b.id) WHERE a.wid=$1 AND (a.app_id=$2 OR a.connector_id=$3)
+            FOR UPDATE OF b",
+            w,
+            app,
+            connector
+        );
+        if status.is_some_and(|s| s != "active") {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
     pub async fn claim_private_socket(&mut self, app: &str, attempt: Uuid) -> Result<()> {
+        self.lock_application_bot(Some(app), None).await?;
         let w = self.context().wid();
         if exec!(
             self,
@@ -346,6 +369,7 @@ impl PgWrite {
         status: &str,
         info: Option<&Value>,
     ) -> Result<()> {
+        self.lock_application_bot(Some(app), None).await?;
         let w = self.context().wid();
         if exec!(
             self,
@@ -512,7 +536,7 @@ impl PgWrite {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET profile_status='pending',profile_revision=profile_revision+1 WHERE wid=$1 AND bot_id=$2 AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active') AND profile_status IS DISTINCT FROM 'unknown' AND profile_status IS DISTINCT FROM 'sending'",
+            "UPDATE app.personal_feishu_apps SET profile_status='pending',profile_revision=profile_revision+1 WHERE wid=$1 AND bot_id=$2 AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND id=$2 AND status='active' FOR UPDATE) AND profile_status IS DISTINCT FROM 'unknown' AND profile_status IS DISTINCT FROM 'sending'",
             w,
             bot
         );
@@ -521,8 +545,9 @@ impl PgWrite {
     }
     pub async fn feishu_claim_profile(&mut self) -> Result<Option<(String, String, String, i64)>> {
         let w = self.context().wid();
-        Ok(row!(self,"WITH due AS (SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND profile_status='pending' AND connection<>'disabled' AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active') ORDER BY created_at,connector_id LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE app.personal_feishu_apps SET profile_status='sending',profile_receipt=NULL,profile_started_at=$2,profile_epoch=$3 WHERE wid=$1 AND connector_id IN (SELECT connector_id FROM due) RETURNING connector_id,app_id,bot_id,profile_revision",w,now(),self.fence().epoch() as i64))
+        Ok(row!(self,"WITH due AS MATERIALIZED (SELECT a.connector_id,a.bot_id FROM app.personal_feishu_apps a JOIN app.bots b ON (b.wid,b.id)=(a.wid,a.bot_id)
+ WHERE a.wid=$1 AND a.profile_status='pending' AND a.connection<>'disabled' AND b.status='active' ORDER BY a.created_at,a.connector_id LIMIT 1 FOR UPDATE OF b SKIP LOCKED)
+ UPDATE app.personal_feishu_apps SET profile_status='sending',profile_receipt=NULL,profile_started_at=$2,profile_epoch=$3 WHERE wid=$1 AND (connector_id,bot_id) IN (SELECT connector_id,bot_id FROM due) AND profile_status='pending' AND connection<>'disabled' RETURNING connector_id,app_id,bot_id,profile_revision",w,now(),self.fence().epoch() as i64))
     }
     pub async fn feishu_profile_finish(
         &mut self,
@@ -530,6 +555,7 @@ impl PgWrite {
         revision: i64,
         status: &str,
     ) -> Result<()> {
+        self.lock_application_bot(None, Some(id)).await?;
         let w = self.context().wid();
         exec!(
             self,
@@ -546,7 +572,8 @@ impl PgWrite {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET profile_status='unknown' WHERE wid=$1 AND profile_status='sending' AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active')
+            "UPDATE app.personal_feishu_apps SET profile_status='unknown' WHERE wid=$1 AND profile_status='sending' AND bot_id IN (SELECT b.id FROM app.bots b WHERE b.wid=$1 AND b.status='active'
+              AND EXISTS(SELECT FROM app.personal_feishu_apps a WHERE a.wid=b.wid AND a.bot_id=b.id AND a.profile_status='sending') ORDER BY b.id FOR UPDATE SKIP LOCKED)
             AND (profile_epoch IS DISTINCT FROM $2 OR profile_started_at IS NULL OR profile_started_at<$3-60000 OR profile_started_at>$3)",
             w,self.fence().epoch() as i64,now()
         );
@@ -580,6 +607,7 @@ impl PgWrite {
     ) -> Result<Access> {
         self.feishu_authorize_tool(task, true, other_group, None)
             .await?;
+        self.lock_application_bot(Some(app), None).await?;
         let w = self.context().wid();
         type GrantRow = (
             String,
@@ -638,6 +666,7 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         result: Result<&Value>,
     ) -> Result<()> {
+        self.lock_application_bot(Some(app), None).await?;
         let w = self.context().wid();
         let state = match result {
             Ok(_) => "done",
@@ -719,7 +748,8 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET refresh_state='unknown',refresh_at=$3::bigint+60000 WHERE wid=$1 AND refresh_state='sending' AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active') AND (refresh_epoch IS DISTINCT FROM $2 OR refresh_at IS NULL OR refresh_at<$3 OR refresh_at>$3+60000)",
+            "UPDATE app.personal_feishu_apps SET refresh_state='unknown',refresh_at=$3::bigint+60000 WHERE wid=$1 AND refresh_state='sending' AND bot_id IN (SELECT b.id FROM app.bots b WHERE b.wid=$1 AND b.status='active'
+              AND EXISTS(SELECT FROM app.personal_feishu_apps a WHERE a.wid=b.wid AND a.bot_id=b.id AND a.refresh_state='sending') ORDER BY b.id FOR UPDATE SKIP LOCKED) AND (refresh_epoch IS DISTINCT FROM $2 OR refresh_at IS NULL OR refresh_at<$3 OR refresh_at>$3+60000)",
             w,
             self.fence().epoch() as i64,
             now() - 60000
@@ -807,7 +837,7 @@ impl crate::postgres::PgRead {
         let mut state = self.feishu_flow_state(cipher).await?;
         let w = self.context().wid();
         state["apps"]=Value::Array(list!(self,"SELECT jsonb_build_object(
-            'id',a.connector_id,'appId',a.app_id,'brand',a.brand,'status',a.connection,
+            'id',a.connector_id,'appId',a.app_id,'brand',a.brand,'status',CASE WHEN b.status='archived' AND a.connection<>'disabled' THEN 'idle' ELSE a.connection END,
             'error',CASE WHEN a.error IS NOT NULL THEN '飞书连接失败，请稍后重试' END,
             'ownerBound',coalesce(a.owner_open_id<>'',false),'botId',a.bot_id,'botName',coalesce(b.name,''),
             'enabled',c.enabled=1,'version',c.version,'name',nullif(a.bot_name,''),

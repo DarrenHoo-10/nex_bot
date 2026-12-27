@@ -419,6 +419,7 @@ impl<M: Send> PgTx<M> {
 impl PgWrite {
     pub async fn feishu_group_refresh_result(&mut self, app: &str, success: bool) -> Result<()> {
         let w = self.context().wid();
+        self.lock_application_bot(Some(app), None).await?;
         exec!(self,"UPDATE app.personal_feishu_apps SET groups_next_at=$3+CASE WHEN $4 THEN 300000 ELSE (30000::bigint << least(groups_failures,4)) END,
            groups_failures=CASE WHEN $4 THEN 0 ELSE groups_failures+1 END WHERE wid=$1 AND app_id=$2 AND connection='connected'",w,app,now(),success);
         Ok(())
