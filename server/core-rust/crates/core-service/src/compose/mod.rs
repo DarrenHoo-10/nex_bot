@@ -19,6 +19,7 @@ mod feishu_interaction;
 mod group_dispatch;
 pub mod push;
 mod push_channels;
+mod push_payloads;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
 mod wecom;
@@ -618,7 +619,7 @@ pub async fn start() -> io::Result<()> {
             )
             .map_err(|_| invalid())?,
             auth: WorkspaceAuth {
-                store,
+                store: store.clone(),
                 wid: c.wid,
                 epoch: c.cut_epoch,
                 incoming,
@@ -633,8 +634,11 @@ pub async fn start() -> io::Result<()> {
             channel_keys: ChannelKeys::from_root(&*root).map_err(|_| invalid())?,
             shared_feishu: c.shared_feishu,
             files_key: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
-            // Authoritative D07/D08 notification content is not installed yet.
-            apple: None,
+            apple: push::from_environment(
+                store,
+                WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
+                VaultKey::from_root(&*root, None).map_err(|_| invalid())?,
+            ),
             collector: domains::cli_environment::stats::Client::from_env()
                 .map_err(|_| invalid())?,
             vault: VaultKey::from_root(&*root, None).map_err(|_| invalid())?,

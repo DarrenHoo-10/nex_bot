@@ -25,6 +25,21 @@ pub struct Apple {
     pub cipher: WorkspaceCipher,
     pub provider: apns::Apns,
 }
+pub(super) fn from_environment(
+    store: PgStore,
+    cipher: WorkspaceCipher,
+    vault: VaultKey,
+) -> Option<Apple> {
+    apns::Apns::from_environment().map(|provider| Apple {
+        source: Arc::new(super::push_payloads::Authoritative::new(
+            store,
+            cipher.clone(),
+            vault,
+        )),
+        cipher,
+        provider,
+    })
+}
 impl Apple {
     pub(super) fn install(
         self,
