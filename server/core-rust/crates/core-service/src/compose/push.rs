@@ -53,7 +53,7 @@ struct Sender {
     content: Content,
     provider: apns::Apns,
 }
-struct Content {
+pub(super) struct Content {
     identity: Arc<dyn Identity>,
     job: WorkspaceContext,
     source: Arc<dyn Payloads>,
@@ -61,7 +61,20 @@ struct Content {
 }
 
 impl Content {
-    fn prepare<'a>(
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn new(
+        job: WorkspaceContext,
+        identity: Arc<dyn Identity>,
+        source: Arc<dyn Payloads>,
+    ) -> Self {
+        Self {
+            identity,
+            job,
+            source,
+            sounds: Default::default(),
+        }
+    }
+    pub(super) fn prepare<'a>(
         &'a self,
         wid: Uuid,
         reference: &'a PushRef,
@@ -74,7 +87,7 @@ impl Content {
                 return Err(CoreError::Forbidden);
             }
             if !matches!(reference.channel, Channel::Apns | Channel::Activity) {
-                return Err(missing("D03 Android / Web"));
+                return super::push_channels::prepare(reference.channel);
             }
             let session = session
                 .filter(|s| !s.is_empty())
@@ -104,6 +117,9 @@ impl Notifications for Sender {
 
     fn deliver<'a>(&'a self, request: Delivery, call: &'a Call) -> Pending<'a, ProviderResult> {
         Box::pin(async move {
+            if !matches!(request.reference.channel, Channel::Apns | Channel::Activity) {
+                return super::push_channels::deliver(request.reference.channel);
+            }
             if call.check().is_err() || request.reference.expires_ms <= now_ms() {
                 return Ok(ProviderResult::NotExecuted);
             }

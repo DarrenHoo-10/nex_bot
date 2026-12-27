@@ -18,6 +18,7 @@ mod external;
 mod feishu_interaction;
 mod group_dispatch;
 pub mod push;
+mod push_channels;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
 mod wecom;
