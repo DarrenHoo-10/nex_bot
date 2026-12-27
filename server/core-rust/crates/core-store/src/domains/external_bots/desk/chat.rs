@@ -32,7 +32,7 @@ impl PgWrite {
     }
     pub(in crate::domains::external_bots) async fn read_organizer(
         &mut self,
-        port: &Port,
+        port: Owners<'_>,
         bot: &str,
         id: &str,
         limit: usize,
@@ -65,7 +65,7 @@ impl Task {
     }
 }
 impl Item {
-    async fn apply(&mut self, tx: &mut PgWrite, port: &Port, value: &Value) -> Result<Check> {
+    async fn apply(&mut self, tx: &mut PgWrite, port: Owners<'_>, value: &Value) -> Result<Check> {
         let owner = port
             .organizer(self.source.domain)
             .ok_or(CoreError::MissingService)?;
@@ -103,7 +103,7 @@ impl Item {
 impl PgWrite {
     pub(in crate::domains::external_bots) async fn submit_organizer(
         &mut self,
-        port: &Port,
+        port: Owners<'_>,
         bot: &str,
         id: &str,
         key: &str,
@@ -119,12 +119,7 @@ impl PgWrite {
         if id.len() != 12 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Ok(closed());
         }
-        let digest = sha(&canonical(input));
-        let identity = if key.is_empty() {
-            sha(&format!("body:{digest}"))
-        } else {
-            sha(&format!("key:{key}"))
-        };
+        let (digest, identity) = hashes(key, input);
         // A lost response can be replayed even after the task has closed. The
         // join is part of authentication: task ids alone convey no authority.
         let prior:Option<(String,Value)>=sqlx::query_as("SELECT r.input_hash,r.ack
@@ -234,4 +229,20 @@ impl PgWrite {
         }
         Ok(ack.response(&chat, &details))
     }
+}
+
+pub(in crate::domains::external_bots) fn submission(v: &Value) -> Result<(&str, &Value)> {
+    Ok((
+        optional(&v["opKey"], 120)?,
+        v.get("text").filter(|t| !t.is_null()).unwrap_or(v),
+    ))
+}
+pub(super) fn hashes(key: &str, input: &Value) -> (String, String) {
+    let digest = sha(&canonical(input));
+    let identity = if key.is_empty() {
+        sha(&format!("body:{digest}"))
+    } else {
+        sha(&format!("key:{key}"))
+    };
+    (digest, identity)
 }

@@ -115,10 +115,27 @@ impl Ack {
     }
 }
 
+/// Both phases of one request are scoped to the same workspace.
+pub trait Writer {
+    type Reader: Send;
+}
+
 /// Resolve under the current workspace policy, selected organizer, version
 /// and forgetting journal. None means revoked. Infrastructure failures are Err.
 /// No network I/O or transaction management is allowed inside the port.
-pub trait Sources<T>: Send + Sync {
+pub trait Sources<T: Writer>: Send + Sync {
+    /// Optional short-lived view for a single authenticated task call. The
+    /// writer must recheck each attempt and its grants under the workflow lock.
+    /// Never persist or share the view with another call.
+    fn prepare<'a>(
+        &'a self,
+        _tx: &'a mut T::Reader,
+        _bot: &'a str,
+        _sources: &'a [Source],
+    ) -> Pending<'a, Option<Box<dyn Sources<T>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn material<'a>(
         &'a self,
         tx: &'a mut T,

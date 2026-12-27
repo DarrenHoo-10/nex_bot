@@ -136,7 +136,9 @@ impl PgWrite {
         let wid = self.context().wid();
         let limit = limit.clamp(1, 100);
         if let Some(id) = chat.strip_prefix("task:") {
-            return self.read_organizer(svc.port, bot, id, limit as usize).await;
+            return self
+                .read_organizer(desk::Owners::new(svc.port), bot, id, limit as usize)
+                .await;
         }
         let mut messages = vec![];
         let mut view = json!({"chatId":chat,"kind":"dm"});
@@ -224,10 +226,9 @@ impl PgWrite {
         v: &Value,
     ) -> Result<Value> {
         if let Some(id) = chat.strip_prefix("task:") {
-            let key = optional(&v["opKey"], 120)?;
-            let body = v.get("text").filter(|t| !t.is_null()).unwrap_or(v);
+            let (key, body) = desk::submission(v)?;
             return self
-                .submit_organizer(svc.port, &bot.id, id, key, body)
+                .submit_organizer(desk::Owners::new(svc.port), &bot.id, id, key, body)
                 .await;
         }
         let files = attachments(v)?;

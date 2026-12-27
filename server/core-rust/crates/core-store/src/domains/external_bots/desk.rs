@@ -5,6 +5,147 @@ use crate::postgres::PgTx;
 use organizer::{Domain, JOB, Material, Receipt, Source};
 use std::time::Duration;
 mod chat;
+pub(super) use chat::submission;
+
+type Provider = dyn organizer::Sources<PgWrite>;
+
+/// Private to one task request, consumed by the writer. A caller cannot
+/// supply its own grants, material, or owner implementation here.
+pub struct TaskView {
+    scope: Option<(Uuid, String, String, Op)>,
+    owners: Vec<(Domain, Box<Provider>)>,
+}
+impl TaskView {
+    fn owner<'a>(
+        &'a self,
+        port: &'a Port,
+        domain: Domain,
+    ) -> Option<&'a dyn organizer::Sources<PgWrite>> {
+        self.owners
+            .iter()
+            .find(|(d, _)| *d == domain)
+            .map(|(_, o)| &**o as &dyn organizer::Sources<PgWrite>)
+            .or_else(|| port.organizer(domain))
+    }
+}
+
+impl PgRead {
+    pub async fn external_task_view(
+        &mut self,
+        svc: &Services<'_>,
+        auth: &str,
+        r: &Request,
+    ) -> Result<TaskView> {
+        let id = r.object.strip_prefix("task:").ok_or(CoreError::Invalid)?;
+        let bot = actor(&self.verify_external(auth, false, false).await?)?.id;
+        let mut view = TaskView {
+            scope: Some((self.context().wid(), bot.clone(), id.to_owned(), r.op)),
+            owners: Vec::new(),
+        };
+        if r.op == Op::SendChat {
+            let (key, input) = chat::submission(&r.data)?;
+            let (_, identity) = chat::hashes(key, input);
+            // Replay and mismatched opKeys must not depend on source availability.
+            let seen: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.organizer_receipts
+                 WHERE wid=$1 AND task_id=$2 AND request_hash=$3)",
+            )
+            .bind(self.context().wid())
+            .bind(id)
+            .bind(identity)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if seen {
+                return Ok(view);
+            }
+        } else if r.op != Op::ReadChat {
+            return Err(CoreError::Invalid);
+        }
+        let Some(t) = self
+            .active_task()
+            .await?
+            .filter(|t| t.id == id && t.bot == bot)
+        else {
+            return Ok(view);
+        };
+        if self.external_now().await? >= t.deadline().0 {
+            return Ok(view);
+        }
+        let items = self.organizer_items(Some(id)).await?;
+        for domain in [Domain::Library, Domain::Memory] {
+            let Some(owner) = svc.port.organizer(domain) else {
+                continue;
+            };
+            let sources = items
+                .iter()
+                .filter(|i| i.open && i.bot == bot && i.source.domain == domain)
+                .map(|i| i.source.clone())
+                .collect::<Vec<_>>();
+            if !sources.is_empty()
+                && let Some(prepared) = owner.prepare(self, &bot, &sources).await?
+            {
+                view.owners.push((domain, prepared));
+            }
+        }
+        Ok(view)
+    }
+}
+
+impl PgWrite {
+    pub async fn external_task_chat(
+        &mut self,
+        svc: &Services<'_>,
+        auth: &str,
+        r: &Request,
+        view: TaskView,
+    ) -> Result<Response> {
+        let id = r.object.strip_prefix("task:").ok_or(CoreError::Invalid)?;
+        let bot = actor(&self.credentials(auth, false, false).await?)?.id;
+        if !matches!(&view.scope,Some((wid,owner,task,op)) if *wid==self.context().wid() && *owner==bot && task==id && *op==r.op)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let owners = Owners {
+            port: svc.port,
+            view: &view,
+        };
+        let result = match r.op {
+            Op::ReadChat => {
+                self.read_organizer(
+                    owners,
+                    &bot,
+                    id,
+                    clamp(&r.data["limit"], 30, 1, 100) as usize,
+                )
+                .await?
+            }
+            Op::SendChat => {
+                let (key, input) = chat::submission(&r.data)?;
+                self.submit_organizer(owners, &bot, id, key, input).await?
+            }
+            _ => return Err(CoreError::Invalid),
+        };
+        Ok(Response::Json(result))
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct Owners<'a> {
+    port: &'a Port,
+    view: &'a TaskView,
+}
+impl<'a> Owners<'a> {
+    pub(super) fn new(port: &'a Port) -> Self {
+        static EMPTY: TaskView = TaskView {
+            scope: None,
+            owners: Vec::new(),
+        };
+        Self { port, view: &EMPTY }
+    }
+    fn organizer(&self, domain: Domain) -> Option<&'a dyn organizer::Sources<PgWrite>> {
+        self.view.owner(self.port, domain)
+    }
+}
 
 fn receipt(state: &str) -> Result<Receipt> {
     Ok(match state {
@@ -247,6 +388,8 @@ impl PgWrite {
         self.notify_on_commit(JOB);
         Ok(())
     }
+}
+impl<M: Send> PgTx<M> {
     async fn active_task(&mut self) -> Result<Option<Task>> {
         Ok(sqlx::query_as(
             "SELECT id,bot_id,created_at,first_at,last_at,position,to_jsonb(errors)
@@ -273,6 +416,8 @@ impl PgWrite {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.organizer_requests WHERE wid=$1 AND task_id=$2 AND status='open')")
             .bind(self.context().wid()).bind(&t.id).fetch_one(self.connection()).await.map_err(db_error)
     }
+}
+impl PgWrite {
     async fn finish_task(&mut self, t: &Task, outcome: &str, now: i64) -> Result<()> {
         let wid = self.context().wid();
         let (requests, tokens, accepted, skipped, dropped): (i64, i64, i64, i64, i64) =
@@ -372,7 +517,7 @@ impl Item {
         }
         Ok(())
     }
-    async fn refresh(&mut self, tx: &mut PgWrite, port: &Port, reading: bool) -> Result<()> {
+    async fn refresh(&mut self, tx: &mut PgWrite, port: Owners<'_>, reading: bool) -> Result<()> {
         if !self.open {
             return Ok(());
         }
@@ -398,7 +543,7 @@ impl Item {
     }
 }
 
-impl PgWrite {
+impl<M: Send> PgTx<M> {
     async fn organizer_items(&mut self, task: Option<&str>) -> Result<Vec<Item>> {
         let rows: Vec<Value> = if let Some(id) = task {
             sqlx::query_scalar(
@@ -421,9 +566,11 @@ impl PgWrite {
         .map_err(db_error)?;
         rows.into_iter().map(Item::from_row).collect()
     }
+}
+impl PgWrite {
     async fn open_items(
         &mut self,
-        port: &Port,
+        port: Owners<'_>,
         t: &Task,
         now: i64,
         reading: bool,
@@ -469,7 +616,8 @@ impl PgWrite {
             if now < t.deadline().0 {
                 return Ok(delay(t.deadline().0));
             }
-            self.open_items(svc.port, &t, now, false).await?;
+            self.open_items(Owners::new(svc.port), &t, now, false)
+                .await?;
             return Ok(delay(now));
         }
         let gather: Option<i64> = sqlx::query_scalar(
@@ -492,7 +640,7 @@ impl PgWrite {
         let mut size = 0;
         let mut selected = vec![];
         for item in &mut waiting {
-            item.refresh(self, svc.port, false).await?;
+            item.refresh(self, Owners::new(svc.port), false).await?;
             if !item.open {
                 continue;
             }

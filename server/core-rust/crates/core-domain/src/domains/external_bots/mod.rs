@@ -321,7 +321,7 @@ pub trait ExternalReader<T>: MailReader<T> {
         receipt: &'a str,
     ) -> Pending<'a, Response>;
 }
-pub trait Runtime<T>: Mail<T> + ExternalReader<T> {
+pub trait Runtime<T: organizer::Writer>: Mail<T> + ExternalReader<T> {
     /// Domain-specific resolvers are injected by the workspace composition.
     /// An absent provider cannot expose material or accept an answer.
     fn organizer(&self, _domain: organizer::Domain) -> Option<&dyn organizer::Sources<T>> {

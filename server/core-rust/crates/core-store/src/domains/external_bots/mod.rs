@@ -29,6 +29,10 @@ pub use registration::ExternalResult;
 mod wake;
 pub use wake::Dispatch;
 type Port = dyn Runtime<PgWrite>;
+impl organizer::Writer for PgWrite {
+    type Reader = PgRead;
+}
+pub use desk::TaskView;
 pub struct Services<'a> {
     pub port: &'a Port,
     pub key: &'a VaultKey,
