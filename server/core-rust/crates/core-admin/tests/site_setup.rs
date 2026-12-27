@@ -192,6 +192,55 @@ fn no_partial_writes_on_conflict() {
     assert_eq!(before, fingerprint(&t.0));
 }
 #[test]
+fn plan_lists_installed_peer_rules() {
+    let (_root, h) = fixture(1);
+    let planned = install(&h, false, |_, _, _| Ok(())).unwrap();
+    let installed = install(&h, true, |_, _, _| Ok(())).unwrap();
+    let repeat = install(&h, false, |_, _, _| Ok(())).unwrap();
+    let rules = &planned["peer_mappings"];
+    assert_eq!(rules, &installed["peer_mappings"]);
+    assert_eq!(rules, &repeat["peer_mappings"]);
+    for cluster in ["pg17", "drill"] {
+        for kind in ["pg_ident", "pg_hba"] {
+            let bytes =
+                fs::read_to_string(h.base.join(format!("config/{cluster}/{kind}.conf"))).unwrap();
+            assert_eq!(
+                rules[cluster][kind],
+                serde_json::json!(bytes.lines().collect::<Vec<_>>())
+            );
+        }
+    }
+    let ident = rules["pg17"]["pg_ident"].as_array().unwrap();
+    let hba = rules["pg17"]["pg_hba"].as_array().unwrap();
+    for login in ["nex_controller", "nex_import_edge", "nex_import_workspace"] {
+        let expected = format!("nex root {login}");
+        assert_eq!(
+            ident
+                .iter()
+                .filter(|s| s.as_str().unwrap().ends_with(&format!(" {login}")))
+                .collect::<Vec<_>>(),
+            vec![&Value::String(expected)]
+        );
+        assert!(hba.contains(&Value::String(format!(
+            "local nex_core {login} peer map=nex"
+        ))));
+        assert!(!rules["drill"].to_string().contains(login));
+    }
+    assert!(
+        !ident
+            .iter()
+            .any(|s| s.as_str().unwrap().ends_with(" nex_import"))
+    );
+    // Only synthetic peer rules, no account paths, credentials or contents.
+    // Capture with --nocapture for the isolated Unix socket rehearsal.
+    println!(
+        "site_peer_rules={}",
+        serde_json::json!({
+            "pg_ident":ident,"pg_hba":hba
+        })
+    );
+}
+#[test]
 fn pg_contract_and_failure_retry() {
     let (_root, h) = fixture(2);
     let calls = Cell::new(0);

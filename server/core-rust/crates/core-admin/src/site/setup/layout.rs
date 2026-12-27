@@ -305,7 +305,7 @@ fn jobs(h: &Host, p: &mut Plan, original: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<Identities> {
+pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<(Identities, Value)> {
     let base = &h.base;
     let data = h.home.join("nexbot/data");
     let plist = h
@@ -399,7 +399,7 @@ pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<Identities> {
     p.key("control/independent-export.bin", ROOT);
     p.key("config/routes.bin", h.edge);
     p.pair("legacy", h.edge)?;
-    let pg = postgres::templates(h, p, &ids)?;
+    let (pg, peers) = postgres::templates(h, p, &ids)?;
     let mut dbs = BTreeMap::new();
     let mut account_paths = BTreeMap::new();
     let mut legacy = vec![];
@@ -473,5 +473,5 @@ pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<Identities> {
         "forget_journal":data.join("forget-journal.json"),"accounts":account_paths,"databases":dbs,
         "files":inputs,"budget":site["inventory"]["budget"]});
     p.config("control/site.json", ROOT, &site)?;
-    Ok(ids)
+    Ok((ids, peers))
 }

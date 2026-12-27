@@ -1,13 +1,18 @@
 use super::*;
 use layout::Identities;
 
+// core-site and the importer run as root. The desktop account is only
+// used for Node. Each import login is bound to one control.principal.
+const CONTROLLER: &str = "nex_controller";
+const EDGE_IMPORT: &str = "nex_import_edge";
+const WORK_IMPORT: &str = "nex_import_workspace";
 const CLIENTS: &[(&str, &str)] = &[
     ("_nex_edge", "nex_edge"),
     ("_nex_work", "nex_workspace"),
     ("_nex_shadow", "nex_shadow"),
-    ("root", "nex_controller"),
-    ("root", "nex_import_edge"),
-    ("root", "nex_import_workspace"),
+    ("root", CONTROLLER),
+    ("root", EDGE_IMPORT),
+    ("root", WORK_IMPORT),
     ("root", "nex_return_reader"),
     ("root", "nex_backup"),
 ];
@@ -26,7 +31,8 @@ fn grants(ids: &Identities) -> Result<String> {
         .replace("@KEY@", &ids.primary_key)
         .replace("@CORE@", &ids.core))
 }
-pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<Value> {
+pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<(Value, Value)> {
+    let mut mappings = BTreeMap::new();
     for (name, db, admin, socket, port) in [
         ("pg17", "nex_core", "nex_bootstrap", "pg", 55432),
         ("drill", "nex_drill", "nex_restore_admin", "drill", 55433),
@@ -60,6 +66,16 @@ pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<Valu
         hba.push_str(
             "local all all reject\nhost all all 0.0.0.0/0 reject\nhost all all ::0/0 reject\n",
         );
+        // Use precisely the rendered files, including the additional
+        // postgres database rule for the backup client.
+        mappings.insert(
+            name,
+            json!({
+                "socket":h.base.join("run").join(socket),"port":port,
+                "pg_ident":ident.lines().collect::<Vec<_>>(),
+                "pg_hba":hba.lines().collect::<Vec<_>>()
+            }),
+        );
         let dir = format!("config/{name}");
         p.dir(&dir, h.pg, 0o700);
         for (path, content) in [("pg_hba.conf", hba), ("pg_ident.conf", ident)] {
@@ -89,10 +105,13 @@ pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<Valu
             .replace("\r\n", "\n")
             .into_bytes(),
     );
-    Ok(json!({"bin":PG,
-        "source":{"socket":h.base.join("run/pg"),"port":55432,"database":"nex_core","role":"nex_controller"},
+    Ok((
+        json!({"bin":PG,
+        "source":{"socket":h.base.join("run/pg"),"port":55432,"database":"nex_core","role":CONTROLLER},
         "restore":{"socket":h.base.join("run/drill"),"port":55433,"database":"nex_drill","role":"nex_restore_admin"},
-        "backup_role":"nex_backup"}))
+        "backup_role":"nex_backup"}),
+        json!(mappings),
+    ))
 }
 
 pub(super) fn configure(h: &Host, ids: &Identities, apply: bool) -> Result<()> {
@@ -218,6 +237,81 @@ pub(super) fn configure(h: &Host, ids: &Identities, apply: bool) -> Result<()> {
         if sql(db, &check)?.trim() != "t" {
             return Err("verify PostgreSQL grants and scope".into());
         }
+        verify_peers(&sock, port, db, ids)?;
+    }
+    Ok(())
+}
+
+// Use the same OS identity and socket as the pinned import hook. A bootstrap
+// connection as _nex_pg cannot verify the root peer mappings. Never reopen
+// a sealed import login just to test it on a repeat installation.
+fn verify_peers(socket: &str, port: &str, db: &str, ids: &Identities) -> Result<()> {
+    let peer = |login: &str, statement: &str| {
+        let mut cmd = std::process::Command::new(format!("{PG}/psql"));
+        cmd.env_clear()
+            .env("PGCONNECT_TIMEOUT", "5")
+            .env(
+                "PGOPTIONS",
+                "-c default_transaction_read_only=on -c statement_timeout=5000",
+            )
+            .args([
+                "-X",
+                "-w",
+                "-qAt",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                login,
+                "-h",
+                socket,
+                "-p",
+                port,
+                "-d",
+                db,
+            ]);
+        execute(cmd, &format!("socket login {login}"), Some(statement))
+    };
+    let rows = peer(
+        CONTROLLER,
+        &format!(
+            "SELECT p.login::text, r.rolcanlogin FROM control.principal p
+         JOIN pg_roles r ON r.oid=p.role_oid AND r.rolname=p.login
+         WHERE session_user='{CONTROLLER}' AND current_user=session_user
+           AND inet_server_addr() IS NULL AND current_database()='{db}'
+           AND p.purpose='import' AND p.wid IN ('{}','{}') ORDER BY p.login;",
+            ids.edge, ids.main
+        ),
+    )?;
+    let mut lines = rows.lines();
+    for (role, wid, other) in [
+        (EDGE_IMPORT, ids.edge, ids.main),
+        (WORK_IMPORT, ids.main, ids.edge),
+    ] {
+        let Some((login, enabled)) = lines.next().and_then(|row| row.split_once('|')) else {
+            return Err("controller import role lookup".into());
+        };
+        if login != role || !matches!(enabled, "t" | "f") {
+            return Err(format!("unexpected import binding {role}"));
+        }
+        // verify.sql has already checked NOLOGIN iff a sealed batch exists.
+        if enabled == "t"
+            && peer(
+                role,
+                &format!(
+                    "SELECT session_user='{role}' AND current_user=session_user
+             AND inet_server_addr() IS NULL AND current_database()='{db}'
+             AND control.allowed('{wid}',ARRAY['import'])
+             AND NOT control.allowed('{other}',ARRAY['import']);"
+                ),
+            )?
+            .trim()
+                != "t"
+        {
+            return Err(format!("wrong scope for {role}"));
+        }
+    }
+    if lines.next().is_some() {
+        return Err("duplicate import login".into());
     }
     Ok(())
 }
@@ -278,18 +372,24 @@ fn ensure_primary() -> Result<()> {
 // No shell interpolation or environment inheritance. Only fixed executables
 // in the dedicated cluster are launched, and the admin SQL goes over stdin.
 fn run(tool: &str, args: &[&str], sql: Option<&str>) -> Result<String> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     let program = if tool == "pg-migrate" {
         format!("{BASE}/ops/pg-migrate")
     } else {
         format!("{PG}/{tool}")
     };
-    let fail = || format!("PostgreSQL setup {tool}");
-    let mut child = Command::new("/usr/bin/sudo")
-        .env_clear()
+    let mut cmd = Command::new("/usr/bin/sudo");
+    cmd.env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .args(["-n", "-u", "_nex_pg", "--", &program])
-        .args(args)
+        .args(args);
+    execute(cmd, tool, sql)
+}
+
+fn execute(mut cmd: std::process::Command, tool: &str, sql: Option<&str>) -> Result<String> {
+    use std::process::Stdio;
+    let fail = || format!("PostgreSQL setup {tool}");
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

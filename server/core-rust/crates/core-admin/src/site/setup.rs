@@ -131,7 +131,7 @@ pub(super) fn install(
         return Err("invalid service identities or origin".into());
     }
     let mut plan = Plan::new(&h.base);
-    let ids = layout::assemble(h, &mut plan)?;
+    let (ids, peers) = layout::assemble(h, &mut plan)?;
     let changes = plan.review()?;
     if apply {
         plan.apply()?;
@@ -139,7 +139,8 @@ pub(super) fn install(
     db(h, &ids, apply)?;
     Ok(
         json!({"mode":if apply {"apply"} else {"plan"},"create":changes,
-        "accounts":ids.accounts.len(),"postgres":["dedicated PG17 source","isolated restore cluster","peer mappings","two import roles","privilege verification"],
+        "accounts":ids.accounts.len(),"peer_mappings":peers,
+        "postgres":["dedicated PG17 source","isolated restore cluster","peer mappings","two import roles","privilege verification","controller and unsealed import socket checks"],
         "business_service_start":false,"pg_start_if_needed":apply}),
     )
 }
