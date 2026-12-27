@@ -183,6 +183,20 @@ mod tests {
             db.phase("IMPORTING").await;
             let plan=Plan{wid:db.wid,version:"D04-receipt-proof",chunk_size:1,secrets:None,seal:false};
             let snapshots=[Snapshot{path:&path,tables:&tables}];
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, &tables).await;
+            // Keep both additional proof rows under the new composite FK.
+            let batch:uuid::Uuid=sqlx::query_scalar("SELECT batch_id FROM control.import_batch WHERE wid=$1")
+                .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+            let mut tx=db.import.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.unwrap();
+            sqlx::query("SELECT control.bind_batch($1)").bind(batch).execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,
+                 bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+                 target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+                 SELECT app.current_wid(),k,'t','run','w','u','conv','bot','rs','entry',k,'device.exec','1',
+                 'device','dev','{}','{}',repeat('a',64),'ready',2 FROM (VALUES ('pending'),('absent')) x(k)")
+                 .execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
             let report=plan.run(&db.import,&snapshots,|_|true).await;
             std::fs::remove_file(path).unwrap();
             assert_eq!(report.unwrap().inserted,9);

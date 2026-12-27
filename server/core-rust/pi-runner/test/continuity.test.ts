@@ -36,7 +36,7 @@ function fixture(): Snapshot {
     { ...base, event_id: "masked", seq: 3, parent_id: "fork", kind: "redaction",
       payload: { event_ids: ["masked"], privacy_epoch: 1, reason: "forgotten" } },
     { ...base, event_id: "note", seq: 4, parent_id: "masked", kind: "handover",
-      payload: { from: 1, through: 1, source_first_id:"old",source_last_id:"old",source_first_ms:1000,source_last_ms:1000,merged_summary_ids:[],summary: "prior summary", checkpoint: "x", keep_from: "masked", episode: "episode" } },
+      payload: { from: 1, through: 1, source_first_id:"old",source_last_id:"old",source_first_ms:1000,source_last_ms:1000,history_through:1,summary: "prior summary", checkpoint: "x", keep_from: "masked", episode: "episode" } },
   ];
   return { schema_version: 1, events, applied_input_ids: [], consumed_input_ids: [], progress_length: 0,
     checkpoint: { schema_version: 1, through: 4, branch_head: "note", branch_id: "alt", summary_id: "note", model: "mock", privacy_epoch: 1,
@@ -405,7 +405,7 @@ test("foreground topic activates an existing summary or discards an invalid one"
     const history = fixture();
     const frames = await attempt(history, fake.endpoint, [input("fresh", 2)], { override: {
       openingGap: { inputId: "fresh", gapMs: 1, topic: true },
-      preparedHandover: { historyThrough:4,privacyEpoch:1,mergedSummaryIds:["note"],firstEntry: "masked", lastEntry: valid ? "masked" : "gone", startedAt: 1, endedAt: 2, body: "summary", createdAt: 3 },
+      preparedHandover: { branchHead: "masked", historyThrough:4,privacyEpoch:1,firstEntry: "masked", lastEntry: valid ? "masked" : "gone", startedAt: 1, endedAt: 2, body: "summary", createdAt: 3 },
     } });
     if (valid) assert(frames.some(f => f.type === "Compact" && f.payload.compactMode === "activate_prepared"));
     else assert(frames.some(f => f.type === "HandoverDiscard"));
@@ -535,13 +535,12 @@ test("cropped source bounds preserve backoff, preparation and activation across 
   const p = prepared.find(f => f.type === "Compact")?.payload;
   assert.equal(p?.firstEntry, "old");
   assert.equal(p?.startedAt, 1000);
-  assert.equal(p?.historyThrough, 4);
-  assert.equal(p?.privacyEpoch, 1);
-  assert.deepEqual(p?.mergedSummaryIds, ["note"]);
+  assert.equal(p?.historyThrough, undefined);
+  assert.equal(p?.privacyEpoch, undefined);
   const next = trimmed();
   const frames = await attempt(next, fake.endpoint, [input("fresh", 2)], { override: {
-    preparedHandover: { firstEntry: "old", lastEntry: "masked", historyThrough: 4, privacyEpoch: 1,
-      mergedSummaryIds: ["note"], startedAt: 1000, endedAt: 1000, createdAt: 5000, body: "saved" },
+    preparedHandover: { branchHead: "masked", firstEntry: "old", lastEntry: "masked", historyThrough: 4, privacyEpoch: 1,
+      startedAt: 1000, endedAt: 1000, createdAt: 5000, body: "saved" },
     openingGap: { topic: true, inputId: "fresh", gapMs: 1 },
   } });
   assert(frames.some(f => f.type === "Compact" && f.payload.compactMode === "activate_prepared"));
@@ -549,7 +548,7 @@ test("cropped source bounds preserve backoff, preparation and activation across 
   assert(handover?.kind === "handover" && handover.event_id !== "note");
   assert.equal(handover.payload.source_first_id, "old");
   assert.equal(handover.payload.source_first_ms, 1000);
-  assert.deepEqual(handover.payload.merged_summary_ids, ["note"]);
+  assert.equal(handover.payload.history_through, undefined);
 });
 
 test("paging an image excerpt preserves the original structured tool text without reading media", async t => {

@@ -36,7 +36,7 @@ async fn race(db: Database, when: StopAt) {
     let mut f = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store, &ctx, &f, SEED).await;
     let machine = "d".repeat(64);
-    let (fixture, original) = pending_call(&store, &ctx, &f, &machine, "interrupted").await;
+    let (fixture, original) = pending_call(&db, &store, &ctx, &f, &machine, "interrupted").await;
     let mut tx = store.write(&ctx, &f).await.unwrap();
     tx.mark_interrupted(Some(&original.device), None, true, &fixture)
         .await
@@ -49,11 +49,13 @@ async fn race(db: Database, when: StopAt) {
     tx.commit().await.unwrap();
 
     if when == StopAt::AlreadyCancelling {
-        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'u','active');
-          INSERT INTO app.bots VALUES(app.current_wid(),'b','u','active');
-          INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','b','u','open');
-          INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
-          VALUES(app.current_wid(),'task','b','u','c','cancelling',1,100)").await;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.tasks SET status='cancelling' WHERE id='task'",
+        )
+        .await;
     }
     if matches!(when, StopAt::Offline | StopAt::Crash) {
         if when == StopAt::Offline {

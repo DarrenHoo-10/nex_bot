@@ -12,6 +12,7 @@ fn checks_version_sequence_and_summary_coverage() -> serde_json::Result<()> {
         source_ref: None,
         created_ms: 12,
         event: Event::Summary {
+            history_through: 2,
             from: 1,
             through: 2,
             content: vec![],

@@ -83,6 +83,13 @@ async fn retire_chat(db: Database) {
     tx.configure_routine(partners.as_ref(),&json!({"botId":bot,"name":"daily","prompt":"sensitive routine","scheduleKind":"interval","intervalMinutes":5}),"UTC").await.unwrap();
     tx.commit().await.unwrap();
     db.seed(store,&ctx,&fence,&format!("
+      INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at)
+        VALUES(app.current_wid(),'private','test','','http','feishu',1),(app.current_wid(),'shared','test','','http','feishu',1);
+      INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,app_secret,bot_id,created_at)
+        VALUES(app.current_wid(),'private','private-app','feishu','fixture','{bot}',1);
+      INSERT INTO app.feishu_shared_apps(wid,connector_id,app_id,brand,bot_id,created_at)
+        VALUES(app.current_wid(),'shared','shared-app','feishu','{bot}',1);
+      INSERT INTO app.feishu_reply_cursors VALUES(app.current_wid(),'{bot}',1);
       INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
         SELECT wid,'run','{task}',workspace_id,owner_user_id,conversation_id,bot_id,id,1,'worker','model',1,'a','ended',1,2 FROM app.runtime_sessions WHERE bot_id='{bot}';
       INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,created_at)
@@ -206,6 +213,9 @@ async fn retire_chat(db: Database) {
     assert_eq!(blocked, 1);
     memory::assert_visible(&db, false).await;
     let clean:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.input_receipt r JOIN app.message m ON (m.wid,m.id)=(r.wid,r.message_id) WHERE m.content='[已遗忘]' AND m.deleted_ms IS NOT NULL)
+        AND NOT EXISTS(SELECT FROM app.personal_feishu_apps) AND NOT EXISTS(SELECT FROM app.feishu_shared_apps)
+        AND NOT EXISTS(SELECT FROM app.feishu_reply_cursors) AND NOT EXISTS(SELECT FROM app.personal_connectors WHERE kind='feishu')
+        AND (SELECT count(*) FROM app.feishu_cleanup WHERE app_id IN ('private-app','shared-app'))=2
         AND NOT EXISTS(SELECT FROM app.chat_visible) AND NOT EXISTS(SELECT FROM app.chat_inbox)
         AND NOT EXISTS(SELECT FROM app.conversation_note_items) AND NOT EXISTS(SELECT FROM app.bot_skills)
         AND NOT EXISTS(SELECT FROM app.transcript) AND NOT EXISTS(SELECT FROM app.conversation_inputs)
@@ -229,4 +239,626 @@ async fn retire_chat(db: Database) {
         json!([])
     );
     assert!(read.transcript(room).await.is_err());
+}
+
+struct FreshBridge;
+#[allow(unused_variables)]
+impl core_domain::domains::runtime::TaskModels<PgWrite> for FreshBridge {
+    fn task_model<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: &'a Value,
+    ) -> Pending<'a, core_domain::domains::runtime::TaskModel> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+}
+#[allow(unused_variables)]
+impl core_domain::domains::runtime::ToolResultMask<PgWrite> for FreshBridge {
+    fn mask_result<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a mut core_wire::content::ToolResult,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+impl<T> core_domain::domains::runtime::ToolRecheck<T> for FreshBridge {
+    fn recheck<'a>(
+        &'a self,
+        _: &'a mut T,
+        _: &'a core_domain::domains::runtime::Operation,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+#[allow(unused_variables)]
+impl core_domain::domains::runtime::Dependencies<PgWrite> for FreshBridge {
+    fn run_options<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Candidate,
+    ) -> Pending<'a, core_domain::domains::runtime::RunOptions> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn permit<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Run,
+        _: core_wire::runner::v1::Purpose,
+        _: &'a str,
+        _: u32,
+    ) -> Pending<'a, core_domain::domains::runtime::Permit> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn sanitize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Run,
+        _: &'a mut core_domain::session::v1::Snapshot,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn visible<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Run,
+        text: &'a str,
+    ) -> Pending<'a, String> {
+        Box::pin(async move { Ok(text.into()) })
+    }
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Run,
+        _: &'a core_domain::domains::runtime::Intent,
+    ) -> Pending<'a, core_domain::domains::runtime::Authorization> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn approval<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Operation,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn dispatch<'a>(
+        &'a self,
+        _: &'a core_domain::domains::runtime::Operation,
+        _: &'a Call,
+    ) -> Pending<'a, core_domain::domains::runtime::Dispatch> {
+        Box::pin(async { Ok(core_domain::domains::runtime::Dispatch::Unknown) })
+    }
+    fn media<'a>(
+        &'a self,
+        _: &'a core_domain::domains::runtime::Run,
+        _: &'a str,
+        _: u64,
+        _: u32,
+        _: &'a Call,
+    ) -> Pending<'a, (String, bool)> {
+        Box::pin(async { Err(CoreError::NotFound) })
+    }
+    fn context<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Run,
+        _: &'a [String],
+    ) -> Pending<'a, core_wire::runner::v1::HandoverInfo> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn activate<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::runtime::Run,
+        _: &'a core_wire::runner::v1::Compact,
+        _: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn ended<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn retention<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+    ) -> Pending<'a, core_domain::domains::runtime::Retention> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+}
+impl core_store::domains::runtime::bridge::Admission for FreshBridge {
+    fn profile<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+    ) -> Pending<'a, Option<core_domain::domains::groups::Bot>> {
+        Box::pin(async move {
+            match tx.lock_bot(bot).await {
+                Ok(profile) => Ok(Some(core_domain::domains::groups::Bot {
+                    name: profile.name,
+                    external: false,
+                    ready: profile.status == "active",
+                })),
+                Err(_) => Ok(None),
+            }
+        })
+    }
+    fn available<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+}
+impl<T> core_store::domains::runtime::bridge::JobFacts<T> for FreshBridge {
+    fn job_state<'a>(
+        &'a self,
+        _: &'a mut T,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+    ) -> Pending<'a, (bool, bool, bool)> {
+        Box::pin(async { Ok((false, false, false)) })
+    }
+}
+#[allow(unused_variables)]
+impl core_store::domains::runtime::bridge::Jobs for FreshBridge {
+    fn recruit<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a Value,
+        _: &'a str,
+        _: &'a Value,
+        _: &'a str,
+    ) -> Pending<'a, (String, String)> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn release<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn free<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn split_card<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn device_hint<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, String> {
+        Box::pin(async { Ok(String::new()) })
+    }
+}
+#[allow(unused_variables)]
+impl core_store::domains::runtime::bridge::GroupState for FreshBridge {
+    fn membership<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: Option<i64>,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn dispatch<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'static str,
+        _: Value,
+    ) -> Pending<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn erase<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn cleanup<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn public_prose(&self, content: &str) -> String {
+        content.into()
+    }
+    fn mime(&self, _: &[u8]) -> Result<String> {
+        Ok("text/plain".into())
+    }
+    fn read_file(&self, _: &str, _: &str, _: &str) -> Result<Value> {
+        Err(CoreError::MissingService)
+    }
+}
+#[allow(unused_variables)]
+impl core_store::domains::runtime::bridge::TodoServices for FreshBridge {
+    fn start_todo_job<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        run: core_domain::domains::todos::Run<'a>,
+    ) -> Pending<'a, String> {
+        Box::pin(async move {
+            let bridge = fresh_bridge();
+            tx.start_todo_job(&bridge, run).await
+        })
+    }
+    fn stop_todo_job<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'static str,
+    ) -> Pending<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn channel<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+    ) -> Pending<'a, Option<(Value, String)>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn propagate<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: Option<&'a core_domain::domains::todos::Tool<'a>>,
+        _: &'a [String],
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn feishu<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a core_domain::domains::todos::Tool<'a>,
+    ) -> Pending<'a, (Vec<String>, Vec<String>)> {
+        Box::pin(async { Ok((vec![], vec![])) })
+    }
+}
+fn fresh_bridge() -> core_store::domains::runtime::bridge::Bridge<FreshBridge> {
+    core_store::domains::runtime::bridge::Bridge {
+        chat: Arc::new(core_store::domains::conversations::fixture::Local),
+        ports: Arc::new(FreshBridge),
+        adjacent: FreshBridge,
+    }
+}
+
+#[tokio::test]
+async fn new_and_reset_bots_work_without_prior_chat_and_ensure_is_idempotent() {
+    use core_domain::domains::{routines::Runtime as _, vault::VaultKey};
+    use core_domain::legacy_crypto::WorkspaceCipher;
+    use core_store::domains::{conversations::fixture::Local, groups::Services as GroupServices};
+
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bridge = fresh_bridge();
+
+        let exercise_without_chat = |bot: String, tag: &'static str| {
+            let store = store.clone();
+            let ctx = ctx.clone();
+            let fence = fence.clone();
+            let bridge = fresh_bridge();
+            let cipher = WorkspaceCipher::from_workspace_key(&[12; 32]).unwrap();
+            let vault_key = VaultKey::from_root(&[11; 32], None).unwrap();
+            let admin = db.admin.clone();
+            async move {
+                let inbox_count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM app.inbox WHERE bot_id=$1 AND owner_id='local-owner' AND workspace_id='personal'",
+                )
+                .bind(&bot)
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+                assert_eq!(inbox_count, 1, "{tag}: create/replace_bot must create inbox");
+
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                // 1. Configure routine directly without chatting (uses real Bridge::ensure).
+                tx.configure_routine(
+                    &bridge,
+                    &json!({
+                        "botId": bot,
+                        "name": format!("plan-{tag}"),
+                        "prompt": "check",
+                        "scheduleKind": "interval",
+                        "intervalMinutes": 5
+                    }),
+                    "UTC",
+                )
+                .await
+                .unwrap();
+                // Repeated ensure / lock_inbox never duplicates app.inbox.
+                bridge.ensure(&mut tx, &bot).await.unwrap();
+                bridge.ensure(&mut tx, &bot).await.unwrap();
+
+                // 2. Save todo assigned to bot and launch its background job (writes app.agent_jobs -> app.inbox).
+                let todo = tx
+                    .save_todo(
+                        &bridge,
+                        &json!({
+                            "id": format!("todo-{tag}"),
+                            "version": 0,
+                            "title": format!("待办-{tag}"),
+                            "owner": bot,
+                            "date": null,
+                            "priority": "普通",
+                            "steps": []
+                        }),
+                        "2026-12-27",
+                    )
+                    .await
+                    .unwrap();
+                let started = tx
+                    .act_todo(
+                        &bridge,
+                        &json!({
+                            "id": todo["id"],
+                            "version": todo["version"],
+                            "action": "start",
+                            "clientId": format!("start-{tag}")
+                        }),
+                        "2026-12-27",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(started["status"], "running");
+
+                // 3. Bind channel (WeCom is the implemented channel in this baseline; D19 Feishu is stubbed).
+                tx.wecom_change(
+                    "save",
+                    &format!("wecom-{tag}"),
+                    &json!({
+                        "botId": bot,
+                        "name": format!("企微-{tag}"),
+                        "wecomBotId": format!("wc-{tag}"),
+                        "secret": "test-secret"
+                    }),
+                    &cipher,
+                    &Local,
+                )
+                .await
+                .unwrap();
+
+                // 4. Join a group without prior chat.
+                let group_svc = GroupServices {
+                    port: &bridge,
+                    key: &vault_key,
+                };
+                let group = tx
+                    .group_command(
+                        &group_svc,
+                        "create",
+                        &json!({
+                            "name": format!("群-{tag}"),
+                            "memberIds": [bot],
+                            "clientId": format!("group-{tag}")
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                assert!(group["id"].as_str().is_some_and(|s| !s.is_empty()));
+                tx.commit().await.unwrap();
+
+                let count_after: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM app.inbox WHERE bot_id=$1")
+                        .bind(&bot)
+                        .fetch_one(&admin)
+                        .await
+                        .unwrap();
+                assert_eq!(count_after, 1, "{tag}: inbox must never duplicate");
+            }
+        };
+
+        // Case A: brand-new bot created via POST /api/bots.
+        let fresh = create(&app, "fresh-no-chat").await;
+        exercise_without_chat(fresh, "fresh").await;
+
+        // Case B: replacement bot created by reset_memory (replace_bot).
+        let to_reset = create(&app, "reset-no-chat").await;
+        let ticket = preview(&app, &to_reset, "reset_memory").await;
+        let (code, executed) = execute(&app, &ticket, "reset-op").await;
+        assert_eq!(code, 202);
+        let replacement = executed["replacementId"]
+            .as_str()
+            .expect("replacement bot id")
+            .to_owned();
+        exercise_without_chat(replacement, "reset").await;
+
+        // Case C: legacy bot row lacking app.inbox — Bridge::ensure backfills it
+        // in workflow -> bot -> inbox order and stays idempotent on repeat calls.
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+             VALUES(app.current_wid(),'legacy-no-inbox','personal','local-owner','Legacy','active')",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for name in ["first", "second"] {
+            tx.configure_routine(
+                &bridge,
+                &json!({
+                    "botId": "legacy-no-inbox",
+                    "name": name,
+                    "prompt": "check",
+                    "scheduleKind": "interval",
+                    "intervalMinutes": 5
+                }),
+                "UTC",
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let legacy_inboxes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.inbox WHERE bot_id='legacy-no-inbox'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(legacy_inboxes, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bot_deletion_cleans_jobs_before_todos_in_a_single_pass() {
+    struct OrderCleaner {
+        owner: CleanupOwner,
+        order: Arc<std::sync::Mutex<Vec<CleanupOwner>>>,
+    }
+    impl Cleaner<PgWrite> for OrderCleaner {
+        fn clean<'a>(&'a self, tx: &'a mut PgWrite, page: Cleanup<'a>) -> Pending<'a, Page> {
+            Box::pin(async move {
+                self.order.lock().unwrap().push(self.owner);
+                core_store::domains::bots::fixture::FixtureCleaner(self.owner)
+                    .clean(tx, page)
+                    .await
+            })
+        }
+        fn verify<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let tasks_owners = Phase::Tasks.owners();
+    let d12_pos = tasks_owners
+        .iter()
+        .position(|o| *o == CleanupOwner::D12)
+        .expect("D12 in Phase::Tasks");
+    let d10_pos = tasks_owners
+        .iter()
+        .position(|o| *o == CleanupOwner::D10)
+        .expect("D10 in Phase::Tasks");
+    assert!(d12_pos < d10_pos, "D12 must run before D10");
+
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot = create(&app, "todo-job-bot").await;
+        let bridge = fresh_bridge();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.save_todo(
+            &bridge,
+            &json!({
+                "id": "todo-job-1",
+                "version": 0,
+                "title": "带后台作业的待办",
+                "owner": bot,
+                "date": null,
+                "priority": "普通",
+                "steps": []
+            }),
+            "2026-12-27",
+        )
+        .await
+        .unwrap();
+        let task_id = tx
+            .start_todo_job(
+                &bridge,
+                core_domain::domains::todos::Run {
+                    todo_id: "todo-job-1",
+                    bot_id: &bot,
+                    session: "owner",
+                    title: "带后台作业的待办",
+                    prompt: "execute".into(),
+                    feedback: "",
+                    source_key: "todo-job:delete-order".into(),
+                    client_key: "todo:delete-order".into(),
+                },
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "UPDATE app.tasks SET status='succeeded',ended_at=created_at+1 WHERE id='{task_id}';
+                 INSERT INTO app.job_archive_batches(wid,id,bot_id,request_key,argument_hash,source,action,result_json,created_at)
+                   VALUES(app.current_wid(),'batch-1','{bot}','req-1','hash','manual','archive','{{}}',1);"
+            ),
+        )
+        .await;
+
+        let ticket = preview(&app, &bot, "delete").await;
+        assert_eq!(execute(&app, &ticket, "clean-jobs-before-todos").await.0, 202);
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut domains = std::collections::BTreeSet::new();
+        let mut phase = Phase::References;
+        loop {
+            domains.extend(phase.owners().iter().copied());
+            if phase == Phase::Finish {
+                break;
+            }
+            phase = Phase::parse(phase.next()).unwrap();
+        }
+        let cleaners = Cleaners::new(domains.into_iter().map(|d| {
+            let cleaner: Arc<dyn Cleaner<PgWrite>> = match d {
+                CleanupOwner::D10 | CleanupOwner::D12 => Arc::new(OrderCleaner {
+                    owner: d,
+                    order: order.clone(),
+                }),
+                CleanupOwner::D07 | CleanupOwner::D08 | CleanupOwner::D11 => {
+                    Arc::new(core_store::domains::bots::fixture::FixtureCleaner(d))
+                }
+                _ => partners.clone(),
+            };
+            (d, cleaner)
+        }))
+        .unwrap();
+
+        let mut blocked = Vec::new();
+        for _ in 0..40 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let Some(work) = tx.next_cleanup().await.unwrap() else {
+                break;
+            };
+            match tx.clean_bot(&cleaners, &work).await {
+                Ok(()) => {
+                    tx.commit().await.unwrap();
+                }
+                Err(err) => {
+                    blocked.push(format!("{err:?}"));
+                    drop(tx);
+                    let mut retry = store.write(&ctx, &fence).await.unwrap();
+                    retry.retry_cleanup(&work).await.unwrap();
+                    retry.commit().await.unwrap();
+                }
+            }
+        }
+
+        assert!(
+            blocked.is_empty(),
+            "jobs must clean before todos with zero retries, got: {blocked:?}"
+        );
+        let deferred: Vec<String> = sqlx::query_scalar(
+            "SELECT deferred_steps FROM app.bot_lifecycle_operations WHERE id='clean-jobs-before-todos'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(deferred.is_empty(), "expected no deferred steps, got {deferred:?}");
+        let op = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_operation("clean-jobs-before-todos", partners.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(op.status, "completed");
+        assert_eq!(*order.lock().unwrap(), vec![CleanupOwner::D12, CleanupOwner::D10]);
+        let remains: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM app.agent_jobs WHERE bot_id=$1),
+                    (SELECT count(*) FROM app.job_archive_batches WHERE bot_id=$1),
+                    (SELECT count(*) FROM app.todos WHERE bot_id=$1)",
+        )
+        .bind(&bot)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(remains, (0, 0, 0));
+    })
+    .await;
 }

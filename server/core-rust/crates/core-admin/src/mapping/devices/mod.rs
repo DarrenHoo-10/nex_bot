@@ -137,6 +137,11 @@ pub const TABLES: &[Mapping] = &[
                 Column::new("grant_version", Integer),
                 Column::new("local_policy_version", Integer),
                 Column::new("status", Text),
+                Column::derived("legacy_unknown", Boolean, |row| {
+                    Ok(Value::Integer(i64::from(
+                        matches!(row.get("status")?, Value::Text(s) if s == "unknown"),
+                    )))
+                }),
                 Column::new("delivery_count", Integer),
                 Column::new("lease_seq", Integer),
                 Column {
@@ -209,7 +214,7 @@ mod tests {
             db.phase("IMPORTING").await;
             let plan = Plan {
                 wid: db.wid,
-                version: "D04-recovery-v2",
+                version: "D04-recovery-v3",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,
@@ -218,6 +223,8 @@ mod tests {
                 path: &path,
                 tables: TABLES,
             }];
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
+                .await;
             let report = plan.run(&db.import, &snapshots, |_| true).await;
             std::fs::remove_file(path).unwrap();
             assert_eq!(report.unwrap().inserted, 7);

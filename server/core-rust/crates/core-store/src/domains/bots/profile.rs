@@ -59,6 +59,16 @@ impl PgWrite {
         };
         sqlx::query("INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode)
           VALUES(app.current_wid(),$1,'personal','local-owner',$2,$3)").bind(&id).bind(policy.to_string()).bind(mode).execute(self.connection()).await.map_err(db_error)?;
+        // Match legacy store.ts createBot: every bot owns an inbox anchor in the
+        // same transaction, strictly after lock_workflow and app.bots.
+        sqlx::query(
+            "INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id)
+          VALUES(app.current_wid(),$1,'local-owner','personal') ON CONFLICT(wid,bot_id) DO NOTHING",
+        )
+        .bind(&id)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         sqlx::query("INSERT INTO app.bot_public_profiles(wid,bot_id,workspace_id,owner_user_id) VALUES(app.current_wid(),$1,'personal','local-owner')")
             .bind(&id).execute(self.connection()).await.map_err(db_error)?;
         links

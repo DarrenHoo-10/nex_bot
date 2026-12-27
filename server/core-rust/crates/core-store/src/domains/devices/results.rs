@@ -172,7 +172,7 @@ impl PgWrite {
     ) -> Result<Settled> {
         let w = self.context().wid();
         let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tool_calls WHERE wid=$1 AND id=$2)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tool_calls WHERE wid=$1 AND id=$2 AND status <> 'ready')")
                 .bind(w)
                 .bind(proof.id)
                 .fetch_one(self.connection())

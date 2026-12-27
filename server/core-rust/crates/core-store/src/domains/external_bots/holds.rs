@@ -100,13 +100,20 @@ impl PgWrite {
                 "activeCalls":d.calls,"activeSessions":d.sessions,"release":true,"superseded":true,
                 "latestLeaseId":s["current"]["leaseId"],"serverTime":now}));
         }
-        if matches && d.online && !release {
-            s["current"] = if s["pending"].is_null() {
+        if matches && d.online {
+            // A report confirms delivery even when sleep won the race.
+            // Never promote or renew a lease that must be released.
+            s["current"] = if release {
+                Value::Null
+            } else if s["pending"].is_null() {
                 s["issued"].take()
             } else {
                 s["pending"].take()
             };
+            s["pending"] = Value::Null;
             s["issued"] = Value::Null;
+            s["renewing"] = json!(false);
+            s["unknownUntil"] = Value::Null;
             s["retryAt"] = json!(0);
             s["failures"] = json!(0);
             s["unknown"] = json!(false);
@@ -122,6 +129,7 @@ impl PgWrite {
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?;
+                self.notify_on_commit("external.result");
             }
         }
         if s["current"].is_object() {

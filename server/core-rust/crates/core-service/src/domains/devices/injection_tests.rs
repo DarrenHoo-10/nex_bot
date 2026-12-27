@@ -5,8 +5,8 @@ async fn active(db: &Database, id: &'static str) -> (WorkspaceContext, WriteFenc
     let ctx = workspace(db.wid, 1).0;
     let f = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store, &ctx, &f, SEED).await;
-    add_mask(&store, &ctx, &f, ORIGINAL).await;
-    let sent = dispatch(&store, &ctx, &f, id).await;
+    let item = add_mask(&store, &ctx, &f, ORIGINAL).await;
+    let sent = dispatch(db, &item, &store, &ctx, &f, id).await;
     (ctx, f, sent)
 }
 
@@ -310,13 +310,21 @@ async fn device_unknown_and_socket_revoke_clear_the_copy_before_the_waiter_resum
             let (ctx, _) = workspace(db.wid, 1);
             let f = ctx.claim(&store, &call()).await.unwrap();
             db.seed(&store, &ctx, &f, SEED).await;
-            add_mask(&store, &ctx, &f, ORIGINAL).await;
+            let item = add_mask(&store, &ctx, &f, ORIGINAL).await;
             let mut tx = store.write(&ctx, &f).await.unwrap();
             let pair = tx
                 .pair_device(&owner(), "linux", None, "linux", None, &[])
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
+            db.seed(&store, &ctx, &f, CALL_PARENTS).await;
+            db.seed(
+                &store,
+                &ctx,
+                &f,
+                &injected_parent(&pair.device_id, "injected", &item),
+            )
+            .await;
             let app = device_app(&store, &ctx, &pair.device_id);
             let g = app.service::<Gateway>().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -19,8 +19,12 @@ use tower::ServiceExt;
 mod contention;
 mod csp;
 mod delivery;
+mod feishu;
+mod finance_proxy;
 mod login_recovery;
 mod resolution;
+mod route_inventory;
+mod speech;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
@@ -237,16 +241,35 @@ async fn fixture_with_receivers(
     receiver: Arc<dyn IdentityChanges>,
     node_router: Option<Router>,
 ) -> Fixture {
-    fixture_settings(db, receiver, node_router, false).await
+    fixture_settings(db, receiver, node_router, false, None).await
 }
 async fn sms_fixture(db: &Database) -> Fixture {
-    fixture_settings(db, Arc::new(Dependencies), None, true).await
+    fixture_settings(db, Arc::new(Dependencies), None, true, None).await
 }
 async fn fixture_settings(
     db: &Database,
     receiver: Arc<dyn IdentityChanges>,
     node_router: Option<Router>,
     phone_enabled: bool,
+    workspace_router: Option<Router>,
+) -> Fixture {
+    fixture_routes(
+        db,
+        receiver,
+        node_router,
+        phone_enabled,
+        workspace_router,
+        &[("GET", "/api/thing/{id}")],
+    )
+    .await
+}
+async fn fixture_routes(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+    phone_enabled: bool,
+    workspace_router: Option<Router>,
+    templates: &[(&'static str, &'static str)],
 ) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
@@ -435,7 +458,7 @@ async fn fixture_settings(
         Backend::new(Endpoint::Loopback(workspace_addr), key(1), 10).unwrap(),
         Backend::new(Endpoint::Loopback(node), key(2), 10).unwrap(),
         key(3),
-        &[("GET", "/api/thing/{id}")],
+        templates,
     )
     .unwrap();
 
@@ -495,10 +518,12 @@ async fn fixture_settings(
         db.other.clone(),
         auth.clone(),
     )
-    .with_service(core_service::domains::identity::ChangeReceiver(receiver));
+    .with_service(core_service::domains::identity::ChangeReceiver(receiver))
+    .with_service(auth.clone());
     let workspace = wh::router(
         &[
             core_service::domains::identity::ROUTES,
+            finance_proxy::WORKSPACE,
             &[
                 wh::Route::new("/api/devices/claim", wh::Timeout::Normal, || {
                     post(
@@ -623,7 +648,7 @@ async fn fixture_settings(
     let servers = vec![
         serve(issuer, server),
         serve(edge, private.clone()),
-        serve(w, workspace.clone()),
+        serve(w, workspace_router.unwrap_or_else(|| workspace.clone())),
         serve(n, node_router.unwrap_or_else(|| old.fallback(csp::content))),
     ];
     Fixture {
@@ -900,6 +925,15 @@ async fn node_and_workspace_have_disjoint_credentials_and_failure_boundaries() {
         let mut tx = f.g.write(&call()).await.unwrap();
         tx.tombstone(&l).await.unwrap();
         tx.commit().await.unwrap();
+        let feishu: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.feishu_cleanup WHERE issuer=$1 AND subject=$2)",
+        )
+        .bind(&l.issuer)
+        .bind(&l.subject)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(feishu, "a deleted account releases its Feishu bindings");
         assert!(matches!(
             f.g.read()
                 .await

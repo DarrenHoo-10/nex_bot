@@ -12,21 +12,14 @@ use core_store::{
 // finish outside the write transaction. Leave room for disk variance.
 const LARGE_RECEIPT_WRITE_LIMIT: Duration = Duration::from_secs(1);
 
-const TOOL: &str = "
-    INSERT INTO app.users VALUES(app.current_wid(),'u','active');
-    INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','u','active');
-    INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','b','u','open');
-    INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
-        VALUES(app.current_wid(),'task','b','u','c','running',1,100,'w');
-    INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
-        run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
-        VALUES(app.current_wid(),'run','task','w','u','c','b','session',1,'host','model',1,'m','active',1);
-    INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
-        assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,
-        canonical_envelope,argument_hash,status,created_at)
-        SELECT d.wid,d.id,p.task_id,'run',d.workspace_id,d.owner_user_id,p.conversation_id,d.bot_id,'session',
-            'entry',d.id,p.tool,'1','device',d.device_id,'{}','{}',p.argument_hash,'executing',1
-        FROM app.device_calls d JOIN app.device_dispatch p USING(wid,id);";
+// CALL_PARENTS and tool_parent create the FK parents before dispatch.
+// Only a test exercising actual settlement starts the matching tool.
+const TOOL: &str = "UPDATE app.tool_calls t SET status='executing'
+    FROM app.device_dispatch p WHERE t.wid=p.wid AND t.id=p.id
+    AND t.tool_name=p.tool AND t.argument_hash=p.argument_hash";
+
+// This ordinary text looks like a missing old vault reference.
+pub(super) const LITERAL: &str = r#"{"text":"sec_abcdefghijkl.field"}"#;
 
 pub(super) fn vault_key() -> VaultKey {
     VaultKey::from_root(&[71; 32], None).unwrap()
@@ -70,7 +63,7 @@ async fn large_device_receipt_stays_well_inside_the_write_limit() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "large").await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "large").await;
         let secret = "A".repeat(1023) + "B";
         add_mask(&store, &ctx, &f, &secret).await;
         let size = 35 * 1024 * 1024;
@@ -103,7 +96,7 @@ async fn large_device_receipt_stays_well_inside_the_write_limit() {
         let kept: bool = sqlx::query_scalar(
             "SELECT status='succeeded' AND result_json='null' AND NOT result_in_tool
              AND result_hash=$1 AND wire_hash=$2 AND received_at IS NOT NULL
-             AND NOT EXISTS(SELECT FROM app.tool_calls WHERE id='large')
+             AND EXISTS(SELECT FROM app.tool_calls WHERE id='large' AND result_json IS NULL)
              FROM app.device_calls WHERE id='large'",
         )
         .bind(&expected)
@@ -125,7 +118,7 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "rotated").await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "rotated").await;
         db.seed(&store, &ctx, &f, TOOL).await;
         let data = json!({"text":"private-value"});
         let proof = ReceiptProof {
@@ -215,7 +208,7 @@ async fn tool_owns_one_large_body_and_duplicate_ack_reuses_the_digest() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "tool").await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "tool").await;
         db.seed(&store, &ctx, &f, TOOL).await;
         let secret = "A".repeat(1023) + "B";
         add_mask(&store, &ctx, &f, &secret).await;
@@ -308,7 +301,7 @@ async fn large_tool_result(db: Database, binary: bool) {
     let (ctx, _) = workspace(db.wid, 1);
     let f = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store, &ctx, &f, SEED).await;
-    let (fixture, link) = pending_call(&store, &ctx, &f, &"c".repeat(64), "large-tool").await;
+    let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"c".repeat(64), "large-tool").await;
     db.seed(&store, &ctx, &f, TOOL).await;
     add_mask(&store, &ctx, &f, "fixture-absent-mask").await;
     let (frame, size) = with_lease(&store, tokio::task::spawn_blocking(move || {
@@ -407,7 +400,7 @@ async fn stopped_task_receipt_settles_once_without_reopening_the_task() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"b".repeat(64), "stopped").await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "stopped").await;
         db.seed(&store, &ctx, &f, TOOL).await;
         let app = device_app(&store, &ctx, &link.device);
         Gateway::cancel_task(&app, &ctx, &f, "task").await.unwrap();
@@ -472,7 +465,7 @@ async fn device_ledger_rejects_sql_null_and_result_bodies() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        pending_call(&store, &ctx, &f, &"a".repeat(64), "pending").await;
+        pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "pending").await;
         db.seed(&store, &ctx, &f, r#"DO $$
             BEGIN
                 IF NOT EXISTS (SELECT FROM app.device_calls WHERE id='pending' AND result_json='null') THEN
@@ -528,7 +521,7 @@ async fn privacy(db: Database, state: Privacy) {
     let (ctx, _) = workspace(db.wid, 1);
     let f = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store, &ctx, &f, SEED).await;
-    let (fixture, link) = pending_call(&store, &ctx, &f, &"d".repeat(64), "private").await;
+    let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"d".repeat(64), "private").await;
     db.seed(&store, &ctx, &f, TOOL).await;
     let marker = "fixture-private-receipt";
     let raw = json!({"text":marker});
@@ -585,7 +578,9 @@ async fn privacy(db: Database, state: Privacy) {
             Privacy::Scrubbed => db.seed(&store,&ctx,&f,
                 "UPDATE app.tool_calls SET retention_stage=2,result_json='null' WHERE id='private'").await,
             Privacy::DeletedTool => db.seed(&store,&ctx,&f,
-                "DELETE FROM app.tool_calls WHERE id='private'").await,
+                // The cross-domain FK requires pruning the device proof first.
+                "DELETE FROM app.device_calls WHERE id='private';
+                 DELETE FROM app.tool_calls WHERE id='private'").await,
             Privacy::DeletedBot => {
                 // D06 authorizes changes to a deleted bot only while dispatching
                 // its own cleanup operation. Enter at the D08 task step.
@@ -613,18 +608,22 @@ async fn privacy(db: Database, state: Privacy) {
             }
             Privacy::Forgetting => unreachable!(),
         }
-        assert_eq!(
-            store.register_result(&ctx, &f, &receipt).await.unwrap(),
-            ReceiptStatus::Settled
-        );
+        let replay = store.register_result(&ctx, &f, &receipt).await;
+        if matches!(state, Privacy::DeletedTool) {
+            assert_eq!(replay, Err(CoreError::Forbidden));
+        } else {
+            assert_eq!(replay, Ok(ReceiptStatus::Settled));
+        }
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
     }
     let absent: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM app.device_calls WHERE id='private' AND result_json='null')
+        "SELECT (EXISTS (SELECT FROM app.device_calls WHERE id='private' AND result_json='null') = $2)
+         AND (EXISTS (SELECT FROM app.tool_calls WHERE id='private') = $2)
          AND NOT EXISTS (SELECT FROM app.device_calls d WHERE strpos(to_jsonb(d)::text,$1)>0)
          AND NOT EXISTS (SELECT FROM app.tool_calls t WHERE strpos(to_jsonb(t)::text,$1)>0)",
     )
     .bind(marker)
+    .bind(!matches!(state, Privacy::DeletedTool))
     .fetch_one(&db.admin)
     .await
     .unwrap();
@@ -644,7 +643,7 @@ pub(super) async fn inject(tx: &mut PgWrite, op: &mut Operation) -> Result<()> {
         .vault_resolve(&vault_key(), id, 1, &["field".into()], &audit)
         .await?;
     op.tool = "device.exec".into();
-    op.args = json!({"secretEnv":{"TOKEN":format!("{id}.field")}});
+    op.args = injected_args(id);
     op.envelope = op.args.to_string();
     op.digest = hash(&op.envelope);
     op.secret = Some(json!({"env":{"TOKEN":material.field("field").unwrap()}}));
@@ -658,21 +657,13 @@ async fn a_literal_reference_in_uninjected_arguments_does_not_suppress_the_resul
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"b".repeat(64), "literal").await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "literal").await;
         db.seed(&store, &ctx, &f, TOOL).await;
-        // This is ordinary text that looks like a missing old vault reference.
-        db.seed(
-            &store,
-            &ctx,
-            &f,
-            r#"UPDATE app.tool_calls SET arguments_json='{"text":"sec_abcdefghijkl.field"}'"#,
-        )
-        .await;
         let raw = json!({"text":"ordinary result"});
         let proof = ReceiptProof {
             id: "literal",
             device: &link.device,
-            digest: &hash("{}"),
+            digest: &hash(LITERAL),
             wire_hash: &hash(&raw.to_string()),
             failed: false,
         };
@@ -737,7 +728,22 @@ struct Dispatch {
     _frames: mpsc::Receiver<Outbound>,
 }
 
+fn injected_args(item: &str) -> Value {
+    json!({"secretEnv":{"TOKEN":format!("{item}.field")}})
+}
+
+fn injected_parent(device: &str, id: &str, item: &str) -> String {
+    let tool = if id == "injected-read" {
+        "device.info"
+    } else {
+        "device.exec"
+    };
+    tool_parent_with_args(device, id, tool, &injected_args(item).to_string())
+}
+
 async fn dispatch(
+    db: &Database,
+    item: &str,
     store: &PgStore,
     ctx: &WorkspaceContext,
     f: &WriteFence,
@@ -751,6 +757,9 @@ async fn dispatch(
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    db.seed(store, ctx, f, CALL_PARENTS).await;
+    db.seed(store, ctx, f, &injected_parent(&link.device, id, item))
+        .await;
     let (c, mut frames) = connection(link);
     let app = device_app(store, ctx, &c.link.device);
     let g = app.service::<Gateway>().unwrap();
@@ -807,9 +816,8 @@ async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) 
         waiting,
         _frames,
         ..
-    } = dispatch(&store, &ctx, &f, "injected").await;
+    } = dispatch(&db, &item, &store, &ctx, &f, "injected").await;
     db.seed(&store, &ctx, &f, TOOL).await;
-    db.seed(&store,&ctx,&f,&format!("UPDATE app.tool_calls SET arguments_json='{{\"secretEnv\":{{\"TOKEN\":\"{item}.field\"}}}}'")).await;
     if legacy {
         db.seed(
             &store,

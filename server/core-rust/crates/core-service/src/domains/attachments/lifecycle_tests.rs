@@ -29,6 +29,9 @@ async fn pages(db: Database) {
     let adapter = AttachmentLifecycle::new(links);
     db.seed(&store, &ctx, &f, SEED).await;
     db.seed(&store,&ctx,&f,"
+        INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'b','fixture',2);
+        INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+            VALUES(app.current_wid(),'shared','b','fixture',1,'user','message','shared','fixture',1);
         INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated)
             SELECT app.current_wid(),'a'||i,'s','b','a','text/plain',1,1 FROM generate_series(1,128) i;
         INSERT INTO app.file_annotations(wid,bot_id,revision,id,\"start\",\"end\",ciphertext)

@@ -149,6 +149,8 @@ INSERT INTO file_annotations(rowid,bot_id,revision,id,start,end,ciphertext) VALU
                 path: &path,
                 tables: TABLES,
             }];
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
+                .await;
             let result = plan.run(&db.import, &files, |_| true).await;
             std::fs::remove_file(path).unwrap();
             result.expect("import");
