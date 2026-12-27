@@ -72,7 +72,9 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_publish_image(&mut self, id: &str, device: &str) -> Result<String> {
-        sqlx::query_scalar("UPDATE app.cli_agent_images SET published=1 WHERE wid=app.current_wid() AND id=$1 AND device_id=$2 RETURNING origin").bind(id).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Invalid)
+        sqlx::query_scalar("UPDATE app.cli_agent_images SET published=1 WHERE wid=app.current_wid() AND id=$1 AND device_id=$2
+          AND NOT EXISTS(SELECT FROM app.cli_bridge_images b WHERE b.wid=app.current_wid() AND b.id=$1)
+          RETURNING origin").bind(id).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Invalid)
     }
     pub async fn cli_stage_upload(&mut self, key: &str, expires: i64) -> Result<()> {
         self.lock_workflow().await?;

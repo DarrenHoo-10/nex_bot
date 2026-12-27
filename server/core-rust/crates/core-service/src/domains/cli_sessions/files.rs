@@ -33,6 +33,16 @@ pub trait Resources: Send + Sync {
         expires: i64,
         call: &'a Call,
     ) -> Pending<'a, ()>;
+    /// Revoke only this workspace's CLI image route. W blocks reads even
+    /// while the directory is unavailable and retries until ticket expiry.
+    fn revoke_image<'a>(
+        &'a self,
+        _ctx: &'a WorkspaceContext,
+        _digest: String,
+        _call: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
     fn origin(&self, device: &str) -> Result<String>;
     /// A host adapter may return a handle only after checking the canonical
     /// path against its authorized directories. Never open an RPC path here.

@@ -147,6 +147,10 @@ async fn send_confirmed_and_wait(
     notify: tokio::sync::watch::Receiver<u64>,
 ) -> ConfirmedOutcome {
     let team_effect = matches!(frame["op"].as_str(), Some("send" | "steer" | "answer"));
+    let has_images = team_effect
+        && frame["args"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("/api/cli-agents/images/"));
     let send_res = match call.check() {
         Ok(()) => {
             services
@@ -156,6 +160,13 @@ async fn send_confirmed_and_wait(
         }
         Err(e) => Err(e),
     };
+    if has_images && matches!(&send_res, Ok(()) | Err(CoreError::UnknownEffect)) {
+        // The writer may already have sent the frame. Publish now, before
+        // waiting for the remote receipt. Recovery can finish this step.
+        if services.hub.admit_bridge(op_id, socket).await.is_err() {
+            return ConfirmedOutcome::Unknown;
+        }
+    }
     match send_res {
         Ok(()) => {
             match wait_op_receipt(services, device, socket, op_id, timeout_ms, call, notify).await {
@@ -724,8 +735,10 @@ async fn prepare_delivery(
     tx: &mut core_store::postgres::PgWrite,
     action: &Value,
     key: &str,
-    send: bool,
+    work: &core_store::domains::teams::Work,
+    copies: &[(String, core_store::domains::cli_sessions::Image)],
 ) -> Result<PreparedDelivery> {
+    let send = work.operation["op"] == "bot-send";
     let (device, _) = session_key(key).ok_or(CoreError::Invalid)?;
     let live = services.hub.team_snapshot(&services.job)?;
     let link = services
@@ -768,9 +781,13 @@ async fn prepare_delivery(
                 code: CliErrorCode::Busy,
                 message: "".into(),
             })?;
+        if !copies.is_empty() {
+            tx.cli_stage_bridge(work, &claimed.id, link.socket, copies)
+                .await?;
+        }
         services
             .hub
-            .deliver_media(tx, device, &mut claimed.args)
+            .sign_cli_media(tx, device, &mut claimed.args, copies)
             .await?;
         if claimed.args["text"]
             .as_str()
@@ -880,7 +897,8 @@ async fn deliver_bot_effect(
         &mut tx,
         &action,
         scope.session,
-        work.operation["op"] == "bot-send",
+        &work,
+        prompt.map_or(&[], |(media, _, _)| media.copies.as_slice()),
     )
     .await;
     let prepared = match tx.end_item(prepared).await? {
@@ -909,15 +927,22 @@ async fn deliver_bot_effect(
         _=tokio::time::sleep_until(call.deadline)=>Err(CoreError::Timeout),
         result=async {
             if let Some((media,info,op))=prompt {
-                services.hub.register_images(&prepared.frame["args"]).await?;
                 if !media.ids.is_empty() || !media.existing.is_empty(){
+                  for registered in [false,true] {
+                    if registered {
+                        services.hub.register_images(&prepared.frame["args"]).await?;
+                    }
                     let proof=super::finance_proof(services,op,call).await?;
                     let mut tx=services.store.write(&services.job,&fence).await?;
                     tx.lock_workflow().await?;
                     locked_call(services,&mut tx,op,Some(info),proof.as_ref()).await?;
                     tx.team_cli_device(&prepared.device,prepared.socket).await?;
                     media.check(&mut tx,info,scope.session).await?;
+                    if registered {
+                        tx.cli_arm_bridge(&prepared.id,prepared.socket,&media.copies).await?;
+                    }
                     tx.commit().await?;
+                  }
                 }
             }
             Ok(())
@@ -966,6 +991,12 @@ async fn deliver_bot_effect(
         .await?;
     if unsent.is_some() {
         services.hub.notify_receipts();
+        if prompt.is_some_and(|(media, _, _)| !media.copies.is_empty()) {
+            let _ = services
+                .hub
+                .retry_image_revocations(Some(&prepared.id))
+                .await;
+        }
     }
     let mut read = services.store.read(&services.job).await?;
     Ok(bot_outcome(id, &read.team_bot_outcome(scope).await?))

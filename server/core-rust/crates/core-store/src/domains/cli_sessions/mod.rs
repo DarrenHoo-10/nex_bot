@@ -282,6 +282,7 @@ pub use ops::*;
 pub use organizer::{OrganizerTurns, TurnPass};
 mod queue;
 pub use queue::*;
+mod bridge_images;
 mod events;
 mod media;
 pub use media::*;

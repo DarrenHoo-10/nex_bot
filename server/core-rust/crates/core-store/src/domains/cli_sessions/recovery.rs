@@ -278,6 +278,7 @@ impl PgWrite {
         })
     }
     pub async fn cli_recover(&mut self, restart: bool, c: &WorkspaceCipher) -> Result<bool> {
+        let more_bridges = self.cli_recover_bridge(c).await?;
         let now = now_ms();
         if restart {
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$1
@@ -313,6 +314,6 @@ impl PgWrite {
             }
         }
         self.cli_reap_settled_changes().await?;
-        Ok(n == 100 || lost.len() == 50)
+        Ok(more_bridges || n == 100 || lost.len() == 50)
     }
 }

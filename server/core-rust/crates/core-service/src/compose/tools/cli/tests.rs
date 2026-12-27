@@ -185,6 +185,7 @@ impl ConfirmedCliSender for MockCliSender {
     }
 }
 
+mod bridge;
 mod stock;
 use std::sync::atomic::Ordering;
 use stock::{Endpoints, StockFixture};
@@ -1426,6 +1427,9 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
 
 #[derive(Default)]
 struct LocalImages {
+    edge: Option<(PgStore, WorkspaceContext)>,
+    fail_on: usize,
+    offline: std::sync::atomic::AtomicBool,
     gate: Option<Arc<Barrier>>,
     count: std::sync::atomic::AtomicUsize,
     fail: std::sync::atomic::AtomicBool,
@@ -1433,15 +1437,31 @@ struct LocalImages {
 impl crate::domains::cli_sessions::Resources for LocalImages {
     fn register<'a>(
         &'a self,
-        _: &'a WorkspaceContext,
-        _: &'static str,
-        _: String,
-        _: i64,
-        _: &'a Call,
+        ctx: &'a WorkspaceContext,
+        kind: &'static str,
+        digest: String,
+        expires: i64,
+        c: &'a Call,
     ) -> Pending<'a, ()> {
-        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let fail = self.fail.load(std::sync::atomic::Ordering::SeqCst);
+        let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        let fail = self.fail.load(Ordering::SeqCst) || n == self.fail_on;
         Box::pin(async move {
+            if let Some((edge, auth)) = &self.edge {
+                use core_wire::internal::{RouteTarget, Target};
+                let fence = auth.claim(edge, c).await?;
+                let mut tx = edge.write(auth, &fence).await?;
+                let resource = core_store::domains::identity::Resource {
+                    destination: RouteTarget {
+                        wid: ctx.wid(),
+                        target: Target::Workspace,
+                    },
+                    version: n as i64,
+                    principal: "local-owner".into(),
+                };
+                tx.register_resource(kind, &digest, &resource, expires)
+                    .await?;
+                tx.commit().await?;
+            }
             if let Some(gate) = &self.gate {
                 gate.stop().await;
             }
@@ -1450,6 +1470,25 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
             } else {
                 Ok(())
             }
+        })
+    }
+    fn revoke_image<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        digest: String,
+        c: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(CoreError::Busy);
+            }
+            if let Some((edge, auth)) = &self.edge {
+                let fence = auth.claim(edge, c).await?;
+                let mut tx = edge.write(auth, &fence).await?;
+                tx.revoke_resource("cli_image", &digest, ctx.wid()).await?;
+                tx.commit().await?;
+            }
+            Ok(())
         })
     }
     fn origin(&self, device: &str) -> Result<String> {
@@ -1521,6 +1560,7 @@ async fn team_lead_uses_private_media_once_and_group_cannot_borrow_it() {
         assert!(wire.contains("--review codex") && wire.contains("https://media.invalid/api/cli-agents/images/"));
         assert!(!wire.contains("/api/attachments/"));
         assert_eq!(wire.matches("?ticket=").count(),1);
+        bridge::check_wire(&h,wire,true).await;
         assert_eq!(images.count.load(std::sync::atomic::Ordering::SeqCst),1);
     }).await;
 }
@@ -1568,6 +1608,7 @@ async fn private_media_binding_failure_and_replay_do_not_resend() {
         assert_eq!(frames.len(),1);
         let wire=frames[0].2["args"]["text"].as_str().unwrap();
         assert!(wire.contains("?ticket="));
+        bridge::check_wire(&h,wire,true).await;
         let mut read=h.store.read(&h.job).await.unwrap();
         let q=read.cli_queue(key,&h.cipher).await.unwrap();
         drop(read);
@@ -1641,6 +1682,8 @@ async fn withdrawing_during_ticket_registration_blocks_the_original_frame() {
         });
         assert!(matches!(result.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
         assert!(h.sender.frames().is_empty());
+        let (owner,_gateway)=bridge::reader(&h).await;
+        bridge::rejected(&h,&owner,1).await;
         h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.bot_cli_dispatches WHERE status='running')
            OR NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE status='withdrawn' AND error_code='not_sent')
            THEN RAISE EXCEPTION 'withdrawal did not release both claims'; END IF; END $$").await;

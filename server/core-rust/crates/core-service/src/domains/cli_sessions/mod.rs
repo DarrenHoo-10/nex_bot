@@ -1198,6 +1198,7 @@ pub const JOBS: &[jobs::Job] = &[
                         break;
                     }
                 }
+                let _ = h.retry_image_revocations(None).await;
                 if restart {
                     let mut cursor = String::new();
                     loop {

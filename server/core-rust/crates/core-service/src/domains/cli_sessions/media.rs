@@ -140,6 +140,16 @@ impl Hub {
         bytes: &[u8],
         call: &Call,
     ) -> Result<Value> {
+        let file = self.encode_image(key, bytes).await?;
+        let mut tx = self.write_workflow(ctx, call).await?;
+        if tx.cli_list(Some(key)).await?.is_empty() {
+            return Err(CoreError::NotFound);
+        }
+        tx.cli_save_image(&file).await?;
+        tx.commit().await?;
+        Ok(json!({"path":format!("/api/cli-agents/images/{}",file.id)}))
+    }
+    pub(crate) async fn encode_image(&self, key: &str, bytes: &[u8]) -> Result<Image> {
         let (d, _) = split(key)?;
         let mime = media_type(bytes)?;
         let id = Uuid::new_v4().to_string();
@@ -148,8 +158,8 @@ impl Hub {
         let ciphertext = tokio::task::spawn_blocking(move || cipher.encrypt(&STANDARD.encode(raw)))
             .await
             .map_err(|_| CoreError::Internal)??;
-        let file = Image {
-            id: id.clone(),
+        Ok(Image {
+            id,
             device: d.into(),
             origin: self.files()?.resources.origin(d)?,
             mime: mime.into(),
@@ -157,16 +167,9 @@ impl Hub {
             ciphertext,
             object: None,
             digest: None,
-        };
-        let mut tx = self.write_workflow(ctx, call).await?;
-        if tx.cli_list(Some(key)).await?.is_empty() {
-            return Err(CoreError::NotFound);
-        }
-        tx.cli_save_image(&file).await?;
-        tx.commit().await?;
-        Ok(json!({"path":format!("/api/cli-agents/images/{id}")}))
+        })
     }
-    pub(super) async fn image(
+    pub(crate) async fn image(
         &self,
         ctx: &WorkspaceContext,
         id: &str,
@@ -429,23 +432,43 @@ impl Hub {
         d: &str,
         args: &mut Value,
     ) -> Result<()> {
+        self.sign_cli_media(tx, d, args, &[]).await
+    }
+    pub(crate) async fn sign_cli_media(
+        &self,
+        tx: &mut PgWrite,
+        d: &str,
+        args: &mut Value,
+        copies: &[(String, Image)],
+    ) -> Result<()> {
         let Some(text) = args["text"]
             .as_str()
             .filter(|s| s.contains("/api/cli-agents/images/"))
         else {
-            return Ok(());
+            return if copies.is_empty() {
+                Ok(())
+            } else {
+                Err(CoreError::Invalid)
+            };
         };
         let pattern=Regex::new(r"(!\[[^\]\n]*\]\()((?:https?://[^/\s()]+)?/api/cli-agents/images/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\?ticket=[0-9]+\.[0-9a-f]{64})?)\)").map_err(|_|CoreError::Internal)?;
         let ids = pattern
             .captures_iter(text)
             .filter_map(|m| m.get(3).map(|v| v.as_str()))
             .collect::<HashSet<_>>();
-        if ids.len() > 5 {
+        if ids.len() > 5
+            || copies
+                .iter()
+                .any(|(_, image)| image.device != d || !ids.contains(image.id.as_str()))
+        {
             return Err(CoreError::Invalid);
         }
         let mut replace = HashMap::new();
         for id in ids {
-            let origin = tx.cli_publish_image(id, d).await?;
+            let origin = match copies.iter().find(|(_, i)| i.id == id) {
+                Some((_, image)) => image.origin.clone(),
+                None => tx.cli_publish_image(id, d).await?,
+            };
             let f = self.files()?;
             if origin != f.resources.origin(d)? {
                 return Err(CoreError::Forbidden);
@@ -473,6 +496,35 @@ impl Hub {
     }
 }
 impl Hub {
+    pub(crate) async fn admit_bridge(&self, op: &str, socket: Uuid) -> Result<()> {
+        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
+        tx.cli_admit_bridge(op, socket).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn retry_image_revocations(&self, op: Option<&str>) -> Result<()> {
+        let Some(files) = self.0.files.get() else {
+            return Ok(());
+        };
+        let mut call = self.call();
+        // An unavailable directory must not hold the queue loop or a
+        // definitely rejected dispatch open. The retry lives in W.
+        call.deadline = Instant::now() + Duration::from_millis(500);
+        let mut tx = self.write_workflow(&self.0.job, &call).await?;
+        let ids = tx.cli_bridge_revocations(op).await?;
+        tx.commit().await?;
+        for id in ids {
+            call.check()?;
+            let _ = tokio::time::timeout_at(
+                call.deadline,
+                files.resources.revoke_image(&self.0.job, hash(&id), &call),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn register_images(&self, args: &Value) -> Result<()> {
         let Some(text) = args["text"].as_str().filter(|s| s.contains("?ticket=")) else {
             return Ok(());

@@ -1,5 +1,6 @@
 //! Prepare an assistant prompt using the D14 attachment and D25 media paths.
 use super::{args::*, *};
+use core_store::domains::cli_sessions::Image;
 use core_store::{Store, domains::teams::BotCallInfo};
 use regex::Regex;
 use std::{
@@ -77,6 +78,7 @@ pub(super) fn instructions(workers: &[TeamRole]) -> String {
 pub(super) struct Prompt {
     pub text: String,
     pub ids: Vec<String>,
+    pub copies: Vec<(String, Image)>,
     pub existing: HashSet<String>,
     automatic: bool,
 }
@@ -120,7 +122,7 @@ async fn bridge(
     id: &str,
     explicit: bool,
     call: &Call,
-) -> Result<(String, String)> {
+) -> Result<(String, String, Image)> {
     call.check()?;
     let (row, blob) = {
         let mut tx = s.store.read(&s.job).await?;
@@ -147,13 +149,15 @@ async fn bridge(
     {
         return Err(invalid("附件不存在或不可访问"));
     }
-    let v=s.hub.upload_image(&s.job,key,&bytes,call).await.map_err(|e|match e{
+    call.check()?;
+    let image=s.hub.encode_image(key,&bytes).await.map_err(|e|match e{
         CoreError::Invalid=>invalid("附件不是 NexAgent 支持的图片或视频格式（仅支持 PNG、JPEG、WebP 图片或 MP4、WebM、MOV 视频）"),
         _=>e
     })?;
     Ok((
         row.file.name,
-        v["path"].as_str().ok_or(CoreError::Invalid)?.to_owned(),
+        format!("/api/cli-agents/images/{}", image.id),
+        image,
     ))
 }
 
@@ -186,6 +190,7 @@ pub(super) async fn prepare(
         return Ok(Prompt {
             text: text.into(),
             ids: vec![],
+            copies: vec![],
             existing,
             automatic: false,
         });
@@ -230,7 +235,7 @@ pub(super) async fn prepare(
     let mut replaced = HashSet::new();
     let mut body = LINK
         .replace_all(text, |m: &regex::Captures<'_>| {
-            let Some((name, path)) = files.get(&m[2]) else {
+            let Some((name, path, _)) = files.get(&m[2]) else {
                 return m[0].to_owned();
             };
             replaced.insert(m[2].to_owned());
@@ -249,7 +254,7 @@ pub(super) async fn prepare(
     if let Some(ids) = ids {
         for id in ids {
             if !replaced.contains(&id) {
-                let (name, path) = files.get(&id).ok_or(CoreError::Invalid)?;
+                let (name, path, _) = files.get(&id).ok_or(CoreError::Invalid)?;
                 append.push(reference(name, path));
             }
         }
@@ -291,7 +296,11 @@ pub(super) async fn prepare(
     }
     Ok(Prompt {
         text: body,
-        ids: files.into_keys().collect(),
+        ids: files.keys().cloned().collect(),
+        copies: files
+            .into_iter()
+            .map(|(id, (_, _, image))| (id, image))
+            .collect(),
         existing,
         automatic,
     })

@@ -1225,6 +1225,22 @@ fn device_app_with(
     .with_service(gateway_with(s, owner, runtime, auxiliary, cli))
 }
 
+pub(crate) fn cli_reader_gateway(ctx: WorkspaceContext) -> Arc<Gateway> {
+    let mut test_owner = owner();
+    test_owner.user = "local-owner".into();
+    Arc::new(gateway_with(
+        Arc::new(Fixture {
+            ctx,
+            device: "cli-reader".into(),
+            count: AtomicUsize::new(0),
+        }),
+        test_owner,
+        None,
+        None,
+        None,
+    ))
+}
+
 fn fixture_gateway(
     s: Arc<Fixture>,
     auxiliary: Option<Arc<dyn AuxiliaryPort>>,

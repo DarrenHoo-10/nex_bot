@@ -12,6 +12,16 @@ pub struct Work {
     observation: Uuid,
 }
 impl Work {
+    pub(crate) fn bot_send_attempt(&self) -> Result<(&str, Uuid)> {
+        if self.lookup() || self.operation["op"] != "bot-send" {
+            return Err(CoreError::Conflict);
+        }
+        Ok((
+            self.key.as_str(),
+            self.attempt.as_ref().ok_or(CoreError::Conflict)?.attempt_id,
+        ))
+    }
+
     pub fn lookup(&self) -> bool {
         self.attempt.is_none() || self.operation["lookupOnly"] == true
     }
@@ -58,7 +68,7 @@ impl Registration for TeamResult<'_> {
     type Output = ();
 
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.team_settle_delivery(self.cipher, self.job, self.result, self.unsent)
+        tx.team_settle_delivery(self.cipher, self.job, self.result, self.unsent, false)
             .await
     }
 }
@@ -608,8 +618,57 @@ impl PgWrite {
         job: impl std::borrow::Borrow<Work>,
         reply: &V,
     ) -> Result<()> {
-        self.team_settle_delivery(cipher, job.borrow(), reply, None)
+        self.team_settle_delivery(cipher, job.borrow(), reply, None, false)
             .await
+    }
+
+    // Recovery holds the workflow lock. Only a persisted *registering*
+    // phase proves this producer could never have entered its writer.
+    pub(crate) async fn team_recover_bridge(
+        &mut self,
+        c: &WorkspaceCipher,
+        id: &str,
+        socket: Uuid,
+        effect: &str,
+        token: Uuid,
+    ) -> Result<()> {
+        let row:Option<(String,String,String)>=sqlx::query_as("SELECT o.state,o.payload_ref,e.payload
+            FROM app.cli_bridge_images b JOIN app.outbox o USING(wid,effect_key,attempt_id)
+            JOIN app.cli_team_effects e USING(wid,effect_key)
+            WHERE b.wid=app.current_wid() AND b.op_id=$1 AND b.socket=$2 AND b.effect_key=$3
+            AND b.attempt_id=$4 AND b.phase='registering' AND o.kind=$5 AND o.state IN ('sending','unknown')
+            LIMIT 1 FOR UPDATE OF o").bind(id).bind(socket).bind(effect).bind(token).bind(TOPIC)
+            .fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((state, payload_ref, ciphertext)) = row else {
+            // The attempt no longer owns the envelope. Do not disturb any
+            // later receipt or another queue entry. No frame could use these IDs.
+            return self.cli_discard_bridge(id, socket).await;
+        };
+        let key = EffectKey::from_stored(effect)?;
+        let operation = c.decrypt_json::<V>(&ciphertext)?;
+        if operation["op"] != "bot-send" {
+            return Err(CoreError::Conflict);
+        }
+        let job = Work {
+            operation,
+            attempt: (state == "sending").then(|| Attempt {
+                key: key.clone(),
+                attempt_id: token,
+                kind: TOPIC.into(),
+                payload_ref,
+            }),
+            key,
+            proof: Some(token),
+            observation: Uuid::new_v4(),
+        };
+        self.team_settle_delivery(
+            c,
+            &job,
+            &json!({"ok":false,"notExecuted":true,"code":"not_sent"}),
+            Some((id, socket)),
+            true,
+        )
+        .await
     }
 
     async fn team_settle_delivery(
@@ -618,6 +677,7 @@ impl PgWrite {
         job: &Work,
         reply: &V,
         unsent: Option<(&str, Uuid)>,
+        recovered_pending: bool,
     ) -> Result<()> {
         // Normalize object order before entering the workspace lock. Keep
         // array order and integer precision in the receipt comparison.
@@ -667,14 +727,17 @@ impl PgWrite {
         } else {
             "unknown"
         };
-        if current != Some(token) || state != expected {
+        // The lease sweeper may have moved this very attempt to unknown
+        // while the original writer was still deciding whether to accept.
+        let rejected_after_expiry = unsent.is_some() && state == "unknown";
+        if current != Some(token) || (state != expected && !rejected_after_expiry) {
             return Err(CoreError::StaleFence);
         }
         if let Some((id, socket)) = unsent {
             // An identical retry has already returned above. On the first
             // attempt require an actual release of this exact D25 delivery.
             if reply["notExecuted"] != true
-                || job.lookup()
+                || (job.lookup() && !recovered_pending)
                 || !matches!(s(&job.operation, "op"), "bot-send" | "approve")
                 || self
                     .cli_late_team_effect(id)
@@ -686,8 +749,10 @@ impl PgWrite {
             {
                 return Err(CoreError::UnknownEffect);
             }
+            self.cli_discard_bridge(id, socket).await?;
         }
-        self.team_apply_result(cipher, job, reply).await?;
+        self.team_apply_result(cipher, job, reply, rejected_after_expiry.then_some(token))
+            .await?;
         exec!(self,"INSERT INTO app.cli_team_result_receipts(wid,effect_key,attempt_id,observation_id,result_hash)
             VALUES(app.current_wid(),$1,$2,$3,$4)
             ON CONFLICT(wid,effect_key) DO UPDATE SET attempt_id=excluded.attempt_id,
@@ -701,9 +766,11 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         job: &Work,
         reply: &V,
+        rejected_attempt: Option<Uuid>,
     ) -> Result<()> {
         let now = self.team_time().await?;
-        let lookup = job.lookup();
+        // The exact producer rejection above is independent of any device lookup.
+        let lookup = job.lookup() && rejected_attempt.is_none();
         let op = &job.operation;
         let mut evidence = if reply.is_object() {
             reply.clone()
@@ -763,7 +830,7 @@ impl PgWrite {
             || matches!(s(reply, "status"), "unknown" | "uncertain")
             || !reply["ok"].is_boolean();
         let reference = s(op, "id");
-        if let Some(attempt) = job.attempt.as_ref() {
+        if let Some(attempt) = job.attempt.as_ref().filter(|_| rejected_attempt.is_none()) {
             if !lookup
                 && !uncertain
                 && !ok
@@ -823,7 +890,7 @@ impl PgWrite {
         } else {
             self.reconcile(
                 &job.key,
-                job.proof.ok_or(CoreError::Conflict)?,
+                rejected_attempt.or(job.proof).ok_or(CoreError::Conflict)?,
                 "cli.team",
                 reference,
                 if ok {
