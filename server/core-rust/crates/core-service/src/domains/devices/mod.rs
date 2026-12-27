@@ -776,7 +776,7 @@ async fn manage(
     }
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 impl Gateway {
     /// D02 owner-only entry for manual investigation. No receipt body is

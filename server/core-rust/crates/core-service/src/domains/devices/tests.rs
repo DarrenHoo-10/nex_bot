@@ -597,7 +597,7 @@ async fn receive(client: &mut Client) -> Wire {
         .unwrap()
         .unwrap()
 }
-async fn json_frame(client: &mut Client) -> Value {
+pub(crate) async fn json_frame(client: &mut Client) -> Value {
     serde_json::from_str(receive(client).await.to_text().unwrap()).unwrap()
 }
 #[tokio::test]
@@ -1105,6 +1105,16 @@ fn device_app(
     ctx: &WorkspaceContext,
     device: &str,
 ) -> AppState {
+    device_app_with_runtime(store, ctx, device, owner(), None)
+}
+
+pub(crate) fn device_app_with_runtime(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+    owner: Owner,
+    runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+) -> AppState {
     let s = Arc::new(Fixture {
         ctx: ctx.clone(),
         device: device.into(),
@@ -1122,11 +1132,11 @@ fn device_app(
     .with_service(vault_key())
     .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
     .with_service(Gateway::new(
-        owner(),
+        owner,
         Ports {
             identity: s.clone(),
             finance: s.clone(),
-            runtime: s.clone(),
+            runtime: runtime.unwrap_or_else(|| s.clone()),
             views: s.clone(),
             wake: s.clone(),
             auxiliary: s.clone(),
@@ -2000,7 +2010,7 @@ async fn open_device(addr: std::net::SocketAddr, token: &str) -> Client {
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
-async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
+pub(crate) async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
     let mut node = open_device(addr, token).await;
     node.send(Wire::text(hello().to_string())).await.unwrap();
     assert_eq!(json_frame(&mut node).await["type"], "bound");

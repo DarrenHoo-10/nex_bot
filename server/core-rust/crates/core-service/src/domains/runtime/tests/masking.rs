@@ -16,7 +16,7 @@ fn proof<'a>(op: &'a Operation, wire: &'a str) -> devices::ReceiptProof<'a> {
     }
 }
 
-fn owner() -> devices::Owner {
+pub(super) fn owner() -> devices::Owner {
     devices::Owner {
         workspace: "personal".into(),
         user: "fixture".into(),
@@ -28,7 +28,7 @@ fn owner() -> devices::Owner {
 }
 
 // Bind an actual D04 connection to the tool attempt created by the D08 driver.
-async fn device(db: &Database, d: &Driver) -> Link {
+pub(super) async fn device(db: &Database, d: &Driver) -> Link {
     let link = Link {
         device: "d".into(),
         credential: "credential".into(),
@@ -57,7 +57,7 @@ async fn device(db: &Database, d: &Driver) -> Link {
     link
 }
 
-async fn outside(d: &Driver, key: &VaultKey, body: Value) -> PreparedDeviceResult {
+pub(super) async fn outside(d: &Driver, key: &VaultKey, body: Value) -> PreparedDeviceResult {
     let masks = d
         .store
         .read(&d.ctx)
