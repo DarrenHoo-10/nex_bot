@@ -125,18 +125,35 @@ pub struct ReceiptProof<'a> {
     pub wire_hash: &'a str,
     pub failed: bool,
 }
+/// Final D04 encoding and its digest. Borrow both without re-encoding or
+/// masking the result again in the tool ledger.
+#[derive(Clone, Copy)]
+pub struct MaskedResult<'a> {
+    pub json: &'a str,
+    pub digest: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// D08 stored the body with the matching tool call.
+    InTool,
+    /// No tool call owns this result. D04 keeps the body.
+    Kept,
+}
+
 /// D08 supplies verified tool facts and performs tool/task transitions in
 /// the same write. Results from devices always pass D16 before storage.
 pub trait Runtime<W>: Send + Sync {
     fn task_label<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, String>;
     fn prepare<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, Operation>;
-    fn masked<'a>(&'a self, tx: &'a mut W, id: &'a str, result: Value) -> Pending<'a, Value>;
+    /// D04 checked the vault revision under the workflow lock in this
+    /// transaction. Store masked.json verbatim if a tool owns the result.
     fn settle<'a>(
         &'a self,
         tx: &'a mut W,
         proof: &'a ReceiptProof<'a>,
-        masked: &'a Value,
-    ) -> Pending<'a, bool>;
+        masked: MaskedResult<'a>,
+    ) -> Pending<'a, Settled>;
     /// D08 closes the corresponding unknown tool without applying its
     /// untrusted response. A reviewed device call can never be reissued.
     fn reviewed<'a>(

@@ -20,6 +20,7 @@ import { feishuScanToken } from "./feishu/module.ts";
 import { GOOGLE_CALLBACK } from "./gmail-provider.ts";
 import { GITHUB_CALLBACK } from "./github-provider.ts";
 import { CLI_STREAM_PATH } from "./upgrade.ts";
+import { refuseUpgrade } from "./owner-socket.ts";
 import { cliImageId } from "../../shared/cli-images.ts";
 
 type App = Awaited<ReturnType<typeof createPersonalApp>>;
@@ -1260,7 +1261,14 @@ export async function runLegacyService(
     try {
       const verified = signedLegacyRequest(req, config, signingKey, apps);
       requireLegacy(verified.kind !== "body");
-      verifyLegacySession(verified, req);
+      try {
+        verifyLegacySession(verified, req);
+      } catch (error) {
+        if (error instanceof IdentityError && [401, 403, 429, 503].includes(error.status)) {
+          return refuseUpgrade(socket, error.status);
+        }
+        throw error;
+      }
       verified.entry.app.handleUpgrade(req, socket, head);
     } catch { socket.destroy(); }
   });
