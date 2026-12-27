@@ -233,6 +233,7 @@ async fn stale_cut_and_partial_workspace_are_not_deletion_evidence() {
             .unwrap();
         let out = postgres::fixture(&db.admin, scope).await.unwrap();
         assert!(out.public_ready && !out.primary_ready);
+        assert!(out.frozen);
         assert!(out.state.contains_key("user_sessions"));
         assert!(!out.state.contains_key("devices"));
         assert!(out.inventory.is_empty());
@@ -287,6 +288,10 @@ async fn role_checks_reject_writers_and_rls_filtered_reads() {
         );
         let snapshot = postgres::capture(&db.shadow, scope).await.unwrap();
         assert!(snapshot.primary_ready);
+        assert!(!snapshot.frozen);
+        db.phase("FROZEN").await;
+        let partial = postgres::capture(&db.shadow, scope).await.unwrap();
+        assert!(!partial.frozen);
         db.admin
             .execute(format!("GRANT UPDATE ON app.todos TO {name}").as_str())
             .await
@@ -321,15 +326,17 @@ fn archive_authenticates_scope_age_and_bytes_preserves_last_good_and_rotates() {
         .insert("example".into(), vec![json!({"token":"synthetic-only"})]);
     for i in 1..=5 {
         snapshot.captured_ms = i;
+        snapshot.frozen = i == 5;
         let meta = store.publish(&snapshot).unwrap();
         assert_eq!(meta.captured_ms, i);
+        assert_eq!(meta.frozen, snapshot.frozen);
         assert_eq!(
             serde_json::to_value(&meta)
                 .unwrap()
                 .as_object()
                 .unwrap()
                 .len(),
-            4
+            5
         );
     }
     assert_eq!(
@@ -340,14 +347,19 @@ fn archive_authenticates_scope_age_and_bytes_preserves_last_good_and_rotates() {
             .count(),
         3
     );
-    let meta: archive::Supplement = files::json(&latest).unwrap();
+    let mut meta: archive::Supplement = files::json(&latest).unwrap();
+    assert!(meta.frozen);
+    meta.frozen = false;
+    assert!(load(root, &key, scope, &meta, 5).is_err());
+    meta.frozen = true;
     snapshot.captured_ms = 2;
     assert!(store.publish(&snapshot).is_err());
     assert!(files::json::<archive::Supplement>(&latest).unwrap() == meta);
     let out = load(root, &key, scope, &meta, 900_005).unwrap();
     assert_eq!(out.state["example"][0]["token"], "synthetic-only");
     assert!(load(root, &key, scope, &meta, 900_006).is_err());
-    assert!(load(root, &key, scope, &meta, 4).is_err());
+    assert!(load(root, &key, scope, &meta, 4).unwrap().frozen);
+    assert!(load(root, &key, scope, &meta, 5 - 5_001).is_err());
     assert!(
         load(
             root,
@@ -407,12 +419,21 @@ async fn repeatable_read_pins_the_primary_and_public_snapshot_together() {
         sqlx::query("INSERT INTO app.device_dispatch VALUES($1,'call','phone','cred',gen_random_uuid(),$2,1,1,
                 'task','conversation','tool',NULL,repeat('a',64),false)")
             .bind(db.wid).bind(db.cut).execute(&mut *write).await.unwrap();
+        sqlx::query(
+            "UPDATE control.authority SET phase='FROZEN',first_write_at=now() WHERE cut_id=$1",
+        )
+        .bind(db.cut)
+        .execute(&mut *write)
+        .await
+        .unwrap();
         write.commit().await.unwrap();
         let first = postgres::read(&mut view, scope).await.unwrap();
+        assert!(!first.frozen);
         assert!(first.state["deleted_subjects"].is_empty());
         assert!(first.state["device_calls"].is_empty());
         view.commit().await.unwrap();
         let second = postgres::fixture(&db.admin, scope).await.unwrap();
+        assert!(second.frozen);
         assert_eq!(second.state["deleted_subjects"].len(), 1);
         assert_eq!(second.state["device_calls"].len(), 1);
         let row = &second.state["device_calls"][0];

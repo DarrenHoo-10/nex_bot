@@ -19,17 +19,22 @@ function reset(s,report) {
   });
 }
 
-export function sanitize({ctx,snapshot,records,missing_logs=0},progress=()=>{}) {
-  validateRequest(ctx,'sanitize',snapshot);
+export function sanitize({ctx,snapshot,records,log_issues={}},progress=()=>{}) {
+  validateRequest(ctx,'sanitize',snapshot,log_issues);
+  const missingLogs=Object.keys(log_issues).length;
   beginAttempt(ctx);
   snapshot??={state:{},inventory:{},evidence:{},unavailable:['emergency']};
   const source=original(ctx,snapshot,records);
   const report={version:2,at:Date.now(),reset:source.reset,accounts:{},skipped:{},removed:{},protections:{},
-    missingLogs:missing_logs,unavailable:snapshot.unavailable,
+    missingLogs,logIssues:log_issues,unavailable:snapshot.unavailable,
     inputs:Object.fromEntries(['state','inventory','evidence'].map(k=>[k,
       Object.fromEntries(Object.entries(snapshot[k]).map(([name,rows])=>[name,rows.length]))])),
     warnings:['internal_summary_retry','matter_extraction','memory_vectors','book_composition',
       'organizer_wakeup','memory_health_notice','display_cache']};
+  if (missingLogs) {
+    report.logFallback=ctx.emergency?'emergency':'frozen_export';
+    report.warnings.push('protection_log_unavailable');
+  }
   if (!ctx.legacy_directory || !existsSync(ctx.legacy_directory)) report.warnings.push('legacy_directory_unavailable');
   if (ctx.offline) {
     report.reviewWindow={from:snapshot.captured_ms??null,to:report.at};

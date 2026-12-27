@@ -54,6 +54,9 @@ pub struct Snapshot {
     format: u32,
     pub scope: Scope,
     pub captured_ms: i64,
+    /// Both authority rows were FROZEN in the transaction that read the data.
+    #[serde(default)]
+    pub frozen: bool,
     pub public_ready: bool,
     pub primary_ready: bool,
     pub state: Tables,
@@ -67,6 +70,7 @@ impl Snapshot {
             format: 1,
             scope,
             captured_ms,
+            frozen: false,
             public_ready: false,
             primary_ready: false,
             state: Tables::new(),

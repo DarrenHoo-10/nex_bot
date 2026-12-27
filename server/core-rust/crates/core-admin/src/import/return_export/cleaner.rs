@@ -5,6 +5,7 @@ use core_store::domains::identity::protection::{ProtectionLog, Record, Tail, sca
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
@@ -51,7 +52,9 @@ fn snapshot(input: &Input, scope: Scope, now: i64) -> Result<Option<Snapshot>> {
     }
     let selected = input.export.as_ref().ok_or(Error::Invalid)?;
     let meta = &selected.meta;
-    if selected.scope != scope
+    if input.offline.is_none()
+        || (input.offline == Some(false) && !meta.frozen)
+        || selected.scope != scope
         || Some(meta.captured_ms) != input.exported_ms
         || input.supplement.as_ref()
             != Some(&meta.path(&super::archive::directory(&selected.directory, scope))?)
@@ -61,25 +64,20 @@ fn snapshot(input: &Input, scope: Scope, now: i64) -> Result<Option<Snapshot>> {
     load(&selected.directory, &selected.key_file, scope, meta, now).map(Some)
 }
 
-fn log(path: &Path, scope: Scope, public: bool) -> Result<Vec<Record>> {
-    let workspace = (!public).then_some(scope.wid);
-    let dir = path.parent().ok_or(Error::Invalid)?;
-    if ProtectionLog::path(dir, scope.cut_id, workspace) != path {
-        return Err(Error::Integrity);
-    }
-    files::private(path, false).map_err(|_| Error::Source)?;
+fn log(path: &Path, scope: Scope, public: bool) -> std::result::Result<Vec<Record>, &'static str> {
+    let mut file = File::open(path).map_err(|_| "unreadable")?;
     let mut records = Vec::new();
     let expected = if public { scope.edge } else { scope.wid };
-    let tail = scan(&mut File::open(path)?, scope.cut_id, |record| {
+    let tail = scan(&mut file, scope.cut_id, |record| {
         if record.action.edge() != public || record.wid.unwrap_or(scope.edge) != expected {
             return Err(core_domain::CoreError::Invalid);
         }
         records.push(record);
         Ok(())
     })
-    .map_err(|_| Error::Integrity)?;
+    .map_err(|_| "corrupt")?;
     if tail != Tail::Complete {
-        return Err(Error::Integrity);
+        return Err("incomplete");
     }
     Ok(records)
 }
@@ -90,7 +88,7 @@ struct Request {
     ctx: Value,
     snapshot: Option<Snapshot>,
     records: Vec<Record>,
-    missing_logs: usize,
+    log_issues: BTreeMap<&'static str, &'static str>,
 }
 
 fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> {
@@ -109,7 +107,7 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
         ctx,
         snapshot: None,
         records: Vec::new(),
-        missing_logs: 0,
+        log_issues: BTreeMap::new(),
     };
     if action == "decrypt-probe" {
         return Ok(req);
@@ -123,7 +121,10 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
         .iter()
         .enumerate()
     {
-        let outcome = log(path, scope, i == 0);
+        let dir = path.parent().ok_or(Error::Invalid)?;
+        if ProtectionLog::path(dir, scope.cut_id, (i == 1).then_some(scope.wid)) != *path {
+            return Err(Error::Integrity);
+        }
         let actual = if path.try_exists()? {
             Value::String(files::hash(path).map_err(|_| Error::Source)?)
         } else {
@@ -132,12 +133,27 @@ fn evidence(action: &'static str, ctx: Value, input: &Input) -> Result<Request> 
         if actual != req.ctx["input"]["protection"][i] {
             return Err(Error::Integrity);
         }
+        let outcome = if actual.is_null() {
+            Err("missing")
+        } else {
+            log(path, scope, i == 0)
+        };
         match outcome {
             Ok(rows) => req.records.extend(rows),
-            Err(_) if input.emergency == Some(true) || input.offline == Some(false) => {
-                req.missing_logs += 1
+            Err(issue) => {
+                let source = if input.emergency == Some(true) {
+                    "emergency"
+                } else if input.offline == Some(false)
+                    && req.snapshot.as_ref().is_some_and(|s| s.frozen)
+                {
+                    "frozen_export"
+                } else {
+                    return Err(Error::Integrity);
+                };
+                let area = if i == 0 { "edge" } else { "workspace" };
+                eprintln!("return {action} warning {area} log_{issue} {source}");
+                req.log_issues.insert(area, issue);
             }
-            Err(e) => return Err(e),
         }
     }
     Ok(req)
@@ -452,6 +468,22 @@ mod tests {
             )
         };
         assert!(read(&ctx).unwrap().snapshot.is_some());
+        let mut online = ctx.clone();
+        online["offline"] = json!(false);
+        assert!(read(&online).is_err());
+        // A forged bit in the external manifest cannot upgrade the
+        // encrypted periodic export even with an intact log pair.
+        online["export"]["meta"]["frozen"] = json!(true);
+        assert!(read(&online).is_err());
+        data.frozen = true;
+        let fresh = store.publish(&data).unwrap();
+        online["export"]["meta"] = json!(fresh);
+        online["supplement"] = json!(
+            fresh
+                .path(&super::super::archive::directory(root, scope))
+                .unwrap()
+        );
+        assert!(read(&online).unwrap().log_issues.is_empty());
         ctx["supplement"] = json!(root.join("unselected"));
         assert!(read(&ctx).is_err());
         ctx["supplement"] = json!(path);
@@ -460,7 +492,18 @@ mod tests {
         ctx["logs"] = json!([edge, work]);
         std::fs::write(&work, [1u8]).unwrap();
         assert!(read(&ctx).is_err());
+        assert!(read(&online).is_err()); // changed after pinning
         ctx["input"]["protection"][1] = json!(files::hash(&work).unwrap());
+        assert!(read(&ctx).is_err());
+        online["input"] = ctx["input"].clone();
+        assert_eq!(read(&online).unwrap().log_issues["workspace"], "incomplete");
+        std::fs::write(&edge, [255u8; 4]).unwrap();
+        online["input"]["protection"][0] = json!(files::hash(&edge).unwrap());
+        let fallback = read(&online).unwrap();
+        assert_eq!(fallback.log_issues["edge"], "corrupt");
+        assert_eq!(fallback.log_issues["workspace"], "incomplete");
+        assert!(fallback.snapshot.unwrap().frozen);
+        ctx["input"] = online["input"].clone();
         assert!(read(&ctx).is_err());
         ctx["emergency"] = json!(true);
         assert!(read(&ctx).is_err());
@@ -470,7 +513,7 @@ mod tests {
         ctx["offline"] = json!(false);
         let emergency = read(&ctx).unwrap();
         assert!(emergency.snapshot.is_none());
-        assert_eq!(emergency.missing_logs, 1);
+        assert_eq!(emergency.log_issues["workspace"], "incomplete");
     }
 }
 

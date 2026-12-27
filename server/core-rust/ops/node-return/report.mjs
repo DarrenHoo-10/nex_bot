@@ -54,7 +54,7 @@ function accountDigest(ctx) {
   return digest([ctx.cut_id,ctx.cut_epoch,ctx.input.attempt,ctx.issuer,pairs]);
 }
 
-export function validateRequest(ctx, kind, snapshot) {
+export function validateRequest(ctx, kind, snapshot, logIssues) {
   const input=ctx.input;
   if (!input || !uuid.test(input.cut_id) || !uuid.test(input.rollback_id) || !uuid.test(input.attempt) ||
       !Number.isSafeInteger(input.cut_epoch) || input.cut_epoch<=0 || input.epoch!==input.cut_epoch+1 ||
@@ -67,11 +67,13 @@ export function validateRequest(ctx, kind, snapshot) {
   for (const key of ['cut_id','cut_epoch','rollback_id','epoch','offline','emergency','pg_system_id']) {
     if (ctx[key]!==input[key]) throw Error('report scope');
   }
+  if (input.offline && !input.emergency && Object.keys(logIssues).length) throw Error('offline protection logs');
   if (input.emergency) {
     if (input.supplement_sha256!==null || snapshot || ctx.export || ctx.supplement || ctx.exported_ms!=null) throw Error('emergency evidence');
   } else if (!snapshot?.public_ready || ctx.exported_ms!==snapshot.captured_ms ||
       !hash.test(input.supplement_sha256) || input.supplement_sha256!==ctx.export?.meta?.sha256 ||
-      (!input.offline && ctx.exported_ms<input.frozen_ms)) throw Error('selection');
+      typeof snapshot.frozen!=='boolean' || (ctx.export.meta.frozen??false)!==snapshot.frozen ||
+      (!input.offline && !snapshot.frozen)) throw Error('selection');
   privatePath(ctx.batch_root,true);
   privatePath(ctx.candidate,true);
   if (ctx.candidate!==join(ctx.batch_root,input.attempt) ||

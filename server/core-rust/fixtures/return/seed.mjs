@@ -47,7 +47,7 @@ export function fixture(run) {
   s.run("UPDATE secrets SET ciphertext=? WHERE id='node-config'",s.encrypt('{}'));
   s.run("INSERT INTO secrets VALUES('model-key',?)",s.encrypt('synthetic'));
   const runtime = new ProjectionStore(join(primary,'runtime.db'));
-  const snapshot = {format:1,public_ready:true,primary_ready:true,captured_ms:Date.now(),unavailable:[],state:{},evidence:{},inventory:{}};
+  const snapshot = {format:1,public_ready:true,primary_ready:true,frozen:true,captured_ms:Date.now(),unavailable:[],state:{},evidence:{},inventory:{}};
   for (const name of ['core.db','runtime.db']) chmodSync(join(primary,name),0o600);
   let closed=false;
   const close = () => {
@@ -62,7 +62,7 @@ export function fixture(run) {
     ctx.input={cut_id,cut_epoch,rollback_id,epoch,attempt,offline,emergency,pg_system_id,protection:[null,null],
       frozen_ms:offline?null:snapshot.captured_ms-1,supplement_sha256:emergency?null:'a'.repeat(64)};
     ctx.exported_ms=emergency?null:snapshot.captured_ms;
-    if (!emergency) ctx.export={meta:{cut_id,cut_epoch,captured_ms:ctx.exported_ms,sha256:ctx.input.supplement_sha256}};
+    if (!emergency) ctx.export={meta:{cut_id,cut_epoch,frozen:snapshot.frozen,captured_ms:ctx.exported_ms,sha256:ctx.input.supplement_sha256}};
   };
   try { return run({ctx,s,runtime,close,snapshot,key}); }
   finally {close();rmSync(root,{force:true,recursive:true});}

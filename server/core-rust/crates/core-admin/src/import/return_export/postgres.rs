@@ -50,13 +50,15 @@ pub(super) async fn capture(pool: &PgPool, scope: Scope) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
-async fn ready(conn: &mut PgConnection, scope: Scope, wid: Uuid) -> Result<bool> {
+async fn authority(conn: &mut PgConnection, scope: Scope, wid: Uuid) -> Result<(bool, bool)> {
     // During the first cut, G can already be active with W still importing.
     // A partially loaded table is not an authoritative set of surviving IDs.
-    let ready: Option<bool> = sqlx::query_scalar(
+    // Freeze and coverage are distinct. An unsealed initial import can be
+    // frozen while its contents still cannot be used for deletion decisions.
+    let status: Option<(bool, bool)> = sqlx::query_as(
         "SELECT phase='RUST_ACTIVE' OR (phase='FROZEN' AND (first_write_at IS NOT NULL OR EXISTS(
           SELECT FROM control.import_batch b WHERE b.wid=a.wid AND b.cut_id=a.cut_id
-          AND b.cut_epoch=a.cut_epoch AND b.state='sealed')))
+          AND b.cut_epoch=a.cut_epoch AND b.state='sealed'))), phase='FROZEN'
          FROM control.authority a WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3",
     )
     .bind(wid)
@@ -64,7 +66,7 @@ async fn ready(conn: &mut PgConnection, scope: Scope, wid: Uuid) -> Result<bool>
     .bind(scope.cut_epoch as i64)
     .fetch_optional(conn)
     .await?;
-    ready.ok_or(Error::Integrity)
+    status.ok_or(Error::Integrity)
 }
 
 pub(super) async fn read(conn: &mut PgConnection, scope: Scope) -> Result<Snapshot> {
@@ -75,8 +77,11 @@ pub(super) async fn read(conn: &mut PgConnection, scope: Scope) -> Result<Snapsh
     .fetch_one(&mut *conn)
     .await?;
     let mut out = Snapshot::new(scope, captured_ms);
-    out.public_ready = ready(conn, scope, scope.edge).await?;
-    out.primary_ready = ready(conn, scope, scope.wid).await?;
+    let (public_ready, edge_frozen) = authority(conn, scope, scope.edge).await?;
+    let (primary_ready, workspace_frozen) = authority(conn, scope, scope.wid).await?;
+    out.public_ready = public_ready;
+    out.primary_ready = primary_ready;
+    out.frozen = edge_frozen && workspace_frozen;
     if !out.public_ready {
         return Err(Error::Integrity);
     }

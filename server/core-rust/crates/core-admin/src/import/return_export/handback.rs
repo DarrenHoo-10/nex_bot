@@ -62,7 +62,15 @@ async fn export(db: &Database, root: &Path, state: &mut State) -> Value {
     let _lock = store.lock().unwrap();
     let snapshot = postgres::capture(&db.shadow, scope).await.unwrap();
     let meta = store.publish(&snapshot).unwrap();
-    let selected = serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();
+    assert!(meta.frozen);
+    // This checkout's controller checks the path and digest using the
+    // original four fields. The cleaner receives the complete export below.
+    let selected = crate::switch::Supplement {
+        cut_id: meta.cut_id,
+        cut_epoch: meta.cut_epoch,
+        captured_ms: meta.captured_ms,
+        sha256: meta.sha256.clone(),
+    };
     return_check::check_export(&directory, state, &selected).unwrap();
     state.supplement = Some(selected);
     json!({"scope":scope,"directory":directory,"key_file":key_file,"meta":meta})
@@ -171,6 +179,12 @@ async fn handback_controller_to_legacy_node() {
                 s.supplement = None;
                 s.frozen_ms = None;
             }
+            // Corruption precedes the controller's measurements. Both
+            // reports must keep the exact hashes even when a log is unusable.
+            let broken = !emergency && crash;
+            for (wid, damage) in [(None, &[1u8][..]), (Some(s.wid), &[255; 4][..])] {
+                fs::write(dirs.path(s.cut_id, wid), if broken { damage } else { &[] }).unwrap();
+            }
             let mut interrupted = false;
             loop {
                 s.attempt = Some(Uuid::new_v4());
@@ -207,6 +221,16 @@ async fn handback_controller_to_legacy_node() {
                 assert!(invoke("sanitize", ctx.clone()).unwrap());
                 ctx["report"] = json!(candidate.join("verify.json"));
                 assert!(invoke("verify", ctx.clone()).unwrap());
+                let details: Value = files::json(&candidate.join("details.json")).unwrap();
+                if broken {
+                    assert_eq!(
+                        details["logIssues"],
+                        json!({"edge":"incomplete","workspace":"corrupt"})
+                    );
+                    assert_eq!(details["logFallback"], "frozen_export");
+                } else {
+                    assert_eq!(details["missingLogs"], 0);
+                }
                 let (files, hash) = return_check::verify(&candidate, &input).unwrap();
                 assert_eq!(hash, return_check::reports_hash(&candidate).unwrap());
                 assert!(invoke("decrypt-probe", ctx).unwrap());

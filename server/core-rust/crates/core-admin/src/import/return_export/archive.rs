@@ -20,6 +20,8 @@ pub struct Supplement {
     pub cut_id: Uuid,
     pub cut_epoch: u64,
     pub captured_ms: i64,
+    #[serde(default)]
+    pub frozen: bool,
     pub sha256: String,
 }
 
@@ -101,7 +103,7 @@ impl Supplement {
     fn check(&self, scope: Scope, now: i64) -> Result<()> {
         if scope.cut_id != self.cut_id
             || scope.cut_epoch != self.cut_epoch
-            || !(0..=900_000).contains(&now.saturating_sub(self.captured_ms))
+            || !(-5_000..=900_000).contains(&now.saturating_sub(self.captured_ms))
         {
             return Err(Error::Integrity);
         }
@@ -165,6 +167,7 @@ impl Store {
             cut_id: self.scope.cut_id,
             cut_epoch: self.scope.cut_epoch,
             captured_ms: snapshot.captured_ms,
+            frozen: snapshot.frozen,
             sha256: files::hash(&temp).map_err(|_| Error::Source)?,
         };
         // Verify the actual disk bytes before advancing the only pointer.
@@ -210,7 +213,8 @@ impl Store {
 }
 
 /// Read a previously selected generation without creating or updating files.
-/// The controller separately checks the cut start and online rollback time.
+/// The controller separately checks the cut start. A time comparison cannot
+/// establish whether this transaction saw the freeze.
 pub fn load(
     root: &Path,
     key_file: &Path,
@@ -234,6 +238,7 @@ pub fn load(
     if snapshot.format != 1
         || snapshot.scope != scope
         || snapshot.captured_ms != meta.captured_ms
+        || snapshot.frozen != meta.frozen
         || !snapshot.public_ready
         || tables != checks(&snapshot)?
     {
