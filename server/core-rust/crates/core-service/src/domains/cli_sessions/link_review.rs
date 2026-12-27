@@ -38,6 +38,7 @@ async fn reconnect_missing(
     old: Uuid,
     op: &str,
     state: Option<&str>,
+    archived: Option<bool>,
     first_directory: bool,
 ) -> (String, String) {
     let source = if op == "stop_session" {
@@ -82,7 +83,10 @@ async fn reconnect_missing(
     let page = round.page(vec![(1, id.clone())]);
     let mut frames = IncomingFrames::new(round);
     let mut missing = json!({"type":"cli.reconcile.page.done","syncRoundId":round_id,"batchId":page["batchId"],"missingOps":[{"opId":id,"reason":"missing_local_record","status":"unknown"}]});
-    let items=state.map(|s|json!({"engine":"pi","nativeId":"test","cwd":"/tmp","configDir":"","state":s,"title":"test","lastActivityAt":2})).into_iter().collect::<Vec<_>>();
+    let mut items=state.map(|s|json!({"engine":"pi","nativeId":"test","cwd":"/tmp","configDir":"","state":s,"title":"test","lastActivityAt":2})).into_iter().collect::<Vec<_>>();
+    if let Some(flag) = archived {
+        items[0]["archived"] = json!(flag);
+    }
     let mut full = json!({"type":"cli.sessions","seq":2,"full":true,"removes":[],"upserts":items});
     let (first, last) = if first_directory {
         (&mut full, &mut missing)
@@ -97,12 +101,19 @@ async fn reconnect_missing(
 
 #[tokio::test]
 async fn missing_change_and_complete_directory_settle_only_proven_effects() {
-    async fn run(db: Database, op: &str, state: Option<&str>, first_directory: bool) {
+    async fn run(
+        db: Database,
+        op: &str,
+        state: Option<&str>,
+        archived: Option<bool>,
+        first_directory: bool,
+        failed: bool,
+    ) {
         let (h, socket) = linked(&db).await;
-        let (_, id) = reconnect_missing(&db, &h, socket, op, state, first_directory).await;
+        let (_, id) =
+            reconnect_missing(&db, &h, socket, op, state, archived, first_directory).await;
         let mut read = h.0.store.read(&h.0.job).await.unwrap();
         let status = read.cli_op_status(&id).await.unwrap();
-        let failed = state == Some("running");
         assert_eq!(
             status.as_deref(),
             Some(if failed { "failed" } else { "succeeded" }),
@@ -125,15 +136,24 @@ async fn missing_change_and_complete_directory_settle_only_proven_effects() {
             );
         }
         drop(read);
-        rename_after_change(&h).await.unwrap();
+        if failed && op == "archive" {
+            let new = h.links().unwrap()["d"].socket;
+            let (_, _, retry) = reserve_change(&h, new, op, "lifecycle:lost").await;
+            assert_ne!(retry, id);
+        } else {
+            rename_after_change(&h).await.unwrap();
+        }
     }
-    for (op, state, first) in [
-        ("stop_session", Some("stopped"), false),
-        ("archive", Some("stopped"), true),
-        ("delete", None, false),
-        ("stop_session", Some("running"), true),
+    for (op, state, archived, first, failed) in [
+        ("stop_session", Some("stopped"), None, false, false),
+        ("archive", Some("stopped"), Some(true), true, false),
+        ("archive", None, None, false, false),
+        ("archive", Some("stopped"), None, true, true),
+        ("archive", Some("stopped"), Some(false), false, true),
+        ("delete", None, None, false, false),
+        ("stop_session", Some("running"), None, true, true),
     ] {
-        isolated(move |db| run(db, op, state, first)).await;
+        isolated(move |db| run(db, op, state, archived, first, failed)).await;
     }
 }
 
@@ -160,7 +180,7 @@ async fn abandoned_pre_owner_guard_reaps_after_restart() {
 async fn ambiguous_directory_exposes_only_the_blocking_change_to_the_owner() {
     isolated(|db| async move {
         let (h, socket) = linked(&db).await;
-        let (_, id) = reconnect_missing(&db, &h, socket, "stop_session", Some("idle"), false).await;
+        let (_, id) = reconnect_missing(&db, &h, socket, "stop_session", Some("idle"), None, false).await;
         let mut read = h.0.store.read(&h.0.job).await.unwrap();
         assert_eq!(
             read.cli_op_status(&id).await.unwrap().as_deref(),

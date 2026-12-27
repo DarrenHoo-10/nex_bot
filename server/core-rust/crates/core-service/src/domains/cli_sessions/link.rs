@@ -7,6 +7,8 @@ use tokio::sync::Semaphore;
 
 struct IncomingFrames {
     round: Round,
+    // Keep the full frame's evidence even when the missing page arrives later.
+    directory: HashMap<String, (String, bool)>,
     synced: bool,
     deferred: Vec<(String, Option<Value>, Value)>,
     lanes: HashMap<String, mpsc::Sender<Value>>,
@@ -16,6 +18,7 @@ struct IncomingFrames {
 impl IncomingFrames {
     fn new(round: Round) -> Self {
         Self {
+            directory: HashMap::new(),
             synced: round.id.is_none(),
             round,
             deferred: Vec::new(),
@@ -247,6 +250,7 @@ impl Hub {
     ) -> Result<()> {
         let IncomingFrames {
             round,
+            directory,
             synced,
             deferred,
             lanes,
@@ -272,8 +276,26 @@ impl Hub {
                 tx.cli_connected(d, socket).await?;
                 let removes = tx.cli_directory(d, v).await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
+                let mut full = None;
                 let orphans = if v["full"] == true {
-                    tx.cli_reconcile_changes(d, socket, &self.0.cipher).await?;
+                    let mut evidence = HashMap::new();
+                    for session in v["upserts"].as_array().ok_or(CoreError::Invalid)? {
+                        let key = format!(
+                            "{d}:{}:{}",
+                            string(session, "engine")?,
+                            string(session, "nativeId")?
+                        );
+                        evidence.insert(
+                            key,
+                            (
+                                string(session, "state")?.to_owned(),
+                                session["archived"] == true,
+                            ),
+                        );
+                    }
+                    tx.cli_reconcile_changes(d, socket, &evidence, &self.0.cipher)
+                        .await?;
+                    full = Some(evidence);
                     tx.cli_close_orphans(d).await?
                 } else {
                     vec![]
@@ -299,7 +321,10 @@ impl Hub {
                 }
                 let initial = round.seq.is_none() && round.id.is_none();
                 round.seq = Some(seq);
-                round.directory |= v["full"] == true;
+                if let Some(evidence) = full {
+                    *directory = evidence;
+                    round.directory = true;
+                }
                 let mut upserts = vec![];
                 if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
                     if v["full"] == true {
@@ -351,7 +376,8 @@ impl Hub {
                     tx.cli_connected(d, socket).await?;
                     tx.cli_missing(d, &p.missing).await?;
                     if next.directory && !p.missing.is_empty() {
-                        tx.cli_reconcile_changes(d, socket, &self.0.cipher).await?;
+                        tx.cli_reconcile_changes(d, socket, directory, &self.0.cipher)
+                            .await?;
                     }
                     if !self.current(d, socket) {
                         return Ok(());
